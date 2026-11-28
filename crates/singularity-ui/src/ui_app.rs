@@ -2863,6 +2863,166 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   will-change: transform, opacity;
 }
 
+/* ============================================================================
+ * OLED HARDENED LOCAL IMAGE VIEWER (`singularity://image/<id>`) & DROP TARGETS
+ * ============================================================================ */
+#image-viewer-stage {
+  display: none;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  background: var(--void-0);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#image-viewer-stage.open { display: flex; }
+.imgv-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: zoom-in;
+  background: var(--void-0);
+}
+.imgv-canvas-wrap.checkerboard {
+  background:
+    repeating-conic-gradient(rgba(255, 255, 255, 0.065) 0% 25%, rgba(255, 255, 255, 0.015) 0% 50%)
+    50% / 20px 20px;
+}
+.imgv-canvas-wrap.zoomed { cursor: grab; }
+.imgv-canvas-wrap.panning { cursor: grabbing; }
+#image-viewer-img {
+  max-width: calc(100% - 48px);
+  max-height: calc(100% - 96px);
+  object-fit: contain;
+  transform-origin: center center;
+  transition: transform 0.14s var(--ease-silk);
+  will-change: transform;
+  pointer-events: none;
+  border-radius: 4px;
+  box-shadow: 0 20px 64px rgba(0, 0, 0, 0.72);
+}
+#image-viewer-img.free-zoom {
+  max-width: none;
+  max-height: none;
+}
+#image-viewer-img.no-anim { transition: none; }
+.imgv-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 32px);
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--glass-panel);
+  border: 1px solid var(--border-warm);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.imgv-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 240px;
+  padding-right: 4px;
+}
+.imgv-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imgv-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imgv-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border-hairline);
+  flex-shrink: 0;
+}
+.imgv-btn {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s var(--ease-snappy), border-color 0.14s ease, color 0.14s ease, transform 0.16s var(--ease-spring);
+}
+.imgv-btn:hover {
+  background: var(--gold-soft-bg);
+  border-color: var(--border-warm);
+  color: var(--gold-bright);
+}
+.imgv-btn:active { transform: scale(0.95); }
+.imgv-btn.active {
+  background: var(--gold-soft-bg);
+  border-color: var(--gold-core);
+  color: var(--gold-bright);
+}
+.imgv-zoom-pct {
+  min-width: 44px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+/* Subtle solar-gold drop highlights (theme-aware via CSS custom properties) */
+.tab-pill.tab-drop-target,
+.v3-vtab-row.tab-drop-target {
+  border-color: var(--gold-core) !important;
+  background: var(--gold-soft-bg) !important;
+  color: var(--gold-bright) !important;
+  box-shadow: 0 0 0 1px var(--gold-core), inset 0 0 0 1px var(--border-warm);
+}
+.safari-omnibar.omnibar-drop-target {
+  border-color: var(--gold-core) !important;
+  box-shadow: 0 0 0 1px var(--gold-core), 0 0 14px var(--gold-soft-bg);
+}
+#tabs-strip.strip-drop-target,
+#btn-new-tab.strip-drop-target,
+#v3-vertical-rail.strip-drop-target {
+  border-color: var(--gold-core) !important;
+  box-shadow: inset 0 0 0 1.5px var(--gold-core);
+}
+#ntp-view.ntp-drop-target,
+#image-viewer-stage.imgv-drop-target {
+  box-shadow: inset 0 0 0 2px var(--gold-core);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -3121,6 +3281,42 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
         </div>
       </section>
 
+      <!-- OLED HARDENED IMAGE VIEWER (`singularity://image/<id>`) -->
+      <section id="image-viewer-stage" aria-label="Image Viewer">
+        <div class="imgv-canvas-wrap" id="image-viewer-canvas">
+          <img id="image-viewer-img" alt="" draggable="false" />
+        </div>
+        <div class="imgv-toolbar" id="image-viewer-toolbar">
+          <div class="imgv-info">
+            <span class="imgv-name" id="image-viewer-name">Image</span>
+            <span class="imgv-meta" id="image-viewer-meta"></span>
+          </div>
+          <span class="imgv-sep" aria-hidden="true"></span>
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-out" title="Zoom out (-)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          </button>
+          <span class="imgv-zoom-pct" id="image-viewer-zoom-label">Fit</span>
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-in" title="Zoom in (+)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          </button>
+          <button type="button" class="imgv-btn" id="btn-imgv-fit" title="Fit to window (0)">Fit</button>
+          <button type="button" class="imgv-btn" id="btn-imgv-actual" title="Actual size (1:1)">100%</button>
+          <span class="imgv-sep" aria-hidden="true"></span>
+          <button type="button" class="imgv-btn" id="btn-imgv-rotate" title="Rotate 90 degrees (R)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          </button>
+          <button type="button" class="imgv-btn" id="btn-imgv-checker" title="Toggle transparency grid">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
+          </button>
+          <button type="button" class="imgv-btn" id="btn-imgv-download" title="Save copy">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </button>
+          <button type="button" class="imgv-btn" id="btn-imgv-close" title="Close viewer (Esc)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </section>
+
       <!-- FALLBACK WEB VIEWPORT (NON-NATIVE MODE — STRICT OPAQUE SANDBOX) -->
       <section id="web-view">
         <iframe id="web-frame" src="about:blank" sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation allow-downloads"></iframe>
@@ -3341,7 +3537,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
         </nav>
         <div class="settings-sidebar-footer">
           <div style="color:var(--text-secondary);font-weight:600;" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" style="font-family:var(--font-mono);color:var(--gold-bright);">v3.0.4</div>
+          <div id="sidebar-ver-label" style="font-family:var(--font-mono);color:var(--gold-bright);">v3.0.5</div>
         </div>
       </aside>
 
@@ -4455,9 +4651,338 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     });
   }
 
-  function isInternalSettingsUrl(url) {
-    return typeof url === "string" && url.startsWith("singularity://");
+  const localImageRegistry = new Map();
+  let localImageSeq = 1;
+  const imageViewerState = {
+    activeId: "",
+    scale: 1,
+    fitMode: true,
+    rotation: 0,
+    tx: 0,
+    ty: 0,
+    checkerboard: false,
+    naturalW: 0,
+    naturalH: 0
+  };
+
+  function isInternalImageUrl(url) {
+    return typeof url === "string" && url.startsWith("singularity://image/");
   }
+
+  function extractInternalImageId(url) {
+    if (!isInternalImageUrl(url)) return "";
+    return url.slice("singularity://image/".length).trim();
+  }
+
+  function isInternalSettingsUrl(url) {
+    return typeof url === "string" && url.startsWith("singularity://") && !isInternalImageUrl(url);
+  }
+
+  function isInternalUiUrl(url) {
+    return isInternalSettingsUrl(url) || isInternalImageUrl(url);
+  }
+
+  function formatImageByteSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function releaseLocalImageEntry(imgId) {
+    if (!imgId) return;
+    const rec = localImageRegistry.get(imgId);
+    if (!rec) return;
+    localImageRegistry.delete(imgId);
+    if (rec.isObjectUrl && rec.src && rec.src.startsWith("blob:")) {
+      try { URL.revokeObjectURL(rec.src); } catch (_) {}
+    }
+    if (rec.serverMediaId && /^[0-9a-f]{32}$/.test(rec.serverMediaId)) {
+      sendNativeIpc({ cmd: "release_local_media", id: rec.serverMediaId });
+    }
+  }
+
+  function releaseLocalImageForTab(tab) {
+    if (!tab || !isInternalImageUrl(tab.url)) return;
+    const imgId = extractInternalImageId(tab.url);
+    if (!imgId) return;
+    const stillUsedElsewhere = tabs.some(t => t.id !== tab.id && extractInternalImageId(t.url) === imgId);
+    if (!stillUsedElsewhere) {
+      releaseLocalImageEntry(imgId);
+    }
+  }
+
+  function applyImageViewerTransform(noAnim) {
+    const img = document.getElementById("image-viewer-img");
+    const wrap = document.getElementById("image-viewer-canvas");
+    const zoomLbl = document.getElementById("image-viewer-zoom-label");
+    const fitBtn = document.getElementById("btn-imgv-fit");
+    const actBtn = document.getElementById("btn-imgv-actual");
+    if (!img || !wrap) return;
+    img.classList.toggle("no-anim", !!noAnim);
+    img.classList.toggle("free-zoom", !imageViewerState.fitMode);
+    wrap.classList.toggle("checkerboard", !!imageViewerState.checkerboard);
+    wrap.classList.toggle("zoomed", !imageViewerState.fitMode && imageViewerState.scale > 1.01);
+    const s = imageViewerState.fitMode ? 1 : imageViewerState.scale;
+    const tx = imageViewerState.fitMode ? 0 : imageViewerState.tx;
+    const ty = imageViewerState.fitMode ? 0 : imageViewerState.ty;
+    img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s}) rotate(${imageViewerState.rotation}deg)`;
+    if (zoomLbl) {
+      zoomLbl.textContent = imageViewerState.fitMode
+        ? L("Fit", "Ajuster")
+        : Math.round(imageViewerState.scale * 100) + "%";
+    }
+    if (fitBtn) fitBtn.classList.toggle("active", imageViewerState.fitMode);
+    if (actBtn) actBtn.classList.toggle("active", !imageViewerState.fitMode && Math.abs(imageViewerState.scale - 1) < 0.02);
+  }
+
+  function updateImageViewerMetaLabel(rec) {
+    const metaEl = document.getElementById("image-viewer-meta");
+    if (!metaEl) return;
+    const parts = [];
+    if (imageViewerState.naturalW > 0 && imageViewerState.naturalH > 0) {
+      parts.push(`${imageViewerState.naturalW} × ${imageViewerState.naturalH}`);
+    }
+    if (rec && rec.mime) {
+      parts.push(String(rec.mime).replace(/^image\//i, "").toUpperCase());
+    }
+    if (rec && rec.size > 0) {
+      parts.push(formatImageByteSize(rec.size));
+    }
+    metaEl.textContent = parts.join(" · ");
+  }
+
+  function renderActiveImageViewer(tab) {
+    const stage = document.getElementById("image-viewer-stage");
+    const img = document.getElementById("image-viewer-img");
+    const nameEl = document.getElementById("image-viewer-name");
+    const chkBtn = document.getElementById("btn-imgv-checker");
+    if (!stage || !img) return;
+    const imgId = extractInternalImageId(tab && tab.url);
+    const rec = localImageRegistry.get(imgId);
+    if (!rec) {
+      stage.classList.remove("open");
+      openHomeInActiveTab();
+      return;
+    }
+    stage.classList.add("open");
+    if (imageViewerState.activeId !== imgId) {
+      imageViewerState.activeId = imgId;
+      imageViewerState.scale = 1;
+      imageViewerState.fitMode = true;
+      imageViewerState.rotation = 0;
+      imageViewerState.tx = 0;
+      imageViewerState.ty = 0;
+      imageViewerState.naturalW = 0;
+      imageViewerState.naturalH = 0;
+      img.src = rec.src;
+    }
+    if (nameEl) nameEl.textContent = rec.name || L("Image", "Image");
+    if (chkBtn) chkBtn.classList.toggle("active", !!imageViewerState.checkerboard);
+    updateImageViewerMetaLabel(rec);
+    applyImageViewerTransform(false);
+  }
+
+  function stepImageViewerZoom(factor) {
+    const stage = document.getElementById("image-viewer-stage");
+    if (!stage || !stage.classList.contains("open")) return;
+    if (imageViewerState.fitMode) {
+      imageViewerState.fitMode = false;
+      imageViewerState.scale = 1;
+      imageViewerState.tx = 0;
+      imageViewerState.ty = 0;
+    }
+    imageViewerState.scale = Math.max(0.2, Math.min(8, imageViewerState.scale * factor));
+    applyImageViewerTransform(false);
+  }
+
+  function closeOrReturnFromImageViewer() {
+    const tab = getActiveTab();
+    if (!tab || !isInternalImageUrl(tab.url)) return;
+    const rec = localImageRegistry.get(extractInternalImageId(tab.url));
+    if (rec && rec.prevWebUrl && /^https?:\/\//i.test(rec.prevWebUrl)) {
+      const prev = rec.prevWebUrl;
+      openUrlInTab(tab.id, prev);
+      return;
+    }
+    closeTab(tab.id);
+  }
+
+  function openLocalImageInTab(targetTabId, recInput, opts) {
+    if (!recInput || !recInput.src) return null;
+    if (!bootInitialized) userMutatedTabsBeforeBoot = true;
+    const id = (recInput.id && /^[0-9a-z_-]{4,64}$/i.test(recInput.id))
+      ? recInput.id
+      : ("loc_" + (localImageSeq++) + "_" + Date.now().toString(36));
+    const url = "singularity://image/" + id;
+    const cleanName = String(recInput.name || L("Image", "Image")).trim() || L("Image", "Image");
+    const rec = {
+      id,
+      src: recInput.src,
+      isObjectUrl: !!recInput.isObjectUrl,
+      serverMediaId: recInput.serverMediaId || "",
+      name: cleanName,
+      mime: recInput.mime || "",
+      size: Number(recInput.size) || 0,
+      prevWebUrl: ""
+    };
+
+    const mode = (opts && opts.mode) || (targetTabId ? "specific_tab" : "new_tab");
+    if (mode === "new_tab") {
+      localImageRegistry.set(id, rec);
+      return createNewTab(url, cleanName, opts);
+    }
+
+    const tab = (targetTabId ? tabs.find(t => t.id === targetTabId) : null) || getActiveTab();
+    if (!tab) {
+      localImageRegistry.set(id, rec);
+      return createNewTab(url, cleanName, opts);
+    }
+    if (tab.url && /^https?:\/\//i.test(tab.url)) {
+      rec.prevWebUrl = tab.url;
+    }
+    releaseLocalImageForTab(tab);
+    localImageRegistry.set(id, rec);
+    tab.url = url;
+    tab.title = cleanName;
+    tab.faviconUrl = "";
+    tab.mediaTimeSec = 0;
+    tab.scrollY = 0;
+    tab.unloaded = false;
+    tab.drmEngine = false;
+    tab.drmService = null;
+    tab.lastActiveAt = Date.now();
+    activeTabId = tab.id;
+    syncViewportToActiveTab("activate", { prechecked: true });
+    return tab.id;
+  }
+
+  (function wireImageViewerControls() {
+    const stage = document.getElementById("image-viewer-stage");
+    const wrap = document.getElementById("image-viewer-canvas");
+    const img = document.getElementById("image-viewer-img");
+    if (!stage || !wrap || !img) return;
+
+    img.addEventListener("load", () => {
+      imageViewerState.naturalW = img.naturalWidth || 0;
+      imageViewerState.naturalH = img.naturalHeight || 0;
+      const rec = localImageRegistry.get(imageViewerState.activeId);
+      updateImageViewerMetaLabel(rec);
+    });
+
+    document.getElementById("btn-imgv-zoom-out")?.addEventListener("click", () => stepImageViewerZoom(1 / 1.25));
+    document.getElementById("btn-imgv-zoom-in")?.addEventListener("click", () => stepImageViewerZoom(1.25));
+    document.getElementById("btn-imgv-fit")?.addEventListener("click", () => {
+      imageViewerState.fitMode = true;
+      imageViewerState.scale = 1;
+      imageViewerState.tx = 0;
+      imageViewerState.ty = 0;
+      applyImageViewerTransform(false);
+    });
+    document.getElementById("btn-imgv-actual")?.addEventListener("click", () => {
+      imageViewerState.fitMode = false;
+      imageViewerState.scale = 1;
+      imageViewerState.tx = 0;
+      imageViewerState.ty = 0;
+      applyImageViewerTransform(false);
+    });
+    document.getElementById("btn-imgv-rotate")?.addEventListener("click", () => {
+      imageViewerState.rotation = (imageViewerState.rotation + 90) % 360;
+      applyImageViewerTransform(false);
+    });
+    document.getElementById("btn-imgv-checker")?.addEventListener("click", () => {
+      imageViewerState.checkerboard = !imageViewerState.checkerboard;
+      document.getElementById("btn-imgv-checker")?.classList.toggle("active", imageViewerState.checkerboard);
+      applyImageViewerTransform(false);
+    });
+    document.getElementById("btn-imgv-download")?.addEventListener("click", () => {
+      const rec = localImageRegistry.get(imageViewerState.activeId);
+      if (!rec || !rec.src) return;
+      const a = document.createElement("a");
+      a.href = rec.src;
+      a.download = rec.name || "image";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+    document.getElementById("btn-imgv-close")?.addEventListener("click", () => {
+      closeOrReturnFromImageViewer();
+    });
+
+    wrap.addEventListener("wheel", (e) => {
+      if (!stage.classList.contains("open")) return;
+      e.preventDefault();
+      stepImageViewerZoom(e.deltaY < 0 ? 1.16 : 1 / 1.16);
+    }, { passive: false });
+
+    wrap.addEventListener("dblclick", () => {
+      if (!stage.classList.contains("open")) return;
+      imageViewerState.fitMode = !imageViewerState.fitMode;
+      imageViewerState.scale = 1;
+      imageViewerState.tx = 0;
+      imageViewerState.ty = 0;
+      applyImageViewerTransform(false);
+    });
+
+    let panning = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let baseTx = 0;
+    let baseTy = 0;
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || imageViewerState.fitMode) return;
+      panning = true;
+      panStartX = e.clientX;
+      panStartY = e.clientY;
+      baseTx = imageViewerState.tx;
+      baseTy = imageViewerState.ty;
+      wrap.classList.add("panning");
+      try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    wrap.addEventListener("pointermove", (e) => {
+      if (!panning) return;
+      imageViewerState.tx = baseTx + (e.clientX - panStartX);
+      imageViewerState.ty = baseTy + (e.clientY - panStartY);
+      applyImageViewerTransform(true);
+    });
+    const endPan = () => {
+      if (!panning) return;
+      panning = false;
+      wrap.classList.remove("panning");
+      applyImageViewerTransform(false);
+    };
+    wrap.addEventListener("pointerup", endPan);
+    wrap.addEventListener("pointercancel", endPan);
+
+    window.addEventListener("keydown", (e) => {
+      if (!stage.classList.contains("open")) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        stepImageViewerZoom(1.25);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        stepImageViewerZoom(1 / 1.25);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        imageViewerState.fitMode = true;
+        imageViewerState.scale = 1;
+        imageViewerState.tx = 0;
+        imageViewerState.ty = 0;
+        applyImageViewerTransform(false);
+      } else if (e.key === "r" || e.key === "R") {
+        if (!e.ctrlKey && !e.metaKey) {
+          e.preventDefault();
+          imageViewerState.rotation = (imageViewerState.rotation + 90) % 360;
+          applyImageViewerTransform(false);
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeOrReturnFromImageViewer();
+      }
+    });
+  })();
 
   function sectionFromInternalUrl(url) {
     const u = String(url || "").toLowerCase();
@@ -4566,13 +5091,13 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   function updateBookmarkStarState() {
     const tab = getActiveTab();
     const btn = document.getElementById("btn-bookmark-star");
-    const isStarred = !!(tab && tab.url && !isInternalSettingsUrl(tab.url) && currentBookmarks.some(b => b.url === tab.url));
+    const isStarred = !!(tab && tab.url && !isInternalUiUrl(tab.url) && currentBookmarks.some(b => b.url === tab.url));
     btn.classList.toggle("starred", isStarred);
     btn.querySelector("polygon").setAttribute("fill", isStarred ? "currentColor" : "none");
   }
 
   function isWebHttpUrl(url) {
-    return !!(url && /^https?:\/\//i.test(url) && !isInternalSettingsUrl(url));
+    return !!(url && /^https?:\/\//i.test(url) && !isInternalUiUrl(url));
   }
 
   function updateDrmBadge(tab) {
@@ -4681,6 +5206,10 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   }
 
   function deriveTitleFromUrl(url) {
+    if (isInternalImageUrl(url)) {
+      const rec = localImageRegistry.get(extractInternalImageId(url));
+      return (rec && rec.name) ? rec.name : L("Image", "Image");
+    }
     if (isInternalSettingsUrl(url)) return tabTitleForSection(sectionFromInternalUrl(url));
     try {
       const u = new URL(url);
@@ -5033,6 +5562,13 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     if (!url) {
       return { bg: "transparent", html: `<img src="/api/logo.png" alt="" />`, preferFallback: true };
     }
+    if (isInternalImageUrl(url)) {
+      return {
+        bg: "var(--gold-soft-bg)",
+        html: `<svg viewBox="0 0 24 24" fill="none" stroke="var(--gold-core)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
+        preferFallback: true
+      };
+    }
     if (isInternalSettingsUrl(url)) {
       return {
         bg: "rgba(240, 178, 84, 0.18)",
@@ -5367,7 +5903,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
             showToast(L("Active tab cannot be put to sleep", "L'onglet actif ne peut pas être mis en veille"));
             return;
           }
-          if (!t.url || isInternalSettingsUrl(t.url)) return;
+          if (!t.url || isInternalUiUrl(t.url)) return;
           t.unloaded = true;
           sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
           updateSingleTabPill(t);
@@ -6001,7 +6537,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   }
 
   async function checkNavigationAllowed(rawUrl) {
-    if (!rawUrl || isInternalSettingsUrl(rawUrl)) {
+    if (!rawUrl || isInternalUiUrl(rawUrl)) {
       return { allowed: true, url: rawUrl || "" };
     }
     try {
@@ -6069,8 +6605,28 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     const tutorialOpen = anyModalOpen();
     const overlayOpen = anyOverlayActive();
     const settingsPageEl = document.getElementById("settings-modal");
+    const imgStageEl = document.getElementById("image-viewer-stage");
 
-    if (isInternalSettingsUrl(tab.url)) {
+    if (isInternalImageUrl(tab.url)) {
+      settingsPageEl.classList.remove("open");
+      stopVaultTotpTicker();
+      document.body.classList.remove("bar-only");
+      document.getElementById("ntp-view").style.display = "none";
+      document.getElementById("web-view").style.display = "none";
+      document.getElementById("web-frame").src = "about:blank";
+      setBlackHoleSuspended(true);
+      if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+      if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+      sendNativeIpc({
+        cmd: "activate_tab",
+        tab_id: tab.id,
+        url: "",
+        web_visible: false,
+        overlay_open: overlayOpen
+      });
+      renderActiveImageViewer(tab);
+    } else if (isInternalSettingsUrl(tab.url)) {
+      if (imgStageEl) imgStageEl.classList.remove("open");
       document.body.classList.remove("bar-only");
       document.getElementById("ntp-view").style.display = "none";
       document.getElementById("web-view").style.display = "none";
@@ -6088,6 +6644,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       });
       switchSheetTab(sectionFromInternalUrl(tab.url), true);
     } else if (!tab.url) {
+      if (imgStageEl) imgStageEl.classList.remove("open");
       settingsPageEl.classList.remove("open");
       stopVaultTotpTicker();
       document.body.classList.remove("bar-only");
@@ -6106,6 +6663,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       });
     } else {
       const commitWebViewport = (targetTab, checkedUrl) => {
+        if (imgStageEl) imgStageEl.classList.remove("open");
         if (checkedUrl && targetTab.url !== checkedUrl) {
           targetTab.url = checkedUrl;
           if (omni && document.activeElement !== omni) omni.value = checkedUrl;
@@ -6170,6 +6728,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
         if (!curTab || curTab.url !== targetUrl) return;
         if (!verdict.allowed) {
           curTab.unloaded = true;
+          if (imgStageEl) imgStageEl.classList.remove("open");
           settingsPageEl.classList.remove("open");
           stopVaultTotpTicker();
           document.body.classList.remove("bar-only");
@@ -6293,7 +6852,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       return id;
     };
 
-    if (!initialUrl || isInternalSettingsUrl(initialUrl)) {
+    if (!initialUrl || isInternalUiUrl(initialUrl)) {
       return insertTabAndActivate(initialUrl || "");
     }
 
@@ -6311,7 +6870,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   function activateTab(id) {
     if (activeTabId === id) {
       const cur = getActiveTab();
-      if (cur && cur.url && !isInternalSettingsUrl(cur.url) && !anyModalOpen() && hasNativeIpc()) {
+      if (cur && cur.url && !isInternalUiUrl(cur.url) && !anyModalOpen() && hasNativeIpc()) {
         sendNativeIpc({ cmd: "focus_active_web", toggle_media_play: false });
       }
       return;
@@ -6347,7 +6906,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
     const item = closedTabsStack.pop();
     let finalUrl = item.url;
-    if (item.url && !isInternalSettingsUrl(item.url)) {
+    if (item.url && !isInternalUiUrl(item.url)) {
       const verdict = await checkNavigationAllowed(item.url);
       if (!verdict.allowed) {
         closedTabsStack.push(item);
@@ -6509,6 +7068,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 
   function closeTab(id) {
     if (tabs.length <= 1) {
+      releaseLocalImageForTab(tabs[0]);
       pushClosedTab(tabs[0], 0);
       sendNativeIpc({ cmd: "close_tab", tab_id: tabs[0].id });
       tabs[0].url = "";
@@ -6528,6 +7088,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     }
     const idx = tabs.findIndex(t => t.id === id);
     if (idx === -1) return;
+    releaseLocalImageForTab(tabs[idx]);
     pushClosedTab(tabs[idx], idx);
     sendNativeIpc({ cmd: "close_tab", tab_id: id });
     tabs.splice(idx, 1);
@@ -6546,6 +7107,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 
   function openHomeInActiveTab() {
     const tab = getActiveTab();
+    releaseLocalImageForTab(tab);
     sendNativeIpc({ cmd: "close_tab", tab_id: tab.id });
     tab.url = "";
     tab.title = L("New Tab", "Nouvel onglet");
@@ -6561,11 +7123,10 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     focusSearchForNewTab();
   }
 
-  async function openUrlInActiveTab(rawUrl, explicitTitle) {
+  async function openUrlInTab(targetTabId, rawUrl, explicitTitle, opts) {
     if (!rawUrl) return;
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
-    const activeAtStart = getActiveTab();
-    const targetTabId = activeAtStart ? activeAtStart.id : activeTabId;
+    const resolvedTabId = targetTabId || (getActiveTab() ? getActiveTab().id : activeTabId);
 
     const verdict = await checkNavigationAllowed(rawUrl);
     if (!verdict.allowed) {
@@ -6574,9 +7135,10 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     }
     const finalUrl = verdict.url;
 
-    const tab = tabs.find(t => t.id === targetTabId);
+    const tab = tabs.find(t => t.id === resolvedTabId);
     if (!tab) return;
     if (normalizeUrlNoTime(tab.url) !== normalizeUrlNoTime(finalUrl)) {
+      releaseLocalImageForTab(tab);
       tab.mediaTimeSec = 0;
       tab.scrollY = 0;
       tab.faviconUrl = "";
@@ -6593,7 +7155,12 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
         tab.title = finalUrl;
       }
     }
-    if (tab.id === activeTabId) {
+    const shouldActivate = !(opts && opts.background);
+    if (shouldActivate) {
+      activeTabId = tab.id;
+      tab.unloaded = false;
+      syncViewportToActiveTab("navigate", { prechecked: true });
+    } else if (tab.id === activeTabId) {
       tab.unloaded = false;
       syncViewportToActiveTab("navigate", { prechecked: true });
     } else {
@@ -6601,6 +7168,13 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       updateSingleTabPill(tab);
       persistOpenTabsIfEnabled(false);
     }
+  }
+
+  async function openUrlInActiveTab(rawUrl, explicitTitle) {
+    if (!rawUrl) return;
+    const activeAtStart = getActiveTab();
+    const targetTabId = activeAtStart ? activeAtStart.id : activeTabId;
+    return openUrlInTab(targetTabId, rawUrl, explicitTitle, { background: false });
   }
 
   function searchUrlForEngine(query, eng) {
@@ -6617,6 +7191,18 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     const val = raw.trim();
     if (!val || val === "singularity://newtab" || val === "about:newtab" || val === "about:blank") {
       openHomeInActiveTab();
+      return;
+    }
+    if (isInternalImageUrl(val)) {
+      const imgId = extractInternalImageId(val);
+      if (localImageRegistry.has(imgId)) {
+        const cur = getActiveTab();
+        if (cur && cur.url === val) {
+          syncViewportToActiveTab("activate", { prechecked: true });
+        }
+      } else {
+        showToast(L("Image session expired", "Session image expirée"));
+      }
       return;
     }
     if (val.startsWith("singularity://extensions") || val.startsWith("chrome://extensions")) {
@@ -6660,6 +7246,10 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   function historyBack() {
     const tab = getActiveTab();
     if (!tab) return;
+    if (isInternalImageUrl(tab.url)) {
+      closeOrReturnFromImageViewer();
+      return;
+    }
     if (isInternalSettingsUrl(tab.url)) {
       closeSheet();
       return;
@@ -6677,7 +7267,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 
   async function reloadActivePage() {
     const tab = getActiveTab();
-    if (!tab || !tab.url || isInternalSettingsUrl(tab.url)) return;
+    if (!tab || !tab.url || isInternalUiUrl(tab.url)) return;
     const targetTabId = tab.id;
     const targetUrl = tab.url;
     const verdict = await checkNavigationAllowed(targetUrl);
@@ -6695,8 +7285,8 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 
   async function toggleActiveBookmark() {
     const tab = getActiveTab();
-    if (!tab || !tab.url) {
-      openSheet("bookmarks");
+    if (!tab || !tab.url || isInternalImageUrl(tab.url)) {
+      if (!tab || !tab.url) openSheet("bookmarks");
       return;
     }
     try {
@@ -6799,7 +7389,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   function updateRamStatusUI() {
     const badge = document.getElementById("ram-status-badge");
     if (!badge) return;
-    const webTabs = tabs.filter(t => !!t.url && !isInternalSettingsUrl(t.url));
+    const webTabs = tabs.filter(t => !!t.url && !isInternalUiUrl(t.url));
     const unloadedCount = webTabs.filter(t => t.unloaded).length;
     const activeCount = hasNativeIpc()
       ? nativeRamActiveCount
@@ -6867,7 +7457,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
     let unloadedNow = 0;
     const liveBackground = [];
     for (const t of tabs) {
-      if (t.id === activeTabId || !t.url || isInternalSettingsUrl(t.url) || t.unloaded) continue;
+      if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
       if (now - (t.lastActiveAt || now) >= thresholdMs) {
         t.unloaded = true;
         sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
@@ -6896,7 +7486,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   function unloadInactiveTabsNow() {
     let count = 0;
     for (const t of tabs) {
-      if (t.id === activeTabId || !t.url || isInternalSettingsUrl(t.url) || t.unloaded) continue;
+      if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
       t.unloaded = true;
       sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
       count++;
@@ -7692,6 +8282,31 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       } else {
         createNewTab(msg.new_tab_url, msg.new_tab_title || "");
       }
+      return;
+    }
+    if (msg.open_local_image && typeof msg.open_local_image.id === "string" && /^[0-9a-f]{32}$/.test(msg.open_local_image.id)) {
+      const info = msg.open_local_image;
+      const targetTabId = typeof info.target_tab_id === "number" && info.target_tab_id > 0
+        ? info.target_tab_id
+        : null;
+      const targetExists = !!(targetTabId && tabs.some(t => t.id === targetTabId));
+      openLocalImageInTab(
+        targetExists ? targetTabId : null,
+        {
+          id: info.id,
+          src: "/api/local_media?id=" + info.id,
+          isObjectUrl: false,
+          serverMediaId: info.id,
+          name: String(info.name || L("Image", "Image")),
+          mime: String(info.mime || ""),
+          size: Number(info.size) || 0
+        },
+        { mode: targetExists ? "specific_tab" : "new_tab" }
+      );
+      return;
+    }
+    if (typeof msg.open_local_image_error === "string" && msg.open_local_image_error) {
+      showToast(L("Image blocked: ", "Image bloquée : ") + msg.open_local_image_error, null, 4200);
       return;
     }
 
@@ -10766,7 +11381,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   setInterval(() => {
     if (document.hidden) return;
     const t = getActiveTab();
-    if (t && t.url && !isInternalSettingsUrl(t.url) && !anyModalOpen()) {
+    if (t && t.url && !isInternalUiUrl(t.url) && !anyModalOpen()) {
       sendNativeIpc({ cmd: "sync_tab_url", tab_id: t.id });
     }
   }, 8000);
@@ -11100,6 +11715,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       rail.appendChild(hdr);
       tabs.forEach((t) => {
         const row = mk("div", "v3-vtab-row" + (t.id === activeTabId ? " active" : ""));
+        row.dataset.tabId = String(t.id);
         const ttl = mk("span", "omni-item-title", t.title || L("New Tab", "Nouvel onglet"));
         ttl.style.flex = "1";
         ttl.style.minWidth = "0";
@@ -11775,9 +12391,36 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   })();
 
   // Hard drop guard on `ui_browser`: prevents Chromium's default drop-to-navigate from ever
-  // replacing the chrome shell (tabs, omnibar, window controls) when a link/file/image is dropped.
+  // replacing the chrome shell (tabs, omnibar, window controls) while enabling seamless,
+  // security-hardened drag-and-drop of web images, local PC images, and links onto specific
+  // tabs, tab strip / `+`, vertical rail, omnibar, New Tab Page, or OLED image viewer.
   // Tab drag-and-drop uses Pointer Events and is completely unaffected.
   (function wireUiBrowserDropGuard() {
+    const MAX_DROPPED_FILES = 8;
+    const MAX_DROPPED_FILE_BYTES = 50 * 1024 * 1024;
+    const MAX_DROPPED_SVG_BYTES = 8 * 1024 * 1024;
+    const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|ico|avif|svg)$/i;
+    const SAFE_RASTER_DATA_IMG_RE = /^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+    let activeDropHighlight = null;
+
+    function clearDropHighlight() {
+      if (activeDropHighlight && activeDropHighlight.el) {
+        activeDropHighlight.el.classList.remove(activeDropHighlight.cls);
+      }
+      activeDropHighlight = null;
+    }
+
+    function setDropHighlight(el, cls) {
+      if (activeDropHighlight && activeDropHighlight.el === el && activeDropHighlight.cls === cls) {
+        return;
+      }
+      clearDropHighlight();
+      if (el && cls) {
+        el.classList.add(cls);
+        activeDropHighlight = { el, cls };
+      }
+    }
+
     function isEditableDropTarget(target) {
       if (!target || target.nodeType !== 1) return false;
       const el = target.closest ? target.closest("input, textarea, [contenteditable]") : target;
@@ -11795,6 +12438,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 
     function isSafeExternalHttpUrl(raw) {
       if (!raw || !/^https?:\/\//i.test(raw)) return false;
+      if (/[\x00-\x1f\x7f]/.test(raw)) return false;
       try {
         const parsed = new URL(raw);
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -11807,8 +12451,49 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
       }
     }
 
-    function extractDroppedHttpUrl(dt) {
-      if (!dt) return "";
+    function isSafeRasterDataImageUrl(raw) {
+      if (typeof raw !== "string") return false;
+      const t = raw.trim();
+      return t.length > 22 && t.length <= 32 * 1024 * 1024 && SAFE_RASTER_DATA_IMG_RE.test(t);
+    }
+
+    function detectClientImageMagicMime(u8) {
+      if (!u8 || u8.length < 4) return "";
+      if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47
+        && u8[4] === 0x0D && u8[5] === 0x0A && u8[6] === 0x1A && u8[7] === 0x0A) {
+        return "image/png";
+      }
+      if (u8[0] === 0xFF && u8[1] === 0xD8 && u8[2] === 0xFF) return "image/jpeg";
+      if (u8.length >= 6 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38
+        && (u8[4] === 0x37 || u8[4] === 0x39) && u8[5] === 0x61) {
+        return "image/gif";
+      }
+      if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46
+        && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+        return "image/webp";
+      }
+      if (u8.length >= 14 && u8[0] === 0x42 && u8[1] === 0x4D) return "image/bmp";
+      if (u8[0] === 0x00 && u8[1] === 0x00 && (u8[2] === 0x01 || u8[2] === 0x02) && u8[3] === 0x00) {
+        return "image/x-icon";
+      }
+      if (u8.length >= 12 && u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79 && u8[7] === 0x70
+        && u8[8] === 0x61 && u8[9] === 0x76 && u8[10] === 0x69 && (u8[11] === 0x66 || u8[11] === 0x73)) {
+        return "image/avif";
+      }
+      return "";
+    }
+
+    function isClientSafeSvgText(rawText) {
+      if (typeof rawText !== "string") return false;
+      const txt = rawText.replace(/^\uFEFF/, "").trim();
+      if (!txt || txt.length > MAX_DROPPED_SVG_BYTES) return false;
+      if (!/<svg[\s>]/i.test(txt)) return false;
+      const forbidden = /(<script\b|<foreignobject\b|<iframe\b|<object\b|<embed\b|<applet\b|<meta\b|<!doctype\b|<!entity\b|\bon[a-z]+\s*=|javascript\s*:|vbscript\s*:|@import\b|expression\s*\(|(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|data:|javascript:|file:))/i;
+      return !forbidden.test(txt);
+    }
+
+    function extractDropPayload(dt) {
+      if (!dt) return null;
       try {
         const uriList = dt.getData("text/uri-list") || "";
         if (uriList) {
@@ -11816,64 +12501,353 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
           for (let i = 0; i < lines.length; i++) {
             const line = lines[i].trim();
             if (!line || line.startsWith("#")) continue;
-            return isSafeExternalHttpUrl(line) ? line : "";
+            if (isSafeExternalHttpUrl(line)) {
+              return { kind: "url", url: line, title: "" };
+            }
+            if (isSafeRasterDataImageUrl(line)) {
+              return { kind: "data_image", dataUrl: line, title: L("Image", "Image") };
+            }
+            break;
           }
         }
-        const plain = (dt.getData("text/plain") || "").trim();
-        if (plain && /^https?:\/\/\S+$/i.test(plain) && isSafeExternalHttpUrl(plain)) {
-          return plain;
+      } catch (_) {}
+
+      try {
+        const html = dt.getData("text/html") || "";
+        if (html && html.length <= 262144) {
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          const imgs = doc.querySelectorAll("img[src]");
+          let fallbackImg = null;
+          for (let i = 0; i < imgs.length; i++) {
+            const im = imgs[i];
+            const src = (im.getAttribute("src") || "").trim();
+            const alt = (im.getAttribute("alt") || "").trim();
+            const w = parseInt(im.getAttribute("width") || "0", 10);
+            const h = parseInt(im.getAttribute("height") || "0", 10);
+            const isTinySpacer = (w === 1 && h === 1);
+            let candidate = null;
+            if (isSafeExternalHttpUrl(src)) {
+              candidate = { kind: "url", url: src, title: alt };
+            } else if (isSafeRasterDataImageUrl(src)) {
+              candidate = { kind: "data_image", dataUrl: src, title: alt || L("Image", "Image") };
+            }
+            if (candidate) {
+              if (!isTinySpacer) return candidate;
+              if (!fallbackImg) fallbackImg = candidate;
+            }
+          }
+          if (fallbackImg) return fallbackImg;
+
+          const links = doc.querySelectorAll("a[href]");
+          for (let i = 0; i < links.length; i++) {
+            const href = (links[i].getAttribute("href") || "").trim();
+            if (isSafeExternalHttpUrl(href)) {
+              return { kind: "url", url: href, title: (links[i].textContent || "").trim() };
+            }
+          }
         }
       } catch (_) {}
-      return "";
+
+      try {
+        if (dt.files && dt.files.length > 0) {
+          const accepted = [];
+          for (let i = 0; i < dt.files.length && accepted.length < MAX_DROPPED_FILES; i++) {
+            const f = dt.files[i];
+            if (!f || f.size <= 0 || f.size > MAX_DROPPED_FILE_BYTES) continue;
+            const byExt = ALLOWED_IMAGE_EXT_RE.test(f.name || "");
+            const byMime = typeof f.type === "string" && /^image\/(png|jpeg|jpg|webp|gif|bmp|x-icon|vnd\.microsoft\.icon|avif|svg\+xml)$/i.test(f.type);
+            if (byExt || byMime) {
+              accepted.push(f);
+            }
+          }
+          if (accepted.length > 0) {
+            return { kind: "local_files", files: accepted };
+          }
+        }
+      } catch (_) {}
+
+      try {
+        const plain = (dt.getData("text/plain") || "").trim();
+        if (plain && /^https?:\/\/\S+$/i.test(plain) && isSafeExternalHttpUrl(plain)) {
+          return { kind: "url", url: plain, title: "" };
+        }
+        if (isSafeRasterDataImageUrl(plain)) {
+          return { kind: "data_image", dataUrl: plain, title: L("Image", "Image") };
+        }
+      } catch (_) {}
+
+      return null;
+    }
+
+    function computeStripInsertIndex(clientX) {
+      const strip = document.getElementById("tabs-strip");
+      if (!strip) return tabs.length;
+      const pills = Array.from(strip.querySelectorAll(".tab-pill[data-tab-id]"));
+      for (let i = 0; i < pills.length; i++) {
+        const rect = pills[i].getBoundingClientRect();
+        if (clientX < rect.left + rect.width * 0.5) {
+          const tid = Number(pills[i].dataset.tabId);
+          const idx = tabs.findIndex(t => t.id === tid);
+          return idx >= 0 ? idx : i;
+        }
+      }
+      return tabs.length;
+    }
+
+    function resolveDropZone(target, clientX) {
+      const el = (target && target.nodeType === 1) ? target : (target && target.parentElement ? target.parentElement : null);
+      if (!el || !el.closest) {
+        return { mode: "new_tab", insertIndex: tabs.length, highlightEl: null, highlightClass: "" };
+      }
+
+      const omniWrap = el.closest(".safari-omnibar") || (el.id === "omnibar-input" ? el.closest(".safari-omnibar") : null);
+      if (omniWrap) {
+        return { mode: "active_tab", highlightEl: omniWrap, highlightClass: "omnibar-drop-target", isOmni: true };
+      }
+
+      const hPill = el.closest(".tab-pill[data-tab-id]");
+      if (hPill) {
+        const tid = Number(hPill.dataset.tabId);
+        const idx = tabs.findIndex(t => t.id === tid);
+        const rect = hPill.getBoundingClientRect();
+        const rel = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+        if (idx >= 0 && rel < 0.15) {
+          return { mode: "new_tab", insertIndex: idx, highlightEl: hPill, highlightClass: "drop-before" };
+        }
+        if (idx >= 0 && rel > 0.85) {
+          return { mode: "new_tab", insertIndex: idx + 1, highlightEl: hPill, highlightClass: "drop-after" };
+        }
+        if (tid > 0) {
+          return { mode: "specific_tab", tabId: tid, highlightEl: hPill, highlightClass: "tab-drop-target" };
+        }
+      }
+
+      const vRow = el.closest(".v3-vtab-row[data-tab-id]");
+      if (vRow) {
+        const tid = Number(vRow.dataset.tabId);
+        if (tid > 0) {
+          return { mode: "specific_tab", tabId: tid, highlightEl: vRow, highlightClass: "tab-drop-target" };
+        }
+      }
+
+      const newTabBtn = el.closest("#btn-new-tab");
+      if (newTabBtn) {
+        return { mode: "new_tab", insertIndex: tabs.length, highlightEl: newTabBtn, highlightClass: "strip-drop-target" };
+      }
+
+      const strip = el.closest("#tabs-strip");
+      if (strip) {
+        return {
+          mode: "new_tab",
+          insertIndex: computeStripInsertIndex(clientX),
+          highlightEl: strip,
+          highlightClass: "strip-drop-target"
+        };
+      }
+
+      const vRail = el.closest("#v3-vertical-rail");
+      if (vRail) {
+        return { mode: "new_tab", insertIndex: tabs.length, highlightEl: vRail, highlightClass: "strip-drop-target" };
+      }
+
+      const topBar = el.closest("#tab-strip-row, .tabs-bar-wrap");
+      if (topBar) {
+        return {
+          mode: "new_tab",
+          insertIndex: computeStripInsertIndex(clientX),
+          highlightEl: document.getElementById("tabs-strip"),
+          highlightClass: "strip-drop-target"
+        };
+      }
+
+      const imgStage = el.closest("#image-viewer-stage");
+      if (imgStage && imgStage.classList.contains("open")) {
+        return { mode: "active_tab", highlightEl: imgStage, highlightClass: "imgv-drop-target" };
+      }
+
+      const ntp = el.closest("#ntp-view");
+      if (ntp) {
+        const cur = getActiveTab();
+        const useActive = !!(cur && !cur.url);
+        return {
+          mode: useActive ? "active_tab" : "new_tab",
+          insertIndex: tabs.length,
+          highlightEl: ntp,
+          highlightClass: "ntp-drop-target"
+        };
+      }
+
+      return { mode: "new_tab", insertIndex: tabs.length, highlightEl: null, highlightClass: "" };
+    }
+
+    async function handleDroppedLocalFiles(files, zone) {
+      let opened = 0;
+      let rejected = 0;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        try {
+          const buf = await file.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          let detectedMime = detectClientImageMagicMime(u8);
+          if (!detectedMime && /\.svg$/i.test(file.name || "") && u8.length <= MAX_DROPPED_SVG_BYTES) {
+            const text = new TextDecoder("utf-8", { fatal: false }).decode(u8);
+            if (isClientSafeSvgText(text)) {
+              detectedMime = "image/svg+xml";
+            }
+          }
+          if (!detectedMime) {
+            rejected++;
+            continue;
+          }
+          const blob = new Blob([buf], { type: detectedMime });
+          const objectUrl = URL.createObjectURL(blob);
+          const rec = {
+            src: objectUrl,
+            isObjectUrl: true,
+            serverMediaId: "",
+            name: file.name || L("Image", "Image"),
+            mime: detectedMime,
+            size: u8.length
+          };
+          if (opened === 0 && zone.mode === "specific_tab" && zone.tabId) {
+            openLocalImageInTab(zone.tabId, rec, { mode: "specific_tab" });
+          } else if (opened === 0 && zone.mode === "active_tab") {
+            const cur = getActiveTab();
+            openLocalImageInTab(cur ? cur.id : null, rec, { mode: "active_tab" });
+          } else {
+            const idx = (typeof zone.insertIndex === "number") ? zone.insertIndex + opened : undefined;
+            openLocalImageInTab(null, rec, { mode: "new_tab", insertIndex: idx });
+          }
+          opened++;
+        } catch (_) {
+          rejected++;
+        }
+      }
+      if (rejected > 0 && opened === 0) {
+        showToast(L(
+          "Dropped file is not a valid or safe image",
+          "Le fichier déposé n'est pas une image valide ou sûre"
+        ), null, 4000);
+      }
+    }
+
+    function dispatchDropUrl(url, title, zone) {
+      if (zone.mode === "specific_tab" && zone.tabId) {
+        openUrlInTab(zone.tabId, url, title || "");
+      } else if (zone.mode === "active_tab") {
+        const omni = document.getElementById("omnibar-input");
+        if (zone.isOmni && omni) omni.value = url;
+        openUrlInActiveTab(url, title || "");
+      } else {
+        createNewTab(url, title || "", {
+          insertIndex: typeof zone.insertIndex === "number" ? zone.insertIndex : undefined
+        });
+      }
+    }
+
+    function dispatchDropDataImage(dataUrl, title, zone) {
+      const mimeMatch = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(dataUrl);
+      const rec = {
+        src: dataUrl,
+        isObjectUrl: false,
+        serverMediaId: "",
+        name: title || L("Image", "Image"),
+        mime: mimeMatch ? mimeMatch[1].toLowerCase() : "image/png",
+        size: Math.floor((dataUrl.length * 3) / 4)
+      };
+      if (zone.mode === "specific_tab" && zone.tabId) {
+        openLocalImageInTab(zone.tabId, rec, { mode: "specific_tab" });
+      } else if (zone.mode === "active_tab") {
+        const cur = getActiveTab();
+        openLocalImageInTab(cur ? cur.id : null, rec, { mode: "active_tab" });
+      } else {
+        openLocalImageInTab(null, rec, {
+          mode: "new_tab",
+          insertIndex: typeof zone.insertIndex === "number" ? zone.insertIndex : undefined
+        });
+      }
     }
 
     window.addEventListener("dragover", (e) => {
       const target = e.target;
-      if (isFileInputTarget(target)) return;
+      if (isFileInputTarget(target)) {
+        clearDropHighlight();
+        return;
+      }
       const dt = e.dataTransfer;
       const types = dt && dt.types ? Array.from(dt.types) : [];
       const hasFiles = types.includes("Files");
-      const hasTextOrUri = types.includes("text/uri-list") || types.includes("text/plain");
-      if (isEditableDropTarget(target) && !(hasFiles && !hasTextOrUri)) {
+      const hasHtml = types.includes("text/html");
+      const hasUri = types.includes("text/uri-list");
+      const hasPlain = types.includes("text/plain");
+      const isOmniTarget = !!(target && target.closest && target.closest("#omnibar-input, .safari-omnibar"));
+      const isOtherEditable = isEditableDropTarget(target) && !isOmniTarget;
+
+      if (isOtherEditable && !hasFiles && !hasUri) {
+        clearDropHighlight();
         return;
       }
       e.preventDefault();
+      const zone = resolveDropZone(target, e.clientX);
+      const canAccept = hasFiles || hasUri || hasHtml || hasPlain;
       if (dt) {
         try {
-          dt.dropEffect = (hasFiles && !hasTextOrUri) ? "none" : (hasTextOrUri ? "link" : "none");
+          dt.dropEffect = hasFiles ? "copy" : (canAccept ? "link" : "none");
         } catch (_) {}
+      }
+      if (canAccept && zone.highlightEl && zone.highlightClass) {
+        setDropHighlight(zone.highlightEl, zone.highlightClass);
+      } else {
+        clearDropHighlight();
       }
     }, true);
 
+    window.addEventListener("dragleave", (e) => {
+      if (!e.relatedTarget) {
+        clearDropHighlight();
+      }
+    }, true);
+    window.addEventListener("dragend", clearDropHighlight, true);
+    window.addEventListener("blur", clearDropHighlight);
+
     window.addEventListener("drop", (e) => {
+      clearDropHighlight();
       const target = e.target;
       if (isFileInputTarget(target)) return;
       const dt = e.dataTransfer;
-      const droppedUrl = extractDroppedHttpUrl(dt);
-      const isOmni = !!(target && target.closest && target.closest("#omnibar-input"));
-      const hasFiles = !!(dt && dt.files && dt.files.length > 0);
+      const payload = extractDropPayload(dt);
+      const isOmniTarget = !!(target && target.closest && target.closest("#omnibar-input, .safari-omnibar"));
+      const isNtpInput = !!(target && target.closest && target.closest("#ntp-search-input"));
+      const hasRawFiles = !!(dt && dt.files && dt.files.length > 0);
 
-      if (isEditableDropTarget(target)) {
-        if (isOmni && droppedUrl) {
-          e.preventDefault();
-          e.stopPropagation();
-          const omniEl = target.closest("#omnibar-input");
-          if (omniEl) omniEl.value = droppedUrl;
-          navigateInput(droppedUrl);
-          return;
-        }
-        if (hasFiles && !droppedUrl) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
+      // Preserve normal plain-text drops in editable inputs (omnibar / NTP search / settings fields)
+      if (isEditableDropTarget(target) && !payload && !hasRawFiles) {
         return;
       }
 
       e.preventDefault();
       e.stopPropagation();
-      if (droppedUrl) {
-        createNewTab(droppedUrl);
+
+      if (!payload) {
+        if (hasRawFiles) {
+          showToast(L(
+            "Only image files can be dropped here",
+            "Seuls les fichiers image peuvent être déposés ici"
+          ), null, 3400);
+        }
+        return;
+      }
+
+      const zone = isNtpInput
+        ? { mode: (getActiveTab() && !getActiveTab().url) ? "active_tab" : "new_tab", insertIndex: tabs.length }
+        : (isOmniTarget ? { mode: "active_tab", isOmni: true } : resolveDropZone(target, e.clientX));
+
+      if (payload.kind === "url") {
+        dispatchDropUrl(payload.url, payload.title, zone);
+      } else if (payload.kind === "data_image") {
+        dispatchDropDataImage(payload.dataUrl, payload.title, zone);
+      } else if (payload.kind === "local_files") {
+        handleDroppedLocalFiles(payload.files, zone);
       }
     }, true);
   })();

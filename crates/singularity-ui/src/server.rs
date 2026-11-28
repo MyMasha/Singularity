@@ -61,6 +61,74 @@ const MAX_HTTP_REQUEST_READ_DURATION: Duration = Duration::from_secs(5);
 const MAX_WINDOW_SESSIONS: usize = 64;
 const MAX_PROXY_REDIRECTS: usize = 5;
 const MAX_PROXY_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_LOCAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_LOCAL_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_MEDIA_ENTRIES: usize = 16;
+const MAX_LOCAL_MEDIA_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+struct LocalMediaEntry {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    #[allow(dead_code)]
+    name: String,
+}
+
+/// Bounded in-memory LRU store for OS-verified local/data images served over `GET /api/local_media`.
+/// Never touches disk and never exposes `file://` URLs to Chromium renderers.
+#[derive(Default)]
+struct LocalMediaStore {
+    entries: VecDeque<(String, LocalMediaEntry)>,
+    total_bytes: usize,
+}
+
+impl LocalMediaStore {
+    fn insert(&mut self, bytes: Vec<u8>, mime: &'static str, name: String) -> Option<String> {
+        let len = bytes.len();
+        if len == 0 || len > MAX_LOCAL_IMAGE_BYTES {
+            return None;
+        }
+        while self.entries.len() >= MAX_LOCAL_MEDIA_ENTRIES
+            || self.total_bytes.saturating_add(len) > MAX_LOCAL_MEDIA_TOTAL_BYTES
+        {
+            let Some((_, evicted)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+        let mut raw = [0u8; 16];
+        OsRng.fill_bytes(&mut raw);
+        let id = hex::encode(raw);
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries
+            .push_back((id.clone(), LocalMediaEntry { bytes, mime, name }));
+        Some(id)
+    }
+
+    fn get(&mut self, id: &str) -> Option<(Vec<u8>, &'static str)> {
+        let pos = self.entries.iter().position(|(k, _)| k == id)?;
+        let (k, entry) = self.entries.remove(pos)?;
+        let out = (entry.bytes.clone(), entry.mime);
+        self.entries.push_back((k, entry));
+        Some(out)
+    }
+
+    #[allow(dead_code)]
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(pos) = self.entries.iter().position(|(k, _)| k == id) else {
+            return false;
+        };
+        if let Some((_, removed)) = self.entries.remove(pos) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_valid_local_media_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -156,6 +224,7 @@ pub(crate) struct ServerConfig {
     pub(crate) vault_op_lock: Arc<Mutex<()>>,
     vault_session_cache: Arc<Mutex<Option<VaultSessionCache>>>,
     vault_rate_limiter: Arc<Mutex<VaultUnlockRateLimiter>>,
+    local_media_store: Arc<Mutex<LocalMediaStore>>,
 }
 
 impl ServerConfig {
@@ -190,6 +259,7 @@ impl ServerConfig {
             vault_op_lock: Arc::new(Mutex::new(())),
             vault_session_cache: Arc::new(Mutex::new(None)),
             vault_rate_limiter: Arc::new(Mutex::new(VaultUnlockRateLimiter::default())),
+            local_media_store: Arc::new(Mutex::new(LocalMediaStore::default())),
         }
     }
 
@@ -826,6 +896,9 @@ fn run_windows_frameless_browser(
             right_sidebar_px: u32,
             #[serde(default)]
             bottom_bar_px: u32,
+        },
+        ReleaseLocalMedia {
+            id: String,
         },
     }
 
@@ -5725,6 +5798,63 @@ fn run_windows_frameless_browser(
                             emit_ui_sync(&st.ui_browser, &payload);
                         }
                     }
+                    CefCallbackEvent::OpenDroppedLocalImage { tab_id, path } => {
+                        if let Some(st) = windows.get(&wid) {
+                            match ingest_dropped_local_image(&path, &cfg_clone.local_media_store) {
+                                Ok((id, name, mime, size)) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "open_local_image": {
+                                                "id": id,
+                                                "name": name,
+                                                "mime": mime,
+                                                "size": size,
+                                                "target_tab_id": tab_id
+                                            }
+                                        }),
+                                    );
+                                }
+                                Err(reason) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "open_local_image_error": reason
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    CefCallbackEvent::OpenDroppedDataImage { tab_id, data_url } => {
+                        if let Some(st) = windows.get(&wid) {
+                            match ingest_dropped_data_image(&data_url, &cfg_clone.local_media_store)
+                            {
+                                Ok((id, name, mime, size)) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "open_local_image": {
+                                                "id": id,
+                                                "name": name,
+                                                "mime": mime,
+                                                "size": size,
+                                                "target_tab_id": tab_id
+                                            }
+                                        }),
+                                    );
+                                }
+                                Err(reason) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "open_local_image_error": reason
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     CefCallbackEvent::DownloadStarted { filename, path, .. } => {
                         if let Some(st) = windows.get(&wid) {
                             emit_ui_sync(
@@ -7623,6 +7753,13 @@ fn run_windows_frameless_browser(
                                     st.sync_layout();
                                 }
                             }
+                            UiIpcCmd::ReleaseLocalMedia { id } => {
+                                if is_valid_local_media_id(&id) {
+                                    if let Ok(mut store) = cfg_clone.local_media_store.lock() {
+                                        store.remove(&id);
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -8683,7 +8820,7 @@ fn dispatch_http_request(
             OsRng.fill_bytes(&mut csp_nonce_raw);
             let csp_nonce = hex::encode(csp_nonce_raw);
             let csp_header = format!(
-                "default-src 'self'; script-src 'self' 'nonce-{}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';",
+                "default-src 'self'; script-src 'self' 'nonce-{}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';",
                 csp_nonce
             );
             let session_cookie_hdr = format!(
@@ -8740,6 +8877,31 @@ fn dispatch_http_request(
                     );
             }
             return HttpResponse::text("404 Not Found", "Extension icon not found");
+        }
+        "/api/local_media" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            let q = parse_query_params(&req.query);
+            let media_id = q.get("id").map(String::as_str).unwrap_or("");
+            if !is_valid_local_media_id(media_id) {
+                return HttpResponse::text("400 Bad Request", "Invalid local media ID");
+            }
+            let entry = cfg
+                .local_media_store
+                .lock()
+                .ok()
+                .and_then(|mut store| store.get(media_id));
+            if let Some((bytes, mime)) = entry {
+                return HttpResponse::new("200 OK", mime, bytes)
+                    .with_header("Cache-Control", "private, no-store")
+                    .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                    .with_header("X-Content-Type-Options", "nosniff");
+            }
+            return HttpResponse::text("404 Not Found", "Local media not found");
         }
         "/api/web_proxy" => {
             if req.method != "GET" {
@@ -11934,7 +12096,185 @@ fn detect_image_magic_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    if bytes.len() >= 14 && bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis")
+    {
+        return Some("image/avif");
+    }
     None
+}
+
+/// Validates dropped local image bytes via magic bytes (PNG/JPEG/WEBP/GIF/ICO/BMP/AVIF)
+/// or active-content-free SVG inspection (`is_safe_svg`). Rejects spoofed HTML/PE/ZIP files.
+#[allow(dead_code)]
+fn validate_local_image_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    if let Some(mime) = detect_image_magic_mime(bytes) {
+        return Some(mime);
+    }
+    if bytes.len() <= MAX_LOCAL_SVG_BYTES {
+        if let Ok(txt) = std::str::from_utf8(bytes) {
+            if is_safe_svg(txt) {
+                return Some("image/svg+xml");
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn is_allowed_local_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" | "svg"
+            )
+        })
+}
+
+/// Safely reads and validates an OS-dropped local image file into the bounded in-memory
+/// `LocalMediaStore`. Rejects UNC shares, relative/`..` traversal, Windows reserved device names,
+/// symlinks/reparse points, oversized files, and non-image or unsafe SVG payloads.
+#[allow(dead_code)]
+fn ingest_dropped_local_image(
+    path: &Path,
+    store: &Arc<Mutex<LocalMediaStore>>,
+) -> Result<(String, String, &'static str, usize), String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || !path.is_absolute()
+    {
+        return Err("Invalid local image path".to_string());
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Path traversal is not permitted".to_string());
+            }
+            std::path::Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Only local drive paths are supported".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "Missing image filename".to_string())?
+        .to_string();
+    if is_windows_reserved_device_name(&filename) || !is_allowed_local_image_extension(path) {
+        return Err("Unsupported image file type".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| "Unable to read dropped image metadata".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("Symbolic links are not permitted".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("Reparse points are not permitted".to_string());
+        }
+    }
+    if !meta.is_file() {
+        return Err("Dropped item is not a regular file".to_string());
+    }
+    if meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return Err("Image file is empty or exceeds the 50 MB limit".to_string());
+    }
+    let file =
+        std::fs::File::open(path).map_err(|_| "Unable to open dropped image file".to_string())?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take((MAX_LOCAL_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Failed to read dropped image file".to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("Image file exceeds the 50 MB limit".to_string());
+    }
+    let mime = validate_local_image_bytes(&bytes)
+        .ok_or_else(|| "File content is not a valid or safe image".to_string())?;
+    let size = bytes.len();
+    let id = store
+        .lock()
+        .map_err(|_| "Media store unavailable".to_string())?
+        .insert(bytes, mime, filename.clone())
+        .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
+    Ok((id, filename, mime, size))
+}
+
+/// Decodes and validates a raster `data:image/...;base64,...` payload dropped onto a web tab
+/// (strictly rejects SVG data URLs and spoofed non-image bytes).
+#[allow(dead_code)]
+fn ingest_dropped_data_image(
+    data_url: &str,
+    store: &Arc<Mutex<LocalMediaStore>>,
+) -> Result<(String, String, &'static str, usize), String> {
+    let trimmed = data_url.trim();
+    if trimmed.len() < 22 || !trimmed[..11].eq_ignore_ascii_case("data:image/") {
+        return Err("Unsupported data URL".to_string());
+    }
+    let Some((header, b64_raw)) = trimmed.split_once(',') else {
+        return Err("Malformed data URL".to_string());
+    };
+    let header_lower = header.to_ascii_lowercase();
+    if !header_lower.ends_with(";base64") || header_lower.contains("svg") {
+        return Err("Only base64 raster images are allowed".to_string());
+    }
+    let clean_b64: String = b64_raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| b as char)
+        .collect();
+    // Upper bound on base64 length for 50 MB raw image
+    if clean_b64.is_empty() || clean_b64.len() > ((MAX_LOCAL_IMAGE_BYTES / 3 + 2) * 4) {
+        return Err("Image data exceeds the 50 MB limit".to_string());
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean_b64.as_bytes())
+        .map_err(|_| "Invalid base64 image payload".to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("Image data exceeds the 50 MB limit".to_string());
+    }
+    // Raster magic-bytes ONLY for web data URLs (never SVG)
+    let mime = detect_image_magic_mime(&bytes)
+        .ok_or_else(|| "Dropped data URL is not a valid raster image".to_string())?;
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/avif" => "avif",
+        "image/x-icon" => "ico",
+        _ => "img",
+    };
+    let name = format!("image.{ext}");
+    let size = bytes.len();
+    let id = store
+        .lock()
+        .map_err(|_| "Media store unavailable".to_string())?
+        .insert(bytes, mime, name.clone())
+        .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
+    Ok((id, name, mime, size))
 }
 
 fn decode_html_entities_for_scan(input: &str) -> String {
@@ -12761,6 +13101,10 @@ fn write_http_response(
         .extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let has_nosniff = resp
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options"));
     let conn_hdr = if keep_alive {
         "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=64\r\n"
     } else {
@@ -12778,7 +13122,10 @@ fn write_http_response(
     if !has_cache_ctrl {
         header.push_str("Cache-Control: no-store\r\n");
     }
-    header.push_str("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
+    if !has_nosniff {
+        header.push_str("X-Content-Type-Options: nosniff\r\n");
+    }
+    header.push_str("Referrer-Policy: no-referrer\r\n");
     header.push_str(conn_hdr);
     for (k, v) in &resp.extra_headers {
         header.push_str(k);
@@ -13682,6 +14029,158 @@ mod tests {
             .unwrap()
             .iter()
             .all(|b| b["url"] != "https://example.org/unified"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_local_media_magic_bytes_svg_lru_ingest_and_http_route() {
+        // 1. Magic byte detection (PNG, JPEG, WEBP, GIF, ICO, BMP, AVIF) & spoofing rejection
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+        let jpg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF".to_vec();
+        let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 ".to_vec();
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00".to_vec();
+        let ico_bytes = b"\x00\x00\x01\x00\x01\x00\x10\x10".to_vec();
+        let bmp_bytes = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
+        let avif_bytes = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00".to_vec();
+
+        assert_eq!(detect_image_magic_mime(&png_bytes), Some("image/png"));
+        assert_eq!(detect_image_magic_mime(&jpg_bytes), Some("image/jpeg"));
+        assert_eq!(detect_image_magic_mime(&webp_bytes), Some("image/webp"));
+        assert_eq!(detect_image_magic_mime(&gif_bytes), Some("image/gif"));
+        assert_eq!(detect_image_magic_mime(&ico_bytes), Some("image/x-icon"));
+        assert_eq!(detect_image_magic_mime(&bmp_bytes), Some("image/bmp"));
+        assert_eq!(detect_image_magic_mime(&avif_bytes), Some("image/avif"));
+        assert_eq!(detect_image_magic_mime(b"<html><body>xss</body></html>"), None);
+        assert_eq!(detect_image_magic_mime(b"MZ\x90\x00\x03\x00\x00\x00"), None);
+        assert_eq!(detect_image_magic_mime(b"PK\x03\x04\x14\x00\x00\x00"), None);
+
+        // 2. Safe SVG vs unsafe SVG (<script>, on*, <foreignObject>)
+        let safe_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#f0b254"/></svg>"##;
+        assert_eq!(validate_local_image_bytes(safe_svg), Some("image/svg+xml"));
+        assert_eq!(
+            validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
+            None
+        );
+        assert_eq!(
+            validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>"#),
+            None
+        );
+        assert_eq!(
+            validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body xmlns="http://www.w3.org/1999/xhtml">x</body></foreignObject></svg>"#),
+            None
+        );
+
+        // 3. Bounded LRU eviction in LocalMediaStore
+        let mut lru = LocalMediaStore::default();
+        let mut ids = Vec::new();
+        for i in 0..(MAX_LOCAL_MEDIA_ENTRIES + 2) {
+            let id = lru
+                .insert(png_bytes.clone(), "image/png", format!("img_{i}.png"))
+                .expect("insert");
+            ids.push(id);
+        }
+        assert_eq!(lru.entries.len(), MAX_LOCAL_MEDIA_ENTRIES);
+        assert!(lru.get(&ids[0]).is_none(), "oldest entry must be evicted");
+        assert!(lru.get(&ids[1]).is_none(), "second oldest must be evicted");
+        assert!(lru.get(ids.last().unwrap()).is_some(), "newest entry present");
+        assert!(lru.remove(ids.last().unwrap()));
+        assert!(lru.get(ids.last().unwrap()).is_none());
+
+        // 4. Local file ingestion: valid image, spoofed .png, traversal/UNC rejected
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let tmp_dir = std::env::temp_dir().join(format!("singularity-media-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let valid_png_path = tmp_dir.join("sample.png");
+        let spoofed_png_path = tmp_dir.join("spoof.png");
+        std::fs::write(&valid_png_path, &png_bytes).expect("write png");
+        std::fs::write(&spoofed_png_path, b"<html>not a png</html>").expect("write spoof");
+
+        let cfg = ServerConfig::new(54339);
+        let (stored_id, stored_name, stored_mime, stored_size) =
+            ingest_dropped_local_image(&valid_png_path, &cfg.local_media_store)
+                .expect("valid png ingest");
+        assert!(is_valid_local_media_id(&stored_id));
+        assert_eq!(stored_name, "sample.png");
+        assert_eq!(stored_mime, "image/png");
+        assert_eq!(stored_size, png_bytes.len());
+
+        assert!(ingest_dropped_local_image(&spoofed_png_path, &cfg.local_media_store).is_err());
+        assert!(ingest_dropped_local_image(Path::new(r"\\evil\share\a.png"), &cfg.local_media_store).is_err());
+        assert!(ingest_dropped_local_image(Path::new("relative.png"), &cfg.local_media_store).is_err());
+
+        // 5. Data-URL ingestion (allows raster base64, rejects SVG data URL)
+        use base64::Engine as _;
+        let data_png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let (data_id, _, data_mime, _) =
+            ingest_dropped_data_image(&data_png, &cfg.local_media_store).expect("data png");
+        assert!(is_valid_local_media_id(&data_id));
+        assert_eq!(data_mime, "image/png");
+        let data_svg = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(safe_svg)
+        );
+        assert!(ingest_dropped_data_image(&data_svg, &cfg.local_media_store).is_err());
+
+        // 6. Hardened HTTP route `GET /api/local_media`
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(tmp_dir.join("profile")).expect("shell"),
+        ));
+        let host = "127.0.0.1:54339";
+        let q = format!("id={stored_id}");
+
+        // 405 on POST
+        let post_req = make_req("POST", "/api/local_media", &q, host, Some(&cfg.ipc_token), None, "");
+        assert_eq!(dispatch_http_request(&post_req, &cfg, &shell).status, "405 Method Not Allowed");
+
+        // 401 unauthenticated
+        let unauth_req = make_req("GET", "/api/local_media", &q, host, None, None, "");
+        assert_eq!(dispatch_http_request(&unauth_req, &cfg, &shell).status, "401 Unauthorized");
+
+        // 403 bad Host
+        let bad_host = make_req("GET", "/api/local_media", &q, "evil.example:54339", Some(&cfg.ipc_token), None, "");
+        assert_eq!(dispatch_http_request(&bad_host, &cfg, &shell).status, "403 Forbidden");
+
+        // 403 cross-site Sec-Fetch-Site
+        let mut cross_site = make_req("GET", "/api/local_media", &q, host, Some(&cfg.ipc_token), None, "");
+        cross_site.headers.insert("sec-fetch-site".to_string(), "cross-site".to_string());
+        assert_eq!(dispatch_http_request(&cross_site, &cfg, &shell).status, "403 Forbidden");
+
+        // 400 malformed ID
+        let bad_id = make_req("GET", "/api/local_media", "id=../etc/passwd", host, Some(&cfg.ipc_token), None, "");
+        assert_eq!(dispatch_http_request(&bad_id, &cfg, &shell).status, "400 Bad Request");
+
+        // 404 unknown valid-format ID
+        let missing = make_req("GET", "/api/local_media", "id=00000000000000000000000000000000", host, Some(&cfg.ipc_token), None, "");
+        assert_eq!(dispatch_http_request(&missing, &cfg, &shell).status, "404 Not Found");
+
+        // 200 OK with HttpOnly `singularity_sid` session cookie + strict sandbox headers
+        let mut cookie_req = make_req("GET", "/api/local_media", &q, host, None, None, "");
+        cookie_req.headers.insert(
+            "cookie".to_string(),
+            format!("singularity_sid={}", cfg.session_cookie),
+        );
+        let ok_resp = dispatch_http_request(&cookie_req, &cfg, &shell);
+        assert_eq!(ok_resp.status, "200 OK");
+        assert_eq!(ok_resp.content_type, "image/png");
+        assert_eq!(ok_resp.body.as_slice(), png_bytes.as_slice());
+        let find_hdr = |name: &str| -> Option<&str> {
+            ok_resp
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            find_hdr("content-security-policy"),
+            Some("default-src 'none'; sandbox")
+        );
+        assert_eq!(find_hdr("x-content-type-options"), Some("nosniff"));
+        assert_eq!(find_hdr("cache-control"), Some("private, no-store"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

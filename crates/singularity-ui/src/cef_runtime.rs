@@ -168,6 +168,14 @@ pub enum CefCallbackEvent {
         background: bool,
         from_ui: bool,
     },
+    OpenDroppedLocalImage {
+        tab_id: u64,
+        path: PathBuf,
+    },
+    OpenDroppedDataImage {
+        tab_id: u64,
+        data_url: String,
+    },
     DownloadStarted {
         download_id: u32,
         filename: String,
@@ -282,6 +290,217 @@ pub(crate) fn classify_ui_browser_navigation(url: &str, bind_port: u16) -> UiBro
         }
     }
     UiBrowserNavigationAction::BlockSilent
+}
+
+const MAX_DROPPED_DATA_IMAGE_URL_LEN: usize = 32 * 1024 * 1024;
+const DRAG_DROP_CORRELATION_TTL_SECS: u64 = 60;
+
+/// Extracts up to `max_items` UTF-8 strings from a borrowed `CefStringList` without leaking
+/// UTF-16 buffers allocated by `cef_string_list_value`.
+fn extract_cef_string_list(list: &mut CefStringList, max_items: usize) -> Vec<String> {
+    let raw_ptr: *mut sys::_cef_string_list_t = list.into();
+    if raw_ptr.is_null() {
+        return Vec::new();
+    }
+    let count = unsafe { sys::cef_string_list_size(raw_ptr) }.min(max_items);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut val: sys::cef_string_t = unsafe { std::mem::zeroed() };
+        if unsafe { sys::cef_string_list_value(raw_ptr, i, &mut val) } > 0 {
+            let s = CefString::from(std::ptr::from_ref(&val)).to_string();
+            unsafe {
+                sys::cef_string_utf16_clear(&mut val);
+            }
+            if !s.is_empty() {
+                out.push(s);
+            }
+        } else {
+            unsafe {
+                sys::cef_string_utf16_clear(&mut val);
+            }
+        }
+    }
+    out
+}
+
+/// Strict allowlist of local image extensions permitted for drag-and-drop into the OLED viewer.
+pub(crate) fn is_allowed_local_image_ext(path_or_name: &str) -> bool {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" | "svg"
+    )
+}
+
+/// Validates a safe raster `data:image/...;base64,...` URL dragged from a web page (rejects SVG).
+pub(crate) fn is_safe_raster_data_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DROPPED_DATA_IMAGE_URL_LEN
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return false;
+    }
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "data:image/") else {
+        return false;
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    if payload.is_empty() {
+        return false;
+    }
+    let meta_lower = meta.to_ascii_lowercase();
+    let Some(subtype) = meta_lower.strip_suffix(";base64") else {
+        return false;
+    };
+    matches!(
+        subtype,
+        "png" | "jpeg" | "jpg" | "webp" | "gif" | "bmp" | "avif" | "x-icon" | "vnd.microsoft.icon"
+    )
+}
+
+/// Decodes a Chromium `file:///X:/...` URL into a normalized Windows local `PathBuf`.
+/// Strictly rejects UNC paths (`file://server/...`), `..` traversal, NUL/control bytes,
+/// query/fragment suffixes, and NTFS alternate data streams (`:`).
+pub(crate) fn decode_local_file_url_to_path(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return None;
+    }
+    let rest = strip_prefix_ignore_ascii_case(trimmed, "file:///")?;
+    // Reject `file:////server/...` (UNC share) or raw query/fragment markers
+    if rest.starts_with('/') || rest.starts_with('\\') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let raw_bytes = rest.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(raw_bytes.len());
+    let mut i = 0usize;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len() {
+                return None;
+            }
+            let hi = (raw_bytes[i + 1] as char).to_digit(16)?;
+            let lo = (raw_bytes[i + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte < 0x20 || byte == 0x7F {
+                return None;
+            }
+            decoded_bytes.push(byte);
+            i += 3;
+        } else {
+            decoded_bytes.push(raw_bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded_bytes).ok()?;
+    let bytes = decoded.as_bytes();
+    // Require explicit Windows drive root: `X:/...` or `X:\...`
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+    {
+        return None;
+    }
+    let after_drive = &decoded[2..];
+    if after_drive.contains(':')
+        || after_drive
+            .bytes()
+            .any(|b| matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
+    {
+        return None;
+    }
+    for seg in after_drive.split(['/', '\\']) {
+        if seg == ".." || seg == "." {
+            return None;
+        }
+    }
+    let normalized = decoded.replace('/', "\\");
+    Some(PathBuf::from(normalized))
+}
+
+fn normalize_windows_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_safe_non_unc_local_image_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+    if !is_allowed_local_image_ext(trimmed) {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let mut saw_disk_prefix = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Prefix(pref) => {
+                if matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    saw_disk_prefix = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_disk_prefix {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+/// Pure policy gate for `SingularityDragHandler::on_drag_enter` on `ui_browser`.
+/// Allows links/fragments (validated by `wireUiBrowserDropGuard` + `classify_ui_browser_navigation`),
+/// allows local image files matching `is_allowed_local_image_ext`, and immediately cancels
+/// dangerous/non-image file drops (`.exe`, `.html`, `.lnk`, `.ps1`, folders, etc.).
+pub(crate) fn should_allow_ui_drag_enter(
+    is_link: bool,
+    is_fragment: bool,
+    is_file: bool,
+    has_image: bool,
+    file_paths: &[String],
+    file_names: &[String],
+    virtual_file_name: &str,
+) -> bool {
+    if is_link || is_fragment {
+        return true;
+    }
+    if is_file {
+        if file_paths.iter().any(|p| is_allowed_local_image_ext(p))
+            || file_names.iter().any(|n| is_allowed_local_image_ext(n))
+            || (!virtual_file_name.is_empty() && is_allowed_local_image_ext(virtual_file_name))
+        {
+            return true;
+        }
+        if file_paths.is_empty() && file_names.is_empty() && virtual_file_name.is_empty() && has_image
+        {
+            return true;
+        }
+        return false;
+    }
+    true
 }
 
 fn parse_http_or_ws_host_port(url: &str, allow_ws: bool) -> Option<(String, u16)> {
@@ -1371,9 +1590,75 @@ struct ClientConfig {
     downloads: Arc<Mutex<HashMap<u32, (String, String)>>>,
     last_user_gesture_ms: Arc<AtomicU64>,
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
+    last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
+    last_drag_data_image: Arc<Mutex<Option<(std::time::Instant, String)>>>,
 }
 
 impl ClientConfig {
+    fn record_drag_files(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut g) = self.last_drag_files.lock() {
+            *g = if paths.is_empty() {
+                None
+            } else {
+                Some((std::time::Instant::now(), paths))
+            };
+        }
+        if let Ok(mut g) = self.last_drag_data_image.lock() {
+            *g = None;
+        }
+    }
+
+    fn record_drag_data_image(&self, data_url: String) {
+        if let Ok(mut g) = self.last_drag_data_image.lock() {
+            *g = Some((std::time::Instant::now(), data_url));
+        }
+        if let Ok(mut g) = self.last_drag_files.lock() {
+            *g = None;
+        }
+    }
+
+    fn clear_drag_cache(&self) {
+        if let Ok(mut g) = self.last_drag_files.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.last_drag_data_image.lock() {
+            *g = None;
+        }
+    }
+
+    fn consume_matching_drag_file(&self, candidate: &Path) -> Option<PathBuf> {
+        let want_key = normalize_windows_path_key(candidate);
+        let mut guard = self.last_drag_files.lock().ok()?;
+        let (ts, paths) = guard.as_mut()?;
+        if ts.elapsed() > std::time::Duration::from_secs(DRAG_DROP_CORRELATION_TTL_SECS) {
+            *guard = None;
+            return None;
+        }
+        let pos = paths
+            .iter()
+            .position(|p| normalize_windows_path_key(p) == want_key)?;
+        let matched = paths.remove(pos);
+        if paths.is_empty() {
+            *guard = None;
+        }
+        Some(matched)
+    }
+
+    fn consume_matching_drag_data_image(&self, candidate: &str) -> Option<String> {
+        let mut guard = self.last_drag_data_image.lock().ok()?;
+        let (ts, saved) = guard.as_ref()?;
+        if ts.elapsed() > std::time::Duration::from_secs(DRAG_DROP_CORRELATION_TTL_SECS) {
+            *guard = None;
+            return None;
+        }
+        if saved == candidate {
+            let (_, matched) = guard.take()?;
+            Some(matched)
+        } else {
+            None
+        }
+    }
+
     fn is_blocked_by_kill_switch(&self, url: &str) -> bool {
         is_url_blocked_by_kill_switch(self.is_ui, url, &self.kill_switch)
     }
@@ -1578,6 +1863,8 @@ wrap_life_span_handler! {
                             downloads: Arc::new(Mutex::new(HashMap::new())),
                             last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
                             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+                            last_drag_files: Arc::new(Mutex::new(None)),
+                            last_drag_data_image: Arc::new(Mutex::new(None)),
                         };
                         *client_slot = Some(SingularityCefClient::new(ext_popup_cfg));
                     }
@@ -1612,6 +1899,8 @@ wrap_life_span_handler! {
                                 0
                             })),
                             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+                            last_drag_files: Arc::new(Mutex::new(None)),
+                            last_drag_data_image: Arc::new(Mutex::new(None)),
                         };
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
@@ -1639,6 +1928,8 @@ wrap_life_span_handler! {
                         downloads: Arc::new(Mutex::new(HashMap::new())),
                         last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
                         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+                        last_drag_files: Arc::new(Mutex::new(None)),
+                        last_drag_data_image: Arc::new(Mutex::new(None)),
                     };
                     *client_slot = Some(SingularityCefClient::new(pip_cfg));
                 }
@@ -2205,13 +2496,48 @@ wrap_request_handler! {
             }
             if let Some(req) = request {
                 let url = cef_str_userfree(req.url());
+                let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(true);
+                // SECURITY: If the user dropped a local PC image onto a web tab and the page did
+                // not consume the drop, Chromium attempts default main-frame `file://` navigation.
+                // We STILL cancel `file://` unconditionally (`return 1`), and ONLY if the exact
+                // path matches a recent OS-level `on_drag_enter` event on this tab do we hand it
+                // off to Rust's hardened local-media bridge (`OpenDroppedLocalImage`).
+                if is_main && is_redirect == 0 && starts_with_ignore_ascii_case(url.trim(), "file:")
+                {
+                    if let Some(decoded) = decode_local_file_url_to_path(&url) {
+                        if is_allowed_local_image_ext(&decoded.to_string_lossy()) {
+                            if let Some(matched_path) = self.cfg.consume_matching_drag_file(&decoded)
+                            {
+                                (self.cfg.sink)(CefCallbackEvent::OpenDroppedLocalImage {
+                                    tab_id: self.cfg.tab_id,
+                                    path: matched_path,
+                                });
+                            }
+                        }
+                    }
+                    return 1;
+                }
+                if is_main
+                    && is_redirect == 0
+                    && starts_with_ignore_ascii_case(url.trim(), "data:image/")
+                    && is_safe_raster_data_image_url(url.trim())
+                {
+                    if let Some(matched_data_url) =
+                        self.cfg.consume_matching_drag_data_image(url.trim())
+                    {
+                        (self.cfg.sink)(CefCallbackEvent::OpenDroppedDataImage {
+                            tab_id: self.cfg.tab_id,
+                            data_url: matched_data_url,
+                        });
+                        return 1;
+                    }
+                }
                 if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
                     return 1; // Cancel navigation to local IPC port or file://
                 }
                 if self.cfg.is_blocked_by_kill_switch(&url) {
                     return 1; // Enforce Mullvad Kill-Switch / Emergency Lockdown on navigations & redirects
                 }
-                let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(true);
                 if is_main && self.cfg.is_blocked_main_frame_by_adblocker(&url) {
                     return 1; // Enforce Singularity Shield MainFrameDocument blocking on in-page navigations
                 }
@@ -2747,15 +3073,66 @@ wrap_drag_handler! {
             drag_data: Option<&mut DragData>,
             _mask: DragOperationsMask,
         ) -> ::std::os::raw::c_int {
+            let Some(data) = drag_data else {
+                return 0;
+            };
+            let is_link = data.is_link() != 0;
+            let is_fragment = data.is_fragment() != 0;
+            let is_file = data.is_file() != 0;
+            let has_image = data.has_image() != 0;
+
             if self.cfg.is_ui {
-                if let Some(data) = drag_data {
-                    // Reject pure local-file drags on `ui_browser` so OS file drops can never
-                    // trigger Chromium file:// navigation on the chrome shell, while still
-                    // letting links/text reach `ui_app.rs`'s capture-phase JS drop handler.
-                    if data.is_file() != 0 && data.is_link() == 0 {
-                        return 1;
-                    }
+                let (paths, names, vname) = if is_file && !is_link && !is_fragment {
+                    let mut path_list = CefStringList::new();
+                    let _ = data.file_paths(Some(&mut path_list));
+                    let paths = extract_cef_string_list(&mut path_list, 16);
+
+                    let mut name_list = CefStringList::new();
+                    let _ = data.file_names(Some(&mut name_list));
+                    let names = extract_cef_string_list(&mut name_list, 16);
+
+                    let vname = cef_str_userfree(data.file_name());
+                    (paths, names, vname)
+                } else {
+                    (Vec::new(), Vec::new(), String::new())
+                };
+                if should_allow_ui_drag_enter(
+                    is_link,
+                    is_fragment,
+                    is_file,
+                    has_image,
+                    &paths,
+                    &names,
+                    &vname,
+                ) {
+                    return 0;
                 }
+                return 1;
+            }
+
+            // Web tabs (`!is_ui`): ALWAYS return 0 so page dropzones (ChatGPT, Discord, Gmail,
+            // GitHub, `<input type="file">`) stay 100% functional. Meanwhile, record OS-verified
+            // dragged local image paths or raster `data:image/` URLs so if the page does NOT
+            // consume the drop and Chromium falls back to a main-frame navigation, `on_before_browse`
+            // can route it safely to the internal OLED image viewer without ever loading `file://`.
+            if is_file {
+                let mut path_list = CefStringList::new();
+                let _ = data.file_paths(Some(&mut path_list));
+                let raw_paths = extract_cef_string_list(&mut path_list, 16);
+                let valid_paths: Vec<PathBuf> = raw_paths
+                    .iter()
+                    .filter_map(|p| is_safe_non_unc_local_image_path(p))
+                    .collect();
+                self.cfg.record_drag_files(valid_paths);
+            } else if is_link || is_fragment {
+                let link = cef_str_userfree(data.link_url());
+                if is_safe_raster_data_image_url(&link) {
+                    self.cfg.record_drag_data_image(link);
+                } else {
+                    self.cfg.clear_drag_cache();
+                }
+            } else {
+                self.cfg.clear_drag_cache();
             }
             0
         }
@@ -2777,7 +3154,7 @@ wrap_client! {
         }
 
         fn drag_handler(&self) -> Option<DragHandler> {
-            if self.cfg.is_ui {
+            if !self.cfg.is_ext_popup {
                 Some(SingularityDragHandler::new(self.cfg.clone()))
             } else {
                 None
@@ -3214,6 +3591,8 @@ pub fn spawn_cef_child_browser(
         downloads: Arc::new(Mutex::new(HashMap::new())),
         last_user_gesture_ms: Arc::new(AtomicU64::new(0)),
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+        last_drag_files: Arc::new(Mutex::new(None)),
+        last_drag_data_image: Arc::new(Mutex::new(None)),
     };
     let mut client = SingularityCefClient::new(cfg);
 
@@ -4578,5 +4957,144 @@ mod tests {
                 blocked
             );
         }
+    }
+
+    #[test]
+    fn test_drag_drop_image_ext_file_url_and_ui_drag_enter_gate() {
+        // 1. Extension allowlist
+        for ok in [
+            r"C:\Users\Alice\photo.png",
+            r"C:\Users\Alice\PHOTO.JPG",
+            "pic.jpeg",
+            "anim.webp",
+            "funny.gif",
+            "scan.bmp",
+            "app.ico",
+            "hdr.avif",
+            "logo.svg",
+        ] {
+            assert!(is_allowed_local_image_ext(ok), "expected allowed: {ok}");
+        }
+        for bad in [
+            r"C:\Users\Alice\evil.html",
+            r"C:\Users\Alice\evil.htm",
+            r"C:\Users\Alice\dropper.exe",
+            r"C:\Users\Alice\shortcut.lnk",
+            r"C:\Users\Alice\script.ps1",
+            r"C:\Users\Alice\run.bat",
+            r"C:\Users\Alice\link.url",
+            r"C:\Users\Alice\doc.pdf",
+            r"C:\Users\Alice\folder",
+            "",
+        ] {
+            assert!(!is_allowed_local_image_ext(bad), "expected rejected: {bad}");
+        }
+
+        // 2. Local file:/// URL decoding & rejection of UNC / traversal / ADS / NUL
+        let decoded = decode_local_file_url_to_path("file:///C:/Users/Alice/%C3%A9t%C3%A9%20%231.png")
+            .expect("valid local file URL");
+        assert_eq!(decoded, PathBuf::from(r"C:\Users\Alice\été #1.png"));
+        assert!(decode_local_file_url_to_path("file://evil/share/a.png").is_none());
+        assert!(decode_local_file_url_to_path("file:////evil/share/a.png").is_none());
+        assert!(decode_local_file_url_to_path("file:///C:/Users/../Windows/win.ini").is_none());
+        assert!(decode_local_file_url_to_path("file:///C:/Users/Alice/a.png%00.txt").is_none());
+        assert!(decode_local_file_url_to_path("file:///C:/Users/Alice/a.png:ads").is_none());
+        assert!(decode_local_file_url_to_path("https://example.com/a.png").is_none());
+
+        // 3. Raster data:image validation (rejects SVG)
+        assert!(is_safe_raster_data_image_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(is_safe_raster_data_image_url("DATA:IMAGE/WEBP;BASE64,UklGRg=="));
+        assert!(!is_safe_raster_data_image_url("data:image/svg+xml;base64,PHN2Zz4="));
+        assert!(!is_safe_raster_data_image_url("data:text/html;base64,PGgxPg=="));
+
+        // 4. `ui_browser` drag-enter gate: images allowed, .exe/.html/folders rejected
+        assert!(should_allow_ui_drag_enter(
+            false,
+            false,
+            true,
+            false,
+            &[r"C:\Users\Alice\cat.png".to_string()],
+            &[],
+            ""
+        ));
+        assert!(should_allow_ui_drag_enter(
+            false,
+            false,
+            true,
+            true,
+            &[],
+            &[],
+            ""
+        ));
+        assert!(should_allow_ui_drag_enter(
+            true,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            ""
+        ));
+        assert!(!should_allow_ui_drag_enter(
+            false,
+            false,
+            true,
+            false,
+            &[r"C:\Users\Alice\payload.exe".to_string()],
+            &[],
+            ""
+        ));
+        assert!(!should_allow_ui_drag_enter(
+            false,
+            false,
+            true,
+            false,
+            &[r"C:\Users\Alice\phish.html".to_string()],
+            &[],
+            ""
+        ));
+        assert!(!should_allow_ui_drag_enter(
+            false,
+            false,
+            true,
+            false,
+            &[r"C:\Users\Alice\Documents".to_string()],
+            &[],
+            ""
+        ));
+
+        // 5. Drag-drop correlation: non-dropped file:// paths are NEVER accepted, and matched
+        //    paths are single-use (consumed on first match).
+        let files_slot: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>> =
+            Arc::new(Mutex::new(Some((
+                std::time::Instant::now(),
+                vec![PathBuf::from(r"C:\Users\Alice\Dropped.PNG")],
+            ))));
+        let consume = |candidate: &Path| -> Option<PathBuf> {
+            let want_key = normalize_windows_path_key(candidate);
+            let mut guard = files_slot.lock().ok()?;
+            let (ts, paths) = guard.as_mut()?;
+            if ts.elapsed() > std::time::Duration::from_secs(DRAG_DROP_CORRELATION_TTL_SECS) {
+                *guard = None;
+                return None;
+            }
+            let pos = paths
+                .iter()
+                .position(|p| normalize_windows_path_key(p) == want_key)?;
+            let matched = paths.remove(pos);
+            if paths.is_empty() {
+                *guard = None;
+            }
+            Some(matched)
+        };
+        assert!(consume(Path::new(r"C:\Users\Alice\secret.png")).is_none());
+        let ok_decoded =
+            decode_local_file_url_to_path("file:///c:/users/alice/dropped.png").unwrap();
+        assert_eq!(
+            consume(&ok_decoded),
+            Some(PathBuf::from(r"C:\Users\Alice\Dropped.PNG"))
+        );
+        // Second attempt must fail (already consumed)
+        assert!(consume(&ok_decoded).is_none());
     }
 }
