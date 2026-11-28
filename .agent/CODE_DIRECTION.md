@@ -6,7 +6,7 @@
 
 * **100 % Rust natif (Edition 2021, resolver 2)** : zéro Electron, zéro Node.js au runtime, zéro bundler frontend.
 * **Dépendances centralisées** dans le `[workspace.dependencies]` du `Cargo.toml` racine ; toujours exécuter builds et tests avec `--locked`.
-* **Profil release durci** (`Cargo.toml`) : `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, `overflow-checks = true`.
+* **Profil release durci** (`Cargo.toml`) : `opt-level = 3`, `lto = "thin"`, `codegen-units = 16`, `panic = "abort"`, `strip = "symbols"`, `overflow-checks = true`.
 * **Séparation des responsabilités par crate** :
   * Logique métier pure (cryptographie, filtres réseau, DNS, CRDT, traduction, media DSP, registre paramètres) → crates dédiés sans dépendance Win32/GUI, 100 % testables sur Linux et Windows.
   * Orchestration OS, CEF 150, WebView2 DRM, boucle `tao` et serveur HTTP loopback → `crates/singularity-ui`.

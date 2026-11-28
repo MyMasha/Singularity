@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish assets for (required when publishing, e.g. v3.0.5)"
+        description: "Release tag to build and publish assets for (required when publishing, e.g. v3.0.6)"
         required: false
         default: ""
       publish:
@@ -65,6 +65,12 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-musl-v1"
+          cache-on-failure: true
+
       - name: Install Linux packaging tools (rpm)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
 
@@ -101,6 +107,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "win64-cef150-v1"
+          cache-on-failure: true
+
       - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -112,6 +124,7 @@ jobs:
         run: |
           $cefPath = Join-Path $env:USERPROFILE ".local\share\cef"
           "CEF_PATH=$cefPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $cefPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           # Prevent silent fallback to Spotify's non-H.264 CDN if CEF_PATH validation ever fails.
           "CEF_DOWNLOAD_URL=http://127.0.0.1:1/forbidden-spotify-fallback" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "CEF_PATH=$cefPath"
@@ -129,24 +142,21 @@ jobs:
           cmake --version
 
       - name: Run workspace tests on Windows
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build Pure Chromium (CEF) Windows browser and installer stub
         shell: pwsh
         env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src"
+          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link --remap-path-prefix=${{ github.workspace }}=/src"
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
         run: |
-          cargo build --release --locked --bin singularity
+          cargo build --release --locked --bin singularity --bin Singularity-Setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           python scripts/package-windows-cef.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item target\release\singularity.exe dist\singularity.exe -Force
-
-          cargo build --release --locked --bin Singularity-Setup
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Seal and sign SGX1 SFX Windows installer overlay
         shell: pwsh

@@ -19,6 +19,7 @@ singularity-media = { path = "../singularity-media" }
 singularity-sync = { path = "../singularity-sync" }
 singularity-translate = { path = "../singularity-translate" }
 singularity-cast = { path = "../singularity-cast" }
+singularity-browser-data = { path = "../singularity-browser-data" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

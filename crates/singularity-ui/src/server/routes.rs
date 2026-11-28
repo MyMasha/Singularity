@@ -1,0 +1,2727 @@
+use super::*;
+
+pub(super) fn dispatch_http_request(
+    req: &ParsedHttpRequest,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    // 1. Strict Host header verification (blocks DNS rebinding attacks)
+    let Some(host_hdr) = req.headers.get("host") else {
+        return HttpResponse::text("400 Bad Request", "Missing Host header");
+    };
+    if !cfg.is_valid_host(host_hdr) {
+        return HttpResponse::text("403 Forbidden", "Invalid Host header");
+    }
+
+    // 2. Reject cross-origin requests and non-same-origin fetches (blocks CSRF & localhost cross-port exfiltration).
+    // Local `file://` ephemeral bootstrap forms on `/` send `Origin: null` and `Sec-Fetch-Site: cross-site`,
+    // which are strictly gated by the one-time 192-bit CSPRNG bootstrap nonce below.
+    let is_root_bootstrap = matches!(req.path.as_str(), "/" | "/index.html");
+    if let Some(origin) = req.headers.get("origin") {
+        let allow_null_bootstrap = is_root_bootstrap && origin.trim().eq_ignore_ascii_case("null");
+        if !allow_null_bootstrap && !cfg.is_valid_origin(origin) {
+            return HttpResponse::text("403 Forbidden", "Cross-origin request denied");
+        }
+    }
+    if let Some(sfs) = req.headers.get("sec-fetch-site") {
+        let s = sfs.trim();
+        let allow_file_nav = is_root_bootstrap && s.eq_ignore_ascii_case("cross-site");
+        if !allow_file_nav
+            && !s.eq_ignore_ascii_case("same-origin")
+            && !s.eq_ignore_ascii_case("none")
+        {
+            return HttpResponse::text("403 Forbidden", "Cross-site or cross-port fetch denied");
+        }
+    }
+
+    // 3. Static shell HTML, icons, cross-window tab transfer & sandboxed web proxy
+    match req.path.as_str() {
+        "/" | "/index.html" => {
+            if req.method != "GET" && req.method != "POST" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            // Require the one-time CSPRNG bootstrap nonce (query string for in-process CEF, or
+            // POST form body from the private `0600` ephemeral bootstrap HTML file).
+            let boot_param = if req.method == "POST" {
+                let form_str = Zeroizing::new(String::from_utf8_lossy(&req.body).into_owned());
+                let form = parse_query_params(&form_str);
+                form.get("boot").cloned()
+            } else {
+                let q = parse_query_params(&req.query);
+                q.get("boot").cloned()
+            };
+            if !cfg.consume_bootstrap_nonce(boot_param.as_deref()) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Missing, invalid, or already-consumed Singularity bootstrap nonce.",
+                );
+            }
+            let mut csp_nonce_raw = [0u8; 16];
+            OsRng.fill_bytes(&mut csp_nonce_raw);
+            let csp_nonce = hex::encode(csp_nonce_raw);
+            let csp_header = format!(
+                "default-src 'self'; script-src 'self' 'nonce-{}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';",
+                csp_nonce
+            );
+            let session_cookie_hdr = format!(
+                "singularity_sid={}; HttpOnly; SameSite=Strict; Path=/",
+                cfg.session_cookie
+            );
+            return HttpResponse::new(
+                "200 OK",
+                "text/html; charset=utf-8",
+                cfg.render_index_html_with_nonce(&csp_nonce),
+            )
+            .with_header("X-Frame-Options", "DENY")
+            .with_header("Set-Cookie", session_cookie_hdr)
+            .with_header("Content-Security-Policy", csp_header);
+        }
+        "/api/logo.png" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            return HttpResponse::new("200 OK", "image/png", BRAND_LOGO_128_PNG.to_vec())
+                .with_header("Cache-Control", "private, max-age=86400");
+        }
+        "/api/favicon" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            return handle_favicon_request(req, shell_mutex);
+        }
+        "/api/extensions/icon" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            let q = parse_query_params(&req.query);
+            let ext_id = q.get("id").map(String::as_str).unwrap_or("");
+            if !extensions::is_valid_extension_dir_id(ext_id) {
+                return HttpResponse::text("400 Bad Request", "Invalid extension ID");
+            }
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            if let Some((bytes, mime)) = extensions::read_extension_icon(&root, ext_id) {
+                return HttpResponse::new("200 OK", mime, bytes)
+                    .with_header("Cache-Control", "private, max-age=86400")
+                    .with_header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                    );
+            }
+            return HttpResponse::text("404 Not Found", "Extension icon not found");
+        }
+        "/api/local_media" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            let q = parse_query_params(&req.query);
+            let media_id = q.get("id").map(String::as_str).unwrap_or("");
+            if !is_valid_local_media_id(media_id) {
+                return HttpResponse::text("400 Bad Request", "Invalid local media ID");
+            }
+            let entry = cfg
+                .local_media_store
+                .lock()
+                .ok()
+                .and_then(|mut store| store.get(media_id));
+            if let Some((bytes, mime)) = entry {
+                return HttpResponse::new("200 OK", mime, bytes)
+                    .with_header("Cache-Control", "private, no-store")
+                    .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                    .with_header("X-Content-Type-Options", "nosniff");
+            }
+            return HttpResponse::text("404 Not Found", "Local media not found");
+        }
+        "/api/web_proxy" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            return handle_web_proxy(req, shell_mutex);
+        }
+        p if p == "/browser" || p.starts_with("/browser/") => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            if !cfg.verify_token_or_session_cookie(req) {
+                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            }
+            let slug = p.strip_prefix("/browser/").unwrap_or("urls");
+            return crate::api_v3::handle_browser_internal_page(
+                slug,
+                shell_mutex,
+                &cfg.ipc_token,
+            );
+        }
+        "/api/window/adopt_tab" => {
+            if req.method != "POST" {
+                return HttpResponse::text("405 Method Not Allowed", "POST required");
+            }
+            // Dedicated least-privilege 256-bit CSPRNG transfer token (separate from ipc_token)
+            if !cfg.verify_transfer_token(
+                req.headers
+                    .get("x-singularity-transfer")
+                    .map(String::as_str),
+            ) {
+                return HttpResponse::json(
+                    "403 Forbidden",
+                    &serde_json::json!({ "error": "Invalid cross-window transfer token." }),
+                );
+            }
+            let Ok(mut payload) = serde_json::from_slice::<TabHandoffPayload>(&req.body) else {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": "Invalid tab handoff payload." }),
+                );
+            };
+            let trimmed_url = payload.url.trim().to_string();
+            let is_valid_settings = trimmed_url == "singularity://settings"
+                || (trimmed_url.starts_with("singularity://settings/")
+                    && trimmed_url.len() <= 64
+                    && trimmed_url["singularity://settings/".len()..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            if !trimmed_url.is_empty()
+                && parse_http_url_authority(&trimmed_url).is_err()
+                && !is_valid_settings
+            {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": "Unsupported URL scheme." }),
+                );
+            }
+            payload.url = trimmed_url;
+            payload.title = payload.title.chars().take(180).collect();
+            payload.favicon_url = payload.favicon_url.and_then(|u| {
+                let t = u.trim();
+                if t.len() <= 512 && parse_http_url_authority(t).is_ok() {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            });
+            payload.media_time_sec = payload.media_time_sec.filter(|&s| s >= 2).map(|s| s.min(864_000));
+            payload.scroll_y = payload.scroll_y.filter(|&y| y > 0).map(|y| y.min(10_000_000));
+            if cfg.dispatch_adopt_tab(payload) {
+                return HttpResponse::json_bytes("200 OK", b"{\"ok\":true}");
+            }
+            return HttpResponse::json(
+                "503 Service Unavailable",
+                &serde_json::json!({ "error": "Window event loop unavailable." }),
+            );
+        }
+        _ => {}
+    }
+
+    // 4. All remaining `/api/*` endpoints REQUIRE the per-session constant-time IPC token
+    if !cfg.verify_token(req.headers.get("x-singularity-token").map(String::as_str)) {
+        return HttpResponse::json(
+            "403 Forbidden",
+            &serde_json::json!({ "error": "Missing or invalid Singularity IPC token." }),
+        );
+    }
+
+    let params = parse_query_params(&req.query);
+
+    // Automatically invalidate cached extension list & bump state rev on mutating POSTs
+    if req.method == "POST" {
+        if req.path.starts_with("/api/extensions/") {
+            extensions::invalidate_extensions_cache();
+        }
+        if req.path != "/api/profile/save_tabs"
+            && req.path != "/api/preconnect"
+            && req.path != "/api/clipboard/clear"
+        {
+            bump_state_revision();
+        }
+    }
+
+    // Helper for strict POST enforcement on mutating / secret-handling endpoints
+    let require_post = || -> Result<serde_json::Value, HttpResponse> {
+        if req.method != "POST" {
+            return Err(HttpResponse::json(
+                "405 Method Not Allowed",
+                &serde_json::json!({ "error": "POST method required." }),
+            ));
+        }
+        Ok(parse_json_body(req))
+    };
+
+    match req.path.as_str() {
+        "/api/state" => {
+            let validated_wid = match extract_validated_window_id(req) {
+                Ok(w) => w,
+                Err(resp) => return resp,
+            };
+            {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            }
+            let cur_rev = STATE_REVISION.load(Ordering::Acquire);
+            if let Some(client_rev) = params.get("rev").and_then(|s| s.parse::<u64>().ok()) {
+                if client_rev == cur_rev {
+                    return HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({ "unchanged": true, "rev": cur_rev }),
+                    );
+                }
+            }
+            let (ext_root, ext_pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            let installed_exts = extensions::list_extensions_cached(&ext_root, &ext_pinned);
+
+            let win_sess = validated_wid.as_deref().and_then(|wid| {
+                cfg.window_sessions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(wid).cloned())
+            });
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            let ks = shell.core.mullvad_vpn.kill_switch();
+            let mv_connected = shell.core.mullvad_vpn.is_tunnel_connected();
+            let mv_real_tunnel = shell.core.mullvad_vpn.is_real_os_tunnel_active();
+            let ks_blocked = ks.is_emergency_lockdown()
+                || (ks.is_strict_enabled() && !ks.is_tunnel_established());
+
+            let mut provider_counts: HashMap<String, usize> = HashMap::new();
+            for s in &shell.roaming.tokens.sessions {
+                *provider_counts.entry(s.provider.clone()).or_insert(0) += 1;
+            }
+            let (
+                saved_tabs,
+                saved_tab_groups,
+                active_tab_index,
+                restored_windows_count,
+                is_secondary_live_window,
+                is_detached_handoff,
+            ) = if let Some(sess) = win_sess {
+                (
+                    sess.saved_tabs,
+                    sess.saved_tab_groups,
+                    sess.active_tab_index,
+                    sess.restored_windows_count,
+                    sess.is_secondary_live_window,
+                    sess.is_detached_handoff,
+                )
+            } else {
+                (
+                    shell.roaming.profile.saved_tabs.clone(),
+                    shell.roaming.profile.saved_tab_groups.clone(),
+                    shell.roaming.profile.active_tab_index,
+                    shell.roaming.restored_windows_count,
+                    shell.roaming.is_secondary_live_window,
+                    shell.roaming.startup_handoff.is_some(),
+                )
+            };
+
+            let dto = serde_json::json!({
+                "rev": cur_rev,
+                "version": env!("CARGO_PKG_VERSION"),
+                "roaming_dir": shell.roaming.root_dir().to_string_lossy(),
+                "onboarding_completed": shell.roaming.profile.onboarding_completed,
+                "tutorial_v1_completed": shell.roaming.profile.tutorial_v1_completed,
+                "language": shell.roaming.profile.language,
+                "theme_id": shell.roaming.profile.theme_id,
+                "default_search_engine": shell.roaming.profile.default_search_engine,
+                "restore_session": shell.roaming.profile.restore_session,
+                "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
+                "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
+                "tab_unload_effective_seconds": shell.roaming.effective_tab_unload_seconds(),
+                "extensions": installed_exts,
+                "saved_tabs": saved_tabs,
+                "saved_tab_groups": saved_tab_groups,
+                "merged_windows_count": shell.roaming.merged_windows_count,
+                "restored_windows_count": restored_windows_count,
+                "is_secondary_live_window": is_secondary_live_window,
+                "is_detached_handoff": is_detached_handoff,
+                "active_tab_index": active_tab_index,
+                "private_browsing": shell.private_browsing_active,
+                "bookmarks": shell.roaming.profile.bookmarks,
+                "mullvad_authenticated": shell.core.mullvad_vpn.is_authenticated(),
+                "mullvad_connected": mv_connected,
+                "mullvad_real_tunnel": mv_real_tunnel,
+                "mullvad_route": shell.core.mullvad_vpn.active_route().toolbar_badge_label(),
+                "strict_killswitch": ks.is_strict_enabled(),
+                "killswitch_blocked": ks_blocked,
+                "blocked_requests": shell.core.adblocker.total_blocked_requests(),
+                "dropped_packets": ks.dropped_packets(),
+                "encrypted_tokens_count": shell.roaming.tokens.sessions.len(),
+                "encrypted_providers": provider_counts,
+                "vault_has_file": shell.roaming.has_encrypted_vault_on_disk(),
+                "vault_locked": shell.vault.is_locked(),
+            });
+            HttpResponse::json("200 OK", &dto)
+        }
+        "/api/profile/complete_onboarding" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
+                if is_valid_language(lang) {
+                    shell.roaming.profile.language = lang.to_string();
+                }
+            }
+            if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
+                if !eng.trim().is_empty() {
+                    shell.roaming.profile.default_search_engine = eng.trim().to_string();
+                }
+            }
+            if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
+                if is_valid_theme_id(theme) {
+                    shell.roaming.profile.theme_id = theme.to_string();
+                }
+            }
+            if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
+                if matches!(mode, "low" | "medium" | "hard" | "custom") {
+                    shell.roaming.profile.tab_unload_mode = mode.to_string();
+                }
+            }
+            if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
+                shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
+            }
+            let eff_sec = shell.roaming.effective_tab_unload_seconds();
+            shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+            shell.roaming.profile.onboarding_completed = true;
+            shell.roaming.profile.tutorial_v1_completed = true;
+            let _ = shell.roaming.save_profile();
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "language": shell.roaming.profile.language,
+                    "theme_id": shell.roaming.profile.theme_id
+                }),
+            )
+        }
+        "/api/profile/update_prefs" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let private_mode_update = body.get("private_browsing").and_then(|v| v.as_bool());
+            let out = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
+                    if is_valid_language(lang) {
+                        shell.roaming.profile.language = lang.to_string();
+                    }
+                }
+                if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
+                    if !eng.trim().is_empty() {
+                        shell.roaming.profile.default_search_engine = eng.trim().to_string();
+                    }
+                }
+                if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
+                    if is_valid_theme_id(theme) {
+                        shell.roaming.profile.theme_id = theme.to_string();
+                    }
+                }
+                if let Some(tut) = body.get("tutorial_v1_completed").and_then(|v| v.as_bool()) {
+                    shell.roaming.profile.tutorial_v1_completed = tut;
+                }
+                if let Some(rs) = body.get("restore_session").and_then(|v| v.as_bool()) {
+                    shell.roaming.profile.restore_session = rs;
+                }
+                if let Some(pb) = private_mode_update {
+                    shell.private_browsing_active = pb;
+                }
+                if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
+                    if matches!(mode, "low" | "medium" | "hard" | "custom") {
+                        shell.roaming.profile.tab_unload_mode = mode.to_string();
+                    }
+                }
+                if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
+                    shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
+                }
+                let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                let _ = shell.roaming.save_profile();
+                serde_json::json!({
+                    "ok": true,
+                    "language": shell.roaming.profile.language,
+                    "theme_id": shell.roaming.profile.theme_id,
+                    "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
+                    "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
+                    "tab_unload_effective_seconds": eff_sec
+                })
+            };
+            if let Some(pb) = private_mode_update {
+                cfg.dispatch_private_mode(pb);
+            }
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/import/browsers" => {
+            let browsers = browser_import::scan_installed_browsers();
+            HttpResponse::json("200 OK", &serde_json::json!({ "browsers": browsers }))
+        }
+        "/api/import/execute" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let browser_ids: Vec<String> = body
+                .get("browser_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty() && s.len() <= 32)
+                        .take(16)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let import_tabs = body
+                .get("import_tabs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let import_bookmarks = body
+                .get("import_bookmarks")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let extracted = browser_import::extract_from_browser_ids(&browser_ids);
+
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut imported_tabs_out: Vec<SavedTabEntry> = Vec::new();
+            let mut imported_bm_count = 0usize;
+
+            if import_tabs {
+                let mut existing_urls: std::collections::HashSet<String> = shell
+                    .roaming
+                    .profile
+                    .saved_tabs
+                    .iter()
+                    .map(|t| t.url.clone())
+                    .collect();
+                for t in extracted.tabs {
+                    if shell.roaming.profile.saved_tabs.len() >= 150 {
+                        break;
+                    }
+                    if parse_http_url_authority(&t.url).is_err() {
+                        continue;
+                    }
+                    let entry = SavedTabEntry {
+                        title: t.title,
+                        url: t.url.clone(),
+                        media_time_sec: None,
+                        scroll_y: None,
+                        group_id: None,
+                        favicon_url: None,
+                    };
+                    if existing_urls.insert(t.url) {
+                        shell.roaming.profile.saved_tabs.push(entry.clone());
+                    }
+                    imported_tabs_out.push(entry);
+                }
+            }
+
+            if import_bookmarks {
+                let mut existing_bms: std::collections::HashSet<String> = shell
+                    .roaming
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .map(|b| crate::bookmarks_store::canonicalize_bookmark_url(&b.url))
+                    .collect();
+                let ts = unix_now();
+                let mut synced_store = false;
+                for (i, bm) in extracted.bookmarks.into_iter().enumerate() {
+                    if shell.roaming.profile.bookmarks.len() >= 2000 {
+                        break;
+                    }
+                    if parse_http_url_authority(&bm.url).is_err() {
+                        continue;
+                    }
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(&bm.url);
+                    let display_title = if bm.title.trim().is_empty() {
+                        bm.url.clone()
+                    } else {
+                        bm.title.trim().to_string()
+                    };
+                    if !shell.bookmarks_store.has_canonical_url(&bm.url)
+                        && shell
+                            .bookmarks_store
+                            .add_node(
+                                crate::bookmarks_store::NewBookmarkNode {
+                                    parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR
+                                        .to_string(),
+                                    position: None,
+                                    kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                                    title: display_title.clone(),
+                                    url: Some(bm.url.clone()),
+                                    nickname: None,
+                                    description: None,
+                                    tags: Vec::new(),
+                                    icon_only: false,
+                                    custom_icon: None,
+                                },
+                                ts,
+                            )
+                            .is_ok()
+                    {
+                        synced_store = true;
+                    }
+                    if existing_bms.insert(canon) {
+                        shell.roaming.profile.bookmarks.push(BookmarkEntry {
+                            id: format!("bm-imp-{}-{}", ts, i),
+                            title: display_title,
+                            url: bm.url,
+                        });
+                        imported_bm_count += 1;
+                    }
+                }
+                if synced_store {
+                    let _ = shell.save_bookmarks_store();
+                }
+            }
+
+            let _ = shell.roaming.save_profile();
+            let out = serde_json::json!({
+                "ok": true,
+                "imported_tabs": imported_tabs_out,
+                "imported_tabs_count": imported_tabs_out.len(),
+                "imported_bookmarks_count": imported_bm_count,
+                "bookmarks": shell.roaming.profile.bookmarks
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/extensions/list" => {
+            let (root, pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            let installed = extensions::list_extensions(&root, &pinned);
+            let detected = extensions::scan_installed_browsers_extensions();
+            #[cfg(target_os = "windows")]
+            let dynamic_supported = cef_runtime::is_dynamic_extensions_active();
+            #[cfg(not(target_os = "windows"))]
+            let dynamic_supported = false;
+            let out = serde_json::json!({
+                "extensions_dir": extensions::enabled_extensions_dir(&root).to_string_lossy(),
+                "installed": installed,
+                "catalog": extensions::curated_catalog(),
+                "detected_browsers": detected,
+                "dynamic_supported": dynamic_supported
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/extensions/install_store" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("");
+            let (root, pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            #[cfg(target_os = "windows")]
+            if let Some(store_id) = extensions::parse_chrome_web_store_id(input) {
+                let existing = extensions::enabled_extensions_dir(&root).join(&store_id);
+                if existing.is_dir() && cef_runtime::is_dynamic_extensions_active() {
+                    let _ = cef_runtime::dynamic_unload_extension_cef(&root, &store_id, &existing, false);
+                }
+            }
+            match extensions::install_from_chrome_web_store(&root, input, &pinned) {
+                Ok(mut info) => {
+                    #[cfg(target_os = "windows")]
+                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
+                        match cef_runtime::dynamic_load_extension_cef(
+                            &root,
+                            &info.id,
+                            std::path::Path::new(&info.install_path),
+                            false,
+                        ) {
+                            Ok(rt_id) => {
+                                info.runtime_id = Some(rt_id);
+                                (true, None)
+                            }
+                            Err(e) => (false, Some(e)),
+                        }
+                    } else {
+                        (false, None)
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+
+                    extensions::invalidate_extensions_cache();
+                    let updated_pinned = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if !shell.roaming.profile.pinned_extensions.contains(&info.id) {
+                            shell.roaming.profile.pinned_extensions.push(info.id.clone());
+                            let _ = shell.roaming.save_profile();
+                        }
+                        shell.roaming.profile.pinned_extensions.clone()
+                    };
+                    info.pinned = true;
+                    let all = extensions::list_extensions(&root, &updated_pinned);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "dynamic": dynamic,
+                            "dynamic_error": dyn_err,
+                            "extension": info,
+                            "installed": all
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/extensions/install_local" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let explicit_id = body.get("id").and_then(|v| v.as_str());
+            if let Some(eid) = explicit_id {
+                if !extensions::is_valid_extension_dir_id(eid) {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
+                    );
+                }
+            }
+            let (root, pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            #[cfg(target_os = "windows")]
+            if let Some(eid) = explicit_id {
+                if let Some((existing, true)) = extensions::locate_extension_dir(&root, eid) {
+                    if cef_runtime::is_dynamic_extensions_active() {
+                        let _ = cef_runtime::dynamic_unload_extension_cef(&root, eid, &existing, false);
+                    }
+                }
+            }
+            match extensions::install_from_local_path(&root, path_str, explicit_id, &pinned) {
+                Ok(mut info) => {
+                    #[cfg(target_os = "windows")]
+                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
+                        match cef_runtime::dynamic_reload_extension_cef(
+                            &root,
+                            &info.id,
+                            std::path::Path::new(&info.install_path),
+                            false,
+                        ) {
+                            Ok(rt_id) => {
+                                info.runtime_id = Some(rt_id);
+                                (true, None)
+                            }
+                            Err(e) => (false, Some(e)),
+                        }
+                    } else {
+                        (false, None)
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+
+                    extensions::invalidate_extensions_cache();
+                    let updated_pinned = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if !shell.roaming.profile.pinned_extensions.contains(&info.id) {
+                            shell.roaming.profile.pinned_extensions.push(info.id.clone());
+                            let _ = shell.roaming.save_profile();
+                        }
+                        shell.roaming.profile.pinned_extensions.clone()
+                    };
+                    info.pinned = true;
+                    let all = extensions::list_extensions(&root, &updated_pinned);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "dynamic": dynamic,
+                            "dynamic_error": dyn_err,
+                            "extension": info,
+                            "installed": all
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/extensions/reload" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !extensions::is_valid_extension_dir_id(id) {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
+                );
+            }
+            let (root, pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            // Unload from Chromium BEFORE refreshing files on disk to avoid Windows file locks.
+            #[cfg(target_os = "windows")]
+            if let Some((existing_dir, true)) = extensions::locate_extension_dir(&root, id) {
+                if cef_runtime::is_dynamic_extensions_active() {
+                    let _ = cef_runtime::dynamic_unload_extension_cef(&root, id, &existing_dir, false);
+                }
+            }
+            match extensions::refresh_installed_extension(&root, id, &pinned) {
+                #[allow(unused_mut)]
+                Ok(mut info) => {
+                    #[cfg(target_os = "windows")]
+                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
+                        if info.enabled {
+                            match cef_runtime::dynamic_load_extension_cef(
+                                &root,
+                                &info.id,
+                                std::path::Path::new(&info.install_path),
+                                false,
+                            ) {
+                                Ok(rt_id) => {
+                                    info.runtime_id = Some(rt_id);
+                                    (true, None)
+                                }
+                                Err(e) => (false, Some(e)),
+                            }
+                        } else {
+                            (true, None)
+                        }
+                    } else {
+                        (false, None)
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+
+                    extensions::invalidate_extensions_cache();
+                    let all = extensions::list_extensions(&root, &pinned);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "dynamic": dynamic,
+                            "dynamic_error": dyn_err,
+                            "extension": info,
+                            "installed": all
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/extensions/toggle" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !extensions::is_valid_extension_dir_id(id) {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
+                );
+            }
+            let (root, pinned) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+
+            #[cfg(target_os = "windows")]
+            let mut dynamic = false;
+            #[cfg(target_os = "windows")]
+            let mut dyn_err: Option<String> = None;
+            #[cfg(not(target_os = "windows"))]
+            let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+
+            // When disabling: unload from Chromium FIRST so directory rename has zero open locks.
+            #[cfg(target_os = "windows")]
+            if !enabled && cef_runtime::is_dynamic_extensions_active() {
+                let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
+                if enabled_path.is_dir() {
+                    match cef_runtime::dynamic_unload_extension_cef(&root, id, &enabled_path, false)
+                    {
+                        Ok(()) => dynamic = true,
+                        Err(e) => dyn_err = Some(e),
+                    }
+                } else {
+                    dynamic = true;
+                }
+            }
+
+            match extensions::set_extension_enabled(&root, id, enabled) {
+                Ok(()) => {
+                    // When enabling: load into Chromium live right after moving to `extensions/`.
+                    #[cfg(target_os = "windows")]
+                    if enabled && cef_runtime::is_dynamic_extensions_active() {
+                        let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
+                        match cef_runtime::dynamic_load_extension_cef(&root, id, &enabled_path, false)
+                        {
+                            Ok(_) => dynamic = true,
+                            Err(e) => dyn_err = Some(e),
+                        }
+                    }
+                    extensions::invalidate_extensions_cache();
+                    let all = extensions::list_extensions(&root, &pinned);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "dynamic": dynamic,
+                            "dynamic_error": dyn_err,
+                            "installed": all
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/extensions/pin" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let pinned = body.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !extensions::is_valid_extension_dir_id(id) {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
+                );
+            }
+            let (root, updated_pinned) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if pinned {
+                    if !shell.roaming.profile.pinned_extensions.iter().any(|p| p == id) {
+                        shell.roaming.profile.pinned_extensions.push(id.to_string());
+                    }
+                } else {
+                    shell.roaming.profile.pinned_extensions.retain(|p| p != id);
+                }
+                let _ = shell.roaming.save_profile();
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.pinned_extensions.clone(),
+                )
+            };
+            let all = extensions::list_extensions(&root, &updated_pinned);
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({ "ok": true, "installed": all }),
+            )
+        }
+        "/api/extensions/remove" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !extensions::is_valid_extension_dir_id(id) {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
+                );
+            }
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+
+            // Unload from Chromium BEFORE deleting files on disk.
+            #[cfg(target_os = "windows")]
+            let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
+                let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
+                if enabled_path.is_dir() {
+                    match cef_runtime::dynamic_unload_extension_cef(&root, id, &enabled_path, false)
+                    {
+                        Ok(()) => (true, None),
+                        Err(e) => (false, Some(e)),
+                    }
+                } else {
+                    (true, None)
+                }
+            } else {
+                (false, None)
+            };
+            #[cfg(not(target_os = "windows"))]
+            let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+
+            match extensions::remove_extension(&root, id) {
+                Ok(()) => {
+                    extensions::invalidate_extensions_cache();
+                    let updated_pinned = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        shell.roaming.profile.pinned_extensions.retain(|p| p != id);
+                        let _ = shell.roaming.save_profile();
+                        shell.roaming.profile.pinned_extensions.clone()
+                    };
+                    let all = extensions::list_extensions(&root, &updated_pinned);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "dynamic": dynamic,
+                            "dynamic_error": dyn_err,
+                            "installed": all
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/profile/save_tabs" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req_win_id = match extract_validated_window_id(req) {
+                Ok(w) => w,
+                Err(resp) => return resp,
+            };
+            if let Some(tabs_val) = body.get("tabs") {
+                if let Ok(tabs) = serde_json::from_value::<Vec<SavedTabEntry>>(tabs_val.clone()) {
+                    let clean_groups: Vec<SavedTabGroup> = body
+                        .get("tab_groups")
+                        .and_then(|v| serde_json::from_value::<Vec<SavedTabGroup>>(v.clone()).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(32)
+                        .filter_map(|mut g| {
+                            g.id = g
+                                .id
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .take(48)
+                                .collect();
+                            if g.id.is_empty() {
+                                return None;
+                            }
+                            g.title = g
+                                .title
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(40)
+                                .collect::<String>()
+                                .trim()
+                                .to_string();
+                            if !is_valid_hex_color(&g.color) {
+                                g.color = "#f0b254".to_string();
+                            }
+                            Some(g)
+                        })
+                        .collect();
+                    let valid_group_ids: std::collections::HashSet<String> =
+                        clean_groups.iter().map(|g| g.id.clone()).collect();
+
+                    let clean_tabs: Vec<SavedTabEntry> = tabs
+                        .into_iter()
+                        .filter(|t| parse_http_url_authority(&t.url).is_ok())
+                        .take(128)
+                        .map(|mut t| {
+                            t.media_time_sec = t
+                                .media_time_sec
+                                .filter(|&s| s >= 2)
+                                .map(|s| s.min(864_000));
+                            t.scroll_y = t
+                                .scroll_y
+                                .filter(|&y| y > 0)
+                                .map(|y| y.min(10_000_000));
+                            t.group_id = t
+                                .group_id
+                                .and_then(|gid| {
+                                    if valid_group_ids.contains(&gid) {
+                                        Some(gid)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            t.favicon_url = t.favicon_url.and_then(|u| {
+                                let trimmed = u.trim();
+                                if trimmed.len() <= 512 && parse_http_url_authority(trimmed).is_ok()
+                                {
+                                    Some(trimmed.to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                            t
+                        })
+                        .collect();
+                    let active_idx = body
+                        .get("active_index")
+                        .and_then(|v| v.as_u64())
+                        .map(|i| i as usize)
+                        .unwrap_or(0)
+                        .min(clean_tabs.len().saturating_sub(1));
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(wid) = req_win_id {
+                        if !shell.private_browsing_active && shell.roaming.profile.restore_session {
+                            let (geom, all_live_sessions) = match cfg.window_sessions.lock() {
+                                Ok(mut map) => {
+                                    if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
+                                        return HttpResponse::json(
+                                            "400 Bad Request",
+                                            &serde_json::json!({
+                                                "error": "Maximum tracked window sessions exceeded."
+                                            }),
+                                        );
+                                    }
+                                    let entry = map.entry(wid.clone()).or_default();
+                                    entry.saved_tabs = clean_tabs.clone();
+                                    entry.saved_tab_groups = clean_groups.clone();
+                                    entry.active_tab_index = active_idx;
+                                    let g = entry.geometry;
+                                    let pid = std::process::id();
+                                    let now_ts = crate::roaming_store::unix_now();
+                                    let snap: Vec<crate::roaming_store::WindowSessionFile> = map
+                                        .iter()
+                                        .filter(|(_, s)| !s.saved_tabs.is_empty())
+                                        .map(|(id, s)| crate::roaming_store::WindowSessionFile {
+                                            window_id: id.clone(),
+                                            pid,
+                                            updated_unix: now_ts,
+                                            active_tab_index: s.active_tab_index,
+                                            tabs: s.saved_tabs.clone(),
+                                            tab_groups: s.saved_tab_groups.clone(),
+                                            geometry: s.geometry,
+                                            closed_while_other_live: false,
+                                        })
+                                        .collect();
+                                    (g, snap)
+                                }
+                                Err(_) => (WindowGeometry::default(), Vec::new()),
+                            };
+                            let _ = shell.roaming.save_window_session_for(
+                                &wid,
+                                &clean_tabs,
+                                &clean_groups,
+                                active_idx,
+                                geom,
+                                false,
+                                true,
+                            );
+                            if !all_live_sessions.is_empty() {
+                                shell.roaming.save_crash_checkpoint(&all_live_sessions);
+                            }
+                            if shell.roaming.window_id() == wid {
+                                shell.roaming.profile.saved_tabs = clean_tabs;
+                                shell.roaming.profile.saved_tab_groups = clean_groups;
+                                shell.roaming.profile.active_tab_index = active_idx;
+                                shell.roaming.schedule_save_profile();
+                            }
+                        }
+                    } else if !shell.private_browsing_active && shell.roaming.profile.restore_session
+                    {
+                        shell.roaming.profile.saved_tabs = clean_tabs;
+                        shell.roaming.profile.saved_tab_groups = clean_groups;
+                        shell.roaming.profile.active_tab_index = active_idx;
+                        shell.roaming.schedule_save_profile();
+                    }
+                }
+            }
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/bookmarks/toggle" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let target_canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+            let added = if !target_canon.is_empty()
+                && shell.roaming.profile.bookmarks.iter().any(|b| {
+                    crate::bookmarks_store::canonicalize_bookmark_url(&b.url) == target_canon
+                }) {
+                shell.roaming.profile.bookmarks.retain(|b| {
+                    crate::bookmarks_store::canonicalize_bookmark_url(&b.url) != target_canon
+                });
+                let _ = shell.roaming.save_profile();
+                false
+            } else {
+                shell.roaming.toggle_bookmark(title, url)
+            };
+            if added {
+                if !url.is_empty() && !shell.bookmarks_store.has_canonical_url(url) {
+                    let display_title = if title.trim().is_empty() {
+                        url.to_string()
+                    } else {
+                        title.trim().to_string()
+                    };
+                    let _ = shell.bookmarks_store.add_node(
+                        crate::bookmarks_store::NewBookmarkNode {
+                            parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR.to_string(),
+                            position: None,
+                            kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                            title: display_title,
+                            url: Some(url.to_string()),
+                            nickname: None,
+                            description: None,
+                            tags: Vec::new(),
+                            icon_only: false,
+                            custom_icon: None,
+                        },
+                        unix_now(),
+                    );
+                    let _ = shell.save_bookmarks_store();
+                }
+            } else if !target_canon.is_empty() {
+                let matching_ids: Vec<String> = shell
+                    .bookmarks_store
+                    .search("")
+                    .into_iter()
+                    .filter(|n| {
+                        n.url.as_deref().map_or(false, |u| {
+                            crate::bookmarks_store::canonicalize_bookmark_url(u) == target_canon
+                        })
+                    })
+                    .map(|n| n.id.clone())
+                    .collect();
+                if !matching_ids.is_empty() {
+                    let now = unix_now();
+                    for nid in matching_ids {
+                        let _ = shell.bookmarks_store.soft_delete(&nid, now);
+                    }
+                    let _ = shell.save_bookmarks_store();
+                }
+            }
+            let out = serde_json::json!({
+                "added": added,
+                "bookmarks": shell.roaming.profile.bookmarks
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/bookmarks/add" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let kind = match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
+                "folder" => crate::bookmarks_store::BookmarkNodeKind::Folder,
+                "separator" => crate::bookmarks_store::BookmarkNodeKind::Separator,
+                _ => crate::bookmarks_store::BookmarkNodeKind::Url,
+            };
+            let has_v3_fields = body.get("parent_id").is_some()
+                || body.get("folder_id").is_some()
+                || body.get("tags").is_some()
+                || body.get("kind").is_some()
+                || body.get("nickname").is_some()
+                || body.get("description").is_some()
+                || body.get("position").is_some();
+            let parent_id = body
+                .get("parent_id")
+                .or_else(|| body.get("folder_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::bookmarks_store::ROOT_BOOKMARK_BAR)
+                .to_string();
+            let raw_title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mut url = body
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+                && !url.is_empty()
+                && !(url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+                && !(url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+            {
+                url = format!("https://{}", url);
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+                && parse_http_url_authority(&url).is_err()
+            {
+                if has_v3_fields {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({ "ok": false, "error": "Invalid bookmark URL" }),
+                    );
+                }
+                let out = serde_json::json!({ "ok": false, "bookmarks": shell.roaming.profile.bookmarks });
+                return HttpResponse::json("200 OK", &out);
+            }
+            let display_title = if raw_title.trim().is_empty() && !url.is_empty() {
+                url.clone()
+            } else {
+                raw_title.trim().to_string()
+            };
+            let input = crate::bookmarks_store::NewBookmarkNode {
+                parent_id,
+                position: body
+                    .get("position")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                kind,
+                title: display_title.clone(),
+                url: if kind == crate::bookmarks_store::BookmarkNodeKind::Url {
+                    Some(url.clone())
+                } else {
+                    None
+                },
+                nickname: body
+                    .get("nickname")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                description: body
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                tags: body
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                icon_only: body
+                    .get("icon_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                custom_icon: body
+                    .get("custom_icon")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            match shell.bookmarks_store.add_node(input, unix_now()) {
+                Ok(node_id) => {
+                    let _ = shell.save_bookmarks_store();
+                    if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+                        && !shell.roaming.profile.bookmarks.iter().any(|b| b.url == url)
+                    {
+                        shell.roaming.profile.bookmarks.push(BookmarkEntry {
+                            id: node_id.clone(),
+                            title: display_title,
+                            url,
+                        });
+                        let _ = shell.roaming.save_profile();
+                    }
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "id": node_id,
+                        "bookmarks": shell.roaming.profile.bookmarks
+                    });
+                    HttpResponse::json("200 OK", &out)
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
+                ),
+            }
+        }
+        "/api/bookmarks/delete" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let store_url = shell
+                .bookmarks_store
+                .get_node(id)
+                .and_then(|n| n.url.clone());
+            let prof_url = shell
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.url.clone());
+            let now = unix_now();
+            if shell.bookmarks_store.soft_delete(id, now).is_ok() {
+                let _ = shell.save_bookmarks_store();
+            } else if let Some(ref u) = prof_url {
+                let matching_ids: Vec<String> = shell
+                    .bookmarks_store
+                    .search(u)
+                    .into_iter()
+                    .filter(|n| n.url.as_deref() == Some(u.as_str()))
+                    .map(|n| n.id.clone())
+                    .collect();
+                if !matching_ids.is_empty() {
+                    for nid in matching_ids {
+                        let _ = shell.bookmarks_store.soft_delete(&nid, now);
+                    }
+                    let _ = shell.save_bookmarks_store();
+                }
+            }
+            shell.roaming.profile.bookmarks.retain(|b| {
+                b.id != id && store_url.as_deref() != Some(b.url.as_str())
+            });
+            let _ = shell.roaming.save_profile();
+            let out = serde_json::json!({
+                "ok": true,
+                "bookmarks": shell.roaming.profile.bookmarks
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/bookmarks/import-file" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let filename = body
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bookmarks.html");
+            let content = body
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if content.trim().is_empty() {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": "Bookmark file content is empty." }),
+                );
+            }
+            let parsed = browser_import::parse_exported_bookmarks_file(filename, content);
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut existing_bms: HashSet<String> = shell
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .map(|b| crate::bookmarks_store::canonicalize_bookmark_url(&b.url))
+                .collect();
+            let ts = unix_now();
+            let mut imported_count = 0usize;
+            let mut skipped_duplicates = 0usize;
+            let mut synced_store = false;
+            for (i, bm) in parsed.into_iter().enumerate() {
+                if shell.roaming.profile.bookmarks.len() >= 2000 {
+                    break;
+                }
+                if parse_http_url_authority(&bm.url).is_err() {
+                    continue;
+                }
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&bm.url);
+                let display_title = if bm.title.trim().is_empty() {
+                    bm.url.clone()
+                } else {
+                    bm.title.trim().to_string()
+                };
+                if !shell.bookmarks_store.has_canonical_url(&bm.url)
+                    && shell
+                        .bookmarks_store
+                        .add_node(
+                            crate::bookmarks_store::NewBookmarkNode {
+                                parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR.to_string(),
+                                position: None,
+                                kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                                title: display_title.clone(),
+                                url: Some(bm.url.clone()),
+                                nickname: None,
+                                description: None,
+                                tags: Vec::new(),
+                                icon_only: false,
+                                custom_icon: None,
+                            },
+                            ts,
+                        )
+                        .is_ok()
+                {
+                    synced_store = true;
+                }
+                if existing_bms.insert(canon) {
+                    shell.roaming.profile.bookmarks.push(BookmarkEntry {
+                        id: format!("bm-file-{}-{}", ts, i),
+                        title: display_title,
+                        url: bm.url,
+                    });
+                    imported_count += 1;
+                } else {
+                    skipped_duplicates += 1;
+                }
+            }
+            if synced_store {
+                let _ = shell.save_bookmarks_store();
+            }
+            let _ = shell.roaming.save_profile();
+            let out = serde_json::json!({
+                "ok": true,
+                "imported_count": imported_count,
+                "skipped_duplicates": skipped_duplicates,
+                "total_count": shell.roaming.profile.bookmarks.len(),
+                "bookmarks": shell.roaming.profile.bookmarks
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/bookmarks/export-html" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            let pairs: Vec<(String, String)> = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .roaming
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .map(|b| (b.title.clone(), b.url.clone()))
+                    .collect()
+            };
+            let html = browser_import::format_netscape_bookmarks_html(&pairs);
+            HttpResponse::new("200 OK", "text/html; charset=utf-8", html.into_bytes())
+                .with_header(
+                    "Content-Disposition",
+                    "attachment; filename=\"singularity-bookmarks.html\"",
+                )
+        }
+        "/api/history/list" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let body = serde_json::to_vec(&shell.roaming.profile.history).unwrap_or_default();
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+        }
+        "/api/history/clear" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shell.roaming.profile.history.clear();
+            shell.history_store.clear_all();
+            let _ = shell.save_history_store();
+            let _ = shell.roaming.save_profile();
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/tokens/list" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            #[derive(Serialize)]
+            struct TokenSummaryDto {
+                id: String,
+                provider: String,
+                domain: String,
+                token_name: String,
+                masked_preview: String,
+                http_only: bool,
+                secure: bool,
+                updated_unix: u64,
+                kind: String,
+            }
+            let items: Vec<TokenSummaryDto> = shell
+                .roaming
+                .tokens
+                .sessions
+                .iter()
+                .map(|t| TokenSummaryDto {
+                    id: t.id.clone(),
+                    provider: t.provider.clone(),
+                    domain: t.domain.clone(),
+                    token_name: t.token_name.clone(),
+                    masked_preview: t.masked_preview(),
+                    http_only: t.http_only,
+                    secure: t.secure,
+                    updated_unix: t.updated_unix,
+                    kind: t.kind.clone(),
+                })
+                .collect();
+            let out = serde_json::json!({
+                "roaming_tokens_file": shell.roaming.tokens_file_path().to_string_lossy(),
+                "cipher": if cfg!(target_os = "windows") {
+                    "XChaCha20-Poly1305 AEAD + Windows DPAPI (CryptProtectData)"
+                } else {
+                    "XChaCha20-Poly1305 AEAD (OS Keyring / User-Bound Master Key)"
+                },
+                "items": items
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/tokens/add_manual" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let provider = body
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OAuth")
+                .trim()
+                .to_string();
+            let domain = body
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("local.token")
+                .trim()
+                .to_string();
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("access_token")
+                .trim()
+                .to_string();
+            let secret = body
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if secret.trim().is_empty() {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": "Token value cannot be empty." }),
+                );
+            }
+            let same_site = body
+                .get("same_site")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "strict" | "lax" | "none"))
+                .or_else(|| Some("lax".to_string()));
+            let host_only = body
+                .get("host_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rec = EncryptedAuthTokenRecord {
+                id: format!("{}::{}::{}", provider, domain, name),
+                provider,
+                domain,
+                path: "/".to_string(),
+                token_name: name,
+                secret_value: secret,
+                http_only: true,
+                secure: true,
+                same_site,
+                host_only,
+                expires_unix: None,
+                updated_unix: unix_now(),
+                kind: "oauth_token".to_string(),
+            };
+            match shell.roaming.upsert_token(rec) {
+                Ok(_) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
+                Err(e) => HttpResponse::json("500 Internal Server Error", &serde_json::json!({ "error": e })),
+            }
+        }
+        "/api/tokens/delete" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            match shell.roaming.remove_tokens_by_provider_or_id(target) {
+                Ok(removed) => {
+                    HttpResponse::json("200 OK", &serde_json::json!({ "ok": true, "removed": removed }))
+                }
+                Err(e) => HttpResponse::json(
+                    "500 Internal Server Error",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/tokens/clear_all" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            match shell.roaming.clear_all_tokens() {
+                Ok(()) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
+                Err(e) => HttpResponse::json(
+                    "500 Internal Server Error",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        "/api/settings/categories" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            #[derive(Serialize)]
+            struct CatDto {
+                slug: String,
+                name: String,
+                count: usize,
+            }
+            let cats: Vec<CatDto> = shell
+                .core
+                .settings
+                .category_counts()
+                .into_iter()
+                .map(|(c, count)| CatDto {
+                    slug: c.slug().to_string(),
+                    name: c.display_name().to_string(),
+                    count,
+                })
+                .collect();
+            let body = serde_json::to_vec(&cats).unwrap_or_default();
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+        }
+        "/api/settings/query" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let cat_slug = params.get("cat").map(|s| s.as_str()).unwrap_or("");
+            let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
+            let scroll: usize = params
+                .get("scroll")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let height: usize = params
+                .get("height")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(800);
+            let row_h: usize = params
+                .get("row_h")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(56);
+
+            let cat_filter = SettingCategory::ALL
+                .into_iter()
+                .find(|c| c.slug() == cat_slug);
+
+            let vp = shell
+                .core
+                .settings
+                .query_virtualized(cat_filter, q, scroll, height, row_h);
+
+            #[derive(Serialize)]
+            struct RowDto {
+                id: usize,
+                key: String,
+                title: String,
+                description: String,
+                val_type: String,
+                val_raw: String,
+                is_modified: bool,
+            }
+            #[derive(Serialize)]
+            struct VpDto {
+                total_matching: usize,
+                top_spacer_px: usize,
+                bottom_spacer_px: usize,
+                rows: Vec<RowDto>,
+            }
+
+            let rows = vp
+                .visible_slice
+                .into_iter()
+                .map(|e| {
+                    let (vt, vr) = match &e.current_value {
+                        SettingValue::Bool(b) => ("Bool", b.to_string()),
+                        SettingValue::Int(i) => ("Int", i.to_string()),
+                        SettingValue::Float(f) => ("Float", format!("{:.2}", f)),
+                        SettingValue::Text(s) => ("Text", s.clone()),
+                        SettingValue::ColorHex(c) => ("ColorHex", c.clone()),
+                    };
+                    RowDto {
+                        id: e.id,
+                        key: e.key.clone(),
+                        title: e.title.clone(),
+                        description: e.description.clone(),
+                        val_type: vt.into(),
+                        val_raw: vr,
+                        is_modified: e.is_modified(),
+                    }
+                })
+                .collect();
+
+            let out = VpDto {
+                total_matching: vp.total_matching_items,
+                top_spacer_px: vp.top_spacer_height_px,
+                bottom_spacer_px: vp.bottom_spacer_height_px,
+                rows,
+            };
+            let body = serde_json::to_vec(&out).unwrap_or_default();
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+        }
+        "/api/settings/set" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let vtype = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let val = body
+                .get("val")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let parsed_val = match vtype {
+                "Bool" => match val.as_str() {
+                    "true" => Some(SettingValue::Bool(true)),
+                    "false" => Some(SettingValue::Bool(false)),
+                    _ => None,
+                },
+                "Int" => val.parse::<i64>().ok().map(SettingValue::Int),
+                "Float" => val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(SettingValue::Float),
+                "ColorHex" => Some(SettingValue::ColorHex(val)),
+                _ => Some(SettingValue::Text(val)),
+            };
+            let Some(sv) = parsed_val else {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Invalid setting value." }),
+                );
+            };
+            match shell.core.settings.set(key, sv) {
+                Ok(_) => {
+                    shell.sync_runtime_from_settings();
+                    if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+                        let _ = shell.roaming.save_settings_toml(&toml_str);
+                    }
+                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
+                ),
+            }
+        }
+        "/api/settings/reset_all" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let count = shell.core.settings.reset_all_to_defaults();
+            shell.sync_runtime_from_settings();
+            if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+                let _ = shell.roaming.save_settings_toml(&toml_str);
+            }
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({ "ok": true, "reset_count": count }),
+            )
+        }
+        "/api/settings/export_toml" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let toml_str = shell
+                .core
+                .settings
+                .export_toml(false)
+                .unwrap_or_else(|e| e.to_string());
+            HttpResponse::text("200 OK", &toml_str)
+        }
+        "/api/mullvad/status" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let route = shell.core.mullvad_vpn.active_route();
+            let entry_label = format!(
+                "{} ({})",
+                route.entry_relay.country_code.to_uppercase(),
+                route.entry_relay.hostname
+            );
+            let exit_label = format!(
+                "{} ({})",
+                route.exit_relay.country_code.to_uppercase(),
+                route.exit_relay.hostname
+            );
+            let ks = shell.core.mullvad_vpn.kill_switch();
+            let assign = shell.core.mullvad_vpn.device_assignment();
+            let body = serde_json::json!({
+                "authenticated": shell.core.mullvad_vpn.is_authenticated(),
+                "connected": shell.core.mullvad_vpn.is_tunnel_connected(),
+                "real_tunnel": shell.core.mullvad_vpn.is_real_os_tunnel_active(),
+                "masked_account": shell.core.mullvad_vpn.masked_account().unwrap_or_else(|| "Not configured".into()),
+                "pubkey": shell.core.mullvad_vpn.local_public_key_base64(),
+                "ipv4": assign.map(|a| a.ipv4_address.as_str()).unwrap_or("Direct (Singularity Shield)"),
+                "dns": assign.map(|a| a.in_tunnel_dns_v4.as_str()).unwrap_or("DoH / Local Anti-Tracking"),
+                "route_badge": route.toolbar_badge_label(),
+                "entry_hostname": route.entry_relay.hostname,
+                "exit_hostname": route.exit_relay.hostname,
+                "multihop": route.multihop_enabled,
+                "entry_label": entry_label,
+                "exit_label": exit_label,
+                "strict_killswitch": ks.is_strict_enabled(),
+                "emergency_lockdown": ks.is_emergency_lockdown(),
+                "relays": shell.core.mullvad_vpn.available_relays(),
+            });
+            HttpResponse::json("200 OK", &body)
+        }
+        "/api/mullvad/auth" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let acc = body
+                .get("account")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let remember = body
+                .get("remember")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match shell.core.mullvad_vpn.authenticate_16_digit_account(&acc) {
+                Ok(_) => {
+                    let _ = shell.core.mullvad_vpn.connect_tunnel(true, true);
+                    if remember {
+                        shell.roaming.tokens.saved_mullvad_account = Some(acc);
+                        shell.roaming.profile.mullvad_auto_connect = true;
+                    } else {
+                        shell.roaming.tokens.saved_mullvad_account = None;
+                        shell.roaming.profile.mullvad_auto_connect = false;
+                    }
+                    let _ = shell.roaming.save_tokens();
+                    let _ = shell.roaming.save_profile();
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "real_tunnel": shell.core.mullvad_vpn.is_real_os_tunnel_active()
+                        }),
+                    )
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        "/api/mullvad/disconnect" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shell.core.mullvad_vpn.disconnect_and_engage_killswitch();
+            shell.roaming.profile.mullvad_auto_connect = false;
+            let _ = shell.roaming.save_profile();
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/mullvad/logout" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shell.core.mullvad_vpn.logout();
+            shell.core.mullvad_vpn.kill_switch().set_strict_enabled(false);
+            shell.core.mullvad_vpn.kill_switch().set_block_lan_rfc1918(false);
+            shell.roaming.tokens.saved_mullvad_account = None;
+            shell.roaming.profile.mullvad_auto_connect = false;
+            shell.roaming.profile.strict_mullvad_killswitch = false;
+            let _ = shell.roaming.save_tokens();
+            let _ = shell.roaming.save_profile();
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/mullvad/switch" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = body
+                .get("entry")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let exit = body
+                .get("exit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let multihop = body
+                .get("multihop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if shell
+                .core
+                .mullvad_vpn
+                .switch_relay_route(&entry, &exit, multihop)
+                .is_ok()
+            {
+                shell.roaming.profile.mullvad_entry_relay = entry;
+                shell.roaming.profile.mullvad_exit_relay = exit;
+                shell.roaming.profile.mullvad_multihop = multihop;
+                let _ = shell.roaming.save_profile();
+            }
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/mullvad/set_strict_ks" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let strict = body
+                .get("strict")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            shell.core.mullvad_vpn.kill_switch().set_strict_enabled(strict);
+            shell.core.mullvad_vpn.kill_switch().set_block_lan_rfc1918(strict);
+            shell.roaming.profile.strict_mullvad_killswitch = strict;
+            let _ = shell.roaming.save_profile();
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/mullvad/toggle_killswitch" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let ks = shell.core.mullvad_vpn.kill_switch();
+            let next = !ks.is_emergency_lockdown();
+            ks.set_emergency_lockdown(next);
+            HttpResponse::json("200 OK", &serde_json::json!({ "lockdown": next }))
+        }
+        "/api/mullvad/test_packet" => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let sample_http3 =
+                b"GET / HTTP/3\r\nHost: am.i.mullvad.net\r\nUser-Agent: Singularity/1.0\r\n\r\n";
+            match shell
+                .core
+                .mullvad_vpn
+                .transmit_browser_packet("am.i.mullvad.net", sample_http3)
+            {
+                Ok(wg_pkt) => {
+                    let hex_preview: String = wg_pkt
+                        .iter()
+                        .take(96)
+                        .map(|b| format!("{:02x}", b))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let msg = format!(
+                        "WireGuard Type-4 frame encrypted in Rust (local cryptographic simulation — no OS TUN tunnel active)\n\
+                         • HTTP/3 payload     : {} bytes\n\
+                         • DAITA padded block : 1360 bytes\n\
+                         • WireGuard frame    : {} bytes (16B header + 1360B ciphertext + 16B Poly1305 tag)\n\
+                         • Preview (96 bytes) : {} ...",
+                        sample_http3.len(),
+                        wg_pkt.len(),
+                        hex_preview
+                    );
+                    HttpResponse::text("200 OK", &msg)
+                }
+                Err(e) => HttpResponse::text("200 OK", &e),
+            }
+        }
+        "/api/vault/status" => {
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            let count = shell.vault.credentials().map(|c| c.len()).unwrap_or(0);
+            let out = serde_json::json!({
+                "has_file": shell.roaming.has_encrypted_vault_on_disk(),
+                "vault_path": shell.roaming.vault_file_path().to_string_lossy(),
+                "locked": shell.vault.is_locked(),
+                "count": count
+            });
+            HttpResponse::json("200 OK", &out)
+        }
+        "/api/vault/unlock" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            if let Some(retry_secs) = cfg
+                .vault_rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_locked()
+            {
+                return HttpResponse::json(
+                    "429 Too Many Requests",
+                    &serde_json::json!({
+                        "error": format!(
+                            "Too many failed unlock attempts. Please wait {} seconds.",
+                            retry_secs
+                        ),
+                        "retry_after_secs": retry_secs
+                    }),
+                )
+                .with_header("Retry-After", retry_secs.to_string());
+            }
+
+            let master = Zeroizing::new(
+                body.get("master")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+
+            // Snapshot vault path & KDF config under a short lock, then drop `shell_mutex`
+            // before disk I/O and Argon2id key derivation so the UI loop never freezes.
+            let (has_file, vault_path, kdf_cfg) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                (
+                    shell.roaming.has_encrypted_vault_on_disk(),
+                    shell.roaming.vault_file_path(),
+                    extract_vault_kdf_config(&shell),
+                )
+            };
+
+            if has_file {
+                if master.chars().count() < 4 {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({
+                            "error": "Master password must be at least 4 characters long."
+                        }),
+                    );
+                }
+
+                let env_str = match std::fs::read_to_string(&vault_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::json(
+                            "500 Internal Server Error",
+                            &serde_json::json!({
+                                "error": format!("Impossible de lire le coffre-fort: {}", e)
+                            }),
+                        );
+                    }
+                };
+
+                match EncryptedSingularityVaultEnvelope::unseal(&env_str, master.as_bytes()) {
+                    Ok(payload) => {
+                        let count = payload.credentials.len() + payload.passkeys.len();
+                        let mut candidate = SingularityVault::new_locked(kdf_cfg);
+                        if payload.passkeys.is_empty() {
+                            candidate.reset_unlocked_empty();
+                            for cred in payload.credentials {
+                                let _ = candidate.add_credential(cred);
+                            }
+                        } else if candidate
+                            .import_and_unlock_vault(&env_str, master.as_bytes())
+                            .is_err()
+                        {
+                            return HttpResponse::json(
+                                "500 Internal Server Error",
+                                &serde_json::json!({
+                                    "error": "Failed to load unlocked vault payload."
+                                }),
+                            );
+                        }
+
+                        cfg.vault_rate_limiter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_success();
+
+                        {
+                            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            shell.vault = candidate;
+                            shell.sync_runtime_from_settings();
+                            shell.set_verified_vault_master(master.as_bytes().to_vec());
+                        }
+                        if let Ok(mut cache) = cfg.vault_session_cache.lock() {
+                            *cache = Some(VaultSessionCache {
+                                master: Zeroizing::new(master.as_bytes().to_vec()),
+                            });
+                        }
+                        bump_state_revision();
+                        HttpResponse::json(
+                            "200 OK",
+                            &serde_json::json!({ "ok": true, "count": count }),
+                        )
+                    }
+                    Err(_) => {
+                        let wait_secs = cfg
+                            .vault_rate_limiter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure();
+                        let mut resp = HttpResponse::json(
+                            "401 Unauthorized",
+                            &serde_json::json!({
+                                "error": "Incorrect master password (AEAD authentication failed).",
+                                "retry_after_secs": wait_secs
+                            }),
+                        );
+                        if wait_secs > 0 {
+                            resp = resp.with_header("Retry-After", wait_secs.to_string());
+                        }
+                        resp
+                    }
+                }
+            } else {
+                // Require at least 8 Unicode characters when creating a brand-new vault.
+                if master.chars().count() < 8 {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({
+                            "error": "Master password must be at least 8 characters long."
+                        }),
+                    );
+                }
+
+                let empty_payload = VaultPlaintextPayload::default();
+                let sealed = match EncryptedSingularityVaultEnvelope::seal(
+                    &empty_payload,
+                    master.as_bytes(),
+                    kdf_cfg,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::json(
+                            "500 Internal Server Error",
+                            &serde_json::json!({ "error": e.to_string() }),
+                        );
+                    }
+                };
+
+                let write_res = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if shell.roaming.has_encrypted_vault_on_disk() {
+                        Err("Vault already exists on disk; please unlock it.".to_string())
+                    } else {
+                        match shell.roaming.write_vault_envelope_to_disk(&sealed) {
+                            Ok(()) => {
+                                shell.vault.reset_unlocked_empty();
+                                shell.sync_runtime_from_settings();
+                                shell.set_verified_vault_master(master.as_bytes().to_vec());
+                                Ok(())
+                            }
+                            Err(e) => {
+                                shell.lock_vault();
+                                Err(e)
+                            }
+                        }
+                    }
+                };
+
+                match write_res {
+                    Ok(()) => {
+                        cfg.vault_rate_limiter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_success();
+                        if let Ok(mut cache) = cfg.vault_session_cache.lock() {
+                            *cache = Some(VaultSessionCache {
+                                master: Zeroizing::new(master.as_bytes().to_vec()),
+                            });
+                        }
+                        bump_state_revision();
+                        HttpResponse::json_bytes("200 OK", b"{\"ok\":true,\"created\":true}")
+                    }
+                    Err(e) => {
+                        cfg.clear_vault_session_cache();
+                        HttpResponse::json(
+                            "500 Internal Server Error",
+                            &serde_json::json!({ "error": e }),
+                        )
+                    }
+                }
+            }
+        }
+        "/api/vault/lock" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.lock_vault();
+            }
+            cfg.clear_vault_session_cache();
+            bump_state_revision();
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/vault/list" => {
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            let now_sec = unix_now();
+
+            let Ok(creds) = shell.vault.credentials() else {
+                return HttpResponse::json_bytes("200 OK", b"[]");
+            };
+
+            let items: Vec<serde_json::Value> = creds
+                .iter()
+                .map(|c| {
+                    let totp_res = c
+                        .totp_secret_base32
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|sec| {
+                            generate_totp_code(
+                                sec,
+                                now_sec,
+                                c.totp_period_sec,
+                                c.totp_digits,
+                                c.totp_algorithm,
+                            )
+                            .ok()
+                        });
+                    let (totp_code, totp_rem) = match totp_res {
+                        Some((code, rem)) => (Some(code), rem),
+                        None => (None, c.totp_period_sec.max(1)),
+                    };
+                    serde_json::json!({
+                        "id": c.id,
+                        "origin": c.origin_url,
+                        "username": c.username,
+                        "totp_code": totp_code,
+                        "totp_rem": totp_rem,
+                    })
+                })
+                .collect();
+
+            let body = serde_json::to_vec(&items).unwrap_or_else(|_| b"[]".to_vec());
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+        }
+        "/api/vault/secret" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let found_secret = shell.vault.credentials().ok().and_then(|creds| {
+                creds
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| Zeroizing::new(c.password_secret.clone()))
+            });
+            if let Some(secret) = found_secret {
+                shell.touch_vault_activity();
+                #[derive(Serialize)]
+                struct VaultSecretResp<'a> {
+                    ok: bool,
+                    secret: &'a str,
+                }
+                let json_bytes = serde_json::to_vec(&VaultSecretResp {
+                    ok: true,
+                    secret: secret.as_str(),
+                })
+                .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+                return HttpResponse::new("200 OK", "application/json; charset=utf-8", json_bytes);
+            }
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":false}")
+        }
+        "/api/vault/add" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            let origin = body
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let user = body
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pass = Zeroizing::new(
+                body.get("pass")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let totp = body
+                .get("totp")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            if origin.is_empty() || pass.is_empty() {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": "Site and password are required." }),
+                );
+            }
+
+            let id = generate_unique_cred_id();
+            let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return HttpResponse::json(
+                        "401 Unauthorized",
+                        &serde_json::json!({ "error": "Vault is locked." }),
+                    );
+                }
+                if let Err(e) = shell.vault.add_credential(VaultCredentialEntry {
+                    id: id.clone(),
+                    origin_url: origin,
+                    username: user,
+                    password_secret: (*pass).clone(),
+                    totp_secret_base32: totp,
+                    totp_algorithm: TotpAlgorithm::Sha1,
+                    totp_digits: 6,
+                    totp_period_sec: 30,
+                    notes: String::new(),
+                }) {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({ "error": e }),
+                    );
+                }
+                shell.touch_vault_activity();
+                let creds = shell
+                    .vault
+                    .credentials()
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                let passkeys = shell
+                    .vault
+                    .passkeys()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default();
+                let kdf = extract_vault_kdf_config(&shell);
+                (creds, passkeys, kdf)
+            };
+
+            // Run Argon2id sealing outside `shell_mutex` whenever cached session key is available.
+            let cached_master = cfg
+                .vault_session_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
+
+            let persist_res: Result<(), String> = if let Some(master) = cached_master {
+                let payload = VaultPlaintextPayload {
+                    credentials: creds_snapshot,
+                    passkeys: passkeys_snapshot,
+                };
+                match EncryptedSingularityVaultEnvelope::seal(&payload, master.as_slice(), kdf_cfg)
+                {
+                    Ok(sealed) => {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if shell.vault.is_locked() {
+                            Err("Vault was locked before save completed.".to_string())
+                        } else {
+                            shell
+                                .roaming
+                                .write_vault_envelope_to_disk(&sealed)
+                                .map(|()| shell.touch_vault_activity())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.persist_unlocked_vault_to_disk()
+            };
+
+            if let Err(e) = persist_res {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = shell.vault.remove_credential(&id);
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    &serde_json::json!({ "error": format!("Failed to save vault to disk: {}", e) }),
+                );
+            }
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/vault/delete" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let id = body
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let (removed_entry, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return HttpResponse::json(
+                        "401 Unauthorized",
+                        &serde_json::json!({ "error": "Vault is locked." }),
+                    );
+                }
+                let removed = shell
+                    .vault
+                    .credentials()
+                    .ok()
+                    .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
+                let _ = shell.vault.remove_credential(&id);
+                shell.touch_vault_activity();
+                let creds = shell
+                    .vault
+                    .credentials()
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                let passkeys = shell
+                    .vault
+                    .passkeys()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default();
+                let kdf = extract_vault_kdf_config(&shell);
+                (removed, creds, passkeys, kdf)
+            };
+
+            // Seal outside `shell_mutex` and restore the deleted entry in memory on any error.
+            let cached_master = cfg
+                .vault_session_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
+
+            let persist_res: Result<(), String> = if let Some(master) = cached_master {
+                let payload = VaultPlaintextPayload {
+                    credentials: creds_snapshot,
+                    passkeys: passkeys_snapshot,
+                };
+                match EncryptedSingularityVaultEnvelope::seal(&payload, master.as_slice(), kdf_cfg)
+                {
+                    Ok(sealed) => {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if shell.vault.is_locked() {
+                            Err("Vault was locked before save completed.".to_string())
+                        } else {
+                            shell
+                                .roaming
+                                .write_vault_envelope_to_disk(&sealed)
+                                .map(|()| shell.touch_vault_activity())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.persist_unlocked_vault_to_disk()
+            };
+
+            if let Err(e) = persist_res {
+                if let Some(entry) = removed_entry {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shell.vault.add_credential(entry);
+                }
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    &serde_json::json!({ "error": format!("Failed to save vault to disk: {}", e) }),
+                );
+            }
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/vault/audit" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let pw = Zeroizing::new(
+                body.get("pw")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let (breached, entropy) = shell.vault.audit_password_security(&pw);
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({ "breached": breached, "entropy": entropy }),
+            )
+        }
+        "/api/vault/export" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return HttpResponse::text("400 Bad Request", "Vault is locked");
+                }
+                shell.touch_vault_activity();
+                let creds = shell
+                    .vault
+                    .credentials()
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                let passkeys = shell
+                    .vault
+                    .passkeys()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default();
+                let kdf = extract_vault_kdf_config(&shell);
+                (creds, passkeys, kdf)
+            };
+
+            let cached_master = cfg
+                .vault_session_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
+
+            let export_res = if let Some(master) = cached_master {
+                let payload = VaultPlaintextPayload {
+                    credentials: creds_snapshot,
+                    passkeys: passkeys_snapshot,
+                };
+                EncryptedSingularityVaultEnvelope::seal(&payload, master.as_slice(), kdf_cfg)
+                    .map(Zeroizing::new)
+                    .map_err(|e| e.to_string())
+            } else {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.export_verified_vault().map(Zeroizing::new)
+            };
+
+            match export_res {
+                Ok(exported) => HttpResponse::new(
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    exported.as_bytes().to_vec(),
+                ),
+                Err(e) => HttpResponse::text("400 Bad Request", &e),
+            }
+        }
+        "/api/clipboard/clear" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let cleared = clear_system_clipboard();
+            HttpResponse::json("200 OK", &serde_json::json!({ "ok": cleared }))
+        }
+        "/api/preconnect" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let Ok(scrubbed_url) = check_navigation_policy(url, shell_mutex) else {
+                return HttpResponse::json(
+                    "403 Forbidden",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": "Preconnect blocked by navigation security policy."
+                    }),
+                );
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = shell.core.preconnect_pool.evaluate_link_intent(
+                &scrubbed_url,
+                HoverIntentSignal::MouseOver {
+                    dwell_ms: 80,
+                    velocity_px_per_sec: 50.0,
+                },
+            );
+            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+        }
+        "/api/open_isolated_window" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            match check_navigation_policy(url, shell_mutex) {
+                Ok(scrubbed_url) => {
+                    if !is_safe_launch_url(&scrubbed_url) {
+                        return HttpResponse::json(
+                            "400 Bad Request",
+                            &serde_json::json!({
+                                "ok": false,
+                                "error": "Refused unsafe isolated window URL."
+                            }),
+                        );
+                    }
+                    launch_native_chromium_window(&scrubbed_url);
+                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                }
+                Err(reason) => HttpResponse::json(
+                    "403 Forbidden",
+                    &serde_json::json!({ "ok": false, "error": reason }),
+                ),
+            }
+        }
+        "/api/navigate_check" => {
+            let raw_url = params.get("url").cloned().unwrap_or_default();
+            let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(&raw_url);
+            match check_navigation_policy(&raw_url, shell_mutex) {
+                Ok(allowed_url) => HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "allowed": true,
+                        "scrubbed_url": allowed_url,
+                    }),
+                ),
+                Err(reason) => HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "allowed": false,
+                        "reason": reason,
+                        "scrubbed_url": scrubbed_url,
+                    }),
+                ),
+            }
+        }
+        "/api/updater/check" => match crate::updater::check_for_updates() {
+            Ok(info) => {
+                let body = serde_json::to_vec(&info).unwrap_or_default();
+                HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+            }
+            Err(err) => HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({ "error": err, "current_version": env!("CARGO_PKG_VERSION") }),
+            ),
+        },
+        "/api/updater/progress" => {
+            let snap = crate::updater::get_update_progress();
+            let body = serde_json::to_vec(&snap).unwrap_or_default();
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+        }
+        "/api/updater/run" => {
+            if let Err(r) = require_post() {
+                return r;
+            }
+            let snap = crate::updater::start_self_update_async();
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "status": "started",
+                    "progress": snap
+                }),
+            )
+        }
+        _ => crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
+            .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found")),
+    }
+}
+

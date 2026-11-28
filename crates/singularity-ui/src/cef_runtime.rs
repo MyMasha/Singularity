@@ -6,8 +6,9 @@
 //!   (one GPU process, one Network Service, one Storage Service — eliminates multi-window
 //!   WebView2 process-tree duplication!).
 //! - **Zero Microsoft Edge bloat**: disables `BackForwardCache`, `OptimizationHints`, `MediaRouter`,
-//!   `Translate`, `AutofillServerCommunication`, component updates, background networking, and
-//!   enforces `--process-per-site` + bounded 64 MiB disk / 32 MiB media caches.
+//!   `Translate`, `AutofillServerCommunication`, component updates, background networking, uses
+//!   Chromium's native process-per-site-instance isolation + `--js-flags=--max-semi-space-size=32`,
+//!   and caps disk/media caches at 64 MiB.
 //! - **Real Chromium Network-Layer uBlock Blocker**: cancels ads & trackers in
 //!   `ResourceRequestHandler::on_before_resource_load` BEFORE Chromium connects or allocates RAM.
 //! - **Native V8 `window.ipc.postMessage` + Document-Start Injection**: binds `window.ipc` and runs
@@ -18,9 +19,9 @@
 #![cfg(target_os = "windows")]
 
 use crate::roaming_store::{
-    classify_auth_cookie, classify_tracker_or_malicious_cookie,
-    is_protected_session_or_functional_cookie, unix_now, CookieThreatKind,
-    EncryptedAuthTokenRecord,
+    classify_auth_cookie, classify_tracker_or_malicious_cookie, is_google_accounts_domain,
+    is_protected_session_or_functional_cookie, is_transient_google_login_cookie, unix_now,
+    CookieThreatKind, EncryptedAuthTokenRecord,
 };
 use crate::shell::SingularityBrowserShell;
 use cef::*;
@@ -1116,11 +1117,11 @@ wrap_app! {
             };
 
             // Pure Chromium aggressive RAM-optimization & zero-bloat flags (0% Edge):
-            // - `--process-per-site`: consolidates same-site tabs into 1 renderer process
+            // - Uses native Chromium process-per-site-instance isolation so heavy SPAs (e.g. multiple
+            //   YouTube tabs) never share a single 4 GiB V8 Isolate / 16 MiB Scavenger semi-space
             // - Disables `BackForwardCache` (saves 30-50% per-tab RAM!) and unused background services
-            // - Caps disk cache (64 MiB) & media cache (32 MiB)
+            // - Caps disk cache (64 MiB) & media cache (64 MiB)
             let switches = [
-                "process-per-site",
                 "disable-sync",
                 "disable-domain-reliability",
                 "disable-breakpad",
@@ -1171,6 +1172,7 @@ wrap_app! {
                 ("enable-features", enable_feats.as_str()),
                 ("disable-blink-features", "AutomationControlled"),
                 ("autoplay-policy", "no-user-gesture-required"),
+                ("js-flags", "--max-semi-space-size=32"),
                 ("disk-cache-size", "67108864"),
                 ("media-cache-size", "67108864"),
             ];
@@ -1409,7 +1411,10 @@ impl CefRuntimeGuard {
             windowless_rendering_enabled: 0,
             root_cache_path: CefString::from(profile_str.as_str()),
             cache_path: CefString::from(profile_str.as_str()),
-            persist_session_cookies: 1,
+            // Match standard Chrome: persist long-lived cookies with explicit `Expires` in
+            // `cache_path` natively, WITHOUT persisting transient session-only CSRF/OAuth cookies
+            // across restarts (which triggers `accounts.google.com/CookieMismatch`).
+            persist_session_cookies: 0,
             cookieable_schemes_list: CefString::from("chrome-extension"),
             cookieable_schemes_exclude_defaults: 0,
             background_color: 0xFF00_0000, // OLED Pure Black (#000000) — zero white flash
@@ -1538,7 +1543,7 @@ pub fn create_isolated_request_context(cache_path: &Path) -> Option<RequestConte
     let path_str = cache_path.to_string_lossy();
     let settings = RequestContextSettings {
         cache_path: CefString::from(path_str.as_ref()),
-        persist_session_cookies: 1,
+        persist_session_cookies: 0,
         ..Default::default()
     };
     request_context_create_context(Some(&settings), None)
@@ -1784,6 +1789,39 @@ pub fn drain_browsers_before_shutdown(timeout: std::time::Duration) -> usize {
     open_cef_browser_count()
 }
 
+/// Strict HTTPS-only allowlist of legitimate OAuth/SSO popup endpoints that require `window.opener`
+/// and `postMessage` handoffs (e.g. Sign in with Google / Microsoft / Apple / GitHub / Discord).
+pub(crate) fn is_legitimate_oauth_popup_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") else {
+        return false;
+    };
+    let Some((host, _port)) = parse_http_host_port(trimmed) else {
+        return false;
+    };
+    let after_auth = rest
+        .find(['/', '?', '#'])
+        .map(|idx| &rest[idx..])
+        .unwrap_or("/");
+    let path_lower = after_auth
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_ascii_lowercase();
+
+    match host.as_str() {
+        "accounts.google.com"
+        | "accounts.youtube.com"
+        | "login.microsoftonline.com"
+        | "login.live.com"
+        | "appleid.apple.com"
+        | "idmsa.apple.com" => true,
+        "github.com" => path_lower == "/login/oauth" || path_lower.starts_with("/login/oauth/"),
+        "discord.com" => path_lower == "/oauth2" || path_lower.starts_with("/oauth2/"),
+        _ => false,
+    }
+}
+
 wrap_life_span_handler! {
     struct SingularityLifeSpanHandler {
         cfg: ClientConfig,
@@ -1932,6 +1970,40 @@ wrap_life_span_handler! {
                         last_drag_data_image: Arc::new(Mutex::new(None)),
                     };
                     *client_slot = Some(SingularityCefClient::new(pip_cfg));
+                }
+                return 0;
+            }
+            if !self.cfg.is_ui
+                && (is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP)
+                && is_legitimate_oauth_popup_url(&url)
+                && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                && !self.cfg.is_blocked_by_kill_switch(&url)
+            {
+                if let Some(wi) = window_info {
+                    wi.runtime_style = RuntimeStyle::ALLOY;
+                }
+                if let Some(client_slot) = client {
+                    let oauth_popup_cfg = ClientConfig {
+                        is_ui: false,
+                        is_ext_popup: false,
+                        is_standalone_popup: true,
+                        tab_id: 0,
+                        bind_port: self.cfg.bind_port,
+                        sink: Arc::clone(&self.cfg.sink),
+                        shared_shell: Arc::clone(&self.cfg.shared_shell),
+                        kill_switch: Arc::clone(&self.cfg.kill_switch),
+                        download_resolver: Arc::clone(&self.cfg.download_resolver),
+                        downloads: Arc::new(Mutex::new(HashMap::new())),
+                        last_user_gesture_ms: Arc::new(AtomicU64::new(if user_gesture != 0 {
+                            monotonic_millis()
+                        } else {
+                            0
+                        })),
+                        no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+                        last_drag_files: Arc::new(Mutex::new(None)),
+                        last_drag_data_image: Arc::new(Mutex::new(None)),
+                    };
+                    *client_slot = Some(SingularityCefClient::new(oauth_popup_cfg));
                 }
                 return 0;
             }
@@ -2285,9 +2357,33 @@ fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
             "ggpht.com",
             "google.com",
             "google.fr",
+            "google.de",
+            "google.co.uk",
+            "google.es",
+            "google.it",
+            "google.ca",
+            "google.co.jp",
+            "google.jp",
+            "google.be",
+            "google.ch",
+            "google.nl",
+            "google.com.au",
+            "google.co.in",
+            "google.com.br",
+            "google.pl",
+            "google.se",
+            "google.pt",
+            "google.at",
+            "google.ie",
+            "google.co.kr",
+            "google.com.mx",
             "gstatic.com",
             "googleusercontent.com",
             "googleapis.com",
+            "withgoogle.com",
+            "gvt1.com",
+            "gvt2.com",
+            "pki.goog",
         ],
         &["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"],
         &[
@@ -3637,6 +3733,7 @@ pub fn spawn_cef_child_browser(
 struct CookieHygieneFinalize {
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
     save_tokens: bool,
+    visited_count: AtomicUsize,
     captured: Mutex<Vec<EncryptedAuthTokenRecord>>,
     stats: Mutex<(usize, usize, usize)>,
     on_done: Option<Arc<dyn Fn(usize, usize, usize, usize) + Send + Sync>>,
@@ -3645,19 +3742,23 @@ struct CookieHygieneFinalize {
 impl Drop for CookieHygieneFinalize {
     fn drop(&mut self) {
         let synced = if self.save_tokens {
+            let visited_any = self.visited_count.load(Ordering::Acquire) > 0;
             let batch = self
                 .captured
                 .lock()
                 .ok()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
-            if batch.is_empty() {
+            if !visited_any && batch.is_empty() {
                 0
             } else if let Ok(mut shell) = self.shared_shell.lock() {
                 if shell.private_browsing_active {
                     0
                 } else {
-                    shell.roaming.upsert_tokens_batch(batch).unwrap_or(0)
+                    shell
+                        .roaming
+                        .reconcile_cookie_tokens_snapshot(batch, visited_any)
+                        .unwrap_or(0)
                 }
             } else {
                 0
@@ -3690,6 +3791,7 @@ wrap_cookie_visitor! {
             delete_cookie: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if let Some(c) = cookie {
+                self.fin.visited_count.fetch_add(1, Ordering::Relaxed);
                 let domain = c.domain.to_string();
                 let name = c.name.to_string();
                 let value = c.value.to_string();
@@ -3698,7 +3800,8 @@ wrap_cookie_visitor! {
                 let mut deleted = false;
                 let dom_lower = domain.trim().to_ascii_lowercase();
                 let is_ext_scheme = dom_lower.starts_with("chrome-extension");
-                if self.purge_trackers && !is_ext_scheme {
+                let is_google_accounts = is_google_accounts_domain(&domain);
+                if self.purge_trackers && !is_ext_scheme && !is_google_accounts {
                     let mut threat = classify_tracker_or_malicious_cookie(&domain, &name, &value);
                     let is_ext_host = if !domain.is_empty() {
                         self.fin
@@ -3758,7 +3861,12 @@ wrap_cookie_visitor! {
                     }
                 }
 
-                if !deleted && self.fin.save_tokens && !value.is_empty() && !domain.is_empty() {
+                if !deleted
+                    && self.fin.save_tokens
+                    && !value.is_empty()
+                    && !domain.is_empty()
+                    && !is_transient_google_login_cookie(&domain, &name)
+                {
                     if let Some(provider) = classify_auth_cookie(&domain, &name) {
                         let now_unix_u64 = unix_now();
                         let now_unix = now_unix_u64 as i64;
@@ -3776,6 +3884,11 @@ wrap_cookie_visitor! {
                         if !is_expired {
                             let is_host_prefix = name.to_ascii_lowercase().starts_with("__host-");
                             let host_only = is_host_prefix || !domain.starts_with('.');
+                            let effective_path = if is_host_prefix || path.is_empty() {
+                                "/".to_string()
+                            } else {
+                                path
+                            };
                             let same_site = if c.same_site == CookieSameSite::STRICT_MODE {
                                 Some("strict".to_string())
                             } else if c.same_site == CookieSameSite::LAX_MODE {
@@ -3783,18 +3896,19 @@ wrap_cookie_visitor! {
                             } else if c.same_site == CookieSameSite::NO_RESTRICTION {
                                 Some("none".to_string())
                             } else {
-                                None
+                                Some("unspecified".to_string())
+                            };
+                            let id = if effective_path == "/" {
+                                format!("{}::{}::{}", provider, domain, name)
+                            } else {
+                                format!("{}::{}::{}::{}", provider, domain, effective_path, name)
                             };
                             if let Ok(mut cap) = self.fin.captured.lock() {
                                 cap.push(EncryptedAuthTokenRecord {
-                                    id: format!("{}::{}::{}", provider, domain, name),
+                                    id,
                                     provider: provider.to_string(),
                                     domain,
-                                    path: if is_host_prefix || path.is_empty() {
-                                        "/".to_string()
-                                    } else {
-                                        path
-                                    },
+                                    path: effective_path,
                                     token_name: name,
                                     secret_value: value,
                                     http_only: c.httponly != 0,
@@ -3843,9 +3957,102 @@ wrap_completion_callback! {
     }
 }
 
+/// Resolves exact CEF `CookieSameSite` for cookie hydration, preserving `UNSPECIFIED` (instead of
+/// silently coercing to `LAX_MODE`) and mapping both `__Secure-3P*` and `__Host-3P*` cookies to
+/// `NO_RESTRICTION` when `secure_flag` is set.
+pub(crate) fn resolve_cef_cookie_same_site(
+    lower_name: &str,
+    same_site: Option<&str>,
+    secure_flag: bool,
+) -> CookieSameSite {
+    let is_3p_cookie =
+        lower_name.starts_with("__secure-3p") || lower_name.starts_with("__host-3p");
+    match same_site.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("strict") => CookieSameSite::STRICT_MODE,
+        Some("lax") => CookieSameSite::LAX_MODE,
+        Some("none") | Some("no_restriction") => {
+            if secure_flag {
+                CookieSameSite::NO_RESTRICTION
+            } else {
+                CookieSameSite::UNSPECIFIED
+            }
+        }
+        Some("unspecified") | None => {
+            if is_3p_cookie && secure_flag {
+                CookieSameSite::NO_RESTRICTION
+            } else {
+                CookieSameSite::UNSPECIFIED
+            }
+        }
+        _ => {
+            if is_3p_cookie && secure_flag {
+                CookieSameSite::NO_RESTRICTION
+            } else {
+                CookieSameSite::UNSPECIFIED
+            }
+        }
+    }
+}
+
+/// Decides whether a persisted `tokens.enc` cookie record should be hydrated into Chromium's
+/// native SQLite cookie store.
+/// - Never hydrates expired cookies or transient/rotating Google login cookies (`__Host-GAPS`,
+///   `LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `OTZ`, `ACCOUNT_CHOOSER`, `SMSV`, etc.).
+/// - Never overwrites or resurrects cookies into a Chromium SQLite store that already contains
+///   live cookies for that domain or auth provider (hydration is strictly for empty/migrated
+///   stores so rotated or logged-out cookies can never cause `CookieMismatch`).
+/// - Preserves exact `(raw_domain, name, path, host_only)` uniqueness.
+pub(crate) fn should_hydrate_cookie_record(
+    rec: &EncryptedAuthTokenRecord,
+    now_unix: i64,
+    existing_exact: &HashSet<(String, String, String, bool)>,
+    existing_domains: &HashSet<String>,
+    existing_providers: &HashSet<&'static str>,
+) -> bool {
+    if rec.kind != "cookie_session" || rec.domain.is_empty() || rec.token_name.is_empty() {
+        return false;
+    }
+    if let Some(exp) = rec.expires_unix {
+        if exp <= now_unix {
+            return false;
+        }
+    }
+    if is_transient_google_login_cookie(&rec.domain, &rec.token_name) {
+        return false;
+    }
+    let lower_name = rec.token_name.to_ascii_lowercase();
+    let is_host_prefix = lower_name.starts_with("__host-");
+    let raw_dom_lower = rec.domain.trim().to_ascii_lowercase();
+    let clean_dom = raw_dom_lower.trim_start_matches('.').to_string();
+    if clean_dom.is_empty() {
+        return false;
+    }
+    let is_host_only = is_host_prefix || rec.host_only || !raw_dom_lower.starts_with('.');
+    let effective_path = if is_host_prefix || rec.path.is_empty() {
+        "/".to_string()
+    } else {
+        rec.path.clone()
+    };
+
+    if existing_exact.contains(&(raw_dom_lower, lower_name, effective_path, is_host_only)) {
+        return false;
+    }
+    if existing_domains.contains(&clean_dom) {
+        return false;
+    }
+    if let Some(provider) = classify_auth_cookie(&rec.domain, &rec.token_name) {
+        if existing_providers.contains(provider) {
+            return false;
+        }
+    }
+    true
+}
+
 struct HydrateFinalize {
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
-    existing: Mutex<HashSet<(String, String)>>,
+    existing_exact: Mutex<HashSet<(String, String, String, bool)>>,
+    existing_domains: Mutex<HashSet<String>>,
+    existing_providers: Mutex<HashSet<&'static str>>,
     manager: CookieManager,
     visit_done: Arc<AtomicBool>,
     pending_sets: Arc<AtomicUsize>,
@@ -3861,33 +4068,55 @@ impl Drop for HydrateFinalize {
             .filter(|s| !s.private_browsing_active)
             .map(|s| s.roaming.tokens.sessions.clone())
             .unwrap_or_default();
-        let seen = self.existing.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let seen_exact = self
+            .existing_exact
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let seen_domains = self
+            .existing_domains
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let seen_providers = self
+            .existing_providers
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let now_unix = unix_now() as i64;
         for rec in sessions {
-            if rec.kind != "cookie_session"
-                || rec.domain.is_empty()
-                || rec.token_name.is_empty()
-            {
+            if !should_hydrate_cookie_record(
+                &rec,
+                now_unix,
+                &seen_exact,
+                &seen_domains,
+                &seen_providers,
+            ) {
                 continue;
-            }
-            // SECURITY (N3 #26): Skip already-expired auth cookies.
-            if let Some(exp) = rec.expires_unix {
-                if exp <= now_unix {
-                    continue;
-                }
             }
             let lower_name = rec.token_name.to_ascii_lowercase();
             let is_host_prefix = lower_name.starts_with("__host-");
             let clean_dom = rec.domain.trim_start_matches('.').to_ascii_lowercase();
-            if clean_dom.is_empty() {
-                continue;
-            }
-            if seen.contains(&(clean_dom.clone(), lower_name.clone())) {
-                continue;
-            }
-            let cookie_url = format!("https://{}/", clean_dom);
+            let effective_path = if is_host_prefix || rec.path.is_empty() {
+                "/"
+            } else {
+                rec.path.as_str()
+            };
+            let cookie_url = format!(
+                "https://{}{}",
+                clean_dom,
+                if effective_path.starts_with('/') {
+                    effective_path
+                } else {
+                    "/"
+                }
+            );
             let is_host_only = is_host_prefix || rec.host_only || !rec.domain.starts_with('.');
-            let is_3p_cookie = lower_name.starts_with("__secure-3p");
+            let is_3p_cookie =
+                lower_name.starts_with("__secure-3p") || lower_name.starts_with("__host-3p");
             let secure_flag = if is_host_prefix
                 || rec.secure
                 || lower_name.starts_with("__secure-")
@@ -3897,30 +4126,8 @@ impl Drop for HydrateFinalize {
             } else {
                 0
             };
-            // SECURITY (N3 #26): Preserve exact SameSite mode (never downgrade `Strict` to `Lax`).
-            let same_site = match rec
-                .same_site
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("strict") => CookieSameSite::STRICT_MODE,
-                Some("lax") => CookieSameSite::LAX_MODE,
-                Some("none") | Some("no_restriction") => {
-                    if secure_flag != 0 {
-                        CookieSameSite::NO_RESTRICTION
-                    } else {
-                        CookieSameSite::LAX_MODE
-                    }
-                }
-                _ => {
-                    if is_3p_cookie && secure_flag != 0 {
-                        CookieSameSite::NO_RESTRICTION
-                    } else {
-                        CookieSameSite::LAX_MODE
-                    }
-                }
-            };
+            let same_site =
+                resolve_cef_cookie_same_site(&lower_name, rec.same_site.as_deref(), secure_flag != 0);
             let mut cef_cookie = Cookie {
                 name: CefString::from(rec.token_name.as_str()),
                 value: CefString::from(rec.secret_value.as_str()),
@@ -3930,11 +4137,7 @@ impl Drop for HydrateFinalize {
                 } else {
                     CefString::from(rec.domain.as_str())
                 },
-                path: CefString::from(if is_host_prefix || rec.path.is_empty() {
-                    "/"
-                } else {
-                    rec.path.as_str()
-                }),
+                path: CefString::from(effective_path),
                 secure: secure_flag,
                 httponly: if rec.http_only { 1 } else { 0 },
                 same_site,
@@ -3982,14 +4185,31 @@ wrap_cookie_visitor! {
             _delete_cookie: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if let Some(c) = cookie {
-                let dom = c
-                    .domain
-                    .to_string()
-                    .trim_start_matches('.')
-                    .to_ascii_lowercase();
-                let name = c.name.to_string().to_ascii_lowercase();
-                if let Ok(mut set) = self.fin.existing.lock() {
-                    set.insert((dom, name));
+                let raw_dom = c.domain.to_string();
+                let raw_dom_lower = raw_dom.trim().to_ascii_lowercase();
+                let clean_dom = raw_dom_lower.trim_start_matches('.').to_string();
+                let raw_name = c.name.to_string();
+                let name_lower = raw_name.to_ascii_lowercase();
+                let raw_path = c.path.to_string();
+                let effective_path = if raw_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    raw_path
+                };
+                let host_only =
+                    name_lower.starts_with("__host-") || !raw_dom_lower.starts_with('.');
+                if let Ok(mut set) = self.fin.existing_exact.lock() {
+                    set.insert((raw_dom_lower, name_lower, effective_path, host_only));
+                }
+                if !clean_dom.is_empty() {
+                    if let Ok(mut doms) = self.fin.existing_domains.lock() {
+                        doms.insert(clean_dom);
+                    }
+                }
+                if let Some(provider) = classify_auth_cookie(&raw_dom, &raw_name) {
+                    if let Ok(mut provs) = self.fin.existing_providers.lock() {
+                        provs.insert(provider);
+                    }
                 }
             }
             1
@@ -4013,11 +4233,15 @@ wrap_cookie_visitor! {
             if let Some(c) = cookie {
                 let dom = c.domain.to_string();
                 let name = c.name.to_string();
+                let path = c.path.to_string();
+                let effective_path = if path.is_empty() { "/" } else { path.as_str() };
                 if let Some(prov) = classify_auth_cookie(&dom, &name) {
                     let cid = format!("{}::{}::{}", prov, dom, name);
+                    let cid_with_path = format!("{}::{}::{}::{}", prov, dom, effective_path, name);
                     if self.target.eq_ignore_ascii_case("ALL")
                         || prov.eq_ignore_ascii_case(&self.target)
                         || cid == self.target
+                        || cid_with_path == self.target
                     {
                         if let Some(del) = delete_cookie {
                             *del = 1;
@@ -4055,7 +4279,9 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
     {
         let fin = Arc::new(HydrateFinalize {
             shared_shell: Arc::clone(shared_shell),
-            existing: Mutex::new(HashSet::new()),
+            existing_exact: Mutex::new(HashSet::new()),
+            existing_domains: Mutex::new(HashSet::new()),
+            existing_providers: Mutex::new(HashSet::new()),
             manager: mgr.clone(),
             visit_done: Arc::clone(&visit_done),
             pending_sets: Arc::clone(&pending_sets),
@@ -4133,6 +4359,7 @@ pub fn run_cookie_hygiene_cef(
     let fin = Arc::new(CookieHygieneFinalize {
         shared_shell: Arc::clone(shared_shell),
         save_tokens,
+        visited_count: AtomicUsize::new(0),
         captured: Mutex::new(Vec::new()),
         stats: Mutex::new((0, 0, 0)),
         on_done,
@@ -5096,5 +5323,202 @@ mod tests {
         );
         // Second attempt must fail (already consumed)
         assert!(consume(&ok_decoded).is_none());
+    }
+
+    #[test]
+    fn test_oauth_popup_allowlist_and_google_ecosystem_cctlds() {
+        // Legitimate HTTPS OAuth/SSO popup endpoints are allowed
+        for ok in [
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=123",
+            "https://accounts.youtube.com/accounts/SetSID?ssdc=1",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            "https://login.live.com/oauth20_authorize.srf",
+            "https://appleid.apple.com/auth/authorize",
+            "https://github.com/login/oauth/authorize?client_id=xyz",
+            "https://discord.com/oauth2/authorize?client_id=999",
+        ] {
+            assert!(
+                is_legitimate_oauth_popup_url(ok),
+                "Expected legitimate OAuth popup URL to be allowed: {ok}"
+            );
+        }
+
+        // Plain HTTP, non-OAuth paths, spoofed hosts, and local IPC URLs are strictly rejected
+        for bad in [
+            "http://accounts.google.com/o/oauth2/v2/auth",
+            "https://accounts.google.com.evil.test/o/oauth2/v2/auth",
+            "https://github.com/MyMasha/Singularity",
+            "https://discord.com/channels/1/2",
+            "https://example.com/popup",
+            "http://127.0.0.1:54321/",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                !is_legitimate_oauth_popup_url(bad),
+                "Expected non-OAuth / unsafe popup URL to be rejected: {bad}"
+            );
+        }
+
+        // Google ccTLDs & auth/asset domains share the Google/YouTube platform ecosystem
+        for regional in [
+            "www.google.fr",
+            "www.google.de",
+            "www.google.co.uk",
+            "www.google.es",
+            "www.google.it",
+            "www.google.ca",
+            "www.google.co.jp",
+            "www.google.be",
+            "www.google.ch",
+            "www.google.nl",
+            "www.google.com.au",
+            "www.google.co.in",
+            "www.youtube.com",
+            "accounts.youtube.com",
+            "gvt1.com",
+            "withgoogle.com",
+        ] {
+            assert!(
+                is_same_platform_ecosystem("accounts.google.com", regional),
+                "Expected accounts.google.com <-> {regional} to be same ecosystem"
+            );
+        }
+        assert!(!is_same_platform_ecosystem("accounts.google.com", "evil.example.com"));
+    }
+
+    #[test]
+    fn test_cookie_hydration_guards_same_site_and_no_transient_resurrection() {
+        // 1. SameSite resolution: `__Host-3P*` and `__Secure-3P*` default to NO_RESTRICTION,
+        //    while unspecified cookies preserve UNSPECIFIED instead of being coerced to LAX_MODE.
+        assert!(
+            resolve_cef_cookie_same_site("__host-3plsid", None, true)
+                == CookieSameSite::NO_RESTRICTION
+        );
+        assert!(
+            resolve_cef_cookie_same_site("__secure-3psid", Some("unspecified"), true)
+                == CookieSameSite::NO_RESTRICTION
+        );
+        assert!(
+            resolve_cef_cookie_same_site("sid", None, true) == CookieSameSite::UNSPECIFIED
+        );
+        assert!(
+            resolve_cef_cookie_same_site("sid", Some("unspecified"), true)
+                == CookieSameSite::UNSPECIFIED
+        );
+        assert!(
+            resolve_cef_cookie_same_site("sid", Some("strict"), true)
+                == CookieSameSite::STRICT_MODE
+        );
+        assert!(
+            resolve_cef_cookie_same_site("sid", Some("lax"), true) == CookieSameSite::LAX_MODE
+        );
+
+        let now = unix_now() as i64;
+        let future = Some(now + 86_400);
+        let mk_rec = |domain: &str, path: &str, name: &str, host_only: bool, exp: Option<i64>| {
+            EncryptedAuthTokenRecord {
+                id: format!("Google::{domain}::{name}"),
+                provider: "Google".into(),
+                domain: domain.into(),
+                path: path.into(),
+                token_name: name.into(),
+                secret_value: "val".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("unspecified".into()),
+                host_only,
+                expires_unix: exp,
+                updated_unix: now as u64,
+                kind: "cookie_session".into(),
+            }
+        };
+
+        let empty_exact = HashSet::new();
+        let empty_domains = HashSet::new();
+        let empty_providers = HashSet::new();
+
+        // 2. Transient/rotating Google login cookies must NEVER be hydrated even into an empty store
+        for (dom, name) in [
+            ("accounts.google.com", "__Host-GAPS"),
+            ("accounts.google.com", "GAPS"),
+            ("accounts.google.com", "LSID"),
+            ("accounts.google.com", "__Host-1PLSID"),
+            ("accounts.google.com", "__Host-3PLSID"),
+            ("accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".google.com", "OTZ"),
+            (".google.com", "SMSV"),
+            (".google.com", "NID"),
+            (".google.com", "AEC"),
+            (".google.com", "SOCS"),
+            (".google.com", "__Secure-1PSIDTS"),
+            (".google.com", "__Secure-3PSIDCC"),
+        ] {
+            let rec = mk_rec(dom, "/", name, !dom.starts_with('.'), future);
+            assert!(
+                !should_hydrate_cookie_record(
+                    &rec,
+                    now,
+                    &empty_exact,
+                    &empty_domains,
+                    &empty_providers
+                ),
+                "Transient Google cookie ({dom}, {name}) must never be hydrated"
+            );
+        }
+
+        // 3. Expired persistent cookie is never hydrated
+        let expired = mk_rec(".google.com", "/", "__Secure-1PSID", false, Some(now - 10));
+        assert!(!should_hydrate_cookie_record(
+            &expired,
+            now,
+            &empty_exact,
+            &empty_domains,
+            &empty_providers
+        ));
+
+        // 4. Valid persistent cookie hydrates into a genuinely empty store...
+        let persistent = mk_rec(".google.com", "/", "__Secure-1PSID", false, future);
+        assert!(should_hydrate_cookie_record(
+            &persistent,
+            now,
+            &empty_exact,
+            &empty_domains,
+            &empty_providers
+        ));
+
+        // 5. ...but NEVER overwrites/resurrects when Chromium's native SQLite store already has
+        //    cookies for that provider or domain!
+        let mut live_providers = HashSet::new();
+        live_providers.insert("Google");
+        assert!(!should_hydrate_cookie_record(
+            &persistent,
+            now,
+            &empty_exact,
+            &empty_domains,
+            &live_providers
+        ));
+        let mut live_domains = HashSet::new();
+        live_domains.insert("google.com".to_string());
+        assert!(!should_hydrate_cookie_record(
+            &persistent,
+            now,
+            &empty_exact,
+            &live_domains,
+            &empty_providers
+        ));
+
+        // 6. Exact (domain, name, path, host_only) tuple prevents collision between host-only vs
+        //    domain cookie and distinct paths.
+        let mut exact = HashSet::new();
+        exact.insert(("google.com".to_string(), "sid".to_string(), "/".to_string(), true));
+        let domain_cookie_diff_path = mk_rec(".google.com", "/mail", "SID", false, future);
+        assert!(should_hydrate_cookie_record(
+            &domain_cookie_diff_path,
+            now,
+            &exact,
+            &empty_domains,
+            &empty_providers
+        ));
     }
 }

@@ -1,0 +1,1335 @@
+use super::win32_native::*;
+use super::*;
+use tao::dpi::{LogicalSize, PhysicalPosition as TaoPhysicalPosition, PhysicalSize as TaoPhysicalSize, Size};
+use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
+
+#[derive(Debug)]
+pub(super) enum WinEvent {
+    CefPump(i64),
+    CefCallback(WindowId, CefCallbackEvent),
+    OpenNewWindowInProcess,
+    AdoptExternalTab(TabHandoffPayload),
+    ApplyPrivateMode(bool),
+    UiStartupWatchdog(WindowId),
+    SmokeCheckPixels(WindowId),
+    SmokeFinalize(WindowId),
+    SmokeTimeout,
+    CookieHygieneDone {
+        win_id: WindowId,
+        mode: &'static str,
+        trackers: usize,
+        ads: usize,
+        malicious: usize,
+        synced: usize,
+    },
+    LocalExtensionPicked {
+        win_id: WindowId,
+        path: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CtxGroupItem {
+    pub(super) id: String,
+    pub(super) title: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub(super) enum UiIpcCmd {
+    UiReady,
+    CopyText {
+        text: String,
+    },
+    SmokeProbe {
+        #[serde(default)]
+        bar_h: i32,
+        #[serde(default)]
+        bar_w: i32,
+        #[serde(default)]
+        body_w: i32,
+        #[serde(default)]
+        body_h: i32,
+        #[serde(default)]
+        has_url_input: bool,
+        #[serde(default)]
+        tab_count: i32,
+        #[serde(default)]
+        codecs: String,
+        #[serde(default)]
+        h264_ok: bool,
+        #[serde(default)]
+        aac_ok: bool,
+        #[serde(default)]
+        mp4_avc_aac_ok: bool,
+        #[serde(default)]
+        mse_avc_aac_ok: bool,
+        #[serde(default)]
+        ua: String,
+        #[serde(default)]
+        webdriver: bool,
+    },
+    DragWindow,
+    DragResize {
+        direction: String,
+    },
+    Minimize,
+    ToggleMaximize,
+    ToggleFullscreen,
+    Close,
+    NavigateWeb {
+        #[serde(default)]
+        tab_id: u64,
+        url: String,
+        #[serde(default)]
+        overlay_open: bool,
+    },
+    ActivateTab {
+        tab_id: u64,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        web_visible: bool,
+        #[serde(default)]
+        overlay_open: bool,
+        #[serde(default)]
+        resume_time_sec: Option<u64>,
+        #[serde(default)]
+        resume_scroll_y: Option<u32>,
+        #[serde(default)]
+        start_paused: bool,
+    },
+    FocusActiveWeb {
+        #[serde(default)]
+        toggle_media_play: bool,
+    },
+    CloseTab {
+        tab_id: u64,
+    },
+    UnloadTab {
+        tab_id: u64,
+    },
+    ToggleTabDrm {
+        #[serde(default)]
+        tab_id: u64,
+    },
+    SyncTabUrl {
+        tab_id: u64,
+    },
+    ReloadExtensions,
+    PickLocalExtensionPath {
+        #[serde(default)]
+        mode: String,
+    },
+    RestartBrowser,
+    ToggleExtensionPopup {
+        ext_id: String,
+        #[serde(default)]
+        anchor_x: Option<f64>,
+        #[serde(default)]
+        open_options: bool,
+    },
+    ShowExtensionContextMenu {
+        ext_id: String,
+        #[serde(default)]
+        has_popup: bool,
+        #[serde(default)]
+        has_options: bool,
+        #[serde(default)]
+        lang: Option<String>,
+    },
+    SetViewMode {
+        web_visible: bool,
+        #[serde(default)]
+        overlay_open: bool,
+    },
+    SetOverlay {
+        open: bool,
+    },
+    SetPrivateMode {
+        enabled: bool,
+    },
+    WebBack,
+    WebForward,
+    WebZoom {
+        action: String,
+    },
+    WebReload,
+    SyncTokens,
+    PurgeProviderTokens {
+        target: String,
+    },
+    ClearBrowsingData {
+        #[serde(default)]
+        clear_tokens: bool,
+    },
+    RevealDownload {
+        path: String,
+    },
+    OpenNewWindow,
+    DetachTab {
+        tab_id: u64,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        favicon_url: Option<String>,
+        #[serde(default)]
+        media_time_sec: Option<u64>,
+        #[serde(default)]
+        scroll_y: Option<u32>,
+        #[serde(default)]
+        force_new_window: bool,
+        #[serde(default)]
+        target_window_id: Option<String>,
+        #[serde(default)]
+        is_only_tab: bool,
+    },
+    ShowTabContextMenu {
+        kind: String,
+        #[serde(default)]
+        tab_id: Option<u64>,
+        #[serde(default)]
+        group_id: Option<String>,
+        #[serde(default)]
+        tab_in_group: bool,
+        #[serde(default)]
+        can_reopen: bool,
+        #[serde(default)]
+        is_unloaded: bool,
+        #[serde(default)]
+        group_collapsed: bool,
+        #[serde(default)]
+        groups: Vec<CtxGroupItem>,
+        #[serde(default)]
+        lang: Option<String>,
+    },
+    DevToolsAction {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        dock_width_px: u32,
+    },
+    FindInPage {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_true_ipc")]
+        forward: bool,
+        #[serde(default)]
+        match_case: bool,
+        #[serde(default)]
+        find_next: bool,
+        #[serde(default)]
+        stop: bool,
+    },
+    PrintPage {
+        #[serde(default)]
+        pdf_path: Option<String>,
+    },
+    ViewSource,
+    HardReload,
+    StopLoad,
+    SetTabAudioMuted {
+        #[serde(default)]
+        tab_id: u64,
+        muted: bool,
+    },
+    SetSplitLayout {
+        #[serde(default)]
+        tab_ids: Vec<u64>,
+        #[serde(default)]
+        orientation: String,
+        #[serde(default)]
+        ratio: f32,
+    },
+    SetChromeLayout {
+        #[serde(default)]
+        top_bar_extra_px: u32,
+        #[serde(default)]
+        left_sidebar_px: u32,
+        #[serde(default)]
+        right_sidebar_px: u32,
+        #[serde(default)]
+        bottom_bar_px: u32,
+    },
+    ReleaseLocalMedia {
+        id: String,
+    },
+}
+
+pub(super) fn default_true_ipc() -> bool {
+    true
+}
+
+#[derive(Default)]
+pub(super) struct WebViewLayoutCache {
+    pub(super) ui_visible: Option<bool>,
+    pub(super) ui_bounds: Option<(i32, i32, u32, u32)>,
+    pub(super) tab_visible: HashMap<u64, bool>,
+    pub(super) tab_bounds: HashMap<u64, (i32, i32, u32, u32)>,
+}
+
+impl WebViewLayoutCache {
+    pub(super) fn invalidate_ui(&mut self) {
+        self.ui_visible = None;
+        self.ui_bounds = None;
+    }
+
+    pub(super) fn invalidate_tab(&mut self, tab_id: Option<u64>) {
+        if let Some(tid) = tab_id {
+            self.tab_visible.remove(&tid);
+            self.tab_bounds.remove(&tid);
+        } else {
+            self.tab_visible.clear();
+            self.tab_bounds.clear();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BgLinkIntent {
+    pub(super) kind: String,
+    pub(super) href: String,
+    pub(super) title: String,
+    pub(super) at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TabNavHistory {
+    pub(super) entries: Vec<String>,
+    pub(super) index: usize,
+    pub(super) cef_can_go_back: bool,
+    pub(super) cef_can_go_forward: bool,
+    pub(super) pending_traversal_at: Option<std::time::Instant>,
+}
+
+impl TabNavHistory {
+    pub(super) fn new_with_home() -> Self {
+        Self {
+            entries: vec![String::new()],
+            index: 0,
+            cef_can_go_back: false,
+            cef_can_go_forward: false,
+            pending_traversal_at: None,
+        }
+    }
+
+    pub(super) fn new_with_url(url: &str) -> Self {
+        Self {
+            entries: vec![url.to_string()],
+            index: 0,
+            cef_can_go_back: false,
+            cef_can_go_forward: false,
+            pending_traversal_at: None,
+        }
+    }
+
+    pub(super) fn record_url(&mut self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries.push(url.to_string());
+            self.index = 0;
+            return;
+        }
+        if self.entries.get(self.index).map(String::as_str) == Some(url) {
+            return;
+        }
+        let in_traversal = self
+            .pending_traversal_at
+            .map(|t| t.elapsed() < Duration::from_millis(1600))
+            .unwrap_or(false);
+        if in_traversal {
+            if self.index > 0 && self.entries.get(self.index - 1).map(String::as_str) == Some(url)
+            {
+                self.index -= 1;
+                return;
+            }
+            if self.index + 1 < self.entries.len()
+                && self.entries.get(self.index + 1).map(String::as_str) == Some(url)
+            {
+                self.index += 1;
+                return;
+            }
+        }
+        self.pending_traversal_at = None;
+        self.entries.truncate(self.index + 1);
+        self.entries.push(url.to_string());
+        if self.entries.len() > 50 {
+            let overflow = self.entries.len() - 50;
+            self.entries.drain(0..overflow);
+        }
+        self.index = self.entries.len().saturating_sub(1);
+    }
+
+    pub(super) fn can_go_back(&self) -> bool {
+        self.cef_can_go_back || self.index > 0
+    }
+
+    pub(super) fn can_go_forward(&self) -> bool {
+        self.cef_can_go_forward || self.index + 1 < self.entries.len()
+    }
+}
+
+pub(super) struct ExtPopupState {
+    pub(super) ext_id: String,
+    pub(super) window_id: WindowId,
+    pub(super) auto_dismiss: bool,
+    pub(super) opened_at: std::time::Instant,
+    // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
+    pub(super) browser: CefBrowserHandle,
+    pub(super) window: Window,
+}
+
+pub(super) enum TabBrowser {
+    Cef(CefBrowserHandle),
+    Drm(crate::drm_webview::DrmWebViewHandle),
+}
+
+impl TabBrowser {
+    pub(super) fn is_drm(&self) -> bool {
+        matches!(self, Self::Drm(_))
+    }
+
+    pub(super) fn cache_hwnd(&self, hwnd: isize) {
+        if let Self::Cef(b) = self {
+            b.cache_hwnd(hwnd);
+        }
+    }
+
+    pub(super) fn set_bounds(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        match self {
+            Self::Cef(b) => b.set_bounds(x, y, w, h),
+            Self::Drm(d) => d.set_bounds(x, y, w, h),
+        }
+    }
+
+    pub(super) fn set_visible(&self, vis: bool) -> bool {
+        match self {
+            Self::Cef(b) => b.set_visible(vis),
+            Self::Drm(d) => d.set_visible(vis),
+        }
+    }
+
+    pub(super) fn focus(&self) {
+        match self {
+            Self::Cef(b) => b.focus(),
+            Self::Drm(d) => d.focus(),
+        }
+    }
+
+    pub(super) fn load_url(&self, url: &str) {
+        match self {
+            Self::Cef(b) => b.load_url(url),
+            Self::Drm(d) => d.load_url(url),
+        }
+    }
+
+    pub(super) fn url(&self) -> Option<String> {
+        match self {
+            Self::Cef(b) => b.url(),
+            Self::Drm(d) => d.url(),
+        }
+    }
+
+    pub(super) fn evaluate_script(&self, js: &str) {
+        match self {
+            Self::Cef(b) => b.evaluate_script(js),
+            Self::Drm(d) => d.evaluate_script(js),
+        }
+    }
+
+    pub(super) fn reload(&self) {
+        match self {
+            Self::Cef(b) => b.reload(),
+            Self::Drm(d) => d.reload(),
+        }
+    }
+
+    pub(super) fn can_go_back(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.can_go_back(),
+            Self::Drm(d) => d.can_go_back(),
+        }
+    }
+
+    pub(super) fn can_go_forward(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.can_go_forward(),
+            Self::Drm(d) => d.can_go_forward(),
+        }
+    }
+
+    pub(super) fn go_back(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.go_back(),
+            Self::Drm(d) => d.go_back(),
+        }
+    }
+
+    pub(super) fn go_forward(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.go_forward(),
+            Self::Drm(d) => d.go_forward(),
+        }
+    }
+
+    pub(super) fn zoom_step(&self, delta: f64) -> i32 {
+        match self {
+            Self::Cef(b) => b.zoom_step(delta),
+            Self::Drm(d) => d.zoom_step(delta),
+        }
+    }
+
+    pub(super) fn zoom_reset(&self) -> i32 {
+        match self {
+            Self::Cef(b) => b.zoom_reset(),
+            Self::Drm(d) => d.zoom_reset(),
+        }
+    }
+
+    pub(super) fn set_audio_muted(&self, muted: bool) {
+        match self {
+            Self::Cef(b) => b.set_audio_muted(muted),
+            Self::Drm(d) => {
+                let _ = d.set_audio_muted(muted);
+            }
+        }
+    }
+
+    pub(super) fn is_audio_muted(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.is_audio_muted(),
+            Self::Drm(d) => d.is_audio_muted(),
+        }
+    }
+
+    pub(super) fn open_devtools(&self, parent_hwnd: Option<isize>, rect: Option<(i32, i32, u32, u32)>) {
+        match self {
+            Self::Cef(b) => b.show_dev_tools(parent_hwnd, rect, None),
+            Self::Drm(d) => d.open_devtools(),
+        }
+    }
+
+    pub(super) fn close_devtools(&self) {
+        if let Self::Cef(b) = self {
+            b.close_dev_tools();
+        }
+    }
+
+    pub(super) fn has_devtools(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.has_dev_tools(),
+            Self::Drm(_) => false,
+        }
+    }
+
+    pub(super) fn find(&self, text: &str, forward: bool, match_case: bool, find_next: bool) {
+        if let Self::Cef(b) = self {
+            b.find(text, forward, match_case, find_next);
+        }
+    }
+
+    pub(super) fn stop_finding(&self, clear_selection: bool) {
+        if let Self::Cef(b) = self {
+            b.stop_finding(clear_selection);
+        }
+    }
+
+    pub(super) fn print(&self) {
+        match self {
+            Self::Cef(b) => b.print(),
+            Self::Drm(d) => d.evaluate_script("window.print()"),
+        }
+    }
+
+    pub(super) fn print_to_pdf(&self, path: &std::path::Path) {
+        if let Self::Cef(b) = self {
+            b.print_to_pdf(path);
+        }
+    }
+
+    pub(super) fn view_source(&self) {
+        if let Self::Cef(b) = self {
+            b.view_source();
+        }
+    }
+
+    pub(super) fn reload_ignore_cache(&self) {
+        match self {
+            Self::Cef(b) => b.reload_ignore_cache(),
+            Self::Drm(d) => d.reload(),
+        }
+    }
+
+    pub(super) fn stop_load(&self) {
+        if let Self::Cef(b) = self {
+            b.stop_load();
+        }
+    }
+
+    pub(super) fn close_force(&self) {
+        match self {
+            Self::Cef(b) => b.close_force(),
+            Self::Drm(d) => d.close_force(),
+        }
+    }
+}
+
+pub(super) struct BrowserWindowState {
+    pub(super) session_id: String,
+    // Drop order matters on Windows: child browsers (`ui_browser`, `tab_browsers`,
+    // `ext_popup`) MUST be closed and released BEFORE the parent `tao::Window` destroys
+    // the top-level HWND, preventing use-after-destroy crashes inside Chromium teardown!
+    pub(super) ext_popup: Option<ExtPopupState>,
+    pub(super) tab_browsers: HashMap<u64, TabBrowser>,
+    pub(super) ui_browser: CefBrowserHandle,
+    pub(super) window: Window,
+    pub(super) tab_drm_pinned: HashSet<u64>,
+    pub(super) tab_drm_opted_out: HashSet<u64>,
+    pub(super) tab_last_urls: HashMap<u64, String>,
+    pub(super) tab_nav_history: HashMap<u64, TabNavHistory>,
+    pub(super) tab_media_times: HashMap<u64, u64>,
+    pub(super) tab_scroll_ys: HashMap<u64, u32>,
+    pub(super) tab_bg_intents: HashMap<u64, BgLinkIntent>,
+    pub(super) last_favicon_at: HashMap<u64, std::time::Instant>,
+    pub(super) tab_crash_recoveries: HashMap<u64, u8>,
+    pub(super) layout_cache: WebViewLayoutCache,
+    pub(super) active_tab_id: u64,
+    pub(super) web_visible: bool,
+    pub(super) overlay_open: bool,
+    pub(super) html_fullscreen: bool,
+    pub(super) user_f11_fullscreen: bool,
+    pub(super) was_maximized_before_fs: bool,
+    pub(super) last_maximized: Option<bool>,
+    pub(super) ui_ready_received: bool,
+    pub(super) ui_recovery_attempts: u8,
+    pub(super) was_minimized: bool,
+    pub(super) last_ext_popup_closed: Option<(String, std::time::Instant)>,
+    pub(super) last_nav_at: Option<std::time::Instant>,
+    pub(super) top_bar_extra_logical_px: u32,
+    pub(super) left_sidebar_logical_px: u32,
+    pub(super) right_sidebar_logical_px: u32,
+    pub(super) bottom_bar_logical_px: u32,
+    pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
+}
+
+impl BrowserWindowState {
+    pub(super) fn close_ext_popup(&mut self) {
+        if let Some(p) = self.ext_popup.take() {
+            self.last_ext_popup_closed = Some((p.ext_id, std::time::Instant::now()));
+            drop(p.browser);
+            drop(p.window);
+        }
+    }
+
+    /// Hides the top-level window immediately for instant perceived responsiveness, then
+    /// cleanly closes all child browsers before destroying the parent Win32 HWND.
+    pub(super) fn close_cleanly(mut self) {
+        self.close_ext_popup();
+        self.window.set_visible(false);
+        for (_, b) in self.tab_browsers.drain() {
+            b.close_force();
+            drop(b);
+        }
+        self.ui_browser.close_force();
+        cef_runtime::pump_cef_message_loop();
+        drop(self);
+    }
+
+    pub(super) fn sync_layout(&mut self) {
+        // Re-enforce WS_CLIPCHILDREN on tao's parent HWND (tao's WindowFlags::apply_diff
+        // strips it on set_visible / set_maximized / set_fullscreen, causing WM_ERASEBKGND
+        // to paint solid black directly over child Chromium HWNDs!).
+        ensure_win32_clip_children(self.window.hwnd() as *mut core::ffi::c_void);
+
+        let phys = self.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
+        let w = phys.width;
+        let h = phys.height;
+        let scale = self.window.scale_factor();
+        let top_logical = APPLE_BAR_LOGICAL_HEIGHT + (self.top_bar_extra_logical_px as f64);
+        let bar_h = ((top_logical * scale).round() as u32).min(h);
+        let left_w = ((self.left_sidebar_logical_px as f64 * scale).round() as u32)
+            .min(w.saturating_sub(200));
+        let right_w = ((self.right_sidebar_logical_px as f64 * scale).round() as u32)
+            .min(w.saturating_sub(left_w + 200));
+        let bottom_h = ((self.bottom_bar_logical_px as f64 * scale).round() as u32)
+            .min(h.saturating_sub(bar_h + 100));
+        let content_x = left_w as i32;
+        let content_y = bar_h as i32;
+        let content_w = w.saturating_sub(left_w + right_w).max(1);
+        let content_h = h.saturating_sub(bar_h + bottom_h).max(1);
+        let in_fs = self.html_fullscreen || self.user_f11_fullscreen;
+        let show_active_web = self.web_visible
+            && !self.overlay_open
+            && self.tab_browsers.contains_key(&self.active_tab_id);
+
+        self.layout_cache
+            .tab_visible
+            .retain(|tid, _| self.tab_browsers.contains_key(tid));
+        self.layout_cache
+            .tab_bounds
+            .retain(|tid, _| self.tab_browsers.contains_key(tid));
+
+        fn apply_ui(
+            cache: &mut WebViewLayoutCache,
+            ui_b: &CefBrowserHandle,
+            vis: bool,
+            rect: Option<(i32, i32, u32, u32)>,
+        ) {
+            if let Some(r) = rect {
+                if cache.ui_bounds != Some(r) && ui_b.set_bounds(r.0, r.1, r.2, r.3) {
+                    cache.ui_bounds = Some(r);
+                }
+            }
+            if cache.ui_visible != Some(vis) && ui_b.set_visible(vis) {
+                cache.ui_visible = Some(vis);
+            }
+        }
+
+        fn apply_tab(
+            cache: &mut WebViewLayoutCache,
+            tid: u64,
+            b: &TabBrowser,
+            vis: bool,
+            rect: Option<(i32, i32, u32, u32)>,
+        ) {
+            if let Some(r) = rect {
+                if cache.tab_bounds.get(&tid).copied() != Some(r)
+                    && b.set_bounds(r.0, r.1, r.2, r.3)
+                {
+                    cache.tab_bounds.insert(tid, r);
+                }
+            }
+            if cache.tab_visible.get(&tid).copied() != Some(vis) && b.set_visible(vis) {
+                cache.tab_visible.insert(tid, vis);
+            }
+        }
+
+        if show_active_web && in_fs {
+            for (&tid, b) in &self.tab_browsers {
+                if tid == self.active_tab_id {
+                    apply_tab(&mut self.layout_cache, tid, b, true, Some((0, 0, w, h)));
+                } else {
+                    apply_tab(&mut self.layout_cache, tid, b, false, None);
+                }
+            }
+            apply_ui(&mut self.layout_cache, &self.ui_browser, false, None);
+        } else if show_active_web {
+            // Keep UI shell covering full chrome frame when sidebars/status bar are open,
+            // or strictly top bar when no side/bottom insets exist.
+            let ui_rect = if left_w > 0 || right_w > 0 || bottom_h > 0 {
+                (0, 0, w, h)
+            } else {
+                (0, 0, w, bar_h.max(1))
+            };
+            apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some(ui_rect));
+
+            // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
+            let split_rects: Option<HashMap<u64, (i32, i32, u32, u32)>> =
+                self.split_layout.as_ref().and_then(|tree| {
+                    let panes = tree.compute_pane_rects(
+                        content_x as f32,
+                        content_y as f32,
+                        content_w as f32,
+                        content_h as f32,
+                        4.0,
+                    );
+                    if panes.len() >= 2
+                        && panes.iter().any(|(tid, _, _, _, _)| *tid == self.active_tab_id)
+                    {
+                        Some(
+                            panes
+                                .into_iter()
+                                .map(|(tid, rx, ry, rw, rh)| {
+                                    (
+                                        tid,
+                                        (
+                                            rx.round() as i32,
+                                            ry.round() as i32,
+                                            rw.round().max(1.0) as u32,
+                                            rh.round().max(1.0) as u32,
+                                        ),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                });
+
+            for (&tid, b) in &self.tab_browsers {
+                if let Some(ref map) = split_rects {
+                    if let Some(&rect) = map.get(&tid) {
+                        apply_tab(&mut self.layout_cache, tid, b, true, Some(rect));
+                    } else {
+                        apply_tab(&mut self.layout_cache, tid, b, false, None);
+                    }
+                } else if tid == self.active_tab_id {
+                    apply_tab(
+                        &mut self.layout_cache,
+                        tid,
+                        b,
+                        true,
+                        Some((content_x, content_y, content_w, content_h)),
+                    );
+                } else {
+                    apply_tab(&mut self.layout_cache, tid, b, false, None);
+                }
+            }
+        } else {
+            // Show & expand dark OLED UI browser BEFORE hiding content tabs (zero white flash).
+            apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some((0, 0, w, h)));
+            for (&tid, b) in &self.tab_browsers {
+                apply_tab(&mut self.layout_cache, tid, b, false, None);
+            }
+            self.ui_browser.focus();
+        }
+    }
+
+    pub(super) fn sync_maximized(&mut self, force: bool) {
+        let is_max = self.window.is_maximized() || self.window.fullscreen().is_some();
+        if force || self.last_maximized != Some(is_max) {
+            self.last_maximized = Some(is_max);
+            emit_ui_sync(&self.ui_browser, &serde_json::json!({ "maximized": is_max }));
+        }
+    }
+
+    pub(super) fn apply_fullscreen(&mut self, prev_fs: bool, next_fs: bool) {
+        if !prev_fs && next_fs {
+            self.was_maximized_before_fs = self.window.is_maximized();
+            self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else if prev_fs && !next_fs {
+            self.window.set_fullscreen(None);
+            if self.was_maximized_before_fs {
+                self.window.set_maximized(true);
+            }
+        }
+        ensure_win32_clip_children(self.window.hwnd() as *mut core::ffi::c_void);
+        self.layout_cache.invalidate_ui();
+        self.sync_layout();
+        self.sync_maximized(false);
+        emit_ui_sync(&self.ui_browser, &serde_json::json!({ "fullscreen": next_fs }));
+    }
+
+    pub(super) fn capture_geometry(
+        &self,
+        server_cfg: &ServerConfig,
+        shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    ) {
+        if self.window.fullscreen().is_some() {
+            return;
+        }
+        let phys = self.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
+        let is_max = self.window.is_maximized();
+        let pos = self.window.outer_position().ok();
+
+        if let Ok(mut map) = server_cfg.window_sessions.lock() {
+            if let Some(sess) = map.get_mut(&self.session_id) {
+                sess.geometry.maximized = is_max;
+                if !is_max {
+                    if let Some(p) = pos {
+                        sess.geometry.pos_x = Some(p.x);
+                        sess.geometry.pos_y = Some(p.y);
+                    }
+                    sess.geometry.width = Some(phys.width.max(480));
+                    sess.geometry.height = Some(phys.height.max(360));
+                }
+            }
+        }
+        if let Ok(mut shell) = shared_shell.lock() {
+            if shell.roaming.window_id() == self.session_id {
+                shell.roaming.window_geometry.maximized = is_max;
+                if !is_max {
+                    if let Some(p) = pos {
+                        shell.roaming.window_geometry.pos_x = Some(p.x);
+                        shell.roaming.window_geometry.pos_y = Some(p.y);
+                    }
+                    shell.roaming.window_geometry.width = Some(phys.width.max(480));
+                    shell.roaming.window_geometry.height = Some(phys.height.max(360));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit_ui_sync(ui_b: &CefBrowserHandle, payload: &serde_json::Value) {
+    ui_b.evaluate_script(&format!(
+        "window.__singularitySyncWeb && window.__singularitySyncWeb({});",
+        payload
+    ));
+}
+
+pub(super) fn read_live_http_url(b: &TabBrowser) -> Option<String> {
+    let u = b.url()?;
+    if u.starts_with("https://") || u.starts_with("http://") {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+
+// Extension popup Escape dismissal, web keyboard shortcuts, and mouse back/forward buttons
+// are handled natively in the trusted browser process (`SingularityKeyboardHandler` +
+// `MouseButton::Other` / `VK_XBUTTON1`/`VK_XBUTTON2`), so no dead JS bridge script is injected
+// into untrusted web frames or extension popups on `on_context_created`.
+
+pub(super) const TOGGLE_ACTIVE_MEDIA_SCRIPT: &str = r##"(function(){
+  try {
+const ae = document.activeElement;
+const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
+if (ae && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.isContentEditable || (ae.closest && ae.closest("input,textarea,select,[contenteditable='true'],[contenteditable=''],[role='textbox']")))) return;
+if (typeof window.__singularityUnlockStartPaused === "function") {
+  try { window.__singularityUnlockStartPaused(); } catch (_) {}
+}
+const player = document.getElementById("movie_player") || document.querySelector(".html5-video-player");
+const video = (player && player.querySelector("video")) || document.querySelector("video");
+if (!video || !isFinite(video.duration) || video.duration <= 0) return;
+if (player) { try { player.focus({ preventScroll: true }); } catch (_) {} }
+if (video.paused) {
+  if (player && typeof player.playVideo === "function") { try { player.playVideo(); } catch (_) {} }
+  if (video.paused) { try { const p = video.play(); if (p && p.catch) p.catch(function(){}); } catch (_) {} }
+} else {
+  if (player && typeof player.pauseVideo === "function") { try { player.pauseVideo(); } catch (_) {} }
+  if (!video.paused) { try { video.pause(); } catch (_) {} }
+}
+  } catch (_) {}
+})();"##;
+
+pub(super) fn build_resume_init_script(
+    target_url: &str,
+    resume_time_sec: Option<u64>,
+    resume_scroll_y: Option<u32>,
+    start_paused: bool,
+) -> Option<String> {
+    let target_sec = resume_time_sec.unwrap_or(0).min(864_000);
+    let target_scroll = resume_scroll_y.unwrap_or(0).min(10_000_000);
+    if !start_paused && target_sec < 3 && target_scroll < 40 {
+        return None;
+    }
+    let expected_norm = normalize_url_without_media_time(target_url);
+    let expected_json = serde_json::to_string(&expected_norm).ok()?;
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let nonce_key = format!("__singularity_resumed_{}", hex::encode(rnd));
+    let nonce_json = serde_json::to_string(&nonce_key).ok()?;
+    let start_paused_js = if start_paused { "true" } else { "false" };
+    Some(format!(
+        r##"(function(){{
+  if (window.top !== window) return;
+  const expectedNorm = {expected_json};
+  const nonceKey = {nonce_json};
+  const targetSec = {target_sec};
+  const targetScroll = {target_scroll};
+  const startPaused = {start_paused_js};
+  function normUrl(raw) {{
+try {{
+  const u = new URL(raw);
+  u.searchParams.delete("t");
+  u.searchParams.delete("time_continue");
+  u.searchParams.delete("start");
+  u.hash = "";
+  return u.toString();
+}} catch (_) {{ return String(raw || ""); }}
+  }}
+  function matchesTargetPage() {{
+const cur = String(location.href || "");
+if (!cur || !expectedNorm) return false;
+if (normUrl(cur) === expectedNorm) return true;
+try {{
+  const a = new URL(expectedNorm);
+  const b = new URL(cur);
+  if (a.origin !== b.origin || a.pathname !== b.pathname) return false;
+  const av = a.searchParams.get("v");
+  if (av !== null) return av === b.searchParams.get("v");
+  return true;
+}} catch (_) {{ return false; }}
+  }}
+  if (!matchesTargetPage()) return;
+  try {{
+if (window.sessionStorage && sessionStorage.getItem(nonceKey) === "1") return;
+if (window.sessionStorage) sessionStorage.setItem(nonceKey, "1");
+  }} catch (_) {{}}
+  let mediaDone = targetSec < 3;
+  let scrollDone = targetScroll < 40;
+  let userPlayIntent = !startPaused;
+  let origMediaPlay = null;
+  let attempts = 0;
+
+  function restoreOrigPlay() {{
+if (origMediaPlay && typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype) {{
+  try {{ HTMLMediaElement.prototype.play = origMediaPlay; }} catch (_) {{}}
+  origMediaPlay = null;
+}}
+  }}
+
+  function isAdShowing() {{
+return !!document.querySelector(".html5-video-player.ad-showing, .html5-video-player.ad-interrupting");
+  }}
+
+  function tryApplyMedia() {{
+if (mediaDone) return;
+if (!matchesTargetPage()) {{ mediaDone = true; return; }}
+if (isAdShowing()) return;
+const list = document.querySelectorAll("video, audio");
+for (let i = 0; i < list.length; i++) {{
+  const m = list[i];
+  if (!m || !isFinite(m.duration) || m.duration < 15) continue;
+  if (targetSec < m.duration - 2) {{
+    if (Math.abs(m.currentTime - targetSec) > 2) {{
+      try {{ m.currentTime = targetSec; }} catch (_) {{}}
+    }}
+    mediaDone = true;
+    return;
+  }}
+}}
+  }}
+
+  function tryApplyScroll() {{
+if (scrollDone) return;
+if (!matchesTargetPage()) {{ scrollDone = true; return; }}
+if (window.scrollY < 40 && document.documentElement.scrollHeight > targetScroll + 80) {{
+  window.scrollTo(0, targetScroll);
+  scrollDone = true;
+}}
+  }}
+
+  function pauseAllMediaAndYt() {{
+if (userPlayIntent) return;
+if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+const yp = document.getElementById("movie_player") || document.querySelector(".html5-video-player");
+if (yp && typeof yp.pauseVideo === "function") {{
+  try {{ yp.pauseVideo(); }} catch (_) {{}}
+}}
+const list = document.querySelectorAll("video, audio");
+for (let i = 0; i < list.length; i++) {{
+  const m = list[i];
+  if (m && !m.paused) {{
+    try {{ m.pause(); }} catch (_) {{}}
+  }}
+}}
+tryApplyMedia();
+  }}
+
+  function onMediaPlayEvent(e) {{
+if (userPlayIntent) return;
+if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+const m = e && e.target;
+if (m && typeof m.pause === "function") {{
+  try {{ m.pause(); }} catch (_) {{}}
+}}
+pauseAllMediaAndYt();
+  }}
+
+  function onUserKeyUnlock(e) {{
+if (userPlayIntent || !e || e.isTrusted === false) return;
+const k = String(e.key || "").toLowerCase();
+const code = String(e.code || "");
+if (code === "Space" || e.key === " " || k === "k" || e.key === "Enter" || e.key === "MediaPlayPause" || e.key === "MediaPlay") {{
+  unlockStartPaused();
+}}
+  }}
+
+  function onUserPointerUnlock(e) {{
+if (userPlayIntent || !e || e.isTrusted === false) return;
+if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+const tgt = e.target;
+if (!tgt || !tgt.closest) return;
+const anchor = tgt.closest("a[href]");
+if (anchor && anchor.href && normUrl(anchor.href) !== expectedNorm) {{
+  unlockStartPaused();
+  return;
+}}
+if (tgt.closest("video,audio,#movie_player,.html5-video-player,button,[role='button'],[class*='player'],[id*='player'],[class*='play'],[id*='play'],[aria-label*='Play' i],[aria-label*='Lire' i],[aria-label*='Lecture' i]")) {{
+  unlockStartPaused();
+}}
+  }}
+
+  function unlockStartPaused() {{
+if (userPlayIntent) return;
+userPlayIntent = true;
+window.__singularityStartPausedLock = false;
+restoreOrigPlay();
+document.removeEventListener("play", onMediaPlayEvent, true);
+document.removeEventListener("playing", onMediaPlayEvent, true);
+window.removeEventListener("keydown", onUserKeyUnlock, true);
+window.removeEventListener("pointerdown", onUserPointerUnlock, true);
+window.removeEventListener("mousedown", onUserPointerUnlock, true);
+window.removeEventListener("touchstart", onUserPointerUnlock, true);
+window.removeEventListener("click", onUserPointerUnlock, true);
+if (!mediaDone) tryApplyMedia();
+  }}
+
+  if (startPaused) {{
+window.__singularityStartPausedLock = true;
+window.__singularityUnlockStartPaused = unlockStartPaused;
+if (typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === "function") {{
+  origMediaPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() {{
+    if (!userPlayIntent && matchesTargetPage()) {{
+      try {{ this.pause(); }} catch (_) {{}}
+      setTimeout(pauseAllMediaAndYt, 0);
+      return Promise.reject(new DOMException("Singularity restored tab starts paused until user plays", "NotAllowedError"));
+    }}
+    return origMediaPlay.apply(this, arguments);
+  }};
+}}
+document.addEventListener("play", onMediaPlayEvent, true);
+document.addEventListener("playing", onMediaPlayEvent, true);
+window.addEventListener("keydown", onUserKeyUnlock, true);
+window.addEventListener("pointerdown", onUserPointerUnlock, true);
+window.addEventListener("mousedown", onUserPointerUnlock, true);
+window.addEventListener("touchstart", onUserPointerUnlock, true);
+window.addEventListener("click", onUserPointerUnlock, true);
+  }}
+
+  document.addEventListener("loadedmetadata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
+  document.addEventListener("loadeddata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
+  document.addEventListener("canplay", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
+  document.addEventListener("playing", tryApplyMedia, true);
+  window.addEventListener("load", function() {{
+tryApplyMedia();
+if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
+setTimeout(tryApplyScroll, 350);
+  }}, {{ once: true }});
+  const timer = setInterval(function() {{
+attempts++;
+tryApplyMedia();
+tryApplyScroll();
+if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
+if ((mediaDone && scrollDone && (!startPaused || userPlayIntent)) || attempts >= 30) {{
+  clearInterval(timer);
+}}
+  }}, 500);
+}})();"##
+    ))
+}
+
+
+pub(super) struct SmokeTracker {
+    pub(super) opts: CefSmokeTestOptions,
+    pub(super) started_at: std::time::Instant,
+    pub(super) context_initialized: bool,
+    pub(super) browser_created: bool,
+    pub(super) ui_http_status: Option<i32>,
+    pub(super) ui_ready: bool,
+    pub(super) probe_ok: bool,
+    pub(super) probe_summary: String,
+    pub(super) codecs_summary: String,
+    pub(super) pixel_fail_reasons: Vec<String>,
+    pub(super) close_requested_count: usize,
+    pub(super) smoke_tab_created: bool,
+    pub(super) smoke_tab_closed: bool,
+    pub(super) fatal_error: Option<String>,
+    pub(super) finished: bool,
+}
+impl SmokeTracker {
+    pub(super) fn new(opts: CefSmokeTestOptions) -> Self {
+        if let Some(p) = opts.log_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&opts.log_path, "");
+        Self {
+            opts,
+            started_at: std::time::Instant::now(),
+            context_initialized: false,
+            browser_created: false,
+            ui_http_status: None,
+            ui_ready: false,
+            probe_ok: false,
+            probe_summary: String::new(),
+            codecs_summary: String::new(),
+            pixel_fail_reasons: Vec::new(),
+            close_requested_count: 0,
+            smoke_tab_created: false,
+            smoke_tab_closed: false,
+            fatal_error: None,
+            finished: false,
+        }
+    }
+    pub(super) fn log(&self, msg: &str) {
+        let line = format!("[SMOKE +{:>5}ms] {}\n", self.started_at.elapsed().as_millis(), msg);
+        eprint!("{}", line);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.opts.log_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_browser_window(
+    elwt: &EventLoopWindowTarget<WinEvent>,
+    bind_port: u16,
+    server_cfg: &ServerConfig,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    proxy: &EventLoopProxy<WinEvent>,
+    download_resolver: &CefDownloadResolver,
+    session_id: String,
+    session: WindowTabSession,
+    override_pos: Option<(i32, i32)>,
+) -> Result<(WindowId, BrowserWindowState), String> {
+    let saved_geom = session.geometry;
+    if is_valid_window_id(&session_id) {
+        if let Ok(mut map) = server_cfg.window_sessions.lock() {
+            if map.contains_key(&session_id) || map.len() < MAX_WINDOW_SESSIONS {
+                map.insert(session_id.clone(), session);
+            }
+        }
+    }
+
+    let effective_pos = override_pos.or_else(|| match (saved_geom.pos_x, saved_geom.pos_y) {
+        (Some(x), Some(y)) if !saved_geom.maximized => Some((x, y)),
+        _ => None,
+    });
+    let initial_size = if override_pos.is_none() {
+        match (saved_geom.width, saved_geom.height) {
+            (Some(w), Some(h)) if w >= 480 && h >= 360 => {
+                Size::Physical(TaoPhysicalSize::new(w.min(7680), h.min(4320)))
+            }
+            _ => Size::Logical(LogicalSize::new(1440.0, 880.0)),
+        }
+    } else {
+        Size::Logical(LogicalSize::new(1440.0, 880.0))
+    };
+
+    let win_icon = Icon::from_rgba(WINDOW_ICON_64_RGBA.to_vec(), 64, 64).ok();
+    let mut win_builder = WindowBuilder::new()
+        .with_title("Singularity")
+        .with_window_icon(win_icon)
+        .with_visible(false)
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_background_color((0, 0, 0, 255))
+        .with_inner_size(initial_size)
+        .with_min_inner_size(Size::Logical(LogicalSize::new(480.0, 360.0)));
+    if let Some((px, py)) = effective_pos {
+        win_builder = win_builder.with_position(TaoPhysicalPosition::new(
+            px.max(-32000),
+            py.max(-32000),
+        ));
+    }
+    let window = win_builder
+        .build(elwt)
+        .map_err(|e| format!("Window creation error: {}", e))?;
+    let win_id = window.id();
+    enable_win32_immersive_dark_window(window.hwnd() as *mut core::ffi::c_void);
+
+    if let (Some((px, py)), Some(mon)) = (effective_pos, window.current_monitor()) {
+        let mpos = mon.position();
+        let msize = mon.size();
+        let wsize = window.outer_size();
+        let max_x = (mpos.x + msize.width as i32 - 360).max(mpos.x);
+        let max_y = (mpos.y + msize.height as i32 - 200).max(mpos.y);
+        let cx = px.clamp(mpos.x - (wsize.width as i32 / 3), max_x);
+        let cy = py.clamp(mpos.y, max_y);
+        window.set_outer_position(TaoPhysicalPosition::new(cx, cy));
+    }
+
+    let phys = window.inner_size();
+    let nonce = server_cfg.mint_bootstrap_nonce();
+    let ui_url = format!(
+        "http://127.0.0.1:{}/?boot={}&win={}",
+        bind_port, nonce, session_id
+    );
+    let ui_proxy = proxy.clone();
+    let ui_sink: CefEventSink = Arc::new(move |evt| {
+        let _ = ui_proxy.send_event(WinEvent::CefCallback(win_id, evt));
+    });
+    let ui_browser = cef_runtime::spawn_cef_child_browser(
+        window.hwnd(),
+        0,
+        0,
+        phys.width.max(1),
+        phys.height.max(1),
+        &ui_url,
+        true,
+        false,
+        0,
+        bind_port,
+        None,
+        None,
+        None,
+        ui_sink,
+        Arc::clone(shared_shell),
+        Arc::clone(download_resolver),
+    )?;
+
+    window.set_visible(true);
+    if override_pos.is_none() && saved_geom.maximized {
+        window.set_maximized(true);
+    }
+    // CRITICAL: tao's set_visible() / set_maximized() rewrites GWL_STYLE without
+    // WS_CLIPCHILDREN — restore WS_CLIPCHILDREN immediately so tao's WM_ERASEBKGND
+    // never paints solid black over the child Chromium HWND!
+    ensure_win32_clip_children(window.hwnd() as *mut core::ffi::c_void);
+    let _ = ui_browser.set_visible(true);
+    ui_browser.focus();
+
+    // One-shot startup watchdog per window
+    let wd_proxy = proxy.clone();
+    let _ = std::thread::Builder::new()
+        .name("singularity-ui-watchdog".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            let _ = wd_proxy.send_event(WinEvent::UiStartupWatchdog(win_id));
+        });
+
+    let mut st = BrowserWindowState {
+        session_id,
+        window,
+        ui_browser,
+        tab_browsers: HashMap::new(),
+        tab_drm_pinned: HashSet::new(),
+        tab_drm_opted_out: HashSet::new(),
+        tab_last_urls: HashMap::new(),
+        tab_nav_history: HashMap::new(),
+        tab_media_times: HashMap::new(),
+        tab_scroll_ys: HashMap::new(),
+        tab_bg_intents: HashMap::new(),
+        last_favicon_at: HashMap::new(),
+        tab_crash_recoveries: HashMap::new(),
+        layout_cache: WebViewLayoutCache::default(),
+        active_tab_id: 1,
+        web_visible: false,
+        overlay_open: false,
+        html_fullscreen: false,
+        user_f11_fullscreen: false,
+        was_maximized_before_fs: false,
+        last_maximized: None,
+        ui_ready_received: false,
+        ui_recovery_attempts: 0,
+        was_minimized: false,
+        ext_popup: None,
+        last_ext_popup_closed: None,
+        last_nav_at: None,
+        top_bar_extra_logical_px: 0,
+        left_sidebar_logical_px: 0,
+        right_sidebar_logical_px: 0,
+        bottom_bar_logical_px: 0,
+        split_layout: None,
+    };
+    st.capture_geometry(server_cfg, shared_shell);
+    st.sync_layout();
+    cef_runtime::pump_cef_message_loop();
+    Ok((win_id, st))
+}
+

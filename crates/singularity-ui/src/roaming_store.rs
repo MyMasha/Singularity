@@ -1658,10 +1658,17 @@ impl RoamingSingularityStore {
     }
 
     fn merge_disk_tokens_unlocked(&mut self) {
+        let now_unix = unix_now() as i64;
         if let Ok(mut disk_tokens) =
             load_encrypted_tokens_unlocked(&self.root_dir, &self.master_key)
         {
             for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
+                if disk_rec.kind == "cookie_session"
+                    && (disk_rec.expires_unix.is_some_and(|exp| exp <= now_unix)
+                        || is_transient_google_login_cookie(&disk_rec.domain, &disk_rec.token_name))
+                {
+                    continue;
+                }
                 if self
                     .deleted_token_ids
                     .get(&disk_rec.id)
@@ -1692,6 +1699,25 @@ impl RoamingSingularityStore {
             .or_insert(deleted_at);
     }
 
+    fn prune_expired_or_transient_cookie_tokens_unlocked(&mut self, now_u64: u64) -> usize {
+        let now_unix = now_u64 as i64;
+        let before = self.tokens.sessions.len();
+        let mut removed: Vec<(String, u64)> = Vec::new();
+        self.tokens.sessions.retain(|rec| {
+            let stale = rec.kind == "cookie_session"
+                && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
+                    || is_transient_google_login_cookie(&rec.domain, &rec.token_name));
+            if stale {
+                removed.push((rec.id.clone(), now_u64.max(rec.updated_unix)));
+            }
+            !stale
+        });
+        for (id, ts) in removed {
+            self.record_deleted_token_id(id, ts);
+        }
+        before.saturating_sub(self.tokens.sessions.len())
+    }
+
     /// Inserts or updates a session/OAuth token and persists `tokens.enc` encrypted on disk
     /// under an inter-process exclusive lock (merging concurrent disk updates by newest timestamp
     /// and preventing resurrection of tokens deleted during this session).
@@ -1717,6 +1743,7 @@ impl RoamingSingularityStore {
 
     /// Batch-upserts multiple captured browser cookies/tokens and writes `tokens.enc` once if changed,
     /// serialized across processes with an exclusive `.tokens.lock`.
+    /// Never persists or resurrects expired cookies or transient/rotating Google OAuth/login cookies.
     pub fn upsert_tokens_batch(
         &mut self,
         incoming: Vec<EncryptedAuthTokenRecord>,
@@ -1726,8 +1753,22 @@ impl RoamingSingularityStore {
         }
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         self.merge_disk_tokens_unlocked();
-        let mut changed = 0usize;
+        let now_u64 = unix_now();
+        let now_unix = now_u64 as i64;
+        let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
         for rec in incoming {
+            if rec.kind == "cookie_session"
+                && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
+                    || is_transient_google_login_cookie(&rec.domain, &rec.token_name))
+            {
+                let before = self.tokens.sessions.len();
+                self.tokens.sessions.retain(|r| r.id != rec.id);
+                if self.tokens.sessions.len() < before {
+                    changed += before - self.tokens.sessions.len();
+                }
+                self.record_deleted_token_id(rec.id.clone(), now_u64.max(rec.updated_unix));
+                continue;
+            }
             if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == rec.id) {
                 if rec.updated_unix < existing.updated_unix {
                     continue;
@@ -1738,6 +1779,7 @@ impl RoamingSingularityStore {
                     || existing.host_only != rec.host_only
                     || existing.http_only != rec.http_only
                     || existing.secure != rec.secure
+                    || existing.path != rec.path
                     || rec.updated_unix > existing.updated_unix
                 {
                     let id = rec.id.clone();
@@ -1755,6 +1797,86 @@ impl RoamingSingularityStore {
                 changed += 1;
             }
         }
+        if changed > 0 {
+            self.write_tokens_unlocked()?;
+        }
+        Ok(changed)
+    }
+
+    /// Reconciles `tokens.enc` against a full live Chromium `CookieStore` snapshot:
+    /// - Prunes expired cookies and transient/rotating Google login cookies.
+    /// - When `prune_missing` is `true` (a full cookie scan observed live cookies), removes any
+    ///   previously persisted `cookie_session` token that Chromium/the provider has since deleted
+    ///   or rotated away, preventing stale-cookie resurrection on next restart (`CookieMismatch`).
+    pub fn reconcile_cookie_tokens_snapshot(
+        &mut self,
+        live_cookies: Vec<EncryptedAuthTokenRecord>,
+        prune_missing: bool,
+    ) -> Result<usize, String> {
+        let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
+        self.merge_disk_tokens_unlocked();
+        let now_u64 = unix_now();
+        let now_unix = now_u64 as i64;
+        let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
+
+        let filtered: Vec<EncryptedAuthTokenRecord> = live_cookies
+            .into_iter()
+            .filter(|rec| {
+                !(rec.kind == "cookie_session"
+                    && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
+                        || is_transient_google_login_cookie(&rec.domain, &rec.token_name)))
+            })
+            .collect();
+
+        if prune_missing {
+            let live_ids: std::collections::HashSet<&str> =
+                filtered.iter().map(|r| r.id.as_str()).collect();
+            let before = self.tokens.sessions.len();
+            let mut pruned: Vec<(String, u64)> = Vec::new();
+            self.tokens.sessions.retain(|existing| {
+                if existing.kind == "cookie_session" && !live_ids.contains(existing.id.as_str()) {
+                    pruned.push((existing.id.clone(), now_u64.max(existing.updated_unix)));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (id, ts) in pruned {
+                self.record_deleted_token_id(id, ts);
+            }
+            changed += before.saturating_sub(self.tokens.sessions.len());
+        }
+
+        for rec in filtered {
+            if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == rec.id) {
+                if rec.updated_unix < existing.updated_unix {
+                    continue;
+                }
+                if existing.secret_value != rec.secret_value
+                    || existing.expires_unix != rec.expires_unix
+                    || existing.same_site != rec.same_site
+                    || existing.host_only != rec.host_only
+                    || existing.http_only != rec.http_only
+                    || existing.secure != rec.secure
+                    || existing.path != rec.path
+                    || rec.updated_unix > existing.updated_unix
+                {
+                    let id = rec.id.clone();
+                    *existing = rec;
+                    self.deleted_token_ids.remove(&id);
+                    changed += 1;
+                }
+            } else if !self
+                .deleted_token_ids
+                .get(&rec.id)
+                .map_or(false, |&deleted_at| rec.updated_unix <= deleted_at)
+            {
+                self.deleted_token_ids.remove(&rec.id);
+                self.tokens.sessions.push(rec);
+                changed += 1;
+            }
+        }
+
         if changed > 0 {
             self.write_tokens_unlocked()?;
         }
@@ -1889,12 +2011,62 @@ fn is_google_or_youtube_domain(d: &str) -> bool {
         "google.it",
         "google.nl",
         "google.jp",
+        "google.co.jp",
+        "google.com.au",
+        "google.co.in",
+        "google.com.br",
         "youtube.com",
         "youtu.be",
     ];
     GOOGLE_DOMAINS
         .iter()
         .any(|g| matches_domain_or_sub(d, g))
+}
+
+/// Returns `true` for Google / YouTube authentication hostnames whose cookies belong strictly to
+/// Chromium's native SQLite cookie store and must never be scrubbed or overwritten externally.
+pub fn is_google_accounts_domain(domain: &str) -> bool {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    d == "accounts.google.com"
+        || d.ends_with(".accounts.google.com")
+        || d == "accounts.youtube.com"
+        || d.ends_with(".accounts.youtube.com")
+}
+
+/// Returns `true` for transient, rotating, or login-challenge Google/YouTube cookies that MUST
+/// NEVER be captured into `tokens.enc` or re-injected into Chromium on startup (doing so creates
+/// mismatches against live `.google.com` cookies and triggers `accounts.google.com/CookieMismatch`).
+pub fn is_transient_google_login_cookie(domain: &str, cookie_name: &str) -> bool {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if is_google_accounts_domain(&d) {
+        return true;
+    }
+    if !is_google_or_youtube_domain(&d) {
+        return false;
+    }
+    let n = cookie_name.trim().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "__host-gaps"
+            | "gaps"
+            | "galx"
+            | "lsolh"
+            | "checkcookie"
+            | "osid"
+            | "lsid"
+            | "__host-1plsid"
+            | "__host-3plsid"
+            | "__secure-1psidts"
+            | "__secure-3psidts"
+            | "__secure-1psidcc"
+            | "__secure-3psidcc"
+            | "otz"
+            | "account_chooser"
+            | "smsv"
+            | "nid"
+            | "aec"
+            | "socs"
+    )
 }
 
 /// Classifies whether a browser cookie is an authentication/login session token (Google, Microsoft,
@@ -2082,13 +2254,27 @@ pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str
     if is_tiktok_domain(&d) {
         return true;
     }
+    // Preserve ALL cookies on `accounts.google.com` and `accounts.youtube.com` unconditionally
+    // so Google login/OAuth flows never lose challenge or CSRF state.
+    if is_google_accounts_domain(&d) {
+        return true;
+    }
     const ESSENTIAL_COOKIES: &[&str] = &[
-        // Google / YouTube consent, security & playback state
+        // Google / YouTube consent, login-flow, security & playback state
         "socs",
         "consent",
         "aec",
         "nid",
         "otz",
+        "gaps",
+        "galx",
+        "lsolh",
+        "checkcookie",
+        "osid",
+        "sidcc",
+        "1p_jar",
+        "search_samesite",
+        "google_abuse_exemption",
         "pref",
         "gps",
         "ysc",
@@ -2578,12 +2764,93 @@ fn parse_lock_file_metadata(raw: &str) -> (u32, u64, Option<&str>) {
 }
 
 #[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockOwnerCheck {
+    Matches,
+    NotFound,
+    ForeignOwner,
+    TransientIoError,
+}
+
+#[cfg(not(unix))]
+fn check_lock_file_owner(lock_path: &Path, expected_owner_token: &str) -> LockOwnerCheck {
+    match std::fs::read_to_string(lock_path) {
+        Ok(raw) => {
+            let (_pid, _ts, token) = parse_lock_file_metadata(&raw);
+            if token == Some(expected_owner_token) {
+                LockOwnerCheck::Matches
+            } else {
+                LockOwnerCheck::ForeignOwner
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LockOwnerCheck::NotFound,
+        Err(_) => LockOwnerCheck::TransientIoError,
+    }
+}
+
+#[cfg(not(unix))]
 fn lock_file_matches_owner(lock_path: &Path, expected_owner_token: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(lock_path) else {
-        return false;
+    check_lock_file_owner(lock_path, expected_owner_token) == LockOwnerCheck::Matches
+}
+
+#[cfg(not(unix))]
+fn normalize_lock_path_key(lock_path: &Path) -> PathBuf {
+    let resolved = match (lock_path.parent(), lock_path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(name)
+        }
+        _ => std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf()),
     };
-    let (_pid, _ts, token) = parse_lock_file_metadata(&raw);
-    token == Some(expected_owner_token)
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolved
+    }
+}
+
+/// Owned intra-process mutex guard keyed by canonical lock-file path.
+/// Serializes threads inside the same process BEFORE touching the NTFS lock file so concurrent
+/// test threads / multi-window workers never collide on `owner_pid == std::process::id()`.
+#[cfg(not(unix))]
+struct OwnedIntraProcessLock {
+    state: std::sync::Arc<(Mutex<bool>, Condvar)>,
+}
+
+#[cfg(not(unix))]
+impl OwnedIntraProcessLock {
+    fn lock(lock_path: &Path) -> Self {
+        static LOCK_MAP: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<(Mutex<bool>, Condvar)>>>> =
+            OnceLock::new();
+        let key = normalize_lock_path_key(lock_path);
+        let state = {
+            let map_mutex = LOCK_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            std::sync::Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| std::sync::Arc::new((Mutex::new(false), Condvar::new()))),
+            )
+        };
+        let mut held = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            held = state.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = true;
+        drop(held);
+        Self { state }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for OwnedIntraProcessLock {
+    fn drop(&mut self) {
+        let mut held = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *held = false;
+        self.state.1.notify_one();
+    }
 }
 
 #[cfg(not(unix))]
@@ -2617,6 +2884,9 @@ struct InterProcessFileLock {
     owner_token: String,
     #[cfg(target_os = "windows")]
     handle: Option<std::fs::File>,
+    // Dropped AFTER `Drop::drop` removes the on-disk lock file, guaranteeing no intra-process
+    // waiter wakes until the `.lock` file has been fully cleaned up on disk.
+    _intra_guard: Option<OwnedIntraProcessLock>,
 }
 
 #[cfg(not(unix))]
@@ -2627,6 +2897,8 @@ impl InterProcessFileLock {
                 format!("Failed creating lock directory {}: {}", parent.display(), e)
             })?;
         }
+
+        let intra_guard = OwnedIntraProcessLock::lock(lock_path);
 
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
@@ -2666,6 +2938,7 @@ impl InterProcessFileLock {
                             path: lock_path.to_path_buf(),
                             owner_token,
                             handle: Some(file),
+                            _intra_guard: Some(intra_guard),
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -2699,6 +2972,7 @@ impl InterProcessFileLock {
                     return Ok(Self {
                         path: lock_path.to_path_buf(),
                         owner_token,
+                        _intra_guard: Some(intra_guard),
                     });
                 }
             }
@@ -2778,9 +3052,17 @@ impl Drop for InterProcessFileLock {
         let _ = self.handle.take();
 
         // Never delete a lock file that no longer belongs to this exact `pid:nonce` owner.
-        for _ in 0..25 {
-            if !lock_file_matches_owner(&self.path, &self.owner_token) {
-                return;
+        // Retry with bounded backoff (~500 ms total) so Windows Defender / transient NTFS
+        // sharing violations never leave behind an orphaned `.lock` file owned by our live PID.
+        for attempt in 0..40u64 {
+            match check_lock_file_owner(&self.path, &self.owner_token) {
+                LockOwnerCheck::NotFound | LockOwnerCheck::ForeignOwner => return,
+                LockOwnerCheck::TransientIoError => {
+                    let delay_ms = (2 + attempt).min(20);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                LockOwnerCheck::Matches => {}
             }
             let release_tmp = unique_lock_quarantine_path(&self.path, "rel");
             match std::fs::rename(&self.path, &release_tmp) {
@@ -2796,7 +3078,18 @@ impl Drop for InterProcessFileLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
                 Err(_) => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    if attempt >= 5
+                        && check_lock_file_owner(&self.path, &self.owner_token)
+                            == LockOwnerCheck::Matches
+                    {
+                        match std::fs::remove_file(&self.path) {
+                            Ok(()) => return,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                            Err(_) => {}
+                        }
+                    }
+                    let delay_ms = (2 + attempt).min(20);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
             }
         }
@@ -2870,6 +3163,34 @@ fn load_encrypted_tokens(
     load_encrypted_tokens_unlocked(root_dir, master_key)
 }
 
+#[cfg(target_os = "windows")]
+fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5) | Some(32))
+}
+
+fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: u64 = 12;
+        for attempt in 0..MAX_ATTEMPTS {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
+                    let delay_ms = (5 * (attempt + 1)).min(50);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file created with
 /// `0o600` permissions on Unix (preventing TOCTOU permission windows and concurrent temp collisions).
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2913,7 +3234,7 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("Failed writing {}: {}", tmp.display(), e));
     }
 
-    if let Err(e) = std::fs::rename(&tmp, target) {
+    if let Err(e) = rename_with_windows_retry(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed committing {}: {}", target.display(), e));
     }
@@ -4154,6 +4475,7 @@ mod tests {
                 owner_token: "123456:foreign_nonce".to_string(),
                 #[cfg(target_os = "windows")]
                 handle: None,
+                _intra_guard: None,
             };
             drop(foreign);
 
@@ -4251,6 +4573,146 @@ mod tests {
         );
         assert!(reopened2.tokens.sessions.iter().any(|t| t.id == "tok-2"));
         assert!(reopened2.tokens.sessions.iter().any(|t| t.id == "tok-3"));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_google_transient_cookies_not_resurrected_and_snapshot_reconcile_prunes_deleted() {
+        let test_dir = unique_test_dir("singularity_google_cookie_reconcile");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        // 1. accounts.google.com and transient Google login cookies are protected from tracker
+        //    deletion AND flagged as non-resurrectable login-flow cookies.
+        assert!(is_google_accounts_domain("accounts.google.com"));
+        assert!(is_google_accounts_domain(".accounts.youtube.com"));
+        assert!(is_protected_session_or_functional_cookie(
+            "accounts.google.com",
+            "GAPS"
+        ));
+        assert!(is_protected_session_or_functional_cookie(
+            "accounts.google.com",
+            "GALX"
+        ));
+        assert!(is_protected_session_or_functional_cookie(
+            ".google.com",
+            "SIDCC"
+        ));
+        for (dom, name) in [
+            ("accounts.google.com", "__Host-GAPS"),
+            ("accounts.google.com", "GAPS"),
+            ("accounts.google.com", "LSID"),
+            ("accounts.google.com", "__Host-1PLSID"),
+            ("accounts.google.com", "__Host-3PLSID"),
+            ("accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".google.com", "OTZ"),
+            (".google.com", "SMSV"),
+            (".google.com", "NID"),
+            (".google.com", "AEC"),
+            (".google.com", "SOCS"),
+        ] {
+            assert!(
+                is_transient_google_login_cookie(dom, name),
+                "Expected ({dom}, {name}) to be marked transient"
+            );
+        }
+        assert!(!is_transient_google_login_cookie(".google.com", "__Secure-1PSID"));
+        assert!(!is_transient_google_login_cookie(".google.com", "SID"));
+
+        let now = unix_now();
+        let future = Some(now as i64 + 86_400);
+        let past = Some(now as i64 - 60);
+
+        let mk = |id: &str, dom: &str, name: &str, secret: &str, exp: Option<i64>, ts: u64| {
+            EncryptedAuthTokenRecord {
+                id: id.into(),
+                provider: "Google".into(),
+                domain: dom.into(),
+                path: "/".into(),
+                token_name: name.into(),
+                secret_value: secret.into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("unspecified".into()),
+                host_only: !dom.starts_with('.'),
+                expires_unix: exp,
+                updated_unix: ts,
+                kind: "cookie_session".into(),
+            }
+        };
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // 2. upsert_tokens_batch must ignore transient Google login cookies and expired cookies
+        //    while saving valid long-lived auth cookies.
+        let batch = vec![
+            mk("Google::.google.com::__Secure-1PSID", ".google.com", "__Secure-1PSID", "live-1", future, now),
+            mk("Google::.google.com::SID", ".google.com", "SID", "live-sid", future, now),
+            mk("Google::accounts.google.com::__Host-GAPS", "accounts.google.com", "__Host-GAPS", "gaps-1", future, now),
+            mk("Google::accounts.google.com::LSID", "accounts.google.com", "LSID", "lsid-1", future, now),
+            mk("Google::.google.com::HSID", ".google.com", "HSID", "expired-hsid", past, now),
+        ];
+        store.upsert_tokens_batch(batch).unwrap();
+        assert_eq!(store.tokens.sessions.len(), 2);
+        assert!(store.tokens.sessions.iter().any(|t| t.token_name == "__Secure-1PSID"));
+        assert!(store.tokens.sessions.iter().any(|t| t.token_name == "SID"));
+
+        // 3. Full Chromium snapshot reconciliation prunes cookies that Chromium/Google deleted
+        //    so they can never be resurrected on next boot.
+        let remaining_live = vec![mk(
+            "Google::.google.com::__Secure-1PSID",
+            ".google.com",
+            "__Secure-1PSID",
+            "live-2",
+            future,
+            now + 10,
+        )];
+        store
+            .reconcile_cookie_tokens_snapshot(remaining_live, true)
+            .unwrap();
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened.tokens.sessions.len(), 1);
+        assert_eq!(reopened.tokens.sessions[0].token_name, "__Secure-1PSID");
+        assert_eq!(reopened.tokens.sessions[0].secret_value, "live-2");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_atomic_write_and_inter_process_lock_parallel_contention() {
+        let test_dir = unique_test_dir("singularity_win_lock_retry");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let target = test_dir.join("profile.json");
+        let lock_path = test_dir.join(".profile.lock");
+
+        let handles: Vec<_> = (0..12)
+            .map(|tid| {
+                let target = target.clone();
+                let lock_path = lock_path.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let _lock = InterProcessFileLock::acquire(&lock_path)
+                            .expect("InterProcessFileLock::acquire must not time out under intra-process contention");
+                        let payload = format!(r#"{{"tid":{},"iter":{}}}"#, tid, iter);
+                        atomic_write(&target, payload.as_bytes())
+                            .expect("atomic_write must succeed cleanly with Windows rename retry");
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert!(target.is_file(), "target file must exist after parallel writes");
+        #[cfg(not(unix))]
+        assert!(
+            !lock_path.exists(),
+            "InterProcessFileLock::drop must never leave an orphaned .lock file on disk"
+        );
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

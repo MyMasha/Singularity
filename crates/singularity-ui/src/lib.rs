@@ -2,31 +2,23 @@
 //! Custom Cursor Engine, Black Hole WGSL Shader, Vim Modal Navigation, and 2,165+ Virtualized Settings UI.
 
 pub mod api_v3;
-pub mod bookmarks_store;
-pub mod browser_import;
 pub mod crash_guard;
-pub mod cursor;
 pub mod drm_webview;
 pub mod extensions;
-pub mod history_store;
-pub mod internal_pages;
-pub mod keybinds;
-pub mod omnibox;
-pub mod page_tools;
-pub mod profiles;
-pub mod pwa;
 pub mod roaming_store;
 pub mod server;
-pub mod shaders;
 pub mod shell;
-pub mod theme;
 pub mod ui_app;
 pub mod updater;
-pub mod userscripts;
-pub mod vim;
 #[cfg(target_os = "windows")]
 pub mod cef_runtime;
 pub mod winhttp_client;
+
+// Re-export extracted pure browser-data modules for 100% API backwards compatibility.
+pub use singularity_browser_data::{
+    bookmarks_store, browser_import, cursor, history_store, internal_pages, keybinds, omnibox,
+    page_tools, profiles, pwa, shaders, theme, userscripts, vim,
+};
 
 pub use bookmarks_store::{BookmarkNode, BookmarkNodeKind, BookmarksStore, SmartFolderRule};
 pub use browser_import::{
@@ -82,6 +74,30 @@ pub use vim::{LinkHintBadge, VimAction, VimModalEngine, VimMode};
 mod tests {
     use super::*;
 
+    const SERVER_SRC: &str = concat!(
+        include_str!("server/mod.rs"),
+        "\n",
+        include_str!("server/local_media.rs"),
+        "\n",
+        include_str!("server/http.rs"),
+        "\n",
+        include_str!("server/routes.rs"),
+        "\n",
+        include_str!("server/proxy.rs"),
+        "\n",
+        include_str!("server/favicon.rs"),
+        "\n",
+        include_str!("server/win32_native.rs"),
+        "\n",
+        include_str!("server/windows_state.rs"),
+        "\n",
+        include_str!("server/windows_tabs.rs"),
+        "\n",
+        include_str!("server/windows_loop.rs"),
+        "\n",
+        include_str!("server/tests.rs"),
+    );
+
     #[test]
     fn test_cur_and_ani_binary_cursor_parsing() {
         // Construct a valid 22-byte Windows .cur header (32x32, hotspot at (8, 12))
@@ -132,13 +148,26 @@ mod tests {
 
     #[test]
     fn test_full_singularity_browser_shell_launch() {
-        let mut shell = SingularityBrowserShell::launch().expect("Launch shell");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "singularity_shell_launch_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut shell =
+            SingularityBrowserShell::launch_at_dir(tmp_dir.clone()).expect("Launch shell");
         assert_eq!(shell.theme.background_oled_hex, "#000000");
         assert!(shell.core.settings.len() >= 2165);
 
         shell.settings_search_query = "argon2id".into();
         let vp = shell.render_virtualized_settings_viewport(600);
         assert!(vp.total_matching_items >= 3);
+        drop(shell);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -757,7 +786,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("toggleNativeFullscreen"));
 
         // 4. Verify source-level regressions never return (native WinHTTP on Windows, System32 DLL, public GitHub Releases)
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("winhttp_get_no_redirect"));
         assert!(!server_src.contains("Command::new(\"curl.exe\")"));
         assert!(server_src.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"));
@@ -824,11 +853,11 @@ mod tests {
         assert!(roaming_store::is_valid_language("en"));
         assert!(roaming_store::is_valid_language("fr"));
         assert!(!roaming_store::is_valid_language("xx"));
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.5");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.6");
 
         // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
         assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-        assert!(SINGULARITY_UI_HTML.contains("v3.0.5"));
+        assert!(SINGULARITY_UI_HTML.contains("v3.0.6"));
         assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
         assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
         assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -905,7 +934,7 @@ mod tests {
         );
 
         // 2. Native .exe download handling (Pure Chromium CEF), dark Win32 background & cookie hygiene
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         let cef_src = include_str!("cef_runtime.rs");
         assert!(cef_src.contains("on_before_download"));
         assert!(cef_src.contains("on_download_updated"));
@@ -1044,7 +1073,7 @@ mod tests {
         assert_eq!(exts_a.len(), exts_b.len());
 
         // 2. Real-Rust HTTP, IPC, Win32 & Pure Chromium CEF performance engine assertions
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("struct HttpThreadPool"));
         assert!(server_src.contains("set_nodelay(true)"));
         assert!(server_src.contains("MAX_KEEPALIVE_REQUESTS_PER_CONN"));
@@ -1079,7 +1108,7 @@ mod tests {
     fn test_v103_borderless_dwm_and_http_pool_headroom() {
         // Verify borderless DWM color-none (zero blue Win98 border regression!), hidden-until-ready
         // window creation, and 32-worker HTTP thread pool headroom.
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("HTTP_WORKER_THREADS: usize = 32"));
         assert!(server_src.contains("DWMWA_BORDER_COLOR"));
         assert!(server_src.contains("DWMWA_COLOR_NONE"));
@@ -1200,7 +1229,7 @@ mod tests {
         assert!(!w2.window_session_file_path().with_extension("json.bak").exists());
 
         // 3. Verify server.rs start-paused video gate, auto-focus, YouTube Spacebar, and multi-window persistence
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("start_paused: bool"));
         assert!(server_src.contains("__singularityStartPausedLock"));
         assert!(server_src.contains("__singularityUnlockStartPaused"));
@@ -1221,7 +1250,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
         assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
         assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-        assert!(SINGULARITY_UI_HTML.contains("v3.0.5"));
+        assert!(SINGULARITY_UI_HTML.contains("v3.0.6"));
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
@@ -1237,7 +1266,7 @@ mod tests {
         let build_rs = include_str!("../build.rs");
         assert!(build_rs.contains("/DELAYLOAD:libcef.dll"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(!server_src.contains("msedge.exe"));
         assert!(!server_src.contains("msedgewebview2"));
         assert!(!server_src.contains("WebView2Loader"));
@@ -1268,9 +1297,16 @@ mod tests {
         assert!(main_src.contains("configure_local_cef_dll_directory"));
         assert!(main_src.contains("--smoke-test-cef"));
 
-        // 2. Pure Chromium CEF low-RAM flags, real network-layer uBlock, and black-screen invariants
+        // 2. Pure Chromium CEF anti-OOM V8 flags, real network-layer uBlock, and black-screen invariants
         let cef_src = include_str!("cef_runtime.rs");
-        assert!(cef_src.contains("process-per-site"));
+        assert!(
+            !cef_src.contains("\"process-per-site\""),
+            "process-per-site forces all tabs on a site into one V8 isolate and triggers Scavenger OOM"
+        );
+        assert!(
+            cef_src.contains("--max-semi-space-size=32"),
+            "CEF must configure --max-semi-space-size=32 to prevent V8 Scavenger semi-space OOM"
+        );
         assert!(cef_src.contains("BackForwardCache"));
         assert!(cef_src.contains("on_before_resource_load"));
         assert!(!cef_src.contains("host.was_hidden("));
@@ -1473,7 +1509,7 @@ mod tests {
         let txt = rep.format_copyable_text();
         assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
         assert!(txt.contains("simulated crash line"));
-        assert!(txt.contains("v3.0.5"));
+        assert!(txt.contains("v3.0.6"));
 
         // Clean shutdown clears running.lock sentinel
         crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1489,7 +1525,7 @@ mod tests {
         assert!(cef_src.contains("flush_cookie_store_cef_sync"));
         assert!(cef_src.contains("CookieSameSite::NO_RESTRICTION"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("destroy_cef_child_hwnd"));
         assert!(server_src.contains("DestroyWindow"));
         assert!(server_src.contains("WS_CHILD"));
@@ -1507,7 +1543,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
         assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
         assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-        assert!(SINGULARITY_UI_HTML.contains("v3.0.5"));
+        assert!(SINGULARITY_UI_HTML.contains("v3.0.6"));
     }
 
     #[test]
@@ -1552,7 +1588,7 @@ mod tests {
         assert!(cef_src.contains("\"ttlivecdn.com\""));
 
         // 5. Real Windows CEF smoke test hard-gates on H.264, AAC, combined MP4 AVC+AAC, MSE MP4, and !webdriver
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("h264_ok"));
         assert!(server_src.contains("aac_ok"));
         assert!(server_src.contains("mp4_avc_aac_ok"));
@@ -1664,7 +1700,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // 3. Verify source-level invariants for OS shutdown, installer/updater, and CEF drain
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("Event::LoopDestroyed"));
         assert!(server_src.contains("detect_previous_crash_and_mark_running_with_cef_log"));
         assert!(server_src.contains("fn close_cleanly("));
@@ -1802,7 +1838,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("nav_to_home"));
         assert!(SINGULARITY_UI_HTML.contains("nav_restore_web"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("struct ExtPopupState"));
         assert!(server_src.contains("fn is_win32_focus_inside_popup"));
         assert!(server_src.contains("struct TabNavHistory"));
@@ -1980,8 +2016,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.5");
-        assert!(SINGULARITY_UI_HTML.contains("v3.0.5"));
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.6");
+        assert!(SINGULARITY_UI_HTML.contains("v3.0.6"));
         assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
         assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
         assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1990,7 +2026,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("pick_local_extension_path"));
         assert!(SINGULARITY_UI_HTML.contains("restart_browser"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("fn pick_win32_extension_file"));
         assert!(server_src.contains("fn pick_win32_extension_folder"));
         assert!(server_src.contains("PickLocalExtensionPath"));
@@ -2090,8 +2126,8 @@ mod tests {
         assert!(prog_json.get("speed_bps").is_some());
 
         // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.5");
-        assert!(SINGULARITY_UI_HTML.contains("v3.0.5"));
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.6");
+        assert!(SINGULARITY_UI_HTML.contains("v3.0.6"));
         assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
         assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
         assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));
@@ -2109,7 +2145,7 @@ mod tests {
         assert!(SINGULARITY_UI_HTML.contains("hideExtensionRestartBanner"));
         assert!(SINGULARITY_UI_HTML.contains("reload_ext"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("\"/api/updater/progress\""));
         assert!(server_src.contains("\"/api/extensions/reload\""));
         assert!(server_src.contains("init_and_sync_dynamic_extensions_cef"));
@@ -2144,7 +2180,7 @@ mod tests {
 
         // 4. Web tabs and extension popups must not inject dead JS scripts referencing removed window.ipc,
         //    and RenderProcessTerminated must ignore closed tabs and support single-shot tab reload.
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(!server_src.contains("CONTENT_LINK_INTENT_SCRIPT"));
         assert!(!server_src.contains("EXT_POPUP_INIT_SCRIPT"));
         assert!(server_src.contains("tab_crash_recoveries"));
@@ -2603,7 +2639,7 @@ mod tests {
         assert!(cef_src.contains("NEW_PICTURE_IN_PICTURE"));
         assert!(cef_src.contains("flags.toml"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("try_handle_v3_route"));
         assert!(server_src.contains("handle_browser_internal_page"));
         assert!(server_src.contains("compute_pane_rects"));
@@ -2619,7 +2655,7 @@ mod tests {
         assert!(crash_src.contains("WM_ENDSESSION"));
         assert!(crash_src.contains("SingularityShutdownSentinelClass"));
 
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(server_src.contains("Win32ShutdownSentinel::install"));
         assert!(!server_src.contains("SetWindowSubclass"));
         // Verify Event::LoopDestroyed clears running.lock (mark_planned_restart) BEFORE close_cleanly
@@ -2665,7 +2701,7 @@ mod tests {
 
     #[test]
     fn test_two_bar_classic_layout_and_visual_bug_fixes() {
-        let server_src = include_str!("server.rs");
+        let server_src = SERVER_SRC;
         assert!(
             server_src.contains("const APPLE_BAR_LOGICAL_HEIGHT: f64 = 80.0;"),
             "server.rs must set APPLE_BAR_LOGICAL_HEIGHT to 80.0 for the two-bar classic layout"

@@ -580,6 +580,235 @@ pub struct SettingDiffRow {
     pub locked_by_policy: bool,
 }
 
+/// Zero-allocation static compile-time representation of [`SettingValue`] stored in `.rodata`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticSettingValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(&'static str),
+    ColorHex(&'static str),
+}
+
+impl StaticSettingValue {
+    #[inline]
+    pub(crate) fn to_setting_value(self) -> SettingValue {
+        match self {
+            Self::Bool(v) => SettingValue::Bool(v),
+            Self::Int(v) => SettingValue::Int(v),
+            Self::Float(v) => SettingValue::Float(v),
+            Self::Text(s) => SettingValue::Text(s.to_string()),
+            Self::ColorHex(s) => SettingValue::ColorHex(s.to_string()),
+        }
+    }
+}
+
+/// Zero-allocation static compile-time representation of [`ValueConstraint`] stored in `.rodata`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticValueConstraint {
+    Unconstrained,
+    IntRange { min: i64, max: i64 },
+    FloatRange { min: f64, max: f64 },
+    AllowedValues(&'static [&'static str]),
+    HexColorFormat,
+}
+
+impl StaticValueConstraint {
+    #[inline]
+    pub(crate) fn to_value_constraint(self) -> ValueConstraint {
+        match self {
+            Self::Unconstrained => ValueConstraint::Unconstrained,
+            Self::IntRange { min, max } => ValueConstraint::IntRange { min, max },
+            Self::FloatRange { min, max } => ValueConstraint::FloatRange { min, max },
+            Self::AllowedValues(vals) => {
+                ValueConstraint::AllowedValues(vals.iter().map(|&s| s.to_string()).collect())
+            }
+            Self::HexColorFormat => ValueConstraint::HexColorFormat,
+        }
+    }
+}
+
+/// Static compile-time descriptor for a single catalog setting entry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticSettingSpec {
+    pub(crate) key: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) default_value: StaticSettingValue,
+    pub(crate) constraint: StaticValueConstraint,
+    pub(crate) chromium_switch: Option<&'static str>,
+    pub(crate) hot_reloadable: bool,
+}
+
+/// Static compile-time batch of settings sharing a category and target subsystem.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticSettingBatch {
+    pub(crate) category: SettingCategory,
+    pub(crate) subsystem: TargetSubsystem,
+    pub(crate) entries: &'static [StaticSettingSpec],
+}
+
+/// Default value generator for an axis inside a [`StaticMatrixSpec`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticMatrixDefault {
+    Static(StaticSettingValue),
+    RankIndexPlusOne,
+    FormattedText {
+        prefix: &'static str,
+        suffix: &'static str,
+    },
+    SecondaryItemText,
+}
+
+/// Static descriptor for a single parameter axis inside a [`StaticMatrixSpec`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticMatrixAxis {
+    pub(crate) suffix: &'static str,
+    pub(crate) title_prefix: &'static str,
+    pub(crate) title_suffix: &'static str,
+    pub(crate) desc_prefix: &'static str,
+    pub(crate) desc_suffix: &'static str,
+    pub(crate) default_value: StaticMatrixDefault,
+    pub(crate) constraint: StaticValueConstraint,
+    pub(crate) switch_prefix: Option<&'static str>,
+    pub(crate) hot_reloadable: bool,
+}
+
+/// Item list for a [`StaticMatrixSpec`], either single keys or `(key, default_text)` pairs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticMatrixItems {
+    Single(&'static [&'static str]),
+    Paired(&'static [(&'static str, &'static str)]),
+}
+
+/// Static compile-time descriptor for a parameter-matrix setting family.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticMatrixSpec {
+    pub(crate) category: SettingCategory,
+    pub(crate) subsystem: TargetSubsystem,
+    pub(crate) key_prefix: &'static str,
+    pub(crate) items: StaticMatrixItems,
+    pub(crate) axes: &'static [StaticMatrixAxis],
+}
+
+/// Ordered section entry inside the static settings catalog table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticCatalogSection {
+    Batch(&'static StaticSettingBatch),
+    Matrix(&'static StaticMatrixSpec),
+}
+
+fn concat_with_item(prefix: &str, item: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + item.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(item);
+    out.push_str(suffix);
+    out
+}
+
+fn hydrate_static_batch(entries: &mut Vec<SettingEntry>, batch: &StaticSettingBatch) {
+    entries.reserve(batch.entries.len());
+    for spec in batch.entries {
+        let id = entries.len() + 1;
+        let default_value = spec.default_value.to_setting_value();
+        entries.push(SettingEntry {
+            id,
+            key: spec.key.to_string(),
+            category: batch.category,
+            subsystem: batch.subsystem,
+            title: spec.title.to_string(),
+            description: spec.description.to_string(),
+            current_value: default_value.clone(),
+            default_value,
+            constraint: spec.constraint.to_value_constraint(),
+            chromium_switch: spec.chromium_switch.map(str::to_string),
+            hot_reloadable: spec.hot_reloadable,
+        });
+    }
+}
+
+fn push_matrix_row(
+    entries: &mut Vec<SettingEntry>,
+    spec: &StaticMatrixSpec,
+    item_idx: usize,
+    item: &str,
+    secondary: Option<&str>,
+) {
+    for axis in spec.axes {
+        let id = entries.len() + 1;
+        let mut key =
+            String::with_capacity(spec.key_prefix.len() + item.len() + 1 + axis.suffix.len());
+        key.push_str(spec.key_prefix);
+        key.push_str(item);
+        key.push('.');
+        key.push_str(axis.suffix);
+
+        let default_value = match axis.default_value {
+            StaticMatrixDefault::Static(v) => v.to_setting_value(),
+            StaticMatrixDefault::RankIndexPlusOne => SettingValue::Int((item_idx + 1) as i64),
+            StaticMatrixDefault::FormattedText { prefix, suffix } => {
+                SettingValue::Text(concat_with_item(prefix, item, suffix))
+            }
+            StaticMatrixDefault::SecondaryItemText => {
+                SettingValue::Text(secondary.unwrap_or_default().to_string())
+            }
+        };
+
+        let chromium_switch = axis.switch_prefix.map(|pfx| {
+            let mut sw = String::with_capacity(pfx.len() + item.len());
+            sw.push_str(pfx);
+            sw.push_str(item);
+            sw
+        });
+
+        entries.push(SettingEntry {
+            id,
+            key,
+            category: spec.category,
+            subsystem: spec.subsystem,
+            title: concat_with_item(axis.title_prefix, item, axis.title_suffix),
+            description: concat_with_item(axis.desc_prefix, item, axis.desc_suffix),
+            current_value: default_value.clone(),
+            default_value,
+            constraint: axis.constraint.to_value_constraint(),
+            chromium_switch,
+            hot_reloadable: axis.hot_reloadable,
+        });
+    }
+}
+
+fn hydrate_static_matrix(entries: &mut Vec<SettingEntry>, spec: &StaticMatrixSpec) {
+    match spec.items {
+        StaticMatrixItems::Single(items) => {
+            entries.reserve(items.len() * spec.axes.len());
+            for (idx, &item) in items.iter().enumerate() {
+                push_matrix_row(entries, spec, idx, item, None);
+            }
+        }
+        StaticMatrixItems::Paired(items) => {
+            entries.reserve(items.len() * spec.axes.len());
+            for (idx, &(item, secondary)) in items.iter().enumerate() {
+                push_matrix_row(entries, spec, idx, item, Some(secondary));
+            }
+        }
+    }
+}
+
+/// Hydrates an ordered slice of static catalog sections into a live `Vec<SettingEntry>`.
+pub(crate) fn hydrate_static_catalog(
+    sections: &[StaticCatalogSection],
+    initial_capacity: usize,
+) -> Vec<SettingEntry> {
+    let mut entries = Vec::with_capacity(initial_capacity);
+    for section in sections {
+        match section {
+            StaticCatalogSection::Batch(batch) => hydrate_static_batch(&mut entries, batch),
+            StaticCatalogSection::Matrix(matrix) => hydrate_static_matrix(&mut entries, matrix),
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

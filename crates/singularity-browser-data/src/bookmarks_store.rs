@@ -889,6 +889,55 @@ impl BookmarksStore {
         false
     }
 
+    /// Records a visit for every non-trashed URL bookmark matching `raw_url` canonically
+    /// (`http`/`https`, `www.`, trailing `/`, tracking params normalized).
+    pub fn record_visit_by_url(&mut self, raw_url: &str, now_unix: u64) -> bool {
+        let target_canon = canonicalize_bookmark_url(raw_url);
+        if target_canon.is_empty() {
+            return false;
+        }
+        let matching_ids: Vec<String> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                n.kind == BookmarkNodeKind::Url
+                    && !self.is_in_trash(&n.id)
+                    && n.url
+                        .as_deref()
+                        .map_or(false, |u| canonicalize_bookmark_url(u) == target_canon)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if matching_ids.is_empty() {
+            return false;
+        }
+        for id in matching_ids {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.visit_count = n.visit_count.saturating_add(1);
+                n.last_visited_unix = Some(
+                    n.last_visited_unix
+                        .map_or(now_unix, |prev| prev.max(now_unix)),
+                );
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if any non-trashed URL bookmark matches `raw_url` canonically.
+    pub fn has_canonical_url(&self, raw_url: &str) -> bool {
+        let target_canon = canonicalize_bookmark_url(raw_url);
+        if target_canon.is_empty() {
+            return false;
+        }
+        self.nodes.values().any(|n| {
+            n.kind == BookmarkNodeKind::Url
+                && !self.is_in_trash(&n.id)
+                && n.url
+                    .as_deref()
+                    .map_or(false, |u| canonicalize_bookmark_url(u) == target_canon)
+        })
+    }
+
     // ------------------------------------------------------------------------
     // Instant Multi-Criteria Search, Smart Folders & Nicknames
     // ------------------------------------------------------------------------
@@ -2790,5 +2839,43 @@ mod tests {
         assert!(recovered.empty_trash() >= 2);
         assert!(recovered.children_of(ROOT_TRASH).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_record_visit_by_url_and_has_canonical_url() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000;
+        let id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Hugging Face".into(),
+                    url: Some("https://huggingface.co/".into()),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        assert!(store.has_canonical_url("https://huggingface.co"));
+        assert!(store.has_canonical_url("http://www.huggingface.co/"));
+        assert!(!store.has_canonical_url("https://huggingface.co/models"));
+
+        assert!(store.record_visit_by_url("http://www.huggingface.co", now + 10));
+        assert!(store.record_visit_by_url("https://huggingface.co/", now + 20));
+        let node = store.get_node(&id).unwrap();
+        assert_eq!(node.visit_count, 2);
+        assert_eq!(node.last_visited_unix, Some(now + 20));
+
+        // Trashed bookmarks must not be matched or updated
+        store.soft_delete(&id, now + 30).unwrap();
+        assert!(!store.has_canonical_url("https://huggingface.co/"));
+        assert!(!store.record_visit_by_url("https://huggingface.co/", now + 40));
     }
 }

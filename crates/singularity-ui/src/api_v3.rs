@@ -134,6 +134,241 @@ fn err_json(status: &'static str, msg: impl Into<String>) -> HttpResponse {
     HttpResponse::json(status, &serde_json::json!({ "error": msg.into() }))
 }
 
+fn extract_display_host(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port)
+    };
+    let lower = host.to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+fn build_omnibox_response_and_recent_links(
+    shell: &SingularityBrowserShell,
+    q: &str,
+    max_results: usize,
+    exclude_tabs: bool,
+) -> (crate::omnibox::OmniboxResponse, Vec<serde_json::Value>) {
+    let effective_q = crate::omnibox::parse_scope_prefix(q)
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| q.trim().to_string());
+
+    let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs {
+        Vec::new()
+    } else {
+        shell
+            .roaming
+            .profile
+            .saved_tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| OmniboxOpenTab {
+                tab_id: (idx + 1).to_string(),
+                title: t.title.clone(),
+                url: t.url.clone(),
+                favicon_url: t.favicon_url.clone(),
+            })
+            .collect()
+    };
+
+    let mut seen_hist_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut history: Vec<OmniboxHistoryCandidate> = shell
+        .history_store
+        .query(&HistoryQueryParams {
+            query: effective_q.clone(),
+            limit: 128,
+            deduplicate_urls: true,
+            ..Default::default()
+        })
+        .items
+        .into_iter()
+        .map(|h| {
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+            if !canon.is_empty() {
+                seen_hist_canon.insert(canon);
+            }
+            OmniboxHistoryCandidate {
+                url: h.url,
+                title: h.title,
+                visit_count: h.visit_count,
+                typed_count: h.typed_count,
+                last_visit_unix: h.visit_time_unix,
+                favicon_url: h.favicon_url,
+            }
+        })
+        .collect();
+
+    if history.is_empty() || effective_q.is_empty() {
+        for h in &shell.roaming.profile.history {
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+            if canon.is_empty() || !seen_hist_canon.insert(canon) {
+                continue;
+            }
+            history.push(OmniboxHistoryCandidate {
+                url: h.url.clone(),
+                title: h.title.clone(),
+                visit_count: 1,
+                typed_count: 0,
+                last_visit_unix: h.visited_unix,
+                favicon_url: None,
+            });
+        }
+    }
+
+    let mut seen_bm_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut bookmarks: Vec<OmniboxBookmarkCandidate> = shell
+        .bookmarks_store
+        .search("")
+        .into_iter()
+        .filter_map(|b| {
+            b.url.as_ref().map(|u| {
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
+                if !canon.is_empty() {
+                    seen_bm_canon.insert(canon);
+                }
+                OmniboxBookmarkCandidate {
+                    id: b.id.clone(),
+                    url: u.clone(),
+                    title: b.title.clone(),
+                    nickname: b.nickname.clone(),
+                    tags: b.tags.clone(),
+                    visit_count: b.visit_count,
+                    last_visited_unix: b.last_visited_unix,
+                }
+            })
+        })
+        .collect();
+
+    // Merge any residual roaming profile bookmarks missing from bookmarks_store
+    for b in &shell.roaming.profile.bookmarks {
+        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
+        if canon.is_empty() || !seen_bm_canon.insert(canon) {
+            continue;
+        }
+        bookmarks.push(OmniboxBookmarkCandidate {
+            id: b.id.clone(),
+            url: b.url.clone(),
+            title: b.title.clone(),
+            nickname: None,
+            tags: Vec::new(),
+            visit_count: 0,
+            last_visited_unix: None,
+        });
+    }
+
+    let mut visit_count_by_canon: HashMap<String, u32> = HashMap::new();
+    for h in &history {
+        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+        if !canon.is_empty() {
+            visit_count_by_canon
+                .entry(canon)
+                .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                .or_insert(h.visit_count);
+        }
+    }
+    for b in &bookmarks {
+        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
+        if !canon.is_empty() {
+            visit_count_by_canon
+                .entry(canon)
+                .and_modify(|v| *v = (*v).max(b.visit_count))
+                .or_insert(b.visit_count);
+        }
+    }
+
+    let settings: Vec<OmniboxSettingCandidate> = if q.trim().is_empty() {
+        Vec::new()
+    } else {
+        shell
+            .core
+            .settings
+            .query_virtualized(None, &effective_q, 0, 400, 50)
+            .visible_slice
+            .into_iter()
+            .take(8)
+            .map(|s| OmniboxSettingCandidate {
+                key: s.key.clone(),
+                label: s.description.clone(),
+                category: s.category.display_name().to_string(),
+            })
+            .collect()
+    };
+    let extensions: Vec<OmniboxExtensionCandidate> = if q.trim().is_empty() {
+        Vec::new()
+    } else {
+        crate::extensions::list_extensions_cached(
+            shell.roaming.root_dir(),
+            &shell.roaming.profile.pinned_extensions,
+        )
+        .into_iter()
+        .map(|e| OmniboxExtensionCandidate {
+            id: e.id,
+            name: e.name,
+            description: e.description,
+            enabled: e.enabled,
+        })
+        .collect()
+    };
+
+    let ctx = OmniboxQueryContext {
+        open_tabs,
+        history,
+        bookmarks,
+        settings,
+        extensions,
+        remote_suggestions: Vec::new(),
+        is_private: shell.private_browsing_active,
+        now_unix: unix_now(),
+        max_results,
+    };
+    let result = shell.omnibox.query(q, &ctx);
+
+    let recent_links: Vec<serde_json::Value> = result
+        .items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it.kind,
+                crate::omnibox::OmniboxItemKind::Bookmark
+                    | crate::omnibox::OmniboxItemKind::History
+                    | crate::omnibox::OmniboxItemKind::SwitchToTab
+            )
+        })
+        .filter_map(|it| {
+            let url = it.url.as_deref()?;
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+            let visits = visit_count_by_canon.get(&canon).copied().unwrap_or(0);
+            Some(serde_json::json!({
+                "title": it.title,
+                "url": url,
+                "host": extract_display_host(url),
+                "visit_count": visits,
+                "is_bookmark": it.is_bookmark,
+                "favicon": it.favicon_url,
+            }))
+        })
+        .collect();
+
+    (result, recent_links)
+}
+
 /// Builds a live [`InternalPageContext`] snapshot from `shell` for `browser://*` OLED HTML pages.
 pub(crate) fn build_internal_page_context(
     shell: &SingularityBrowserShell,
@@ -600,93 +835,44 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(10)
                 .clamp(1, 30);
+            let exclude_tabs = params
+                .get("exclude_tabs")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || params
+                    .get("mode")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("ntp"));
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let open_tabs: Vec<OmniboxOpenTab> = shell
-                .roaming
-                .profile
-                .saved_tabs
-                .iter()
-                .enumerate()
-                .map(|(idx, t)| OmniboxOpenTab {
-                    tab_id: (idx + 1).to_string(),
-                    title: t.title.clone(),
-                    url: t.url.clone(),
-                    favicon_url: t.favicon_url.clone(),
-                })
-                .collect();
-            let history: Vec<OmniboxHistoryCandidate> = shell
-                .history_store
-                .query(&HistoryQueryParams {
-                    query: q.to_string(),
-                    limit: 64,
-                    ..Default::default()
-                })
-                .items
-                .into_iter()
-                .map(|h| OmniboxHistoryCandidate {
-                    url: h.url,
-                    title: h.title,
-                    visit_count: h.visit_count,
-                    typed_count: h.typed_count,
-                    last_visit_unix: h.visit_time_unix,
-                    favicon_url: None,
-                })
-                .collect();
-            let bookmarks: Vec<OmniboxBookmarkCandidate> = shell
-                .bookmarks_store
-                .search(q)
-                .into_iter()
-                .filter_map(|b| {
-                    b.url.as_ref().map(|u| OmniboxBookmarkCandidate {
-                        id: b.id.clone(),
-                        url: u.clone(),
-                        title: b.title.clone(),
-                        nickname: b.nickname.clone(),
-                        tags: b.tags.clone(),
-                        visit_count: b.visit_count,
-                        last_visited_unix: b.last_visited_unix,
-                    })
-                })
-                .collect();
-            let settings: Vec<OmniboxSettingCandidate> = shell
-                .core
-                .settings
-                .query_virtualized(None, q, 0, 400, 50)
-                .visible_slice
-                .into_iter()
-                .take(8)
-                .map(|s| OmniboxSettingCandidate {
-                    key: s.key.clone(),
-                    label: s.description.clone(),
-                    category: s.category.display_name().to_string(),
-                })
-                .collect();
-            let extensions: Vec<OmniboxExtensionCandidate> =
-                crate::extensions::list_extensions_cached(
-                    shell.roaming.root_dir(),
-                    &shell.roaming.profile.pinned_extensions,
-                )
-                .into_iter()
-                .map(|e| OmniboxExtensionCandidate {
-                    id: e.id,
-                    name: e.name,
-                    description: e.description,
-                    enabled: e.enabled,
-                })
-                .collect();
-            let ctx = OmniboxQueryContext {
-                open_tabs,
-                history,
-                bookmarks,
-                settings,
-                extensions,
-                remote_suggestions: Vec::new(),
-                is_private: shell.private_browsing_active,
-                now_unix: unix_now(),
-                max_results,
-            };
-            let result = shell.omnibox.query(q, &ctx);
-            ok_json(&result)
+            let (result, recent_links) =
+                build_omnibox_response_and_recent_links(&shell, q, max_results, exclude_tabs);
+            if q.trim().is_empty() || exclude_tabs {
+                match serde_json::to_value(&result) {
+                    Ok(serde_json::Value::Object(mut map)) => {
+                        map.insert(
+                            "recent_links".to_string(),
+                            serde_json::Value::Array(recent_links),
+                        );
+                        ok_json(&serde_json::Value::Object(map))
+                    }
+                    _ => ok_json(&result),
+                }
+            } else {
+                ok_json(&result)
+            }
+        }
+        "/api/ntp/recent" => {
+            let max_results = params
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 30);
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let (result, recent_links) =
+                build_omnibox_response_and_recent_links(&shell, "", max_results, true);
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "recent_links": recent_links,
+                "items": result.items,
+            }))
         }
         "/api/omnibox/qr" => {
             let data = params.get("data").map(String::as_str).unwrap_or("");
@@ -784,6 +970,7 @@ pub(crate) fn try_handle_v3_route_with_config(
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let title = body.get("title").and_then(|v| v.as_str()).unwrap_or(url);
             let typed = body.get("typed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("link");
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             if shell.private_browsing_active {
                 return Some(ok_json(&serde_json::json!({
@@ -791,11 +978,17 @@ pub(crate) fn try_handle_v3_route_with_config(
                     "skipped_private": true
                 })));
             }
-            let transition = if typed {
+            let transition = if source.eq_ignore_ascii_case("bookmark") {
+                VisitTransitionType::Bookmark
+            } else if typed
+                || source.eq_ignore_ascii_case("typed")
+                || source.eq_ignore_ascii_case("autocomplete")
+            {
                 VisitTransitionType::Typed
             } else {
                 VisitTransitionType::Link
             };
+            let now = unix_now();
             match shell.history_store.record_visit(
                 url,
                 title,
@@ -803,10 +996,15 @@ pub(crate) fn try_handle_v3_route_with_config(
                 None,
                 None,
                 None,
-                unix_now(),
+                now,
             ) {
                 Some(vid) => {
                     let _ = shell.save_history_store();
+                    if shell.bookmarks_store.record_visit_by_url(url, now) {
+                        let _ = shell.save_bookmarks_store();
+                    }
+                    shell.roaming.record_history_in_memory(title, url);
+                    shell.roaming.schedule_save_profile();
                     ok_json(&serde_json::json!({ "ok": true, "visit_id": vid }))
                 }
                 None => err_json("400 Bad Request", "Invalid URL or excluded domain"),

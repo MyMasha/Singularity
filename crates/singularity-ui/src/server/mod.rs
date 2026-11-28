@@ -1,0 +1,1139 @@
+//! Multi-threaded Rust Loopback IPC Server & Frameless Native Dual-WebView Desktop Shell.
+//!
+//! Security hardening:
+//! - Binds strictly to an ephemeral loopback port (`127.0.0.1:0`) with a per-launch 256-bit CSPRNG
+//!   `X-Singularity-Token` verified in constant time (`subtle::ConstantTimeEq`).
+//! - Strict `Host`, `Origin`, and `Sec-Fetch-Site` validation (blocks DNS rebinding & cross-origin CSRF;
+//!   zero `Access-Control-Allow-Origin: *`).
+//! - All mutating and secret-handling endpoints require `POST` with JSON bodies (never query strings),
+//!   bounded request sizes (`<= 512 KiB`), zeroized request buffers, and bounded concurrency (`<= 96`).
+//! - Server-side web proxy enforces strict URL authority parsing, DNS-validated SSRF/kill-switch checks
+//!   (native WinHTTP on Windows with zero console spawns; `curl --resolve` on Unix), manual hop-by-hop
+//!   redirect validation, opaque `sandbox` CSP isolation, UTF-8-safe `<head>` injection, and HTML escaping.
+
+use crate::browser_import;
+#[cfg(target_os = "windows")]
+use crate::cef_runtime::{
+    self, CefBrowserHandle, CefCallbackEvent, CefDownloadResolver, CefEventSink, CefRuntimeGuard,
+};
+use crate::extensions;
+#[cfg(target_os = "windows")]
+use crate::roaming_store::{apply_media_timestamp_to_url, normalize_url_without_media_time};
+use crate::roaming_store::{
+    is_valid_language, is_valid_theme_id, is_valid_window_id, unix_now, BookmarkEntry,
+    EncryptedAuthTokenRecord, SavedTabEntry, SavedTabGroup, TabHandoffPayload, WindowGeometry,
+};
+use crate::shell::{SingularityBrowserShell, DESKTOP_VAULT_KDF};
+use crate::ui_app::SINGULARITY_UI_HTML;
+use rand_core::{OsRng, RngCore};
+#[cfg(target_os = "windows")]
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use singularity_core::{
+    FilterDecision, HoverIntentSignal, NetworkResourceType, UBlockNetworkEngine,
+};
+use singularity_settings_registry::schema::{SettingCategory, SettingValue};
+use singularity_vault::{
+    generate_totp_code, Argon2idConfig, EncryptedSingularityVaultEnvelope, SingularityVault,
+    TotpAlgorithm, VaultCredentialEntry, VaultPlaintextPayload,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
+
+
+mod favicon;
+mod http;
+mod local_media;
+mod proxy;
+mod routes;
+#[cfg(target_os = "windows")]
+mod win32_native;
+#[cfg(target_os = "windows")]
+mod windows_loop;
+#[cfg(target_os = "windows")]
+mod windows_state;
+#[cfg(target_os = "windows")]
+mod windows_tabs;
+#[cfg(test)]
+mod tests;
+
+use favicon::*;
+pub use http::{parse_http_url_authority, url_decode};
+pub(crate) use http::{HttpResponse, ParsedHttpRequest};
+#[cfg(test)]
+use http::read_http_request;
+use http::{
+    extract_origin_base, generate_unique_cred_id, parse_json_body, parse_query_params,
+    HttpThreadPool,
+};
+use local_media::*;
+pub use proxy::{escape_html_str, find_ascii_case_insensitive};
+use proxy::*;
+use routes::dispatch_http_request;
+#[cfg(target_os = "windows")]
+use windows_loop::run_windows_frameless_browser;
+
+const BRAND_LOGO_128_PNG: &[u8] = include_bytes!("../../assets/logo_128.png");
+const MAX_CONCURRENT_CONNECTIONS: usize = 96;
+const HTTP_WORKER_THREADS: usize = 32;
+const MAX_KEEPALIVE_REQUESTS_PER_CONN: usize = 64;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_UNAUTH_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_BOOKMARK_IMPORT_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_REQUEST_READ_DURATION: Duration = Duration::from_secs(5);
+const MAX_WINDOW_SESSIONS: usize = 64;
+const MAX_PROXY_REDIRECTS: usize = 5;
+const MAX_PROXY_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_LOCAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_LOCAL_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_MEDIA_ENTRIES: usize = 16;
+const MAX_LOCAL_MEDIA_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn bump_state_revision() -> u64 {
+    STATE_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+#[cfg(target_os = "windows")]
+const WINDOW_ICON_64_RGBA: &[u8] = include_bytes!("../../assets/icon_64.rgba");
+#[cfg(target_os = "windows")]
+const APPLE_BAR_LOGICAL_HEIGHT: f64 = 80.0;
+
+type AdoptTabCallback = Arc<Mutex<Option<Box<dyn Fn(TabHandoffPayload) + Send + Sync>>>>;
+type PrivateModeCallback = Arc<Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>>;
+
+/// Cached verified master secret for performing Argon2id vault sealing outside `shell_mutex`.
+/// Live credentials and passkeys are always snapshotted atomically from `shell.vault` under
+/// `shell_mutex` (serialized via `vault_op_lock`) so passkeys enrolled via v3 routes are never
+/// lost. Immediately cleared and zeroized on manual lock or auto-lock.
+struct VaultSessionCache {
+    master: Zeroizing<Vec<u8>>,
+}
+
+/// Progressive exponential backoff and temporary lockout protecting `/api/vault/unlock` against brute force.
+#[derive(Default)]
+struct VaultUnlockRateLimiter {
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl VaultUnlockRateLimiter {
+    fn check_locked(&mut self) -> Option<u64> {
+        if let Some(until) = self.locked_until {
+            let now = Instant::now();
+            if now < until {
+                return Some(until.duration_since(now).as_secs().max(1));
+            }
+            self.locked_until = None;
+        }
+        None
+    }
+
+    fn record_failure(&mut self) -> u64 {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay_secs: u64 = if self.consecutive_failures < 3 {
+            0
+        } else if self.consecutive_failures >= 10 {
+            300
+        } else {
+            let exp = self.consecutive_failures - 2;
+            1u64.checked_shl(exp).unwrap_or(300).min(300)
+        };
+        if delay_secs > 0 {
+            self.locked_until = Some(Instant::now() + Duration::from_secs(delay_secs));
+        }
+        delay_secs
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until = None;
+    }
+}
+
+/// Per-window session state stored inside our single low-RAM Chromium (CEF) browser process so
+/// multiple open Singularity windows each keep independent tabs, tab groups, active tab, and
+/// screen geometry without spawning duplicate Chromium browser/GPU/network trees.
+#[derive(Clone, Default)]
+struct WindowTabSession {
+    saved_tabs: Vec<SavedTabEntry>,
+    saved_tab_groups: Vec<SavedTabGroup>,
+    active_tab_index: usize,
+    geometry: WindowGeometry,
+    is_detached_handoff: bool,
+    is_secondary_live_window: bool,
+    restored_windows_count: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct ServerConfig {
+    bind_port: u16,
+    ipc_token: Arc<String>,
+    session_cookie: Arc<String>,
+    transfer_token: Arc<String>,
+    bootstrap_nonce: Arc<String>,
+    bootstrap_consumed: Arc<AtomicBool>,
+    bootstrap_file_path: Arc<Mutex<Option<PathBuf>>>,
+    extra_bootstrap_nonces: Arc<Mutex<HashSet<String>>>,
+    window_sessions: Arc<Mutex<HashMap<String, WindowTabSession>>>,
+    rendered_html_template: Arc<String>,
+    adopt_tab_tx: AdoptTabCallback,
+    private_mode_tx: PrivateModeCallback,
+    pub(crate) vault_op_lock: Arc<Mutex<()>>,
+    vault_session_cache: Arc<Mutex<Option<VaultSessionCache>>>,
+    vault_rate_limiter: Arc<Mutex<VaultUnlockRateLimiter>>,
+    local_media_store: Arc<Mutex<LocalMediaStore>>,
+}
+
+impl ServerConfig {
+    fn new(bind_port: u16) -> Self {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token = hex::encode(raw);
+        let mut cookie_raw = [0u8; 32];
+        OsRng.fill_bytes(&mut cookie_raw);
+        let session_cookie = hex::encode(cookie_raw);
+        let mut xfer_raw = [0u8; 32];
+        OsRng.fill_bytes(&mut xfer_raw);
+        let transfer_token = hex::encode(xfer_raw);
+        let mut boot_raw = [0u8; 24];
+        OsRng.fill_bytes(&mut boot_raw);
+        let bootstrap_nonce = hex::encode(boot_raw);
+        let rendered_html_template =
+            SINGULARITY_UI_HTML.replace("__SINGULARITY_IPC_TOKEN__", &token);
+        Self {
+            bind_port,
+            ipc_token: Arc::new(token),
+            session_cookie: Arc::new(session_cookie),
+            transfer_token: Arc::new(transfer_token),
+            bootstrap_nonce: Arc::new(bootstrap_nonce),
+            bootstrap_consumed: Arc::new(AtomicBool::new(false)),
+            bootstrap_file_path: Arc::new(Mutex::new(None)),
+            extra_bootstrap_nonces: Arc::new(Mutex::new(HashSet::new())),
+            window_sessions: Arc::new(Mutex::new(HashMap::new())),
+            rendered_html_template: Arc::new(rendered_html_template),
+            adopt_tab_tx: Arc::new(Mutex::new(None)),
+            private_mode_tx: Arc::new(Mutex::new(None)),
+            vault_op_lock: Arc::new(Mutex::new(())),
+            vault_session_cache: Arc::new(Mutex::new(None)),
+            vault_rate_limiter: Arc::new(Mutex::new(VaultUnlockRateLimiter::default())),
+            local_media_store: Arc::new(Mutex::new(LocalMediaStore::default())),
+        }
+    }
+
+    fn set_bootstrap_file_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.bootstrap_file_path.lock() {
+            *guard = Some(path);
+        }
+    }
+
+    fn cleanup_bootstrap_file(&self) {
+        if let Ok(mut guard) = self.bootstrap_file_path.lock() {
+            if let Some(p) = guard.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn clear_vault_session_cache(&self) {
+        if let Ok(mut guard) = self.vault_session_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    fn render_index_html_with_nonce(&self, csp_nonce: &str) -> Vec<u8> {
+        inject_csp_nonce(&self.rendered_html_template, csp_nonce).into_bytes()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn mint_bootstrap_nonce(&self) -> String {
+        let mut boot_raw = [0u8; 24];
+        OsRng.fill_bytes(&mut boot_raw);
+        let fresh = hex::encode(boot_raw);
+        if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(fresh.clone());
+        }
+        fresh
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_adopt_tab_handler<F>(&self, handler: F)
+    where
+        F: Fn(TabHandoffPayload) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.adopt_tab_tx.lock() {
+            *guard = Some(Box::new(handler));
+        }
+    }
+
+    fn dispatch_adopt_tab(&self, payload: TabHandoffPayload) -> bool {
+        if let Ok(guard) = self.adopt_tab_tx.lock() {
+            if let Some(ref f) = *guard {
+                f(payload);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_private_mode_handler<F>(&self, handler: F)
+    where
+        F: Fn(bool) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.private_mode_tx.lock() {
+            *guard = Some(Box::new(handler));
+        }
+    }
+
+    fn dispatch_private_mode(&self, enabled: bool) {
+        if let Ok(guard) = self.private_mode_tx.lock() {
+            if let Some(ref f) = *guard {
+                f(enabled);
+            }
+        }
+    }
+
+    fn consume_bootstrap_nonce(&self, provided: Option<&str>) -> bool {
+        let Some(nonce) = provided else {
+            return false;
+        };
+        let trimmed = nonce.trim();
+        let actual = trimmed.as_bytes();
+        let expected = self.bootstrap_nonce.as_bytes();
+        if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+            let ok = !self.bootstrap_consumed.swap(true, Ordering::AcqRel);
+            if ok {
+                self.cleanup_bootstrap_file();
+            }
+            return ok;
+        }
+        if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
+            if let Some(found) = guard
+                .iter()
+                .find(|n| n.len() == actual.len() && bool::from(n.as_bytes().ct_eq(actual)))
+                .cloned()
+            {
+                guard.remove(&found);
+                self.cleanup_bootstrap_file();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_valid_host(&self, host_header: &str) -> bool {
+        let h = host_header.trim().to_ascii_lowercase();
+        h == format!("127.0.0.1:{}", self.bind_port) || h == format!("localhost:{}", self.bind_port)
+    }
+
+    fn is_valid_origin(&self, origin_header: &str) -> bool {
+        let o = origin_header.trim().to_ascii_lowercase();
+        o == format!("http://127.0.0.1:{}", self.bind_port)
+            || o == format!("http://localhost:{}", self.bind_port)
+    }
+
+    fn verify_token(&self, provided: Option<&str>) -> bool {
+        let Some(tok) = provided else {
+            return false;
+        };
+        let expected = self.ipc_token.as_bytes();
+        let actual = tok.trim().as_bytes();
+        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    }
+
+    fn verify_session_cookie(&self, cookie_header: Option<&str>) -> bool {
+        let Some(raw) = cookie_header else {
+            return false;
+        };
+        let expected = self.session_cookie.as_bytes();
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == "singularity_sid" {
+                    let actual = v.trim().as_bytes();
+                    if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn verify_token_or_session_cookie(&self, req: &ParsedHttpRequest) -> bool {
+        self.verify_token(req.headers.get("x-singularity-token").map(String::as_str))
+            || self.verify_session_cookie(req.headers.get("cookie").map(String::as_str))
+    }
+
+    fn verify_transfer_token(&self, provided: Option<&str>) -> bool {
+        let Some(tok) = provided else {
+            return false;
+        };
+        let expected = self.transfer_token.as_bytes();
+        let actual = tok.trim().as_bytes();
+        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    }
+}
+
+/// Configuration for `--smoke-test-cef` end-to-end Windows Pure Chromium verification.
+#[derive(Debug, Clone)]
+pub struct CefSmokeTestOptions {
+    pub log_path: std::path::PathBuf,
+    pub cef_log_path: std::path::PathBuf,
+    pub profile_dir: std::path::PathBuf,
+    pub timeout_secs: u64,
+}
+
+/// Boots the Singularity Rust IPC server on an ephemeral loopback port and opens the desktop shell.
+pub fn run_interactive_browser_app(shell: SingularityBrowserShell) -> Result<(), String> {
+    run_interactive_browser_app_with_smoke(shell, None)
+}
+
+/// Boots the Singularity Rust IPC server and optional real-window CEF smoke-test verifier.
+pub fn run_interactive_browser_app_with_smoke(
+    shell: SingularityBrowserShell,
+    smoke: Option<CefSmokeTestOptions>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to bind local IPC server: {}", e))?;
+
+    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let cfg = ServerConfig::new(local_addr.port());
+    let shared_shell = Arc::new(Mutex::new(shell));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let pool = HttpThreadPool::new(
+        HTTP_WORKER_THREADS,
+        Arc::clone(&shared_shell),
+        cfg.clone(),
+        Arc::clone(&active_conns),
+    );
+
+    // Lightweight background watchdog: enforces vault auto-lock in RAM every 15s even with zero HTTP traffic.
+    {
+        let guard_shell = Arc::clone(&shared_shell);
+        let guard_cfg = cfg.clone();
+        let _ = std::thread::Builder::new()
+            .name("singularity-vault-autolock".into())
+            .stack_size(512 * 1024)
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(15));
+                if let Ok(mut shell) = guard_shell.lock() {
+                    enforce_vault_auto_lock_and_sync(&mut shell, &guard_cfg);
+                }
+            });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let accept_conns = Arc::clone(&active_conns);
+        std::thread::Builder::new()
+            .name("singularity-http-accept".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    pool.submit(stream, &accept_conns);
+                }
+            })
+            .map_err(|e| format!("Failed spawning HTTP accept thread: {}", e))?;
+
+        let is_smoke = smoke.is_some();
+        if let Err(err) = run_windows_frameless_browser(
+            local_addr.port(),
+            &cfg,
+            Arc::clone(&shared_shell),
+            smoke,
+        ) {
+            eprintln!("Singularity Chromium CEF error: {}", err);
+            if is_smoke {
+                return Err(err);
+            }
+            launch_bootstrap_chromium_window(local_addr.port(), &cfg);
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = smoke;
+        launch_bootstrap_chromium_window(local_addr.port(), &cfg);
+        for stream in listener.incoming().flatten() {
+            pool.submit(stream, &active_conns);
+        }
+        Ok(())
+    }
+}
+
+
+/// Returns `true` if the filename stem (before the first `.`) matches a reserved Windows DOS device name.
+#[allow(dead_code)]
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Resolves the user's configured OS Downloads directory (Windows Known Folder / `$HOME/Downloads`).
+pub(crate) fn resolve_downloads_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        const FOLDERID_DOWNLOADS: Guid = Guid {
+            data1: 0x374D_E290,
+            data2: 0x123F,
+            data3: 0x4565,
+            data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+        };
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHGetKnownFolderPath(
+                rfid: *const Guid,
+                dw_flags: u32,
+                h_token: *mut core::ffi::c_void,
+                ppsz_path: *mut *mut u16,
+            ) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+        }
+        unsafe {
+            let mut ptr: *mut u16 = core::ptr::null_mut();
+            let hr = SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, core::ptr::null_mut(), &mut ptr);
+            if hr == 0 && !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 4096 {
+                    len += 1;
+                }
+                let slice = core::slice::from_raw_parts(ptr, len);
+                let s = String::from_utf16_lossy(slice);
+                CoTaskMemFree(ptr as *mut core::ffi::c_void);
+                if !s.trim().is_empty() {
+                    let p = PathBuf::from(s.trim());
+                    let _ = std::fs::create_dir_all(&p);
+                    return p;
+                }
+            }
+        }
+        let fallback = std::env::var("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let fallback = std::env::var("XDG_DOWNLOAD_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join("Downloads")))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    }
+}
+
+/// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, rejecting UNC shares,
+/// Windows device namespaces (`\\.\`, `\\?\`), parent directory traversal (`..`),
+/// control characters, reserved DOS device names, and symlink targets.
+#[allow(dead_code)]
+fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| {
+            b <= 0x1f
+                || b == 0x7f
+                || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|')
+        })
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return None;
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Prefix(prefix) => {
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let file_name = path.file_name()?.to_str()?;
+    if file_name.is_empty() || is_windows_reserved_device_name(file_name) {
+        return None;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+        }
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return None;
+            }
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if canon_parent
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("\\\\?\\UNC\\")
+            {
+                return None;
+            }
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+/// Fail-closed check for global Mullvad Kill-Switch / Emergency Lockdown state.
+#[allow(dead_code)]
+fn check_killswitch_global_block(
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> Option<String> {
+    let Ok(shell) = shell_mutex.lock() else {
+        return Some("Navigation blocked: security policy state unavailable.".to_string());
+    };
+    let ks = shell.core.mullvad_vpn.kill_switch();
+    if ks.is_emergency_lockdown() {
+        return Some("Navigation blocked: Emergency Lockdown is active.".to_string());
+    }
+    if ks.is_strict_enabled() && !ks.is_tunnel_established() {
+        return Some(
+            "Navigation blocked: Mullvad strict kill-switch active with no tunnel.".to_string(),
+        );
+    }
+    None
+}
+
+/// Server-side fail-closed navigation gate enforcing URL syntax, Mullvad Kill-Switch,
+/// Emergency Lockdown, and Singularity Shield ad/tracker filtering. Returns the scrubbed URL.
+fn check_navigation_policy(
+    raw_url: &str,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> Result<String, String> {
+    let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
+    let (host, _port) =
+        parse_http_url_authority(&scrubbed_url).map_err(|reason| reason.to_string())?;
+    let shell = shell_mutex
+        .lock()
+        .map_err(|_| "Navigation blocked: security policy state unavailable.".to_string())?;
+    if let Err(ks_err) = shell
+        .core
+        .mullvad_vpn
+        .kill_switch()
+        .authorize_outbound_packet(&host)
+    {
+        return Err(ks_err.to_string());
+    }
+    let decision = shell.core.adblocker.evaluate_request(
+        &scrubbed_url,
+        &host,
+        &host,
+        NetworkResourceType::MainFrameDocument,
+    );
+    if let FilterDecision::BlockedByDomainRule(rule) | FilterDecision::BlockedByPatternRule(rule) =
+        decision
+    {
+        return Err(format!(
+            "Ad/tracker domain blocked by Singularity Shield ({})",
+            rule
+        ));
+    }
+    Ok(scrubbed_url)
+}
+
+/// Strictly validates the optional `X-Singularity-Window` header using `roaming_store::is_valid_window_id`.
+fn extract_validated_window_id(req: &ParsedHttpRequest) -> Result<Option<String>, HttpResponse> {
+    let Some(raw) = req.headers.get("x-singularity-window") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_window_id(trimmed) {
+        return Err(HttpResponse::json(
+            "400 Bad Request",
+            &serde_json::json!({ "error": "Invalid X-Singularity-Window identifier." }),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn extract_vault_kdf_config(shell: &SingularityBrowserShell) -> Argon2idConfig {
+    if let Some(mem) = shell
+        .core
+        .settings
+        .get("vault.kdf.argon2id_memory_kib")
+        .and_then(|e| e.current_value.as_int())
+    {
+        let iters = shell
+            .core
+            .settings
+            .get("vault.kdf.argon2id_iterations")
+            .and_then(|e| e.current_value.as_int())
+            .unwrap_or(DESKTOP_VAULT_KDF.iterations as i64);
+        let par = shell
+            .core
+            .settings
+            .get("vault.kdf.argon2id_parallelism")
+            .and_then(|e| e.current_value.as_int())
+            .unwrap_or(DESKTOP_VAULT_KDF.parallelism as i64);
+        Argon2idConfig {
+            memory_kib: mem.clamp(4_096, 1_048_576) as u32,
+            iterations: iters.clamp(1, 64) as u32,
+            parallelism: par.clamp(1, 16) as u32,
+        }
+    } else {
+        DESKTOP_VAULT_KDF
+    }
+}
+
+/// Enforces vault inactivity auto-lock, bumps `STATE_REVISION` on transition to locked,
+/// and immediately wipes any cached master key copy in `ServerConfig`.
+pub(crate) fn enforce_vault_auto_lock_and_sync(
+    shell: &mut SingularityBrowserShell,
+    cfg: &ServerConfig,
+) {
+    let was_locked = shell.vault.is_locked();
+    shell.enforce_vault_auto_lock();
+    if shell.vault.is_locked() {
+        cfg.clear_vault_session_cache();
+        if !was_locked {
+            bump_state_revision();
+        }
+    }
+}
+
+/// Replaces `__CSP_NONCE__` placeholders and automatically injects `nonce="<csp_nonce>"` into
+/// top-level `<script>` (and `<style>`) opening tags without altering text inside `<script>` bodies.
+pub(crate) fn inject_csp_nonce(html: &str, csp_nonce: &str) -> String {
+    let replaced = html.replace("__CSP_NONCE__", csp_nonce);
+    let bytes = replaced.as_bytes();
+    let mut out = String::with_capacity(replaced.len() + 64);
+    let mut i = 0usize;
+    let mut in_script = false;
+
+    while i < bytes.len() {
+        if in_script {
+            if bytes[i] == b'<'
+                && i + 9 <= bytes.len()
+                && bytes[i..i + 8].eq_ignore_ascii_case(b"</script")
+                && (bytes[i + 8] == b'>' || bytes[i + 8].is_ascii_whitespace())
+            {
+                in_script = false;
+            }
+            let ch = replaced[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'<'
+            && i + 7 < bytes.len()
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"<script")
+            && matches!(bytes[i + 7], b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+        {
+            if let Some(rel_end) = replaced[i..].find('>') {
+                let tag = &replaced[i..=i + rel_end];
+                if find_ascii_case_insensitive(tag, "nonce=").is_some() {
+                    out.push_str(tag);
+                } else {
+                    out.push_str(&tag[..7]);
+                    out.push_str(" nonce=\"");
+                    out.push_str(csp_nonce);
+                    out.push('"');
+                    out.push_str(&tag[7..]);
+                }
+                if !tag.ends_with("/>") {
+                    in_script = true;
+                }
+                i += rel_end + 1;
+                continue;
+            }
+        }
+
+        let ch = replaced[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Clears the OS system clipboard natively so vault secret auto-clear works even when unfocused.
+fn clear_system_clipboard() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+            fn EmptyClipboard() -> i32;
+            fn CloseClipboard() -> i32;
+        }
+        for attempt in 0..5 {
+            unsafe {
+                if OpenClipboard(core::ptr::null_mut()) != 0 {
+                    let emptied = EmptyClipboard() != 0;
+                    let _ = CloseClipboard();
+                    return emptied;
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        let Ok(mut child) = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        drop(child.stdin.take());
+        child.wait().map(|s| s.success()).unwrap_or(false)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::Stdio;
+        if Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Ok(mut child) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-in"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            drop(child.stdin.take());
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+        Command::new("xsel")
+            .args(["--clipboard", "--clear"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// Validates that a URL is safe to pass to an external browser launcher (strict `http(s)://`,
+/// valid authority, zero whitespace/control/shell metacharacters, and never contains `?boot=` secrets).
+pub fn is_safe_launch_url(url: &str) -> bool {
+    if parse_http_url_authority(url).is_err() {
+        return false;
+    }
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'|' | b'^' | b'`'))
+    {
+        return false;
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        let q_no_frag = query.split('#').next().unwrap_or(query);
+        for pair in q_no_frag.split('&') {
+            let key = pair.split('=').next().unwrap_or(pair);
+            if key.eq_ignore_ascii_case("boot") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*b as char);
+            }
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{:02X}", other);
+            }
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{}", encoded)
+    } else {
+        format!("file:///{}", encoded)
+    }
+}
+
+/// Creates a private `0600` ephemeral HTML file inside the user's roaming profile directory that
+/// auto-submits the bootstrap nonce via POST to `http://127.0.0.1:<port>/` so `/proc/<pid>/cmdline`
+/// never exposes `?boot=<nonce>` to other local processes.
+fn create_ephemeral_bootstrap_file(
+    bind_port: u16,
+    bootstrap_nonce: &str,
+) -> Result<PathBuf, String> {
+    let boot_dir = crate::roaming_store::resolve_roaming_singularity_dir().join("bootstrap");
+    std::fs::create_dir_all(&boot_dir)
+        .map_err(|e| format!("Failed creating bootstrap directory: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&boot_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
+    let html_path = boot_dir.join(format!("boot-{}.html", hex::encode(rnd)));
+    let safe_nonce = escape_html_str(bootstrap_nonce);
+    let mut html_content = Zeroizing::new(format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Singularity</title></head>\
+         <body style=\"background:#000;color:#fff;font-family:sans-serif\">\
+         <form id=\"b\" method=\"POST\" action=\"http://127.0.0.1:{}/\">\
+         <input type=\"hidden\" name=\"boot\" value=\"{}\">\
+         <noscript><button type=\"submit\">Launch Singularity</button></noscript>\
+         </form><script>document.getElementById('b').submit();</script></body></html>",
+        bind_port, safe_nonce
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&html_path)
+        .map_err(|e| format!("Failed creating bootstrap file: {}", e))?;
+    file.write_all(html_content.as_bytes())
+        .map_err(|e| format!("Failed writing bootstrap file: {}", e))?;
+    let _ = file.flush();
+    html_content.zeroize();
+    Ok(html_path)
+}
+
+/// Launches the external browser shell via a `0600` ephemeral HTML redirector file (never passing
+/// `?boot=<nonce>` on the command line) and deletes the file upon consumption or short timeout.
+fn launch_bootstrap_chromium_window(bind_port: u16, cfg: &ServerConfig) {
+    let Ok(html_path) = create_ephemeral_bootstrap_file(bind_port, &cfg.bootstrap_nonce) else {
+        return;
+    };
+    cfg.set_bootstrap_file_path(html_path.clone());
+
+    let cleanup_cfg = cfg.clone();
+    let cleanup_path = html_path.clone();
+    let _ = std::thread::Builder::new()
+        .name("singularity-boot-cleanup".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(15));
+            cleanup_cfg.cleanup_bootstrap_file();
+            let _ = std::fs::remove_file(cleanup_path);
+        });
+
+    let file_uri = path_to_file_uri(&html_path);
+    launch_external_chromium_target(&file_uri, Some(&html_path));
+}
+
+fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Path>) {
+    let profile_dir = crate::roaming_store::resolve_roaming_singularity_dir().join("chromium-profile");
+    let default_dir = profile_dir.join("Default");
+    let _ = std::fs::create_dir_all(&default_dir);
+
+    let prefs_file = default_dir.join("Preferences");
+    if !prefs_file.exists() {
+        let prefs_json = r#"{
+            "browser": {
+                "has_seen_welcome_page": true,
+                "custom_chrome_frame": false
+            },
+            "extensions": {
+                "theme": { "system_theme": 2 }
+            },
+            "webkit": {
+                "webprefs": { "preferred_color_scheme": 0 }
+            }
+        }"#;
+        let _ = std::fs::write(&prefs_file, prefs_json);
+    }
+
+    let profile_arg = format!("--user-data-dir={}", profile_dir.display());
+    let app_arg = format!("--app={}", app_target);
+    let chromium_flags = [
+        app_arg.as_str(),
+        profile_arg.as_str(),
+        "--window-size=1440,880",
+        "--force-dark-mode",
+        "--enable-features=WebUIDarkMode",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-background-networking",
+    ];
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_candidates = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ];
+        for exe in win_candidates {
+            if std::path::Path::new(exe).exists()
+                && Command::new(exe).args(chromium_flags).spawn().is_ok()
+            {
+                return;
+            }
+        }
+        // Safe Win32 ShellExecuteW fallback — NEVER invoke `cmd.exe /C start` (prevents command injection).
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let target_os: &std::ffi::OsStr = local_html_path
+            .map(Path::as_os_str)
+            .unwrap_or_else(|| std::ffi::OsStr::new(app_target));
+        let target: Vec<u16> = target_os.encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                core::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                1,
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target_arg: std::ffi::OsString = local_html_path
+            .map(|p| p.as_os_str().to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from(app_target));
+        let _ = Command::new("open").arg("--").arg(target_arg).spawn();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for bin in [
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "google-chrome",
+        ] {
+            if Command::new(bin).args(chromium_flags).spawn().is_ok() {
+                return;
+            }
+        }
+        let target_arg: std::ffi::OsString = local_html_path
+            .map(|p| p.as_os_str().to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from(app_target));
+        let _ = Command::new("xdg-open").arg(target_arg).spawn();
+    }
+}
+
+/// Fallback browser launcher when native CEF runtime is unavailable or on non-Windows OSes.
+pub fn launch_native_chromium_window(app_url: &str) {
+    if !is_safe_launch_url(app_url) {
+        return;
+    }
+    launch_external_chromium_target(app_url, None);
+}
+

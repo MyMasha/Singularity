@@ -5,12 +5,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX");
     let target_is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
-    let rel_payload = if target_is_windows {
-        "../../dist/singularity-bundle.zip"
-    } else {
-        "../../dist/singularity-linux-x86_64"
-    };
-    println!("cargo:rerun-if-changed={rel_payload}");
+    let linux_rel_payload = "../../dist/singularity-linux-x86_64";
+    if !target_is_windows {
+        // Windows attaches `dist/singularity-bundle.zip` as a post-link SGX1 SFX overlay
+        // (`scripts/package-windows-cef.py --attach-sfx`), so watching it here would only trigger
+        // unnecessary rebuilds of `Singularity-Setup`.
+        println!("cargo:rerun-if-changed={linux_rel_payload}");
+    }
     println!("cargo:rerun-if-changed=../singularity-ui/assets/singularity.ico");
     println!("cargo:rerun-if-changed=../singularity-ui/assets/logo_128.rgba");
 
@@ -18,18 +19,20 @@ fn main() {
         std::env::var("CARGO_MANIFEST_DIR"),
         std::env::var("OUT_DIR"),
     ) {
-        let raw_src = Path::new(&manifest_dir).join(rel_payload);
         let dst = Path::new(&out_dir).join("embedded_singularity.bin");
         if target_is_windows {
             // Pure Chromium CEF bundle is attached as an authenticated SGX1 PE SFX ZIP overlay
             // after linking (`scripts/package-windows-cef.py --attach-sfx`), avoiding 100+ MB
             // LLVM LTO bitcode bloat and keeping installer startup <5ms.
             std::fs::write(&dst, b"").expect("Failed to write empty embedded_singularity.bin stub");
-        } else if raw_src.is_file() {
-            std::fs::copy(&raw_src, &dst)
-                .expect("Failed to copy Linux payload into embedded_singularity.bin");
         } else {
-            std::fs::write(&dst, b"").expect("Failed to write empty embedded_singularity.bin");
+            let raw_src = Path::new(&manifest_dir).join(linux_rel_payload);
+            if raw_src.is_file() {
+                std::fs::copy(&raw_src, &dst)
+                    .expect("Failed to copy Linux payload into embedded_singularity.bin");
+            } else {
+                std::fs::write(&dst, b"").expect("Failed to write empty embedded_singularity.bin");
+            }
         }
     }
 
@@ -98,8 +101,8 @@ fn embed_windows_exe_resources(is_msvc: bool) {
          {icon_line}\
          1 24 \"{manifest_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 3,0,5,0\r\n\
-         PRODUCTVERSION 3,0,5,0\r\n\
+         FILEVERSION 3,0,6,0\r\n\
+         PRODUCTVERSION 3,0,6,0\r\n\
          FILEFLAGSMASK 0x3fL\r\n\
          FILEFLAGS 0x0L\r\n\
          FILEOS 0x40004L\r\n\
@@ -112,11 +115,11 @@ fn embed_windows_exe_resources(is_msvc: bool) {
              BEGIN\r\n\
                VALUE \"CompanyName\", \"Singularity\\0\"\r\n\
                VALUE \"FileDescription\", \"Singularity Setup\\0\"\r\n\
-               VALUE \"FileVersion\", \"3.0.5.0\\0\"\r\n\
+               VALUE \"FileVersion\", \"3.0.6.0\\0\"\r\n\
                VALUE \"InternalName\", \"Singularity-Setup\\0\"\r\n\
                VALUE \"OriginalFilename\", \"Singularity-Setup.exe\\0\"\r\n\
                VALUE \"ProductName\", \"Singularity\\0\"\r\n\
-               VALUE \"ProductVersion\", \"3.0.5.0\\0\"\r\n\
+               VALUE \"ProductVersion\", \"3.0.6.0\\0\"\r\n\
              END\r\n\
            END\r\n\
            BLOCK \"VarFileInfo\"\r\n\

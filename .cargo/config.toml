@@ -1,3 +1,10 @@
+[target.x86_64-pc-windows-msvc]
+# Fast bundled LLD linker from the Rust sysroot (no machine-specific paths; works identically on
+# local Windows and GitHub Actions `windows-latest`, and preserves /DELAYLOAD:libcef.dll,
+# /DEPENDENTLOADFLAG:0x800, /STACK:0x800000, and MSVC .res resources). Both flags live in `rustflags`
+# so any external `RUSTFLAGS` override never leaves `linker=rust-lld` without `linker-flavor=lld-link`.
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]
+
 [target.x86_64-pc-windows-gnullvm]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
 

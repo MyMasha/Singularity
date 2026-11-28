@@ -2109,6 +2109,16 @@ impl UBlockNetworkEngine {
         };
 
         let host_lower = extract_url_host_lower(base);
+        // Never alter or strip query parameters on Google/YouTube authentication endpoints
+        // (`accounts.google.com`, `accounts.youtube.com`): OAuth/login flows integrity-check
+        // query parameters and mutating them can trigger `CookieMismatch`.
+        if host_lower == "accounts.google.com"
+            || host_lower.ends_with(".accounts.google.com")
+            || host_lower == "accounts.youtube.com"
+            || host_lower.ends_with(".accounts.youtube.com")
+        {
+            return raw_url.to_string();
+        }
         let etld = registrable_suffix(&host_lower);
 
         let domain_params: Vec<&str> = DOMAIN_SCOPED_TRACKING_PARAMS
@@ -3183,5 +3193,29 @@ mod tests {
         assert_eq!(strip_ascii_prefix_ci("\u{00E9}\u{00E9}\u{00E9}\u{00E9}", "domain="), None);
         let mut engine = UBlockNetworkEngine::new();
         let _ = engine.load_filter_list_text("example.com$\u{00E9}\u{00E9}\u{00E9}\u{00E9}");
+    }
+
+    #[test]
+    fn test_scrub_tracking_query_params_preserves_google_accounts_oauth_flow() {
+        let google_oauth = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&ei=123&ved=456&sclient=oauth&utm_source=signin&continue=https%3A%2F%2Fmail.google.com";
+        assert_eq!(
+            UBlockNetworkEngine::scrub_tracking_query_params(google_oauth),
+            google_oauth,
+            "accounts.google.com OAuth/login query parameters must never be scrubbed"
+        );
+
+        let yt_accounts = "https://accounts.youtube.com/accounts/CheckConnection?ei=99&ved=88&gclid=77&pmpo=https%3A%2F%2Faccounts.google.com";
+        assert_eq!(
+            UBlockNetworkEngine::scrub_tracking_query_params(yt_accounts),
+            yt_accounts,
+            "accounts.youtube.com login check parameters must never be scrubbed"
+        );
+
+        // Regular Google Search URLs still strip tracking parameters as expected
+        let google_search = "https://www.google.com/search?q=singularity&ei=abc&ved=def&sclient=gws-wiz";
+        assert_eq!(
+            UBlockNetworkEngine::scrub_tracking_query_params(google_search),
+            "https://www.google.com/search?q=singularity"
+        );
     }
 }

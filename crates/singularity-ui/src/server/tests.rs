@@ -1,0 +1,1039 @@
+use super::*;
+
+fn make_req(
+    method: &str,
+    path: &str,
+    query: &str,
+    host: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    body: &str,
+) -> ParsedHttpRequest {
+    let mut headers = HashMap::new();
+    headers.insert("host".into(), host.into());
+    if let Some(t) = token {
+        headers.insert("x-singularity-token".into(), t.into());
+    }
+    if let Some(o) = origin {
+        headers.insert("origin".into(), o.into());
+    }
+    ParsedHttpRequest {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        headers,
+        body: Zeroizing::new(body.as_bytes().to_vec()),
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn isolated_test_shell(prefix: &str) -> (Arc<Mutex<SingularityBrowserShell>>, TempDirGuard) {
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let dir = std::env::temp_dir().join(format!(
+        "singularity-{}-{}-{}",
+        prefix,
+        std::process::id(),
+        hex::encode(rnd)
+    ));
+    let shell = Arc::new(Mutex::new(
+        SingularityBrowserShell::launch_at_dir(dir.clone()).expect("Launch isolated shell"),
+    ));
+    (shell, TempDirGuard(dir))
+}
+
+#[test]
+fn test_ipc_auth_and_dns_rebinding_protection() {
+    let (shell, _guard) = isolated_test_shell("ipc-auth");
+    let cfg = ServerConfig::new(54321);
+
+    // 1. Reject DNS rebinding Host header
+    let bad_host = make_req(
+        "GET",
+        "/api/state",
+        "",
+        "evil.attacker.com:54321",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    let resp = dispatch_http_request(&bad_host, &cfg, &shell);
+    assert_eq!(resp.status, "403 Forbidden");
+
+    // 2. Reject missing IPC token
+    let no_tok = make_req("GET", "/api/state", "", "127.0.0.1:54321", None, None, "");
+    let resp = dispatch_http_request(&no_tok, &cfg, &shell);
+    assert_eq!(resp.status, "403 Forbidden");
+
+    // 3. Reject cross-origin Origin header
+    let bad_origin = make_req(
+        "GET",
+        "/api/state",
+        "",
+        "127.0.0.1:54321",
+        Some(&cfg.ipc_token),
+        Some("https://evil.com"),
+        "",
+    );
+    let resp = dispatch_http_request(&bad_origin, &cfg, &shell);
+    assert_eq!(resp.status, "403 Forbidden");
+
+    // 4. Reject GET on POST-only secret/mutating endpoints
+    let get_vault = make_req(
+        "GET",
+        "/api/vault/unlock",
+        "master=secret123",
+        "127.0.0.1:54321",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    let resp = dispatch_http_request(&get_vault, &cfg, &shell);
+    assert_eq!(resp.status, "405 Method Not Allowed");
+
+    // 5. Accept valid same-origin request with token
+    let ok_req = make_req(
+        "GET",
+        "/api/state",
+        "",
+        "127.0.0.1:54321",
+        Some(&cfg.ipc_token),
+        Some("http://127.0.0.1:54321"),
+        "",
+    );
+    let resp = dispatch_http_request(&ok_req, &cfg, &shell);
+    assert_eq!(resp.status, "200 OK");
+}
+
+#[test]
+fn test_authority_parser_blocks_userinfo_and_handles_ipv6() {
+    assert!(parse_http_url_authority("https://example.com@127.0.0.1/").is_err());
+    assert!(parse_http_url_authority("https://evil.com\\@127.0.0.1/").is_err());
+    assert!(parse_http_url_authority("file:///etc/passwd").is_err());
+    assert!(parse_http_url_authority("javascript:alert(1)").is_err());
+
+    assert_eq!(
+        parse_http_url_authority("http://[::1]:8080/test"),
+        Ok(("[::1]".to_string(), 8080))
+    );
+    assert_eq!(
+        parse_http_url_authority("https://Example.COM/path"),
+        Ok(("example.com".to_string(), 443))
+    );
+}
+
+#[test]
+fn test_unicode_safe_head_search_and_error_page_xss_escaping() {
+    // Turkish capital 'İ' (U+0130, 2 UTF-8 bytes) expands to 3 bytes when lowercased (`i\u{307}`).
+    // `to_lowercase().find("<head>")` used to panic on slicing the original string!
+    let turkish_html = "<!DOCTYPE html><html><!-- İİİİİ --><HeAd><title>OK</title></head></html>";
+    let idx = find_ascii_case_insensitive(turkish_html, "<head>").expect("find head");
+    assert_eq!(&turkish_html[idx..idx + 6], "<HeAd>");
+
+    let xss_url = "https://x.test/'><script>alert(1)</script>";
+    let page = render_proxy_error_page(xss_url, "<b>Title</b>", "Detail 'quote'");
+    assert!(!page.contains("<script>"));
+    assert!(!page.contains("onclick="));
+    assert!(page.contains("&lt;script&gt;"));
+    assert!(page.contains("&#39;"));
+}
+
+#[test]
+fn test_url_decode_preserves_malformed_percent_without_nul() {
+    assert_eq!(url_decode("100%"), "100%");
+    assert_eq!(url_decode("a%2b+c%20d"), "a+ c d");
+    assert_eq!(url_decode("bad%ZZok"), "bad%ZZok");
+    assert_eq!(url_decode("no%00nul"), "nonul");
+}
+
+#[test]
+fn test_bootstrap_nonce_and_sec_fetch_site_lockdown() {
+    let (shell, _guard) = isolated_test_shell("boot-nonce");
+    let cfg = ServerConfig::new(54322);
+
+    // 1. GET / without ?boot= must be rejected so local processes cannot steal IPC token
+    let no_boot = make_req("GET", "/", "", "127.0.0.1:54322", None, None, "");
+    assert_eq!(dispatch_http_request(&no_boot, &cfg, &shell).status, "403 Forbidden");
+
+    // 2. GET / with wrong ?boot= must be rejected
+    let bad_boot = make_req("GET", "/", "boot=deadbeef", "127.0.0.1:54322", None, None, "");
+    assert_eq!(dispatch_http_request(&bad_boot, &cfg, &shell).status, "403 Forbidden");
+
+    // 3. GET / with valid ?boot= succeeds ONCE and injects the IPC token
+    let good_query = format!("boot={}", cfg.bootstrap_nonce);
+    let ok_boot = make_req("GET", "/", &good_query, "127.0.0.1:54322", None, None, "");
+    let ok_resp = dispatch_http_request(&ok_boot, &cfg, &shell);
+    assert_eq!(ok_resp.status, "200 OK");
+    assert!(String::from_utf8_lossy(&ok_resp.body).contains(cfg.ipc_token.as_str()));
+
+    // 4. Replaying the same ?boot= nonce must be rejected (one-time use)
+    let replay = make_req("GET", "/", &good_query, "127.0.0.1:54322", None, None, "");
+    assert_eq!(dispatch_http_request(&replay, &cfg, &shell).status, "403 Forbidden");
+
+    // 5. Sec-Fetch-Site: same-site (another localhost port) must be rejected
+    let mut same_site = make_req(
+        "GET",
+        "/api/state",
+        "",
+        "127.0.0.1:54322",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    same_site.headers.insert("sec-fetch-site".into(), "same-site".into());
+    assert_eq!(dispatch_http_request(&same_site, &cfg, &shell).status, "403 Forbidden");
+
+    // 6. Sec-Fetch-Site: same-origin must be accepted
+    let mut same_origin = make_req(
+        "GET",
+        "/api/state",
+        "",
+        "127.0.0.1:54322",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    same_origin.headers.insert("sec-fetch-site".into(), "same-origin".into());
+    assert_eq!(dispatch_http_request(&same_origin, &cfg, &shell).status, "200 OK");
+
+    // 7. Bootstrap response uses CSP nonce without `'unsafe-inline'` in script-src and sets HttpOnly cookie
+    let csp = ok_resp
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(csp.contains("script-src 'self' 'nonce-"));
+    assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+    let set_cookie = ok_resp
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(set_cookie.contains("singularity_sid="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+}
+
+#[test]
+fn test_svg_sanitizer_blocks_active_payloads_and_allows_clean_svg() {
+    let clean = r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs>
+  <style>.c { fill: url(#g); }</style>
+  <circle class="c" cx="16" cy="16" r="14"/>
+</svg>"##;
+    assert!(is_safe_svg(clean));
+
+    let malicious_cases = [
+        r#"<svg onload="alert(1)"></svg>"#,
+        r#"<svg ev:onload="alert(1)"></svg>"#,
+        r#"<svg><script>alert(1)</script></svg>"#,
+        r#"<svg xmlns:x="http://www.w3.org/2000/svg"><x:script>alert(1)</x:script></svg>"#,
+        r#"<svg><foreignObject><body onload="alert(1)"/></foreignObject></svg>"#,
+        r#"<svg><set attributeName="href" to="javascript:alert(1)"/></svg>"#,
+        r#"<svg><animate onbegin="alert(1)"/></svg>"#,
+        r#"<svg><a xlink:href="&#x6a;avascript:alert(1)">x</a></svg>"#,
+        r#"<svg><image href="javascript:alert(1)"/></svg>"#,
+        r#"<svg><style>@import url("https://evil.test/x.css");</style></svg>"#,
+        r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#,
+        r#"<svg><![CDATA[<script>alert(1)</script>]]></svg>"#,
+    ];
+    for payload in malicious_cases {
+        assert!(!is_safe_svg(payload), "Expected SVG payload to be rejected: {}", payload);
+    }
+}
+
+#[test]
+fn test_origin_base_fqdn_normalization_and_reserved_names() {
+    assert_eq!(
+        extract_origin_base("https://example.com?redirect=https://evil.com/path"),
+        "https://example.com/"
+    );
+    assert_eq!(
+        extract_origin_base("https://example.com#frag/with/slash"),
+        "https://example.com/"
+    );
+    assert_eq!(
+        extract_origin_base("https://example.com/a/b/c?x=1"),
+        "https://example.com/"
+    );
+    assert_eq!(
+        strip_trailing_dot_from_url_host("https://example.com.:8443/path?a=1"),
+        "https://example.com:8443/path?a=1"
+    );
+    assert_eq!(
+        parse_http_url_authority("https://Example.COM./test"),
+        Ok(("example.com".to_string(), 443))
+    );
+    assert!(parse_http_url_authority("https://./test").is_err());
+
+    assert!(is_windows_reserved_device_name("CON"));
+    assert!(is_windows_reserved_device_name("nul.txt"));
+    assert!(is_windows_reserved_device_name("COM9.pdf"));
+    assert!(is_windows_reserved_device_name("lpt1.tar.gz"));
+    assert!(!is_windows_reserved_device_name("console.txt"));
+    assert!(!is_windows_reserved_device_name("report.pdf"));
+
+    assert_eq!(
+        classify_safe_proxy_content_type(Some("application/json; charset=utf-8"), b"{\"a\":1}"),
+        ("application/json; charset=utf-8", false)
+    );
+    assert_eq!(
+        classify_safe_proxy_content_type(Some("text/plain"), b"hello"),
+        ("text/plain; charset=utf-8", false)
+    );
+    assert_eq!(
+        classify_safe_proxy_content_type(
+            Some("image/svg+xml"),
+            b"<svg onload=alert(1)></svg>"
+        ),
+        ("text/plain; charset=utf-8", false)
+    );
+    assert_eq!(
+        classify_safe_proxy_content_type(Some("text/html"), b"<html><body>ok</body></html>"),
+        ("text/html; charset=utf-8", true)
+    );
+}
+
+#[test]
+fn test_auth_on_proxy_favicon_icon_window_id_and_strict_bool() {
+    let (shell, _guard) = isolated_test_shell("auth-proxy");
+    let cfg = ServerConfig::new(54323);
+
+    // Unauthenticated requests to proxy, favicon, and extension icon must get 401
+    for path in ["/api/web_proxy", "/api/favicon", "/api/extensions/icon"] {
+        let unauth = make_req("GET", path, "", "127.0.0.1:54323", None, None, "");
+        assert_eq!(
+            dispatch_http_request(&unauth, &cfg, &shell).status,
+            "401 Unauthorized",
+            "Expected 401 on unauthenticated {}",
+            path
+        );
+    }
+
+    // Session cookie authenticates /api/favicon and /api/extensions/icon
+    let mut with_cookie = make_req(
+        "GET",
+        "/api/extensions/icon",
+        "id=../escape",
+        "127.0.0.1:54323",
+        None,
+        None,
+        "",
+    );
+    with_cookie
+        .headers
+        .insert("cookie".into(), format!("singularity_sid={}", cfg.session_cookie));
+    assert_eq!(
+        dispatch_http_request(&with_cookie, &cfg, &shell).status,
+        "400 Bad Request"
+    );
+
+    // Invalid X-Singularity-Window header must be rejected with 400
+    let mut bad_wid = make_req(
+        "POST",
+        "/api/profile/save_tabs",
+        "",
+        "127.0.0.1:54323",
+        Some(&cfg.ipc_token),
+        None,
+        r#"{"tabs":[],"active_index":0}"#,
+    );
+    bad_wid
+        .headers
+        .insert("x-singularity-window".into(), "../../evil".into());
+    assert_eq!(
+        dispatch_http_request(&bad_wid, &cfg, &shell).status,
+        "400 Bad Request"
+    );
+
+    // Invalid boolean value in /api/settings/set must be rejected with 400
+    let bad_bool = make_req(
+        "POST",
+        "/api/settings/set",
+        "",
+        "127.0.0.1:54323",
+        Some(&cfg.ipc_token),
+        None,
+        r#"{"key":"security.site_isolation.strict_origin_keyed_processes","type":"Bool","val":"maybe"}"#,
+    );
+    assert_eq!(
+        dispatch_http_request(&bad_bool, &cfg, &shell).status,
+        "400 Bad Request"
+    );
+
+    // GET /api/clipboard/clear must be rejected with 405 (POST-only authenticated route)
+    let get_clip = make_req(
+        "GET",
+        "/api/clipboard/clear",
+        "",
+        "127.0.0.1:54323",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    assert_eq!(
+        dispatch_http_request(&get_clip, &cfg, &shell).status,
+        "405 Method Not Allowed"
+    );
+
+    // Vault unlock rate limiter applies exponential backoff starting at 3rd failure
+    let mut rl = VaultUnlockRateLimiter::default();
+    assert_eq!(rl.record_failure(), 0);
+    assert_eq!(rl.record_failure(), 0);
+    assert!(rl.record_failure() >= 2);
+    assert!(rl.check_locked().is_some());
+    rl.record_success();
+    assert!(rl.check_locked().is_none());
+
+    // CSP nonce injection adds nonce to <script> tags without corrupting JS body
+    let html = "<html><head><script>const s = '<script>';</script></head></html>";
+    let injected = inject_csp_nonce(html, "abc123");
+    assert!(injected.contains("<script nonce=\"abc123\">const s = '<script>';</script>"));
+}
+
+#[test]
+fn test_v3_vault_security_passkey_persistence_sync_redaction_and_mime_guard() {
+    // 1. Upstream text/plain and text/xml containing HTML tags must never be promoted to text/html
+    assert_eq!(
+        classify_safe_proxy_content_type(
+            Some("text/plain; charset=utf-8"),
+            b"<!doctype html><html><body><script>alert(1)</script></body></html>"
+        ),
+        ("text/plain; charset=utf-8", false)
+    );
+    assert_eq!(
+        classify_safe_proxy_content_type(
+            Some("text/xml"),
+            b"<html><head><title>x</title></head></html>"
+        ),
+        ("text/plain; charset=utf-8", false)
+    );
+
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "singularity-fix1-sec-{}",
+        hex::encode(rnd)
+    ));
+    let shell = Arc::new(Mutex::new(
+        SingularityBrowserShell::launch_at_dir(tmp_dir.clone()).expect("Launch isolated shell"),
+    ));
+    let cfg = ServerConfig::new(54329);
+    let host = "127.0.0.1:54329";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    // 2. /api/vault/export_format rejects GET (405) and rejects POST while locked (423)
+    let get_exp = make_req("GET", "/api/vault/export_format", "format=json", host, tok, None, "");
+    assert_eq!(
+        dispatch_http_request(&get_exp, &cfg, &shell).status,
+        "405 Method Not Allowed"
+    );
+    let locked_exp = make_req(
+        "POST",
+        "/api/vault/export_format",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"format":"json"}"#,
+    );
+    assert_eq!(
+        dispatch_http_request(&locked_exp, &cfg, &shell).status,
+        "423 Locked"
+    );
+
+    // 3. Create & unlock vault, enroll passkey via v3, then add + delete a credential via v1
+    let unlock_body = r#"{"master":"S1ngularity!Master#2026"}"#;
+    let unlock_req = make_req("POST", "/api/vault/unlock", "", host, tok, None, unlock_body);
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+
+    let enroll_req = make_req(
+        "POST",
+        "/api/vault/passkeys/enroll",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"rp_id":"example.com","user_name":"alice"}"#,
+    );
+    assert_eq!(dispatch_http_request(&enroll_req, &cfg, &shell).status, "200 OK");
+
+    let add_req = make_req(
+        "POST",
+        "/api/vault/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"origin":"https://example.com","user":"alice","pass":"SuperSecret!99"}"#,
+    );
+    assert_eq!(dispatch_http_request(&add_req, &cfg, &shell).status, "200 OK");
+
+    let list_req = make_req("GET", "/api/vault/list", "", host, tok, None, "");
+    let list_resp = dispatch_http_request(&list_req, &cfg, &shell);
+    assert_eq!(list_resp.status, "200 OK");
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.body).expect("parse vault list");
+    let cred_id = list_json[0]["id"].as_str().expect("cred id").to_string();
+
+    let del_body = serde_json::json!({ "id": cred_id }).to_string();
+    let del_req = make_req("POST", "/api/vault/delete", "", host, tok, None, &del_body);
+    assert_eq!(dispatch_http_request(&del_req, &cfg, &shell).status, "200 OK");
+
+    // 4. Encrypted export AND disk persistence MUST still retain the enrolled passkey
+    let exp_v1 = make_req("POST", "/api/vault/export", "", host, tok, None, "{}");
+    let exp_v1_resp = dispatch_http_request(&exp_v1, &cfg, &shell);
+    assert_eq!(exp_v1_resp.status, "200 OK");
+    let exported_str = String::from_utf8_lossy(&exp_v1_resp.body);
+    let unsealed = EncryptedSingularityVaultEnvelope::unseal(
+        &exported_str,
+        b"S1ngularity!Master#2026",
+    )
+    .expect("unseal exported vault");
+    assert_eq!(unsealed.passkeys.len(), 1);
+    assert_eq!(unsealed.passkeys[0].rp_id, "example.com");
+
+    // POST /api/vault/export_format succeeds while unlocked
+    let ok_exp = make_req(
+        "POST",
+        "/api/vault/export_format",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"format":"json"}"#,
+    );
+    assert_eq!(dispatch_http_request(&ok_exp, &cfg, &shell).status, "200 OK");
+
+    // Lock & re-unlock from disk: enrolled passkey survives reload
+    let lock_req = make_req("POST", "/api/vault/lock", "", host, tok, None, "{}");
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    let locked_items = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    assert_eq!(dispatch_http_request(&locked_items, &cfg, &shell).status, "423 Locked");
+
+    let relock_open = make_req("POST", "/api/vault/unlock", "", host, tok, None, unlock_body);
+    assert_eq!(dispatch_http_request(&relock_open, &cfg, &shell).status, "200 OK");
+    let pk_req = make_req("GET", "/api/vault/passkeys", "", host, tok, None, "");
+    let pk_resp = dispatch_http_request(&pk_req, &cfg, &shell);
+    assert_eq!(pk_resp.status, "200 OK");
+    let pk_json: serde_json::Value =
+        serde_json::from_slice(&pk_resp.body).expect("parse passkeys");
+    assert_eq!(pk_json["passkeys"].as_array().unwrap().len(), 1);
+
+    // 5. Auto-lock is enforced on v3 vault routes and clears VaultSessionCache
+    {
+        let mut s = shell.lock().unwrap();
+        s.vault_auto_lock_secs = 1;
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    let expired_items = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    assert_eq!(
+        dispatch_http_request(&expired_items, &cfg, &shell).status,
+        "423 Locked"
+    );
+    assert!(cfg.vault_session_cache.lock().unwrap().is_none());
+
+    // 6. GET /api/sync/status redacts daily_25_word_phrase; POST /api/sync/daily_phrase reveals it
+    let sync_create = make_req(
+        "POST",
+        "/api/sync/create_chain",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"device_name":"TestNode"}"#,
+    );
+    assert_eq!(dispatch_http_request(&sync_create, &cfg, &shell).status, "200 OK");
+
+    let sync_status = make_req("GET", "/api/sync/status", "", host, tok, None, "");
+    let sync_status_resp = dispatch_http_request(&sync_status, &cfg, &shell);
+    assert_eq!(sync_status_resp.status, "200 OK");
+    let sync_json: serde_json::Value =
+        serde_json::from_slice(&sync_status_resp.body).expect("parse sync status");
+    assert_eq!(sync_json["linked"], true);
+    assert!(sync_json["daily_25_word_phrase"].is_null());
+
+    let get_phrase = make_req("GET", "/api/sync/daily_phrase", "", host, tok, None, "");
+    assert_eq!(
+        dispatch_http_request(&get_phrase, &cfg, &shell).status,
+        "405 Method Not Allowed"
+    );
+    let post_phrase = make_req("POST", "/api/sync/daily_phrase", "", host, tok, None, "{}");
+    let post_phrase_resp = dispatch_http_request(&post_phrase, &cfg, &shell);
+    assert_eq!(post_phrase_resp.status, "200 OK");
+    let phrase_json: serde_json::Value =
+        serde_json::from_slice(&post_phrase_resp.body).expect("parse daily phrase");
+    assert_eq!(
+        phrase_json["daily_25_word_phrase"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .count(),
+        25
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_remediation_paths_pipelining_csp_bookmarks_and_url_hardening() {
+    // 1. Safe PDF output path rejects UNC, device namespaces, traversal, and reserved DOS names
+    assert!(validate_safe_pdf_output_path(r"\\attacker\share\out.pdf").is_none());
+    assert!(validate_safe_pdf_output_path("//attacker/share/out.pdf").is_none());
+    assert!(validate_safe_pdf_output_path(r"\\?\C:\Temp\out.pdf").is_none());
+    assert!(validate_safe_pdf_output_path(r"\\.\PhysicalDrive0").is_none());
+    assert!(validate_safe_pdf_output_path("../escape/out.pdf").is_none());
+    assert!(validate_safe_pdf_output_path("C:\\Users\\test\\..\\out.pdf").is_none());
+    assert!(validate_safe_pdf_output_path("CON.pdf").is_none());
+    let safe_pdf = std::env::temp_dir().join("singularity_safe_print.pdf");
+    assert!(validate_safe_pdf_output_path(&safe_pdf.to_string_lossy()).is_some());
+
+    // 2. IPv6 validation, DuckDuckGo exact host check, and case-insensitive redirect resolution
+    assert!(parse_http_url_authority("http://[evil.com]:8080/").is_err());
+    assert!(parse_http_url_authority("http://[]/").is_err());
+    assert!(parse_http_url_authority("http://[not:an:ipv6]/").is_err());
+    assert_eq!(
+        parse_http_url_authority("https://[2001:DB8::1]:8443/ok"),
+        Ok(("[2001:db8::1]".to_string(), 8443))
+    );
+
+    assert_eq!(
+        rewrite_duckduckgo_proxy_url("https://duckduckgo.com/?q=rust"),
+        "https://html.duckduckgo.com/html/?q=rust"
+    );
+    assert_eq!(
+        rewrite_duckduckgo_proxy_url("https://www.duckduckgo.com/?q=rust"),
+        "https://html.duckduckgo.com/html/?q=rust"
+    );
+    assert_eq!(
+        rewrite_duckduckgo_proxy_url("https://evil.com/?r=duckduckgo.com&q=rust"),
+        "https://evil.com/?r=duckduckgo.com&q=rust"
+    );
+    assert_eq!(
+        rewrite_duckduckgo_proxy_url("https://notduckduckgo.com/?q=rust"),
+        "https://notduckduckgo.com/?q=rust"
+    );
+
+    assert_eq!(
+        resolve_redirect_url("https://example.com/a", "HTTPS://Other.Test/path"),
+        Some("https://Other.Test/path".to_string())
+    );
+    assert_eq!(
+        resolve_redirect_url("HTTP://example.com/a", "//cdn.example.com/x"),
+        Some("http://cdn.example.com/x".to_string())
+    );
+    assert_eq!(resolve_redirect_url("https://example.com/", "javascript:alert(1)"), None);
+
+    // 3. Keep-Alive pipelined requests preserve residual bytes without desynchronization
+    let cfg = ServerConfig::new(54331);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let client_handle = std::thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let pipelined = concat!(
+            "POST /api/one HTTP/1.1\r\nHost: 127.0.0.1:54331\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /api/two HTTP/1.1\r\nHost: 127.0.0.1:54331\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(pipelined.as_bytes()).expect("write pipelined");
+        client
+    });
+    let (mut server_stream, _) = listener.accept().expect("accept");
+    let mut residual = Zeroizing::new(Vec::new());
+    let r1 = read_http_request(&mut server_stream, Duration::from_secs(2), &cfg, &mut residual)
+        .map_err(|resp| resp.status)
+        .expect("req1 ok")
+        .expect("req1 some");
+    assert_eq!(r1.path, "/api/one");
+    assert_eq!(r1.body.as_slice(), b"{}");
+    assert!(!residual.is_empty());
+    let r2 = read_http_request(&mut server_stream, Duration::from_secs(2), &cfg, &mut residual)
+        .map_err(|resp| resp.status)
+        .expect("req2 ok")
+        .expect("req2 some");
+    assert_eq!(r2.path, "/api/two");
+    assert!(residual.is_empty());
+    let _ = client_handle.join();
+
+    // 4. /browser/<slug> CSP nonce (no unsafe-inline in script-src), path confinement, unified bookmarks
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_dir = std::env::temp_dir().join(format!("singularity-rem1-{}", hex::encode(rnd)));
+    let shell = Arc::new(Mutex::new(
+        SingularityBrowserShell::launch_at_dir(tmp_dir.clone()).expect("Launch isolated shell"),
+    ));
+    let host = "127.0.0.1:54331";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    let page_req = make_req("GET", "/browser/flags", "", host, tok, None, "");
+    let page_resp = dispatch_http_request(&page_req, &cfg, &shell);
+    assert_eq!(page_resp.status, "200 OK");
+    let csp = page_resp
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(csp.contains("script-src 'self' 'nonce-"));
+    assert!(!csp.contains("script-src 'unsafe-inline'"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'self'"));
+    let page_body = String::from_utf8_lossy(&page_resp.body);
+    assert!(!page_body.contains("__CSP_NONCE__"));
+    assert!(page_body.contains("<script nonce=\""));
+
+    // Verify UNC / unconfined path rejection on downloads & extension review
+    let bad_sha = make_req(
+        "POST",
+        "/api/downloads/verify_sha256",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"path":"\\\\attacker\\share\\a.bin","expected_sha256":"00"}"#,
+    );
+    assert_eq!(dispatch_http_request(&bad_sha, &cfg, &shell).status, "400 Bad Request");
+    let bad_ext = make_req(
+        "POST",
+        "/api/extensions/stage_review",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"path":"\\\\.\\PhysicalDrive0"}"#,
+    );
+    assert_eq!(dispatch_http_request(&bad_ext, &cfg, &shell).status, "400 Bad Request");
+
+    // Unified /api/bookmarks/add & /api/bookmarks/delete synchronize bookmarks_store + profile.bookmarks
+    let bm_add = make_req(
+        "POST",
+        "/api/bookmarks/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"title":"Unified BM","url":"https://example.org/unified","tags":["dev"]}"#,
+    );
+    let bm_add_resp = dispatch_http_request(&bm_add, &cfg, &shell);
+    assert_eq!(bm_add_resp.status, "200 OK");
+    let bm_add_json: serde_json::Value = serde_json::from_slice(&bm_add_resp.body).unwrap();
+    assert_eq!(bm_add_json["ok"], true);
+    let bm_id = bm_add_json["id"].as_str().expect("bookmark id").to_string();
+    assert!(bm_add_json["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["url"] == "https://example.org/unified"));
+    let bm_tree = make_req("GET", "/api/bookmarks/tree", "", host, tok, None, "");
+    let bm_tree_resp = dispatch_http_request(&bm_tree, &cfg, &shell);
+    assert!(String::from_utf8_lossy(&bm_tree_resp.body).contains("https://example.org/unified"));
+
+    let bm_del = make_req(
+        "POST",
+        "/api/bookmarks/delete",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "id": bm_id }).to_string(),
+    );
+    let bm_del_resp = dispatch_http_request(&bm_del, &cfg, &shell);
+    assert_eq!(bm_del_resp.status, "200 OK");
+    let bm_del_json: serde_json::Value = serde_json::from_slice(&bm_del_resp.body).unwrap();
+    assert!(bm_del_json["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["url"] != "https://example.org/unified"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_local_media_magic_bytes_svg_lru_ingest_and_http_route() {
+    // 1. Magic byte detection (PNG, JPEG, WEBP, GIF, ICO, BMP, AVIF) & spoofing rejection
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    let jpg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF".to_vec();
+    let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 ".to_vec();
+    let gif_bytes = b"GIF89a\x01\x00\x01\x00".to_vec();
+    let ico_bytes = b"\x00\x00\x01\x00\x01\x00\x10\x10".to_vec();
+    let bmp_bytes = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
+    let avif_bytes = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00".to_vec();
+
+    assert_eq!(detect_image_magic_mime(&png_bytes), Some("image/png"));
+    assert_eq!(detect_image_magic_mime(&jpg_bytes), Some("image/jpeg"));
+    assert_eq!(detect_image_magic_mime(&webp_bytes), Some("image/webp"));
+    assert_eq!(detect_image_magic_mime(&gif_bytes), Some("image/gif"));
+    assert_eq!(detect_image_magic_mime(&ico_bytes), Some("image/x-icon"));
+    assert_eq!(detect_image_magic_mime(&bmp_bytes), Some("image/bmp"));
+    assert_eq!(detect_image_magic_mime(&avif_bytes), Some("image/avif"));
+    assert_eq!(detect_image_magic_mime(b"<html><body>xss</body></html>"), None);
+    assert_eq!(detect_image_magic_mime(b"MZ\x90\x00\x03\x00\x00\x00"), None);
+    assert_eq!(detect_image_magic_mime(b"PK\x03\x04\x14\x00\x00\x00"), None);
+
+    // 2. Safe SVG vs unsafe SVG (<script>, on*, <foreignObject>)
+    let safe_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#f0b254"/></svg>"##;
+    assert_eq!(validate_local_image_bytes(safe_svg), Some("image/svg+xml"));
+    assert_eq!(
+        validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
+        None
+    );
+    assert_eq!(
+        validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>"#),
+        None
+    );
+    assert_eq!(
+        validate_local_image_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body xmlns="http://www.w3.org/1999/xhtml">x</body></foreignObject></svg>"#),
+        None
+    );
+
+    // 3. Bounded LRU eviction in LocalMediaStore
+    let mut lru = LocalMediaStore::default();
+    let mut ids = Vec::new();
+    for i in 0..(MAX_LOCAL_MEDIA_ENTRIES + 2) {
+        let id = lru
+            .insert(png_bytes.clone(), "image/png", format!("img_{i}.png"))
+            .expect("insert");
+        ids.push(id);
+    }
+    assert_eq!(lru.entries.len(), MAX_LOCAL_MEDIA_ENTRIES);
+    assert!(lru.get(&ids[0]).is_none(), "oldest entry must be evicted");
+    assert!(lru.get(&ids[1]).is_none(), "second oldest must be evicted");
+    assert!(lru.get(ids.last().unwrap()).is_some(), "newest entry present");
+    assert!(lru.remove(ids.last().unwrap()));
+    assert!(lru.get(ids.last().unwrap()).is_none());
+
+    // 4. Local file ingestion: valid image, spoofed .png, traversal/UNC rejected
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_dir = std::env::temp_dir().join(format!("singularity-media-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let valid_png_path = tmp_dir.join("sample.png");
+    let spoofed_png_path = tmp_dir.join("spoof.png");
+    std::fs::write(&valid_png_path, &png_bytes).expect("write png");
+    std::fs::write(&spoofed_png_path, b"<html>not a png</html>").expect("write spoof");
+
+    let cfg = ServerConfig::new(54339);
+    let (stored_id, stored_name, stored_mime, stored_size) =
+        ingest_dropped_local_image(&valid_png_path, &cfg.local_media_store)
+            .expect("valid png ingest");
+    assert!(is_valid_local_media_id(&stored_id));
+    assert_eq!(stored_name, "sample.png");
+    assert_eq!(stored_mime, "image/png");
+    assert_eq!(stored_size, png_bytes.len());
+
+    assert!(ingest_dropped_local_image(&spoofed_png_path, &cfg.local_media_store).is_err());
+    assert!(ingest_dropped_local_image(Path::new(r"\\evil\share\a.png"), &cfg.local_media_store).is_err());
+    assert!(ingest_dropped_local_image(Path::new("relative.png"), &cfg.local_media_store).is_err());
+
+    // 5. Data-URL ingestion (allows raster base64, rejects SVG data URL)
+    use base64::Engine as _;
+    let data_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+    let (data_id, _, data_mime, _) =
+        ingest_dropped_data_image(&data_png, &cfg.local_media_store).expect("data png");
+    assert!(is_valid_local_media_id(&data_id));
+    assert_eq!(data_mime, "image/png");
+    let data_svg = format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(safe_svg)
+    );
+    assert!(ingest_dropped_data_image(&data_svg, &cfg.local_media_store).is_err());
+
+    // 6. Hardened HTTP route `GET /api/local_media`
+    let shell = Arc::new(Mutex::new(
+        SingularityBrowserShell::launch_at_dir(tmp_dir.join("profile")).expect("shell"),
+    ));
+    let host = "127.0.0.1:54339";
+    let q = format!("id={stored_id}");
+
+    // 405 on POST
+    let post_req = make_req("POST", "/api/local_media", &q, host, Some(&cfg.ipc_token), None, "");
+    assert_eq!(dispatch_http_request(&post_req, &cfg, &shell).status, "405 Method Not Allowed");
+
+    // 401 unauthenticated
+    let unauth_req = make_req("GET", "/api/local_media", &q, host, None, None, "");
+    assert_eq!(dispatch_http_request(&unauth_req, &cfg, &shell).status, "401 Unauthorized");
+
+    // 403 bad Host
+    let bad_host = make_req("GET", "/api/local_media", &q, "evil.example:54339", Some(&cfg.ipc_token), None, "");
+    assert_eq!(dispatch_http_request(&bad_host, &cfg, &shell).status, "403 Forbidden");
+
+    // 403 cross-site Sec-Fetch-Site
+    let mut cross_site = make_req("GET", "/api/local_media", &q, host, Some(&cfg.ipc_token), None, "");
+    cross_site.headers.insert("sec-fetch-site".to_string(), "cross-site".to_string());
+    assert_eq!(dispatch_http_request(&cross_site, &cfg, &shell).status, "403 Forbidden");
+
+    // 400 malformed ID
+    let bad_id = make_req("GET", "/api/local_media", "id=../etc/passwd", host, Some(&cfg.ipc_token), None, "");
+    assert_eq!(dispatch_http_request(&bad_id, &cfg, &shell).status, "400 Bad Request");
+
+    // 404 unknown valid-format ID
+    let missing = make_req("GET", "/api/local_media", "id=00000000000000000000000000000000", host, Some(&cfg.ipc_token), None, "");
+    assert_eq!(dispatch_http_request(&missing, &cfg, &shell).status, "404 Not Found");
+
+    // 200 OK with HttpOnly `singularity_sid` session cookie + strict sandbox headers
+    let mut cookie_req = make_req("GET", "/api/local_media", &q, host, None, None, "");
+    cookie_req.headers.insert(
+        "cookie".to_string(),
+        format!("singularity_sid={}", cfg.session_cookie),
+    );
+    let ok_resp = dispatch_http_request(&cookie_req, &cfg, &shell);
+    assert_eq!(ok_resp.status, "200 OK");
+    assert_eq!(ok_resp.content_type, "image/png");
+    assert_eq!(ok_resp.body.as_slice(), png_bytes.as_slice());
+    let find_hdr = |name: &str| -> Option<&str> {
+        ok_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(
+        find_hdr("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(find_hdr("x-content-type-options"), Some("nosniff"));
+    assert_eq!(find_hdr("cache-control"), Some("private, no-store"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_omnibox_suggest_ntp_recent_history_record_and_bookmark_sync() {
+    let (shell, _guard) = isolated_test_shell("omnibox-sync");
+    let cfg = ServerConfig::new(54341);
+    let host = "127.0.0.1:54341";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    // 1. Add root bookmark via /api/bookmarks/add
+    let add_bm = make_req(
+        "POST",
+        "/api/bookmarks/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"title":"Hugging Face","url":"https://huggingface.co/"}"#,
+    );
+    assert_eq!(dispatch_http_request(&add_bm, &cfg, &shell).status, "200 OK");
+
+    // 2. Record multiple visits to a deep subpath + a visit to canonical root variant
+    for _ in 0..4 {
+        let rec_deep = make_req(
+            "POST",
+            "/api/history/record",
+            "",
+            host,
+            tok,
+            None,
+            r#"{"url":"https://huggingface.co/thinkingmachines/Inkling-2-Mini/thinkingmachines/Inkling-2-Mini","title":"Inkling-2-Mini","typed":true,"source":"link"}"#,
+        );
+        assert_eq!(dispatch_http_request(&rec_deep, &cfg, &shell).status, "200 OK");
+    }
+    let rec_root = make_req(
+        "POST",
+        "/api/history/record",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"url":"http://www.huggingface.co","title":"Hugging Face","typed":true,"source":"bookmark"}"#,
+    );
+    assert_eq!(dispatch_http_request(&rec_root, &cfg, &shell).status, "200 OK");
+
+    // Verify bookmark visit_count incremented via canonical match
+    {
+        let s = shell.lock().unwrap();
+        let hf_bm = s
+            .bookmarks_store
+            .search("huggingface")
+            .into_iter()
+            .find(|n| n.url.as_deref() == Some("https://huggingface.co/"))
+            .expect("huggingface bookmark present");
+        assert_eq!(hf_bm.visit_count, 1);
+        assert!(hf_bm.last_visited_unix.is_some());
+    }
+
+    // 3. /api/omnibox/suggest?q=hug ranks root bookmark #1 and inline-completes "huggingface.co"
+    let sug_req = make_req("GET", "/api/omnibox/suggest", "q=hug&limit=8", host, tok, None, "");
+    let sug_resp = dispatch_http_request(&sug_req, &cfg, &shell);
+    assert_eq!(sug_resp.status, "200 OK");
+    let sug_json: serde_json::Value = serde_json::from_slice(&sug_resp.body).unwrap();
+    assert_eq!(sug_json["inline_completion"], "huggingface.co");
+    assert_eq!(sug_json["items"][0]["url"], "https://huggingface.co/");
+    assert_eq!(sug_json["items"][0]["is_bookmark"], true);
+
+    // 4. Empty query /api/omnibox/suggest?q=&exclude_tabs=1 and /api/ntp/recent return deduplicated recent_links
+    let ntp_req = make_req("GET", "/api/ntp/recent", "limit=8", host, tok, None, "");
+    let ntp_resp = dispatch_http_request(&ntp_req, &cfg, &shell);
+    assert_eq!(ntp_resp.status, "200 OK");
+    let ntp_json: serde_json::Value = serde_json::from_slice(&ntp_resp.body).unwrap();
+    let recent = ntp_json["recent_links"].as_array().expect("recent_links array");
+    let hf_recent: Vec<&serde_json::Value> = recent
+        .iter()
+        .filter(|item| item["host"] == "huggingface.co")
+        .collect();
+    assert_eq!(
+        hf_recent.len(),
+        2,
+        "4 deep visits + 1 root visit must deduplicate to 2 huggingface.co URLs"
+    );
+    assert_eq!(recent[0]["url"], "https://huggingface.co/");
+    assert_eq!(recent[0]["host"], "huggingface.co");
+    assert_eq!(recent[0]["is_bookmark"], true);
+    assert_eq!(recent[0]["visit_count"], 1);
+    assert_eq!(
+        recent[1]["url"],
+        "https://huggingface.co/thinkingmachines/Inkling-2-Mini/thinkingmachines/Inkling-2-Mini"
+    );
+    assert_eq!(recent[1]["visit_count"], 4);
+
+    let empty_sug_req = make_req(
+        "GET",
+        "/api/omnibox/suggest",
+        "q=&exclude_tabs=1&limit=8",
+        host,
+        tok,
+        None,
+        "",
+    );
+    let empty_sug_resp = dispatch_http_request(&empty_sug_req, &cfg, &shell);
+    assert_eq!(empty_sug_resp.status, "200 OK");
+    let empty_sug_json: serde_json::Value = serde_json::from_slice(&empty_sug_resp.body).unwrap();
+    let empty_recent = empty_sug_json["recent_links"]
+        .as_array()
+        .expect("recent_links array on empty suggest");
+    assert_eq!(empty_recent[0]["url"], "https://huggingface.co/");
+
+    // 5. /api/bookmarks/import-file syncs imported bookmarks into bookmarks_store
+    let import_html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF="https://crates.io/">Crates Registry</A></DL><p>"#;
+    let import_body = serde_json::json!({
+        "filename": "bookmarks.html",
+        "content": import_html
+    })
+    .to_string();
+    let imp_req = make_req("POST", "/api/bookmarks/import-file", "", host, tok, None, &import_body);
+    assert_eq!(dispatch_http_request(&imp_req, &cfg, &shell).status, "200 OK");
+    assert!(shell.lock().unwrap().bookmarks_store.has_canonical_url("https://crates.io"));
+
+    // 6. /api/history/clear clears both roaming.profile.history and history_store
+    let clear_req = make_req("POST", "/api/history/clear", "", host, tok, None, "{}");
+    assert_eq!(dispatch_http_request(&clear_req, &cfg, &shell).status, "200 OK");
+    {
+        let s = shell.lock().unwrap();
+        assert!(s.roaming.profile.history.is_empty());
+        assert_eq!(s.history_store.url_count(), 0);
+    }
+}

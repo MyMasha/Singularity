@@ -1,0 +1,615 @@
+use super::*;
+
+pub(super) struct ConnGuard {
+    pub(super) counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fixed-size warm Rust worker pool for loopback HTTP/IPC requests — eliminates per-request
+/// Windows OS thread creation overhead (`CreateThread` + DLL_THREAD_ATTACH) while providing
+/// a safe 2 MiB stack for JSON, TLS, and crypto operations.
+pub(super) struct HttpThreadPool {
+    pub(super) queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)>,
+}
+
+impl HttpThreadPool {
+    pub(super) fn new(
+        workers: usize,
+        shell: Arc<Mutex<SingularityBrowserShell>>,
+        cfg: ServerConfig,
+        active_conns: Arc<AtomicUsize>,
+    ) -> Self {
+        let queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::with_capacity(MAX_CONCURRENT_CONNECTIONS)), Condvar::new()));
+        for idx in 0..workers.max(2) {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&shell);
+            let c = cfg.clone();
+            let conns = Arc::clone(&active_conns);
+            let _ = std::thread::Builder::new()
+                .name(format!("singularity-http-{}", idx))
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || loop {
+                    let stream = {
+                        let (lock, cvar) = &*q;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(stream) = stream {
+                        let _guard = ConnGuard {
+                            counter: Arc::clone(&conns),
+                        };
+                        let _ = handle_ipc_connection(stream, Arc::clone(&s), &c, &conns);
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    pub(super) fn submit(&self, stream: TcpStream, active_conns: &Arc<AtomicUsize>) {
+        let _ = stream.set_nodelay(true);
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNECTIONS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let mut s = stream;
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = write_http_response(
+                &mut s,
+                &HttpResponse::text("503 Service Unavailable", "Too many concurrent requests"),
+                false,
+            );
+            return;
+        }
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_back(stream);
+        cvar.notify_one();
+    }
+}
+
+pub(crate) struct ParsedHttpRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+}
+
+pub(crate) struct HttpResponse {
+    pub(crate) status: &'static str,
+    pub(crate) content_type: &'static str,
+    pub(crate) extra_headers: Vec<(&'static str, String)>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+}
+
+impl HttpResponse {
+    pub(crate) fn new(status: &'static str, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type,
+            extra_headers: Vec::new(),
+            body: Zeroizing::new(body),
+        }
+    }
+
+    pub(crate) fn json(status: &'static str, val: &serde_json::Value) -> Self {
+        Self::new(
+            status,
+            "application/json; charset=utf-8",
+            serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+        )
+    }
+
+    pub(crate) fn json_bytes(status: &'static str, bytes: &[u8]) -> Self {
+        Self::new(status, "application/json; charset=utf-8", bytes.to_vec())
+    }
+
+    pub(crate) fn text(status: &'static str, text: &str) -> Self {
+        Self::new(status, "text/plain; charset=utf-8", text.as_bytes().to_vec())
+    }
+
+    pub(crate) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name, value.into()));
+        self
+    }
+}
+
+
+pub(super) fn read_http_request(
+    stream: &mut TcpStream,
+    idle_timeout: Duration,
+    cfg: &ServerConfig,
+    residual: &mut Zeroizing<Vec<u8>>,
+) -> Result<Option<ParsedHttpRequest>, HttpResponse> {
+    let _ = stream.set_read_timeout(Some(idle_timeout));
+    let mut raw = Zeroizing::new(Vec::with_capacity(4096.max(residual.len())));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    let mut header_end: Option<usize> = None;
+    let mut request_deadline: Option<Instant> = None;
+
+    if !residual.is_empty() {
+        raw.extend_from_slice(residual);
+        residual.clear();
+        request_deadline = Some(Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+        } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpResponse::text(
+                "431 Request Header Fields Too Large",
+                "HTTP headers exceed maximum size",
+            ));
+        }
+    }
+
+    while header_end.is_none() {
+        if let Some(dl) = request_deadline {
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                return Err(HttpResponse::text(
+                    "408 Request Timeout",
+                    "HTTP request timed out",
+                ));
+            };
+            if rem.is_zero() {
+                return Err(HttpResponse::text(
+                    "408 Request Timeout",
+                    "HTTP request timed out",
+                ));
+            }
+            let _ = stream.set_read_timeout(Some(rem));
+        }
+        let n = match stream.read(&mut chunk[..]) {
+            Ok(0) => {
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::text(
+                    "408 Request Timeout",
+                    "HTTP request timed out",
+                ));
+            }
+            Err(_) => {
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpResponse::text("400 Bad Request", "Malformed HTTP request"));
+            }
+        };
+        if request_deadline.is_none() {
+            request_deadline = Some(Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpResponse::text(
+                "431 Request Header Fields Too Large",
+                "HTTP headers exceed maximum size",
+            ));
+        }
+    }
+
+    let Some(hdr_end) = header_end else {
+        return Err(HttpResponse::text("400 Bad Request", "Incomplete HTTP headers"));
+    };
+
+    let header_str = String::from_utf8_lossy(&raw[..hdr_end - 4]);
+    let mut lines = header_str.split("\r\n");
+    let first_line = lines.next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let full_target = parts.next().unwrap_or("");
+    if method.is_empty() || !full_target.starts_with('/') {
+        return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP request line"));
+    }
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" && headers.contains_key("content-length") {
+                return Err(HttpResponse::text(
+                    "400 Bad Request",
+                    "Duplicate Content-Length header",
+                ));
+            }
+            if key == "cookie" {
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str("; ");
+                        existing.push_str(&val);
+                    })
+                    .or_insert(val);
+            } else {
+                headers.insert(key, val);
+            }
+        }
+    }
+
+    // Reject Transfer-Encoding (e.g. chunked) to prevent request smuggling and unbounded streaming.
+    if headers.contains_key("transfer-encoding") {
+        return Err(HttpResponse::text(
+            "501 Not Implemented",
+            "Transfer-Encoding is not supported",
+        ));
+    }
+
+    // Cap request body size strictly BEFORE full auth (64 KiB max unauthenticated; 512 KiB / 8 MiB authenticated).
+    let has_valid_auth = cfg.verify_token(headers.get("x-singularity-token").map(String::as_str))
+        || cfg.verify_transfer_token(headers.get("x-singularity-transfer").map(String::as_str))
+        || cfg.verify_session_cookie(headers.get("cookie").map(String::as_str));
+    let max_body_bytes = if !has_valid_auth {
+        MAX_UNAUTH_HTTP_BODY_BYTES
+    } else if full_target == "/api/bookmarks/import-file"
+        || full_target.starts_with("/api/bookmarks/import-file?")
+    {
+        MAX_BOOKMARK_IMPORT_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    let content_length: usize = match headers.get("content-length") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(len) if len <= max_body_bytes => len,
+            Ok(_) => {
+                return Err(HttpResponse::text(
+                    "413 Payload Too Large",
+                    "Request body exceeds maximum allowed size",
+                ));
+            }
+            Err(_) => {
+                return Err(HttpResponse::text("400 Bad Request", "Invalid Content-Length"));
+            }
+        },
+        None => 0,
+    };
+
+    let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(64 * 1024)));
+    body.extend_from_slice(&raw[hdr_end..]);
+    let body_deadline = request_deadline.unwrap_or_else(|| Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
+    while body.len() < content_length {
+        let Some(rem) = body_deadline.checked_duration_since(Instant::now()) else {
+            return Err(HttpResponse::text(
+                "408 Request Timeout",
+                "HTTP request body timed out",
+            ));
+        };
+        if rem.is_zero() {
+            return Err(HttpResponse::text(
+                "408 Request Timeout",
+                "HTTP request body timed out",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(HttpResponse::text(
+                    "400 Bad Request",
+                    "Truncated request body",
+                ));
+            }
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(HttpResponse::text(
+                    "408 Request Timeout",
+                    "HTTP request body timed out",
+                ));
+            }
+            Err(_) => {
+                return Err(HttpResponse::text(
+                    "400 Bad Request",
+                    "Truncated request body",
+                ));
+            }
+        }
+    }
+    if body.len() < content_length {
+        return Err(HttpResponse::text(
+            "400 Bad Request",
+            "Truncated request body",
+        ));
+    }
+    if body.len() > content_length {
+        residual.extend_from_slice(&body[content_length..]);
+        body.truncate(content_length);
+    }
+
+    let (path, query) = match full_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (full_target.to_string(), String::new()),
+    };
+
+    Ok(Some(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }))
+}
+
+pub(super) fn handle_ipc_connection(
+    mut stream: TcpStream,
+    shell_mutex: Arc<Mutex<SingularityBrowserShell>>,
+    cfg: &ServerConfig,
+    active_conns: &AtomicUsize,
+) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut residual = Zeroizing::new(Vec::new());
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS_PER_CONN {
+        let timeout = if req_idx == 0 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(350)
+        };
+        match read_http_request(&mut stream, timeout, cfg, &mut residual) {
+            Ok(Some(req)) => {
+                let client_wants_close = req
+                    .headers
+                    .get("connection")
+                    .map(|c| c.to_ascii_lowercase().contains("close"))
+                    .unwrap_or(false);
+                let pool_has_headroom =
+                    active_conns.load(Ordering::Acquire) < (HTTP_WORKER_THREADS / 2);
+                let keep_alive = !client_wants_close
+                    && pool_has_headroom
+                    && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS_PER_CONN);
+                let resp = dispatch_http_request(&req, cfg, &shell_mutex);
+                write_http_response(&mut stream, &resp, keep_alive)?;
+                if !keep_alive {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err_resp) => {
+                let _ = write_http_response(&mut stream, &err_resp, false);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_json_body(req: &ParsedHttpRequest) -> serde_json::Value {
+    if req.body.is_empty() {
+        return serde_json::Value::Object(serde_json::Map::new());
+    }
+    serde_json::from_slice(&req.body)
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+}
+
+pub(super) fn generate_unique_cred_id() -> String {
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    format!("cred-{}-{}", unix_now(), hex::encode(rnd))
+}
+
+
+pub(super) fn write_http_response(
+    stream: &mut TcpStream,
+    resp: &HttpResponse,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let has_cache_ctrl = resp
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let has_nosniff = resp
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options"));
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=64\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
+    let mut header = Zeroizing::new(String::with_capacity(256 + resp.extra_headers.len() * 48));
+    use std::fmt::Write as _;
+    let _ = write!(
+        &mut *header,
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+        resp.status,
+        resp.content_type,
+        resp.body.len()
+    );
+    if !has_cache_ctrl {
+        header.push_str("Cache-Control: no-store\r\n");
+    }
+    if !has_nosniff {
+        header.push_str("X-Content-Type-Options: nosniff\r\n");
+    }
+    header.push_str("Referrer-Policy: no-referrer\r\n");
+    header.push_str(conn_hdr);
+    for (k, v) in &resp.extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+
+    // Single contiguous write avoids Nagle / Delayed-ACK 200ms stalls on Windows loopback,
+    // and zeroizes the complete wire buffer immediately after writing so vault/token secrets
+    // do not linger in allocator memory.
+    let mut wire = Zeroizing::new(Vec::with_capacity(header.len() + resp.body.len()));
+    wire.extend_from_slice(header.as_bytes());
+    wire.extend_from_slice(&resp.body);
+    let write_res = stream.write_all(wire.as_slice());
+    wire.zeroize();
+    header.zeroize();
+    write_res
+}
+
+pub(super) fn parse_query_params(q: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        map.insert(url_decode(k), url_decode(v));
+    }
+    map
+}
+
+/// Safe RFC 3986 / form URL decoder that preserves malformed `%` sequences instead of
+/// dropping trailing bytes or fabricating NUL (`\0`) bytes.
+pub fn url_decode(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'+' => {
+                bytes.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < raw.len() => {
+                let hex_pair = &raw[i + 1..i + 3];
+                if let Ok(s) = std::str::from_utf8(hex_pair) {
+                    if let Ok(val) = u8::from_str_radix(s, 16) {
+                        if val != 0 {
+                            bytes.push(val);
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+                bytes.push(b'%');
+                i += 1;
+            }
+            b => {
+                if b != 0 {
+                    bytes.push(b);
+                }
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Strictly parses an HTTP(S) URL authority into `(host, port)`.
+/// Rejects non-HTTP(S) schemes, embedded credentials (`user@host`), backslashes, whitespace,
+/// control characters, empty hosts, and invalid ports, while properly supporting IPv6 literals `[::1]`.
+pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str> {
+    let trimmed = url.trim();
+    let (default_port, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (443u16, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        return Err("Only HTTP and HTTPS protocols are allowed.");
+    };
+
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("URL contains invalid control characters or whitespace.");
+    }
+
+    let authority_end = after_scheme
+        .find(&['/', '?', '#'][..])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err("Missing hostname in URL.");
+    }
+    if authority.contains('@') || authority.contains('\\') {
+        return Err("Embedded credentials (@) and backslashes in the host are rejected.");
+    }
+
+    if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or("Malformed IPv6 address in URL.")?;
+        let ipv6_inner = &authority[1..close];
+        if ipv6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Invalid IPv6 address literal in URL.");
+        }
+        let host = authority[..=close].to_ascii_lowercase();
+        let rest = &authority[close + 1..];
+        let port = if rest.is_empty() {
+            default_port
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let p: u16 = port_str.parse().map_err(|_| "Invalid network port.")?;
+            if p == 0 {
+                return Err("Invalid network port.");
+            }
+            p
+        } else {
+            return Err("Invalid IPv6 authority.");
+        };
+        return Ok((host, port));
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) => {
+            if h.contains(':') {
+                return Err("Unbracketed IPv6 address.");
+            }
+            let p: u16 = p_str.parse().map_err(|_| "Invalid network port.")?;
+            if p == 0 {
+                return Err("Invalid network port.");
+            }
+            (h, p)
+        }
+        None => (authority, default_port),
+    };
+
+    let normalized_host = host.trim_end_matches('.');
+    if normalized_host.is_empty()
+        || !normalized_host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("Hostname contains disallowed characters.");
+    }
+
+    Ok((normalized_host.to_ascii_lowercase(), port))
+}
+
+pub(super) fn extract_origin_base(url: &str) -> String {
+    if let Some(scheme_idx) = url.find("://") {
+        let after_scheme = &url[scheme_idx + 3..];
+        let auth_end = after_scheme
+            .find(&['/', '?', '#'][..])
+            .unwrap_or(after_scheme.len());
+        return format!("{}/", &url[..scheme_idx + 3 + auth_end]);
+    }
+    url.to_string()
+}
+

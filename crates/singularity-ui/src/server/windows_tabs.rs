@@ -1,0 +1,719 @@
+use super::windows_state::*;
+use super::*;
+use tao::event_loop::EventLoopProxy;
+use tao::platform::windows::WindowExtWindows;
+use tao::window::WindowId;
+
+pub(super) fn should_tab_use_drm(
+    st: &BrowserWindowState,
+    tab_id: u64,
+    url: &str,
+    enable_widevine_drm: bool,
+) -> bool {
+    if tab_id == 9999 {
+        return false;
+    }
+    enable_widevine_drm
+        && !st.tab_drm_opted_out.contains(&tab_id)
+        && crate::drm_webview::should_use_drm_engine(url, st.tab_drm_pinned.contains(&tab_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_content_tab(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    tab_id: u64,
+    url: &str,
+    bind_port: u16,
+    is_private: bool,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    resume_time_sec: Option<u64>,
+    resume_scroll_y: Option<u32>,
+    start_paused: bool,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    let phys = st.window.inner_size();
+    let scale = st.window.scale_factor();
+    let bar_h = (((APPLE_BAR_LOGICAL_HEIGHT + st.top_bar_extra_logical_px as f64) * scale)
+        .round() as u32)
+        .min(phys.height.max(1));
+    let effective_url = resume_time_sec
+        .filter(|&t| t >= 3)
+        .map(|t| apply_media_timestamp_to_url(url, t))
+        .unwrap_or_else(|| url.to_string());
+
+    let want_drm = should_tab_use_drm(st, tab_id, &effective_url, enable_widevine_drm);
+    let mut drm_fallback = false;
+    if want_drm {
+        let web_ctx = drm_web_context
+            .get_or_insert_with(|| crate::drm_webview::create_drm_web_context(root_dir));
+        let tab_proxy = proxy.clone();
+        let drm_sink: CefEventSink = Arc::new(move |evt| {
+            let _ = tab_proxy.send_event(WinEvent::CefCallback(win_id, evt));
+        });
+        let policy_shell = Arc::clone(shared_shell);
+        let nav_policy: crate::drm_webview::DrmNavigationPolicyFn =
+            Arc::new(move |u: &str| check_navigation_policy(u, &policy_shell).is_ok());
+
+        match crate::drm_webview::DrmWebViewHandle::spawn(
+            &st.window,
+            web_ctx,
+            0,
+            bar_h as i32,
+            phys.width.max(1),
+            phys.height.saturating_sub(bar_h).max(1),
+            &effective_url,
+            tab_id,
+            bind_port,
+            is_private,
+            drm_sink,
+            nav_policy,
+        ) {
+            Ok(handle) => {
+                st.tab_browsers.insert(tab_id, TabBrowser::Drm(handle));
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({
+                        "tab_id": tab_id,
+                        "drm_engine": true,
+                        "drm_service": crate::drm_webview::drm_service_label(&effective_url)
+                    }),
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[singularity-drm] Falling back to Chromium CEF for tab {}: {}",
+                    tab_id, err
+                );
+                st.tab_drm_pinned.remove(&tab_id);
+                st.tab_drm_opted_out.insert(tab_id);
+                drm_fallback = true;
+            }
+        }
+    }
+
+    let resume_script =
+        build_resume_init_script(url, resume_time_sec, resume_scroll_y, start_paused);
+
+    let req_ctx = if is_private {
+        if incognito_ctx.is_none() {
+            *incognito_ctx = cef_runtime::create_incognito_request_context();
+        }
+        incognito_ctx.clone()
+    } else {
+        None
+    };
+
+    let tab_proxy = proxy.clone();
+    let sink: CefEventSink = Arc::new(move |evt| {
+        let _ = tab_proxy.send_event(WinEvent::CefCallback(win_id, evt));
+    });
+
+    if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser(
+        st.window.hwnd(),
+        0,
+        bar_h as i32,
+        phys.width.max(1),
+        phys.height.saturating_sub(bar_h).max(1),
+        &effective_url,
+        false,
+        false,
+        tab_id,
+        bind_port,
+        None,
+        resume_script.as_deref(),
+        req_ctx,
+        sink,
+        Arc::clone(shared_shell),
+        Arc::clone(download_resolver),
+    ) {
+        st.tab_browsers.insert(tab_id, TabBrowser::Cef(browser_handle));
+        if tab_id != 9999 {
+            if drm_fallback {
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({
+                        "tab_id": tab_id,
+                        "drm_engine": false,
+                        "drm_fallback": true
+                    }),
+                );
+            } else {
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({
+                        "tab_id": tab_id,
+                        "drm_engine": false,
+                        "drm_service": serde_json::Value::Null
+                    }),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_upgrade_tab_to_drm(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    tab_id: u64,
+    url: &str,
+    bind_port: u16,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    if tab_id == 9999 || !enable_widevine_drm || st.tab_drm_opted_out.contains(&tab_id) {
+        return;
+    }
+    let currently_cef = st
+        .tab_browsers
+        .get(&tab_id)
+        .map(|b| !b.is_drm())
+        .unwrap_or(false);
+    if !currently_cef || !crate::drm_webview::requires_vmp_drm_engine(url) {
+        return;
+    }
+    let Ok(scrubbed_url) = check_navigation_policy(url, shared_shell) else {
+        return;
+    };
+    let is_private = shared_shell
+        .lock()
+        .map(|s| s.private_browsing_active)
+        .unwrap_or(false);
+    if let Some(old) = st.tab_browsers.remove(&tab_id) {
+        drop(old);
+    }
+    st.layout_cache.invalidate_tab(Some(tab_id));
+    spawn_content_tab(
+        win_id,
+        st,
+        tab_id,
+        &scrubbed_url,
+        bind_port,
+        is_private,
+        enable_widevine_drm,
+        root_dir,
+        incognito_ctx,
+        drm_web_context,
+        None,
+        None,
+        false,
+        proxy,
+        shared_shell,
+        download_resolver,
+    );
+    st.sync_layout();
+    if tab_id == st.active_tab_id && st.web_visible && !st.overlay_open {
+        if let Some(b) = st.tab_browsers.get(&tab_id) {
+            b.focus();
+        }
+    }
+}
+
+pub(super) fn emit_tab_nav_state(st: &BrowserWindowState, tab_id: u64) {
+    let cef_back = st
+        .tab_browsers
+        .get(&tab_id)
+        .map(|b| st.web_visible && b.can_go_back())
+        .unwrap_or(false);
+    let cef_fwd = st
+        .tab_browsers
+        .get(&tab_id)
+        .map(|b| st.web_visible && b.can_go_forward())
+        .unwrap_or(false);
+    let (can_back, can_fwd) = st
+        .tab_nav_history
+        .get(&tab_id)
+        .map(|h| (h.can_go_back() || cef_back, h.can_go_forward() || cef_fwd))
+        .unwrap_or((cef_back, cef_fwd));
+    emit_ui_sync(
+        &st.ui_browser,
+        &serde_json::json!({
+            "tab_id": tab_id,
+            "can_go_back": can_back,
+            "can_go_forward": can_fwd
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn perform_tab_go_back(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    bind_port: u16,
+    is_private: bool,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    let now = std::time::Instant::now();
+    if st
+        .last_nav_at
+        .map(|t| now.duration_since(t) < Duration::from_millis(120))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    st.last_nav_at = Some(now);
+    st.close_ext_popup();
+
+    let tid = st.active_tab_id;
+    if let Some(reason) = check_killswitch_global_block(shared_shell) {
+        emit_ui_sync(
+            &st.ui_browser,
+            &serde_json::json!({
+                "tab_id": tid,
+                "nav_blocked": true,
+                "reason": reason
+            }),
+        );
+        return;
+    }
+    if st.web_visible {
+        if let Some(b) = st.tab_browsers.get(&tid) {
+            if b.go_back() {
+                if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                    nav.pending_traversal_at = Some(now);
+                    if nav.index > 0 {
+                        nav.index -= 1;
+                    }
+                }
+                emit_tab_nav_state(st, tid);
+                return;
+            }
+        }
+    }
+
+    // Fallback via per-tab URL history stack (handles returning to New Tab, RAM-unloaded
+    // tabs whose Chromium NavigationController reset, and restored sessions).
+    let peek_target = st.tab_nav_history.get(&tid).and_then(|nav| {
+        if nav.index > 0 {
+            nav.entries.get(nav.index - 1).cloned()
+        } else {
+            None
+        }
+    });
+
+    if let Some(target_url) = peek_target {
+        if target_url.is_empty() {
+            if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                if nav.index > 0 {
+                    nav.index -= 1;
+                    nav.pending_traversal_at = Some(now);
+                }
+            }
+            // Smoothly step back to the New Tab page while preserving forward history!
+            if let Some(old) = st.tab_browsers.remove(&tid) {
+                if old.is_drm() {
+                    old.close_force();
+                }
+                drop(old);
+            }
+            st.layout_cache.invalidate_tab(Some(tid));
+            st.web_visible = false;
+            st.sync_layout();
+            let (can_back, can_fwd) = st
+                .tab_nav_history
+                .get(&tid)
+                .map(|h| (h.can_go_back(), h.can_go_forward()))
+                .unwrap_or((false, true));
+            emit_ui_sync(
+                &st.ui_browser,
+                &serde_json::json!({
+                    "tab_id": tid,
+                    "nav_to_home": true,
+                    "drm_engine": false,
+                    "drm_service": serde_json::Value::Null,
+                    "can_go_back": can_back,
+                    "can_go_forward": can_fwd,
+                    "ram_active_count": st.tab_browsers.len()
+                }),
+            );
+        } else {
+            let scrubbed_target = match check_navigation_policy(&target_url, shared_shell) {
+                Ok(u) => u,
+                Err(reason) => {
+                    emit_ui_sync(
+                        &st.ui_browser,
+                        &serde_json::json!({
+                            "tab_id": tid,
+                            "nav_blocked": true,
+                            "url": target_url,
+                            "reason": reason
+                        }),
+                    );
+                    return;
+                }
+            };
+            if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                if nav.index > 0 {
+                    nav.index -= 1;
+                    nav.pending_traversal_at = Some(now);
+                }
+            }
+            st.web_visible = true;
+            st.tab_last_urls.insert(tid, scrubbed_target.clone());
+            let want_drm =
+                should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
+            let needs_swap = st
+                .tab_browsers
+                .get(&tid)
+                .map(|existing| existing.is_drm() != want_drm)
+                .unwrap_or(false);
+            if needs_swap {
+                if let Some(old) = st.tab_browsers.remove(&tid) {
+                    if old.is_drm() {
+                        old.close_force();
+                    }
+                    drop(old);
+                }
+                st.layout_cache.invalidate_tab(Some(tid));
+            }
+            if let Some(existing) = st.tab_browsers.get(&tid) {
+                existing.load_url(&scrubbed_target);
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({
+                        "tab_id": tid,
+                        "drm_engine": existing.is_drm(),
+                        "drm_service": if existing.is_drm() {
+                            crate::drm_webview::drm_service_label(&scrubbed_target)
+                        } else {
+                            None
+                        }
+                    }),
+                );
+            } else {
+                spawn_content_tab(
+                    win_id,
+                    st,
+                    tid,
+                    &scrubbed_target,
+                    bind_port,
+                    is_private,
+                    enable_widevine_drm,
+                    root_dir,
+                    incognito_ctx,
+                    drm_web_context,
+                    None,
+                    None,
+                    false,
+                    proxy,
+                    shared_shell,
+                    download_resolver,
+                );
+            }
+            st.sync_layout();
+            if !st.overlay_open {
+                if let Some(b) = st.tab_browsers.get(&tid) {
+                    b.focus();
+                }
+            }
+            emit_ui_sync(
+                &st.ui_browser,
+                &serde_json::json!({
+                    "tab_id": tid,
+                    "url": scrubbed_target,
+                    "nav_restore_web": true,
+                    "ram_active_count": st.tab_browsers.len()
+                }),
+            );
+            emit_tab_nav_state(st, tid);
+        }
+        return;
+    }
+
+    // Last-resort SPA safety net for client-side hash/pushState history
+    if st.web_visible {
+        if let Some(b) = st.tab_browsers.get(&tid) {
+            b.evaluate_script("if (window.history && window.history.length > 1) window.history.back();");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn perform_tab_go_forward(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    bind_port: u16,
+    is_private: bool,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    let now = std::time::Instant::now();
+    if st
+        .last_nav_at
+        .map(|t| now.duration_since(t) < Duration::from_millis(120))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    st.last_nav_at = Some(now);
+    st.close_ext_popup();
+
+    let tid = st.active_tab_id;
+    if let Some(reason) = check_killswitch_global_block(shared_shell) {
+        emit_ui_sync(
+            &st.ui_browser,
+            &serde_json::json!({
+                "tab_id": tid,
+                "nav_blocked": true,
+                "reason": reason
+            }),
+        );
+        return;
+    }
+    if st.web_visible {
+        if let Some(b) = st.tab_browsers.get(&tid) {
+            if b.go_forward() {
+                if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                    nav.pending_traversal_at = Some(now);
+                    if nav.index + 1 < nav.entries.len() {
+                        nav.index += 1;
+                    }
+                }
+                emit_tab_nav_state(st, tid);
+                return;
+            }
+        }
+    }
+
+    let peek_target = st.tab_nav_history.get(&tid).and_then(|nav| {
+        if nav.index + 1 < nav.entries.len() {
+            nav.entries.get(nav.index + 1).cloned()
+        } else {
+            None
+        }
+    });
+
+    if let Some(target_url) = peek_target {
+        if !target_url.is_empty() {
+            let scrubbed_target = match check_navigation_policy(&target_url, shared_shell) {
+                Ok(u) => u,
+                Err(reason) => {
+                    emit_ui_sync(
+                        &st.ui_browser,
+                        &serde_json::json!({
+                            "tab_id": tid,
+                            "nav_blocked": true,
+                            "url": target_url,
+                            "reason": reason
+                        }),
+                    );
+                    return;
+                }
+            };
+            if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                if nav.index + 1 < nav.entries.len() {
+                    nav.index += 1;
+                    nav.pending_traversal_at = Some(now);
+                }
+            }
+            st.web_visible = true;
+            st.tab_last_urls.insert(tid, scrubbed_target.clone());
+            let want_drm =
+                should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
+            let needs_swap = st
+                .tab_browsers
+                .get(&tid)
+                .map(|existing| existing.is_drm() != want_drm)
+                .unwrap_or(false);
+            if needs_swap {
+                if let Some(old) = st.tab_browsers.remove(&tid) {
+                    if old.is_drm() {
+                        old.close_force();
+                    }
+                    drop(old);
+                }
+                st.layout_cache.invalidate_tab(Some(tid));
+            }
+            if let Some(existing) = st.tab_browsers.get(&tid) {
+                existing.load_url(&scrubbed_target);
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({
+                        "tab_id": tid,
+                        "drm_engine": existing.is_drm(),
+                        "drm_service": if existing.is_drm() {
+                            crate::drm_webview::drm_service_label(&scrubbed_target)
+                        } else {
+                            None
+                        }
+                    }),
+                );
+            } else {
+                spawn_content_tab(
+                    win_id,
+                    st,
+                    tid,
+                    &scrubbed_target,
+                    bind_port,
+                    is_private,
+                    enable_widevine_drm,
+                    root_dir,
+                    incognito_ctx,
+                    drm_web_context,
+                    None,
+                    None,
+                    false,
+                    proxy,
+                    shared_shell,
+                    download_resolver,
+                );
+            }
+            st.sync_layout();
+            if !st.overlay_open {
+                if let Some(b) = st.tab_browsers.get(&tid) {
+                    b.focus();
+                }
+            }
+            emit_ui_sync(
+                &st.ui_browser,
+                &serde_json::json!({
+                    "tab_id": tid,
+                    "url": scrubbed_target,
+                    "nav_restore_web": true,
+                    "ram_active_count": st.tab_browsers.len()
+                }),
+            );
+            emit_tab_nav_state(st, tid);
+        }
+        return;
+    }
+
+    if st.web_visible {
+        if let Some(b) = st.tab_browsers.get(&tid) {
+            b.evaluate_script("if (window.history && window.history.length > 1) window.history.forward();");
+        }
+    }
+}
+
+pub(super) fn perform_tab_zoom(st: &BrowserWindowState, action: &str) {
+    if !st.web_visible || st.overlay_open {
+        return;
+    }
+    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+        let pct = match action {
+            "zoom_in" => b.zoom_step(0.5),
+            "zoom_out" => b.zoom_step(-0.5),
+            "zoom_reset" => b.zoom_reset(),
+            _ => return,
+        };
+        emit_ui_sync(&st.ui_browser, &serde_json::json!({ "zoom_pct": pct }));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_private_mode_all_windows(
+    enabled: bool,
+    cef_private_mode_applied: &mut bool,
+    windows: &mut HashMap<WindowId, BrowserWindowState>,
+    bind_port: u16,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    if *cef_private_mode_applied == enabled {
+        return;
+    }
+    *cef_private_mode_applied = enabled;
+    if enabled {
+        cef_runtime::run_cookie_hygiene_cef(shared_shell, false, true, None);
+    }
+    {
+        let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        shell.private_browsing_active = enabled;
+    }
+    bump_state_revision();
+    if !enabled {
+        *incognito_ctx = None;
+    }
+    let all_wids: Vec<WindowId> = windows.keys().copied().collect();
+    for cur_wid in all_wids {
+        if let Some(st) = windows.get_mut(&cur_wid) {
+            st.close_ext_popup();
+            let active_url = st.tab_last_urls.get(&st.active_tab_id).cloned();
+            let active_sec = st.tab_media_times.get(&st.active_tab_id).copied();
+            let active_sy = st.tab_scroll_ys.get(&st.active_tab_id).copied();
+            let active_tid = st.active_tab_id;
+            for (_, old) in st.tab_browsers.drain() {
+                if old.is_drm() {
+                    old.close_force();
+                }
+                drop(old);
+            }
+            st.layout_cache.invalidate_tab(None);
+            if st.web_visible {
+                if let Some(u) = active_url {
+                    match check_navigation_policy(&u, shared_shell) {
+                        Ok(scrubbed) => {
+                            spawn_content_tab(
+                                cur_wid,
+                                st,
+                                active_tid,
+                                &scrubbed,
+                                bind_port,
+                                enabled,
+                                enable_widevine_drm,
+                                root_dir,
+                                incognito_ctx,
+                                drm_web_context,
+                                active_sec,
+                                active_sy,
+                                false,
+                                proxy,
+                                shared_shell,
+                                download_resolver,
+                            );
+                        }
+                        Err(reason) => {
+                            st.web_visible = false;
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &serde_json::json!({
+                                    "tab_id": active_tid,
+                                    "nav_blocked": true,
+                                    "url": u,
+                                    "reason": reason
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            st.sync_layout();
+            emit_ui_sync(
+                &st.ui_browser,
+                &serde_json::json!({
+                    "private_browsing": enabled,
+                    "ram_active_count": st.tab_browsers.len()
+                }),
+            );
+        }
+    }
+}
+

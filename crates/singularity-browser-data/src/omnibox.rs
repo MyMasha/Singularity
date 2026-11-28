@@ -4516,6 +4516,41 @@ impl OmniboxEngine {
         let mut items: Vec<OmniboxItem> = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
 
+        // Pre-index canonical bookmark URLs and aggregated history stats so bookmarks and
+        // history entries pointing to the same canonical URL merge visits, typed intent,
+        // recency, and favicon cleanly without duplicates.
+        let mut bookmark_urls: HashSet<String> = HashSet::new();
+        for bm in &ctx.bookmarks {
+            let canon = canonical_dedup_key(&bm.url);
+            if !canon.is_empty() {
+                bookmark_urls.insert(canon);
+            }
+        }
+
+        let mut history_by_canon: HashMap<String, MergedHistoryStats> = HashMap::new();
+        for h in &ctx.history {
+            let canon = canonical_dedup_key(&h.url);
+            if canon.is_empty() {
+                continue;
+            }
+            history_by_canon
+                .entry(canon)
+                .and_modify(|acc| {
+                    acc.visit_count = acc.visit_count.saturating_add(h.visit_count);
+                    acc.typed_count = acc.typed_count.saturating_add(h.typed_count);
+                    acc.last_visit_unix = acc.last_visit_unix.max(h.last_visit_unix);
+                    if acc.favicon_url.is_none() && h.favicon_url.is_some() {
+                        acc.favicon_url = h.favicon_url.clone();
+                    }
+                })
+                .or_insert_with(|| MergedHistoryStats {
+                    visit_count: h.visit_count,
+                    typed_count: h.typed_count,
+                    last_visit_unix: h.last_visit_unix,
+                    favicon_url: h.favicon_url.clone(),
+                });
+        }
+
         // 1. Instant answer top item
         if let Some(ref ans) = instant_answer {
             items.push(OmniboxItem {
@@ -4537,7 +4572,9 @@ impl OmniboxEngine {
             match &input_kind {
                 OmniboxInputKind::DirectUrl { normalized_url }
                 | OmniboxInputKind::LocalHostOrIp { normalized_url } => {
-                    seen_urls.insert(normalized_url.to_ascii_lowercase());
+                    let canon = canonical_dedup_key(normalized_url);
+                    let is_bm = bookmark_urls.contains(&canon);
+                    seen_urls.insert(canon);
                     items.push(OmniboxItem {
                         kind: OmniboxItemKind::NavigateUrl,
                         title: trimmed.to_string(),
@@ -4548,7 +4585,7 @@ impl OmniboxEngine {
                         favicon_url: None,
                         score: 9_500.0,
                         match_indices: Vec::new(),
-                        is_bookmark: false,
+                        is_bookmark: is_bm,
                     });
                 }
                 OmniboxInputKind::InternalUrl { scheme, target } => {
@@ -4557,7 +4594,7 @@ impl OmniboxEngine {
                     } else {
                         format!("{}://{}", scheme, target)
                     };
-                    seen_urls.insert(full.to_ascii_lowercase());
+                    seen_urls.insert(canonical_dedup_key(&full));
                     items.push(OmniboxItem {
                         kind: OmniboxItemKind::NavigateUrl,
                         title: full.clone(),
@@ -4650,17 +4687,15 @@ impl OmniboxEngine {
                         favicon_url: tab.favicon_url.clone(),
                         score: 4_500.0 + fscore as f64,
                         match_indices: indices,
-                        is_bookmark: false,
+                        is_bookmark: bookmark_urls.contains(&canonical_dedup_key(&tab.url)),
                     });
                 }
             }
         }
 
-        // 4. Bookmarks
-        let mut bookmark_urls: HashSet<String> = HashSet::new();
-        for bm in &ctx.bookmarks {
-            bookmark_urls.insert(bm.url.to_ascii_lowercase());
-        }
+        // 4. Bookmarks (participates in both ranked suggestions AND inline_completion)
+        let mut best_inline: Option<(f64, String)> = None;
+        let mut exact_root_matched = false;
 
         if active_scope.is_none() || active_scope == Some(OmniboxScope::Bookmarks) {
             for bm in &ctx.bookmarks {
@@ -4678,10 +4713,54 @@ impl OmniboxEngine {
                 };
 
                 if let Some((fscore, indices)) = matched {
-                    let age = now_unix.saturating_sub(bm.last_visited_unix.unwrap_or(0));
-                    let frecency = compute_frecency(bm.visit_count, 0, age, true);
-                    let norm_url = bm.url.to_ascii_lowercase();
-                    if seen_urls.insert(norm_url) {
+                    let canon = canonical_dedup_key(&bm.url);
+                    let hist_stats = history_by_canon.get(&canon);
+                    let merged_visits = bm
+                        .visit_count
+                        .max(hist_stats.map_or(0, |s| s.visit_count));
+                    let merged_typed = hist_stats.map_or(0, |s| s.typed_count);
+                    let merged_last_visit = match (
+                        bm.last_visited_unix.filter(|&ts| ts > 0),
+                        hist_stats.map(|s| s.last_visit_unix).filter(|&ts| ts > 0),
+                    ) {
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => 0,
+                    };
+                    // Never penalize a freshly added / unvisited bookmark with a 56-year age when
+                    // the user is actively typing a query. On empty queries (NTP recent links /
+                    // blank omnibox), keep truly unvisited bookmarks as a lower-priority fallback
+                    // so recently visited history and visited bookmarks always rank first.
+                    let age = if merged_last_visit == 0 {
+                        3_600
+                    } else {
+                        now_unix.saturating_sub(merged_last_visit)
+                    };
+                    let frecency = compute_frecency(merged_visits, merged_typed, age, true);
+                    let (rank_adj, path_depth) =
+                        url_rank_adjustment(&effective_query, &bm.url, true, merged_typed);
+                    let total_score =
+                        if effective_query.is_empty() && merged_visits == 0 && merged_last_visit == 0
+                        {
+                            1_500.0 + rank_adj
+                        } else {
+                            3_350.0 + frecency * 5.2 + fscore as f64 * 5.0 + rank_adj
+                        };
+
+                    if active_scope.is_none() {
+                        consider_inline_completion(
+                            &mut best_inline,
+                            &mut exact_root_matched,
+                            trimmed,
+                            &bm.url,
+                            total_score,
+                            true,
+                            path_depth,
+                        );
+                    }
+
+                    if seen_urls.insert(canon) {
                         items.push(OmniboxItem {
                             kind: OmniboxItemKind::Bookmark,
                             title: bm.title.clone(),
@@ -4689,8 +4768,8 @@ impl OmniboxEngine {
                             url: Some(bm.url.clone()),
                             tab_id: None,
                             quick_action: None,
-                            favicon_url: None,
-                            score: 3_000.0 + frecency * 4.0 + fscore as f64 * 5.0,
+                            favicon_url: hist_stats.and_then(|s| s.favicon_url.clone()),
+                            score: total_score,
                             match_indices: indices,
                             is_bookmark: true,
                         });
@@ -4700,7 +4779,6 @@ impl OmniboxEngine {
         }
 
         // 5. History
-        let mut best_inline: Option<(f64, String)> = None;
         if active_scope.is_none() || active_scope == Some(OmniboxScope::History) {
             for h in &ctx.history {
                 let matched = if effective_query.is_empty() {
@@ -4709,33 +4787,37 @@ impl OmniboxEngine {
                     best_fuzzy_pair(&effective_query, &h.title, &h.url)
                 };
                 if let Some((fscore, indices)) = matched {
-                    let age = now_unix.saturating_sub(h.last_visit_unix);
-                    let is_bm = bookmark_urls.contains(&h.url.to_ascii_lowercase());
-                    let frecency = compute_frecency(h.visit_count, h.typed_count, age, is_bm);
-                    let total_score = 2_500.0 + frecency * 5.0 + fscore as f64 * 4.0;
+                    let canon = canonical_dedup_key(&h.url);
+                    let merged = history_by_canon.get(&canon);
+                    let visits = merged.map_or(h.visit_count, |s| s.visit_count);
+                    let typed = merged.map_or(h.typed_count, |s| s.typed_count);
+                    let last_visit = merged.map_or(h.last_visit_unix, |s| s.last_visit_unix);
+                    let age = if last_visit == 0 {
+                        3_600
+                    } else {
+                        now_unix.saturating_sub(last_visit)
+                    };
+                    let is_bm = bookmark_urls.contains(&canon);
+                    let frecency = compute_frecency(visits, typed, age, is_bm);
+                    let (rank_adj, path_depth) =
+                        url_rank_adjustment(&effective_query, &h.url, is_bm, typed);
+                    let total_score =
+                        2_500.0 + frecency * 5.0 + fscore as f64 * 4.0 + rank_adj;
 
-                    // Compute inline URL autocompletion when user typed a clean host prefix
-                    if active_scope.is_none()
-                        && trimmed.len() >= 2
-                        && !trimmed.contains(char::is_whitespace)
-                    {
-                        let stripped_url = h
-                            .url
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .trim_start_matches("www.");
-                        let lower_in = trimmed.to_ascii_lowercase();
-                        if stripped_url.to_ascii_lowercase().starts_with(&lower_in)
-                            && stripped_url.len() > trimmed.len()
-                        {
-                            let completion = format!("{}{}", trimmed, &stripped_url[trimmed.len()..]);
-                            if best_inline.as_ref().map_or(true, |(s, _)| total_score > *s) {
-                                best_inline = Some((total_score, completion));
-                            }
-                        }
+                    // Compute inline URL autocompletion when user typed a clean host/path prefix
+                    if active_scope.is_none() {
+                        consider_inline_completion(
+                            &mut best_inline,
+                            &mut exact_root_matched,
+                            trimmed,
+                            &h.url,
+                            total_score,
+                            is_bm,
+                            path_depth,
+                        );
                     }
 
-                    if seen_urls.insert(h.url.to_ascii_lowercase()) {
+                    if seen_urls.insert(canon) {
                         items.push(OmniboxItem {
                             kind: OmniboxItemKind::History,
                             title: h.title.clone(),
@@ -4743,7 +4825,9 @@ impl OmniboxEngine {
                             url: Some(h.url.clone()),
                             tab_id: None,
                             quick_action: None,
-                            favicon_url: h.favicon_url.clone(),
+                            favicon_url: merged
+                                .and_then(|s| s.favicon_url.clone())
+                                .or_else(|| h.favicon_url.clone()),
                             score: total_score,
                             match_indices: indices,
                             is_bookmark: is_bm,
@@ -4751,6 +4835,10 @@ impl OmniboxEngine {
                     }
                 }
             }
+        }
+
+        if exact_root_matched && !trimmed.contains('/') {
+            best_inline = None;
         }
 
         // 6. Settings scope
@@ -4860,6 +4948,204 @@ impl OmniboxEngine {
             active_scope,
             instant_answer,
         }
+    }
+}
+
+struct MergedHistoryStats {
+    visit_count: u32,
+    typed_count: u32,
+    last_visit_unix: u64,
+    favicon_url: Option<String>,
+}
+
+fn canonical_dedup_key(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        crate::bookmarks_store::canonicalize_bookmark_url(trimmed)
+    } else {
+        lower
+    }
+}
+
+fn strip_scheme_and_www(raw_url: &str) -> &str {
+    let trimmed = raw_url.trim();
+    let without_scheme = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    if without_scheme.len() >= 4
+        && without_scheme.as_bytes()[..4].eq_ignore_ascii_case(b"www.")
+    {
+        &without_scheme[4..]
+    } else {
+        without_scheme
+    }
+}
+
+/// Returns `(host_lower, path_and_query_lower, path_depth, path_len)` for ranking root domains
+/// above deep subpaths when the user types a host prefix.
+fn url_path_depth_and_host(raw_url: &str) -> (String, String, usize, usize) {
+    let stripped = strip_scheme_and_www(raw_url);
+    let before_hash = stripped.split('#').next().unwrap_or(stripped);
+    let (before_query, query_opt) = match before_hash.split_once('?') {
+        Some((bq, q)) => (bq, Some(q)),
+        None => (before_hash, None),
+    };
+    let (authority, raw_path) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host_lower = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| host_port[..=end].to_ascii_lowercase())
+            .unwrap_or_else(|| host_port.to_ascii_lowercase())
+    } else {
+        host_port
+            .split_once(':')
+            .map(|(h, _)| h.to_ascii_lowercase())
+            .unwrap_or_else(|| host_port.to_ascii_lowercase())
+    };
+    let raw_depth = raw_path.split('/').filter(|s| !s.is_empty()).count();
+    let has_query = query_opt.is_some_and(|q| !q.is_empty());
+    let path_depth = if raw_depth == 0 && has_query {
+        1
+    } else {
+        raw_depth
+    };
+    let path_len = if path_depth == 0 {
+        0
+    } else {
+        raw_path.len() + query_opt.map_or(0, |q| q.len() + 1)
+    };
+    let path_and_query_lower = if let Some(q) = query_opt {
+        format!("{}?{}", raw_path.to_ascii_lowercase(), q.to_ascii_lowercase())
+    } else {
+        raw_path.to_ascii_lowercase()
+    };
+    (host_lower, path_and_query_lower, path_depth, path_len)
+}
+
+fn url_rank_adjustment(
+    effective_query: &str,
+    raw_url: &str,
+    is_bookmark: bool,
+    typed_count: u32,
+) -> (f64, usize) {
+    let (host_lower, path_lower, path_depth, path_len) = url_path_depth_and_host(raw_url);
+    if effective_query.is_empty() {
+        let mut adj = 0.0;
+        if path_depth == 0 {
+            adj += 220.0;
+        } else if path_depth >= 2 {
+            adj -= 120.0 * (path_depth - 1).min(4) as f64;
+        }
+        if is_bookmark {
+            adj += 300.0;
+        }
+        return (adj, path_depth);
+    }
+
+    let q_lower = effective_query.to_ascii_lowercase();
+    let mut adj = 0.0;
+    if !q_lower.contains('/') && !q_lower.contains(char::is_whitespace) {
+        let host_prefix = host_lower.starts_with(&q_lower);
+        let host_contains = !host_prefix && host_lower.contains(&q_lower);
+        let path_matches = !path_lower.is_empty() && path_lower.contains(&q_lower);
+
+        if host_prefix {
+            if path_depth == 0 {
+                adj += 950.0;
+                if is_bookmark {
+                    adj += 450.0;
+                }
+            } else if path_depth == 1 {
+                if typed_count > 0 {
+                    adj += 150.0;
+                }
+            } else if !path_matches {
+                adj -= 220.0 * (path_depth - 1).min(5) as f64 + (path_len.min(120) as f64 * 1.5);
+            }
+        } else if host_contains {
+            if path_depth == 0 {
+                adj += 420.0;
+                if is_bookmark {
+                    adj += 250.0;
+                }
+            } else if path_depth >= 2 && !path_matches {
+                adj -= 160.0 * (path_depth - 1).min(5) as f64 + (path_len.min(120) as f64);
+            }
+        } else if path_matches {
+            adj += 320.0;
+        }
+    } else if q_lower.contains('/') {
+        let stripped_lower = strip_scheme_and_www(raw_url).to_ascii_lowercase();
+        if stripped_lower.starts_with(&q_lower) {
+            adj += 650.0;
+        }
+    }
+
+    (adj, path_depth)
+}
+
+fn consider_inline_completion(
+    best_inline: &mut Option<(f64, String)>,
+    exact_root_matched: &mut bool,
+    trimmed: &str,
+    raw_url: &str,
+    base_score: f64,
+    is_bookmark: bool,
+    path_depth: usize,
+) {
+    if trimmed.len() < 2 || trimmed.contains(char::is_whitespace) {
+        return;
+    }
+    let stripped = strip_scheme_and_www(raw_url);
+    let candidate = if path_depth == 0 && !trimmed.ends_with('/') {
+        stripped.trim_end_matches('/')
+    } else {
+        stripped
+    };
+    let lower_in = trimmed.to_ascii_lowercase();
+    let lower_cand = candidate.to_ascii_lowercase();
+    if path_depth == 0 && lower_cand == lower_in {
+        *exact_root_matched = true;
+        return;
+    }
+    if !lower_cand.starts_with(&lower_in) {
+        return;
+    }
+    let trimmed_chars = trimmed.chars().count();
+    let suffix: String = candidate.chars().skip(trimmed_chars).collect();
+    if suffix.is_empty() {
+        return;
+    }
+    let completion = format!("{}{}", trimmed, suffix);
+    let mut inline_score = base_score;
+    if is_bookmark {
+        inline_score += 1_500.0;
+    }
+    if path_depth == 0 {
+        inline_score += 1_200.0;
+    } else if path_depth >= 2 && !trimmed.contains('/') {
+        inline_score -= 350.0 * (path_depth - 1).min(6) as f64;
+    }
+    if best_inline
+        .as_ref()
+        .map_or(true, |(s, _)| inline_score > *s)
+    {
+        *best_inline = Some((inline_score, completion));
     }
 }
 
@@ -5309,5 +5595,140 @@ mod tests {
         // Excessive right-associative exponent chain is stopped by depth guard
         let deep_power = format!("{}2", "2^".repeat(80));
         assert!(eval_math_expr(&deep_power).is_none());
+    }
+
+    #[test]
+    fn test_omnibox_bookmark_root_beats_deep_history_and_inline_completes() {
+        let engine = OmniboxEngine::default();
+        let now = 1_760_000_000;
+        let ctx = OmniboxQueryContext {
+            bookmarks: vec![OmniboxBookmarkCandidate {
+                id: "bm-hf".into(),
+                title: "Hugging Face".into(),
+                url: "https://huggingface.co/".into(),
+                nickname: None,
+                tags: vec!["ai".into()],
+                visit_count: 0,
+                last_visited_unix: None, // freshly added bookmark (must NOT suffer 56-year penalty)
+            }],
+            history: vec![
+                OmniboxHistoryCandidate {
+                    url: "https://huggingface.co/thinkingmachines/Inkling-2-Mini/thinkingmachines/Inkling-2-Mini".into(),
+                    title: "thinkingmachines/Inkling-2-Mini · Hugging Face".into(),
+                    visit_count: 15,
+                    typed_count: 2,
+                    last_visit_unix: now - 30,
+                    favicon_url: None,
+                },
+                // Canonical duplicate of the bookmark (http + www + no trailing slash)
+                OmniboxHistoryCandidate {
+                    url: "http://www.huggingface.co".into(),
+                    title: "Hugging Face – The AI community".into(),
+                    visit_count: 4,
+                    typed_count: 1,
+                    last_visit_unix: now - 120,
+                    favicon_url: Some("https://huggingface.co/favicon.ico".into()),
+                },
+            ],
+            now_unix: now,
+            max_results: 10,
+            ..Default::default()
+        };
+
+        for q in ["hug", "huggingface"] {
+            let resp = engine.query(q, &ctx);
+            assert_eq!(
+                resp.inline_completion.as_deref(),
+                Some("huggingface.co"),
+                "inline_completion must propose root bookmark for query '{q}'"
+            );
+            let top = resp.items.first().expect("at least one suggestion");
+            assert_eq!(top.url.as_deref(), Some("https://huggingface.co/"));
+            assert!(top.is_bookmark);
+            assert_eq!(top.kind, OmniboxItemKind::Bookmark);
+            // Canonical duplicate from history must be merged, not emitted twice
+            let root_count = resp
+                .items
+                .iter()
+                .filter(|it| {
+                    it.url
+                        .as_deref()
+                        .map(canonical_dedup_key)
+                        .as_deref()
+                        == Some("https://huggingface.co/")
+                })
+                .count();
+            assert_eq!(root_count, 1, "canonical root URL must be deduplicated");
+        }
+
+        // Targeted subpath queries must still surface the deep URL first
+        let sub_resp = engine.query("inkling", &ctx);
+        assert_eq!(
+            sub_resp.items[0].url.as_deref(),
+            Some("https://huggingface.co/thinkingmachines/Inkling-2-Mini/thinkingmachines/Inkling-2-Mini")
+        );
+
+        let slash_resp = engine.query("huggingface.co/think", &ctx);
+        assert_eq!(
+            slash_resp.inline_completion.as_deref(),
+            Some("huggingface.co/thinkingmachines/Inkling-2-Mini/thinkingmachines/Inkling-2-Mini")
+        );
+    }
+
+    #[test]
+    fn test_omnibox_usage_reinforcement_and_empty_query_ranking() {
+        let engine = OmniboxEngine::default();
+        let now = 1_760_000_000;
+        let ctx = OmniboxQueryContext {
+            bookmarks: vec![OmniboxBookmarkCandidate {
+                id: "bm-root".into(),
+                title: "Hugging Face".into(),
+                url: "https://huggingface.co/".into(),
+                nickname: None,
+                tags: Vec::new(),
+                visit_count: 3,
+                last_visited_unix: Some(now - 600),
+            }],
+            history: vec![
+                OmniboxHistoryCandidate {
+                    url: "https://alpha-rare.dev/".into(),
+                    title: "Alpha Rare".into(),
+                    visit_count: 1,
+                    typed_count: 0,
+                    last_visit_unix: now - 300,
+                    favicon_url: None,
+                },
+                OmniboxHistoryCandidate {
+                    url: "https://alpha-daily.dev/".into(),
+                    title: "Alpha Daily".into(),
+                    visit_count: 12,
+                    typed_count: 5,
+                    last_visit_unix: now - 300,
+                    favicon_url: None,
+                },
+                OmniboxHistoryCandidate {
+                    url: "https://deep.example.com/a/b/c/d/e".into(),
+                    title: "Deep Page".into(),
+                    visit_count: 2,
+                    typed_count: 0,
+                    last_visit_unix: now - 200,
+                    favicon_url: None,
+                },
+            ],
+            now_unix: now,
+            max_results: 8,
+            ..Default::default()
+        };
+
+        let q_resp = engine.query("alpha", &ctx);
+        assert_eq!(q_resp.items[0].url.as_deref(), Some("https://alpha-daily.dev/"));
+        assert_eq!(q_resp.inline_completion.as_deref(), Some("alpha-daily.dev"));
+
+        // Empty query returns ranked recent & bookmarked links without errors or inline completion
+        let empty_resp = engine.query("", &ctx);
+        assert!(empty_resp.inline_completion.is_none());
+        assert!(!empty_resp.items.is_empty());
+        assert_eq!(empty_resp.items[0].url.as_deref(), Some("https://huggingface.co/"));
+        assert!(empty_resp.items[0].is_bookmark);
     }
 }

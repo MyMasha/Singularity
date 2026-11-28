@@ -228,10 +228,77 @@ impl SingularityBrowserShell {
         if let Ok(raw_flags) = std::fs::read_to_string(root_dir.join("flags.toml")) {
             let _ = flags.import_toml(&raw_flags);
         }
-        let history_store =
+        let mut history_store =
             HistoryStore::load_from_dir(&root_dir).unwrap_or_else(|_| HistoryStore::new(100_000));
-        let bookmarks_store =
+        let mut bookmarks_store =
             BookmarksStore::load_from_dir(&root_dir).unwrap_or_else(|_| BookmarksStore::new());
+
+        // Reconcile existing roaming profile bookmarks & history into the structured v3 stores
+        // so Omnibox ranking and NTP recent links see 100% of user data immediately after upgrade.
+        let now_ts = crate::roaming_store::unix_now();
+        let mut bookmarks_backfilled = false;
+        for bm in &roaming.profile.bookmarks {
+            let trimmed_url = bm.url.trim();
+            if trimmed_url.is_empty() || bookmarks_store.has_canonical_url(trimmed_url) {
+                continue;
+            }
+            let title = if bm.title.trim().is_empty() {
+                trimmed_url.to_string()
+            } else {
+                bm.title.trim().to_string()
+            };
+            if bookmarks_store
+                .add_node(
+                    crate::bookmarks_store::NewBookmarkNode {
+                        parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR.to_string(),
+                        position: None,
+                        kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                        title,
+                        url: Some(trimmed_url.to_string()),
+                        nickname: None,
+                        description: None,
+                        tags: Vec::new(),
+                        icon_only: false,
+                        custom_icon: None,
+                    },
+                    now_ts,
+                )
+                .is_ok()
+            {
+                bookmarks_backfilled = true;
+            }
+        }
+        if bookmarks_backfilled {
+            let _ = bookmarks_store.save_to_dir(&root_dir);
+        }
+
+        if history_store.url_count() == 0 && !roaming.profile.history.is_empty() {
+            let mut history_backfilled = false;
+            for item in roaming.profile.history.iter().rev() {
+                let ts = if item.visited_unix == 0 {
+                    now_ts
+                } else {
+                    item.visited_unix
+                };
+                if history_store
+                    .record_visit(
+                        &item.url,
+                        &item.title,
+                        crate::history_store::VisitTransitionType::Link,
+                        None,
+                        None,
+                        None,
+                        ts,
+                    )
+                    .is_some()
+                {
+                    history_backfilled = true;
+                }
+            }
+            if history_backfilled {
+                let _ = history_store.save_to_dir(&root_dir);
+            }
+        }
         let collections = CollectionsStore::load_from_path(&root_dir.join("collections.json"))
             .unwrap_or_else(|_| CollectionsStore::new());
         let notes = NotesStore::load_from_path(&root_dir.join("notes.json"))

@@ -1,5 +1,11 @@
-//! Declarative & procedural-style macro (`define_settings!`) for registering typed,
-//! bounded, hot-reloadable Singularity browser settings and Chromium FFI flag bindings.
+//! Declarative & procedural-style macros (`define_settings!`, `define_parameter_matrix!`)
+//! for registering typed, bounded, hot-reloadable Singularity browser settings and Chromium
+//! FFI flag bindings.
+//!
+//! Note: The built-in 2,500+ setting catalog in `crate::catalog` stores its descriptors as
+//! zero-allocation `const` static tables in `.rodata` (hydrated via
+//! `crate::schema::hydrate_static_catalog`) to avoid massive per-entry MIR/LLVM codegen,
+//! while these macros remain exported with unchanged syntax for downstream callers.
 
 /// Defines a batch of strongly-typed Singularity configuration entries and pushes them
 /// into a target `Vec<SettingEntry>` with automatic sequential ID assignment.
@@ -37,7 +43,7 @@ macro_rules! define_settings {
                     current_value: default_val.clone(),
                     default_value: default_val,
                     constraint: $constraint,
-                    chromium_switch: ($switch).map(|s: &str| s.to_string()),
+                    chromium_switch: ($switch).map(str::to_string),
                     hot_reloadable: $hot,
                 });
             }
