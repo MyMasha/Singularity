@@ -1,6 +1,7 @@
 //! Core schema definitions for the Singularity 2,000+ Settings Registry.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 
 /// The 9 mandatory power-user configuration categories in `singularity://settings` & `singularity://flags`.
@@ -74,6 +75,21 @@ impl SettingCategory {
             Self::MediaAudioVideo => "media",
             Self::ThemesCursorsUiUx => "ui",
             Self::ExtensionsPwaEcosystem => "extensions",
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::SecurityHardening => 0,
+            Self::PrivacyAntiFingerprinting => 1,
+            Self::NetworkDnsHttp3 => 2,
+            Self::MullvadWireGuard => 3,
+            Self::RenderingGpuPerformance => 4,
+            Self::PasswordManagerCrypto => 5,
+            Self::MediaAudioVideo => 6,
+            Self::ThemesCursorsUiUx => 7,
+            Self::ExtensionsPwaEcosystem => 8,
         }
     }
 }
@@ -214,14 +230,32 @@ const SPACE_ALLOWED_CHROMIUM_SWITCHES: &[&str] = &[
     "singularity-global-csp",
 ];
 
+#[inline]
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let xb = suffix.as_bytes();
+    sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+}
+
+#[inline]
 fn contains_control_or_nul(s: &str) -> bool {
-    s.bytes().any(|b| b == 0) || s.chars().any(|c| c.is_control())
+    // Note: `'\0'.is_control()` is `true`, so a single pass detects both NUL and all control chars.
+    s.chars().any(char::is_control)
 }
 
 fn is_valid_hex_color(c: &str) -> bool {
     c.starts_with('#')
         && (c.len() == 7 || c.len() == 9)
-        && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+        && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_valid_chromium_switch_name(switch: &str) -> bool {
@@ -229,8 +263,8 @@ fn is_valid_chromium_switch_name(switch: &str) -> bool {
         && !switch.starts_with('-')
         && !switch.contains("--")
         && switch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_safe_cli_value(switch: &str, value: &str) -> bool {
@@ -243,14 +277,16 @@ fn is_safe_cli_value(switch: &str, value: &str) -> bool {
     if value.starts_with('-')
         || value.contains("--")
         || value
-            .chars()
-            .any(|c| matches!(c, '"' | '`' | '\\' | '|' | '&' | '$'))
+            .bytes()
+            .any(|b| matches!(b, b'"' | b'`' | b'\\' | b'|' | b'&' | b'$'))
     {
         return false;
     }
 
-    let sw_lower = switch.to_ascii_lowercase();
-    if SPACE_ALLOWED_CHROMIUM_SWITCHES.contains(&sw_lower.as_str()) {
+    if SPACE_ALLOWED_CHROMIUM_SWITCHES
+        .iter()
+        .any(|allowed| switch.eq_ignore_ascii_case(allowed))
+    {
         if value != value.trim() {
             return false;
         }
@@ -272,21 +308,65 @@ fn is_path_sensitive_key(key_lower: &str) -> bool {
     key_lower.contains("path")
         || key_lower.contains("dir")
         || key_lower.contains("file")
+        || key_lower.contains("folder")
         || key_lower.contains("cursor")
         || key_lower.contains("theme")
         || key_lower.contains("vault")
 }
 
-fn has_path_traversal(value: &str) -> bool {
-    if value.contains("..") || value.starts_with("\\\\") {
+fn is_single_component_path_key(key_lower: &str) -> bool {
+    key_lower.ends_with(".default_folder") || key_lower.ends_with(".filename_template")
+}
+
+fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let starts_with_file_scheme =
+        value.len() >= 5 && value.as_bytes()[..5].eq_ignore_ascii_case(b"file:");
+    if value.contains("..")
+        || value.starts_with("\\\\")
+        || value.starts_with("//")
+        || starts_with_file_scheme
+    {
         return true;
     }
-    let lower = value.to_ascii_lowercase();
-    lower.contains("%2e%2e")
-        || lower.contains("%2e.")
-        || lower.contains(".%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
+    if value.as_bytes().contains(&b'%') {
+        let lower = ascii_lower_cow(value);
+        if lower.contains("%2e%2e")
+            || lower.contains("%2e.")
+            || lower.contains(".%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
+            return true;
+        }
+    }
+
+    if is_single_component_path_key(key_lower) {
+        return value.contains('/') || value.contains('\\') || value.contains(':');
+    }
+
+    if let Some(rest) = value.strip_prefix("builtin://") {
+        let allow_builtin = key_lower.contains("cursor") || key_lower.contains("theme");
+        return !allow_builtin || rest.is_empty() || rest.contains('\\') || rest.starts_with('/');
+    }
+
+    // Refuse raw absolute POSIX/Windows paths, drive-relative paths (`C:...`), and `~otheruser/`
+    if value.starts_with('/') || value.starts_with('\\') {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if let Some(after_tilde) = value.strip_prefix('~') {
+        if !after_tilde.is_empty() && !after_tilde.starts_with('/') && !after_tilde.starts_with('\\')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_endpoint_like_key(key_lower: &str, constraint: &ValueConstraint) -> bool {
@@ -302,53 +382,176 @@ fn is_endpoint_like_key(key_lower: &str, constraint: &ValueConstraint) -> bool {
         || key_lower.contains("dns")
 }
 
-fn is_valid_host_port(host_port: &str) -> bool {
+fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_link_local = a == 169 && b == 254;
+            let is_private =
+                a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            if a == 0
+                || v4.is_unspecified()
+                || is_link_local
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
+                return true;
+            }
+            if !allow_private_proxy && (v4.is_loopback() || is_private || is_cgnat) {
+                return true;
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            if v6.is_unspecified() || is_link_local || v6.is_multicast() {
+                return true;
+            }
+            if !allow_private_proxy && (v6.is_loopback() || is_ula) {
+                return true;
+            }
+            // Check IPv4-mapped (::ffff:a.b.c.d) and deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1)
+            if seg[0..5] == [0, 0, 0, 0, 0]
+                && (seg[5] == 0xffff || (seg[5] == 0 && (seg[6] != 0 || seg[7] > 1)))
+            {
+                let mapped = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_forbidden_ip(std::net::IpAddr::V4(mapped), allow_private_proxy);
+            }
+            false
+        }
+    }
+}
+
+fn is_ambiguous_numeric_host(host: &str) -> bool {
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if host.starts_with("0x") || host.starts_with("0X") {
+        return true;
+    }
+    let mut label_count = 0usize;
+    let mut all_non_empty_digits = true;
+    let mut all_non_empty_hex_or_x = true;
+    let mut any_leading_zero_or_hex = false;
+    for l in host.split('.') {
+        label_count += 1;
+        if l.is_empty() {
+            all_non_empty_digits = false;
+            all_non_empty_hex_or_x = false;
+            continue;
+        }
+        if all_non_empty_digits && !l.bytes().all(|b| b.is_ascii_digit()) {
+            all_non_empty_digits = false;
+        }
+        if all_non_empty_hex_or_x
+            && !l
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'x' || b == b'X')
+        {
+            all_non_empty_hex_or_x = false;
+        }
+        if !any_leading_zero_or_hex
+            && ((l.len() > 1 && l.starts_with('0'))
+                || l.starts_with("0x")
+                || l.starts_with("0X"))
+        {
+            any_leading_zero_or_hex = true;
+        }
+    }
+    // Shorthand IPv4 literals (e.g., `127.1`, `169.254.43518`) have < 4 all-numeric labels.
+    if label_count <= 3 && all_non_empty_digits {
+        return true;
+    }
+    if label_count <= 4 && all_non_empty_hex_or_x && any_leading_zero_or_hex {
+        return true;
+    }
+    false
+}
+
+fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool {
     if host_port.is_empty() {
         return false;
     }
-    if let Some(rest) = host_port.strip_prefix('[') {
+    let (host, port_opt) = if let Some(rest) = host_port.strip_prefix('[') {
         let Some((ipv6, after_bracket)) = rest.split_once(']') else {
             return false;
         };
-        if ipv6.is_empty()
-            || !ipv6.contains(':')
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        let Ok(addr) = ipv6.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        if is_forbidden_ip(std::net::IpAddr::V6(addr), is_proxy) {
+            return false;
+        }
+        let port = if after_bracket.is_empty() {
+            None
+        } else {
+            let Some(p) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            Some(p)
+        };
+        (ipv6, port)
+    } else {
+        match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        }
+    };
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || !port_str.parse::<u16>().is_ok_and(|p| p > 0)
         {
             return false;
         }
-        if after_bracket.is_empty() {
-            return true;
-        }
-        let Some(port_str) = after_bracket.strip_prefix(':') else {
-            return false;
-        };
-        return port_str.parse::<u16>().is_ok_and(|p| p > 0);
     }
 
-    let (host, port_opt) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    {
-        return false;
-    }
-    if let Some(port_str) = port_opt {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if !host_port.starts_with('[') {
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
             return false;
         }
-        return port_str.parse::<u16>().is_ok_and(|p| p > 0);
+        if is_ambiguous_numeric_host(host) {
+            return false;
+        }
+        if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+            if is_forbidden_ip(std::net::IpAddr::V4(v4), is_proxy) {
+                return false;
+            }
+        } else if !is_proxy
+            && (host.eq_ignore_ascii_case("localhost")
+                || ends_with_ignore_ascii_case(host, ".localhost")
+                || host.eq_ignore_ascii_case("metadata.google.internal"))
+        {
+            return false;
+        }
+        if key_lower == "mullvad.api.endpoint_url"
+            && !host.eq_ignore_ascii_case("api.mullvad.net")
+            && !ends_with_ignore_ascii_case(host, ".mullvad.net")
+        {
+            return false;
+        }
+    } else if key_lower == "mullvad.api.endpoint_url" {
+        return false;
     }
+
     true
 }
 
@@ -360,8 +563,8 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
         || value.chars().any(char::is_whitespace)
         || value.contains("--")
         || value
-            .chars()
-            .any(|c| matches!(c, '"' | '\'' | '`' | '<' | '>' | ';' | '|' | '\\'))
+            .bytes()
+            .any(|b| matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>' | b';' | b'|' | b'\\'))
     {
         return false;
     }
@@ -369,16 +572,18 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
     let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
     let is_proxy = key_lower.contains("proxy");
     let allowed_schemes: &[&str] = if is_proxy {
         &["socks5h", "socks5", "https"]
     } else if key_lower.contains("dns") {
         &["https", "quic", "tls", "h3"]
     } else {
-        &["https", "quic", "tls"]
+        &["https"]
     };
-    if !allowed_schemes.contains(&scheme_lower.as_str()) {
+    if !allowed_schemes
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
         return false;
     }
 
@@ -400,7 +605,7 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
         authority
     };
 
-    is_valid_host_port(host_port)
+    is_valid_host_port(host_port, key_lower, is_proxy)
 }
 
 impl ValueConstraint {
@@ -462,18 +667,14 @@ impl SettingEntry {
         }
 
         if let SettingValue::Text(s) = val {
-            if contains_control_or_nul(s) || s.len() > MAX_SETTING_TEXT_LEN {
-                return false;
-            }
-
             if let Some(ref switch) = self.chromium_switch {
                 if !is_valid_chromium_switch_name(switch) || !is_safe_cli_value(switch, s) {
                     return false;
                 }
             }
 
-            let key_lower = self.key.to_ascii_lowercase();
-            if is_path_sensitive_key(&key_lower) && has_path_traversal(s) {
+            let key_lower = ascii_lower_cow(&self.key);
+            if is_path_sensitive_key(&key_lower) && has_unsafe_path(&key_lower, s) {
                 return false;
             }
 
@@ -489,11 +690,11 @@ impl SettingEntry {
     }
 
     fn switch_expects_bytes_from_mib(&self, switch: &str) -> bool {
-        let key_lower = self.key.to_ascii_lowercase();
-        let sw_lower = switch.to_ascii_lowercase();
+        let sw_lower = ascii_lower_cow(switch);
         if sw_lower == "disk-cache-size" || sw_lower == "media-cache-size" {
             return true;
         }
+        let key_lower = ascii_lower_cow(&self.key);
         let key_is_mib = key_lower.ends_with("_mb")
             || key_lower.ends_with("_mib")
             || key_lower.contains("_mb_")
@@ -628,17 +829,18 @@ impl StaticValueConstraint {
     }
 }
 
-/// Static compile-time descriptor for a single catalog setting entry.
+/// Compact static compile-time descriptor for a single catalog setting entry stored in `.rodata`.
+/// Positional fields: `(key, title, description, default_value, constraint, chromium_switch, hot_reloadable)`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StaticSettingSpec {
-    pub(crate) key: &'static str,
-    pub(crate) title: &'static str,
-    pub(crate) description: &'static str,
-    pub(crate) default_value: StaticSettingValue,
-    pub(crate) constraint: StaticValueConstraint,
-    pub(crate) chromium_switch: Option<&'static str>,
-    pub(crate) hot_reloadable: bool,
-}
+pub(crate) struct StaticSettingSpec(
+    pub(crate) &'static str,
+    pub(crate) &'static str,
+    pub(crate) &'static str,
+    pub(crate) StaticSettingValue,
+    pub(crate) StaticValueConstraint,
+    pub(crate) Option<&'static str>,
+    pub(crate) bool,
+);
 
 /// Static compile-time batch of settings sharing a category and target subsystem.
 #[derive(Debug, Clone, Copy)]
@@ -707,22 +909,21 @@ fn concat_with_item(prefix: &str, item: &str, suffix: &str) -> String {
 }
 
 fn hydrate_static_batch(entries: &mut Vec<SettingEntry>, batch: &StaticSettingBatch) {
-    entries.reserve(batch.entries.len());
     for spec in batch.entries {
         let id = entries.len() + 1;
-        let default_value = spec.default_value.to_setting_value();
+        let default_value = spec.3.to_setting_value();
         entries.push(SettingEntry {
             id,
-            key: spec.key.to_string(),
+            key: spec.0.to_string(),
             category: batch.category,
             subsystem: batch.subsystem,
-            title: spec.title.to_string(),
-            description: spec.description.to_string(),
+            title: spec.1.to_string(),
+            description: spec.2.to_string(),
             current_value: default_value.clone(),
             default_value,
-            constraint: spec.constraint.to_value_constraint(),
-            chromium_switch: spec.chromium_switch.map(str::to_string),
-            hot_reloadable: spec.hot_reloadable,
+            constraint: spec.4.to_value_constraint(),
+            chromium_switch: spec.5.map(str::to_string),
+            hot_reloadable: spec.6,
         });
     }
 }
@@ -780,13 +981,11 @@ fn push_matrix_row(
 fn hydrate_static_matrix(entries: &mut Vec<SettingEntry>, spec: &StaticMatrixSpec) {
     match spec.items {
         StaticMatrixItems::Single(items) => {
-            entries.reserve(items.len() * spec.axes.len());
             for (idx, &item) in items.iter().enumerate() {
                 push_matrix_row(entries, spec, idx, item, None);
             }
         }
         StaticMatrixItems::Paired(items) => {
-            entries.reserve(items.len() * spec.axes.len());
             for (idx, &(item, secondary)) in items.iter().enumerate() {
                 push_matrix_row(entries, spec, idx, item, Some(secondary));
             }
@@ -794,16 +993,33 @@ fn hydrate_static_matrix(entries: &mut Vec<SettingEntry>, spec: &StaticMatrixSpe
     }
 }
 
-/// Hydrates an ordered slice of static catalog sections into a live `Vec<SettingEntry>`.
-pub(crate) fn hydrate_static_catalog(
-    sections: &[StaticCatalogSection],
-    initial_capacity: usize,
-) -> Vec<SettingEntry> {
-    let mut entries = Vec::with_capacity(initial_capacity);
-    for section in sections {
-        match section {
-            StaticCatalogSection::Batch(batch) => hydrate_static_batch(&mut entries, batch),
-            StaticCatalogSection::Matrix(matrix) => hydrate_static_matrix(&mut entries, matrix),
+fn section_entry_count(section: &StaticCatalogSection) -> usize {
+    match section {
+        StaticCatalogSection::Batch(batch) => batch.entries.len(),
+        StaticCatalogSection::Matrix(matrix) => {
+            let item_count = match matrix.items {
+                StaticMatrixItems::Single(items) => items.len(),
+                StaticMatrixItems::Paired(items) => items.len(),
+            };
+            item_count * matrix.axes.len()
+        }
+    }
+}
+
+/// Hydrates ordered slices of static catalog sections into a single exact-capacity `Vec<SettingEntry>`.
+pub(crate) fn hydrate_static_catalog(groups: &[&[StaticCatalogSection]]) -> Vec<SettingEntry> {
+    let total_entries: usize = groups
+        .iter()
+        .flat_map(|sections| sections.iter())
+        .map(section_entry_count)
+        .sum();
+    let mut entries = Vec::with_capacity(total_entries);
+    for &sections in groups {
+        for section in sections {
+            match section {
+                StaticCatalogSection::Batch(batch) => hydrate_static_batch(&mut entries, batch),
+                StaticCatalogSection::Matrix(matrix) => hydrate_static_matrix(&mut entries, matrix),
+            }
         }
     }
     entries
@@ -912,6 +1128,107 @@ mod tests {
         assert!(!dns.validate_value(&SettingValue::Text("https://api.mullvad.net@evil.example/dns".into())));
         assert!(!dns.validate_value(&SettingValue::Text("https://base.dns.mullvad.net/dns-query --no-sandbox".into())));
         assert!(!dns.validate_value(&SettingValue::Text(String::new())));
+    }
+
+    #[test]
+    fn test_path_traversal_hardening_folder_unc_absolute_and_templates() {
+        let folder = sample_entry(
+            "notes.storage.default_folder",
+            SettingValue::Text("Inbox".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(folder.validate_value(&SettingValue::Text("WorkNotes".into())));
+        assert!(!folder.validate_value(&SettingValue::Text("../../../../etc/cron.d".into())));
+        assert!(!folder.validate_value(&SettingValue::Text("sub/folder".into())));
+        assert!(!folder.validate_value(&SettingValue::Text("sub\\folder".into())));
+        assert!(!folder.validate_value(&SettingValue::Text("C:evil".into())));
+
+        let tmpl = sample_entry(
+            "capture.storage.filename_template",
+            SettingValue::Text("singularity_{date}_{time}_{host}".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(tmpl.validate_value(&SettingValue::Text("shot_{date}".into())));
+        assert!(!tmpl.validate_value(&SettingValue::Text("sub/shot_{date}".into())));
+        assert!(!tmpl.validate_value(&SettingValue::Text("sub\\shot_{date}".into())));
+
+        let scripts_dir = sample_entry(
+            "userscripts.storage.scripts_dir",
+            SettingValue::Text("~/.config/singularity/userscripts".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(scripts_dir.validate_value(&SettingValue::Text("~/.config/singularity/userscripts".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("//attacker/share/scripts".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("//?/C:/Windows/System32".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("/etc/shadow".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("C:\\Windows\\System32".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("file:///etc/passwd".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("~root/.ssh".into())));
+        assert!(!scripts_dir.validate_value(&SettingValue::Text("builtin://scripts/evil".into())));
+
+        let cursor = sample_entry(
+            "ui.cursor.active_pack_path",
+            SettingValue::Text("builtin://cursors/singularity-event-horizon-svg".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(cursor.validate_value(&SettingValue::Text("builtin://cursors/event_horizon/arrow.svg".into())));
+        assert!(!cursor.validate_value(&SettingValue::Text("builtin:///etc/passwd".into())));
+    }
+
+    #[test]
+    fn test_ssrf_and_endpoint_redirect_protection() {
+        let translate_ep = sample_entry(
+            "translate.engine.custom_endpoint_url",
+            SettingValue::Text(String::new()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(translate_ep.validate_value(&SettingValue::Text("https://translate.example.org/v2".into())));
+        // Non-HTTPS schemes must be rejected on REST endpoints
+        assert!(!translate_ep.validate_value(&SettingValue::Text("quic://translate.example.org".into())));
+        assert!(!translate_ep.validate_value(&SettingValue::Text("tls://translate.example.org:443".into())));
+        // SSRF targets: loopback, cloud metadata, RFC1918, IPv6, IPv4-mapped, non-canonical numeric IPs
+        for ssrf_url in [
+            "https://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0.0.0.0/",
+            "https://[::1]/admin",
+            "https://[::ffff:127.0.0.1]/admin",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.5/internal",
+            "https://192.168.1.1/router",
+            "https://100.64.0.1/cgnat",
+            "https://localhost/api",
+            "https://sub.localhost/api",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://2130706433/",
+            "https://0177.0.0.1/",
+            "https://0x7f000001/",
+            "https://127.1/",
+        ] {
+            assert!(
+                !translate_ep.validate_value(&SettingValue::Text(ssrf_url.into())),
+                "Expected SSRF URL to be rejected: {}",
+                ssrf_url
+            );
+        }
+
+        // Mullvad API endpoint must remain pinned to api.mullvad.net / *.mullvad.net
+        let mullvad_ep = sample_entry(
+            "mullvad.api.endpoint_url",
+            SettingValue::Text("https://api.mullvad.net/app/v1".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(mullvad_ep.validate_value(&SettingValue::Text("https://api.mullvad.net/app/v1".into())));
+        assert!(mullvad_ep.validate_value(&SettingValue::Text("https://eu.api.mullvad.net/app/v1".into())));
+        assert!(!mullvad_ep.validate_value(&SettingValue::Text("https://evil.example/app/v1".into())));
+        assert!(!mullvad_ep.validate_value(&SettingValue::Text("https://notmullvad.net/app/v1".into())));
+        assert!(!mullvad_ep.validate_value(&SettingValue::Text("https://[2606:4700::1]/app/v1".into())));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! - 60 FPS double-buffered SDF + ClearType GDI UI on main thread; 100% of disk, Registry, and COM
 //!   `.lnk` shortcut work runs asynchronously on a background worker thread via `PostMessageW`.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -890,8 +890,15 @@ impl<R: Seek> Seek for BoundedSectionReader<R> {
             ));
         }
         let clamped = (new_pos as u64).min(self.len);
-        self.inner.seek(SeekFrom::Start(self.start + clamped))?;
-        self.pos = clamped;
+        if clamped != self.pos {
+            let delta = (clamped as i128) - (self.pos as i128);
+            if let Ok(delta_i64) = i64::try_from(delta) {
+                self.inner.seek(SeekFrom::Current(delta_i64))?;
+            } else {
+                self.inner.seek(SeekFrom::Start(self.start + clamped))?;
+            }
+            self.pos = clamped;
+        }
         Ok(self.pos)
     }
 }
@@ -1133,7 +1140,7 @@ fn open_verified_sfx_zip<R: Read + Seek>(
         .seek(SeekFrom::Start(zip_start))
         .map_err(|e| format!("Failed seeking to SFX ZIP overlay: {e}"))?;
     let mut hasher = crypto_verify::Sha256::new();
-    let mut buf = vec![0u8; 131_072];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut remaining = zip_len;
     while remaining > 0 {
         let to_read = remaining.min(buf.len() as u64) as usize;
@@ -1161,13 +1168,14 @@ fn open_verified_sfx_zip<R: Read + Seek>(
     Ok(Some((archive, zip_len)))
 }
 
-fn open_self_sfx_zip() -> Result<Option<(zip::ZipArchive<BoundedSectionReader<std::fs::File>>, u64)>, String>
-{
+fn open_self_sfx_zip(
+) -> Result<Option<(zip::ZipArchive<BoundedSectionReader<BufReader<std::fs::File>>>, u64)>, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed locating current installer executable: {e}"))?;
     let file = std::fs::File::open(&exe_path)
         .map_err(|e| format!("Failed opening installer executable '{}': {e}", exe_path.display()))?;
-    open_verified_sfx_zip(file, embedded_release_pubkey_hex())
+    let buffered = BufReader::with_capacity(256 * 1024, file);
+    open_verified_sfx_zip(buffered, embedded_release_pubkey_hex())
 }
 
 fn detect_payload_size_bytes() -> u64 {
@@ -1178,20 +1186,6 @@ fn detect_payload_size_bytes() -> u64 {
         }
         EMBEDDED_SINGULARITY_EXE.len() as u64
     })
-}
-
-#[cfg(target_os = "windows")]
-fn detect_installed_uncompressed_kb() -> u32 {
-    if let Ok(Some((mut archive, _))) = open_self_sfx_zip() {
-        let mut total: u64 = 0;
-        for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i) {
-                total = total.saturating_add(entry.size());
-            }
-        }
-        return ((total / 1024).max(1024)) as u32;
-    }
-    ((EMBEDDED_SINGULARITY_EXE.len() / 1024).max(1024)) as u32
 }
 
 /// Refuses to follow symbolic links or Windows NTFS reparse points / junctions at `path`.
@@ -1222,30 +1216,123 @@ fn reject_symlink_or_reparse(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Ensures `base_dir` exists and is a real directory (not a symlink or reparse point).
-fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
-    reject_symlink_or_reparse(base_dir)?;
-    if let Ok(meta) = std::fs::symlink_metadata(base_dir) {
-        if !meta.is_dir() {
-            return Err(format!(
-                "Target path '{}' exists and is not a directory.",
-                base_dir.display()
-            ));
-        }
-        return Ok(());
-    }
-    std::fs::create_dir_all(base_dir)
-        .map_err(|e| format!("Failed to create directory '{}': {e}", base_dir.display()))?;
-    reject_symlink_or_reparse(base_dir)?;
-    let meta = std::fs::symlink_metadata(base_dir)
-        .map_err(|e| format!("Failed verifying directory '{}': {e}", base_dir.display()))?;
-    if !meta.is_dir() {
+/// Resolves the nearest existing ancestor of `target_dir` via `canonicalize` and re-attaches
+/// any not-yet-created trailing components, rejecting any symlink/NTFS reparse point on
+/// every existing prefix and rejecting parent-directory traversal (`..`).
+fn resolve_canonical_with_existing_ancestor(target_dir: &Path) -> Result<PathBuf, String> {
+    if target_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(format!(
-            "Target path '{}' is not a directory.",
-            base_dir.display()
+            "Refusing parent traversal component in '{}'.",
+            target_dir.display()
         ));
     }
+    let mut existing = target_dir.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while matches!(
+        std::fs::symlink_metadata(&existing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    // Verify every existing prefix against symlinks / NTFS junctions
+    let mut walk = PathBuf::new();
+    for comp in existing.components() {
+        walk.push(comp.as_os_str());
+        if matches!(comp, Component::Normal(_)) {
+            reject_symlink_or_reparse(&walk)?;
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).map_err(|e| {
+        format!(
+            "Failed canonicalizing existing ancestor '{}': {e}",
+            existing.display()
+        )
+    })?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+/// Ensures `base_dir` exists and is a real directory by walking and creating missing segments
+/// one by one without ever traversing a symlink or NTFS junction ancestor.
+fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in base_dir.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "Refusing parent traversal component in '{}'.",
+                    base_dir.display()
+                ));
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                reject_symlink_or_reparse(&cur)?;
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "Target path '{}' exists and is not a directory.",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&cur).map_err(|e| {
+                            format!("Failed to create directory '{}': {e}", cur.display())
+                        })?;
+                        reject_symlink_or_reparse(&cur)?;
+                    }
+                    Err(e) => {
+                        return Err(format!("Failed inspecting '{}': {e}", cur.display()));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// Sets Unix directory permissions via `fchmod` on an opened directory descriptor only after
+/// verifying `(dev, ino)` matches `lstat`, preventing symlink TOCTOU `chmod` races.
+#[cfg(unix)]
+fn set_dir_mode_no_symlink(dir: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let lmeta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed inspecting directory '{}': {e}", dir.display()))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(format!(
+            "Refusing to chmod symlink or non-directory '{}'.",
+            dir.display()
+        ));
+    }
+    let dir_file = std::fs::File::open(dir)
+        .map_err(|e| format!("Failed opening directory '{}': {e}", dir.display()))?;
+    let fmeta = dir_file
+        .metadata()
+        .map_err(|e| format!("Failed fstat on directory '{}': {e}", dir.display()))?;
+    if !fmeta.is_dir() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+        return Err(format!(
+            "Directory '{}' changed identity during open; refusing chmod.",
+            dir.display()
+        ));
+    }
+    dir_file
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("Failed setting permissions on '{}': {e}", dir.display()))
 }
 
 /// Walks every component of `rel_dir` under `target_dir`, creating missing directories while
@@ -1365,12 +1452,42 @@ where
     Ok(())
 }
 
+const MAX_ZIP_ENTRIES: usize = 2_048;
+const MAX_ZIP_SINGLE_ENTRY_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
 fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
     archive: &mut zip::ZipArchive<R>,
     target_dir: &Path,
     progress: &Arc<Mutex<SharedProgress>>,
     notify: &F,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    extract_zip_archive_to_dir_with_limits(
+        archive,
+        target_dir,
+        progress,
+        notify,
+        MAX_ZIP_ENTRIES,
+        MAX_ZIP_SINGLE_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
+    archive: &mut zip::ZipArchive<R>,
+    target_dir: &Path,
+    progress: &Arc<Mutex<SharedProgress>>,
+    notify: &F,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<u64, String> {
+    if archive.len() > max_entries {
+        return Err(format!(
+            "Refusing SFX ZIP archive with {} entries (exceeds limit of {max_entries}).",
+            archive.len()
+        ));
+    }
     ensure_real_root_dir(target_dir)?;
     set_step(
         progress,
@@ -1378,15 +1495,34 @@ fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
         "Extracting Singularity + Pure Chromium runtime...",
         notify,
     );
-    let mut total_uncompressed: u64 = 0;
+    let mut declared_total: u64 = 0;
     for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed inspecting bundle entry #{i}: {e}"))?;
+        let sz = entry.size();
+        if sz > max_entry_bytes {
+            return Err(format!(
+                "Refusing SFX bundle entry '{}' with declared size {} bytes (exceeds limit of {max_entry_bytes} bytes).",
+                entry.name(),
+                sz
+            ));
+        }
+        declared_total = declared_total.checked_add(sz).ok_or_else(|| {
+            "SFX bundle declared uncompressed size overflowed u64.".to_string()
+        })?;
+        if declared_total > max_total_bytes {
+            return Err(format!(
+                "Refusing SFX bundle with total declared size {} bytes (exceeds limit of {max_total_bytes} bytes).",
+                declared_total
+            ));
         }
     }
-    let total_uncompressed = total_uncompressed.max(1);
+    let total_uncompressed = declared_total.max(1);
     let mut written_total: u64 = 0;
-    let mut buf = vec![0u8; 131_072];
+    let mut last_reported_pct: f32 = 24.0;
+    const IO_BUF_CAP: usize = 256 * 1024;
+    let mut buf = vec![0u8; IO_BUF_CAP];
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -1402,8 +1538,12 @@ fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
                 entry.name()
             ));
         }
+        // Fail closed on any path traversal or non-enclosed ZIP entry
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
+            return Err(format!(
+                "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+                entry.name()
+            ));
         };
         if entry.is_dir() {
             ensure_subpath_dirs_no_symlink(target_dir, &rel_path)?;
@@ -1423,24 +1563,67 @@ fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
 
         let display_name = file_name.to_str().unwrap_or("runtime");
         let step_lbl = format!("Extracting Pure Chromium ({display_name})...");
+        #[cfg(unix)]
+        let set_exec_mode =
+            file_name == "singularity" || entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
         write_file_safely_no_symlink(&parent_dir, &out_path, |out_file| {
+            let mut entry_written: u64 = 0;
+            let mut buffered: usize = 0;
             loop {
-                let n = Read::read(&mut entry, &mut buf)
+                let n = Read::read(&mut entry, &mut buf[buffered..])
                     .map_err(|e| format!("Decompression error on '{display_name}': {e}"))?;
                 if n == 0 {
                     break;
                 }
+                entry_written = entry_written.checked_add(n as u64).ok_or_else(|| {
+                    format!("Decompressed size overflow on '{display_name}'.")
+                })?;
+                if entry_written > max_entry_bytes {
+                    return Err(format!(
+                        "Refusing ZIP entry '{display_name}' exceeding maximum decompressed size of {max_entry_bytes} bytes."
+                    ));
+                }
+                written_total = written_total.checked_add(n as u64).ok_or_else(|| {
+                    "Total decompressed SFX bundle size overflowed u64.".to_string()
+                })?;
+                if written_total > max_total_bytes {
+                    return Err(format!(
+                        "Refusing SFX bundle exceeding total decompressed quota of {max_total_bytes} bytes."
+                    ));
+                }
+                buffered += n;
+                if buffered >= IO_BUF_CAP {
+                    out_file
+                        .write_all(&buf[..buffered])
+                        .map_err(|e| format!("Disk write error on '{display_name}': {e}"))?;
+                    buffered = 0;
+                    let pct =
+                        24.0 + (written_total as f32 / total_uncompressed as f32).min(1.0) * 48.0;
+                    if (pct - last_reported_pct) >= 0.25 {
+                        last_reported_pct = pct;
+                        set_step(progress, pct, &step_lbl, notify);
+                    }
+                }
+            }
+            if buffered > 0 {
                 out_file
-                    .write_all(&buf[..n])
+                    .write_all(&buf[..buffered])
                     .map_err(|e| format!("Disk write error on '{display_name}': {e}"))?;
-                written_total = written_total.saturating_add(n as u64);
-                let pct = 24.0 + (written_total as f32 / total_uncompressed as f32).min(1.0) * 48.0;
-                set_step(progress, pct, &step_lbl, notify);
+            }
+            let pct = 24.0 + (written_total as f32 / total_uncompressed as f32).min(1.0) * 48.0;
+            last_reported_pct = pct;
+            set_step(progress, pct, &step_lbl, notify);
+            #[cfg(unix)]
+            if set_exec_mode {
+                use std::os::unix::fs::PermissionsExt;
+                out_file
+                    .set_permissions(std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Failed setting permissions on '{display_name}': {e}"))?;
             }
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(written_total)
 }
 
 fn parse_custom_dir_arg(args: &[String]) -> Option<String> {
@@ -1636,7 +1819,10 @@ fn set_step<F: Fn()>(
         let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
         g.phase = InstallPhase::Running;
         g.target_pct = pct;
-        g.step_label = label.to_string();
+        if g.step_label != label {
+            g.step_label.clear();
+            g.step_label.push_str(label);
+        }
     }
     notify();
 }
@@ -1833,9 +2019,7 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
     }
 
     let mut candidates = vec![lexical];
-    if let Ok(canon) = std::fs::canonicalize(target_dir) {
-        candidates.push(canon);
-    }
+    candidates.push(resolve_canonical_with_existing_ancestor(target_dir)?);
 
     #[cfg(target_os = "windows")]
     {
@@ -2021,12 +2205,13 @@ fn perform_installation<F: Fn()>(
     let _ = std::fs::remove_file(&legacy_wv2);
 
     // Extract verified Pure Chromium CEF ZIP bundle (SGX1 SFX overlay preferred) or Unix single binary
-    if let Some((mut archive, _)) = sfx_opt {
-        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    let installed_bytes: u64 = if let Some((mut archive, _)) = sfx_opt {
+        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?
     } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
             .map_err(|e| format!("Corrupted embedded Chromium bundle: {e}"))?;
-        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?;
+        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?
     } else {
         if cfg!(target_os = "windows") {
             return Err(
@@ -2038,36 +2223,39 @@ fn perform_installation<F: Fn()>(
         set_step(progress, 24.0, &extract_label, &notify);
         reject_symlink_or_reparse(&exe_path)?;
         let total = EMBEDDED_SINGULARITY_EXE.len().max(1);
-        let chunk_size = 131_072; // 128 KB
+        let chunk_size = 256 * 1024; // 256 KB
         let mut written = 0usize;
         write_file_safely_no_symlink(&target_dir, &exe_path, |file| {
-            for chunk in EMBEDDED_SINGULARITY_EXE.chunks(chunk_size) {
-                file.write_all(chunk)
-                    .map_err(|e| format!("Disk write error: {e}"))?;
-                written += chunk.len();
-                let pct = 24.0 + (written as f32 / total as f32) * 48.0;
-                set_step(progress, pct, &extract_label, &notify);
+            {
+                let mut writer = BufWriter::with_capacity(256 * 1024, &mut *file);
+                for chunk in EMBEDDED_SINGULARITY_EXE.chunks(chunk_size) {
+                    writer
+                        .write_all(chunk)
+                        .map_err(|e| format!("Disk write error: {e}"))?;
+                    written += chunk.len();
+                    let pct = 24.0 + (written as f32 / total as f32) * 48.0;
+                    set_step(progress, pct, &extract_label, &notify);
+                }
+                writer
+                    .flush()
+                    .map_err(|e| format!("Disk flush error: {e}"))?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Failed setting executable permissions: {e}"))?;
             }
             Ok(())
         })?;
-    }
+        EMBEDDED_SINGULARITY_EXE.len() as u64
+    };
 
     reject_symlink_or_reparse(&ico_path)?;
     write_file_safely_no_symlink(&target_dir, &ico_path, |f| {
         f.write_all(EMBEDDED_SINGULARITY_ICO)
             .map_err(|e| format!("Failed writing singularity.ico: {e}"))
     })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        reject_symlink_or_reparse(&exe_path)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&exe_path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&exe_path, perms);
-        }
-    }
 
     if opts.init_roaming_vault {
         set_step(
@@ -2081,9 +2269,8 @@ fn perform_installation<F: Fn()>(
         let _cef_dir = ensure_subpath_dirs_no_symlink(&roaming, Path::new("cef-profile"))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&roaming, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&_cef_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = set_dir_mode_no_symlink(&roaming, 0o700);
+            let _ = set_dir_mode_no_symlink(&_cef_dir, 0o700);
         }
         let readme_sec = roaming.join("SECURITY-README.txt");
         reject_symlink_or_reparse(&readme_sec)?;
@@ -2112,7 +2299,8 @@ fn perform_installation<F: Fn()>(
                 "Registering in Windows Installed Apps...",
                 &notify,
             );
-            win32_ops::register_uninstall_registry(&target_dir, &exe_path, &ico_path);
+            let est_kb = ((installed_bytes / 1024).max(1024)).min(u32::MAX as u64) as u32;
+            win32_ops::register_uninstall_registry(&target_dir, &exe_path, &ico_path, est_kb);
         }
 
         if opts.desktop_shortcut || opts.start_menu_shortcut {
@@ -2152,7 +2340,7 @@ fn perform_installation<F: Fn()>(
 
 #[cfg(target_os = "windows")]
 mod win32_ops {
-    use super::{detect_installed_uncompressed_kb, APP_VERSION};
+    use super::APP_VERSION;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -2172,13 +2360,15 @@ mod win32_ops {
         REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE,
+        CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP,
+        DETACHED_PROCESS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW,
-        ShellLink, KF_FLAG_DEFAULT,
+        FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
+        KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -2323,7 +2513,12 @@ mod win32_ops {
     }
 
     /// Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Singularity` via `advapi32.dll`.
-    pub fn register_uninstall_registry(install_dir: &Path, exe_path: &Path, ico_path: &Path) {
+    pub fn register_uninstall_registry(
+        install_dir: &Path,
+        exe_path: &Path,
+        ico_path: &Path,
+        est_kb: u32,
+    ) {
         unsafe {
             let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Singularity");
             let mut hkey = HKEY::default();
@@ -2358,7 +2553,6 @@ mod win32_ops {
             let uninst_cmd = format!("\"{}\" --uninstall", exe_path.display());
             let quiet_uninst_cmd = format!("\"{}\" --uninstall --silent", exe_path.display());
             let icon_loc = format!("{},0", ico_path.display());
-            let est_kb = detect_installed_uncompressed_kb();
 
             set_sz("DisplayName", "Singularity");
             set_sz("DisplayVersion", APP_VERSION);
@@ -2445,18 +2639,51 @@ mod win32_ops {
     }
 
     pub fn launch_exe_detached(exe_path: &Path, work_dir: &Path) {
+        if super::reject_symlink_or_reparse(exe_path).is_err()
+            || super::reject_symlink_or_reparse(work_dir).is_err()
+        {
+            return;
+        }
+        if !std::fs::symlink_metadata(exe_path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let app = path_to_wide(exe_path);
+        let dir = path_to_wide(work_dir);
+        // Pass explicit quoted argv[0] in a mutable UTF-16 buffer alongside lpApplicationName
+        let mut cmd_line = Vec::with_capacity(app.len() + 2);
+        cmd_line.push(b'"' as u16);
+        if app.len() > 1 {
+            cmd_line.extend_from_slice(&app[..app.len() - 1]);
+        }
+        cmd_line.push(b'"' as u16);
+        cmd_line.push(0);
+
+        let si = STARTUPINFOW {
+            cb: core::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_SHOWNORMAL.0 as u16,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+
         unsafe {
-            let op = to_wide("open");
-            let file = path_to_wide(exe_path);
-            let dir = path_to_wide(work_dir);
-            let _ = ShellExecuteW(
+            if CreateProcessW(
+                PCWSTR(app.as_ptr()),
+                Some(PWSTR(cmd_line.as_mut_ptr())),
                 None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR::null(),
+                None,
+                false,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE,
+                None,
                 PCWSTR(dir.as_ptr()),
-                SW_SHOWNORMAL,
-            );
+                &si,
+                &mut pi,
+            )
+            .is_ok()
+            {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
         }
     }
 }
@@ -4326,6 +4553,19 @@ mod tests {
             zw.write_all(b"MZ-libcef-test").expect("write dll");
             zw.start_file("locales/fr.pak", opts).expect("start locale");
             zw.write_all(b"PAK-fr").expect("write locale");
+            zw.finish().expect("finish zip");
+        }
+        zip_buf.into_inner()
+    }
+
+    fn make_synthetic_zip_with_traversal() -> Vec<u8> {
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("singularity.exe", opts).expect("start exe");
+            zw.write_all(b"MZ-singularity-test").expect("write exe");
             zw.start_file("../escape.txt", opts).expect("start evil");
             zw.write_all(b"evil").expect("write evil");
             zw.finish().expect("finish zip");
@@ -4455,11 +4695,107 @@ mod tests {
             std::fs::read(out_dir.join("locales").join("fr.pak")).expect("read fr.pak"),
             b"PAK-fr"
         );
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        // Archive containing a path traversal entry (`../escape.txt`) MUST fail closed
+        let evil_zip = make_synthetic_zip_with_traversal();
+        let mut evil_archive =
+            zip::ZipArchive::new(std::io::Cursor::new(&evil_zip)).expect("open evil zip");
+        let evil_out_dir = std::env::temp_dir().join(format!(
+            "singularity_sfx_traversal_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&evil_out_dir);
+        std::fs::create_dir_all(&evil_out_dir).expect("mkdir evil_out_dir");
+        let traversal_res =
+            extract_zip_archive_to_dir(&mut evil_archive, &evil_out_dir, &prog, &|| {});
         assert!(
-            !out_dir.parent().unwrap().join("escape.txt").exists(),
+            traversal_res.is_err(),
+            "zip-slip traversal entry MUST fail closed with an error"
+        );
+        assert!(
+            !evil_out_dir.parent().unwrap().join("escape.txt").exists(),
             "zip-slip entry must never escape target_dir"
         );
+        let _ = std::fs::remove_dir_all(&evil_out_dir);
+    }
+
+    #[test]
+    fn test_extract_zip_enforces_entry_count_and_decompression_quotas() {
+        let zip_bytes = make_synthetic_zip();
+        let prog = Arc::new(Mutex::new(SharedProgress {
+            phase: InstallPhase::Idle,
+            target_pct: 0.0,
+            step_label: String::new(),
+            installed_exe: String::new(),
+            error_msg: String::new(),
+        }));
+        let out_dir = std::env::temp_dir().join(format!(
+            "singularity_zip_quota_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).expect("mkdir quota dir");
+
+        // Entry-count quota exceeded (synthetic zip has 3 entries, limit = 2)
+        let mut archive1 = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+        let res1 = extract_zip_archive_to_dir_with_limits(
+            &mut archive1,
+            &out_dir,
+            &prog,
+            &|| {},
+            2,
+            1024 * 1024,
+            1024 * 1024,
+        );
+        assert!(res1.is_err(), "archive exceeding entry count must be rejected");
+
+        // Total uncompressed quota exceeded (synthetic zip has >30 bytes, limit = 16)
+        let mut archive2 = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+        let res2 = extract_zip_archive_to_dir_with_limits(
+            &mut archive2,
+            &out_dir,
+            &prog,
+            &|| {},
+            64,
+            1024 * 1024,
+            16,
+        );
+        assert!(res2.is_err(), "archive exceeding total byte quota must be rejected");
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ancestor_symlink_rejected_for_nonexistent_install_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "singularity_ancestor_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_outside = base.join("real_outside");
+        std::fs::create_dir_all(&real_outside).expect("mkdir real_outside");
+        let link_ancestor = base.join("link_ancestor");
+        symlink(&real_outside, &link_ancestor).expect("create ancestor symlink");
+
+        let nested_nonexistent = link_ancestor.join("Singularity");
+        assert!(
+            resolve_canonical_with_existing_ancestor(&nested_nonexistent).is_err(),
+            "resolve_canonical_with_existing_ancestor must reject symlinked ancestor"
+        );
+        assert!(
+            ensure_real_root_dir(&nested_nonexistent).is_err(),
+            "ensure_real_root_dir must reject symlinked ancestor"
+        );
+        assert!(
+            !real_outside.join("Singularity").exists(),
+            "must never create directory through symlinked ancestor"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -41,13 +41,93 @@ fi
 CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}"
 SINGULARITY_CACHE_DIR="${CACHE_ROOT}/singularity"
 UPDATES_BASE="${SINGULARITY_CACHE_DIR}/updates"
+
+# Validate CACHE_ROOT (including XDG_CACHE_HOME): must be absolute, free of traversal segments,
+# not under /tmp, /var/tmp, or /dev/shm (lexically or canonically), and free of untrusted
+# symlink ancestors before creating WORK_DIR.
+python3 - "${CACHE_ROOT}" "${SINGULARITY_CACHE_DIR}" "${UPDATES_BASE}" <<'PY'
+import os, stat, sys
+from pathlib import Path
+
+cache_root, sing_dir, updates_base = sys.argv[1:4]
+forbidden_roots = ("/tmp", "/var/tmp", "/dev/shm")
+
+def is_under_forbidden(p_str: str) -> bool:
+    norm = os.path.normpath(p_str)
+    for root in forbidden_roots:
+        if norm == root or norm.startswith(root + "/"):
+            return True
+    return False
+
+if not cache_root.startswith("/") or "\x00" in cache_root or "\n" in cache_root or "\r" in cache_root:
+    print(f"[ERROR] Invalid XDG_CACHE_HOME/cache path (must be absolute): {cache_root}", file=sys.stderr)
+    sys.exit(1)
+
+raw_parts = cache_root.split("/")
+if ".." in raw_parts:
+    print(f"[ERROR] Refusing parent directory traversal in cache path: {cache_root}", file=sys.stderr)
+    sys.exit(1)
+
+norm_cache = os.path.normpath(cache_root)
+if norm_cache == "/" or is_under_forbidden(norm_cache):
+    print(f"[ERROR] Refusing insecure/shared cache path (e.g. /tmp): {cache_root}", file=sys.stderr)
+    sys.exit(1)
+
+def check_no_untrusted_symlinks(target_str: str, allow_root_os_alias: bool) -> None:
+    p = Path(os.path.normpath(target_str))
+    cur = Path("/")
+    parts = [part for part in p.parts if part != "/"]
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            lst = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(lst.st_mode):
+            is_final = idx == len(parts) - 1
+            # On atomic Linux distros (e.g. Bazzite/Silverblue), top-level /home may be a
+            # root-owned OS symlink to /var/home. Never allow symlinks at CACHE_ROOT itself
+            # or any user-owned / non-top-level ancestor.
+            if allow_root_os_alias and not is_final and idx == 0 and lst.st_uid == 0:
+                try:
+                    resolved = os.path.realpath(cur)
+                    target_st = os.stat(resolved)
+                    if target_st.st_uid == 0 and stat.S_ISDIR(target_st.st_mode) and not is_under_forbidden(resolved):
+                        continue
+                except OSError:
+                    pass
+            print(f"[ERROR] Refusing symbolic link in private update path: {cur}", file=sys.stderr)
+            sys.exit(1)
+        if not stat.S_ISDIR(lst.st_mode):
+            print(f"[ERROR] Expected directory in private update path, found non-directory: {cur}", file=sys.stderr)
+            sys.exit(1)
+
+# Reject any untrusted symlink ancestor on CACHE_ROOT, SINGULARITY_CACHE_DIR, and UPDATES_BASE
+check_no_untrusted_symlinks(cache_root, allow_root_os_alias=True)
+check_no_untrusted_symlinks(sing_dir, allow_root_os_alias=True)
+check_no_untrusted_symlinks(updates_base, allow_root_os_alias=True)
+
+# Also ensure canonical resolution of the nearest existing ancestor never lands in /tmp, /var/tmp, /dev/shm
+existing = Path(norm_cache)
+tail = []
+while not existing.exists() and existing != Path("/"):
+    tail.append(existing.name)
+    existing = existing.parent
+resolved_base = Path(os.path.realpath(existing))
+for seg in reversed(tail):
+    resolved_base = resolved_base / seg
+if str(resolved_base) == "/" or is_under_forbidden(str(resolved_base)):
+    print(f"[ERROR] Refusing cache path resolving to insecure/shared directory: {resolved_base}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+mkdir -p -- "${UPDATES_BASE}"
 for d in "${CACHE_ROOT}" "${SINGULARITY_CACHE_DIR}" "${UPDATES_BASE}"; do
-  if [ -L "${d}" ]; then
-    echo "[ERROR] Refusing symbolic link in private update path: ${d}" >&2
+  if [ -L "${d}" ] || [ ! -d "${d}" ]; then
+    echo "[ERROR] Refusing symbolic link or non-directory in private update path: ${d}" >&2
     exit 1
   fi
 done
-mkdir -p -- "${UPDATES_BASE}"
 chmod 700 -- "${SINGULARITY_CACHE_DIR}" "${UPDATES_BASE}"
 WORK_DIR="$(mktemp -d "${UPDATES_BASE}/update.XXXXXXXXXX")"
 chmod 700 -- "${WORK_DIR}"
@@ -466,18 +546,23 @@ PY
   fi
 fi
 
-IFS=$'\t' read -r BIN_URL SUMS_URL SIG_URL <<EOF
-$(printf '%s' "$REL_JSON" | python3 -c '
+ASSET_LINES="$(printf '%s' "$REL_JSON" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
 assets = {a["name"]: a.get("browser_download_url", "") for a in d.get("assets", [])}
-print("\t".join([
-    assets.get("singularity-linux-x86_64", ""),
-    assets.get("SHA256SUMS.txt", ""),
-    assets.get("SHA256SUMS.txt.sig", ""),
-]))
-')
-EOF
+for name in ("singularity-linux-x86_64", "SHA256SUMS.txt", "SHA256SUMS.txt.sig"):
+    val = assets.get(name, "")
+    if not isinstance(val, str) or "\n" in val or "\r" in val:
+        sys.exit(1)
+    print(val)
+print("END")
+')"
+{
+  IFS= read -r BIN_URL
+  IFS= read -r SUMS_URL
+  IFS= read -r SIG_URL
+  IFS= read -r _ASSET_END
+} <<< "${ASSET_LINES}"
 
 if [ -z "$BIN_URL" ] || [ -z "$SUMS_URL" ]; then
   echo "[ERROR] Required release assets (singularity-linux-x86_64 and SHA256SUMS.txt) are missing on release $TAG." >&2
@@ -584,9 +669,21 @@ with open(sums_path, "r", encoding="utf-8", errors="replace") as f:
                 sys.exit(1)
             found = (raw_val, parsed)
 
-cutoff_v = parse_strict("3.0.3")
+min_floor_v = parse_strict("3.0.4")
+if signed_mode and found is None:
+    print(
+        f"[ERROR] Signed SHA256SUMS.txt is missing mandatory '# Singularity-Release:' version header for release {tag_raw} (possible rollback attack). Update aborted.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 if found is not None:
     signed_raw, signed_v = found
+    if signed_mode and cmp_semver(signed_v, min_floor_v) < 0:
+        print(
+            f"[ERROR] Refusing rollback to legacy signed release '{signed_raw}' older than minimum floor 3.0.4. Update aborted.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if cmp_semver(signed_v, tag_v) != 0 or signed_v[4] != tag_v[4]:
         print(
             f"[ERROR] Signed SHA256SUMS.txt release version '{signed_raw}' does not match advertised GitHub release tag '{tag_raw}' (possible rollback attack). Update aborted.",
@@ -604,12 +701,6 @@ if found is not None:
                 )
                 sys.exit(1)
     print(f"      Signed release version verified: {signed_raw}")
-elif signed_mode and cmp_semver(tag_v, cutoff_v) > 0:
-    print(
-        f"[ERROR] Signed SHA256SUMS.txt is missing mandatory '# Singularity-Release:' version header for release {tag_raw} (possible rollback attack). Update aborted.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
 PY
 then
   exit 1

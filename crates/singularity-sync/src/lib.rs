@@ -31,14 +31,29 @@ pub use transport::{
     ENCRYPTED_DELTA_EXTENSION, LAN_FRAME_MAGIC, MAX_ENVELOPE_WIRE_BYTES, SEALED_ENVELOPE_VERSION,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chacha20poly1305::{
+    aead::{AeadInPlace, KeyInit},
+    Key, XChaCha20Poly1305, XNonce,
+};
+use transport::{collection_replay_stream_str, decode_24_b64, decode_b64_zeroizing};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Current format version for persisted `SingularitySyncEngine` security state snapshots.
+pub const PERSISTED_SYNC_STATE_VERSION: u8 = 1;
+const STATE_SNAPSHOT_HKDF_DOMAIN: &[u8] = b"singularity-sync/v1/local-state-snapshot";
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -77,6 +92,68 @@ pub struct FolderSyncReport {
     pub tabs_received: usize,
 }
 
+/// Serializable local security state for `SingularitySyncEngine` preserving device identity,
+/// Ed25519 signing key seed, `DeviceRegistry` (including revocations), `ReplayGuard` watermarks,
+/// and monotonic `send_seq_by_stream` counters across restarts.
+///
+/// Redacts the Ed25519 signing key seed in `Debug` output and zeroizes it from RAM on `Drop`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PersistedSyncState {
+    pub version: u8,
+    pub chain_id: String,
+    pub local_device_id: String,
+    pub local_device_name: String,
+    pub local_signing_key_seed_hex: String,
+    pub collection_prefs: SyncCollectionPrefs,
+    pub transport_config: SyncTransportConfig,
+    pub device_registry: DeviceRegistry,
+    pub replay_guard: ReplayGuard,
+    pub send_seq_by_stream: BTreeMap<String, u64>,
+}
+
+impl fmt::Debug for PersistedSyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedSyncState")
+            .field("version", &self.version)
+            .field("chain_id", &self.chain_id)
+            .field("local_device_id", &self.local_device_id)
+            .field("local_device_name", &self.local_device_name)
+            .field("local_signing_key_seed_hex", &"[REDACTED]")
+            .field("collection_prefs", &self.collection_prefs)
+            .field("transport_config", &self.transport_config)
+            .field("device_registry", &self.device_registry)
+            .field("replay_guard", &self.replay_guard)
+            .field("send_seq_by_stream", &self.send_seq_by_stream)
+            .finish()
+    }
+}
+
+impl Drop for PersistedSyncState {
+    fn drop(&mut self) {
+        self.local_signing_key_seed_hex.zeroize();
+    }
+}
+
+/// XChaCha20-Poly1305 authenticated encrypted snapshot of [`PersistedSyncState`], keyed via a
+/// domain-separated HKDF subkey derived from `SyncMasterKeys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedSyncStateSnapshot {
+    pub version: u8,
+    pub chain_id: String,
+    pub xnonce_base64: String,
+    pub ciphertext_base64: String,
+}
+
+fn build_state_snapshot_aad(version: u8, chain_id: &str, xnonce: &[u8; 24]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64 + chain_id.len());
+    aad.extend_from_slice(b"SINGULARITY-SYNC-STATE-SNAPSHOT-V1");
+    aad.push(version);
+    aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(chain_id.as_bytes());
+    aad.extend_from_slice(xnonce);
+    aad
+}
+
 /// Unified Zero-Knowledge P2P / E2EE Synchronization Engine for Singularity Browser.
 pub struct SingularitySyncEngine {
     mnemonic: SyncMnemonic,
@@ -92,6 +169,7 @@ pub struct SingularitySyncEngine {
     send_seq_by_stream: BTreeMap<String, u64>,
     received_tabs: Vec<SendTabPayload>,
     mullvad_killswitch_active: bool,
+    state_snapshot_path: Option<PathBuf>,
 }
 
 impl SingularitySyncEngine {
@@ -192,7 +270,308 @@ impl SingularitySyncEngine {
             send_seq_by_stream: BTreeMap::new(),
             received_tabs: Vec::new(),
             mullvad_killswitch_active: false,
+            state_snapshot_path: None,
         }
+    }
+
+    /// Exports the local security state (`local_device_id`, Ed25519 signing key seed,
+    /// `device_registry`, `replay_guard`, and `send_seq_by_stream`) for persistence across restarts.
+    pub fn export_persisted_state(&self) -> PersistedSyncState {
+        let mut seed_bytes = self.local_signing_key.to_bytes();
+        let seed_hex = hex::encode(seed_bytes);
+        seed_bytes.zeroize();
+        PersistedSyncState {
+            version: PERSISTED_SYNC_STATE_VERSION,
+            chain_id: self.master_keys.chain_id.clone(),
+            local_device_id: self.local_device_id.clone(),
+            local_device_name: self.local_device_name.clone(),
+            local_signing_key_seed_hex: seed_hex,
+            collection_prefs: self.collection_prefs.clone(),
+            transport_config: self.transport_config.clone(),
+            device_registry: self.device_registry.clone(),
+            replay_guard: self.replay_guard.clone(),
+            send_seq_by_stream: self.send_seq_by_stream.clone(),
+        }
+    }
+
+    /// Restores a `SingularitySyncEngine` from a validated `SyncMnemonic` and [`PersistedSyncState`],
+    /// preserving the device's Ed25519 identity, revocation list, anti-replay watermarks, and
+    /// monotonic stream sequence counters.
+    pub fn restore_from_persisted_state(
+        mnemonic: SyncMnemonic,
+        state: &PersistedSyncState,
+    ) -> Result<Self, SyncError> {
+        Self::restore_from_persisted_state_owned(mnemonic, state.clone())
+    }
+
+    fn restore_from_persisted_state_owned(
+        mnemonic: SyncMnemonic,
+        mut state: PersistedSyncState,
+    ) -> Result<Self, SyncError> {
+        if state.version != PERSISTED_SYNC_STATE_VERSION {
+            return Err(SyncError::Transport(TransportError::UnsupportedVersion(
+                state.version,
+            )));
+        }
+        let master_keys = mnemonic.derive_master_keys();
+        if !bool::from(
+            state
+                .chain_id
+                .as_bytes()
+                .ct_eq(master_keys.chain_id.as_bytes()),
+        ) {
+            return Err(SyncError::Transport(TransportError::ChainIdMismatch));
+        }
+        if state.local_device_id.is_empty()
+            || state.local_device_id.len() > 128
+            || !state
+                .local_device_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(SyncError::Transport(TransportError::InvalidIdentifier(
+                state.local_device_id.clone(),
+            )));
+        }
+
+        let mut seed_arr = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(&state.local_signing_key_seed_hex, seed_arr.as_mut()).map_err(
+            |_| {
+                TransportError::InvalidSignature(
+                    "persisted Ed25519 signing seed must be 32 bytes".into(),
+                )
+            },
+        )?;
+        let local_signing_key = SigningKey::from_bytes(&*seed_arr);
+        let pubkey_hex = hex::encode(local_signing_key.verifying_key().as_bytes());
+
+        if let Some(existing) = state.device_registry.get(&state.local_device_id) {
+            if !bool::from(
+                existing
+                    .ed25519_pubkey_hex
+                    .as_bytes()
+                    .ct_eq(pubkey_hex.as_bytes()),
+            ) {
+                return Err(SyncError::Transport(TransportError::DeviceKeyMismatch(
+                    state.local_device_id.clone(),
+                )));
+            }
+        }
+
+        let mut documents = BTreeMap::new();
+        for kind in SyncCollectionKind::ALL {
+            documents.insert(kind, CrdtDocument::new(kind));
+        }
+
+        Ok(Self {
+            mnemonic,
+            master_keys,
+            local_device_id: std::mem::take(&mut state.local_device_id),
+            local_device_name: std::mem::take(&mut state.local_device_name),
+            local_signing_key,
+            collection_prefs: std::mem::replace(
+                &mut state.collection_prefs,
+                SyncCollectionPrefs::none_enabled(),
+            ),
+            transport_config: std::mem::take(&mut state.transport_config),
+            documents,
+            device_registry: std::mem::take(&mut state.device_registry),
+            replay_guard: std::mem::take(&mut state.replay_guard),
+            send_seq_by_stream: std::mem::take(&mut state.send_seq_by_stream),
+            received_tabs: Vec::new(),
+            mullvad_killswitch_active: false,
+            state_snapshot_path: None,
+        })
+    }
+
+    /// Seals the current local sync security state into an authenticated XChaCha20-Poly1305 snapshot.
+    pub fn seal_state_snapshot(&self) -> Result<SealedSyncStateSnapshot, SyncError> {
+        #[derive(Serialize)]
+        struct PersistedSyncStateRef<'a> {
+            version: u8,
+            chain_id: &'a str,
+            local_device_id: &'a str,
+            local_device_name: &'a str,
+            local_signing_key_seed_hex: &'a str,
+            collection_prefs: &'a SyncCollectionPrefs,
+            transport_config: &'a SyncTransportConfig,
+            device_registry: &'a DeviceRegistry,
+            replay_guard: &'a ReplayGuard,
+            send_seq_by_stream: &'a BTreeMap<String, u64>,
+        }
+
+        let seed_bytes = Zeroizing::new(self.local_signing_key.to_bytes());
+        let seed_hex = Zeroizing::new(hex::encode(&*seed_bytes));
+        drop(seed_bytes);
+
+        let state_ref = PersistedSyncStateRef {
+            version: PERSISTED_SYNC_STATE_VERSION,
+            chain_id: &self.master_keys.chain_id,
+            local_device_id: &self.local_device_id,
+            local_device_name: &self.local_device_name,
+            local_signing_key_seed_hex: &seed_hex,
+            collection_prefs: &self.collection_prefs,
+            transport_config: &self.transport_config,
+            device_registry: &self.device_registry,
+            replay_guard: &self.replay_guard,
+            send_seq_by_stream: &self.send_seq_by_stream,
+        };
+
+        let mut buf = Zeroizing::new(Vec::with_capacity(1024));
+        serde_json::to_writer(&mut *buf, &state_ref)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        drop(seed_hex);
+
+        let state_key = self
+            .master_keys
+            .derive_custom_subkey(STATE_SNAPSHOT_HKDF_DOMAIN);
+        let mut xnonce = [0u8; 24];
+        OsRng.fill_bytes(&mut xnonce);
+        let aad = build_state_snapshot_aad(
+            PERSISTED_SYNC_STATE_VERSION,
+            &self.master_keys.chain_id,
+            &xnonce,
+        );
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(state_key.as_bytes()));
+        cipher
+            .encrypt_in_place(XNonce::from_slice(&xnonce), &aad, &mut *buf)
+            .map_err(|_| TransportError::EncryptionFailed)?;
+
+        Ok(SealedSyncStateSnapshot {
+            version: PERSISTED_SYNC_STATE_VERSION,
+            chain_id: self.master_keys.chain_id.clone(),
+            xnonce_base64: BASE64.encode(xnonce),
+            ciphertext_base64: BASE64.encode(&*buf),
+        })
+    }
+
+    /// Verifies and decrypts a [`SealedSyncStateSnapshot`] and restores the `SingularitySyncEngine`.
+    pub fn restore_from_sealed_snapshot(
+        mnemonic: SyncMnemonic,
+        snapshot: &SealedSyncStateSnapshot,
+    ) -> Result<Self, SyncError> {
+        if snapshot.version != PERSISTED_SYNC_STATE_VERSION {
+            return Err(SyncError::Transport(TransportError::UnsupportedVersion(
+                snapshot.version,
+            )));
+        }
+        let master_keys = mnemonic.derive_master_keys();
+        if !bool::from(
+            snapshot
+                .chain_id
+                .as_bytes()
+                .ct_eq(master_keys.chain_id.as_bytes()),
+        ) {
+            return Err(SyncError::Transport(TransportError::ChainIdMismatch));
+        }
+        let xnonce = decode_24_b64(&snapshot.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&snapshot.ciphertext_base64)?;
+
+        let state_key = master_keys.derive_custom_subkey(STATE_SNAPSHOT_HKDF_DOMAIN);
+        let aad = build_state_snapshot_aad(snapshot.version, &snapshot.chain_id, &xnonce);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(state_key.as_bytes()));
+        cipher
+            .decrypt_in_place(XNonce::from_slice(&xnonce), &aad, &mut *buf)
+            .map_err(|_| TransportError::DecryptionFailed)?;
+        let state: PersistedSyncState = serde_json::from_slice(buf.as_slice())
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        Self::restore_from_persisted_state_owned(mnemonic, state)
+    }
+
+    /// Atomically persists an encrypted [`SealedSyncStateSnapshot`] to `path`
+    /// (write-to-temp + `sync_all()` + atomic rename).
+    pub fn save_state_snapshot_atomic(&self, path: &Path) -> Result<(), SyncError> {
+        let snapshot = self.seal_state_snapshot()?;
+        let serialized = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(TransportError::Io)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| TransportError::InvalidIdentifier("invalid snapshot filename".into()))?;
+        let mut rand_suffix = [0u8; 8];
+        OsRng.fill_bytes(&mut rand_suffix);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", hex::encode(rand_suffix)));
+
+        {
+            let mut file = File::create(&tmp_path).map_err(TransportError::Io)?;
+            file.write_all(&serialized).map_err(TransportError::Io)?;
+            file.sync_all().map_err(TransportError::Io)?;
+        }
+        fs::rename(&tmp_path, path).map_err(TransportError::Io)?;
+        Ok(())
+    }
+
+    /// Restores a `SingularitySyncEngine` from an encrypted state snapshot file on disk and binds
+    /// automatic atomic persistence to `path` for all subsequent security state transitions.
+    pub fn load_from_state_snapshot_file(
+        mnemonic: SyncMnemonic,
+        path: &Path,
+    ) -> Result<Self, SyncError> {
+        let meta = fs::symlink_metadata(path).map_err(TransportError::Io)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(SyncError::Transport(TransportError::InvalidIdentifier(
+                "state snapshot path must be a regular file".into(),
+            )));
+        }
+        let file = File::open(path).map_err(TransportError::Io)?;
+        let mut bytes =
+            Vec::with_capacity((meta.len() as usize).min(MAX_ENVELOPE_WIRE_BYTES));
+        file.take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(TransportError::Io)?;
+        if bytes.len() > MAX_ENVELOPE_WIRE_BYTES {
+            return Err(SyncError::Transport(TransportError::MalformedFrame(
+                "state snapshot exceeds maximum size".into(),
+            )));
+        }
+        let snapshot: SealedSyncStateSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        let mut engine = Self::restore_from_sealed_snapshot(mnemonic, &snapshot)?;
+        engine.state_snapshot_path = Some(path.to_path_buf());
+        Ok(engine)
+    }
+
+    /// Restores from `state_path` if it exists, or initializes a fresh engine from `mnemonic` and
+    /// immediately persists its initial encrypted state snapshot to `state_path`.
+    pub fn from_mnemonic_or_restore(
+        mnemonic: SyncMnemonic,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+        now_ms: u64,
+        state_path: &Path,
+    ) -> Result<Self, SyncError> {
+        if state_path.exists() {
+            Self::load_from_state_snapshot_file(mnemonic, state_path)
+        } else {
+            let mut engine = Self::from_mnemonic(mnemonic, device_name, platform, now_ms);
+            engine.set_state_snapshot_path(Some(state_path.to_path_buf()))?;
+            Ok(engine)
+        }
+    }
+
+    /// Configures automatic atomic persistence of `DeviceRegistry`, `ReplayGuard`, Ed25519 identity,
+    /// and `send_seq_by_stream` on every critical state transition. Immediately saves when `Some`.
+    pub fn set_state_snapshot_path(&mut self, path: Option<PathBuf>) -> Result<(), SyncError> {
+        self.state_snapshot_path = path;
+        self.persist_state_if_configured()
+    }
+
+    pub fn state_snapshot_path(&self) -> Option<&Path> {
+        self.state_snapshot_path.as_deref()
+    }
+
+    fn persist_state_if_configured(&self) -> Result<(), SyncError> {
+        if let Some(ref path) = self.state_snapshot_path {
+            self.save_state_snapshot_atomic(path)?;
+        }
+        Ok(())
     }
 
     pub fn chain_id(&self) -> &str {
@@ -249,11 +628,30 @@ impl SingularitySyncEngine {
 
     pub fn register_peer_device(&mut self, info: SyncDeviceInfo) {
         self.device_registry.register_device(info);
+        let _ = self.persist_state_if_configured();
     }
 
     /// Revokes a member device so any future envelopes signed by it are rejected immediately.
+    /// Automatically persists the updated encrypted state snapshot if configured.
     pub fn revoke_device(&mut self, device_id: &str, revoked_at_ms: u64) -> bool {
-        self.device_registry.revoke_device(device_id, revoked_at_ms)
+        let revoked = self.device_registry.revoke_device(device_id, revoked_at_ms);
+        if revoked {
+            let _ = self.persist_state_if_configured();
+        }
+        revoked
+    }
+
+    /// Revokes a member device and propagates any persistence I/O error if a state snapshot path is configured.
+    pub fn revoke_device_persisted(
+        &mut self,
+        device_id: &str,
+        revoked_at_ms: u64,
+    ) -> Result<bool, SyncError> {
+        let revoked = self.device_registry.revoke_device(device_id, revoked_at_ms);
+        if revoked {
+            self.persist_state_if_configured()?;
+        }
+        Ok(revoked)
     }
 
     /// Returns a read-only reference to the CRDT document for `collection`.
@@ -271,11 +669,10 @@ impl SingularitySyncEngine {
         value: serde_json::Value,
         now_ms: u64,
     ) -> CrdtOperation {
-        let dev_id = self.local_device_id.clone();
         self.documents
             .get_mut(&collection)
             .expect("All 10 documents initialized")
-            .upsert(&dev_id, item_id, value, now_ms)
+            .upsert(&self.local_device_id, item_id, value, now_ms)
     }
 
     /// Records a local CRDT delete (tombstone) for `collection`.
@@ -285,20 +682,20 @@ impl SingularitySyncEngine {
         item_id: impl Into<String>,
         now_ms: u64,
     ) -> CrdtOperation {
-        let dev_id = self.local_device_id.clone();
         self.documents
             .get_mut(&collection)
             .expect("All 10 documents initialized")
-            .delete(&dev_id, item_id, now_ms)
+            .delete(&self.local_device_id, item_id, now_ms)
     }
 
     fn next_send_seq(&mut self, stream: &str) -> u64 {
-        let entry = self
-            .send_seq_by_stream
-            .entry(stream.to_string())
-            .or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+        if let Some(entry) = self.send_seq_by_stream.get_mut(stream) {
+            *entry = entry.saturating_add(1);
+            *entry
+        } else {
+            self.send_seq_by_stream.insert(stream.to_string(), 1);
+            1
+        }
     }
 
     /// Seals the full CRDT delta for `collection` into an Ed25519-signed, XChaCha20-Poly1305 envelope.
@@ -309,11 +706,11 @@ impl SingularitySyncEngine {
         self.seal_collection_delta_since(collection, &VectorClock::new())
     }
 
-    /// Seals only operations newer than `peer_clock` for `collection`.
-    pub fn seal_collection_delta_since(
+    fn seal_collection_delta_since_inner(
         &mut self,
         collection: SyncCollectionKind,
         peer_clock: &VectorClock,
+        persist: bool,
     ) -> Result<SealedSyncEnvelope, SyncError> {
         if !self.collection_prefs.is_enabled(collection) {
             return Err(SyncError::CollectionDisabled(collection));
@@ -321,8 +718,8 @@ impl SingularitySyncEngine {
         let delta = self
             .document(collection)
             .export_delta_since(&self.local_device_id, peer_clock);
-        let stream = format!("crdt:{}", collection.as_str());
-        let seq = self.next_send_seq(&stream);
+        let stream = collection_replay_stream_str(collection);
+        let seq = self.next_send_seq(stream);
         let envelope = SealedSyncEnvelope::seal(
             &self.master_keys,
             &self.local_signing_key,
@@ -331,7 +728,19 @@ impl SingularitySyncEngine {
             seq,
             &SyncEnvelopePayload::CrdtDelta(delta),
         )?;
+        if persist {
+            self.persist_state_if_configured()?;
+        }
         Ok(envelope)
+    }
+
+    /// Seals only operations newer than `peer_clock` for `collection`.
+    pub fn seal_collection_delta_since(
+        &mut self,
+        collection: SyncCollectionKind,
+        peer_clock: &VectorClock,
+    ) -> Result<SealedSyncEnvelope, SyncError> {
+        self.seal_collection_delta_since_inner(collection, peer_clock, true)
     }
 
     /// Seals a `SendTabPayload` (instant tab & media timestamp handoff) into an E2EE envelope.
@@ -363,6 +772,7 @@ impl SingularitySyncEngine {
             seq,
             &SyncEnvelopePayload::SendTab(tab),
         )?;
+        self.persist_state_if_configured()?;
         Ok(envelope)
     }
 
@@ -372,6 +782,15 @@ impl SingularitySyncEngine {
         &mut self,
         envelope: &SealedSyncEnvelope,
         now_ms: u64,
+    ) -> Result<IngestOutcome, SyncError> {
+        self.ingest_envelope_inner(envelope, now_ms, true)
+    }
+
+    fn ingest_envelope_inner(
+        &mut self,
+        envelope: &SealedSyncEnvelope,
+        now_ms: u64,
+        persist: bool,
     ) -> Result<IngestOutcome, SyncError> {
         if envelope.device_id == self.local_device_id {
             return Ok(IngestOutcome::IgnoredSelfOrOtherTarget);
@@ -410,6 +829,11 @@ impl SingularitySyncEngine {
                 .touch_last_seen(&envelope.device_id, now_ms);
         }
 
+        // Persist updated ReplayGuard watermark and DeviceRegistry state atomically if configured.
+        if persist {
+            self.persist_state_if_configured()?;
+        }
+
         match payload {
             SyncEnvelopePayload::CrdtDelta(delta) => {
                 if delta.collection != envelope.collection
@@ -420,13 +844,14 @@ impl SingularitySyncEngine {
                 if !self.collection_prefs.is_enabled(delta.collection) {
                     return Ok(IngestOutcome::SkippedDisabledCollection(delta.collection));
                 }
+                let collection = delta.collection;
                 let doc = self
                     .documents
-                    .get_mut(&delta.collection)
+                    .get_mut(&collection)
                     .expect("All 10 collections initialized");
-                let newly_applied_ops = doc.merge_delta(&delta)?;
+                let newly_applied_ops = doc.merge_delta_owned(delta)?;
                 Ok(IngestOutcome::DeltaMerged {
-                    collection: delta.collection,
+                    collection,
                     newly_applied_ops,
                 })
             }
@@ -456,14 +881,36 @@ impl SingularitySyncEngine {
     pub fn push_to_encrypted_folder(&mut self, folder_dir: &Path) -> Result<usize, SyncError> {
         let backend = EncryptedFolderBackend::new(folder_dir);
         let enabled = self.collection_prefs.enabled_collections();
+        let empty_clock = VectorClock::new();
         let mut written = 0usize;
+        let mut state_dirty = false;
+        let mut loop_err: Option<SyncError> = None;
+
         for kind in enabled {
             if self.document(kind).total_tracked_items() == 0 {
                 continue;
             }
-            let env = self.seal_collection_delta(kind)?;
-            backend.write_envelope_atomic(&env)?;
-            written += 1;
+            match self.seal_collection_delta_since_inner(kind, &empty_clock, false) {
+                Ok(env) => {
+                    state_dirty = true;
+                    if let Err(e) = backend.write_envelope_atomic(&env) {
+                        loop_err = Some(e.into());
+                        break;
+                    }
+                    written += 1;
+                }
+                Err(e) => {
+                    loop_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if state_dirty {
+            self.persist_state_if_configured()?;
+        }
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         Ok(written)
     }
@@ -480,22 +927,27 @@ impl SingularitySyncEngine {
             envelopes_scanned: envelopes.len(),
             ..Default::default()
         };
+        let mut state_dirty = false;
+        let mut fatal_err: Option<SyncError> = None;
 
         for env in envelopes {
             if env.device_id == self.local_device_id {
                 report.envelopes_skipped_duplicate_or_self += 1;
                 continue;
             }
-            match self.ingest_envelope(&env, now_ms) {
+            match self.ingest_envelope_inner(&env, now_ms, false) {
                 Ok(IngestOutcome::DeltaMerged { .. }) => {
+                    state_dirty = true;
                     report.envelopes_applied += 1;
                 }
                 Ok(IngestOutcome::TabReceived(_)) => {
+                    state_dirty = true;
                     report.envelopes_applied += 1;
                     report.tabs_received += 1;
                 }
                 Ok(IngestOutcome::IgnoredSelfOrOtherTarget)
                 | Ok(IngestOutcome::SkippedDisabledCollection(_)) => {
+                    state_dirty = true;
                     report.envelopes_skipped_duplicate_or_self += 1;
                 }
                 Err(SyncError::Transport(TransportError::ReplayDetected { .. })) => {
@@ -519,8 +971,17 @@ impl SingularitySyncEngine {
                     // individually so one bad file cannot block valid peers in the folder.
                     report.envelopes_skipped_duplicate_or_self += 1;
                 }
-                Err(other) => return Err(other),
+                Err(other) => {
+                    fatal_err = Some(other);
+                    break;
+                }
             }
+        }
+        if state_dirty {
+            self.persist_state_if_configured()?;
+        }
+        if let Some(err) = fatal_err {
+            return Err(err);
         }
         Ok(report)
     }
@@ -1066,6 +1527,107 @@ mod tests {
             .document(SyncCollectionKind::Bookmarks)
             .get("bm-evil")
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_state_snapshot_preserves_revocations_replay_guard_and_device_identity() {
+        let dir = unique_temp_dir("state_snapshot");
+        let state_b_path = dir.join("dev_b_state.enc");
+        let state_a_path = dir.join("dev_a_state.enc");
+        let now_sec = 1_795_651_200u64;
+
+        let (mut dev_a, phrase_24, _) =
+            SingularitySyncEngine::create_new_chain("Desktop", "linux", now_sec);
+        dev_a
+            .set_state_snapshot_path(Some(state_a_path.clone()))
+            .unwrap();
+        let mnemonic = SyncMnemonic::from_24_words(&phrase_24).unwrap();
+        let mut dev_b = SingularitySyncEngine::from_mnemonic_or_restore(
+            mnemonic.clone(),
+            "Laptop",
+            "linux",
+            now_sec * 1000,
+            &state_b_path,
+        )
+        .unwrap();
+
+        let dev_a_id = dev_a.local_device_id().to_string();
+        let dev_a_pk = dev_a.local_device_pubkey_hex();
+        let dev_b_id = dev_b.local_device_id().to_string();
+
+        // Exchange envelope #1 so dev_b records replay watermark seq=1 and enrolls dev_a
+        dev_a.upsert_item(SyncCollectionKind::Settings, "k1", json!("v1"), 10_000);
+        let env1 = dev_a
+            .seal_collection_delta(SyncCollectionKind::Settings)
+            .unwrap();
+        assert_eq!(env1.seq, 1);
+        dev_b.ingest_envelope(&env1, 10_010).unwrap();
+
+        // Verify PersistedSyncState Debug redacts Ed25519 seed and snapshot on disk has no plaintext seed
+        let exported = dev_a.export_persisted_state();
+        let dbg_state = format!("{:?}", exported);
+        assert!(dbg_state.contains("[REDACTED]"));
+        assert!(!dbg_state.contains(&exported.local_signing_key_seed_hex));
+        let disk_raw = std::fs::read_to_string(&state_a_path).unwrap();
+        assert!(!disk_raw.contains(&exported.local_signing_key_seed_hex));
+
+        // Simulate restart of BOTH dev_a and dev_b from their encrypted snapshots
+        drop(dev_a);
+        drop(dev_b);
+        let mut dev_a_restarted =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_a_path)
+                .expect("restore dev_a");
+        let mut dev_b_restarted =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_b_path)
+                .expect("restore dev_b");
+
+        // Identity and monotonic sequence counter survived restart
+        assert_eq!(dev_a_restarted.local_device_id(), dev_a_id);
+        assert_eq!(dev_a_restarted.local_device_pubkey_hex(), dev_a_pk);
+        assert_eq!(dev_b_restarted.local_device_id(), dev_b_id);
+
+        // Replay of env1 MUST still be rejected after dev_b restart
+        assert!(matches!(
+            dev_b_restarted.ingest_envelope(&env1, 10_020),
+            Err(SyncError::Transport(TransportError::ReplayDetected { .. }))
+        ));
+
+        // Next envelope from dev_a_restarted uses monotonic seq=2 with the same Ed25519 key and succeeds
+        dev_a_restarted.upsert_item(SyncCollectionKind::Settings, "k2", json!("v2"), 10_030);
+        let env2 = dev_a_restarted
+            .seal_collection_delta(SyncCollectionKind::Settings)
+            .unwrap();
+        assert_eq!(env2.seq, 2);
+        dev_b_restarted.ingest_envelope(&env2, 10_040).unwrap();
+
+        // Revoke dev_a on dev_b, restart dev_b again, and confirm revocation persists across restart
+        assert!(dev_b_restarted
+            .revoke_device_persisted(&dev_a_id, 10_050)
+            .unwrap());
+        drop(dev_b_restarted);
+        let mut dev_b_after_revoke =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_b_path)
+                .expect("restore dev_b after revoke");
+        assert!(dev_b_after_revoke.device_registry().is_revoked(&dev_a_id));
+
+        dev_a_restarted.upsert_item(SyncCollectionKind::Settings, "k3", json!("v3"), 10_060);
+        let env3 = dev_a_restarted
+            .seal_collection_delta(SyncCollectionKind::Settings)
+            .unwrap();
+        assert!(matches!(
+            dev_b_after_revoke.ingest_envelope(&env3, 10_070),
+            Err(SyncError::Transport(TransportError::DeviceRevoked(_)))
+        ));
+
+        // Wrong mnemonic must fail decryption/chain verification
+        let wrong_mnemonic = SyncMnemonic::generate();
+        assert!(SingularitySyncEngine::load_from_state_snapshot_file(
+            wrong_mnemonic,
+            &state_b_path
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

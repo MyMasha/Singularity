@@ -2,6 +2,16 @@
 //! powering `singularity://settings`, `browser://flags`, and `browser://policy`.
 
 pub mod catalog;
+mod catalog_media;
+mod catalog_mullvad;
+mod catalog_network;
+mod catalog_privacy;
+mod catalog_rendering;
+mod catalog_roadmap_core;
+mod catalog_roadmap_ui;
+mod catalog_security;
+mod catalog_ui;
+mod catalog_vault;
 pub mod flags;
 pub mod macros;
 pub mod policy;
@@ -19,12 +29,12 @@ pub use search::{FuzzyMatch, VirtualizedViewport};
 
 use crate::catalog::build_full_settings_catalog;
 use crate::policy::{coerce_value_for_target, json_value_to_setting_value};
-use crate::search::{compute_virtualized_viewport, compute_virtualized_viewport_filtered};
-use crate::storage::{export_sqlite_transaction_sql, TomlSettingsSnapshot};
-use serde::{Deserialize, Serialize};
+use crate::search::{compute_virtualized_viewport_indexed, SearchIndex};
+use crate::storage::{export_sqlite_transaction_sql, export_toml_borrowed, TomlSettingsSnapshot};
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,18 +59,42 @@ pub enum RegistryError {
 
 pub type HotReloadCallback = Arc<dyn Fn(&HotReloadEvent) + Send + Sync>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct JsonSettingsSnapshot {
-    version: String,
+const MAX_IMPORT_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_security_critical_import_key(key: &str) -> bool {
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "security.",
+        "devtools.cdp.",
+        "mullvad.killswitch.",
+        "mullvad.api.",
+        "extensions.developer_mode.",
+        "network.proxy.",
+        "network.tls.",
+        "vault.crypto.",
+        "vault.storage.",
+        "userscripts.storage.",
+    ];
+    PROTECTED_PREFIXES.iter().any(|p| key.starts_with(p))
+        || matches!(
+            key,
+            "translate.engine.backend_mode" | "translate.engine.custom_endpoint_url"
+        )
+}
+
+#[derive(Serialize)]
+struct JsonSettingsSnapshotRef<'a> {
+    version: &'static str,
     modified_only: bool,
     count: usize,
-    overrides: BTreeMap<String, SettingValue>,
+    overrides: BTreeMap<&'a str, &'a SettingValue>,
 }
 
 /// High-performance, indexed configuration registry holding 2,500+ granular browser settings.
 pub struct SettingsRegistry {
     entries: Vec<SettingEntry>,
     key_to_index: HashMap<String, usize>,
+    category_counts: [usize; 9],
+    search_index: OnceLock<SearchIndex>,
     hot_reload_hooks: Vec<HotReloadCallback>,
     pending_restart_keys: BTreeSet<String>,
     mandatory_locked_keys: BTreeSet<String>,
@@ -78,12 +112,16 @@ impl SettingsRegistry {
     pub fn new() -> Self {
         let entries = build_full_settings_catalog();
         let mut key_to_index = HashMap::with_capacity(entries.len());
+        let mut category_counts = [0usize; 9];
         for (idx, entry) in entries.iter().enumerate() {
             key_to_index.insert(entry.key.clone(), idx);
+            category_counts[entry.category.index()] += 1;
         }
         Self {
             entries,
             key_to_index,
+            category_counts,
+            search_index: OnceLock::new(),
             hot_reload_hooks: Vec::new(),
             pending_restart_keys: BTreeSet::new(),
             mandatory_locked_keys: BTreeSet::new(),
@@ -111,16 +149,16 @@ impl SettingsRegistry {
         self.entries.get(idx)
     }
 
-    /// Returns the number of settings registered in a specific category.
+    /// Returns the number of settings registered in a specific category in O(1) time.
     pub fn count_by_category(&self, category: SettingCategory) -> usize {
-        self.entries.iter().filter(|e| e.category == category).count()
+        self.category_counts[category.index()]
     }
 
-    /// Returns a summary map of setting counts across all 9 mandatory categories.
+    /// Returns a summary map of setting counts across all 9 mandatory categories in O(1) time.
     pub fn category_counts(&self) -> Vec<(SettingCategory, usize)> {
         SettingCategory::ALL
             .iter()
-            .map(|&cat| (cat, self.count_by_category(cat)))
+            .map(|&cat| (cat, self.category_counts[cat.index()]))
             .collect()
     }
 
@@ -236,7 +274,7 @@ impl SettingsRegistry {
         self.mandatory_locked_keys.clear();
         let mut applied = 0usize;
 
-        for policy_entry in policy.list_policies() {
+        for policy_entry in policy.iter_policies() {
             let Some(&idx) = self.key_to_index.get(&policy_entry.key) else {
                 continue;
             };
@@ -263,14 +301,12 @@ impl SettingsRegistry {
                                 .get(&policy_entry.key)
                                 .is_some_and(|prev| *prev == setting.current_value)
                     };
-                    if can_apply_recommended
-                        && self
-                            .set_internal(&policy_entry.key, coerced.clone(), true)
-                            .is_ok()
-                    {
-                        self.recommended_applied_values
-                            .insert(policy_entry.key.clone(), coerced);
-                        applied += 1;
+                    if can_apply_recommended {
+                        if let Ok(evt) = self.set_internal(&policy_entry.key, coerced, true) {
+                            self.recommended_applied_values
+                                .insert(policy_entry.key.clone(), evt.new_value);
+                            applied += 1;
+                        }
                     }
                 }
             }
@@ -321,6 +357,7 @@ impl SettingsRegistry {
     /// back to their factory defaults and returns the count reset.
     pub fn reset_category(&mut self, category: SettingCategory) -> usize {
         let mut reset_count = 0usize;
+        let has_hooks = !self.hot_reload_hooks.is_empty();
         let mut hot_reload_events = Vec::new();
         for entry in &mut self.entries {
             if entry.category != category
@@ -334,15 +371,17 @@ impl SettingsRegistry {
             let new_value = entry.default_value.clone();
             let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
             if entry.hot_reloadable {
-                hot_reload_events.push(HotReloadEvent {
-                    key: entry.key.clone(),
-                    category: entry.category,
-                    subsystem: entry.subsystem,
-                    old_value,
-                    new_value,
-                    chromium_cli_arg: entry.to_chromium_cli_arg(),
-                    requires_restart: false,
-                });
+                if has_hooks {
+                    hot_reload_events.push(HotReloadEvent {
+                        key: entry.key.clone(),
+                        category: entry.category,
+                        subsystem: entry.subsystem,
+                        old_value,
+                        new_value,
+                        chromium_cli_arg: entry.to_chromium_cli_arg(),
+                        requires_restart: false,
+                    });
+                }
             } else {
                 self.pending_restart_keys.insert(entry.key.clone());
             }
@@ -360,6 +399,7 @@ impl SettingsRegistry {
     /// the rest), and returns the total count reset.
     pub fn reset_all_to_defaults(&mut self) -> usize {
         let mut reset_count = 0usize;
+        let has_hooks = !self.hot_reload_hooks.is_empty();
         let mut hot_reload_events = Vec::new();
         for entry in &mut self.entries {
             if entry.is_modified() && !self.mandatory_locked_keys.contains(&entry.key) {
@@ -368,15 +408,17 @@ impl SettingsRegistry {
                 let new_value = entry.default_value.clone();
                 let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
                 if entry.hot_reloadable {
-                    hot_reload_events.push(HotReloadEvent {
-                        key: entry.key.clone(),
-                        category: entry.category,
-                        subsystem: entry.subsystem,
-                        old_value,
-                        new_value,
-                        chromium_cli_arg: entry.to_chromium_cli_arg(),
-                        requires_restart: false,
-                    });
+                    if has_hooks {
+                        hot_reload_events.push(HotReloadEvent {
+                            key: entry.key.clone(),
+                            category: entry.category,
+                            subsystem: entry.subsystem,
+                            old_value,
+                            new_value,
+                            chromium_cli_arg: entry.to_chromium_cli_arg(),
+                            requires_restart: false,
+                        });
+                    }
                 } else {
                     self.pending_restart_keys.insert(entry.key.clone());
                 }
@@ -392,10 +434,13 @@ impl SettingsRegistry {
 
     /// Collects all active Chromium command-line switches generated by the registry.
     pub fn compile_chromium_command_line_switches(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter_map(|e| e.to_chromium_cli_arg())
-            .collect()
+        let mut out = Vec::with_capacity(128);
+        for entry in &self.entries {
+            if let Some(arg) = entry.to_chromium_cli_arg() {
+                out.push(arg);
+            }
+        }
+        out
     }
 
     /// Performs a virtualized fuzzy search across all 2,500+ settings for 200Hz+ UI rendering.
@@ -407,10 +452,13 @@ impl SettingsRegistry {
         viewport_height_px: usize,
         row_height_px: usize,
     ) -> VirtualizedViewport<'a> {
-        compute_virtualized_viewport(
+        compute_virtualized_viewport_indexed(
             &self.entries,
+            &self.search_index,
             category_filter,
+            category_filter.map(|cat| self.category_counts[cat.index()]),
             search_query,
+            false,
             scroll_offset_px,
             viewport_height_px,
             row_height_px,
@@ -428,9 +476,11 @@ impl SettingsRegistry {
         viewport_height_px: usize,
         row_height_px: usize,
     ) -> VirtualizedViewport<'a> {
-        compute_virtualized_viewport_filtered(
+        compute_virtualized_viewport_indexed(
             &self.entries,
+            &self.search_index,
             category,
+            category.map(|cat| self.category_counts[cat.index()]),
             query,
             modified_only,
             scroll_offset_px,
@@ -442,13 +492,18 @@ impl SettingsRegistry {
 
     /// Exports modified or all settings to a TOML configuration document.
     pub fn export_toml(&self, only_modified: bool) -> Result<String, RegistryError> {
-        let snap = TomlSettingsSnapshot::from_entries(&self.entries, only_modified);
-        Ok(snap.to_toml_string()?)
+        Ok(export_toml_borrowed(&self.entries, only_modified)?)
     }
 
     /// Imports and applies all valid setting overrides from a TOML document, skipping obsolete,
     /// policy-locked, or invalid keys without aborting the remaining user settings.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, RegistryError> {
+        if toml_str.len() > MAX_IMPORT_SNAPSHOT_BYTES {
+            return Err(RegistryError::ConstraintViolation {
+                key: "<import_toml>".to_string(),
+                value: SettingValue::Int(toml_str.len() as i64),
+            });
+        }
         let snap = TomlSettingsSnapshot::from_toml_str(toml_str)?;
         let mut applied = 0;
         for (k, v) in snap.overrides {
@@ -464,11 +519,11 @@ impl SettingsRegistry {
         let mut overrides = BTreeMap::new();
         for entry in &self.entries {
             if !modified_only || entry.is_modified() {
-                overrides.insert(entry.key.clone(), entry.current_value.clone());
+                overrides.insert(entry.key.as_str(), &entry.current_value);
             }
         }
-        let snapshot = JsonSettingsSnapshot {
-            version: "1.0.0".to_string(),
+        let snapshot = JsonSettingsSnapshotRef {
+            version: "1.0.0",
             modified_only,
             count: overrides.len(),
             overrides,
@@ -477,12 +532,30 @@ impl SettingsRegistry {
             .map_err(|e| format!("Failed to serialize settings JSON: {}", e))
     }
 
-    /// Imports and applies all valid setting overrides from a JSON snapshot (either the
-    /// structured envelope produced by [`Self::export_json`] or a flat `{"key": value}` map),
-    /// skipping unknown, invalid, or policy-locked keys without aborting valid overrides.
+    /// Imports and applies all valid non-security-critical setting overrides from a JSON snapshot
+    /// (either the structured envelope produced by [`Self::export_json`] or a flat `{"key": value}`
+    /// map), skipping unknown, invalid, policy-locked, or security-critical keys without aborting
+    /// valid overrides.
     pub fn import_json(&mut self, json: &str) -> Result<usize, String> {
-        let root: JsonValue =
-            serde_json::from_str(json).map_err(|e| format!("Failed to parse settings JSON: {}", e))?;
+        self.import_json_with_policy(json, false)
+    }
+
+    /// Imports and applies valid setting overrides from a JSON snapshot with explicit control
+    /// over whether security-critical keys (`security.*`, `devtools.cdp.*`, `mullvad.*`,
+    /// `network.proxy.*`, `vault.*`, etc.) may be mutated by the imported profile.
+    pub fn import_json_with_policy(
+        &mut self,
+        json: &str,
+        allow_security_critical: bool,
+    ) -> Result<usize, String> {
+        if json.len() > MAX_IMPORT_SNAPSHOT_BYTES {
+            return Err(format!(
+                "Settings JSON exceeds maximum allowed size ({} bytes)",
+                MAX_IMPORT_SNAPSHOT_BYTES
+            ));
+        }
+        let root: JsonValue = serde_json::from_str(json)
+            .map_err(|e| format!("Failed to parse settings JSON: {}", e))?;
 
         let Some(obj) = root.as_object() else {
             return Err("Settings JSON root must be an object".to_string());
@@ -495,6 +568,9 @@ impl SettingsRegistry {
 
         let mut applied = 0usize;
         for (key, raw_val) in map_obj {
+            if !allow_security_critical && is_security_critical_import_key(key) {
+                continue;
+            }
             let Some(&idx) = self.key_to_index.get(key) else {
                 continue;
             };
@@ -930,6 +1006,62 @@ value = "quic://dns.quad9.net:853"
 
         // Malformed JSON must return Err
         assert!(second.import_json("{ invalid json").is_err());
+
+        // Security-critical keys must NOT be overwritten via default `import_json`
+        let security_override_json = r##"{
+            "security.sandbox.level": 0,
+            "devtools.cdp.remote_debugging_enabled": true,
+            "mullvad.killswitch.strict_socket_drop": false,
+            "extensions.developer_mode.enabled": true,
+            "translate.engine.custom_endpoint_url": "https://translate.example.org/v2",
+            "ui.sidebar.position": "right"
+        }"##;
+        let orig_sandbox = second.get("security.sandbox.level").unwrap().current_value.clone();
+        let orig_cdp = second
+            .get("devtools.cdp.remote_debugging_enabled")
+            .unwrap()
+            .current_value
+            .clone();
+        let orig_dev = second
+            .get("extensions.developer_mode.enabled")
+            .unwrap()
+            .current_value
+            .clone();
+        let applied_safe = second
+            .import_json(security_override_json)
+            .expect("Import JSON filtering security keys");
+        assert_eq!(applied_safe, 1);
+        assert_eq!(second.get("security.sandbox.level").unwrap().current_value, orig_sandbox);
+        assert_eq!(
+            second.get("devtools.cdp.remote_debugging_enabled").unwrap().current_value,
+            orig_cdp
+        );
+        assert_eq!(
+            second.get("extensions.developer_mode.enabled").unwrap().current_value,
+            orig_dev
+        );
+        assert_eq!(
+            second.get("ui.sidebar.position").unwrap().current_value,
+            SettingValue::Text("right".into())
+        );
+
+        // Explicit opt-in policy allows valid security-critical overrides
+        let applied_priv = second
+            .import_json_with_policy(
+                r#"{"extensions.developer_mode.enabled": true}"#,
+                true,
+            )
+            .expect("Privileged import");
+        assert_eq!(applied_priv, 1);
+        assert_eq!(
+            second.get("extensions.developer_mode.enabled").unwrap().current_value,
+            SettingValue::Bool(true)
+        );
+
+        // Oversized JSON and TOML snapshots are rejected
+        let oversized = " ".repeat(MAX_IMPORT_SNAPSHOT_BYTES + 16);
+        assert!(second.import_json(&oversized).is_err());
+        assert!(second.import_toml(&oversized).is_err());
     }
 
     #[test]

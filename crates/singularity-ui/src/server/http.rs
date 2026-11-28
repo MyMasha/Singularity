@@ -59,13 +59,25 @@ impl HttpThreadPool {
         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNECTIONS {
             active_conns.fetch_sub(1, Ordering::AcqRel);
+            // Non-blocking best-effort 503 rejection so a stalled local peer can never block
+            // the single `singularity-http-accept` thread under connection saturation.
+            const BUSY_BODY: &str = "Too many concurrent requests";
+            const _: () = assert!(BUSY_BODY.len() == 28);
+            const BUSY_503: &[u8] = concat!(
+                "HTTP/1.1 503 Service Unavailable\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                "Content-Length: 28\r\n",
+                "Cache-Control: no-store\r\n",
+                "X-Content-Type-Options: nosniff\r\n",
+                "Referrer-Policy: no-referrer\r\n",
+                "Connection: close\r\n\r\n",
+                "Too many concurrent requests"
+            )
+            .as_bytes();
             let mut s = stream;
-            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = write_http_response(
-                &mut s,
-                &HttpResponse::text("503 Service Unavailable", "Too many concurrent requests"),
-                false,
-            );
+            let _ = s.set_nonblocking(true);
+            let _ = s.write(BUSY_503);
+            let _ = s.shutdown(std::net::Shutdown::Both);
             return;
         }
         let (lock, cvar) = &*self.queue;
@@ -83,11 +95,49 @@ pub(crate) struct ParsedHttpRequest {
     pub(crate) body: Zeroizing<Vec<u8>>,
 }
 
+pub(crate) enum HttpBody {
+    Owned(Zeroizing<Vec<u8>>),
+    Shared(Arc<[u8]>),
+    Static(&'static [u8]),
+}
+
+impl HttpBody {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(b) => b.as_ref(),
+            Self::Static(b) => b,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl std::ops::Deref for HttpBody {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for HttpBody {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 pub(crate) struct HttpResponse {
     pub(crate) status: &'static str,
     pub(crate) content_type: &'static str,
     pub(crate) extra_headers: Vec<(&'static str, String)>,
-    pub(crate) body: Zeroizing<Vec<u8>>,
+    pub(crate) body: HttpBody,
 }
 
 impl HttpResponse {
@@ -96,7 +146,33 @@ impl HttpResponse {
             status,
             content_type,
             extra_headers: Vec::new(),
-            body: Zeroizing::new(body),
+            body: HttpBody::Owned(Zeroizing::new(body)),
+        }
+    }
+
+    pub(crate) fn shared(
+        status: &'static str,
+        content_type: &'static str,
+        body: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            status,
+            content_type,
+            extra_headers: Vec::new(),
+            body: HttpBody::Shared(body),
+        }
+    }
+
+    pub(crate) fn static_bytes(
+        status: &'static str,
+        content_type: &'static str,
+        body: &'static [u8],
+    ) -> Self {
+        Self {
+            status,
+            content_type,
+            extra_headers: Vec::new(),
+            body: HttpBody::Static(body),
         }
     }
 
@@ -108,8 +184,16 @@ impl HttpResponse {
         )
     }
 
-    pub(crate) fn json_bytes(status: &'static str, bytes: &[u8]) -> Self {
-        Self::new(status, "application/json; charset=utf-8", bytes.to_vec())
+    pub(crate) fn json_serialize<T: Serialize>(status: &'static str, val: &T) -> Self {
+        Self::new(
+            status,
+            "application/json; charset=utf-8",
+            serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+        )
+    }
+
+    pub(crate) fn json_bytes(status: &'static str, bytes: &'static [u8]) -> Self {
+        Self::static_bytes(status, "application/json; charset=utf-8", bytes)
     }
 
     pub(crate) fn text(status: &'static str, text: &str) -> Self {
@@ -198,9 +282,10 @@ pub(super) fn read_http_request(
         if request_deadline.is_none() {
             request_deadline = Some(Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
         }
+        let scan_from = raw.len().saturating_sub(3);
         raw.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = Some(pos + 4);
+        if let Some(rel) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(scan_from + rel + 4);
             break;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
@@ -221,32 +306,52 @@ pub(super) fn read_http_request(
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let full_target = parts.next().unwrap_or("");
-    if method.is_empty() || !full_target.starts_with('/') {
+    let http_version = parts.next().unwrap_or("");
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_alphabetic())
+        || !full_target.starts_with('/')
+        || !matches!(http_version, "HTTP/1.1" | "HTTP/1.0")
+        || parts.next().is_some()
+    {
         return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP request line"));
     }
 
-    let mut headers = HashMap::new();
+    let mut headers = HashMap::with_capacity(12);
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" && headers.contains_key("content-length") {
-                return Err(HttpResponse::text(
-                    "400 Bad Request",
-                    "Duplicate Content-Length header",
-                ));
-            }
-            if key == "cookie" {
-                headers
-                    .entry(key)
-                    .and_modify(|existing: &mut String| {
-                        existing.push_str("; ");
-                        existing.push_str(&val);
-                    })
-                    .or_insert(val);
-            } else {
-                headers.insert(key, val);
-            }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpResponse::text("400 Bad Request", "Malformed HTTP header"));
+        };
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP header name"));
+        }
+        let key = k.to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if matches!(
+            key.as_str(),
+            "content-length"
+                | "host"
+                | "origin"
+                | "sec-fetch-site"
+                | "x-singularity-token"
+                | "x-singularity-transfer"
+                | "x-singularity-window"
+        ) && headers.contains_key(&key)
+        {
+            return Err(HttpResponse::text(
+                "400 Bad Request",
+                "Duplicate security-sensitive HTTP header",
+            ));
+        }
+        if key == "cookie" {
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str("; ");
+                    existing.push_str(&val);
+                })
+                .or_insert(val);
+        } else {
+            headers.insert(key, val);
         }
     }
 
@@ -379,7 +484,7 @@ pub(super) fn handle_ipc_connection(
                 let client_wants_close = req
                     .headers
                     .get("connection")
-                    .map(|c| c.to_ascii_lowercase().contains("close"))
+                    .map(|c| find_ascii_case_insensitive(c, "close").is_some())
                     .unwrap_or(false);
                 let pool_has_headroom =
                     active_conns.load(Ordering::Acquire) < (HTTP_WORKER_THREADS / 2);
@@ -460,19 +565,52 @@ pub(super) fn write_http_response(
     }
     header.push_str("\r\n");
 
-    // Single contiguous write avoids Nagle / Delayed-ACK 200ms stalls on Windows loopback,
-    // and zeroizes the complete wire buffer immediately after writing so vault/token secrets
-    // do not linger in allocator memory.
-    let mut wire = Zeroizing::new(Vec::with_capacity(header.len() + resp.body.len()));
-    wire.extend_from_slice(header.as_bytes());
-    wire.extend_from_slice(&resp.body);
-    let write_res = stream.write_all(wire.as_slice());
-    wire.zeroize();
+    // Vectored scatter/gather write sends header + body in a single OS call (`WSASend`/`writev`)
+    // with ZERO copy of the response body (eliminates up to 100 MiB of transient heap duplication
+    // on `/api/local_media` while preserving immediate zeroization of headers and owned secret bodies).
+    let write_res = write_all_pair(stream, header.as_bytes(), resp.body.as_slice());
     header.zeroize();
     write_res
 }
 
+fn write_all_pair(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> std::io::Result<()> {
+    use std::io::IoSlice;
+    while !a.is_empty() || !b.is_empty() {
+        let written = if a.is_empty() {
+            stream.write(b)
+        } else if b.is_empty() {
+            stream.write(a)
+        } else {
+            let bufs = [IoSlice::new(a), IoSlice::new(b)];
+            stream.write_vectored(&bufs)
+        };
+        match written {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole HTTP response",
+                ));
+            }
+            Ok(n) => {
+                if n <= a.len() {
+                    a = &a[n..];
+                } else {
+                    let b_adv = n - a.len();
+                    a = &[];
+                    b = &b[b_adv..];
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse_query_params(q: &str) -> HashMap<String, String> {
+    if q.is_empty() {
+        return HashMap::new();
+    }
     let mut map = HashMap::new();
     for pair in q.split('&') {
         if pair.is_empty() {
@@ -491,6 +629,9 @@ pub(super) fn parse_query_params(q: &str) -> HashMap<String, String> {
 /// dropping trailing bytes or fabricating NUL (`\0`) bytes.
 pub fn url_decode(input: &str) -> String {
     let raw = input.as_bytes();
+    if !raw.iter().any(|&b| b == b'+' || b == b'%' || b == 0) {
+        return input.to_string();
+    }
     let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {

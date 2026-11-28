@@ -3,13 +3,15 @@
 //! Strict RP ID Validation, and WebAuthn Signal API Level 3).
 
 use crate::crypto::hkdf_sha256;
+use crate::matcher::is_public_suffix;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// WebAuthn authenticatorData flag bits (W3C WebAuthn Level 2/3 §6.1).
 pub const WEBAUTHN_FLAG_UP: u8 = 0x01; // User Present
@@ -155,8 +157,8 @@ impl fmt::Debug for PrfExtensionOutput {
 }
 
 /// Validates a WebAuthn Relying Party ID (`rpId`) per W3C WebAuthn Level 3 §5.4.2:
-/// must be a valid domain string (or `localhost`), lowercased, with no scheme, port, path,
-/// wildcard, whitespace, or raw IP address.
+/// must be a valid registrable domain string (`eTLD+1` or subdomain, or `localhost`), lowercased,
+/// with no scheme, port, path, wildcard, whitespace, public suffix, or raw IP address.
 pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
     let normalized = rp_id.trim().to_ascii_lowercase();
     if normalized.is_empty() || normalized.len() > 253 {
@@ -164,6 +166,7 @@ pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
     }
     if normalized.contains("://")
         || normalized.contains('/')
+        || normalized.contains('\\')
         || normalized.contains(':')
         || normalized.contains('*')
         || normalized.contains('@')
@@ -174,21 +177,20 @@ pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
     if normalized.starts_with('.') || normalized.ends_with('.') || normalized.contains("..") {
         return Err(format!("Malformed domain labels in rp_id '{}'", rp_id));
     }
-    // Reject raw IPv4 addresses (all-numeric labels like 127.0.0.1)
-    let labels: Vec<&str> = normalized.split('.').collect();
-    if labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok()) {
-        return Err(format!(
-            "Raw IPv4 address '{}' is not a valid WebAuthn rp_id",
-            rp_id
-        ));
-    }
     if normalized.starts_with('[') || normalized.ends_with(']') {
         return Err(format!(
             "Raw IPv6 address '{}' is not a valid WebAuthn rp_id",
             rp_id
         ));
     }
-    for label in &labels {
+    // Single-pass label validation & IPv4 rejection (avoids allocating Vec<&str>)
+    let mut label_count = 0usize;
+    let mut all_ipv4_octets = true;
+    for label in normalized.split('.') {
+        label_count += 1;
+        if label_count > 4 || label.parse::<u8>().is_err() {
+            all_ipv4_octets = false;
+        }
         if label.is_empty() || label.len() > 63 {
             return Err(format!("Invalid label length in rp_id '{}'", rp_id));
         }
@@ -204,6 +206,20 @@ pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
                 label
             ));
         }
+    }
+    if label_count == 4 && all_ipv4_octets {
+        return Err(format!(
+            "Raw IPv4 address '{}' is not a valid WebAuthn rp_id",
+            rp_id
+        ));
+    }
+    // W3C WebAuthn Level 3 §5.4.2: reject single-label TLDs (other than "localhost")
+    // and known multi-label public suffixes (must be at least an eTLD+1).
+    if normalized != "localhost" && (!normalized.contains('.') || is_public_suffix(&normalized)) {
+        return Err(format!(
+            "Public suffix '{}' is not a valid WebAuthn rp_id (must be at least eTLD+1 or 'localhost')",
+            rp_id
+        ));
     }
     Ok(normalized)
 }
@@ -438,9 +454,8 @@ impl StoredPasskeyCredential {
         &self,
         user_verified: bool,
     ) -> Result<PasskeyAttestationObject, String> {
-        let pub_bytes = hex::decode(&self.public_key_hex).map_err(|e| e.to_string())?;
-        let pub_arr: [u8; 32] = pub_bytes
-            .try_into()
+        let mut pub_arr = [0u8; 32];
+        hex::decode_to_slice(&self.public_key_hex, &mut pub_arr)
             .map_err(|_| "Invalid Ed25519 public key length (expected 32 bytes)".to_string())?;
         let cred_id_bytes = hex::decode(&self.credential_id_hex).map_err(|e| e.to_string())?;
         let cose_public_key_cbor = encode_cose_ed25519_public_key(&pub_arr);
@@ -486,34 +501,33 @@ impl StoredPasskeyCredential {
             }
         }
 
-        let mut seed_bytes = hex::decode(&self.secret_seed_hex).map_err(|e| e.to_string())?;
-        if seed_bytes.len() != 32 {
-            seed_bytes.zeroize();
-            return Err("Invalid passkey seed length (expected 32 bytes)".into());
-        }
+        let mut seed_arr = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(&self.secret_seed_hex, seed_arr.as_mut())
+            .map_err(|_| "Invalid passkey seed length (expected 32 bytes)".to_string())?;
 
         let ctx_info = format!("singularity-prf-root:{}:{}", self.rp_id, self.credential_id_hex);
-        let mut prf_root = [0u8; 32];
+        let mut prf_root = Zeroizing::new([0u8; 32]);
         hkdf_sha256(
             b"singularity-webauthn-prf-v1",
-            &seed_bytes,
+            seed_arr.as_ref(),
             ctx_info.as_bytes(),
-            &mut prf_root,
+            prf_root.as_mut(),
         )
         .map_err(|e| e.to_string())?;
-        seed_bytes.zeroize();
+        drop(seed_arr);
 
         let mut first = [0u8; 32];
-        hkdf_sha256(salt1, &prf_root, b"WebAuthn PRF\0", &mut first).map_err(|e| e.to_string())?;
+        hkdf_sha256(salt1, prf_root.as_ref(), b"WebAuthn PRF\0", &mut first)
+            .map_err(|e| e.to_string())?;
 
         let second = if let Some(s2) = salt2 {
             let mut out2 = [0u8; 32];
-            hkdf_sha256(s2, &prf_root, b"WebAuthn PRF\0", &mut out2).map_err(|e| e.to_string())?;
+            hkdf_sha256(s2, prf_root.as_ref(), b"WebAuthn PRF\0", &mut out2)
+                .map_err(|e| e.to_string())?;
             Some(out2)
         } else {
             None
         };
-        prf_root.zeroize();
 
         Ok(PrfExtensionOutput { first, second })
     }
@@ -565,17 +579,12 @@ impl StoredPasskeyCredential {
             .checked_add(1)
             .ok_or_else(|| "WebAuthn sign_count overflow; credential must be rotated".to_string())?;
 
-        let mut seed_bytes = hex::decode(&self.secret_seed_hex).map_err(|e| e.to_string())?;
-        if seed_bytes.len() != 32 {
-            seed_bytes.zeroize();
-            return Err("Invalid Ed25519 passkey seed length (expected 32 bytes)".into());
-        }
-        let mut seed_arr = [0u8; 32];
-        seed_arr.copy_from_slice(&seed_bytes);
-        seed_bytes.zeroize();
+        let mut seed_arr = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(&self.secret_seed_hex, seed_arr.as_mut())
+            .map_err(|_| "Invalid Ed25519 passkey seed length (expected 32 bytes)".to_string())?;
 
-        let signing_key = SigningKey::from_bytes(&seed_arr);
-        seed_arr.zeroize();
+        let signing_key = SigningKey::from_bytes(&*seed_arr);
+        drop(seed_arr);
 
         let verifying_key = signing_key.verifying_key();
         let pub_hex = hex::encode(verifying_key.as_bytes());
@@ -593,18 +602,24 @@ impl StoredPasskeyCredential {
             flags_byte |= WEBAUTHN_FLAG_UV;
         }
 
-        let auth_data = build_authenticator_data(&normalized_self, flags_byte, self.sign_count, None)?;
-
+        // Build authenticatorData (37 bytes) || SHA-256(clientDataJSON) (32 bytes) on the stack
         let client_data_hash: [u8; 32] = Sha256::digest(client_data_json).into();
-        let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
-        signed_payload.extend_from_slice(&auth_data);
-        signed_payload.extend_from_slice(&client_data_hash);
+        let mut signed_payload = [0u8; 69];
+        signed_payload[..32].copy_from_slice(&rp_id_hash);
+        signed_payload[32] = flags_byte;
+        signed_payload[33..37].copy_from_slice(&self.sign_count.to_be_bytes());
+        signed_payload[37..69].copy_from_slice(&client_data_hash);
 
         let signature: Signature = signing_key.sign(&signed_payload);
 
-        let origin_opt = serde_json::from_slice::<serde_json::Value>(client_data_json)
+        #[derive(Deserialize)]
+        struct ClientDataOriginProbe<'a> {
+            #[serde(borrow)]
+            origin: Option<Cow<'a, str>>,
+        }
+        let origin_opt = serde_json::from_slice::<ClientDataOriginProbe<'_>>(client_data_json)
             .ok()
-            .and_then(|v| v.get("origin").and_then(|o| o.as_str()).map(String::from));
+            .and_then(|p| p.origin.map(Cow::into_owned));
         self.audit_log.push(PasskeyAuditEvent {
             timestamp_unix: now_unix,
             action: "assertion".to_string(),
@@ -623,7 +638,7 @@ impl StoredPasskeyCredential {
             public_key_hex: pub_hex,
             flags_byte,
             sign_count: self.sign_count,
-            authenticator_data_hex: hex::encode(auth_data),
+            authenticator_data_hex: hex::encode(&signed_payload[..37]),
             signature_hex: hex::encode(signature.to_bytes()),
         })
     }
@@ -664,9 +679,8 @@ impl StoredPasskeyCredential {
         require_origin: bool,
     ) -> Result<(), String> {
         let normalized_rp = validate_rp_id(expected_rp_id)?;
-        let pub_bytes = hex::decode(public_key_hex).map_err(|e| e.to_string())?;
-        let pub_arr: [u8; 32] = pub_bytes
-            .try_into()
+        let mut pub_arr = [0u8; 32];
+        hex::decode_to_slice(public_key_hex, &mut pub_arr)
             .map_err(|_| "Invalid Ed25519 public key length".to_string())?;
         let verifying_key =
             VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("Invalid public key: {}", e))?;
@@ -676,12 +690,13 @@ impl StoredPasskeyCredential {
         if auth_data.len() < 37 || auth_data[..32] != expected_rp_hash {
             return Err("RP ID hash mismatch in authenticatorData".into());
         }
-        if !assertion.rp_id_hash_hex.is_empty()
-            && !assertion
-                .rp_id_hash_hex
-                .eq_ignore_ascii_case(&hex::encode(expected_rp_hash))
-        {
-            return Err("RP ID hash field mismatch with authenticatorData".into());
+        if !assertion.rp_id_hash_hex.is_empty() {
+            let mut claimed_hash = [0u8; 32];
+            if hex::decode_to_slice(&assertion.rp_id_hash_hex, &mut claimed_hash).is_err()
+                || claimed_hash != expected_rp_hash
+            {
+                return Err("RP ID hash field mismatch with authenticatorData".into());
+            }
         }
 
         // Validate UP (mandatory) and UV (if required) flags from signed authenticatorData[32]
@@ -715,20 +730,27 @@ impl StoredPasskeyCredential {
         // Validate clientDataJSON structure, type, challenge, and origin/rp_id coherence
         validate_client_data_json(client_data_json, &normalized_rp, require_origin)?;
 
-        let sig_bytes = hex::decode(&assertion.signature_hex).map_err(|e| e.to_string())?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
+        let mut sig_arr = [0u8; 64];
+        hex::decode_to_slice(&assertion.signature_hex, &mut sig_arr)
             .map_err(|_| "Invalid Ed25519 signature length".to_string())?;
         let signature = Signature::from_bytes(&sig_arr);
 
         let client_data_hash: [u8; 32] = Sha256::digest(client_data_json).into();
-        let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
-        signed_payload.extend_from_slice(&auth_data);
-        signed_payload.extend_from_slice(&client_data_hash);
-
-        verifying_key
-            .verify(&signed_payload, &signature)
-            .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
+        if auth_data.len() == 37 {
+            let mut signed_payload = [0u8; 69];
+            signed_payload[..37].copy_from_slice(&auth_data);
+            signed_payload[37..69].copy_from_slice(&client_data_hash);
+            verifying_key
+                .verify(&signed_payload, &signature)
+                .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
+        } else {
+            let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+            signed_payload.extend_from_slice(&auth_data);
+            signed_payload.extend_from_slice(&client_data_hash);
+            verifying_key
+                .verify(&signed_payload, &signature)
+                .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
+        }
     }
 }
 
@@ -787,17 +809,23 @@ pub fn signal_all_accepted_credentials(
         if pk.rp_id.eq_ignore_ascii_case(&normalized_rp)
             && pk.user_handle_hex.eq_ignore_ascii_case(&target_handle)
             && pk.trashed_at.is_none()
-            && !accepted.contains(&pk.credential_id_hex.to_ascii_lowercase())
         {
-            pk.trashed_at = Some(now_unix);
-            pk.audit_log.push(PasskeyAuditEvent {
-                timestamp_unix: now_unix,
-                action: "signal_all_accepted_credentials_removed".to_string(),
-                rp_id: normalized_rp.clone(),
-                origin: None,
-                user_verified: false,
-            });
-            trashed_count += 1;
+            let is_accepted = if pk.credential_id_hex.bytes().all(|b| !b.is_ascii_uppercase()) {
+                accepted.contains(pk.credential_id_hex.as_str())
+            } else {
+                accepted.contains(&pk.credential_id_hex.to_ascii_lowercase())
+            };
+            if !is_accepted {
+                pk.trashed_at = Some(now_unix);
+                pk.audit_log.push(PasskeyAuditEvent {
+                    timestamp_unix: now_unix,
+                    action: "signal_all_accepted_credentials_removed".to_string(),
+                    rp_id: normalized_rp.clone(),
+                    origin: None,
+                    user_verified: false,
+                });
+                trashed_count += 1;
+            }
         }
     }
     Ok(trashed_count)
@@ -892,6 +920,7 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         .ok_or_else(|| format!("Malformed WebAuthn origin '{}'", origin))?;
     if authority.is_empty()
         || authority.contains('/')
+        || authority.contains('\\')
         || authority.contains('?')
         || authority.contains('#')
         || authority.contains('@')
@@ -928,9 +957,9 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         authority.to_ascii_lowercase()
     };
 
-    let scheme_lower = scheme.to_ascii_lowercase();
-    let is_secure_scheme = scheme_lower == "https"
-        || (scheme_lower == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"));
+    let is_secure_scheme = scheme.eq_ignore_ascii_case("https")
+        || (scheme.eq_ignore_ascii_case("http")
+            && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"));
     if !is_secure_scheme {
         return Err(format!(
             "WebAuthn origin '{}' must use https:// (or http://localhost)",
@@ -938,7 +967,10 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         ));
     }
 
-    let host_matches = host == rp_lower || host.ends_with(&format!(".{}", rp_lower));
+    let host_matches = host == rp_lower
+        || (host.len() > rp_lower.len()
+            && host.ends_with(&rp_lower)
+            && host.as_bytes()[host.len() - rp_lower.len() - 1] == b'.');
     if !host_matches {
         return Err(format!(
             "WebAuthn origin host '{}' is not coherent with rp_id '{}'",
@@ -1141,13 +1173,24 @@ mod tests {
 
     #[test]
     fn test_cbor_attestation_cose_key_prf_and_signal_api_level3() {
-        // Strict rp_id validation
+        // Strict rp_id validation (including public suffix rejection per WebAuthn Level 3 §5.4.2)
         assert_eq!(validate_rp_id("GitHub.COM").unwrap(), "github.com");
         assert_eq!(validate_rp_id("localhost").unwrap(), "localhost");
+        assert_eq!(validate_rp_id("example.co.uk").unwrap(), "example.co.uk");
+        assert_eq!(validate_rp_id("alice.github.io").unwrap(), "alice.github.io");
         assert!(validate_rp_id("https://github.com").is_err());
         assert!(validate_rp_id("127.0.0.1").is_err());
         assert!(validate_rp_id("*.github.com").is_err());
         assert!(validate_rp_id("github.com:443").is_err());
+        assert!(validate_rp_id("com").is_err());
+        assert!(validate_rp_id("org").is_err());
+        assert!(validate_rp_id("co.uk").is_err());
+        assert!(validate_rp_id("github.io").is_err());
+        assert!(validate_rp_id("s3.amazonaws.com").is_err());
+        assert!(validate_origin_matches_rp_id("https://evil.com", "com").is_err());
+        assert!(validate_origin_matches_rp_id("https://evil.co.uk", "co.uk").is_err());
+        assert!(validate_origin_matches_rp_id("https://evil.github.io", "github.io").is_err());
+        assert!(validate_origin_matches_rp_id("https://app.example.co.uk", "example.co.uk").is_ok());
 
         // Canonical CBOR COSE_Key and AttestationObject
         let pk1 = StoredPasskeyCredential::enroll_new_with_metadata(

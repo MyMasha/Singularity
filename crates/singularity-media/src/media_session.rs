@@ -9,6 +9,182 @@ use std::collections::HashMap;
 
 use crate::equalizer::MAX_VOLUME_BOOST_PERCENT;
 
+/// Maximum number of concurrent tab media sessions tracked by [`MediaSessionRegistry`].
+pub const MAX_MEDIA_SESSIONS: usize = 256;
+
+const MAX_ARTWORK_URL_LEN: usize = 2048;
+const MAX_METADATA_FIELD_LEN: usize = 512;
+
+fn sanitize_metadata_text(raw: &str, max_len: usize) -> String {
+    if raw.len() <= max_len && raw.is_ascii() && !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_len {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_metadata_in_place(s: &mut String, max_len: usize) {
+    if s.len() <= max_len && !s.chars().any(|c| c.is_control()) {
+        return;
+    }
+    *s = sanitize_metadata_text(s, max_len);
+}
+
+fn is_ambiguous_numeric_artwork_host(host: &str) -> bool {
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if host.starts_with("0x") || host.starts_with("0X") {
+        return true;
+    }
+    let mut label_count = 0usize;
+    let mut all_non_empty_digits = true;
+    let mut all_non_empty_hex_or_x = true;
+    let mut any_octal_or_hex_prefix = false;
+
+    for label in host.split('.') {
+        label_count += 1;
+        if label.is_empty() {
+            all_non_empty_digits = false;
+            all_non_empty_hex_or_x = false;
+            continue;
+        }
+        if all_non_empty_digits && !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_non_empty_digits = false;
+        }
+        if all_non_empty_hex_or_x
+            && !label
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'x' || b == b'X')
+        {
+            all_non_empty_hex_or_x = false;
+        }
+        if !any_octal_or_hex_prefix
+            && ((label.len() > 1 && label.starts_with('0'))
+                || label.starts_with("0x")
+                || label.starts_with("0X"))
+        {
+            any_octal_or_hex_prefix = true;
+        }
+    }
+
+    if label_count <= 3 && all_non_empty_digits {
+        return true;
+    }
+    if label_count <= 4 && all_non_empty_hex_or_x && any_octal_or_hex_prefix {
+        return true;
+    }
+    false
+}
+
+fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ARTWORK_URL_LEN
+        || trimmed.bytes().any(|b| b == 0)
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_lb) = authority.strip_prefix('[') {
+        let (v6_str, after_rb) = after_lb.split_once(']')?;
+        if !after_rb.is_empty() {
+            let port_str = after_rb.strip_prefix(':')?;
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || !port_str.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return None;
+            }
+        }
+        let v6: std::net::Ipv6Addr = v6_str.parse().ok()?;
+        let seg = v6.segments();
+        let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+        let is_ll = (seg[0] & 0xffc0) == 0xfe80;
+        if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_ll {
+            return None;
+        }
+        if seg[0..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0) {
+            return None;
+        }
+        v6_str
+    } else {
+        let (h, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port_str) = port_opt {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || !port_str.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return None;
+            }
+        }
+        if h.is_empty()
+            || h.starts_with('.')
+            || h.ends_with('.')
+            || h.starts_with('-')
+            || h.ends_with('-')
+            || h.contains("..")
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return None;
+        }
+        h
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "metadata.google.internal"
+    {
+        return None;
+    }
+    if !authority.starts_with('[') && is_ambiguous_numeric_artwork_host(&host_lower) {
+        return None;
+    }
+    if let Ok(v4) = host_lower.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = v4.octets();
+        let is_priv = a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+        let is_ll = a == 169 && b == 254;
+        let is_cgnat = a == 100 && (64..=127).contains(&b);
+        if a == 0
+            || v4.is_loopback()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || is_priv
+            || is_ll
+            || is_cgnat
+        {
+            return None;
+        }
+    }
+    Some(format!("https://{rest}"))
+}
+
 /// Live media session metadata and playback state for a single browser tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabMediaSession {
@@ -94,11 +270,14 @@ impl TabMediaSession {
         } else {
             OsTransportMetadata {
                 tab_id: self.tab_id,
-                title: self.title.clone(),
-                artist: self.artist.clone(),
-                album: self.album.clone(),
-                artwork_url: self.artwork_url.clone(),
-                origin: Some(self.origin.clone()),
+                title: sanitize_metadata_text(&self.title, MAX_METADATA_FIELD_LEN),
+                artist: sanitize_metadata_text(&self.artist, MAX_METADATA_FIELD_LEN),
+                album: sanitize_metadata_text(&self.album, MAX_METADATA_FIELD_LEN),
+                artwork_url: self
+                    .artwork_url
+                    .as_deref()
+                    .and_then(sanitize_os_artwork_url),
+                origin: Some(sanitize_metadata_text(&self.origin, MAX_METADATA_FIELD_LEN)),
                 is_playing: self.is_playing,
                 duration_sec: self.duration_sec,
                 position_sec: self.position_sec,
@@ -109,6 +288,24 @@ impl TabMediaSession {
     }
 
     fn sanitize(&mut self) {
+        sanitize_metadata_in_place(&mut self.title, MAX_METADATA_FIELD_LEN);
+        sanitize_metadata_in_place(&mut self.artist, MAX_METADATA_FIELD_LEN);
+        sanitize_metadata_in_place(&mut self.album, MAX_METADATA_FIELD_LEN);
+        sanitize_metadata_in_place(&mut self.origin, MAX_METADATA_FIELD_LEN);
+        self.artwork_url = self.artwork_url.take().and_then(|url| {
+            let sanitized = sanitize_os_artwork_url(&url)?;
+            if sanitized == url {
+                Some(url)
+            } else {
+                Some(sanitized)
+            }
+        });
+        if let Some(ref mut id) = self.output_device_id {
+            sanitize_metadata_in_place(id, MAX_METADATA_FIELD_LEN);
+            if id.trim().is_empty() {
+                self.output_device_id = None;
+            }
+        }
         self.duration_sec = if self.duration_sec.is_finite() {
             self.duration_sec.max(0.0)
         } else {
@@ -172,11 +369,16 @@ pub struct OsTransportMetadata {
     pub metadata_scrubbed: bool,
 }
 
+#[derive(Debug, Clone)]
+struct TrackedSession {
+    session: TabMediaSession,
+    last_active_seq: u64,
+}
+
 /// Multi-tab Global Media Controls registry & OS media key dispatcher.
 #[derive(Debug, Clone, Default)]
 pub struct MediaSessionRegistry {
-    sessions: HashMap<u64, TabMediaSession>,
-    last_active_seq: HashMap<u64, u64>,
+    sessions: HashMap<u64, TrackedSession>,
     seq_counter: u64,
     pinned_tab_id: Option<u64>,
     /// Global setting (`media_session_mpris_scrub_metadata`) masking OS/MPRIS metadata for all tabs.
@@ -194,39 +396,63 @@ impl MediaSessionRegistry {
     }
 
     /// Registers a new tab media session or updates an existing one.
+    /// Evicts the lowest-priority non-pinned session if [`MAX_MEDIA_SESSIONS`] would be exceeded.
     pub fn register_or_update(&mut self, mut session: TabMediaSession) {
         session.sanitize();
         let tab_id = session.tab_id;
-        let was_playing = self
-            .sessions
-            .get(&tab_id)
-            .map(|prev| prev.is_playing)
-            .unwrap_or(false);
-        let is_new = !self.sessions.contains_key(&tab_id);
 
-        if is_new || (session.is_playing && !was_playing) || session.is_playing {
-            let seq = self.next_seq();
-            self.last_active_seq.insert(tab_id, seq);
+        if let Some(existing) = self.sessions.get_mut(&tab_id) {
+            let bump_seq = session.is_playing;
+            existing.session = session;
+            if bump_seq {
+                self.seq_counter = self.seq_counter.saturating_add(1);
+                existing.last_active_seq = self.seq_counter;
+            }
+            return;
         }
 
-        self.sessions.insert(tab_id, session);
+        if self.sessions.len() >= MAX_MEDIA_SESSIONS {
+            if let Some(evict_id) = self
+                .sessions
+                .values()
+                .filter(|t| self.pinned_tab_id != Some(t.session.tab_id))
+                .min_by(|a, b| {
+                    a.session
+                        .is_playing
+                        .cmp(&b.session.is_playing)
+                        .then_with(|| a.last_active_seq.cmp(&b.last_active_seq))
+                        .then_with(|| a.session.tab_id.cmp(&b.session.tab_id))
+                })
+                .map(|t| t.session.tab_id)
+            {
+                self.sessions.remove(&evict_id);
+            }
+        }
+
+        let seq = self.next_seq();
+        self.sessions.insert(
+            tab_id,
+            TrackedSession {
+                session,
+                last_active_seq: seq,
+            },
+        );
     }
 
     /// Removes a closed or idle tab's media session from the registry.
     pub fn remove_tab(&mut self, tab_id: u64) -> Option<TabMediaSession> {
-        self.last_active_seq.remove(&tab_id);
         if self.pinned_tab_id == Some(tab_id) {
             self.pinned_tab_id = None;
         }
-        self.sessions.remove(&tab_id)
+        self.sessions.remove(&tab_id).map(|t| t.session)
     }
 
     pub fn get(&self, tab_id: u64) -> Option<&TabMediaSession> {
-        self.sessions.get(&tab_id)
+        self.sessions.get(&tab_id).map(|t| &t.session)
     }
 
     pub fn get_mut(&mut self, tab_id: u64) -> Option<&mut TabMediaSession> {
-        self.sessions.get_mut(&tab_id)
+        self.sessions.get_mut(&tab_id).map(|t| &mut t.session)
     }
 
     /// Pins a specific tab as preferred target for Global Media Controls & OS media keys.
@@ -252,22 +478,21 @@ impl MediaSessionRegistry {
     }
 
     pub fn playing_count(&self) -> usize {
-        self.sessions.values().filter(|s| s.is_playing).count()
+        self.sessions.values().filter(|t| t.session.is_playing).count()
     }
 
     /// Returns all active sessions ordered by playback priority (playing first, most recent first).
     pub fn sessions(&self) -> Vec<&TabMediaSession> {
-        let mut list: Vec<&TabMediaSession> = self.sessions.values().collect();
-        list.sort_by(|a, b| {
-            let seq_a = self.last_active_seq.get(&a.tab_id).copied().unwrap_or(0);
-            let seq_b = self.last_active_seq.get(&b.tab_id).copied().unwrap_or(0);
-            b.is_playing
-                .cmp(&a.is_playing)
-                .then_with(|| a.is_muted.cmp(&b.is_muted))
-                .then_with(|| seq_b.cmp(&seq_a))
-                .then_with(|| a.tab_id.cmp(&b.tab_id))
+        let mut tracked: Vec<&TrackedSession> = self.sessions.values().collect();
+        tracked.sort_unstable_by(|a, b| {
+            b.session
+                .is_playing
+                .cmp(&a.session.is_playing)
+                .then_with(|| a.session.is_muted.cmp(&b.session.is_muted))
+                .then_with(|| b.last_active_seq.cmp(&a.last_active_seq))
+                .then_with(|| a.session.tab_id.cmp(&b.session.tab_id))
         });
-        list
+        tracked.into_iter().map(|t| &t.session).collect()
     }
 
     /// Automatically selects the highest-priority tab for OS media keys (SMTC / MPRIS2):
@@ -277,7 +502,7 @@ impl MediaSessionRegistry {
     /// 4. Most recently active paused tab
     pub fn active_tab_id(&self) -> Option<u64> {
         if let Some(pinned) = self.pinned_tab_id {
-            if self.sessions.get(&pinned).is_some_and(|s| s.is_playing) {
+            if self.sessions.get(&pinned).is_some_and(|t| t.session.is_playing) {
                 return Some(pinned);
             }
         }
@@ -285,16 +510,14 @@ impl MediaSessionRegistry {
         let best_playing = self
             .sessions
             .values()
-            .filter(|s| s.is_playing)
+            .filter(|t| t.session.is_playing)
             .max_by(|a, b| {
-                let seq_a = self.last_active_seq.get(&a.tab_id).copied().unwrap_or(0);
-                let seq_b = self.last_active_seq.get(&b.tab_id).copied().unwrap_or(0);
-                (!a.is_muted)
-                    .cmp(&(!b.is_muted))
-                    .then_with(|| seq_a.cmp(&seq_b))
-                    .then_with(|| b.tab_id.cmp(&a.tab_id))
+                (!a.session.is_muted)
+                    .cmp(&(!b.session.is_muted))
+                    .then_with(|| a.last_active_seq.cmp(&b.last_active_seq))
+                    .then_with(|| b.session.tab_id.cmp(&a.session.tab_id))
             })
-            .map(|s| s.tab_id);
+            .map(|t| t.session.tab_id);
 
         if best_playing.is_some() {
             return best_playing;
@@ -307,19 +530,19 @@ impl MediaSessionRegistry {
         }
 
         self.sessions
-            .keys()
-            .copied()
+            .values()
             .max_by(|a, b| {
-                let seq_a = self.last_active_seq.get(a).copied().unwrap_or(0);
-                let seq_b = self.last_active_seq.get(b).copied().unwrap_or(0);
-                seq_a.cmp(&seq_b).then_with(|| b.cmp(a))
+                a.last_active_seq
+                    .cmp(&b.last_active_seq)
+                    .then_with(|| b.session.tab_id.cmp(&a.session.tab_id))
             })
+            .map(|t| t.session.tab_id)
     }
 
     /// Returns the automatically selected priority [`TabMediaSession`].
     pub fn active_session(&self) -> Option<&TabMediaSession> {
         let id = self.active_tab_id()?;
-        self.sessions.get(&id)
+        self.sessions.get(&id).map(|t| &t.session)
     }
 
     /// Dispatches a [`MediaControlAction`] to `target_tab_id` (or the priority session when `None`),
@@ -333,7 +556,8 @@ impl MediaSessionRegistry {
         let mut bump_seq = false;
 
         let updated = {
-            let session = self.sessions.get_mut(&tab_id)?;
+            let tracked = self.sessions.get_mut(&tab_id)?;
+            let session = &mut tracked.session;
             match action {
                 MediaControlAction::Play => {
                     session.is_playing = true;
@@ -384,7 +608,8 @@ impl MediaSessionRegistry {
                         session.pip_active = !session.pip_active;
                     }
                 }
-                MediaControlAction::SetOutputDevice(device_id) => {
+                MediaControlAction::SetOutputDevice(mut device_id) => {
+                    sanitize_metadata_in_place(&mut device_id, MAX_METADATA_FIELD_LEN);
                     session.output_device_id = if device_id.trim().is_empty() {
                         None
                     } else {
@@ -397,7 +622,9 @@ impl MediaSessionRegistry {
 
         if bump_seq {
             let seq = self.next_seq();
-            self.last_active_seq.insert(tab_id, seq);
+            if let Some(tracked) = self.sessions.get_mut(&tab_id) {
+                tracked.last_active_seq = seq;
+            }
         }
 
         Some(updated)
@@ -515,5 +742,56 @@ mod tests {
         assert!(mpris_scrubbed.metadata_scrubbed);
         assert_ne!(mpris_scrubbed.title, "Public Symphony");
         assert!(mpris_scrubbed.artwork_url.is_none());
+    }
+
+    #[test]
+    fn test_artwork_url_ssrf_and_session_cap_hardening() {
+        for unsafe_url in [
+            "file:///etc/passwd",
+            "\\\\attacker\\share\\cover.png",
+            "https://attacker.example\\share\\cover.png",
+            "http://music.example/cover.png",
+            "https://127.0.0.1/cover.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/internal.png",
+            "https://192.168.1.1/router.png",
+            "https://[::1]/cover.png",
+            "https://[::ffff:127.0.0.1]/cover.png",
+            "https://localhost/cover.png",
+            "https://printer.local/cover.png",
+            "https://metadata.google.internal/cover.png",
+            "https://2130706433/cover.png",
+            "https://0177.0.0.1/cover.png",
+            "https://127.1/cover.png",
+            "https://user@music.example/cover.png",
+            "https://music.example/cover.png\nInjected",
+        ] {
+            let mut s = TabMediaSession::new(1, "Track\x00\nName", "https://music.example");
+            s.artwork_url = Some(unsafe_url.to_string());
+            // Direct to_os_transport_metadata must also strip unsafe artwork_url & control chars
+            let direct = s.to_os_transport_metadata(false, false);
+            assert!(
+                direct.artwork_url.is_none(),
+                "Expected unsafe artwork_url to be stripped: {}",
+                unsafe_url
+            );
+            assert_eq!(direct.title, "TrackName");
+        }
+
+        // Valid HTTPS public artwork URL is preserved
+        let mut ok_session = TabMediaSession::new(9, "Track", "https://cdn.example.org");
+        ok_session.artwork_url = Some("HTTPS://cdn.example.org:443/art.webp".into());
+        let ok_meta = ok_session.to_os_transport_metadata(false, false);
+        assert_eq!(
+            ok_meta.artwork_url.as_deref(),
+            Some("https://cdn.example.org:443/art.webp")
+        );
+
+        // MediaSessionRegistry enforces MAX_MEDIA_SESSIONS bound
+        let mut reg = MediaSessionRegistry::new();
+        for id in 1..=(MAX_MEDIA_SESSIONS as u64 + 32) {
+            reg.register_or_update(TabMediaSession::new(id, "Song", "https://music.example"));
+        }
+        assert_eq!(reg.session_count(), MAX_MEDIA_SESSIONS);
     }
 }

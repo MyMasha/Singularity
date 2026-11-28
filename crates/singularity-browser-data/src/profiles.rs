@@ -155,6 +155,44 @@ fn sanitize_desktop_field(input: &str) -> String {
         .collect()
 }
 
+fn escape_xdg_exec_quoted_arg(raw: &str) -> String {
+    let clean = sanitize_desktop_field(raw);
+    let mut out = String::with_capacity(clean.len() + 8);
+    for ch in clean.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '$' => out.push_str(r"\\$"),
+            '`' => out.push_str(r"\\`"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_posix_single_quoted(raw: &str) -> String {
+    let clean = sanitize_desktop_field(raw);
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('\'');
+    for ch in clean.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn sanitize_cmd_safe_text(raw: &str) -> String {
+    sanitize_desktop_field(raw)
+        .chars()
+        .filter(|&c| !matches!(c, '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' | '`'))
+        .collect()
+}
+
 // ============================================================================
 // 1. Multi-Profiles Isolés (ProfileRegistry)
 // ============================================================================
@@ -362,7 +400,12 @@ impl ProfileRegistry {
             .get(profile_id)
             .ok_or_else(|| ProfileError::ProfileNotFound(profile_id.to_string()))?;
         let safe_name = sanitize_desktop_field(&prof.name);
-        let safe_exe = sanitize_desktop_field(executable_path);
+        let safe_exe = escape_xdg_exec_quoted_arg(executable_path);
+        if safe_exe.is_empty() {
+            return Err(ProfileError::InvalidIdentifier(
+                "invalid executable path".into(),
+            ));
+        }
         Ok(format!(
             "[Desktop Entry]\n\
              Version=1.0\n\
@@ -391,18 +434,31 @@ impl ProfileRegistry {
         let prof = self
             .get(profile_id)
             .ok_or_else(|| ProfileError::ProfileNotFound(profile_id.to_string()))?;
-        let safe_exe = sanitize_desktop_field(executable_path);
         if windows_cmd {
+            let safe_name = sanitize_cmd_safe_text(&prof.name);
+            let safe_exe = sanitize_cmd_safe_text(executable_path);
+            if safe_exe.is_empty() {
+                return Err(ProfileError::InvalidIdentifier(
+                    "invalid executable path".into(),
+                ));
+            }
             Ok(format!(
-                "@echo off\r\nstart \"Singularity - {name}\" \"{exe}\" --profile={id} %*\r\n",
-                name = sanitize_desktop_field(&prof.name).replace('"', ""),
-                exe = safe_exe.replace('"', ""),
+                "@echo off\r\nsetlocal disabledelayedexpansion\r\nstart \"Singularity - {name}\" \"{exe}\" --profile={id} %*\r\n",
+                name = safe_name,
+                exe = safe_exe,
                 id = prof.id
             ))
         } else {
+            let clean_exe = sanitize_desktop_field(executable_path);
+            if clean_exe.is_empty() {
+                return Err(ProfileError::InvalidIdentifier(
+                    "invalid executable path".into(),
+                ));
+            }
+            let safe_exe = escape_posix_single_quoted(&clean_exe);
             Ok(format!(
-                "#!/usr/bin/env sh\nexec \"{exe}\" --profile={id} \"$@\"\n",
-                exe = safe_exe.replace('"', "\\\""),
+                "#!/usr/bin/env sh\nexec {exe} --profile={id} \"$@\"\n",
+                exe = safe_exe,
                 id = prof.id
             ))
         }
@@ -904,21 +960,37 @@ impl WorkspaceSessionStore {
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| ProfileError::SnapshotNotFound(snapshot_id.to_string()))?;
         let items = extract_title_urls_from_windows_json(&snap.windows_json);
-        let urls: Vec<String> = items.into_iter().map(|(_, u)| u).collect();
-        Ok(urls.join("\n"))
+        let total_len: usize = items.iter().map(|(_, u)| u.len() + 1).sum();
+        let mut out = String::with_capacity(total_len);
+        for (idx, (_, u)) in items.into_iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&u);
+        }
+        Ok(out)
     }
 
     /// Exports a named session snapshot as a Markdown checklist with clickable links.
     pub fn export_snapshot_markdown(&self, snapshot_id: &str) -> Result<String, ProfileError> {
+        use std::fmt::Write as _;
         let snap = self
             .named_sessions
             .iter()
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| ProfileError::SnapshotNotFound(snapshot_id.to_string()))?;
         let items = extract_title_urls_from_windows_json(&snap.windows_json);
-        let mut md = format!("# {}\n\n", snap.name);
+        let mut md = String::with_capacity(items.len() * 80 + snap.name.len() + 64);
+        let _ = write!(md, "# {}\n\n", snap.name);
         if !snap.tags.is_empty() {
-            md.push_str(&format!("Tags: `{}`\n\n", snap.tags.join("`, `")));
+            md.push_str("Tags: `");
+            for (i, tag) in snap.tags.iter().enumerate() {
+                if i > 0 {
+                    md.push_str("`, `");
+                }
+                md.push_str(tag);
+            }
+            md.push_str("`\n\n");
         }
         for (title, url) in items {
             let safe_title = if title.trim().is_empty() {
@@ -926,7 +998,15 @@ impl WorkspaceSessionStore {
             } else {
                 title.as_str()
             };
-            md.push_str(&format!("- [{}]({})\n", safe_title.replace(']', "\\]"), url));
+            md.push_str("- [");
+            for ch in safe_title.chars() {
+                if ch == ']' {
+                    md.push_str("\\]");
+                } else {
+                    md.push(ch);
+                }
+            }
+            let _ = writeln!(md, "]({})", url);
         }
         Ok(md)
     }
@@ -1109,8 +1189,13 @@ impl SitePermissionsStore {
         }
     }
 
-    fn normalize_origin(origin: &str) -> String {
-        origin.trim().trim_end_matches('/').to_ascii_lowercase()
+    fn normalize_origin(origin: &str) -> std::borrow::Cow<'_, str> {
+        let trimmed = origin.trim().trim_end_matches('/');
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        }
     }
 
     pub fn set_default_policy(&mut self, kind: PermissionKind, decision: PermissionDecision) {
@@ -1125,7 +1210,7 @@ impl SitePermissionsStore {
         scope: PermissionScope,
         now_unix: u64,
     ) {
-        let key = Self::normalize_origin(origin);
+        let key = Self::normalize_origin(origin).into_owned();
         self.grants.entry(key).or_default().insert(
             kind,
             SitePermissionGrant {
@@ -1145,7 +1230,7 @@ impl SitePermissionsStore {
         now_unix: u64,
     ) -> PermissionDecision {
         let key = Self::normalize_origin(origin);
-        if let Some(grant) = self.grants.get(&key).and_then(|m| m.get(&kind)) {
+        if let Some(grant) = self.grants.get(key.as_ref()).and_then(|m| m.get(&kind)) {
             let expired = match grant.scope {
                 PermissionScope::UntilUnix(deadline) => now_unix >= deadline,
                 PermissionScope::Permanent | PermissionScope::Session => false,
@@ -1190,16 +1275,23 @@ impl SitePermissionsStore {
     /// Resets all customized permissions for a single origin back to global defaults.
     pub fn reset_origin(&mut self, origin: &str) -> usize {
         let key = Self::normalize_origin(origin);
-        self.grants.remove(&key).map(|m| m.len()).unwrap_or(0)
+        self.grants.remove(key.as_ref()).map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn list_for_origin(&self, origin: &str) -> BTreeMap<PermissionKind, SitePermissionGrant> {
         let key = Self::normalize_origin(origin);
-        self.grants.get(&key).cloned().unwrap_or_default()
+        self.grants.get(key.as_ref()).cloned().unwrap_or_default()
     }
 
     /// Persists grants atomically while stripping ephemeral `Session` grants.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
+        let has_session = self
+            .grants
+            .values()
+            .any(|m| m.values().any(|g| g.scope == PermissionScope::Session));
+        if !has_session {
+            return atomic_write_json(path, self);
+        }
         let mut persisted = self.clone();
         persisted.clear_session_permissions();
         atomic_write_json(path, &persisted)
@@ -1238,6 +1330,9 @@ impl RgbaToken {
     /// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings.
     pub fn from_hex(raw: &str) -> Result<Self, ProfileError> {
         let s = raw.trim().trim_start_matches('#');
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProfileError::InvalidHexColor(raw.to_string()));
+        }
         match s.len() {
             3 => {
                 let r = u8::from_str_radix(&s[0..1], 16)
@@ -2170,5 +2265,52 @@ mod tests {
         assert_eq!(custom.zoom.zoom_in("https://docs.rs"), 1.25);
         assert_eq!(custom.zoom.zoom_out("https://docs.rs"), 1.10);
         assert_eq!(custom.zoom.reset("https://docs.rs"), 1.0);
+    }
+
+    #[test]
+    fn test_rgba_from_hex_rejects_multibyte_utf8_without_panic() {
+        for bad in ["€", "#€", "a€ab", "#a€ab", "a🔥abc", "#🔥🔥", "ééé"] {
+            assert!(
+                matches!(RgbaToken::from_hex(bad), Err(ProfileError::InvalidHexColor(_))),
+                "expected InvalidHexColor for {:?}",
+                bad
+            );
+        }
+        // contrast_ratio_hex must not panic on non-ASCII inputs and returns 0.0 for malformed hex
+        let ratio = contrast_ratio_hex("€", "a🔥abc");
+        assert_eq!(ratio, 0.0);
+        assert!(try_contrast_ratio_hex("€", "a🔥abc").is_err());
+    }
+
+    #[test]
+    fn test_launcher_scripts_and_desktop_entry_neutralize_os_injection() {
+        let mut reg = ProfileRegistry::new_default();
+        reg.create_profile(
+            Some("sec"),
+            "Work & calc.exe %TEMP% !PATH! \"$(id)\" `uname`",
+            "shield",
+            "#38D9F5",
+            "singularity",
+        )
+        .expect("create profile");
+
+        let cmd = reg
+            .generate_shortcut_script("sec", r#"C:\App\%TEMP%\app.exe"&calc.exe"#, true)
+            .expect("cmd script");
+        assert!(cmd.contains("setlocal disabledelayedexpansion"));
+        assert!(!cmd.contains("%TEMP%"));
+        assert!(!cmd.contains("!PATH!"));
+        assert!(!cmd.contains('&'));
+        assert!(!cmd.contains('`'));
+
+        let sh = reg
+            .generate_shortcut_script("sec", "/usr/bin/$(touch /tmp/pwn)'`id`", false)
+            .expect("sh script");
+        assert!(sh.contains("exec '/usr/bin/$(touch /tmp/pwn)'\\''`id`' --profile=sec \"$@\""));
+
+        let desktop = reg
+            .generate_linux_desktop_entry("sec", r#"/opt/bin/$HOME/`id`/"app"%f\"#)
+            .expect("desktop entry");
+        assert!(desktop.contains(r#"Exec="/opt/bin/\\$HOME/\\`id\\`/\\"app\\"%%f\\\\" --profile=sec %U"#));
     }
 }

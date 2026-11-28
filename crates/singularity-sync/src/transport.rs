@@ -13,7 +13,7 @@ use crate::crdt::{CrdtDeltaPacket, SyncCollectionKind};
 use crate::mnemonic::{SecretKey32, SyncMasterKeys};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{AeadInPlace, KeyInit},
     Key, XChaCha20Poly1305, XNonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -147,30 +147,42 @@ pub struct DeviceRegistry {
     revoked_pubkeys: BTreeSet<String>,
 }
 
+#[inline]
+fn ct_ascii_to_lower(b: u8) -> u8 {
+    let ge_a = ((u16::from(b).wrapping_sub(u16::from(b'A')) >> 15) as u8) ^ 1;
+    let le_z = ((u16::from(b'Z').wrapping_sub(u16::from(b)) >> 15) as u8) ^ 1;
+    b | ((ge_a & le_z) << 5)
+}
+
+fn ct_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> subtle::Choice {
+    if a.len() != b.len() {
+        return subtle::Choice::from(0u8);
+    }
+    let mut eq = subtle::Choice::from(1u8);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        eq &= ct_ascii_to_lower(x).ct_eq(&ct_ascii_to_lower(y));
+    }
+    eq
+}
+
 impl DeviceRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns `true` if `pubkey_hex` (case-insensitive) belongs to any revoked device,
-    /// evaluated in constant time across all known revoked public keys.
+    /// evaluated in constant time across all known revoked public keys without heap allocations.
     pub fn is_pubkey_revoked(&self, pubkey_hex: &str) -> bool {
-        let normalized = pubkey_hex.to_ascii_lowercase();
-        if normalized.is_empty() {
+        let candidate = pubkey_hex.as_bytes();
+        if candidate.is_empty() {
             return false;
         }
         let mut found = subtle::Choice::from(0u8);
         for revoked_pk in &self.revoked_pubkeys {
-            let r_norm = revoked_pk.to_ascii_lowercase();
-            if r_norm.len() == normalized.len() {
-                found |= r_norm.as_bytes().ct_eq(normalized.as_bytes());
-            }
+            found |= ct_eq_ascii_ignore_case(revoked_pk.as_bytes(), candidate);
         }
         for dev in self.devices.values().filter(|d| d.revoked) {
-            let d_norm = dev.ed25519_pubkey_hex.to_ascii_lowercase();
-            if d_norm.len() == normalized.len() {
-                found |= d_norm.as_bytes().ct_eq(normalized.as_bytes());
-            }
+            found |= ct_eq_ascii_ignore_case(dev.ed25519_pubkey_hex.as_bytes(), candidate);
         }
         bool::from(found)
     }
@@ -278,10 +290,49 @@ impl DeviceRegistry {
     }
 }
 
+mod replay_guard_entries_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<String, BTreeMap<String, u64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut entries: Vec<(&str, &str, u64)> = Vec::new();
+        for (dev, streams) in map {
+            for (stream, &seq) in streams {
+                entries.push((dev.as_str(), stream.as_str(), seq));
+            }
+        }
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, BTreeMap<String, u64>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(String, String, u64)>::deserialize(deserializer)?;
+        let mut map: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        for (dev, stream, seq) in entries {
+            let entry = map.entry(dev).or_default().entry(stream).or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+        Ok(map)
+    }
+}
+
 /// Monotonic sequence tracker preventing replay attacks per `(device_id, stream)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayGuard {
-    last_seen: BTreeMap<(String, String), u64>,
+    #[serde(with = "replay_guard_entries_serde")]
+    last_seen: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl ReplayGuard {
@@ -291,7 +342,8 @@ impl ReplayGuard {
 
     pub fn last_seen_seq(&self, device_id: &str, stream: &str) -> u64 {
         self.last_seen
-            .get(&(device_id.to_string(), stream.to_string()))
+            .get(device_id)
+            .and_then(|streams| streams.get(stream))
             .copied()
             .unwrap_or(0)
     }
@@ -315,10 +367,18 @@ impl ReplayGuard {
 
     /// Records `seq` as accepted. Must only be called AFTER signature & AEAD verification succeed.
     pub fn commit(&mut self, device_id: &str, stream: &str, seq: u64) {
-        let key = (device_id.to_string(), stream.to_string());
-        let entry = self.last_seen.entry(key).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
+        if let Some(streams) = self.last_seen.get_mut(device_id) {
+            if let Some(entry) = streams.get_mut(stream) {
+                if seq > *entry {
+                    *entry = seq;
+                }
+            } else {
+                streams.insert(stream.to_string(), seq);
+            }
+        } else {
+            let mut streams = BTreeMap::new();
+            streams.insert(stream.to_string(), seq);
+            self.last_seen.insert(device_id.to_string(), streams);
         }
     }
 }
@@ -377,6 +437,67 @@ pub struct SealedSyncEnvelope {
     pub signature_base64: String,
 }
 
+pub(crate) fn collection_replay_stream_str(collection: SyncCollectionKind) -> &'static str {
+    match collection {
+        SyncCollectionKind::Bookmarks => "crdt:bookmarks",
+        SyncCollectionKind::History => "crdt:history",
+        SyncCollectionKind::OpenTabs => "crdt:open_tabs",
+        SyncCollectionKind::TabGroupsAndWorkspaces => "crdt:tab_groups_and_workspaces",
+        SyncCollectionKind::VaultCredentials => "crdt:vault_credentials",
+        SyncCollectionKind::Extensions => "crdt:extensions",
+        SyncCollectionKind::Settings => "crdt:settings",
+        SyncCollectionKind::ThemesAndBoosts => "crdt:themes_and_boosts",
+        SyncCollectionKind::KeybindsAndChains => "crdt:keybinds_and_chains",
+        SyncCollectionKind::ZoomAndSitePrefs => "crdt:zoom_and_site_prefs",
+    }
+}
+
+pub(crate) fn decode_24_b64(s: &str) -> Result<[u8; 24], TransportError> {
+    if s.len() > 36 {
+        return Err(TransportError::DecryptionFailed);
+    }
+    let mut tmp = [0u8; 36];
+    let n = BASE64
+        .decode_slice(s, &mut tmp)
+        .map_err(|_| TransportError::DecryptionFailed)?;
+    if n != 24 {
+        return Err(TransportError::DecryptionFailed);
+    }
+    let mut out = [0u8; 24];
+    out.copy_from_slice(&tmp[..24]);
+    Ok(out)
+}
+
+fn decode_64_b64_sig(s: &str) -> Result<[u8; 64], TransportError> {
+    if s.len() > 96 {
+        return Err(TransportError::InvalidSignature(
+            "signature must be 64 bytes".into(),
+        ));
+    }
+    let mut tmp = [0u8; 96];
+    let n = BASE64
+        .decode_slice(s, &mut tmp)
+        .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
+    if n != 64 {
+        return Err(TransportError::InvalidSignature(
+            "signature must be 64 bytes".into(),
+        ));
+    }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&tmp[..64]);
+    Ok(out)
+}
+
+pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        (s.len() / 4).saturating_mul(3).saturating_add(3),
+    ));
+    BASE64
+        .decode_vec(s, &mut *buf)
+        .map_err(|_| TransportError::DecryptionFailed)?;
+    Ok(buf)
+}
+
 impl SealedSyncEnvelope {
     /// Selects the appropriate domain-separated AEAD key from `SyncMasterKeys`:
     /// `VaultCredentials` uses the isolated `vault_subkey`; all other collections use `content_encryption_key`.
@@ -429,24 +550,17 @@ impl SealedSyncEnvelope {
         validate_identifier(chain_id)?;
 
         let payload_kind = payload.kind();
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(payload)
-                .map_err(|e| TransportError::Serialization(e.to_string()))?,
-        );
+        let mut buf = Zeroizing::new(Vec::with_capacity(512));
+        serde_json::to_writer(&mut *buf, payload)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
 
         let mut nonce_bytes = [0u8; 24];
         OsRng.fill_bytes(&mut nonce_bytes);
 
         let aad = build_canonical_aad(chain_id, collection, device_id, seq);
         let cipher = XChaCha20Poly1305::new(Key::from_slice(aead_key.as_bytes()));
-        let ciphertext = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: plaintext.as_slice(),
-                    aad: &aad,
-                },
-            )
+        cipher
+            .encrypt_in_place(XNonce::from_slice(&nonce_bytes), &aad, &mut *buf)
             .map_err(|_| TransportError::EncryptionFailed)?;
 
         let sender_pubkey_hex = hex::encode(sender_signing_key.verifying_key().as_bytes());
@@ -456,7 +570,7 @@ impl SealedSyncEnvelope {
             &aad,
             &sender_pubkey_hex,
             &nonce_bytes,
-            &ciphertext,
+            &buf,
         );
         let signature: Signature = sender_signing_key.sign(&transcript);
 
@@ -469,17 +583,21 @@ impl SealedSyncEnvelope {
             sender_pubkey_hex,
             seq,
             xnonce_base64: BASE64.encode(nonce_bytes),
-            ciphertext_base64: BASE64.encode(ciphertext),
+            ciphertext_base64: BASE64.encode(&*buf),
             signature_base64: BASE64.encode(signature.to_bytes()),
         })
     }
 
+    fn replay_stream_str(&self) -> &'static str {
+        match self.payload_kind {
+            EnvelopePayloadKind::CrdtDelta => collection_replay_stream_str(self.collection),
+            EnvelopePayloadKind::SendTab => "send_tab",
+        }
+    }
+
     /// Stream key used by `ReplayGuard` for monotonic anti-replay tracking.
     pub fn replay_stream_key(&self) -> String {
-        match self.payload_kind {
-            EnvelopePayloadKind::CrdtDelta => format!("crdt:{}", self.collection.as_str()),
-            EnvelopePayloadKind::SendTab => "send_tab".to_string(),
-        }
+        self.replay_stream_str().to_string()
     }
 
     /// Verifies chain membership, device revocation, monotonic anti-replay, Ed25519 signature,
@@ -516,37 +634,22 @@ impl SealedSyncEnvelope {
         // 1. Check device authorization & revocation
         registry.verify_authorized_sender(&self.device_id, &self.sender_pubkey_hex)?;
 
-        // 2. Pre-check monotonic anti-replay sequence
-        let stream_key = self.replay_stream_key();
-        replay_guard.check(&self.device_id, &stream_key, self.seq)?;
+        // 2. Pre-check monotonic anti-replay sequence (0 heap allocations)
+        let stream_key = self.replay_stream_str();
+        replay_guard.check(&self.device_id, stream_key, self.seq)?;
 
-        // 3. Decode cryptographic fields
-        let pubkey_vec = hex::decode(&self.sender_pubkey_hex)
-            .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
-        let pubkey_arr: [u8; 32] = pubkey_vec
-            .try_into()
+        // 3. Decode cryptographic fields into stack arrays / pre-sized zeroizing buffer
+        let mut pubkey_arr = [0u8; 32];
+        hex::decode_to_slice(&self.sender_pubkey_hex, &mut pubkey_arr)
             .map_err(|_| TransportError::InvalidSignature("public key must be 32 bytes".into()))?;
         let verifying_key = VerifyingKey::from_bytes(&pubkey_arr)
             .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
 
-        let sig_vec = BASE64
-            .decode(&self.signature_base64)
-            .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
-        let sig_arr: [u8; 64] = sig_vec
-            .try_into()
-            .map_err(|_| TransportError::InvalidSignature("signature must be 64 bytes".into()))?;
+        let sig_arr = decode_64_b64_sig(&self.signature_base64)?;
         let signature = Signature::from_bytes(&sig_arr);
 
-        let nonce_vec = BASE64
-            .decode(&self.xnonce_base64)
-            .map_err(|_| TransportError::DecryptionFailed)?;
-        let nonce_arr: [u8; 24] = nonce_vec
-            .try_into()
-            .map_err(|_| TransportError::DecryptionFailed)?;
-
-        let ciphertext = BASE64
-            .decode(&self.ciphertext_base64)
-            .map_err(|_| TransportError::DecryptionFailed)?;
+        let nonce_arr = decode_24_b64(&self.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         // 4. Verify Ed25519 signature over canonical transcript BEFORE decrypting
         let aad = build_canonical_aad(&self.chain_id, self.collection, &self.device_id, self.seq);
@@ -556,27 +659,19 @@ impl SealedSyncEnvelope {
             &aad,
             &self.sender_pubkey_hex,
             &nonce_arr,
-            &ciphertext,
+            &buf,
         );
         verifying_key
             .verify(&transcript, &signature)
             .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
 
-        // 5. Authenticate & decrypt XChaCha20-Poly1305 ciphertext with canonical AAD
+        // 5. Authenticate & decrypt XChaCha20-Poly1305 ciphertext in place with canonical AAD
         let cipher = XChaCha20Poly1305::new(Key::from_slice(aead_key.as_bytes()));
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&nonce_arr),
-                    Payload {
-                        msg: &ciphertext,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| TransportError::DecryptionFailed)?,
-        );
+        cipher
+            .decrypt_in_place(XNonce::from_slice(&nonce_arr), &aad, &mut *buf)
+            .map_err(|_| TransportError::DecryptionFailed)?;
 
-        let payload: SyncEnvelopePayload = serde_json::from_slice(plaintext.as_slice())
+        let payload: SyncEnvelopePayload = serde_json::from_slice(buf.as_slice())
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
 
         if payload.kind() != self.payload_kind {
@@ -601,7 +696,7 @@ impl SealedSyncEnvelope {
         }
 
         // 6. Advance monotonic replay watermark only after full cryptographic verification
-        replay_guard.commit(&self.device_id, &stream_key, self.seq);
+        replay_guard.commit(&self.device_id, stream_key, self.seq);
 
         Ok(payload)
     }
@@ -748,6 +843,7 @@ impl EncryptedFolderBackend {
         paths.sort();
 
         let mut envelopes = Vec::with_capacity(paths.len());
+        let mut bytes = Vec::with_capacity(4096);
         for path in paths {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -758,7 +854,11 @@ impl EncryptedFolderBackend {
             let Ok(file) = File::open(&path) else {
                 continue;
             };
-            let mut bytes = Vec::new();
+            bytes.clear();
+            let est = (meta.len() as usize).min(64 * 1024);
+            if bytes.capacity() < est {
+                bytes.reserve(est - bytes.len());
+            }
             if file
                 .take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
@@ -807,13 +907,12 @@ impl LanSyncTransport {
         Ok(())
     }
 
-    /// Encodes a `LanDiscoveryBeacon` into a compact UDP datagram payload.
+    /// Encodes a `LanDiscoveryBeacon` into a compact UDP datagram payload in a single allocation.
     pub fn encode_beacon(beacon: &LanDiscoveryBeacon) -> Result<Vec<u8>, TransportError> {
-        let body = serde_json::to_vec(beacon)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
-        let mut frame = Vec::with_capacity(4 + body.len());
+        let mut frame = Vec::with_capacity(256);
         frame.extend_from_slice(LAN_FRAME_MAGIC);
-        frame.extend_from_slice(&body);
+        serde_json::to_writer(&mut frame, beacon)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
         Ok(frame)
     }
 
@@ -871,24 +970,31 @@ impl LanSyncTransport {
         mullvad_killswitch_active: bool,
     ) -> Result<(), TransportError> {
         Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
-        let body = serde_json::to_vec(envelope)
+        let est_cap = 8 + 256 + envelope.ciphertext_base64.len();
+        let mut frame = Vec::with_capacity(est_cap.min(MAX_ENVELOPE_WIRE_BYTES + 8));
+        frame.extend_from_slice(&[0u8; 8]);
+        serde_json::to_writer(&mut frame, envelope)
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
-        if body.len() > MAX_ENVELOPE_WIRE_BYTES {
+        let body_len = frame.len() - 8;
+        if body_len > MAX_ENVELOPE_WIRE_BYTES {
             return Err(TransportError::MalformedFrame(
                 "Envelope exceeds maximum TCP frame size".into(),
             ));
         }
+        frame[0..4].copy_from_slice(LAN_FRAME_MAGIC);
+        frame[4..8].copy_from_slice(&(body_len as u32).to_be_bytes());
 
         let mut stream = TcpStream::connect_timeout(&peer_addr, timeout)?;
         stream.set_write_timeout(Some(timeout))?;
-        stream.write_all(LAN_FRAME_MAGIC)?;
-        stream.write_all(&(body.len() as u32).to_be_bytes())?;
-        stream.write_all(&body)?;
+        stream.write_all(&frame)?;
         stream.flush()?;
         Ok(())
     }
 
     /// Accepts one TCP connection on `listener` and reads a single framed `SealedSyncEnvelope`.
+    /// Enforces a single overall `Instant` deadline across the entire frame (defending against Slowloris)
+    /// and grows the receive buffer incrementally instead of pre-allocating `body_len` from an
+    /// unauthenticated 8-byte header.
     pub fn receive_envelope_tcp(
         listener: &TcpListener,
         timeout: Duration,
@@ -896,11 +1002,42 @@ impl LanSyncTransport {
         mullvad_killswitch_active: bool,
     ) -> Result<(SealedSyncEnvelope, SocketAddr), TransportError> {
         Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
+        if timeout.is_zero() {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "LAN TCP frame read timeout must be > 0",
+            )));
+        }
         let (mut stream, peer) = listener.accept()?;
-        stream.set_read_timeout(Some(timeout))?;
+        let deadline = std::time::Instant::now() + timeout;
 
         let mut header = [0u8; 8];
-        stream.read_exact(&mut header)?;
+        let mut header_read = 0usize;
+        while header_read < header.len() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "LAN TCP frame header read exceeded overall deadline",
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "LAN TCP frame header read exceeded overall deadline",
+                )));
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            let n = stream.read(&mut header[header_read..])?;
+            if n == 0 {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Peer closed LAN TCP stream before completing frame header",
+                )));
+            }
+            header_read += n;
+        }
         if &header[..4] != LAN_FRAME_MAGIC {
             return Err(TransportError::MalformedFrame(
                 "Invalid LAN TCP frame magic".into(),
@@ -913,10 +1050,98 @@ impl LanSyncTransport {
             )));
         }
 
-        let mut body = vec![0u8; body_len];
-        stream.read_exact(&mut body)?;
+        let mut body = Vec::with_capacity(body_len.min(64 * 1024));
+        let mut filled = 0usize;
+        while filled < body_len {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "LAN TCP frame read exceeded overall deadline",
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "LAN TCP frame read exceeded overall deadline",
+                )));
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            // Grow incrementally in bounded 64 KiB steps so unauthenticated headers cannot trigger OOM
+            let step = (body_len - filled).min(64 * 1024);
+            body.resize(filled + step, 0);
+            let n = stream.read(&mut body[filled..filled + step])?;
+            if n == 0 {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Peer closed LAN TCP stream before completing frame",
+                )));
+            }
+            filled += n;
+            body.truncate(filled);
+        }
+
         let envelope: SealedSyncEnvelope = serde_json::from_slice(&body)
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
         Ok((envelope, peer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn receive_envelope_tcp_rejects_truncated_large_header_and_slowloris_trickle() {
+        // 1. Advertising MAX_ENVELOPE_WIRE_BYTES (16 MiB) and immediately closing must return UnexpectedEof
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(LAN_FRAME_MAGIC).unwrap();
+            s.write_all(&(MAX_ENVELOPE_WIRE_BYTES as u32).to_be_bytes())
+                .unwrap();
+            // Close immediately without sending body bytes
+        });
+        let err = LanSyncTransport::receive_envelope_tcp(&listener, Duration::from_secs(1), true, false)
+            .expect_err("truncated 16 MiB header must fail");
+        client.join().unwrap();
+        assert!(matches!(
+            err,
+            TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        // 2. Slowloris trickle sending 1 byte every 50ms must fail overall deadline (150ms)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let slow_client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr2).unwrap();
+            let _ = s.write_all(LAN_FRAME_MAGIC);
+            let _ = s.write_all(&(1024u32).to_be_bytes());
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(50));
+                if s.write_all(&[b'{']).is_err() {
+                    break;
+                }
+            }
+        });
+        let err2 = LanSyncTransport::receive_envelope_tcp(
+            &listener2,
+            Duration::from_millis(150),
+            true,
+            false,
+        )
+        .expect_err("slowloris trickle must exceed overall deadline");
+        let _ = slow_client.join();
+        assert!(matches!(
+            err2,
+            TransportError::Io(ref io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+        ));
     }
 }

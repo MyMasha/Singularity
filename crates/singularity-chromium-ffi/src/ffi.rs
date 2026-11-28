@@ -1,8 +1,9 @@
 //! Safe Rust wrappers & `#[repr(C)]` C-ABI bindings to `libchromiumcontent` / `cef-rs`.
 
 use crate::hardening::{apply_deterministic_canvas_noise, compute_letterboxed_viewport, LetterboxGeometry};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// C-ABI configuration struct passed across the FFI boundary into `singularity_chromium_init`.
 #[repr(C)]
@@ -27,6 +28,7 @@ pub struct CBrowserViewHandle {
 }
 
 static ENGINE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static ENGINE_REF_COUNT: Mutex<usize> = Mutex::new(0);
 static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 // Self-contained C-ABI implementation exported when not linking external prebuilt libchromiumcontent.so
@@ -45,14 +47,9 @@ pub mod c_abi_shim {
 
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_create_view(
-        initial_url: *const c_char,
+        _initial_url: *const c_char,
         _isolated_origin: *const c_char,
     ) -> CBrowserViewHandle {
-        let _url = if initial_url.is_null() {
-            "singularity://newtab"
-        } else {
-            CStr::from_ptr(initial_url).to_str().unwrap_or("singularity://newtab")
-        };
         let id = NEXT_VIEW_ID.fetch_add(1, Ordering::SeqCst);
         CBrowserViewHandle {
             view_id: id,
@@ -67,6 +64,14 @@ pub mod c_abi_shim {
 
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_resume_view(_handle: CBrowserViewHandle) -> i32 {
+        0
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn singularity_chromium_destroy_view(handle: CBrowserViewHandle) -> i32 {
+        if handle.view_id == 0 {
+            return -1;
+        }
         0
     }
 
@@ -88,6 +93,7 @@ extern "C" {
     ) -> CBrowserViewHandle;
     pub fn singularity_chromium_freeze_view(handle: CBrowserViewHandle) -> i32;
     pub fn singularity_chromium_resume_view(handle: CBrowserViewHandle) -> i32;
+    pub fn singularity_chromium_destroy_view(handle: CBrowserViewHandle) -> i32;
     pub fn singularity_chromium_shutdown();
 }
 
@@ -104,10 +110,19 @@ impl ChromiumEngineBridge {
         cli_switches: Vec<String>,
         session_seed: String,
     ) -> Result<Self, String> {
-        let rc = unsafe { singularity_chromium_init(&params as *const CChromiumInitParams) };
-        if rc != 0 {
-            return Err(format!("singularity_chromium_init failed with error code {}", rc));
+        let mut refs = ENGINE_REF_COUNT
+            .lock()
+            .map_err(|_| "ChromiumEngineBridge lifecycle mutex poisoned".to_string())?;
+        let next_refs = refs
+            .checked_add(1)
+            .ok_or_else(|| "ChromiumEngineBridge reference count overflow".to_string())?;
+        if *refs == 0 {
+            let rc = unsafe { singularity_chromium_init(&params as *const CChromiumInitParams) };
+            if rc != 0 {
+                return Err(format!("singularity_chromium_init failed with error code {}", rc));
+            }
         }
+        *refs = next_refs;
         Ok(Self {
             params,
             cli_switches,
@@ -119,15 +134,31 @@ impl ChromiumEngineBridge {
         let c_url = CString::new(url).map_err(|e| e.to_string())?;
         let c_origin = CString::new(origin_domain).map_err(|e| e.to_string())?;
         let handle = unsafe { singularity_chromium_create_view(c_url.as_ptr(), c_origin.as_ptr()) };
+        if handle.view_id == 0 {
+            return Err("singularity_chromium_create_view returned invalid handle (view_id=0)".into());
+        }
         Ok(handle)
     }
 
     pub fn freeze_view(&self, handle: CBrowserViewHandle) -> bool {
+        if handle.view_id == 0 {
+            return false;
+        }
         (unsafe { singularity_chromium_freeze_view(handle) }) == 0
     }
 
     pub fn resume_view(&self, handle: CBrowserViewHandle) -> bool {
+        if handle.view_id == 0 {
+            return false;
+        }
         (unsafe { singularity_chromium_resume_view(handle) }) == 0
+    }
+
+    pub fn destroy_view(&self, handle: CBrowserViewHandle) -> bool {
+        if handle.view_id == 0 {
+            return false;
+        }
+        (unsafe { singularity_chromium_destroy_view(handle) }) == 0
     }
 
     pub fn scrub_canvas_readback(&self, rgba_buffer: &mut [u8], origin: &str) {
@@ -149,8 +180,63 @@ impl ChromiumEngineBridge {
 
 impl Drop for ChromiumEngineBridge {
     fn drop(&mut self) {
-        unsafe {
-            singularity_chromium_shutdown();
+        if let Ok(mut refs) = ENGINE_REF_COUNT.lock() {
+            if *refs > 0 {
+                *refs -= 1;
+                if *refs == 0 {
+                    unsafe {
+                        singularity_chromium_shutdown();
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_params() -> CChromiumInitParams {
+        CChromiumInitParams {
+            sandbox_level: 3,
+            strict_site_isolation: true,
+            v8_sparkplug_enabled: true,
+            v8_maglev_enabled: false,
+            v8_turbofan_enabled: false,
+            v8_jitless_mode: true,
+            webrtc_disable_non_proxied_udp: true,
+            target_frame_rate_hz: 60,
+        }
+    }
+
+    #[test]
+    fn test_refcounted_bridge_lifecycle_and_destroy_view() {
+        let b1 = ChromiumEngineBridge::initialize(test_params(), vec![], "seed1".into())
+            .expect("first bridge init");
+        let b2 = ChromiumEngineBridge::initialize(test_params(), vec![], "seed2".into())
+            .expect("second bridge init");
+        assert!(ENGINE_INITIALIZED.load(Ordering::SeqCst));
+
+        let handle = b1
+            .spawn_isolated_view("https://example.org", "example.org")
+            .expect("valid handle");
+        assert!(handle.view_id > 0);
+        assert!(b1.freeze_view(handle));
+        assert!(b1.resume_view(handle));
+        assert!(b1.destroy_view(handle));
+        assert!(!b1.destroy_view(CBrowserViewHandle {
+            view_id: 0,
+            os_process_id: 0,
+        }));
+
+        drop(b1);
+        // Second bridge is still alive: engine must remain initialized
+        assert!(ENGINE_INITIALIZED.load(Ordering::SeqCst));
+        let handle2 = b2
+            .spawn_isolated_view("https://mullvad.net", "mullvad.net")
+            .expect("valid handle2");
+        assert!(b2.destroy_view(handle2));
+        drop(b2);
     }
 }

@@ -21,6 +21,20 @@ pub const LUFS_TARGET_STREAMING: f64 = -14.0;
 /// Standard podcast / mobile spoken-word loudness target (`-16.0 LUFS`).
 pub const LUFS_TARGET_PODCAST: f64 = -16.0;
 
+/// Natural log of 10 divided by 20 for fast dB -> linear gain conversion via `.exp()`.
+const DB_TO_LN_SCALE: f64 = std::f64::consts::LN_10 / 20.0;
+
+/// Control-rate block size (stereo frames) for loudness & compressor gain updates (~0.67 ms @ 48 kHz).
+const DSP_BLOCK_FRAMES: usize = 32;
+
+/// Equalizer biquad processing block size (stereo frames) keeping filter state in registers.
+const EQ_BLOCK_FRAMES: usize = 64;
+
+#[inline]
+fn db_to_linear(db: f64) -> f64 {
+    (db * DB_TO_LN_SCALE).exp()
+}
+
 /// ITU-R BS.1770-4 absolute silence gate threshold (`-70.0 LUFS`).
 const EBU_R128_ABSOLUTE_GATE_LUFS: f64 = -70.0;
 
@@ -215,11 +229,19 @@ impl BiquadFilter {
     }
 
     #[inline]
-    fn process_stereo_frame(&mut self, left: f64, right: f64) -> (f64, f64) {
-        // Sanitize non-finite inputs and protect delay state against NaN/±Inf propagation
-        let safe_l = if left.is_finite() { left } else { 0.0 };
-        let safe_r = if right.is_finite() { right } else { 0.0 };
+    fn is_unity_idle(&self) -> bool {
+        (self.b0 - 1.0).abs() < 1e-12
+            && (self.b1 - self.a1).abs() < 1e-12
+            && (self.b2 - self.a2).abs() < 1e-12
+            && self.z1_left == 0.0
+            && self.z2_left == 0.0
+            && self.z1_right == 0.0
+            && self.z2_right == 0.0
+    }
 
+    #[inline]
+    fn process_stereo_block(&mut self, left: &mut [f64], right: &mut [f64]) {
+        debug_assert_eq!(left.len(), right.len());
         if !self.z1_left.is_finite() || !self.z2_left.is_finite() {
             self.z1_left = 0.0;
             self.z2_left = 0.0;
@@ -229,31 +251,47 @@ impl BiquadFilter {
             self.z2_right = 0.0;
         }
 
-        let mut out_l = self.b0 * safe_l + self.z1_left;
-        let next_z1_l = self.b1 * safe_l - self.a1 * out_l + self.z2_left;
-        let next_z2_l = self.b2 * safe_l - self.a2 * out_l;
-        if out_l.is_finite() && next_z1_l.is_finite() && next_z2_l.is_finite() {
-            self.z1_left = flush_denormal(next_z1_l);
-            self.z2_left = flush_denormal(next_z2_l);
+        let b0 = self.b0;
+        let b1 = self.b1;
+        let b2 = self.b2;
+        let a1 = self.a1;
+        let a2 = self.a2;
+
+        let mut z1_l = self.z1_left;
+        let mut z2_l = self.z2_left;
+        for sample in left.iter_mut() {
+            let x = *sample;
+            let y = b0 * x + z1_l;
+            z1_l = b1 * x - a1 * y + z2_l;
+            z2_l = b2 * x - a2 * y;
+            *sample = y;
+        }
+        if z1_l.is_finite() && z2_l.is_finite() {
+            self.z1_left = flush_denormal(z1_l);
+            self.z2_left = flush_denormal(z2_l);
         } else {
             self.z1_left = 0.0;
             self.z2_left = 0.0;
-            out_l = 0.0;
+            left.fill(0.0);
         }
 
-        let mut out_r = self.b0 * safe_r + self.z1_right;
-        let next_z1_r = self.b1 * safe_r - self.a1 * out_r + self.z2_right;
-        let next_z2_r = self.b2 * safe_r - self.a2 * out_r;
-        if out_r.is_finite() && next_z1_r.is_finite() && next_z2_r.is_finite() {
-            self.z1_right = flush_denormal(next_z1_r);
-            self.z2_right = flush_denormal(next_z2_r);
+        let mut z1_r = self.z1_right;
+        let mut z2_r = self.z2_right;
+        for sample in right.iter_mut() {
+            let x = *sample;
+            let y = b0 * x + z1_r;
+            z1_r = b1 * x - a1 * y + z2_r;
+            z2_r = b2 * x - a2 * y;
+            *sample = y;
+        }
+        if z1_r.is_finite() && z2_r.is_finite() {
+            self.z1_right = flush_denormal(z1_r);
+            self.z2_right = flush_denormal(z2_r);
         } else {
             self.z1_right = 0.0;
             self.z2_right = 0.0;
-            out_r = 0.0;
+            right.fill(0.0);
         }
-
-        (out_l, out_r)
     }
 }
 
@@ -275,19 +313,27 @@ fn flush_denormal(v: f64) -> f64 {
     }
 }
 
-/// Hyperbolic tangent soft-knee brickwall limiter guaranteeing output strictly within `[-1.0, 1.0]`,
-/// remaining transparent below `0.90` amplitude and smoothly saturating peaks up to `600%` (`+15.6 dB`) boost.
+/// Smooth soft-knee brickwall limiter guaranteeing output strictly within `[-1.0, 1.0]`,
+/// remaining transparent below `0.90` amplitude and smoothly saturating peaks up to `600%`
+/// (`+15.6 dB`) boost using a C1-continuous Padé `[3/2]` rational approximation of `tanh`.
 #[inline]
 pub fn soft_clip_sample(x: f64) -> f64 {
     if !x.is_finite() {
         return 0.0;
     }
-    let clipped = if x.abs() <= 0.90 {
-        x
+    let ax = x.abs();
+    if ax <= 0.90 {
+        return x;
+    }
+    let u = (ax - 0.90) * 10.0;
+    let sat = if u >= 3.0 {
+        1.0
     } else {
-        x.signum() * (0.90 + 0.10 * ((x.abs() - 0.90) * 10.0).tanh())
+        let u2 = u * u;
+        u * (27.0 + u2) / (27.0 + 9.0 * u2)
     };
-    clipped.clamp(-1.0, 1.0)
+    let mag = (0.90 + 0.10 * sat).min(1.0);
+    mag.copysign(x)
 }
 
 /// 10-Band Parametric Equalizer and 0%–600% (`+15.6 dB`) Volume Boost DSP Processor.
@@ -414,37 +460,60 @@ impl TenBandParametricEqualizer {
     }
 
     /// Processes an interleaved stereo float32 PCM buffer through all 10 biquad bands
-    /// and applies the 0%–600% volume booster with a soft-knee hyperbolic tangent limiter.
+    /// and applies the 0%–600% volume booster with a soft-knee limiter.
     /// Sanitizes any non-finite (`NaN`/`±Inf`) input samples to `0.0` so filter state is never poisoned.
     pub fn process_interleaved_stereo_pcm(&mut self, pcm_stereo: &mut [f32]) {
         let linear_gain = self.volume_boost_percent / 100.0;
+        let stereo_chunks = pcm_stereo.as_chunks_mut::<2>().0;
 
-        for frame in pcm_stereo.as_chunks_mut::<2>().0 {
-            let mut l = if frame[0].is_finite() {
-                frame[0] as f64
-            } else {
-                0.0
-            };
-            let mut r = if frame[1].is_finite() {
-                frame[1] as f64
-            } else {
-                0.0
-            };
+        if !self.enabled {
+            for frame in stereo_chunks {
+                let l = if frame[0].is_finite() {
+                    (frame[0] as f64) * linear_gain
+                } else {
+                    0.0
+                };
+                let r = if frame[1].is_finite() {
+                    (frame[1] as f64) * linear_gain
+                } else {
+                    0.0
+                };
+                frame[0] = soft_clip_sample(l) as f32;
+                frame[1] = soft_clip_sample(r) as f32;
+            }
+        } else {
+            let mut buf_l = [0.0f64; EQ_BLOCK_FRAMES];
+            let mut buf_r = [0.0f64; EQ_BLOCK_FRAMES];
 
-            if self.enabled {
+            for block in stereo_chunks.chunks_mut(EQ_BLOCK_FRAMES) {
+                let n = block.len();
+                for (i, frame) in block.iter().enumerate() {
+                    buf_l[i] = if frame[0].is_finite() {
+                        frame[0] as f64
+                    } else {
+                        0.0
+                    };
+                    buf_r[i] = if frame[1].is_finite() {
+                        frame[1] as f64
+                    } else {
+                        0.0
+                    };
+                }
+
+                let slice_l = &mut buf_l[..n];
+                let slice_r = &mut buf_r[..n];
                 for filter in &mut self.filters {
-                    let (nl, nr) = filter.process_stereo_frame(l, r);
-                    l = nl;
-                    r = nr;
+                    if !filter.is_unity_idle() {
+                        filter.process_stereo_block(slice_l, slice_r);
+                    }
+                }
+
+                for (i, frame) in block.iter_mut().enumerate() {
+                    // Soft-knee saturation limiter above 0.90 amplitude to prevent harsh digital clipping up to 600% boost
+                    frame[0] = soft_clip_sample(buf_l[i] * linear_gain) as f32;
+                    frame[1] = soft_clip_sample(buf_r[i] * linear_gain) as f32;
                 }
             }
-
-            l *= linear_gain;
-            r *= linear_gain;
-
-            // Soft-knee saturation limiter above 0.90 amplitude to prevent harsh digital clipping up to 600% boost
-            frame[0] = soft_clip_sample(l) as f32;
-            frame[1] = soft_clip_sample(r) as f32;
         }
 
         // Sanitize trailing odd sample if buffer length is not a multiple of 2
@@ -600,42 +669,63 @@ impl LoudnessNormalizer {
             return;
         }
 
-        let attack_coeff = (-1.0 / ((self.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let release_coeff = (-1.0 / ((self.release_ms / 1000.0) * self.sample_rate_hz)).exp();
+        let attack_coeff_sample = (-1.0 / ((self.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
+        let release_coeff_sample =
+            (-1.0 / ((self.release_ms / 1000.0) * self.sample_rate_hz)).exp();
+        let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
+        let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
         let window_len = self.energy_window.len().max(1);
 
-        for frame in pcm_stereo.as_chunks_mut::<2>().0 {
-            let l = if frame[0].is_finite() {
-                frame[0] as f64
-            } else {
-                0.0
-            };
-            let r = if frame[1].is_finite() {
-                frame[1] as f64
-            } else {
-                0.0
-            };
+        let mut orig_l = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut orig_r = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut kw_l = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut kw_r = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut prev_linear_gain = db_to_linear(self.current_gain_db);
 
-            // 1. ITU-R BS.1770-4 2-stage K-weighting
-            let (s1_l, s1_r) = self.stage1_pre.process_stereo_frame(l, r);
-            let (kw_l, kw_r) = self.stage2_rlb.process_stereo_frame(s1_l, s1_r);
-            let frame_energy = kw_l * kw_l + kw_r * kw_r;
+        for block in pcm_stereo.as_chunks_mut::<2>().0.chunks_mut(DSP_BLOCK_FRAMES) {
+            let n = block.len();
+            for (i, frame) in block.iter().enumerate() {
+                let l = if frame[0].is_finite() {
+                    frame[0] as f64
+                } else {
+                    0.0
+                };
+                let r = if frame[1].is_finite() {
+                    frame[1] as f64
+                } else {
+                    0.0
+                };
+                orig_l[i] = l;
+                orig_r[i] = r;
+                kw_l[i] = l;
+                kw_r[i] = r;
+            }
+
+            // 1. ITU-R BS.1770-4 2-stage K-weighting (block-pipelined)
+            self.stage1_pre
+                .process_stereo_block(&mut kw_l[..n], &mut kw_r[..n]);
+            self.stage2_rlb
+                .process_stereo_block(&mut kw_l[..n], &mut kw_r[..n]);
 
             // 2. Sliding 400 ms mean-square energy window with periodic exact resummation
-            let evicted = self.energy_window[self.window_pos];
-            self.energy_window[self.window_pos] = frame_energy;
-            self.window_pos += 1;
-            if self.filled_frames < window_len {
-                self.filled_frames += 1;
-            }
-            if self.window_pos >= window_len {
-                self.window_pos = 0;
-                self.running_energy_sum = self.energy_window.iter().sum::<f64>().max(0.0);
-            } else {
-                self.running_energy_sum =
-                    (self.running_energy_sum - evicted + frame_energy).max(0.0);
+            for i in 0..n {
+                let frame_energy = kw_l[i] * kw_l[i] + kw_r[i] * kw_r[i];
+                let evicted = self.energy_window[self.window_pos];
+                self.energy_window[self.window_pos] = frame_energy;
+                self.window_pos += 1;
+                if self.filled_frames < window_len {
+                    self.filled_frames += 1;
+                }
+                if self.window_pos >= window_len {
+                    self.window_pos = 0;
+                    self.running_energy_sum = self.energy_window.iter().sum::<f64>().max(0.0);
+                } else {
+                    self.running_energy_sum =
+                        (self.running_energy_sum - evicted + frame_energy).max(0.0);
+                }
             }
 
+            // 3. Decimated control-rate loudness + smoothed makeup gain (1x per 32 frames)
             let mean_square = self.running_energy_sum / (self.filled_frames as f64);
             let measured_lufs = if mean_square > 1e-12 {
                 -0.691 + 10.0 * mean_square.log10()
@@ -644,7 +734,6 @@ impl LoudnessNormalizer {
             };
             self.current_loudness_lufs = measured_lufs;
 
-            // 3. Absolute silence gate (-70 LUFS) + smoothed makeup gain
             let target_gain_db = if measured_lufs <= EBU_R128_ABSOLUTE_GATE_LUFS {
                 0.0
             } else {
@@ -652,16 +741,27 @@ impl LoudnessNormalizer {
             };
 
             let coeff = if target_gain_db < self.current_gain_db {
-                attack_coeff
+                if n == DSP_BLOCK_FRAMES {
+                    attack_coeff_full
+                } else {
+                    attack_coeff_sample.powi(n as i32)
+                }
+            } else if n == DSP_BLOCK_FRAMES {
+                release_coeff_full
             } else {
-                release_coeff
+                release_coeff_sample.powi(n as i32)
             };
             self.current_gain_db =
                 coeff * self.current_gain_db + (1.0 - coeff) * target_gain_db;
 
-            let linear_gain = 10.0_f64.powf(self.current_gain_db / 20.0);
-            frame[0] = soft_clip_sample(l * linear_gain) as f32;
-            frame[1] = soft_clip_sample(r * linear_gain) as f32;
+            let next_linear_gain = db_to_linear(self.current_gain_db);
+            let gain_step = (next_linear_gain - prev_linear_gain) / (n as f64);
+            for (i, frame) in block.iter_mut().enumerate() {
+                let linear_gain = prev_linear_gain + gain_step * ((i + 1) as f64);
+                frame[0] = soft_clip_sample(orig_l[i] * linear_gain) as f32;
+                frame[1] = soft_clip_sample(orig_r[i] * linear_gain) as f32;
+            }
+            prev_linear_gain = next_linear_gain;
         }
     }
 }
@@ -874,28 +974,42 @@ impl DynamicRangeCompressor {
             return;
         }
 
-        let attack_coeff = (-1.0 / ((self.config.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let release_coeff =
+        let attack_coeff_sample =
+            (-1.0 / ((self.config.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
+        let release_coeff_sample =
             (-1.0 / ((self.config.release_ms / 1000.0) * self.sample_rate_hz)).exp();
+        let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
+        let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
         let threshold = self.config.threshold_db;
-        let ratio = self.config.ratio;
+        let inv_ratio_minus_one = (1.0 / self.config.ratio) - 1.0;
         let knee = self.config.knee_db;
         let half_knee = knee * 0.5;
+        let inv_two_knee = if knee > 0.0 { 1.0 / (2.0 * knee) } else { 0.0 };
         let makeup = self.config.makeup_gain_db;
 
-        for frame in pcm_stereo.as_chunks_mut::<2>().0 {
-            let l = if frame[0].is_finite() {
-                frame[0] as f64
-            } else {
-                0.0
-            };
-            let r = if frame[1].is_finite() {
-                frame[1] as f64
-            } else {
-                0.0
-            };
+        let mut orig_l = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut orig_r = [0.0f64; DSP_BLOCK_FRAMES];
+        let mut prev_linear_gain = db_to_linear(self.smoothed_gain_reduction_db + makeup);
 
-            let peak = l.abs().max(r.abs());
+        for block in pcm_stereo.as_chunks_mut::<2>().0.chunks_mut(DSP_BLOCK_FRAMES) {
+            let n = block.len();
+            let mut peak = 0.0f64;
+            for (i, frame) in block.iter().enumerate() {
+                let l = if frame[0].is_finite() {
+                    frame[0] as f64
+                } else {
+                    0.0
+                };
+                let r = if frame[1].is_finite() {
+                    frame[1] as f64
+                } else {
+                    0.0
+                };
+                orig_l[i] = l;
+                orig_r[i] = r;
+                peak = peak.max(l.abs().max(r.abs()));
+            }
+
             let level_db = if peak > 1e-9 {
                 20.0 * peak.log10()
             } else {
@@ -906,27 +1020,36 @@ impl DynamicRangeCompressor {
             let overshoot = level_db - threshold;
             let target_gr_db = if knee > 0.0 && overshoot > -half_knee && overshoot < half_knee {
                 let x = overshoot + half_knee;
-                ((1.0 / ratio) - 1.0) * (x * x) / (2.0 * knee)
+                inv_ratio_minus_one * (x * x) * inv_two_knee
             } else if overshoot >= half_knee {
-                overshoot * ((1.0 / ratio) - 1.0)
+                overshoot * inv_ratio_minus_one
             } else {
                 0.0
             };
 
-            // Smooth gain reduction: attack when compressing deeper, release when recovering
+            // Smooth gain reduction at control block rate (1x per 32 frames)
             let coeff = if target_gr_db < self.smoothed_gain_reduction_db {
-                attack_coeff
+                if n == DSP_BLOCK_FRAMES {
+                    attack_coeff_full
+                } else {
+                    attack_coeff_sample.powi(n as i32)
+                }
+            } else if n == DSP_BLOCK_FRAMES {
+                release_coeff_full
             } else {
-                release_coeff
+                release_coeff_sample.powi(n as i32)
             };
             self.smoothed_gain_reduction_db =
                 coeff * self.smoothed_gain_reduction_db + (1.0 - coeff) * target_gr_db;
 
-            let total_gain_db = self.smoothed_gain_reduction_db + makeup;
-            let linear_gain = 10.0_f64.powf(total_gain_db / 20.0);
-
-            frame[0] = soft_clip_sample(l * linear_gain) as f32;
-            frame[1] = soft_clip_sample(r * linear_gain) as f32;
+            let next_linear_gain = db_to_linear(self.smoothed_gain_reduction_db + makeup);
+            let gain_step = (next_linear_gain - prev_linear_gain) / (n as f64);
+            for (i, frame) in block.iter_mut().enumerate() {
+                let linear_gain = prev_linear_gain + gain_step * ((i + 1) as f64);
+                frame[0] = soft_clip_sample(orig_l[i] * linear_gain) as f32;
+                frame[1] = soft_clip_sample(orig_r[i] * linear_gain) as f32;
+            }
+            prev_linear_gain = next_linear_gain;
         }
     }
 }

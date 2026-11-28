@@ -3,15 +3,16 @@
 //! Provider Preset Catalogue, Captive Portal Fallback Policy, and Partitioned HSTS Store.
 
 use crate::blocker::{
-    domain_hierarchy, extract_etld_plus_one, normalize_host, FilterDecision, NetworkResourceType,
+    normalize_host_cow, registrable_suffix, DomainHierarchy, FilterDecision, NetworkResourceType,
     UBlockNetworkEngine,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-#[cfg(not(target_os = "windows"))]
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DNS_TYPE_A: u16 = 1;
@@ -320,6 +321,7 @@ pub struct EncryptedDnsResolver {
     fallback_policy: DnsFallbackPolicy,
     captive_portal_state: CaptivePortalState,
     cache: HashMap<String, CachedDnsEntry>,
+    cache_order: VecDeque<(String, u64)>,
     cache_insert_seq: u64,
     custom_transport: Option<DohTransportFn>,
     allow_explicit_loopback: bool,
@@ -345,6 +347,7 @@ impl EncryptedDnsResolver {
             fallback_policy: DnsFallbackPolicy::StrictFailClosed,
             captive_portal_state: CaptivePortalState::None,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
             cache_insert_seq: 0,
             custom_transport: None,
             allow_explicit_loopback: false,
@@ -360,6 +363,7 @@ impl EncryptedDnsResolver {
             fallback_policy: DnsFallbackPolicy::StrictFailClosed,
             captive_portal_state: CaptivePortalState::None,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
             cache_insert_seq: 0,
             custom_transport: None,
             allow_explicit_loopback: false,
@@ -434,27 +438,75 @@ impl EncryptedDnsResolver {
         let expires_at_unix = now.saturating_add(u64::from(record.ttl_seconds.max(1)));
 
         if !self.cache.contains_key(&key) && self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            // Purge expired entries first before evicting live entries.
-            self.cache.retain(|_, entry| entry.expires_at_unix > now);
-
-            // If still at capacity, evict the oldest inserted entries.
-            while self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                let oldest_key = self
-                    .cache
-                    .iter()
-                    .min_by_key(|(_, entry)| (entry.inserted_seq, entry.expires_at_unix))
-                    .map(|(k, _)| k.clone());
-                match oldest_key {
-                    Some(k) => {
-                        self.cache.remove(&k);
+            // Fast-path: drop stale/expired queue head entries before doing a full retain scan.
+            loop {
+                let action = match self.cache_order.front() {
+                    Some((front_key, front_seq)) => match self.cache.get(front_key) {
+                        Some(entry)
+                            if entry.inserted_seq == *front_seq && entry.expires_at_unix > now =>
+                        {
+                            0u8
+                        }
+                        Some(entry) if entry.inserted_seq == *front_seq => 1u8,
+                        _ => 2u8,
+                    },
+                    None => 0u8,
+                };
+                match action {
+                    0 => break,
+                    1 => {
+                        if let Some((k, _)) = self.cache_order.pop_front() {
+                            self.cache.remove(&k);
+                        }
                     }
-                    None => break,
+                    _ => {
+                        self.cache_order.pop_front();
+                    }
+                }
+            }
+
+            // Purge any remaining expired entries if still at capacity.
+            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                self.cache.retain(|_, entry| entry.expires_at_unix > now);
+            }
+
+            // O(1) amortized FIFO eviction of oldest inserted entries.
+            while self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                if let Some((oldest_key, oldest_seq)) = self.cache_order.pop_front() {
+                    if self
+                        .cache
+                        .get(&oldest_key)
+                        .is_some_and(|e| e.inserted_seq == oldest_seq)
+                    {
+                        self.cache.remove(&oldest_key);
+                    }
+                } else {
+                    let oldest_key = self
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, entry)| (entry.inserted_seq, entry.expires_at_unix))
+                        .map(|(k, _)| k.clone());
+                    match oldest_key {
+                        Some(k) => {
+                            self.cache.remove(&k);
+                        }
+                        None => break,
+                    }
                 }
             }
         }
 
         self.cache_insert_seq = self.cache_insert_seq.saturating_add(1);
         let inserted_seq = self.cache_insert_seq;
+        self.cache_order.push_back((key.clone(), inserted_seq));
+        // Compact stale overwritten entries from the queue head if the queue grows past 2x capacity.
+        if self.cache_order.len() > MAX_DNS_CACHE_ENTRIES * 2 {
+            self.cache_order.retain(|(k, seq)| {
+                self.cache
+                    .get(k)
+                    .is_some_and(|e| e.inserted_seq == *seq && e.expires_at_unix > now)
+            });
+        }
         self.cache.insert(
             key,
             CachedDnsEntry {
@@ -487,32 +539,63 @@ impl EncryptedDnsResolver {
     pub fn clear_cache(&mut self) -> usize {
         let n = self.cache.len();
         self.cache.clear();
+        self.cache_order.clear();
         n
     }
 
     /// Normalizes the configured endpoint into a strict HTTPS DoH URL.
-    /// Rejects cleartext schemes (`http://`, `udp://`, etc.) to prevent silent downgrade.
+    /// Rejects cleartext schemes (`http://`, `udp://`, etc.), embedded credentials (`user@`),
+    /// and loopback/private/link-local/metadata IP literals to prevent downgrade and SSRF.
     pub fn doh_endpoint_url(&self) -> Result<String, String> {
         let ep = self.primary_doq_endpoint.trim();
-        if let Some(rest) = ep.strip_prefix("https://") {
-            let host_part = rest.split('/').next().unwrap_or("");
-            if host_part.is_empty() || ep.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err("Invalid DoH HTTPS endpoint URL".into());
-            }
-            return Ok(ep.to_string());
+        if ep.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Invalid DNS endpoint URL".into());
         }
-        if let Some(rest) = ep.strip_prefix("quic://") {
-            let host_and_port = rest.split('/').next().unwrap_or("");
-            let host = host_and_port.split(':').next().unwrap_or("");
-            if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err("Invalid DoQ endpoint host for DoH HTTPS mapping".into());
+        let normalized = if let Some(rest) = ep.strip_prefix("https://") {
+            let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err("Invalid DoH HTTPS endpoint authority".into());
             }
-            return Ok(format!("https://{}/dns-query", host));
+            ep.to_string()
+        } else if let Some(rest) = ep.strip_prefix("quic://") {
+            let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err("Invalid DoQ endpoint authority".into());
+            }
+            let host = if let Some(bracketed) = authority.strip_prefix('[') {
+                let (v6, _) = bracketed
+                    .split_once(']')
+                    .ok_or_else(|| "Malformed IPv6 DoQ endpoint".to_string())?;
+                format!("[{}]", v6)
+            } else {
+                authority.split(':').next().unwrap_or("").to_string()
+            };
+            if host.is_empty() {
+                return Err("Invalid DoQ endpoint host".into());
+            }
+            format!("https://{}/dns-query", host)
+        } else {
+            return Err(format!(
+                "Refusing non-encrypted DNS endpoint '{}': only https:// (DoH) or quic:// (DoQ->DoH) endpoints are permitted",
+                ep
+            ));
+        };
+
+        let host = normalize_host_cow(&normalized);
+        if host.is_empty()
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+        {
+            return Err("Refusing loopback/local DoH endpoint".into());
         }
-        Err(format!(
-            "Refusing non-encrypted DNS endpoint '{}': only https:// (DoH) or quic:// (DoQ->DoH) endpoints are permitted",
-            ep
-        ))
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_disallowed_doh_ip(ip) {
+                return Err(format!("Refusing private/loopback DoH endpoint IP '{}'", ip));
+            }
+        }
+        Ok(normalized)
     }
 
     /// Resolves `hostname` via encrypted DoH (RFC 8484 / DoH JSON), honoring TTL expiration,
@@ -570,21 +653,28 @@ impl EncryptedDnsResolver {
             }
         };
 
-        for cname_target in &record.canonical_cname_chain {
-            let decision = blocker.evaluate_request(
-                &format!("https://{}/", cname_target),
-                cname_target,
-                &key,
-                NetworkResourceType::XmlHttpRequestFetch,
-            );
-            if matches!(
-                decision,
-                FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
-            ) {
-                return DnsResolutionOutcome::BlockedCnameCloakedTracker {
-                    disguised_first_party_host: key,
-                    unmasked_tracker_cname: cname_target.clone(),
-                };
+        if !record.canonical_cname_chain.is_empty() {
+            let mut url_buf = String::with_capacity(64);
+            for cname_target in &record.canonical_cname_chain {
+                url_buf.clear();
+                url_buf.push_str("https://");
+                url_buf.push_str(cname_target);
+                url_buf.push('/');
+                let decision = blocker.evaluate_request(
+                    &url_buf,
+                    cname_target,
+                    &key,
+                    NetworkResourceType::XmlHttpRequestFetch,
+                );
+                if matches!(
+                    decision,
+                    FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
+                ) {
+                    return DnsResolutionOutcome::BlockedCnameCloakedTracker {
+                        disguised_first_party_host: key,
+                        unmasked_tracker_cname: cname_target.clone(),
+                    };
+                }
             }
         }
 
@@ -596,12 +686,28 @@ impl EncryptedDnsResolver {
         let query_a = build_dns_wire_query(hostname, DNS_TYPE_A)?;
         let query_aaaa = build_dns_wire_query(hostname, DNS_TYPE_AAAA)?;
 
-        let res_a = self
-            .execute_doh_query(&doh_url, &query_a)
-            .and_then(|bytes| parse_doh_response_auto(hostname, &bytes));
-        let res_aaaa = self
-            .execute_doh_query(&doh_url, &query_aaaa)
-            .and_then(|bytes| parse_doh_response_auto(hostname, &bytes));
+        let (res_a, res_aaaa) = if let Some(ref transport) = self.custom_transport {
+            let a = transport(&doh_url, &query_a)
+                .and_then(|bytes| parse_doh_response_auto(hostname, &bytes));
+            let aaaa = transport(&doh_url, &query_aaaa)
+                .and_then(|bytes| parse_doh_response_auto(hostname, &bytes));
+            (a, aaaa)
+        } else {
+            // Compute bootstrap IPs once and execute A + AAAA queries in parallel to halve DoH latency.
+            let bootstrap_ips = self.bootstrap_ips_for_endpoint(&doh_url);
+            std::thread::scope(|scope| {
+                let aaaa_handle = scope.spawn(|| {
+                    execute_system_https_doh(&doh_url, &query_aaaa, &bootstrap_ips)
+                        .and_then(|bytes| parse_doh_response_auto(hostname, &bytes))
+                });
+                let a = execute_system_https_doh(&doh_url, &query_a, &bootstrap_ips)
+                    .and_then(|bytes| parse_doh_response_auto(hostname, &bytes));
+                let aaaa = aaaa_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("Encrypted DoH AAAA worker thread panicked".into()));
+                (a, aaaa)
+            })
+        };
 
         match (res_a, res_aaaa) {
             (Ok(mut rec_a), Ok(rec_aaaa)) => {
@@ -634,15 +740,127 @@ impl EncryptedDnsResolver {
         }
     }
 
-    fn execute_doh_query(&self, doh_url: &str, wire_query: &[u8]) -> Result<Vec<u8>, String> {
-        if let Some(ref transport) = self.custom_transport {
-            return transport(doh_url, wire_query);
+    fn bootstrap_ips_for_endpoint(&self, doh_url: &str) -> Vec<String> {
+        const PRESET_BOOTSTRAPS: &[(&str, &str, &[&str])] = &[
+            ("dns.mullvad.net", "dns.mullvad.net", &["194.242.2.2", "2a07:e340::2"]),
+            (
+                "adblock.dns.mullvad.net",
+                "adblock.dns.mullvad.net",
+                &["194.242.2.3", "2a07:e340::3"],
+            ),
+            (
+                "all.dns.mullvad.net",
+                "all.dns.mullvad.net",
+                &["194.242.2.9", "2a07:e340::9"],
+            ),
+            (
+                "cloudflare-dns.com",
+                "one.one.one.one",
+                &[
+                    "1.1.1.1",
+                    "1.0.0.1",
+                    "2606:4700:4700::1111",
+                    "2606:4700:4700::1001",
+                ],
+            ),
+            (
+                "security.cloudflare-dns.com",
+                "security.cloudflare-dns.com",
+                &[
+                    "1.1.1.2",
+                    "1.0.0.2",
+                    "2606:4700:4700::1112",
+                    "2606:4700:4700::1002",
+                ],
+            ),
+            (
+                "dns.quad9.net",
+                "dns.quad9.net",
+                &["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"],
+            ),
+            (
+                "dns.nextdns.io",
+                "dns.nextdns.io",
+                &["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"],
+            ),
+            (
+                "dns.adguard-dns.com",
+                "dns.adguard-dns.com",
+                &[
+                    "94.140.14.14",
+                    "94.140.15.15",
+                    "2a10:50c0::ad1:ff",
+                    "2a10:50c0::ad2:ff",
+                ],
+            ),
+            (
+                "freedns.controld.com",
+                "p2.freedns.controld.com",
+                &[
+                    "76.76.2.2",
+                    "76.76.10.2",
+                    "2606:1a40::2",
+                    "2606:1a40:1::2",
+                ],
+            ),
+            (
+                "wikimedia-dns.org",
+                "wikimedia-dns.org",
+                &["185.71.138.138", "2001:67c:930::1"],
+            ),
+        ];
+
+        let target_host = normalize_host_cow(doh_url);
+        if target_host.is_empty() || target_host.parse::<IpAddr>().is_ok() {
+            return Vec::new();
         }
-        execute_system_https_doh(doh_url, wire_query)
+        for &(doh_host, dot_host, ips) in PRESET_BOOTSTRAPS {
+            if target_host == doh_host || target_host.eq_ignore_ascii_case(dot_host) {
+                return ips.iter().map(|&ip| ip.to_string()).collect();
+            }
+        }
+        Vec::new()
     }
 
     pub fn primary_endpoint(&self) -> &str {
         &self.primary_doq_endpoint
+    }
+}
+
+fn is_disallowed_doh_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xFE00) == 0xFC00
+                || (segs[0] & 0xFFC0) == 0xFE80
+            {
+                return true;
+            }
+            if segs[0..6] == [0, 0, 0, 0, 0, 0xFFFF] || segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                let mapped = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xFF) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xFF) as u8,
+                );
+                return is_disallowed_doh_ip(IpAddr::V4(mapped));
+            }
+            false
+        }
     }
 }
 
@@ -850,6 +1068,9 @@ pub fn parse_dns_wire_svcb_https_records(wire: &[u8]) -> Result<Vec<SvcbHttpsRec
     if (flags & 0x8000) == 0 {
         return Err("DNS wire payload is not a response (QR=0)".into());
     }
+    if (flags & 0x0200) != 0 {
+        return Err("Truncated DNS wire response (TC=1)".into());
+    }
     let rcode = flags & 0x000F;
     if rcode != 0 {
         return Err(format!("DNS resolver returned non-zero RCODE={}", rcode));
@@ -916,6 +1137,9 @@ pub fn parse_dns_wire_response(
     if !is_response {
         return Err("DNS wire payload is not a response (QR=0)".into());
     }
+    if (flags & 0x0200) != 0 {
+        return Err("Truncated DNS wire response (TC=1)".into());
+    }
     let rcode = flags & 0x000F;
     if rcode != 0 {
         return Err(format!("DNS resolver returned non-zero RCODE={}", rcode));
@@ -924,14 +1148,26 @@ pub fn parse_dns_wire_response(
     let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
     let ancount = u16::from_be_bytes([wire[6], wire[7]]) as usize;
 
-    let mut offset = 12usize;
-    for _ in 0..qdcount {
-        let (_qname, next_off) = decode_dns_name(wire, offset)?;
-        if next_off + 4 > wire.len() {
-            return Err("Truncated DNS question section".into());
-        }
-        offset = next_off + 4;
+    let norm_query = query_hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if qdcount != 1 {
+        return Err(format!("Unexpected DNS question count QDCOUNT={}", qdcount));
     }
+
+    let mut offset = 12usize;
+    let (qname, next_off) = decode_dns_name(wire, offset)?;
+    if next_off + 4 > wire.len() {
+        return Err("Truncated DNS question section".into());
+    }
+    if qname.trim_end_matches('.').to_ascii_lowercase() != norm_query {
+        return Err(format!(
+            "DNS response QNAME '{}' does not match query '{}'",
+            qname, norm_query
+        ));
+    }
+    offset = next_off + 4;
+
+    let mut valid_owners = HashSet::new();
+    valid_owners.insert(norm_query.clone());
 
     let mut canonical_cname_chain = Vec::new();
     let mut ipv4_addresses = Vec::new();
@@ -940,7 +1176,8 @@ pub fn parse_dns_wire_response(
     let mut min_ttl: Option<u32> = None;
 
     for _ in 0..ancount {
-        let (_name, next_off) = decode_dns_name(wire, offset)?;
+        let (rr_name, next_off) = decode_dns_name(wire, offset)?;
+        let rr_owner = rr_name.trim_end_matches('.').to_ascii_lowercase();
         if next_off + 10 > wire.len() {
             return Err("Truncated DNS answer RR header".into());
         }
@@ -961,15 +1198,19 @@ pub fn parse_dns_wire_response(
             return Err("Truncated DNS answer RDATA".into());
         }
 
-        if rclass == 1 {
+        if rclass == 1 && valid_owners.contains(&rr_owner) {
             match rtype {
                 DNS_TYPE_CNAME => {
+                    if canonical_cname_chain.len() >= 16 {
+                        return Err("DNS CNAME chain exceeds maximum depth (16)".into());
+                    }
                     let (cname, cname_end) = decode_dns_name(wire, rdata_start)?;
                     if cname_end != rdata_end {
                         return Err("Malformed CNAME RDATA length mismatch".into());
                     }
                     let norm = cname.trim_end_matches('.').to_ascii_lowercase();
                     if !norm.is_empty() && !canonical_cname_chain.contains(&norm) {
+                        valid_owners.insert(norm.clone());
                         canonical_cname_chain.push(norm);
                     }
                     min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
@@ -1004,17 +1245,19 @@ pub fn parse_dns_wire_response(
                 }
                 DNS_TYPE_SVCB | DNS_TYPE_HTTPS => {
                     let svcb = parse_svcb_https_rdata(&wire[rdata_start..rdata_end], rtype, ttl)?;
-                    if ech_config_base64.is_none() {
-                        ech_config_base64 = svcb.ech;
-                    }
-                    for v4 in svcb.ipv4hint {
-                        if !ipv4_addresses.contains(&v4) {
-                            ipv4_addresses.push(v4);
+                    if svcb.priority > 0 {
+                        if ech_config_base64.is_none() {
+                            ech_config_base64 = svcb.ech;
                         }
-                    }
-                    for v6 in svcb.ipv6hint {
-                        if !ipv6_addresses.contains(&v6) {
-                            ipv6_addresses.push(v6);
+                        for v4 in svcb.ipv4hint {
+                            if !ipv4_addresses.contains(&v4) {
+                                ipv4_addresses.push(v4);
+                            }
+                        }
+                        for v6 in svcb.ipv6hint {
+                            if !ipv6_addresses.contains(&v6) {
+                                ipv6_addresses.push(v6);
+                            }
                         }
                     }
                     min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
@@ -1027,7 +1270,7 @@ pub fn parse_dns_wire_response(
     }
 
     Ok(EncryptedDnsRecord {
-        query_hostname: query_hostname.trim().trim_end_matches('.').to_ascii_lowercase(),
+        query_hostname: norm_query,
         canonical_cname_chain,
         ipv4_addresses,
         ipv6_addresses,
@@ -1036,8 +1279,21 @@ pub fn parse_dns_wire_response(
     })
 }
 
+fn append_lowercase_label(out: &mut String, label: &str) {
+    if !out.is_empty() {
+        out.push('.');
+    }
+    if label.bytes().any(|b| b.is_ascii_uppercase()) {
+        for ch in label.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    } else {
+        out.push_str(label);
+    }
+}
+
 fn decode_uncompressed_dns_name(buf: &[u8], start: usize) -> Result<(String, usize), String> {
-    let mut labels = Vec::new();
+    let mut name = String::with_capacity(64);
     let mut pos = start;
     let mut total_octets = 0usize;
     loop {
@@ -1046,7 +1302,7 @@ fn decode_uncompressed_dns_name(buf: &[u8], start: usize) -> Result<(String, usi
         }
         let len = buf[pos];
         if len == 0 {
-            return Ok((labels.join("."), pos + 1));
+            return Ok((name, pos + 1));
         }
         if (len & 0xC0) != 0 {
             return Err("Compression pointers are forbidden in SVCB/HTTPS TargetName (RFC 9460)".into());
@@ -1062,13 +1318,13 @@ fn decode_uncompressed_dns_name(buf: &[u8], start: usize) -> Result<(String, usi
         }
         let label = std::str::from_utf8(&buf[pos + 1..end])
             .map_err(|_| "Non-UTF8 SVCB/HTTPS TargetName label".to_string())?;
-        labels.push(label.to_ascii_lowercase());
+        append_lowercase_label(&mut name, label);
         pos = end;
     }
 }
 
 fn decode_dns_name(wire: &[u8], start: usize) -> Result<(String, usize), String> {
-    let mut labels = Vec::new();
+    let mut name = String::with_capacity(64);
     let mut pos = start;
     let mut next_after: Option<usize> = None;
     let mut jumps = 0usize;
@@ -1115,14 +1371,14 @@ fn decode_dns_name(wire: &[u8], start: usize) -> Result<(String, usize), String>
                 }
                 let label = std::str::from_utf8(&wire[pos + 1..end])
                     .map_err(|_| "Non-UTF8 DNS label".to_string())?;
-                labels.push(label.to_ascii_lowercase());
+                append_lowercase_label(&mut name, label);
                 pos = end;
             }
             _ => return Err("Unsupported DNS label type bits".into()),
         }
     }
 
-    Ok((labels.join("."), next_after.unwrap_or(pos)))
+    Ok((name, next_after.unwrap_or(pos)))
 }
 
 fn encode_base64_standard(bytes: &[u8]) -> String {
@@ -1151,6 +1407,8 @@ fn encode_base64_standard(bytes: &[u8]) -> String {
 
 #[derive(Deserialize)]
 struct DohJsonAnswer {
+    #[serde(default)]
+    name: String,
     #[serde(rename = "type")]
     rr_type: u16,
     #[serde(rename = "TTL", default = "default_ttl")]
@@ -1181,16 +1439,28 @@ pub fn parse_doh_json_response(
         return Err(format!("DoH JSON returned non-zero Status={}", parsed.status));
     }
 
+    let norm_query = query_hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut valid_owners = HashSet::new();
+    valid_owners.insert(norm_query.clone());
+
     let mut canonical_cname_chain = Vec::new();
     let mut ipv4_addresses = Vec::new();
     let mut ipv6_addresses = Vec::new();
     let mut min_ttl: Option<u32> = None;
 
     for ans in parsed.answer {
+        let rr_owner = ans.name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !valid_owners.contains(&rr_owner) {
+            continue;
+        }
         match ans.rr_type {
             DNS_TYPE_CNAME => {
+                if canonical_cname_chain.len() >= 16 {
+                    return Err("DoH JSON CNAME chain exceeds maximum depth (16)".into());
+                }
                 let cname = ans.data.trim().trim_end_matches('.').to_ascii_lowercase();
                 if !cname.is_empty() && !canonical_cname_chain.contains(&cname) {
+                    valid_owners.insert(cname.clone());
                     canonical_cname_chain.push(cname);
                 }
                 min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
@@ -1224,7 +1494,7 @@ pub fn parse_doh_json_response(
     }
 
     Ok(EncryptedDnsRecord {
-        query_hostname: query_hostname.trim().trim_end_matches('.').to_ascii_lowercase(),
+        query_hostname: norm_query,
         canonical_cname_chain,
         ipv4_addresses,
         ipv6_addresses,
@@ -1275,7 +1545,7 @@ const PRELOADED_HSTS_DOMAINS: &[(&str, bool)] = &[
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionedHstsStore {
     preloaded: HashMap<String, bool>,
-    dynamic_records: HashMap<(String, String), HstsEntry>,
+    dynamic_records: HashMap<String, HashMap<String, HstsEntry>>,
 }
 
 impl Default for PartitionedHstsStore {
@@ -1286,7 +1556,7 @@ impl Default for PartitionedHstsStore {
 
 impl PartitionedHstsStore {
     pub fn new() -> Self {
-        let mut preloaded = HashMap::new();
+        let mut preloaded = HashMap::with_capacity(PRELOADED_HSTS_DOMAINS.len());
         for &(domain, include_subdomains) in PRELOADED_HSTS_DOMAINS {
             preloaded.insert(domain.to_string(), include_subdomains);
         }
@@ -1304,23 +1574,25 @@ impl PartitionedHstsStore {
         host: &str,
         now_unix: u64,
     ) -> Option<HstsEntry> {
-        let norm_host = normalize_host(host);
+        let norm_host = normalize_host_cow(host);
         if norm_host.is_empty() {
             return None;
         }
-        let partition = extract_etld_plus_one(first_party_etld);
-        let hierarchy = domain_hierarchy(&norm_host);
+        let fp_norm = normalize_host_cow(first_party_etld);
+        let partition = registrable_suffix(&fp_norm);
+        let host_hierarchy = DomainHierarchy::from_host(&norm_host);
+        let hierarchy = host_hierarchy.as_slice();
 
         // 1. Check dynamic partitioned records (exact match first, then parent with includeSubDomains)
         if !partition.is_empty() {
-            for (depth, &candidate) in hierarchy.iter().enumerate() {
-                if let Some(entry) = self
-                    .dynamic_records
-                    .get(&(partition.clone(), candidate.to_string()))
-                {
-                    if entry.expires_at_unix > now_unix && (depth == 0 || entry.include_subdomains)
-                    {
-                        return Some(entry.clone());
+            if let Some(partition_map) = self.dynamic_records.get(partition) {
+                for (depth, &candidate) in hierarchy.iter().enumerate() {
+                    if let Some(entry) = partition_map.get(candidate) {
+                        if entry.expires_at_unix > now_unix
+                            && (depth == 0 || entry.include_subdomains)
+                        {
+                            return Some(entry.clone());
+                        }
                     }
                 }
             }
@@ -1350,7 +1622,39 @@ impl PartitionedHstsStore {
         host: &str,
         now_unix: u64,
     ) -> bool {
-        self.query(first_party_etld, host, now_unix).is_some()
+        let norm_host = normalize_host_cow(host);
+        if norm_host.is_empty() {
+            return false;
+        }
+        let host_hierarchy = DomainHierarchy::from_host(&norm_host);
+        let hierarchy = host_hierarchy.as_slice();
+
+        if !self.dynamic_records.is_empty() {
+            let fp_norm = normalize_host_cow(first_party_etld);
+            let partition = registrable_suffix(&fp_norm);
+            if !partition.is_empty() {
+                if let Some(partition_map) = self.dynamic_records.get(partition) {
+                    for (depth, &candidate) in hierarchy.iter().enumerate() {
+                        if let Some(entry) = partition_map.get(candidate) {
+                            if entry.expires_at_unix > now_unix
+                                && (depth == 0 || entry.include_subdomains)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (depth, &candidate) in hierarchy.iter().enumerate() {
+            if let Some(&include_subdomains) = self.preloaded.get(candidate) {
+                if depth == 0 || include_subdomains {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Records a dynamic HSTS pin isolated to `first_party_etld`.
@@ -1363,51 +1667,75 @@ impl PartitionedHstsStore {
         include_subdomains: bool,
         now_unix: u64,
     ) {
-        let partition = extract_etld_plus_one(first_party_etld);
-        let norm_host = normalize_host(host);
+        let fp_norm = normalize_host_cow(first_party_etld);
+        let partition = registrable_suffix(&fp_norm);
+        let norm_host = normalize_host_cow(host);
         if partition.is_empty() || norm_host.is_empty() {
             return;
         }
-        let key = (partition.clone(), norm_host.clone());
         if max_age_seconds == 0 {
-            self.dynamic_records.remove(&key);
+            let mut remove_partition = false;
+            if let Some(partition_map) = self.dynamic_records.get_mut(partition) {
+                partition_map.remove(norm_host.as_ref());
+                remove_partition = partition_map.is_empty();
+            }
+            if remove_partition {
+                self.dynamic_records.remove(partition);
+            }
             return;
         }
         let expires_at_unix = now_unix.saturating_add(max_age_seconds);
-        self.dynamic_records.insert(
-            key,
-            HstsEntry {
-                host: norm_host,
-                first_party_etld: partition,
-                include_subdomains,
-                expires_at_unix,
-                preloaded: false,
-            },
-        );
+        let partition_owned = partition.to_string();
+        let host_owned = norm_host.into_owned();
+        let entry = HstsEntry {
+            host: host_owned.clone(),
+            first_party_etld: partition_owned.clone(),
+            include_subdomains,
+            expires_at_unix,
+            preloaded: false,
+        };
+        if let Some(partition_map) = self.dynamic_records.get_mut(partition) {
+            partition_map.insert(host_owned, entry);
+        } else {
+            let mut partition_map = HashMap::with_capacity(4);
+            partition_map.insert(host_owned, entry);
+            self.dynamic_records.insert(partition_owned, partition_map);
+        }
     }
 
     pub fn delete(&mut self, first_party_etld: &str, host: &str) -> bool {
-        let partition = extract_etld_plus_one(first_party_etld);
-        let norm_host = normalize_host(host);
-        self.dynamic_records.remove(&(partition, norm_host)).is_some()
+        let fp_norm = normalize_host_cow(first_party_etld);
+        let partition = registrable_suffix(&fp_norm);
+        let norm_host = normalize_host_cow(host);
+        let mut removed = false;
+        let mut remove_partition = false;
+        if let Some(partition_map) = self.dynamic_records.get_mut(partition) {
+            removed = partition_map.remove(norm_host.as_ref()).is_some();
+            remove_partition = partition_map.is_empty();
+        }
+        if remove_partition {
+            self.dynamic_records.remove(partition);
+        }
+        removed
     }
 
     pub fn purge_partition(&mut self, first_party_etld: &str) -> usize {
-        let partition = extract_etld_plus_one(first_party_etld);
-        let before = self.dynamic_records.len();
-        self.dynamic_records.retain(|(p, _), _| p != &partition);
-        before - self.dynamic_records.len()
+        let fp_norm = normalize_host_cow(first_party_etld);
+        let partition = registrable_suffix(&fp_norm);
+        self.dynamic_records
+            .remove(partition)
+            .map_or(0, |m| m.len())
     }
 
     /// Purges all dynamic HSTS records while preserving the static preload list.
     pub fn purge_all(&mut self) -> usize {
-        let n = self.dynamic_records.len();
+        let n = self.dynamic_len();
         self.dynamic_records.clear();
         n
     }
 
     pub fn dynamic_len(&self) -> usize {
-        self.dynamic_records.len()
+        self.dynamic_records.values().map(HashMap::len).sum()
     }
 
     pub fn preloaded_len(&self) -> usize {
@@ -1415,40 +1743,109 @@ impl PartitionedHstsStore {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn execute_system_https_doh(doh_url: &str, wire_query: &[u8]) -> Result<Vec<u8>, String> {
+fn extract_https_host_and_port(doh_url: &str) -> Option<(String, u16)> {
+    let rest = doh_url.trim().strip_prefix("https://")?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (ipv6, tail) = bracketed.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) if !p.is_empty() => p.parse::<u16>().ok()?,
+            None | Some("") => 443,
+            _ => return None,
+        };
+        return Some((ipv6.to_ascii_lowercase(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str.parse::<u16>().ok()?;
+        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return None;
+        }
+        Some((clean, port))
+    } else {
+        let clean = authority.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return None;
+        }
+        Some((clean, 443))
+    }
+}
+
+fn build_curl_resolve_args(doh_url: &str, bootstrap_ips: &[String]) -> Vec<String> {
+    let Some((host, port)) = extract_https_host_and_port(doh_url) else {
+        return Vec::new();
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let formatted_ips: Vec<String> = bootstrap_ips
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<IpAddr>().ok())
+        .map(|ip| match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{}]", v6),
+        })
+        .collect();
+    if formatted_ips.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        "--resolve".to_string(),
+        format!("{}:{}:{}", host, port, formatted_ips.join(",")),
+    ]
+}
+
+fn execute_curl_https_doh(
+    curl_bin: &Path,
+    doh_url: &str,
+    wire_query: &[u8],
+    bootstrap_ips: &[String],
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--max-time",
-            "5",
-            "--connect-timeout",
-            "4",
-            "--max-filesize",
-            "65536",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/dns-message",
-            "-H",
-            "Accept: application/dns-message",
-            "--data-binary",
-            "@-",
-            "--",
-            doh_url,
-        ])
+    const CURL_BASE_ARGS: &[&str] = &[
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "5",
+        "--connect-timeout",
+        "4",
+        "--max-filesize",
+        "65536",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/dns-message",
+        "-H",
+        "Accept: application/dns-message",
+        "--data-binary",
+        "@-",
+    ];
+    let resolve_args = build_curl_resolve_args(doh_url, bootstrap_ips);
+
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(CURL_BASE_ARGS)
+        .args(&resolve_args)
+        .arg("--")
+        .arg(doh_url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn HTTPS DoH transport (curl): {}", e))?;
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to spawn HTTPS DoH transport ({}): {}",
+            curl_bin.display(),
+            e
+        )
+    })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -1456,7 +1853,7 @@ fn execute_system_https_doh(doh_url: &str, wire_query: &[u8]) -> Result<Vec<u8>,
             .map_err(|e| format!("Failed writing DNS wire query to DoH transport: {}", e))?;
     }
 
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(512);
     if let Some(stdout) = child.stdout.take() {
         stdout
             .take((MAX_DOH_RESPONSE_BYTES + 1) as u64)
@@ -1494,11 +1891,105 @@ fn execute_system_https_doh(doh_url: &str, wire_query: &[u8]) -> Result<Vec<u8>,
     Ok(body)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn resolve_unix_system_curl() -> Result<&'static Path, String> {
+    static UNIX_CURL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    UNIX_CURL
+        .get_or_init(|| {
+            for candidate in [
+                "/usr/bin/curl",
+                "/bin/curl",
+                "/usr/local/bin/curl",
+                "/opt/homebrew/bin/curl",
+            ] {
+                let p = Path::new(candidate);
+                if p.is_file() {
+                    return Some(p.to_path_buf());
+                }
+            }
+            None
+        })
+        .as_deref()
+        .ok_or_else(|| "Trusted system curl binary not found in standard system directories".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn execute_system_https_doh(
+    doh_url: &str,
+    wire_query: &[u8],
+    bootstrap_ips: &[String],
+) -> Result<Vec<u8>, String> {
+    let curl_bin = resolve_unix_system_curl()?;
+    execute_curl_https_doh(curl_bin, doh_url, wire_query, bootstrap_ips)
+}
+
 #[cfg(target_os = "windows")]
-fn execute_system_https_doh(doh_url: &str, wire_query: &[u8]) -> Result<Vec<u8>, String> {
+fn resolve_windows_system32_binary(rel_path: &str) -> Option<PathBuf> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let full = sys_root.join("System32").join(rel_path);
+    if full.is_file() {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cached_windows_curl_bin() -> Option<&'static Path> {
+    static WIN_CURL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    WIN_CURL
+        .get_or_init(|| resolve_windows_system32_binary("curl.exe"))
+        .as_deref()
+}
+
+#[cfg(target_os = "windows")]
+fn cached_windows_powershell_bin() -> Option<&'static Path> {
+    static WIN_PS: OnceLock<Option<PathBuf>> = OnceLock::new();
+    WIN_PS
+        .get_or_init(|| resolve_windows_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .as_deref()
+}
+
+#[cfg(target_os = "windows")]
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn execute_system_https_doh(
+    doh_url: &str,
+    wire_query: &[u8],
+    bootstrap_ips: &[String],
+) -> Result<Vec<u8>, String> {
+    // Primary path: trusted System32\curl.exe with explicit `--resolve <host>:<port>:<bootstrap_ips>`
+    // so zero cleartext OS DNS queries are emitted during resolver bootstrap and PATH is never used.
+    if let Some(curl_bin) = cached_windows_curl_bin() {
+        return execute_curl_https_doh(curl_bin, doh_url, wire_query, bootstrap_ips);
+    }
+
+    // Refuse cleartext DNS bootstrap fallback if the DoH host requires bootstrap IP pinning.
+    if !bootstrap_ips.is_empty() {
+        return Err(
+            "Windows System32\\curl.exe unavailable for bootstrap-pinned DoH (refusing cleartext DNS fallback)"
+                .into(),
+        );
+    }
+
+    let ps_bin = cached_windows_powershell_bin()
+        .ok_or_else(|| "Trusted System32 WindowsPowerShell binary not found".to_string())?;
+
     use std::io::Read;
 
-    let query_hex: String = wire_query.iter().map(|b| format!("{:02x}", b)).collect();
+    let query_hex = encode_hex_lower(wire_query);
     let ps_script = r#"
 $ErrorActionPreference = 'Stop'
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
@@ -1546,7 +2037,7 @@ $stream.Close()
 $resp.Close()
 [BitConverter]::ToString($ms.ToArray()).Replace('-', '')
 "#;
-    let mut child = Command::new("powershell")
+    let mut child = Command::new(&ps_bin)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .env("SINGULARITY_DOH_URL", doh_url)
         .env("SINGULARITY_DOH_QUERY_HEX", &query_hex)
@@ -1879,5 +2370,68 @@ mod tests {
         assert!(resolver
             .cache
             .contains_key(&format!("host-{}.example.test", MAX_DNS_CACHE_ENTRIES + overflow - 1)));
+    }
+
+    #[test]
+    fn test_doh_ssrf_bailiwick_tc_and_bootstrap_resolve_args() {
+        // SSRF & embedded credentials rejection on DoH endpoints
+        for bad_ep in [
+            "https://127.0.0.1/dns-query",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/dns-query",
+            "https://localhost/dns-query",
+            "https://user:pass@dns.mullvad.net/dns-query",
+            "quic://127.0.0.1:853",
+            "quic://user@dns.mullvad.net:853",
+        ] {
+            let r = EncryptedDnsResolver::new(bad_ep);
+            assert!(r.doh_endpoint_url().is_err(), "expected Err for {}", bad_ep);
+        }
+
+        // Public DoH IP & preset endpoints remain allowed
+        assert!(EncryptedDnsResolver::new("https://1.1.1.1/dns-query")
+            .doh_endpoint_url()
+            .is_ok());
+
+        // Bootstrap IPs and curl --resolve arguments
+        let mullvad = EncryptedDnsResolver::from_preset(DnsProviderPreset::MullvadAdblock);
+        let url = mullvad.doh_endpoint_url().unwrap();
+        let boot_ips = mullvad.bootstrap_ips_for_endpoint(&url);
+        assert!(boot_ips.contains(&"194.242.2.3".to_string()));
+        let resolve_args = build_curl_resolve_args(&url, &boot_ips);
+        assert_eq!(resolve_args.len(), 2);
+        assert_eq!(resolve_args[0], "--resolve");
+        assert!(resolve_args[1].starts_with("adblock.dns.mullvad.net:443:194.242.2.3"));
+        assert!(resolve_args[1].contains("[2a07:e340::3]"));
+
+        // TC=1 truncated wire packet must be rejected
+        let mut tc_pkt = build_mock_wire_cname_and_a_response(
+            "metrics.shop.example",
+            "edge.shop.example",
+            [93, 184, 216, 34],
+            120,
+        );
+        tc_pkt[2] |= 0x02; // set TC bit
+        assert!(parse_dns_wire_response("metrics.shop.example", &tc_pkt).is_err());
+
+        // Mismatched Question QNAME must be rejected
+        let mismatched = build_mock_wire_cname_and_a_response(
+            "other.example",
+            "edge.other.example",
+            [93, 184, 216, 34],
+            120,
+        );
+        assert!(parse_dns_wire_response("victim.example", &mismatched).is_err());
+
+        // Out-of-bailiwick DoH JSON answer must be ignored
+        let poisoned_json = br#"{
+            "Status": 0,
+            "Answer": [
+                {"name": "attacker.evil.", "type": 1, "TTL": 86400, "data": "203.0.113.66"},
+                {"name": "legit.example.", "type": 1, "TTL": 120, "data": "93.184.216.34"}
+            ]
+        }"#;
+        let parsed_json = parse_doh_json_response("legit.example", poisoned_json).unwrap();
+        assert_eq!(parsed_json.ipv4_addresses, vec!["93.184.216.34"]);
     }
 }

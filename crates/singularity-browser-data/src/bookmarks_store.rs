@@ -21,6 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +34,49 @@ pub const ROOT_MOBILE_BOOKMARKS: &str = "mobile_bookmarks";
 pub const ROOT_TRASH: &str = "trash";
 pub const MAX_UNDO_HISTORY: usize = 100;
 const BOOKMARKS_SCHEMA_VERSION: u32 = 1;
+const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn domain_matches_ascii_ci(domain: &str, filter_lower: &str) -> bool {
+    if domain.eq_ignore_ascii_case(filter_lower) {
+        return true;
+    }
+    let prefix_len = match domain.len().checked_sub(filter_lower.len() + 1) {
+        Some(v) => v,
+        None => return false,
+    };
+    domain.as_bytes()[prefix_len] == b'.'
+        && domain.is_char_boundary(prefix_len + 1)
+        && domain[prefix_len + 1..].eq_ignore_ascii_case(filter_lower)
+}
+
+fn is_safe_bookmark_url(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 8192 || t.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    starts_with_ascii_ci(t, "https://") || starts_with_ascii_ci(t, "http://")
+}
+
+fn is_safe_bookmark_icon(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 65536 || t.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    starts_with_ascii_ci(t, "https://")
+        || starts_with_ascii_ci(t, "http://")
+        || starts_with_ascii_ci(t, "data:image/png;base64,")
+        || starts_with_ascii_ci(t, "data:image/webp;base64,")
+        || starts_with_ascii_ci(t, "data:image/x-icon;base64,")
+        || starts_with_ascii_ci(t, "data:image/jpeg;base64,")
+}
 
 // ============================================================================
 // Errors
@@ -201,6 +245,14 @@ struct BookmarksDiskFormat {
     smart_folders: Vec<SmartFolderRule>,
 }
 
+#[derive(Serialize)]
+struct BookmarksDiskFormatRef<'a> {
+    schema_version: u32,
+    next_id: u64,
+    nodes: Vec<&'a BookmarkNode>,
+    smart_folders: &'a [SmartFolderRule],
+}
+
 #[derive(Debug, Clone)]
 pub struct BookmarksStore {
     nodes: HashMap<String, BookmarkNode>,
@@ -318,13 +370,13 @@ impl BookmarksStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut nodes_sorted: Vec<BookmarkNode> = self.nodes.values().cloned().collect();
+        let mut nodes_sorted: Vec<&BookmarkNode> = self.nodes.values().collect();
         nodes_sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        let disk = BookmarksDiskFormat {
+        let disk = BookmarksDiskFormatRef {
             schema_version: BOOKMARKS_SCHEMA_VERSION,
             next_id: self.next_id,
             nodes: nodes_sorted,
-            smart_folders: self.smart_folders.clone(),
+            smart_folders: &self.smart_folders,
         };
         let bytes = serde_json::to_vec_pretty(&disk)?;
         atomic_write_with_backup(path, &bytes)?;
@@ -975,13 +1027,22 @@ impl BookmarksStore {
             }
         }
 
-        let mut results: Vec<(i64, &BookmarkNode)> = Vec::new();
+        let mut results: Vec<(i64, &BookmarkNode)> =
+            Vec::with_capacity(if terms.is_empty() { self.nodes.len() } else { 32 });
+        let trash_has_items = self
+            .nodes
+            .values()
+            .any(|n| n.parent_id.as_deref() == Some(ROOT_TRASH));
 
         for node in self.nodes.values() {
             if Self::is_system_root(&node.id) || node.kind == BookmarkNodeKind::Separator {
                 continue;
             }
-            let in_trash = self.is_in_trash(&node.id);
+            let in_trash = if trash_has_items {
+                self.is_in_trash(&node.id)
+            } else {
+                false
+            };
             if in_trash && !include_trash {
                 continue;
             }
@@ -1000,9 +1061,7 @@ impl BookmarksStore {
 
             if !req_tags.is_empty() {
                 let ok = req_tags.iter().all(|rt| {
-                    node.tags
-                        .iter()
-                        .any(|nt| nt.to_ascii_lowercase() == *rt)
+                    node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(rt))
                 });
                 if !ok {
                     continue;
@@ -1019,37 +1078,53 @@ impl BookmarksStore {
                 let dom = node
                     .url
                     .as_deref()
-                    .map(extract_url_host)
-                    .unwrap_or_default();
-                if dom != *d_filter && !dom.ends_with(&format!(".{}", d_filter)) {
+                    .map(extract_url_host_slice)
+                    .unwrap_or("");
+                if !domain_matches_ascii_ci(dom, d_filter) {
                     continue;
                 }
             }
 
             let mut score = (node.visit_count as i64) * 5;
             if !terms.is_empty() {
-                let title_l = node.title.to_lowercase();
-                let url_l = node.url.as_deref().unwrap_or("").to_lowercase();
-                let nick_l = node.nickname.as_deref().unwrap_or("").to_lowercase();
-                let desc_l = node.description.as_deref().unwrap_or("").to_lowercase();
-                let tags_l = node.tags.join(" ").to_lowercase();
+                let nick = node.nickname.as_deref().unwrap_or("");
+                let mut title_l: Option<String> = None;
+                let mut url_l: Option<String> = None;
+                let mut desc_l: Option<String> = None;
 
                 let mut matched_all = true;
                 for term in &terms {
-                    if nick_l == *term {
+                    if !nick.is_empty() && nick.eq_ignore_ascii_case(term) {
                         score += 200;
-                    } else if title_l.contains(term) {
-                        score += 100;
-                    } else if url_l.contains(term) {
-                        score += 65;
-                    } else if tags_l.contains(term) {
-                        score += 55;
-                    } else if desc_l.contains(term) {
-                        score += 40;
-                    } else {
-                        matched_all = false;
-                        break;
+                        continue;
                     }
+                    let tl = title_l.get_or_insert_with(|| node.title.to_lowercase());
+                    if tl.contains(term) {
+                        score += 100;
+                        continue;
+                    }
+                    if let Some(u) = node.url.as_deref() {
+                        let ul = url_l.get_or_insert_with(|| u.to_lowercase());
+                        if ul.contains(term) {
+                            score += 65;
+                            continue;
+                        }
+                    }
+                    if !node.tags.is_empty()
+                        && node.tags.iter().any(|t| t.to_lowercase().contains(term))
+                    {
+                        score += 55;
+                        continue;
+                    }
+                    if let Some(d) = node.description.as_deref() {
+                        let dl = desc_l.get_or_insert_with(|| d.to_lowercase());
+                        if dl.contains(term) {
+                            score += 40;
+                            continue;
+                        }
+                    }
+                    matched_all = false;
+                    break;
                 }
                 if !matched_all {
                     continue;
@@ -1072,7 +1147,7 @@ impl BookmarksStore {
         let mut guard = 0usize;
         while let Some(pid) = cursor {
             if let Some(folder) = self.nodes.get(pid) {
-                if folder.id.to_ascii_lowercase() == filter_lower
+                if folder.id.eq_ignore_ascii_case(filter_lower)
                     || folder.title.to_lowercase().contains(filter_lower)
                 {
                     return true;
@@ -1103,6 +1178,16 @@ impl BookmarksStore {
                 .collect()
         };
 
+        let dom_sub_lower = rule
+            .domain_contains
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase());
+        let rule_tags_lower: Vec<String> = rule
+            .tags
+            .iter()
+            .map(|rt| rt.to_ascii_lowercase())
+            .collect();
+
         let mut filtered: Vec<&BookmarkNode> = base
             .into_iter()
             .filter(|n| {
@@ -1123,17 +1208,16 @@ impl BookmarksStore {
                         return false;
                     }
                 }
-                if let Some(ref dom_sub) = rule.domain_contains {
+                if let Some(ref dom_sub) = dom_sub_lower {
                     let dom = n.url.as_deref().map(extract_url_host).unwrap_or_default();
-                    if !dom.contains(&dom_sub.to_ascii_lowercase()) {
+                    if !dom.contains(dom_sub.as_str()) {
                         return false;
                     }
                 }
-                if !rule.tags.is_empty() {
-                    let ok = rule.tags.iter().all(|rt| {
-                        let rtl = rt.to_ascii_lowercase();
-                        n.tags.iter().any(|t| t.to_ascii_lowercase() == rtl)
-                    });
+                if !rule_tags_lower.is_empty() {
+                    let ok = rule_tags_lower
+                        .iter()
+                        .all(|rtl| n.tags.iter().any(|t| t.eq_ignore_ascii_case(rtl)));
                     if !ok {
                         return false;
                     }
@@ -1313,7 +1397,8 @@ impl BookmarksStore {
     /// preserving folders, `PERSONAL_TOOLBAR_FOLDER`, `ADD_DATE`, `LAST_MODIFIED`, `TAGS`,
     /// `SHORTCUTURL` (nickname), `ICON`, `<DD>` descriptions, and `<HR>` separators.
     pub fn export_netscape_html_tree(&self) -> String {
-        let mut out = String::from(
+        let mut out = String::with_capacity(self.nodes.len() * 128 + 256);
+        out.push_str(
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
              <!-- This is an automatically generated file. -->\n\
              <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
@@ -1324,12 +1409,13 @@ impl BookmarksStore {
 
         // Export Bookmark Bar as PERSONAL_TOOLBAR_FOLDER="true"
         if let Some(bar) = self.nodes.get(ROOT_BOOKMARK_BAR) {
-            out.push_str(&format!(
-                "    <DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\" PERSONAL_TOOLBAR_FOLDER=\"true\">{}</H3>\n",
+            let _ = writeln!(
+                out,
+                "    <DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\" PERSONAL_TOOLBAR_FOLDER=\"true\">{}</H3>",
                 bar.created_unix,
                 bar.updated_unix,
                 html_escape(&bar.title)
-            ));
+            );
             out.push_str("    <DL><p>\n");
             self.write_netscape_children(ROOT_BOOKMARK_BAR, 2, &mut out);
             out.push_str("    </DL><p>\n");
@@ -1341,12 +1427,13 @@ impl BookmarksStore {
         // Export Mobile Bookmarks folder if non-empty
         if !self.children_of(ROOT_MOBILE_BOOKMARKS).is_empty() {
             if let Some(mob) = self.nodes.get(ROOT_MOBILE_BOOKMARKS) {
-                out.push_str(&format!(
-                    "    <DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\">{}</H3>\n",
+                let _ = writeln!(
+                    out,
+                    "    <DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\">{}</H3>",
                     mob.created_unix,
                     mob.updated_unix,
                     html_escape(&mob.title)
-                ));
+                );
                 out.push_str("    <DL><p>\n");
                 self.write_netscape_children(ROOT_MOBILE_BOOKMARKS, 2, &mut out);
                 out.push_str("    </DL><p>\n");
@@ -1358,51 +1445,60 @@ impl BookmarksStore {
     }
 
     fn write_netscape_children(&self, parent_id: &str, depth: usize, out: &mut String) {
+        if depth > MAX_BOOKMARK_TREE_DEPTH {
+            return;
+        }
         let indent = "    ".repeat(depth);
         for child in self.children_of(parent_id) {
             match child.kind {
                 BookmarkNodeKind::Separator => {
-                    out.push_str(&format!("{}<HR>\n", indent));
+                    let _ = writeln!(out, "{}<HR>", indent);
                 }
                 BookmarkNodeKind::Folder => {
-                    out.push_str(&format!(
-                        "{}<DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\">{}</H3>\n",
+                    let _ = writeln!(
+                        out,
+                        "{}<DT><H3 ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\">{}</H3>",
                         indent,
                         child.created_unix,
                         child.updated_unix,
                         html_escape(&child.title)
-                    ));
+                    );
                     if let Some(ref desc) = child.description {
-                        out.push_str(&format!("{}<DD>{}\n", indent, html_escape(desc)));
+                        let _ = writeln!(out, "{}<DD>{}", indent, html_escape(desc));
                     }
-                    out.push_str(&format!("{}<DL><p>\n", indent));
+                    let _ = writeln!(out, "{}<DL><p>", indent);
                     self.write_netscape_children(&child.id, depth + 1, out);
-                    out.push_str(&format!("{}</DL><p>\n", indent));
+                    let _ = writeln!(out, "{}</DL><p>", indent);
                 }
                 BookmarkNodeKind::Url => {
                     let href = child.url.as_deref().unwrap_or("");
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "{}<DT><A HREF=\"{}\" ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\"",
                         indent,
                         html_escape(href),
                         child.created_unix,
                         child.updated_unix
-                    ));
+                    );
                     if !child.tags.is_empty() {
-                        out.push_str(&format!(
-                            " TAGS=\"{}\"",
-                            html_escape(&child.tags.join(","))
-                        ));
+                        out.push_str(" TAGS=\"");
+                        for (i, t) in child.tags.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(&html_escape(t));
+                        }
+                        out.push('"');
                     }
                     if let Some(ref nick) = child.nickname {
-                        out.push_str(&format!(" SHORTCUTURL=\"{}\"", html_escape(nick)));
+                        let _ = write!(out, " SHORTCUTURL=\"{}\"", html_escape(nick));
                     }
                     if let Some(ref icon) = child.custom_icon {
-                        out.push_str(&format!(" ICON=\"{}\"", html_escape(icon)));
+                        let _ = write!(out, " ICON=\"{}\"", html_escape(icon));
                     }
-                    out.push_str(&format!(">{}</A>\n", html_escape(&child.title)));
+                    let _ = writeln!(out, ">{}</A>", html_escape(&child.title));
                     if let Some(ref desc) = child.description {
-                        out.push_str(&format!("{}<DD>{}\n", indent, html_escape(desc)));
+                        let _ = writeln!(out, "{}<DD>{}", indent, html_escape(desc));
                     }
                 }
             }
@@ -1425,10 +1521,19 @@ impl BookmarksStore {
     }
 
     fn build_tree_node(&self, node: &BookmarkNode, is_bookmark_bar: bool) -> BookmarkTreeNode {
-        let children = if node.kind == BookmarkNodeKind::Folder {
+        self.build_tree_node_bounded(node, is_bookmark_bar, 0)
+    }
+
+    fn build_tree_node_bounded(
+        &self,
+        node: &BookmarkNode,
+        is_bookmark_bar: bool,
+        depth: usize,
+    ) -> BookmarkTreeNode {
+        let children = if node.kind == BookmarkNodeKind::Folder && depth < MAX_BOOKMARK_TREE_DEPTH {
             self.children_of(&node.id)
                 .into_iter()
-                .map(|c| self.build_tree_node(c, false))
+                .map(|c| self.build_tree_node_bounded(c, false, depth + 1))
                 .collect()
         } else {
             Vec::new()
@@ -1478,10 +1583,10 @@ impl BookmarksStore {
         for node in &trees {
             if route_toolbar && node.is_bookmark_bar && node.kind == BookmarkNodeKind::Folder {
                 for child in &node.children {
-                    count += self.insert_tree_recursive(child, ROOT_BOOKMARK_BAR, now_unix);
+                    count += self.insert_tree_recursive(child, ROOT_BOOKMARK_BAR, now_unix, 0);
                 }
             } else {
-                count += self.insert_tree_recursive(node, target_parent_id, now_unix);
+                count += self.insert_tree_recursive(node, target_parent_id, now_unix, 0);
             }
         }
         Ok(count)
@@ -1515,7 +1620,7 @@ impl BookmarksStore {
         self.push_undo_snapshot();
         let mut count = 0usize;
         for tree in trees {
-            count += self.insert_tree_recursive(tree, target_parent_id, now_unix);
+            count += self.insert_tree_recursive(tree, target_parent_id, now_unix, 0);
         }
         Ok(count)
     }
@@ -1525,7 +1630,21 @@ impl BookmarksStore {
         tree: &BookmarkTreeNode,
         parent_id: &str,
         now_unix: u64,
+        depth: usize,
     ) -> usize {
+        if depth > MAX_BOOKMARK_TREE_DEPTH {
+            return 0;
+        }
+        if tree.kind == BookmarkNodeKind::Url
+            && !tree.url.as_deref().map_or(false, is_safe_bookmark_url)
+        {
+            return 0;
+        }
+        let safe_icon = tree
+            .custom_icon
+            .as_deref()
+            .filter(|i| is_safe_bookmark_icon(i))
+            .map(String::from);
         let created = tree.created_unix.unwrap_or(now_unix);
         let updated = tree.updated_unix.unwrap_or(created);
         let id = self.insert_node_unchecked(
@@ -1539,7 +1658,7 @@ impl BookmarksStore {
                 description: tree.description.clone(),
                 tags: tree.tags.clone(),
                 icon_only: tree.icon_only,
-                custom_icon: tree.custom_icon.clone(),
+                custom_icon: safe_icon,
             },
             created,
         );
@@ -1549,7 +1668,7 @@ impl BookmarksStore {
         let mut total = 1usize;
         if tree.kind == BookmarkNodeKind::Folder {
             for child in &tree.children {
-                total += self.insert_tree_recursive(child, &id, now_unix);
+                total += self.insert_tree_recursive(child, &id, now_unix, depth + 1);
             }
         }
         total
@@ -1572,14 +1691,9 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
         return String::new();
     }
 
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => ("https".to_string(), trimmed),
-    };
-    let norm_scheme = if scheme == "http" {
-        "https".to_string()
-    } else {
-        scheme
+    let (raw_scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (Some(s), r),
+        None => (None, trimmed),
     };
 
     // Strip fragment
@@ -1598,93 +1712,102 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
-    let (host, port_opt) = if host_port.starts_with('[') {
+    let (host_raw, port_opt) = if host_port.starts_with('[') {
         match host_port.find(']') {
             Some(end) => (
-                host_port[..=end].to_ascii_lowercase(),
+                &host_port[..=end],
                 host_port[end + 1..].strip_prefix(':'),
             ),
-            None => (host_port.to_ascii_lowercase(), None),
+            None => (host_port, None),
         }
     } else {
         match host_port.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_ascii_lowercase(), Some(p)),
-            _ => (host_port.to_ascii_lowercase(), None),
+            Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
+            _ => (host_port, None),
         }
     };
 
-    let clean_host = host.trim_start_matches("www.");
-    let clean_port = match port_opt {
-        Some("80") | Some("443") | None => String::new(),
-        Some(p) => format!(":{}", p),
-    };
+    // Strip leading `www.` case-insensitively without allocating
+    let mut clean_host = host_raw;
+    while starts_with_ascii_ci(clean_host, "www.") {
+        clean_host = &clean_host[4..];
+    }
 
-    let mut clean_path = path_raw.to_string();
+    let mut clean_path = path_raw;
     while clean_path.len() > 1 && clean_path.ends_with('/') {
-        clean_path.pop();
+        clean_path = &clean_path[..clean_path.len() - 1];
     }
     if clean_path.is_empty() {
-        clean_path.push('/');
+        clean_path = "/";
     }
 
-    let clean_query = if let Some(q) = query_opt {
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    match raw_scheme {
+        None => out.push_str("https"),
+        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+            out.push_str("https");
+        }
+        Some(s) => {
+            for c in s.chars() {
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+    out.push_str("://");
+    for c in clean_host.chars() {
+        out.push(c.to_ascii_lowercase());
+    }
+    if let Some(p) = port_opt {
+        if p != "80" && p != "443" {
+            out.push(':');
+            out.push_str(p);
+        }
+    }
+    out.push_str(clean_path);
+
+    if let Some(q) = query_opt {
         let mut pairs: Vec<(&str, &str)> = q
             .split('&')
             .filter(|p| !p.is_empty())
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .filter(|(k, _)| !is_tracking_param(k))
             .collect();
-        pairs.sort();
-        if pairs.is_empty() {
-            String::new()
-        } else {
-            let joined = pairs
-                .into_iter()
-                .map(|(k, v)| {
-                    if v.is_empty() {
-                        k.to_string()
-                    } else {
-                        format!("{}={}", k, v)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("?{}", joined)
+        if !pairs.is_empty() {
+            pairs.sort();
+            for (idx, (k, v)) in pairs.into_iter().enumerate() {
+                out.push(if idx == 0 { '?' } else { '&' });
+                out.push_str(k);
+                if !v.is_empty() {
+                    out.push('=');
+                    out.push_str(v);
+                }
+            }
         }
-    } else {
-        String::new()
-    };
+    }
 
-    format!(
-        "{}://{}{}{}{}",
-        norm_scheme, clean_host, clean_port, clean_path, clean_query
-    )
+    out
 }
 
 fn is_tracking_param(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.starts_with("utm_")
-        || matches!(
-            k.as_str(),
-            "fbclid"
-                | "gclid"
-                | "dclid"
-                | "gbraid"
-                | "wbraid"
-                | "msclkid"
-                | "mc_cid"
-                | "mc_eid"
-                | "igshid"
-                | "igsh"
-                | "si"
-                | "yclid"
-                | "_hsenc"
-                | "_hsmi"
-                | "ref_src"
-                | "ref_url"
-                | "spm"
-                | "mkt_tok"
-        )
+    starts_with_ascii_ci(key, "utm_")
+        || key.eq_ignore_ascii_case("fbclid")
+        || key.eq_ignore_ascii_case("gclid")
+        || key.eq_ignore_ascii_case("dclid")
+        || key.eq_ignore_ascii_case("gbraid")
+        || key.eq_ignore_ascii_case("wbraid")
+        || key.eq_ignore_ascii_case("msclkid")
+        || key.eq_ignore_ascii_case("mc_cid")
+        || key.eq_ignore_ascii_case("mc_eid")
+        || key.eq_ignore_ascii_case("igshid")
+        || key.eq_ignore_ascii_case("igsh")
+        || key.eq_ignore_ascii_case("si")
+        || key.eq_ignore_ascii_case("yclid")
+        || key.eq_ignore_ascii_case("_hsenc")
+        || key.eq_ignore_ascii_case("_hsmi")
+        || key.eq_ignore_ascii_case("ref_src")
+        || key.eq_ignore_ascii_case("ref_url")
+        || key.eq_ignore_ascii_case("spm")
+        || key.eq_ignore_ascii_case("mkt_tok")
 }
 
 // ============================================================================
@@ -1776,6 +1899,14 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
 /// Preserves 100% of folders, dates (`ADD_DATE`, `LAST_MODIFIED`), `TAGS`, `SHORTCUTURL` nicknames,
 /// `ICON`, `<DD>` descriptions, and `<HR>` separators.
 pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, BookmarkError> {
+    parse_netscape_html_tree_with_stats(html).map(|(trees, _)| trees)
+}
+
+/// Parses a Netscape Bookmark File 1 HTML document into a `BookmarkTreeNode` forest while also
+/// reporting how many bookmark anchor URLs were dropped due to disallowed or malformed schemes.
+pub fn parse_netscape_html_tree_with_stats(
+    html: &str,
+) -> Result<(Vec<BookmarkTreeNode>, usize), BookmarkError> {
     if html.len() > 32 * 1024 * 1024 {
         return Err(BookmarkError::InvalidImport(
             "Netscape HTML file exceeds 32 MiB limit".into(),
@@ -1792,6 +1923,7 @@ pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, Boo
     let mut current_a_node: Option<BookmarkTreeNode> = None;
     let mut in_dd = false;
     let mut dd_buf = String::new();
+    let mut rejected_urls = 0usize;
 
     let flush_dd = |in_dd: &mut bool,
                     dd_buf: &mut String,
@@ -1819,6 +1951,11 @@ pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, Boo
                 "dl" => {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                     if let Some(folder) = pending_folder.take() {
+                        if stack.len() >= MAX_BOOKMARK_TREE_DEPTH {
+                            return Err(BookmarkError::InvalidImport(
+                                "bookmark folder nesting depth exceeds maximum limit".into(),
+                            ));
+                        }
                         if let Some(top) = stack.last_mut() {
                             top.push(folder);
                         }
@@ -1885,7 +2022,21 @@ pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, Boo
                 }
                 "a" => {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                    let href = extract_html_attr(raw, "href").map(|s| html_unescape(&s));
+                    let raw_href = extract_html_attr(raw, "href").map(|s| html_unescape(&s));
+                    let href = match raw_href {
+                        Some(ref u) if is_safe_bookmark_url(u) => raw_href,
+                        Some(_) => {
+                            rejected_urls += 1;
+                            None
+                        }
+                        None => None,
+                    };
+                    if href.is_none() {
+                        current_a_node = None;
+                        in_a = false;
+                        a_buf.clear();
+                        continue;
+                    }
                     let add_date = extract_html_attr(raw, "add_date")
                         .and_then(|v| v.parse::<u64>().ok());
                     let last_mod = extract_html_attr(raw, "last_modified")
@@ -1905,7 +2056,7 @@ pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, Boo
                     let custom_icon = extract_html_attr(raw, "icon")
                         .or_else(|| extract_html_attr(raw, "icon_uri"))
                         .map(|s| html_unescape(&s))
-                        .filter(|s| !s.trim().is_empty());
+                        .filter(|s| is_safe_bookmark_icon(s));
 
                     current_a_node = Some(BookmarkTreeNode {
                         kind: BookmarkNodeKind::Url,
@@ -2012,7 +2163,7 @@ pub fn parse_netscape_html_tree(html: &str) -> Result<Vec<BookmarkTreeNode>, Boo
         }
     }
 
-    Ok(stack.pop().unwrap_or_default())
+    Ok((stack.pop().unwrap_or_default(), rejected_urls))
 }
 
 // ============================================================================
@@ -2085,17 +2236,20 @@ pub fn parse_safari_bookmarks_plist_xml(xml: &str) -> Result<Vec<BookmarkTreeNod
     let mut out = Vec::new();
     if let Some(children) = root_dict.get("Children").and_then(PlistValue::as_array) {
         for item in children {
-            if let Some(node) = convert_safari_plist_node(item) {
+            if let Some(node) = convert_safari_plist_node(item, 0) {
                 out.push(node);
             }
         }
-    } else if let Some(node) = convert_safari_plist_node(&root_val) {
+    } else if let Some(node) = convert_safari_plist_node(&root_val, 0) {
         out.push(node);
     }
     Ok(out)
 }
 
-fn convert_safari_plist_node(val: &PlistValue) -> Option<BookmarkTreeNode> {
+fn convert_safari_plist_node(val: &PlistValue, depth: usize) -> Option<BookmarkTreeNode> {
+    if depth > MAX_BOOKMARK_TREE_DEPTH {
+        return None;
+    }
     let dict = val.as_dict()?;
     let bm_type = dict.get("WebBookmarkType").and_then(PlistValue::as_str)?;
     match bm_type {
@@ -2113,7 +2267,7 @@ fn convert_safari_plist_node(val: &PlistValue) -> Option<BookmarkTreeNode> {
             let mut children = Vec::new();
             if let Some(arr) = dict.get("Children").and_then(PlistValue::as_array) {
                 for ch in arr {
-                    if let Some(node) = convert_safari_plist_node(ch) {
+                    if let Some(node) = convert_safari_plist_node(ch, depth + 1) {
                         children.push(node);
                     }
                 }
@@ -2135,6 +2289,9 @@ fn convert_safari_plist_node(val: &PlistValue) -> Option<BookmarkTreeNode> {
         }
         "WebBookmarkTypeLeaf" => {
             let url = dict.get("URLString").and_then(PlistValue::as_str)?.to_string();
+            if !is_safe_bookmark_url(&url) {
+                return None;
+            }
             let title = dict
                 .get("URIDictionary")
                 .and_then(PlistValue::as_dict)
@@ -2330,31 +2487,41 @@ fn now_unix_secs() -> u64 {
 }
 
 fn normalize_tags(tags: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::with_capacity(tags.len());
+    let mut out = Vec::with_capacity(tags.len());
     for t in tags {
-        let clean = t.trim().to_string();
+        let clean = t.trim();
         if clean.is_empty() {
             continue;
         }
         let key = clean.to_lowercase();
         if seen.insert(key) {
-            out.push(clean);
+            out.push(clean.to_string());
         }
     }
     out
 }
 
-fn extract_url_host(url: &str) -> String {
+fn extract_url_host_slice(url: &str) -> &str {
     let after = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let auth = after.split(['/', '?', '#']).next().unwrap_or("");
     let hp = auth.rsplit_once('@').map(|(_, x)| x).unwrap_or(auth);
-    let host = if hp.starts_with('[') {
+    let mut host = if hp.starts_with('[') {
         hp.find(']').map(|e| &hp[..=e]).unwrap_or(hp)
     } else {
         hp.split(':').next().unwrap_or(hp)
     };
-    host.trim_start_matches("www.").to_ascii_lowercase()
+    while starts_with_ascii_ci(host, "www.") {
+        host = &host[4..];
+    }
+    host
+}
+
+fn extract_url_host(url: &str) -> String {
+    extract_url_host_slice(url).to_ascii_lowercase()
 }
 
 fn percent_encode_arg(input: &str) -> String {
@@ -2437,44 +2604,49 @@ fn html_unescape(input: &str) -> String {
     out
 }
 
-fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let lower_tag = tag.to_ascii_lowercase();
-    let lower_attr = attr_name.to_ascii_lowercase();
-    let bytes = lower_tag.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(rel) = lower_tag[i..].find(&lower_attr) else {
-            break;
-        };
-        let abs = i + rel;
-        let before_ok = abs == 0 || bytes[abs - 1].is_ascii_whitespace();
-        let after = abs + lower_attr.len();
-        if before_ok && after < bytes.len() {
-            let mut eq = after;
-            while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                eq += 1;
-            }
-            if eq < bytes.len() && bytes[eq] == b'=' {
-                eq += 1;
+fn extract_html_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let attr_bytes = attr_name.as_bytes();
+    if attr_bytes.is_empty() || attr_bytes.len() > bytes.len() {
+        return None;
+    }
+    let first = attr_bytes[0].to_ascii_lowercase();
+    let mut i = 0usize;
+    while i + attr_bytes.len() <= bytes.len() {
+        if bytes[i].to_ascii_lowercase() == first {
+            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if before_ok
+                && bytes[i..i + attr_bytes.len()].eq_ignore_ascii_case(attr_bytes)
+            {
+                let after = i + attr_bytes.len();
+                let mut eq = after;
                 while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
                     eq += 1;
                 }
-                if eq < bytes.len() && (bytes[eq] == b'"' || bytes[eq] == b'\'') {
-                    let quote = bytes[eq];
-                    let start = eq + 1;
-                    if let Some(end_rel) = tag[start..].find(quote as char) {
-                        return Some(tag[start..start + end_rel].to_string());
+                if eq < bytes.len() && bytes[eq] == b'=' {
+                    eq += 1;
+                    while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+                        eq += 1;
                     }
-                } else if eq < bytes.len() {
-                    let start = eq;
-                    let end_rel = tag[start..]
-                        .find(|c: char| c.is_whitespace() || c == '>')
-                        .unwrap_or(tag.len() - start);
-                    return Some(tag[start..start + end_rel].to_string());
+                    if eq < bytes.len() && (bytes[eq] == b'"' || bytes[eq] == b'\'') {
+                        let quote = bytes[eq];
+                        let start = eq + 1;
+                        if let Some(end_rel) = tag[start..].find(quote as char) {
+                            return Some(&tag[start..start + end_rel]);
+                        }
+                    } else if eq < bytes.len() {
+                        let start = eq;
+                        let end_rel = tag[start..]
+                            .find(|c: char| c.is_whitespace() || c == '>')
+                            .unwrap_or(tag.len() - start);
+                        return Some(&tag[start..start + end_rel]);
+                    }
                 }
+                i = after;
+                continue;
             }
         }
-        i = after;
+        i += 1;
     }
     None
 }
@@ -2877,5 +3049,55 @@ mod tests {
         store.soft_delete(&id, now + 30).unwrap();
         assert!(!store.has_canonical_url("https://huggingface.co/"));
         assert!(!store.record_visit_by_url("https://huggingface.co/", now + 40));
+    }
+
+    #[test]
+    fn test_bookmark_import_blocks_dangerous_schemes_icons_and_deep_nesting() {
+        let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<DL><p>
+    <DT><A HREF="https://safe.example/page" ICON="data:image/png;base64,AAAA">Safe</A>
+    <DT><A HREF="https://safe.example/svgicon" ICON="data:image/svg+xml;base64,PHN2Zz4=">Safe Bad Icon</A>
+    <DT><A HREF="javascript:alert(1)">XSS</A>
+    <DT><A HREF="data:text/html,<script>alert(1)</script>">Data XSS</A>
+    <DT><A HREF="file:///etc/passwd">Local File</A>
+</DL><p>"#;
+        let nodes = parse_netscape_html_tree(html).expect("parse filtered netscape html");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].url.as_deref(), Some("https://safe.example/page"));
+        assert_eq!(nodes[0].custom_icon.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert_eq!(nodes[1].url.as_deref(), Some("https://safe.example/svgicon"));
+        assert!(nodes[1].custom_icon.is_none());
+
+        // Deeply nested folders exceeding MAX_BOOKMARK_TREE_DEPTH must return an error cleanly
+        let deep_html = "<DT><H3>a</H3><DL>".repeat(MAX_BOOKMARK_TREE_DEPTH + 20);
+        assert!(matches!(
+            parse_netscape_html_tree(&deep_html),
+            Err(BookmarkError::InvalidImport(_))
+        ));
+
+        // Safari plist rejects javascript:/file:/data: URLs
+        let bad_safari = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Children</key>
+    <array>
+        <dict>
+            <key>URLString</key>
+            <string>javascript:alert(1)</string>
+            <key>WebBookmarkType</key>
+            <string>WebBookmarkTypeLeaf</string>
+        </dict>
+        <dict>
+            <key>URLString</key>
+            <string>https://valid.example/</string>
+            <key>WebBookmarkType</key>
+            <string>WebBookmarkTypeLeaf</string>
+        </dict>
+    </array>
+</dict>
+</plist>"#;
+        let safari = parse_safari_bookmarks_plist_xml(bad_safari).expect("parse safari");
+        assert_eq!(safari.len(), 1);
+        assert_eq!(safari[0].url.as_deref(), Some("https://valid.example/"));
     }
 }

@@ -353,10 +353,12 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
             path_and_query: after_scheme,
         });
     }
-    let (authority, path_and_query) = match after_scheme.find('/') {
-        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-        None => (after_scheme, "/"),
-    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let rest = &after_scheme[authority_end..];
+    let path_and_query = if rest.starts_with('/') { rest } else { "/" };
     // Strip userinfo@ and :port from host
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let host = if host_port.starts_with('[') {
@@ -375,6 +377,39 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
     })
 }
 
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let start = match s.len().checked_sub(suffix.len()) {
+        Some(v) => v,
+        None => return false,
+    };
+    s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn host_matches_wildcard_base(u_host: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    if u_host.eq_ignore_ascii_case(base) {
+        return true;
+    }
+    let dot_idx = match u_host.len().checked_sub(base.len() + 1) {
+        Some(v) => v,
+        None => return false,
+    };
+    u_host.as_bytes()[dot_idx] == b'.'
+        && u_host.is_char_boundary(dot_idx + 1)
+        && u_host[dot_idx + 1..].eq_ignore_ascii_case(base)
+}
+
 /// Evaluates a Chromium match pattern such as `*://*.example.com/*`, `<all_urls>`,
 /// `https://example.com/docs/*`, or `file:///home/*`.
 pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
@@ -385,32 +420,33 @@ pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
     let Some(u) = split_url_parts(url) else {
         return false;
     };
-    let u_scheme = u.scheme.to_ascii_lowercase();
 
     if pat == "<all_urls>" {
-        return matches!(
-            u_scheme.as_str(),
-            "http" | "https" | "file" | "ftp" | "ws" | "wss"
-        );
+        return u.scheme.eq_ignore_ascii_case("http")
+            || u.scheme.eq_ignore_ascii_case("https")
+            || u.scheme.eq_ignore_ascii_case("file")
+            || u.scheme.eq_ignore_ascii_case("ftp")
+            || u.scheme.eq_ignore_ascii_case("ws")
+            || u.scheme.eq_ignore_ascii_case("wss");
     }
 
     let Some(sep) = pat.find("://") else {
         return false;
     };
-    let p_scheme = pat[..sep].to_ascii_lowercase();
+    let p_scheme = &pat[..sep];
     let rest = &pat[sep + 3..];
 
     // Scheme check: `*` matches http and https only per Chromium spec
     let scheme_ok = if p_scheme == "*" {
-        u_scheme == "http" || u_scheme == "https"
+        u.scheme.eq_ignore_ascii_case("http") || u.scheme.eq_ignore_ascii_case("https")
     } else {
-        p_scheme == u_scheme
+        p_scheme.eq_ignore_ascii_case(u.scheme)
     };
     if !scheme_ok {
         return false;
     }
 
-    if p_scheme == "file" {
+    if p_scheme.eq_ignore_ascii_case("file") {
         return glob_match(rest, u.path_and_query);
     }
 
@@ -418,20 +454,15 @@ pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
         return false;
     };
     let p_host_raw = &rest[..slash_idx];
-    let p_host = p_host_raw
-        .split(':')
-        .next()
-        .unwrap_or(p_host_raw)
-        .to_ascii_lowercase();
+    let p_host = p_host_raw.split(':').next().unwrap_or(p_host_raw);
     let p_path = &rest[slash_idx..];
 
-    let u_host = u.host.to_ascii_lowercase();
     let host_ok = if p_host == "*" {
-        !u_host.is_empty()
+        !u.host.is_empty()
     } else if let Some(base) = p_host.strip_prefix("*.") {
-        !base.is_empty() && (u_host == base || u_host.ends_with(&format!(".{}", base)))
+        host_matches_wildcard_base(u.host, base)
     } else {
-        u_host == p_host
+        u.host.eq_ignore_ascii_case(p_host)
     };
     if !host_ok {
         return false;
@@ -455,12 +486,45 @@ pub fn match_glob_url(pattern: &str, url: &str) -> bool {
     if pat == "*" || pat == "<all_urls>" {
         return true;
     }
-    // Support Greasemonkey `.tld/` magic TLD by expanding to `.*`
-    let expanded = pat.replace(".tld/", ".*/").replace(".tld:", ".*:");
-    glob_match(&expanded, url)
+    // Support Greasemonkey `.tld/` magic TLD by expanding to `.*` without allocating if absent
+    if pat.contains(".tld/") || pat.contains(".tld:") {
+        let expanded = pat.replace(".tld/", ".*/").replace(".tld:", ".*:");
+        glob_match(&expanded, url)
+    } else {
+        glob_match(pat, url)
+    }
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
+
+        while ti < t.len() {
+            if pi < p.len() && p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -508,16 +572,36 @@ fn extract_url_host(url: &str) -> Option<&str> {
     }
 }
 
-fn parse_single_int_ipv4(s: &str) -> Option<u32> {
-    if let Some(hex) = s.strip_prefix("0x") {
-        u32::from_str_radix(hex, 16).ok()
-    } else if s.starts_with('0') && s.len() > 1 && s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        u32::from_str_radix(s, 8).ok()
-    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-        s.parse::<u32>().ok()
-    } else {
-        None
+fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut vals = [0u32; 4];
+    let mut len = 0usize;
+    for p in host.split('.') {
+        if len >= 4 || p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.starts_with('0') && p.len() > 1 {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u32::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals[len] = v;
+        len += 1;
     }
+    let addr = match &vals[..len] {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
 }
 
 fn is_ipv6_mapped_loopback_or_unspecified(v6: std::net::Ipv6Addr) -> bool {
@@ -535,20 +619,21 @@ fn is_ipv6_mapped_loopback_or_unspecified(v6: std::net::Ipv6Addr) -> bool {
 }
 
 fn is_loopback_or_local_host(raw_host: &str) -> bool {
-    let trimmed = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = raw_host.trim().trim_end_matches('.');
     if trimmed.is_empty() {
         return false;
     }
-    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
-    if bare == "localhost"
-        || bare.ends_with(".localhost")
-        || bare == "127.0.0.1"
-        || bare == "0.0.0.0"
+    let bare_with_zone = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
+    if bare.eq_ignore_ascii_case("localhost")
+        || ends_with_ascii_ci(bare, ".localhost")
         || bare == "::1"
         || bare == "::"
-        || bare.starts_with("127.")
     {
         return true;
+    }
+    if let Some(v4) = parse_flexible_ipv4(bare) {
+        return v4.is_loopback() || v4.is_unspecified();
     }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return match ip {
@@ -560,12 +645,6 @@ fn is_loopback_or_local_host(raw_host: &str) -> bool {
             }
         };
     }
-    if let Some(n) = parse_single_int_ipv4(bare) {
-        let v4 = std::net::Ipv4Addr::from(n);
-        if v4.is_loopback() || v4.is_unspecified() {
-            return true;
-        }
-    }
     false
 }
 
@@ -575,52 +654,38 @@ pub fn matches_url(meta: &UserScriptMeta, url: &str, is_main_frame: bool) -> boo
     if meta.noframes && !is_main_frame {
         return false;
     }
-    // Never inject userscripts into internal browser pages, non-web schemes,
-    // or local loopback origins (which host the privileged Singularity UI server).
+    // Strict allow-list: only public http:// and https:// URLs without control characters are eligible.
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("browser://")
-        || lower.starts_with("singularity://")
-        || lower.starts_with("chrome://")
-        || lower.starts_with("chrome-extension://")
-        || lower.starts_with("edge://")
-        || lower.starts_with("devtools://")
-        || lower.starts_with("view-source:")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("about:")
-        || lower.starts_with("blob:")
-        || lower.starts_with("file:")
-        || lower.starts_with("filesystem:")
-    {
+    if trimmed.chars().any(|c| c.is_control()) {
         return false;
     }
-    if let Some(host) = extract_url_host(trimmed) {
-        if is_loopback_or_local_host(host) {
-            return false;
-        }
+    if !(starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://")) {
+        return false;
+    }
+    let Some(host) = extract_url_host(trimmed) else {
+        return false;
+    };
+    if host.is_empty() || is_loopback_or_local_host(host) {
+        return false;
     }
 
     // Exclusions take absolute precedence
     for ex in &meta.exclude_matches {
-        if match_chromium_pattern(ex, url) {
+        if match_chromium_pattern(ex, trimmed) {
             return false;
         }
     }
     for ex in &meta.excludes {
-        if match_glob_url(ex, url) {
+        if match_glob_url(ex, trimmed) {
             return false;
         }
     }
 
     // Must satisfy at least one @match or @include rule
-    if meta.matches.iter().any(|m| match_chromium_pattern(m, url)) {
+    if meta.matches.iter().any(|m| match_chromium_pattern(m, trimmed)) {
         return true;
     }
-    if meta.includes.iter().any(|inc| match_glob_url(inc, url)) {
-        return true;
-    }
-    false
+    meta.includes.iter().any(|inc| match_glob_url(inc, trimmed))
 }
 
 // ============================================================================
@@ -920,12 +985,15 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
     let script_id_json = escape_json_for_js_embed(
         &serde_json::to_string(&record.id).unwrap_or_else(|_| "\"\"".into()),
     );
+    let source_json = escape_json_for_js_embed(
+        &serde_json::to_string(&record.source).unwrap_or_else(|_| "\"\"".into()),
+    );
 
     format!(
         r#"/* Singularity Isolated-World Userscript Runtime */
 (function() {{
   "use strict";
-  const __runtime = (function() {{
+  const __run = (function() {{
     const __SCRIPT_ID__ = {script_id_json};
     const __freeze = Object.freeze;
     const __hasOwn = Object.prototype.hasOwnProperty;
@@ -958,6 +1026,23 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       ? __BRIDGE__.bindMenuCallback.bind(__BRIDGE__)
       : null;
 
+    // Remove the privileged bridge from the global Window immediately before executing
+    // any userscript body so it cannot be reached via document.defaultView, top, parent,
+    // frames, opener, or Function("return this")().
+    if (__RAW_WINDOW__ && "__singularityUserscriptBridge" in __RAW_WINDOW__) {{
+      try {{
+        delete __RAW_WINDOW__.__singularityUserscriptBridge;
+      }} catch (_) {{}}
+      try {{
+        Object.defineProperty(__RAW_WINDOW__, "__singularityUserscriptBridge", {{
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        }});
+      }} catch (_) {{}}
+    }}
+
     function __hasGrant(name) {{
       return __arrayIncludes.call(__GRANTS__, name);
     }}
@@ -975,11 +1060,38 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       return __promiseResolve(null);
     }}
 
+    function __isLoopbackHost(host) {{
+      const bare = String(host || "")
+        .replace(/^\[|\]$/g, "")
+        .split("%")[0]
+        .replace(/\.+$/, "")
+        .toLowerCase();
+      return (
+        bare === "" ||
+        bare === "localhost" ||
+        bare.endsWith(".localhost") ||
+        bare === "0.0.0.0" ||
+        bare === "::1" ||
+        bare === "::" ||
+        bare.startsWith("127.") ||
+        bare.startsWith("::ffff:127.") ||
+        bare.startsWith("::ffff:7f") ||
+        bare === "::ffff:0.0.0.0" ||
+        bare === "::ffff:0:0"
+      );
+    }}
+
     function __isHostAllowed(targetUrl) {{
       try {{
         const baseHref = (__RAW_WINDOW__ && __RAW_WINDOW__.location && __RAW_WINDOW__.location.href) || "about:blank";
         const parsed = new URL(targetUrl, baseHref);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {{
+          return false;
+        }}
         const host = parsed.hostname.toLowerCase();
+        if (__isLoopbackHost(host)) {{
+          return false;
+        }}
         if (__arrayIncludes.call(__CONNECT_ALLOW__, "*")) return true;
         if (
           __arrayIncludes.call(__CONNECT_ALLOW__, "self")
@@ -990,8 +1102,8 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
           return true;
         }}
         return __arraySome.call(__CONNECT_ALLOW__, (rule) => {{
-          const r = String(rule).toLowerCase();
-          return host === r || host.endsWith("." + r);
+          const r = String(rule).trim().toLowerCase().replace(/^\.+/, "");
+          return r.length > 0 && (host === r || host.endsWith("." + r));
         }});
       }} catch (_) {{
         return false;
@@ -1119,7 +1231,17 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       ? new Proxy(__sandboxGlobals, {{
           get(target, prop) {{
             if (prop === "__singularityUserscriptBridge") return undefined;
-            if (prop === "window" || prop === "self" || prop === "globalThis") return __sandboxWindow;
+            if (
+              prop === "window"
+              || prop === "self"
+              || prop === "globalThis"
+              || prop === "top"
+              || prop === "parent"
+              || prop === "frames"
+            ) {{
+              return __sandboxWindow;
+            }}
+            if (prop === "opener") return undefined;
             if (__hasOwn.call(target, prop)) return target[prop];
             const val = Reflect.get(__RAW_WINDOW__, prop, __RAW_WINDOW__);
             return (typeof val === "function" && !("prototype" in val)) ? val.bind(__RAW_WINDOW__) : val;
@@ -1136,62 +1258,40 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
         }})
       : undefined;
 
-    return __freeze({{
-      GM,
-      GM_info,
-      GM_getValue: (__hasGrant("GM_getValue") || __hasGrant("GM.getValue")) ? GM_getValue : undefined,
-      GM_setValue: (__hasGrant("GM_setValue") || __hasGrant("GM.setValue")) ? GM_setValue : undefined,
-      GM_deleteValue: (__hasGrant("GM_deleteValue") || __hasGrant("GM.deleteValue")) ? GM_deleteValue : undefined,
-      GM_listValues: (__hasGrant("GM_listValues") || __hasGrant("GM.listValues")) ? GM_listValues : undefined,
-      GM_addStyle: (__hasGrant("GM_addStyle") || __hasGrant("GM.addStyle")) ? GM_addStyle : undefined,
-      GM_xmlhttpRequest: (__hasGrant("GM_xmlhttpRequest") || __hasGrant("GM.xmlHttpRequest")) ? GM_xmlhttpRequest : undefined,
-      GM_registerMenuCommand: (__hasGrant("GM_registerMenuCommand") || __hasGrant("GM.registerMenuCommand")) ? GM_registerMenuCommand : undefined,
-      GM_notification: (__hasGrant("GM_notification") || __hasGrant("GM.notification")) ? GM_notification : undefined,
-      GM_setClipboard: (__hasGrant("GM_setClipboard") || __hasGrant("GM.setClipboard")) ? GM_setClipboard : undefined,
-      unsafeWindow: __hasUnsafeWindow ? __RAW_WINDOW__ : undefined,
-      window: __hasUnsafeWindow ? __RAW_WINDOW__ : __sandboxWindow,
-    }});
+    const __win = __hasUnsafeWindow ? __RAW_WINDOW__ : __sandboxWindow;
+    const __fn = new Function(
+      "GM", "GM_info", "GM_getValue", "GM_setValue", "GM_deleteValue",
+      "GM_listValues", "GM_addStyle", "GM_xmlhttpRequest", "GM_registerMenuCommand",
+      "GM_notification", "GM_setClipboard", "unsafeWindow",
+      "window", "self", "globalThis", "top", "parent", "frames", "opener",
+      "\"use strict\";\n" + {source_json}
+    );
+    return function() {{
+      return __fn.call(
+        __win,
+        GM,
+        GM_info,
+        (__hasGrant("GM_getValue") || __hasGrant("GM.getValue")) ? GM_getValue : undefined,
+        (__hasGrant("GM_setValue") || __hasGrant("GM.setValue")) ? GM_setValue : undefined,
+        (__hasGrant("GM_deleteValue") || __hasGrant("GM.deleteValue")) ? GM_deleteValue : undefined,
+        (__hasGrant("GM_listValues") || __hasGrant("GM.listValues")) ? GM_listValues : undefined,
+        (__hasGrant("GM_addStyle") || __hasGrant("GM.addStyle")) ? GM_addStyle : undefined,
+        (__hasGrant("GM_xmlhttpRequest") || __hasGrant("GM.xmlHttpRequest")) ? GM_xmlhttpRequest : undefined,
+        (__hasGrant("GM_registerMenuCommand") || __hasGrant("GM.registerMenuCommand")) ? GM_registerMenuCommand : undefined,
+        (__hasGrant("GM_notification") || __hasGrant("GM.notification")) ? GM_notification : undefined,
+        (__hasGrant("GM_setClipboard") || __hasGrant("GM.setClipboard")) ? GM_setClipboard : undefined,
+        __hasUnsafeWindow ? __RAW_WINDOW__ : undefined,
+        __win,
+        __win,
+        __win,
+        __win,
+        __win,
+        __win,
+        undefined
+      );
+    }};
   }})();
-
-  (function(
-    GM,
-    GM_info,
-    GM_getValue,
-    GM_setValue,
-    GM_deleteValue,
-    GM_listValues,
-    GM_addStyle,
-    GM_xmlhttpRequest,
-    GM_registerMenuCommand,
-    GM_notification,
-    GM_setClipboard,
-    unsafeWindow,
-    window,
-    self,
-    globalThis,
-    __runtime
-  ) {{
-    "use strict";
-    // --- Begin UserScript Body ---
-{source}
-    // --- End UserScript Body ---
-  }})(
-    __runtime.GM,
-    __runtime.GM_info,
-    __runtime.GM_getValue,
-    __runtime.GM_setValue,
-    __runtime.GM_deleteValue,
-    __runtime.GM_listValues,
-    __runtime.GM_addStyle,
-    __runtime.GM_xmlhttpRequest,
-    __runtime.GM_registerMenuCommand,
-    __runtime.GM_notification,
-    __runtime.GM_setClipboard,
-    __runtime.unsafeWindow,
-    __runtime.window,
-    __runtime.window,
-    __runtime.window
-  );
+  __run();
 }})();
 "#,
         script_id_json = script_id_json,
@@ -1199,7 +1299,7 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
         connects_json = connects_json,
         kv_json = kv_json,
         gm_info_json = gm_info_json,
-        source = record.source
+        source_json = source_json
     )
 }
 
@@ -1247,6 +1347,10 @@ pub struct UserscriptManager {
     scripts: BTreeMap<String, UserScriptRecord>,
 }
 
+fn is_valid_userscript_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl UserscriptManager {
     /// Opens or initializes `<root>/userscripts/` and loads all persisted scripts.
     pub fn open_at(root: &Path) -> Result<Self, String> {
@@ -1264,6 +1368,9 @@ impl UserscriptManager {
             let entries: Vec<UserscriptIndexEntry> = serde_json::from_str(&raw)
                 .map_err(|e| format!("Corrupt userscripts index.json: {}", e))?;
             for entry in entries {
+                if !is_valid_userscript_id(&entry.id) {
+                    continue;
+                }
                 let src_path = mgr.root_dir.join(format!("{}.user.js", entry.id));
                 let source = fs::read_to_string(&src_path).unwrap_or_default();
                 if source.is_empty() {
@@ -1325,6 +1432,9 @@ impl UserscriptManager {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
+        if !is_valid_userscript_id(id) {
+            return Err(format!("Invalid userscript id '{}'", id));
+        }
         let existed = self.scripts.remove(id).is_some();
         if existed {
             let _ = fs::remove_file(self.root_dir.join(format!("{}.user.js", id)));
@@ -1632,6 +1742,9 @@ impl UserscriptManager {
     fn save(&self) -> Result<(), String> {
         let mut index = Vec::with_capacity(self.scripts.len());
         for rec in self.scripts.values() {
+            if !is_valid_userscript_id(&rec.id) {
+                return Err(format!("Invalid userscript id '{}'", rec.id));
+            }
             let src_path = self.root_dir.join(format!("{}.user.js", rec.id));
             atomic_write_file(&src_path, rec.source.as_bytes())?;
             index.push(UserscriptIndexEntry {
@@ -1867,10 +1980,35 @@ console.log("hi");
         assert!(!matches_url(&meta, "http://[::1]:8080/", true));
         assert!(!matches_url(&meta, "http://0.0.0.0:8080/", true));
 
-        // Non-web schemes are unconditionally excluded
+        // Non-web schemes are unconditionally excluded (strict http/https allow-list)
         assert!(!matches_url(&meta, "about:blank", true));
         assert!(!matches_url(&meta, "blob:https://example.com/uuid", true));
         assert!(!matches_url(&meta, "file:///etc/passwd", true));
+        assert!(!matches_url(&meta, "tauri://localhost/index.html", true));
+        assert!(!matches_url(&meta, "ipc://localhost/api", true));
+        assert!(!matches_url(&meta, "asset://localhost/app.js", true));
+        assert!(!matches_url(&meta, "chrome-untrusted://media/", true));
+        assert!(!matches_url(&meta, "ws://example.com/socket", true));
+        assert!(!matches_url(&meta, "ftp://example.com/file", true));
+
+        // Octal/hex IPv4 and IPv6 zone-ID loopback bypasses are blocked
+        assert!(!matches_url(&meta, "http://0177.0.0.1:8080/", true));
+        assert!(!matches_url(&meta, "http://0x7f.0.0.1:8080/", true));
+        assert!(!matches_url(&meta, "http://127.1:8080/", true));
+        assert!(!matches_url(&meta, "http://[::1%25lo]:8080/", true));
+
+        // Authority confusion with ?/@/\/# cannot spoof host
+        let bank_script = r#"// ==UserScript==
+// @name         Bank Helper
+// @match        https://bank.com/*
+// ==/UserScript==
+console.log("bank");
+"#;
+        let bank_meta = parse_userscript_metadata(bank_script).unwrap();
+        assert!(matches_url(&bank_meta, "https://bank.com/login", true));
+        assert!(!matches_url(&bank_meta, "https://evil.com?@bank.com/login", true));
+        assert!(!matches_url(&bank_meta, "https://evil.com#@bank.com/login", true));
+        assert!(!matches_url(&bank_meta, "https://evil.com\\@bank.com/login", true));
     }
 
     #[test]
@@ -1879,7 +2017,7 @@ console.log("hi");
         let rec = UserScriptRecord {
             id: meta.compute_id(),
             meta,
-            source: "console.log('isolated-body');".into(),
+            source: "})(); alert('escape'); (function() { console.log('isolated-body');".into(),
             enabled: true,
             kv_storage: BTreeMap::new(),
             granted_connect_hosts: vec![],
@@ -1889,20 +2027,59 @@ console.log("hi");
         let wrapped = generate_isolated_wrapper_js(&rec);
 
         // Policy snapshots are frozen inside the closed outer IIFE
-        assert!(wrapped.contains("const __runtime = (function() {"));
+        assert!(wrapped.contains("const __run = (function() {"));
         assert!(wrapped.contains("const __GRANTS__ = __freeze("));
         assert!(wrapped.contains("const __CONNECT_ALLOW__ = __freeze("));
         assert!(wrapped.contains("const GM = __freeze(gmAsync);"));
 
-        // UserScript body executes in a separate sibling function scope with __runtime shadowed
-        let runtime_close_idx = wrapped
-            .find("})();\n\n  (function(")
-            .expect("closed outer runtime IIFE before sibling userscript scope");
-        let body_idx = wrapped
-            .find("console.log('isolated-body');")
-            .expect("userscript body present");
-        assert!(body_idx > runtime_close_idx);
-        assert!(wrapped[runtime_close_idx..body_idx].contains("__runtime"));
+        // Privileged bridge is deleted and locked as undefined on __RAW_WINDOW__
+        assert!(wrapped.contains("delete __RAW_WINDOW__.__singularityUserscriptBridge;"));
+        assert!(wrapped.contains("Object.defineProperty(__RAW_WINDOW__, \"__singularityUserscriptBridge\""));
+
+        // __isHostAllowed enforces http:/https: protocol allow-list and loopback blocking
+        assert!(wrapped.contains("parsed.protocol !== \"http:\" && parsed.protocol !== \"https:\""));
+        assert!(wrapped.contains("if (__isLoopbackHost(host))"));
+
+        // UserScript body is JSON-encoded into new Function(...) (no raw syntax breakout) and shadows top/parent/frames/opener
+        assert!(wrapped.contains("const __fn = new Function("));
+        assert!(wrapped.contains("\"top\", \"parent\", \"frames\", \"opener\""));
+        assert!(wrapped.contains("isolated-body"));
+        assert!(!wrapped.contains("const __runtime ="));
+    }
+
+    #[test]
+    fn test_userscript_manager_rejects_path_traversal_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_us_traversal_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let us_dir = dir.join("userscripts");
+        fs::create_dir_all(&us_dir).unwrap();
+
+        // Plant a decoy file outside userscripts/ and a tampered index.json pointing to ../decoy
+        let decoy = dir.join("decoy.user.js");
+        fs::write(&decoy, "// ==UserScript==\n// @name Decoy\n// ==/UserScript==\n").unwrap();
+        let tampered_index = serde_json::json!([{
+            "id": "../decoy",
+            "meta": {
+                "name": "Decoy",
+                "run_at": "document-end"
+            },
+            "enabled": true,
+            "kv_storage": {},
+            "granted_connect_hosts": [],
+            "installed_unix": 1,
+            "updated_unix": 1
+        }]);
+        fs::write(us_dir.join("index.json"), tampered_index.to_string()).unwrap();
+
+        let mut mgr = UserscriptManager::open_at(&dir).expect("open_at ignores invalid id");
+        assert!(mgr.list().is_empty(), "traversal entry must not be loaded");
+        assert!(mgr.remove("../decoy").is_err(), "remove must reject non-hex traversal id");
+        assert!(decoy.exists(), "decoy file outside userscripts/ must remain untouched");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

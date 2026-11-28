@@ -35,8 +35,37 @@ impl TomlSettingsSnapshot {
     }
 }
 
-fn escape_sql_literal(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+#[derive(Serialize)]
+struct TomlSettingsSnapshotRef<'a> {
+    version: &'static str,
+    overrides: BTreeMap<&'a str, &'a SettingValue>,
+}
+
+/// Zero-clone TOML export borrowing keys and values directly from registry entries.
+pub(crate) fn export_toml_borrowed(
+    entries: &[SettingEntry],
+    only_modified: bool,
+) -> Result<String, toml::ser::Error> {
+    let mut overrides = BTreeMap::new();
+    for entry in entries {
+        if !only_modified || entry.is_modified() {
+            overrides.insert(entry.key.as_str(), &entry.current_value);
+        }
+    }
+    let snapshot = TomlSettingsSnapshotRef {
+        version: "1.0.0",
+        overrides,
+    };
+    toml::to_string_pretty(&snapshot)
+}
+
+#[inline]
+fn push_escaped_sql_literal(out: &mut String, input: &str) {
+    // Fast path: pure printable ASCII without single quotes requires zero escaping.
+    if !input.bytes().any(|b| b == b'\'' || b < 0x20 || b >= 0x7f) {
+        out.push_str(input);
+        return;
+    }
     for ch in input.chars() {
         match ch {
             '\0' => {}
@@ -46,20 +75,22 @@ fn escape_sql_literal(input: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }
 
 /// Generates a deterministic SQLite relational transaction script for persisting all settings.
 /// Indexes rows by their stable text `key` (`TEXT PRIMARY KEY`) instead of an unstable
 /// catalog-order numeric ID so catalog updates never corrupt unrelated settings on upsert.
 pub fn export_sqlite_transaction_sql(entries: &[SettingEntry], only_modified: bool) -> String {
-    let mut selected: Vec<&SettingEntry> = entries
-        .iter()
-        .filter(|e| !only_modified || e.is_modified())
-        .collect();
-    selected.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut selected: Vec<&SettingEntry> =
+        Vec::with_capacity(if only_modified { 16 } else { entries.len() });
+    for entry in entries {
+        if !only_modified || entry.is_modified() {
+            selected.push(entry);
+        }
+    }
+    selected.sort_unstable_by(|a, b| a.key.cmp(&b.key));
 
-    let mut sql = String::with_capacity(selected.len() * 160 + 256);
+    let mut sql = String::with_capacity(selected.len() * 260 + 320);
     sql.push_str("BEGIN TRANSACTION;\n");
     sql.push_str(
         "CREATE TABLE IF NOT EXISTS singularity_settings (\n\
@@ -72,20 +103,30 @@ pub fn export_sqlite_transaction_sql(entries: &[SettingEntry], only_modified: bo
     );
     sql.push_str("CREATE INDEX IF NOT EXISTS idx_singularity_settings_cat ON singularity_settings(category);\n");
 
+    let mut raw_json_buf: Vec<u8> = Vec::with_capacity(128);
     for entry in selected {
-        let raw_json =
-            serde_json::to_string(&entry.current_value).unwrap_or_else(|_| "\"\"".to_string());
-        let val_json = escape_sql_literal(&raw_json);
-        let key_escaped = escape_sql_literal(&entry.key);
-        let modified_flag = if entry.is_modified() { 1 } else { 0 };
-        sql.push_str(&format!(
-            "INSERT INTO singularity_settings (key, category, subsystem, value_json, is_modified) VALUES ('{}', '{}', '{}', '{}', {}) ON CONFLICT(key) DO UPDATE SET category = excluded.category, subsystem = excluded.subsystem, value_json = excluded.value_json, is_modified = excluded.is_modified;\n",
-            key_escaped,
-            entry.category.slug(),
-            entry.subsystem.slug(),
-            val_json,
-            modified_flag
-        ));
+        raw_json_buf.clear();
+        let raw_json = if serde_json::to_writer(&mut raw_json_buf, &entry.current_value).is_ok() {
+            std::str::from_utf8(&raw_json_buf).unwrap_or("\"\"")
+        } else {
+            "\"\""
+        };
+        let modified_flag = if entry.is_modified() { '1' } else { '0' };
+        sql.push_str(
+            "INSERT INTO singularity_settings (key, category, subsystem, value_json, is_modified) VALUES ('",
+        );
+        push_escaped_sql_literal(&mut sql, &entry.key);
+        sql.push_str("', '");
+        sql.push_str(entry.category.slug());
+        sql.push_str("', '");
+        sql.push_str(entry.subsystem.slug());
+        sql.push_str("', '");
+        push_escaped_sql_literal(&mut sql, raw_json);
+        sql.push_str("', ");
+        sql.push(modified_flag);
+        sql.push_str(
+            ") ON CONFLICT(key) DO UPDATE SET category = excluded.category, subsystem = excluded.subsystem, value_json = excluded.value_json, is_modified = excluded.is_modified;\n",
+        );
     }
 
     sql.push_str("COMMIT;\n");

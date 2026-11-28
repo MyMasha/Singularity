@@ -22,7 +22,10 @@
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -50,40 +53,288 @@ pub enum OmniboxError {
 // Fuzzy Matching & Frecency Scoring
 // ============================================================================
 
-/// Scores how well `pattern` fuzzy-matches `text` (case-insensitive over Unicode scalar values).
-///
-/// Returns `Some((score, matched_char_indices))` if every character in `pattern` appears in
-/// order in `text`, or `None` otherwise. Matched indices are 0-based character indices into `text`.
-pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
-    let pat_chars: Vec<char> = pattern.trim().chars().flat_map(|c| c.to_lowercase()).collect();
-    if pat_chars.is_empty() {
-        return Some((0, Vec::new()));
-    }
+struct PreparedPattern {
+    chars: Vec<char>,
+    ascii_bytes: Vec<u8>,
+    is_ascii: bool,
+}
 
-    let orig_chars: Vec<char> = text.chars().collect();
-    // Map each lowercase char back to its original character index in `text`.
-    let mut lowered: Vec<(char, usize)> = Vec::with_capacity(orig_chars.len());
-    for (idx, ch) in orig_chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            lowered.push((lc, idx));
+impl PreparedPattern {
+    fn new(pattern: &str) -> Self {
+        let trimmed = pattern.trim();
+        if trimmed.is_ascii() {
+            let ascii_bytes: Vec<u8> = trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            Self {
+                chars: Vec::new(),
+                ascii_bytes,
+                is_ascii: true,
+            }
+        } else {
+            let chars: Vec<char> = trimmed.chars().flat_map(|c| c.to_lowercase()).collect();
+            Self {
+                chars,
+                ascii_bytes: Vec::new(),
+                is_ascii: false,
+            }
         }
     }
 
-    let m = pat_chars.len();
-    let n = lowered.len();
-    if m > n {
-        return None;
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if self.is_ascii {
+            self.ascii_bytes.is_empty()
+        } else {
+            self.chars.is_empty()
+        }
     }
 
-    // Fast subsequence pre-check
-    {
+    #[inline]
+    fn ensure_chars(&mut self) -> &[char] {
+        if self.is_ascii && self.chars.is_empty() && !self.ascii_bytes.is_empty() {
+            self.chars = self.ascii_bytes.iter().map(|&b| b as char).collect();
+        }
+        &self.chars
+    }
+}
+
+#[derive(Default)]
+struct FuzzyScratch {
+    orig_chars: Vec<char>,
+    lowered: Vec<(char, usize)>,
+    is_boundary: Vec<bool>,
+    dp: Vec<i64>,
+    parent: Vec<usize>,
+}
+
+#[inline]
+fn is_ascii_boundary_prev(prev: u8, curr: u8) -> bool {
+    matches!(
+        prev,
+        b'/' | b'.' | b'-' | b'_' | b' ' | b':' | b'?' | b'&' | b'=' | b'#' | b'@' | b'+' | b'(' | b'['
+    ) || (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+}
+
+fn fuzzy_score_prepared(
+    pat: &mut PreparedPattern,
+    text: &str,
+    need_indices: bool,
+    scratch: &mut FuzzyScratch,
+) -> Option<(i64, Vec<usize>)> {
+    if pat.is_empty() {
+        return Some((0, Vec::new()));
+    }
+
+    // Fast zero-allocation-on-miss ASCII path (covers >95% of URLs, keys, and English/ASCII titles)
+    if pat.is_ascii && text.is_ascii() {
+        let pat_bytes = &pat.ascii_bytes;
+        let bytes = text.as_bytes();
+        let m = pat_bytes.len();
+        let n = bytes.len();
+        if m > n {
+            return None;
+        }
+
+        // Fast subsequence pre-check with zero heap allocations
+        {
+            let mut pi = 0usize;
+            for &b in bytes {
+                if b.to_ascii_lowercase() == pat_bytes[pi] {
+                    pi += 1;
+                    if pi == m {
+                        break;
+                    }
+                }
+            }
+            if pi < m {
+                return None;
+            }
+        }
+
+        scratch.is_boundary.clear();
+        scratch.is_boundary.reserve(n);
+        scratch.is_boundary.push(true);
+        for i in 1..n {
+            scratch
+                .is_boundary
+                .push(is_ascii_boundary_prev(bytes[i - 1], bytes[i]));
+        }
+
+        if m <= 64 && n <= 512 {
+            const NEG_INF: i64 = i64::MIN / 4;
+            let total = m * n;
+            scratch.dp.clear();
+            scratch.dp.resize(total, NEG_INF);
+            if need_indices {
+                scratch.parent.clear();
+                scratch.parent.resize(total, usize::MAX);
+            }
+
+            let dp = &mut scratch.dp;
+            let parent = &mut scratch.parent;
+            let is_boundary = &scratch.is_boundary;
+
+            let p0 = pat_bytes[0];
+            for j in 0..n {
+                if bytes[j].to_ascii_lowercase() == p0 {
+                    let mut sc: i64 = 16;
+                    if j == 0 {
+                        sc += 32; // prefix match bonus
+                    } else if is_boundary[j] {
+                        sc += 20;
+                    } else {
+                        sc -= (j as i64).min(24);
+                    }
+                    dp[j] = sc;
+                }
+            }
+
+            for i in 1..m {
+                let row = i * n;
+                let prev_row = row - n;
+                let pi_byte = pat_bytes[i];
+                let mut best_non_adj_val = NEG_INF;
+                let mut best_non_adj_k = usize::MAX;
+
+                for j in i..n {
+                    if j >= 2 {
+                        let k = j - 2;
+                        let prev_val = dp[prev_row + k];
+                        if prev_val > NEG_INF {
+                            let cand = prev_val + 2 * (k as i64);
+                            if cand > best_non_adj_val {
+                                best_non_adj_val = cand;
+                                best_non_adj_k = k;
+                            }
+                        }
+                    }
+
+                    if bytes[j].to_ascii_lowercase() != pi_byte {
+                        continue;
+                    }
+
+                    let mut base_bonus: i64 = 16;
+                    if is_boundary[j] {
+                        base_bonus += 18;
+                    }
+
+                    let mut best_here = NEG_INF;
+                    let mut best_prev = usize::MAX;
+
+                    let consec_prev = dp[prev_row + j - 1];
+                    if consec_prev > NEG_INF {
+                        let consec = consec_prev + base_bonus + 22;
+                        if consec > best_here {
+                            best_here = consec;
+                            best_prev = j - 1;
+                        }
+                    }
+
+                    if best_non_adj_k != usize::MAX {
+                        let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
+                        if gapped > best_here {
+                            best_here = gapped;
+                            best_prev = best_non_adj_k;
+                        }
+                    }
+
+                    dp[row + j] = best_here;
+                    if need_indices {
+                        parent[row + j] = best_prev;
+                    }
+                }
+            }
+
+            let last_row = (m - 1) * n;
+            let mut best_end_score = NEG_INF;
+            let mut best_end_j = usize::MAX;
+            for j in (m - 1)..n {
+                let val = dp[last_row + j];
+                if val > best_end_score {
+                    best_end_score = val;
+                    best_end_j = j;
+                }
+            }
+            if best_end_j == usize::MAX || best_end_score <= NEG_INF / 2 {
+                return None;
+            }
+
+            let indices = if need_indices {
+                let mut idx_vec = Vec::with_capacity(m);
+                let mut cur_j = best_end_j;
+                for i in (0..m).rev() {
+                    if idx_vec.last().copied() != Some(cur_j) {
+                        idx_vec.push(cur_j);
+                    }
+                    if i > 0 {
+                        cur_j = parent[i * n + cur_j];
+                    }
+                }
+                idx_vec.reverse();
+                idx_vec
+            } else {
+                Vec::new()
+            };
+
+            let mut final_score = best_end_score - ((n.saturating_sub(m)) as i64 / 3);
+            if m == n {
+                final_score += 50;
+            }
+            return Some((final_score, indices));
+        }
+
+        // Greedy fallback for very long ASCII inputs
+        let mut indices = if need_indices {
+            Vec::with_capacity(m)
+        } else {
+            Vec::new()
+        };
+        let mut score: i64 = 0;
         let mut pi = 0usize;
-        for &(lc, _) in &lowered {
-            if lc == pat_chars[pi] {
+        let mut last_j: Option<usize> = None;
+        for (j, &b) in bytes.iter().enumerate() {
+            if b.to_ascii_lowercase() == pat_bytes[pi] {
+                score += 16;
+                if let Some(prev) = last_j {
+                    if j == prev + 1 {
+                        score += 20;
+                    } else {
+                        score -= ((j - prev - 1) as i64).min(20);
+                    }
+                } else if j == 0 {
+                    score += 30;
+                }
+                if scratch.is_boundary[j] {
+                    score += 15;
+                }
+                if need_indices && indices.last().copied() != Some(j) {
+                    indices.push(j);
+                }
+                last_j = Some(j);
                 pi += 1;
                 if pi == m {
                     break;
                 }
+            }
+        }
+        return if pi == m { Some((score, indices)) } else { None };
+    }
+
+    // Unicode path (zero-alloc subsequence pre-check before touching scratch buffers)
+    let pat_chars = pat.ensure_chars();
+    let m = pat_chars.len();
+    {
+        let mut pi = 0usize;
+        for ch in text.chars() {
+            for lc in ch.to_lowercase() {
+                if lc == pat_chars[pi] {
+                    pi += 1;
+                    if pi == m {
+                        break;
+                    }
+                }
+            }
+            if pi == m {
+                break;
             }
         }
         if pi < m {
@@ -91,21 +342,37 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
         }
     }
 
+    scratch.orig_chars.clear();
+    scratch.orig_chars.extend(text.chars());
+    scratch.lowered.clear();
+    scratch.lowered.reserve(scratch.orig_chars.len());
+    for (idx, ch) in scratch.orig_chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            scratch.lowered.push((lc, idx));
+        }
+    }
+
+    let n = scratch.lowered.len();
+    if m > n {
+        return None;
+    }
+
     // Precompute boundary bonus per lowered index
-    let mut is_boundary = vec![false; n];
+    scratch.is_boundary.clear();
+    scratch.is_boundary.resize(n, false);
     for i in 0..n {
-        let orig_idx = lowered[i].1;
+        let orig_idx = scratch.lowered[i].1;
         if orig_idx == 0 {
-            is_boundary[i] = true;
+            scratch.is_boundary[i] = true;
         } else {
-            let prev = orig_chars[orig_idx - 1];
-            let curr = orig_chars[orig_idx];
+            let prev = scratch.orig_chars[orig_idx - 1];
+            let curr = scratch.orig_chars[orig_idx];
             if matches!(
                 prev,
                 '/' | '.' | '-' | '_' | ' ' | ':' | '?' | '&' | '=' | '#' | '@' | '+' | '(' | '['
             ) || (prev.is_lowercase() && curr.is_uppercase())
             {
-                is_boundary[i] = true;
+                scratch.is_boundary[i] = true;
             }
         }
     }
@@ -113,9 +380,18 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
     // Exact DP alignment for patterns up to 64 chars and texts up to 512 chars
     if m <= 64 && n <= 512 {
         const NEG_INF: i64 = i64::MIN / 4;
-        // dp_match[i][j] = best score matching pat[0..=i] with pat[i] matched at lowered[j]
-        let mut dp = vec![vec![NEG_INF; n]; m];
-        let mut parent = vec![vec![usize::MAX; n]; m];
+        let total = m * n;
+        scratch.dp.clear();
+        scratch.dp.resize(total, NEG_INF);
+        if need_indices {
+            scratch.parent.clear();
+            scratch.parent.resize(total, usize::MAX);
+        }
+
+        let dp = &mut scratch.dp;
+        let parent = &mut scratch.parent;
+        let lowered = &scratch.lowered;
+        let is_boundary = &scratch.is_boundary;
 
         for j in 0..n {
             if lowered[j].0 == pat_chars[0] {
@@ -127,21 +403,22 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
                 } else {
                     sc -= (j as i64).min(24);
                 }
-                dp[0][j] = sc;
+                dp[j] = sc;
             }
         }
 
         for i in 1..m {
-            // Maintain best prefix max over k < j with gap penalty -(j - k - 1) * 2
-            // Rewrite: score(k) - 2*(j - k - 1) = (score(k) + 2*k) - 2*j + 2
+            let row = i * n;
+            let prev_row = row - n;
             let mut best_non_adj_val = NEG_INF;
             let mut best_non_adj_k = usize::MAX;
 
             for j in i..n {
                 if j >= 2 {
                     let k = j - 2;
-                    if dp[i - 1][k] > NEG_INF {
-                        let cand = dp[i - 1][k] + 2 * (k as i64);
+                    let prev_val = dp[prev_row + k];
+                    if prev_val > NEG_INF {
+                        let cand = prev_val + 2 * (k as i64);
                         if cand > best_non_adj_val {
                             best_non_adj_val = cand;
                             best_non_adj_k = k;
@@ -161,16 +438,15 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
                 let mut best_here = NEG_INF;
                 let mut best_prev = usize::MAX;
 
-                // Consecutive match (k == j - 1)
-                if dp[i - 1][j - 1] > NEG_INF {
-                    let consec = dp[i - 1][j - 1] + base_bonus + 22;
+                let consec_prev = dp[prev_row + j - 1];
+                if consec_prev > NEG_INF {
+                    let consec = consec_prev + base_bonus + 22;
                     if consec > best_here {
                         best_here = consec;
                         best_prev = j - 1;
                     }
                 }
 
-                // Non-consecutive match (k <= j - 2)
                 if best_non_adj_k != usize::MAX {
                     let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
                     if gapped > best_here {
@@ -179,16 +455,20 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
                     }
                 }
 
-                dp[i][j] = best_here;
-                parent[i][j] = best_prev;
+                dp[row + j] = best_here;
+                if need_indices {
+                    parent[row + j] = best_prev;
+                }
             }
         }
 
+        let last_row = (m - 1) * n;
         let mut best_end_score = NEG_INF;
         let mut best_end_j = usize::MAX;
         for j in (m - 1)..n {
-            if dp[m - 1][j] > best_end_score {
-                best_end_score = dp[m - 1][j];
+            let val = dp[last_row + j];
+            if val > best_end_score {
+                best_end_score = val;
                 best_end_j = j;
             }
         }
@@ -196,21 +476,25 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
             return None;
         }
 
-        let mut indices = Vec::with_capacity(m);
-        let mut cur_j = best_end_j;
-        for i in (0..m).rev() {
-            let orig_idx = lowered[cur_j].1;
-            if indices.last().copied() != Some(orig_idx) {
-                indices.push(orig_idx);
+        let indices = if need_indices {
+            let mut idx_vec = Vec::with_capacity(m);
+            let mut cur_j = best_end_j;
+            for i in (0..m).rev() {
+                let orig_idx = lowered[cur_j].1;
+                if idx_vec.last().copied() != Some(orig_idx) {
+                    idx_vec.push(orig_idx);
+                }
+                if i > 0 {
+                    cur_j = parent[i * n + cur_j];
+                }
             }
-            if i > 0 {
-                cur_j = parent[i][cur_j];
-            }
-        }
-        indices.reverse();
+            idx_vec.reverse();
+            idx_vec
+        } else {
+            Vec::new()
+        };
 
-        // Exact full match bonus + slight length penalty for noisy long strings
-        let mut final_score = best_end_score - ((orig_chars.len().saturating_sub(m)) as i64 / 3);
+        let mut final_score = best_end_score - ((scratch.orig_chars.len().saturating_sub(m)) as i64 / 3);
         if m == n {
             final_score += 50;
         }
@@ -218,11 +502,15 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
     }
 
     // Greedy fallback for very long inputs
-    let mut indices = Vec::with_capacity(m);
+    let mut indices = if need_indices {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
     let mut score: i64 = 0;
     let mut pi = 0usize;
     let mut last_j: Option<usize> = None;
-    for (j, &(lc, orig_idx)) in lowered.iter().enumerate() {
+    for (j, &(lc, orig_idx)) in scratch.lowered.iter().enumerate() {
         if lc == pat_chars[pi] {
             score += 16;
             if let Some(prev) = last_j {
@@ -234,10 +522,10 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
             } else if j == 0 {
                 score += 30;
             }
-            if is_boundary[j] {
+            if scratch.is_boundary[j] {
                 score += 15;
             }
-            if indices.last().copied() != Some(orig_idx) {
+            if need_indices && indices.last().copied() != Some(orig_idx) {
                 indices.push(orig_idx);
             }
             last_j = Some(j);
@@ -252,6 +540,20 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
     } else {
         None
     }
+}
+
+/// Scores how well `pattern` fuzzy-matches `text` (case-insensitive over Unicode scalar values).
+///
+/// Returns `Some((score, matched_char_indices))` if every character in `pattern` appears in
+/// order in `text`, or `None` otherwise. Matched indices are 0-based character indices into `text`.
+pub fn fuzzy_score(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let mut pat = PreparedPattern::new(trimmed);
+    let mut scratch = FuzzyScratch::default();
+    fuzzy_score_prepared(&mut pat, text, true, &mut scratch)
 }
 
 /// Computes a Mozilla-inspired frecency score combining visit frequency, typed intent,
@@ -384,14 +686,23 @@ pub fn parse_scope_prefix(raw: &str) -> Option<(OmniboxScope, String)> {
 
 /// Classifies raw user input in the omnibox into a structured navigation or query kind.
 pub fn classify_omnibox_input(raw: &str) -> OmniboxInputKind {
+    classify_omnibox_input_with_fx(raw, default_fx_rates(), current_unix_secs()).0
+}
+
+fn classify_omnibox_input_with_fx(
+    raw: &str,
+    fx: &FxRatesCache,
+    now_unix: u64,
+) -> (OmniboxInputKind, Option<InstantAnswer>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return OmniboxInputKind::SearchQuery {
-            query: String::new(),
-        };
+        return (
+            OmniboxInputKind::SearchQuery {
+                query: String::new(),
+            },
+            None,
+        );
     }
-
-    let lower = trimmed.to_ascii_lowercase();
 
     // 1. view-source:
     if let Some(rest) = strip_ascii_prefix_ci(trimmed, "view-source:") {
@@ -403,74 +714,99 @@ pub fn classify_omnibox_input(raw: &str) -> OmniboxInputKind {
         } else {
             String::new()
         };
-        return OmniboxInputKind::ViewSource {
-            inner_url: normalized_inner,
-        };
+        return (
+            OmniboxInputKind::ViewSource {
+                inner_url: normalized_inner,
+            },
+            None,
+        );
     }
 
     // 2. Internal URLs
     for scheme in ["singularity://", "about:", "chrome://", "file://", "edge://"] {
-        if lower.starts_with(scheme) {
-            let target = trimmed[scheme.len()..].to_string();
-            return OmniboxInputKind::InternalUrl {
-                scheme: scheme.trim_end_matches("://").trim_end_matches(':').to_string(),
-                target,
-            };
+        if let Some(target) = strip_ascii_prefix_ci(trimmed, scheme) {
+            return (
+                OmniboxInputKind::InternalUrl {
+                    scheme: scheme.trim_end_matches("://").trim_end_matches(':').to_string(),
+                    target: target.to_string(),
+                },
+                None,
+            );
         }
     }
 
     // 3. Scoped queries
     if let Some((scope, query)) = parse_scope_prefix(trimmed) {
-        return OmniboxInputKind::ScopedQuery { scope, query };
+        return (OmniboxInputKind::ScopedQuery { scope, query }, None);
     }
 
     // 4. Explicit http:// or https://
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if starts_with_ascii_ci(trimmed, "http://") || starts_with_ascii_ci(trimmed, "https://") {
         let seg = segment_url_for_display(trimmed);
         if is_localhost_or_ip_host(&seg.display_host) {
-            return OmniboxInputKind::LocalHostOrIp {
-                normalized_url: trimmed.to_string(),
-            };
+            return (
+                OmniboxInputKind::LocalHostOrIp {
+                    normalized_url: trimmed.to_string(),
+                },
+                None,
+            );
         }
-        return OmniboxInputKind::DirectUrl {
-            normalized_url: trimmed.to_string(),
-        };
+        return (
+            OmniboxInputKind::DirectUrl {
+                normalized_url: trimmed.to_string(),
+            },
+            None,
+        );
     }
 
     // 5. Bare localhost or IPv4/IPv6 (with optional :port/path)
     if !trimmed.chars().any(char::is_whitespace) && looks_like_localhost_or_ip(trimmed) {
-        return OmniboxInputKind::LocalHostOrIp {
-            normalized_url: format!("http://{}", trimmed),
-        };
+        return (
+            OmniboxInputKind::LocalHostOrIp {
+                normalized_url: format!("http://{}", trimmed),
+            },
+            None,
+        );
     }
 
     // 6. Bang query (!w rust, rust !w)
     if let Some((bang, query)) = extract_bang_syntax(trimmed) {
-        return OmniboxInputKind::BangQuery { bang, query };
+        return (OmniboxInputKind::BangQuery { bang, query }, None);
     }
 
     // 7. Offline Instant Answer (calculator, unit, timezone, color, dev, FX)
-    if evaluate_instant_answer(trimmed).is_some() {
-        return OmniboxInputKind::InstantAnswer {
-            expression: trimmed.to_string(),
-        };
+    if let Some(ans) = evaluate_instant_answer_with_fx(trimmed, fx, now_unix) {
+        return (
+            OmniboxInputKind::InstantAnswer {
+                expression: trimmed.to_string(),
+            },
+            Some(ans),
+        );
     }
 
     // 8. Bare domain / URL without scheme (e.g., rust-lang.org, docs.rs/serde)
     if !trimmed.chars().any(char::is_whitespace) && looks_like_domain_url(trimmed) {
-        return OmniboxInputKind::DirectUrl {
-            normalized_url: format!("https://{}", trimmed),
-        };
+        return (
+            OmniboxInputKind::DirectUrl {
+                normalized_url: format!("https://{}", trimmed),
+            },
+            None,
+        );
     }
 
     // 9. Fallback: Search query
-    OmniboxInputKind::SearchQuery {
-        query: trimmed.to_string(),
-    }
+    (
+        OmniboxInputKind::SearchQuery {
+            query: trimmed.to_string(),
+        },
+        None,
+    )
 }
 
+#[inline]
 fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len())
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
     {
         Some(&s[prefix.len()..])
@@ -479,26 +815,75 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn is_valid_ipv4(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let start = match s.len().checked_sub(suffix.len()) {
+        Some(v) => v,
+        None => return false,
+    };
+    s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
         return false;
     }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    for i in 0..=limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            for j in 1..nb.len() {
+                if hb[i + j].to_ascii_lowercase() != nb[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_ipv4(host: &str) -> bool {
+    let mut count = 0usize;
+    for p in host.split('.') {
+        count += 1;
+        if count > 4 || p.is_empty() || p.len() > 3 || p.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    count == 4
 }
 
 fn is_localhost_or_ip_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost")
+        || ends_with_ascii_ci(h, ".localhost")
+        || ends_with_ascii_ci(h, ".local")
+    {
         return true;
     }
-    if is_valid_ipv4(&h) {
+    if is_valid_ipv4(h) {
         return true;
     }
     // IPv6 check
-    if h.contains(':') && h.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+    if h.contains(':') && h.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
         return true;
     }
     false
@@ -529,7 +914,7 @@ fn looks_like_localhost_or_ip(s: &str) -> bool {
 
 fn looks_like_domain_url(s: &str) -> bool {
     // Reject obvious arithmetic or decimals (e.g., "3.14", "1.5/2", "0.5")
-    if s.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return false;
     }
     if s.starts_with('.') || s.starts_with('/') || s.starts_with('#') || s.starts_with('!') {
@@ -550,30 +935,29 @@ fn looks_like_domain_url(s: &str) -> bool {
         return false;
     }
 
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|l| l.is_empty() || l.len() > 63) {
-        return false;
-    }
-    for label in &labels {
-        if label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        if !label
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || !c.is_ascii())
+    let mut label_count = 0usize;
+    let mut tld = "";
+    for label in host.split('.') {
+        label_count += 1;
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || !c.is_ascii())
         {
             return false;
         }
+        tld = label;
     }
-
-    let tld = labels.last().copied().unwrap_or("").to_ascii_lowercase();
-    if tld.len() < 2 || tld.chars().all(|c| c.is_ascii_digit()) {
+    if label_count < 2 || tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
 
     // If it has a path or explicit port, accept any alpha TLD >= 2 chars
     if has_valid_port || s.contains('/') {
-        return tld.chars().all(|c| c.is_ascii_alphabetic()) || tld.starts_with("xn--");
+        return tld.bytes().all(|b| b.is_ascii_alphabetic()) || starts_with_ascii_ci(tld, "xn--");
     }
 
     // Otherwise validate against common TLDs or 2-letter ccTLDs (excluding common file extensions
@@ -587,7 +971,7 @@ fn looks_like_domain_url(s: &str) -> bool {
         "mx", "se", "no", "fi", "dk", "pl", "cz", "at", "pt", "ie", "nz", "sg", "hk", "tw", "eu",
         "ru", "ua", "tr", "za", "ar", "cl", "il", "ae", "sa", "onion", "i2p",
     ];
-    KNOWN_TLDS.contains(&tld.as_str()) || tld.starts_with("xn--")
+    KNOWN_TLDS.iter().any(|&k| k.eq_ignore_ascii_case(tld)) || starts_with_ascii_ci(tld, "xn--")
 }
 
 /// Segmented URL components suitable for visual emphasis in the omnibox bar
@@ -697,8 +1081,21 @@ fn split_etld_plus_one(host: &str) -> (String, String) {
         return (String::new(), host.to_string());
     }
 
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
+    // Find dot positions from the right without allocating a Vec<&str>
+    let mut dot_positions = [0usize; 4];
+    let mut dot_count = 0usize;
+    for (idx, b) in host.bytes().enumerate().rev() {
+        if b == b'.' {
+            if dot_count < 4 {
+                dot_positions[dot_count] = idx;
+            }
+            dot_count += 1;
+            if dot_count >= 3 {
+                break;
+            }
+        }
+    }
+    if dot_count <= 1 {
         return (String::new(), host.to_string());
     }
 
@@ -710,25 +1107,24 @@ fn split_etld_plus_one(host: &str) -> (String, String) {
         "co.il", "github.io", "pages.dev", "vercel.app", "netlify.app",
     ];
 
-    let last_two = format!(
-        "{}.{}",
-        labels[labels.len() - 2].to_ascii_lowercase(),
-        labels[labels.len() - 1].to_ascii_lowercase()
-    );
-    let suffix_len = if MULTI_PART_SUFFIXES.contains(&last_two.as_str()) {
-        3
+    let last_two_slice = &host[dot_positions[1] + 1..];
+    let is_multi_part = MULTI_PART_SUFFIXES
+        .iter()
+        .any(|&s| s.eq_ignore_ascii_case(last_two_slice));
+
+    let split_dot = if is_multi_part {
+        if dot_count < 3 {
+            return (String::new(), host.to_string());
+        }
+        dot_positions[2]
     } else {
-        2
+        dot_positions[1]
     };
 
-    if labels.len() <= suffix_len {
-        return (String::new(), host.to_string());
-    }
-
-    let split_at = labels.len() - suffix_len;
-    let subdomain = labels[..split_at].join(".");
-    let etld_plus_one = labels[split_at..].join(".");
-    (subdomain, etld_plus_one)
+    (
+        host[..split_dot].to_string(),
+        host[split_dot + 1..].to_string(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -884,39 +1280,52 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
 }
 
 fn analyze_idn_host(raw_host: &str) -> (String, bool) {
-    let lower_ascii = raw_host.to_ascii_lowercase();
-    if lower_ascii.is_empty() {
+    if raw_host.is_empty() {
         return (String::new(), false);
     }
 
-    let mut decoded_labels = Vec::new();
+    // Fast path for ordinary ASCII hostnames without punycode labels
+    if raw_host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !contains_ascii_ci(raw_host, "xn--")
+    {
+        return (raw_host.to_ascii_lowercase(), false);
+    }
+
+    let lower_ascii = raw_host.to_ascii_lowercase();
+    let mut decoded_host = String::with_capacity(lower_ascii.len());
     let mut suspicious = false;
 
-    for label in lower_ascii.split('.') {
-        let decoded = if let Some(puny) = label.strip_prefix("xn--") {
+    const BENIGN_CJK_LATIN_MASK: u16 = (1 << (CharScript::Latin as u8))
+        | (1 << (CharScript::Han as u8))
+        | (1 << (CharScript::HiraganaKatakana as u8))
+        | (1 << (CharScript::Hangul as u8));
+
+    for (idx, label) in lower_ascii.split('.').enumerate() {
+        let decoded: Cow<'_, str> = if let Some(puny) = label.strip_prefix("xn--") {
             match decode_punycode_label(puny) {
-                Some(u) => u,
+                Some(u) => Cow::Owned(u),
                 None => {
                     suspicious = true;
-                    label.to_string()
+                    Cow::Borrowed(label)
                 }
             }
         } else {
-            label.to_string()
+            Cow::Borrowed(label)
         };
 
-        if decoded.chars().any(is_invisible_or_bidi) {
-            suspicious = true;
-        }
-
-        let mut scripts = HashSet::new();
+        let mut scripts_mask = 0u16;
         let mut cyr_or_greek_count = 0usize;
         let mut confusable_count = 0usize;
 
         for ch in decoded.chars() {
+            if is_invisible_or_bidi(ch) {
+                suspicious = true;
+            }
             let sc = classify_char_script(ch);
             if sc != CharScript::Common {
-                scripts.insert(sc);
+                scripts_mask |= 1u16 << (sc as u8);
             }
             if sc == CharScript::Cyrillic || sc == CharScript::Greek {
                 cyr_or_greek_count += 1;
@@ -927,19 +1336,8 @@ fn analyze_idn_host(raw_host: &str) -> (String, bool) {
         }
 
         // Mixed-script detection (allowing Japanese Han + Kana + Latin or Hangul + Latin)
-        if scripts.len() > 1 {
-            let is_benign_cjk_latin = scripts.iter().all(|s| {
-                matches!(
-                    s,
-                    CharScript::Latin
-                        | CharScript::Han
-                        | CharScript::HiraganaKatakana
-                        | CharScript::Hangul
-                )
-            });
-            if !is_benign_cjk_latin {
-                suspicious = true;
-            }
+        if scripts_mask.count_ones() > 1 && (scripts_mask & !BENIGN_CJK_LATIN_MASK) != 0 {
+            suspicious = true;
         }
 
         // Whole-script Cyrillic/Greek spoofing of Latin brand names (e.g. "аpple" or pure Cyrillic "аррӏе")
@@ -947,14 +1345,17 @@ fn analyze_idn_host(raw_host: &str) -> (String, bool) {
             suspicious = true;
         }
 
-        decoded_labels.push(decoded);
+        if idx > 0 {
+            decoded_host.push('.');
+        }
+        decoded_host.push_str(&decoded);
     }
 
     if suspicious {
         // Keep raw punycode ASCII visible when a homograph attack is suspected
         (lower_ascii, true)
     } else {
-        (decoded_labels.join("."), false)
+        (decoded_host, false)
     }
 }
 
@@ -990,6 +1391,7 @@ pub struct QuickActionMatch {
 struct QuickActionSpec {
     kind: QuickActionKind,
     title: &'static str,
+    title_folded: &'static str,
     subtitle: &'static str,
     triggers: &'static [&'static str],
 }
@@ -998,6 +1400,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::ClearBrowsingData,
         title: "Clear Browsing Data",
+        title_folded: "clear browsing data",
         subtitle: "Effacer les données de navigation (historique, cache, cookies)",
         triggers: &[
             "clear browsing data",
@@ -1013,6 +1416,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenSettings,
         title: "Open Settings",
+        title_folded: "open settings",
         subtitle: "Ouvrir les paramètres Singularity",
         triggers: &[
             "settings",
@@ -1026,6 +1430,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenExtensions,
         title: "Manage Extensions",
+        title_folded: "manage extensions",
         subtitle: "Gérer les extensions et modules complémentaires",
         triggers: &[
             "extensions",
@@ -1038,6 +1443,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::TogglePrivateMode,
         title: "New Private Window",
+        title_folded: "new private window",
         subtitle: "Basculer / ouvrir une fenêtre de navigation privée",
         triggers: &[
             "private mode",
@@ -1051,6 +1457,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::LockVault,
         title: "Lock Password Vault",
+        title_folded: "lock password vault",
         subtitle: "Verrouiller immédiatement le coffre-fort Zero-Knowledge",
         triggers: &[
             "lock vault",
@@ -1064,12 +1471,14 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenHistory,
         title: "Open History",
+        title_folded: "open history",
         subtitle: "Afficher l'historique et les parcours thématiques",
         triggers: &["open history", "history", "journeys", "historique", "parcours"],
     },
     QuickActionSpec {
         kind: QuickActionKind::OpenBookmarks,
         title: "Open Bookmarks Manager",
+        title_folded: "open bookmarks manager",
         subtitle: "Ouvrir le gestionnaire de favoris",
         triggers: &[
             "open bookmarks",
@@ -1082,12 +1491,14 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenDownloads,
         title: "Open Downloads",
+        title_folded: "open downloads",
         subtitle: "Afficher les téléchargements récents",
         triggers: &["downloads", "telechargements", "open downloads"],
     },
     QuickActionSpec {
         kind: QuickActionKind::SwitchTheme,
         title: "Switch Theme",
+        title_folded: "switch theme",
         subtitle: "Changer de thème (OLED Pure Black, Ardoise, Clair...)",
         triggers: &[
             "switch theme",
@@ -1103,6 +1514,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::ToggleMullvad,
         title: "Toggle Mullvad VPN",
+        title_folded: "toggle mullvad vpn",
         subtitle: "Activer ou désactiver le tunnel Mullvad WireGuard",
         triggers: &[
             "mullvad",
@@ -1117,6 +1529,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenFlags,
         title: "Open Experimental Flags",
+        title_folded: "open experimental flags",
         subtitle: "Ouvrir singularity://flags",
         triggers: &[
             "flags",
@@ -1129,6 +1542,7 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
     QuickActionSpec {
         kind: QuickActionKind::OpenTaskManager,
         title: "Open Task Manager",
+        title_folded: "open task manager",
         subtitle: "Ouvrir le gestionnaire de tâches et ressources mémoire",
         triggers: &[
             "task manager",
@@ -1143,18 +1557,29 @@ const QUICK_ACTIONS: &[QuickActionSpec] = &[
 
 /// Matches bilingual EN/FR quick actions against the user's query.
 pub fn match_quick_actions(query: &str) -> Vec<QuickActionMatch> {
+    let mut scratch = FuzzyScratch::default();
+    match_quick_actions_with_scratch(query, &mut scratch)
+}
+
+fn match_quick_actions_with_scratch(
+    query: &str,
+    scratch: &mut FuzzyScratch,
+) -> Vec<QuickActionMatch> {
     let trimmed = query.trim();
     if trimmed.len() < 2 {
         return Vec::new();
     }
-    let normalized = fold_french_accents(&trimmed.to_lowercase());
-    let mut matches = Vec::new();
+    let lowered = trimmed.to_lowercase();
+    let normalized = fold_french_accents(&lowered);
+    let norm_str = normalized.as_ref();
+    let mut pat = PreparedPattern::new(norm_str);
+    let mut matches = Vec::with_capacity(4);
 
     for spec in QUICK_ACTIONS {
         let mut best: Option<i64> = None;
         for trigger in spec.triggers {
-            if let Some((sc, _)) = fuzzy_score(&normalized, trigger) {
-                let adjusted = if trigger.starts_with(&normalized) {
+            if let Some((sc, _)) = fuzzy_score_prepared(&mut pat, trigger, false, scratch) {
+                let adjusted = if trigger.starts_with(norm_str) {
                     sc + 40
                 } else {
                     sc
@@ -1164,8 +1589,7 @@ pub fn match_quick_actions(query: &str) -> Vec<QuickActionMatch> {
                 }
             }
         }
-        if let Some((sc, _)) = fuzzy_score(&normalized, &fold_french_accents(&spec.title.to_lowercase()))
-        {
+        if let Some((sc, _)) = fuzzy_score_prepared(&mut pat, spec.title_folded, false, scratch) {
             if best.map_or(true, |b| sc > b) {
                 best = Some(sc);
             }
@@ -1186,9 +1610,13 @@ pub fn match_quick_actions(query: &str) -> Vec<QuickActionMatch> {
     matches
 }
 
-fn fold_french_accents(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+fn fold_french_accents(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(match c {
             'à' | 'â' | 'ä' | 'á' => 'a',
             'é' | 'è' | 'ê' | 'ë' => 'e',
             'î' | 'ï' | 'í' => 'i',
@@ -1197,8 +1625,9 @@ fn fold_french_accents(s: &str) -> String {
             'ç' => 'c',
             'ñ' => 'n',
             _ => c,
-        })
-        .collect()
+        });
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1582,21 +2011,21 @@ impl SearchEngineRegistry {
     }
 
     pub fn find_by_keyword(&self, keyword: &str) -> Option<&SearchEngineEntry> {
-        let kw = keyword.trim().to_ascii_lowercase();
+        let kw = keyword.trim();
         self.engines
             .iter()
-            .find(|e| e.enabled && e.keyword.eq_ignore_ascii_case(&kw))
+            .find(|e| e.enabled && e.keyword.eq_ignore_ascii_case(kw))
     }
 
     pub fn find_tab_to_search_hint(&self, input: &str) -> Option<TabToSearchHint> {
-        let trimmed = input.trim().to_ascii_lowercase();
+        let trimmed = input.trim();
         if trimmed.len() < 2 || trimmed.contains(char::is_whitespace) {
             return None;
         }
-        let stripped = trimmed
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_start_matches("www.");
+        let without_scheme = strip_ascii_prefix_ci(trimmed, "https://")
+            .or_else(|| strip_ascii_prefix_ci(trimmed, "http://"))
+            .unwrap_or(trimmed);
+        let stripped = strip_ascii_prefix_ci(without_scheme, "www.").unwrap_or(without_scheme);
 
         for engine in &self.engines {
             if !engine.enabled {
@@ -1604,11 +2033,10 @@ impl SearchEngineRegistry {
             }
             let kw_match = engine.keyword.eq_ignore_ascii_case(stripped);
             let host_match = engine.host.as_deref().map_or(false, |h| {
-                let hl = h.to_ascii_lowercase();
-                let h_bare = hl.trim_start_matches("www.");
-                h_bare == stripped
-                    || (stripped.len() >= 3 && h_bare.starts_with(stripped))
-                    || engine.name.to_ascii_lowercase() == stripped
+                let h_bare = strip_ascii_prefix_ci(h, "www.").unwrap_or(h);
+                h_bare.eq_ignore_ascii_case(stripped)
+                    || (stripped.len() >= 3 && starts_with_ascii_ci(h_bare, stripped))
+                    || engine.name.eq_ignore_ascii_case(stripped)
             });
             if kw_match || host_match {
                 return Some(TabToSearchHint {
@@ -2155,8 +2583,10 @@ pub fn builtin_bangs() -> &'static [BangDefinition] {
 }
 
 pub fn lookup_bang(trigger: &str) -> Option<&'static BangDefinition> {
-    let norm = trigger.trim_start_matches('!').to_ascii_lowercase();
-    BUILTIN_BANGS.iter().find(|b| b.trigger == norm)
+    let norm = trigger.trim_start_matches('!');
+    BUILTIN_BANGS
+        .iter()
+        .find(|b| b.trigger.eq_ignore_ascii_case(norm))
 }
 
 /// Extracts a bang at the beginning (`!w rust`) or end (`rust !w`) of a query.
@@ -2215,7 +2645,7 @@ pub struct FxRatesCache {
 
 impl Default for FxRatesCache {
     fn default() -> Self {
-        let mut rates = HashMap::new();
+        let mut rates = HashMap::with_capacity(32);
         for &(code, rate) in &[
             ("EUR", 1.0),
             ("USD", 1.085),
@@ -2236,7 +2666,6 @@ impl Default for FxRatesCache {
             ("HUF", 395.0),
             ("RON", 4.97),
             ("BGN", 1.9558),
-            ("CHF", 0.965),
             ("INR", 90.8),
             ("KRW", 1485.0),
             ("BRL", 5.85),
@@ -2314,14 +2743,35 @@ impl FxRatesCache {
         })
     }
 
+    fn lookup_rate(&self, code: &str) -> Option<f64> {
+        if let Some(&v) = self.rates_per_eur.get(code) {
+            return Some(v);
+        }
+        if code.len() <= 8 && code.is_ascii() {
+            let mut buf = [0u8; 8];
+            for (i, b) in code.bytes().enumerate() {
+                buf[i] = b.to_ascii_uppercase();
+            }
+            if let Ok(upper) = std::str::from_utf8(&buf[..code.len()]) {
+                return self.rates_per_eur.get(upper).copied();
+            }
+        }
+        self.rates_per_eur.get(&code.to_ascii_uppercase()).copied()
+    }
+
     pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
-        let f = self.rates_per_eur.get(&from.to_ascii_uppercase())?;
-        let t = self.rates_per_eur.get(&to.to_ascii_uppercase())?;
-        if *f <= 0.0 || !f.is_finite() || !t.is_finite() {
+        let f = self.lookup_rate(from)?;
+        let t = self.lookup_rate(to)?;
+        if f <= 0.0 || !f.is_finite() || !t.is_finite() {
             return None;
         }
-        Some(amount * (*t / *f))
+        Some(amount * (t / f))
     }
+}
+
+fn default_fx_rates() -> &'static FxRatesCache {
+    static DEFAULT_FX: OnceLock<FxRatesCache> = OnceLock::new();
+    DEFAULT_FX.get_or_init(FxRatesCache::default)
 }
 
 // ============================================================================
@@ -2355,8 +2805,7 @@ pub struct InstantAnswer {
 
 /// Evaluates an omnibox query locally with zero network access using the default offline FX rates.
 pub fn evaluate_instant_answer(raw: &str) -> Option<InstantAnswer> {
-    let default_fx = FxRatesCache::default();
-    evaluate_instant_answer_with_fx(raw, &default_fx, current_unix_secs())
+    evaluate_instant_answer_with_fx(raw, default_fx_rates(), current_unix_secs())
 }
 
 /// Evaluates an omnibox query locally with an injected `FxRatesCache` and reference Unix timestamp.
@@ -2370,43 +2819,45 @@ pub fn evaluate_instant_answer_with_fx(
         return None;
     }
 
+    let lower = trimmed.to_ascii_lowercase();
+
     // 1. UUID v4 generator
-    if let Some(ans) = try_uuid_generator(trimmed) {
+    if let Some(ans) = try_uuid_generator(&lower) {
         return Some(ans);
     }
 
     // 2. Unix timestamp tool
-    if let Some(ans) = try_unix_timestamp(trimmed, now_unix) {
+    if let Some(ans) = try_unix_timestamp(&lower, now_unix) {
         return Some(ans);
     }
 
     // 3. Color converter (HEX / RGB / HSL -> HEX, RGB, HSL, OKLCH + WCAG 2.1)
-    if let Some(ans) = try_color_conversion(trimmed) {
+    if let Some(ans) = try_color_conversion(trimmed, &lower) {
         return Some(ans);
     }
 
     // 4. Developer base conversions & bitwise ops
-    if let Some(ans) = try_dev_radix_or_bitwise(trimmed) {
+    if let Some(ans) = try_dev_radix_or_bitwise(trimmed, &lower) {
         return Some(ans);
     }
 
     // 5. Currency converter
-    if let Some(ans) = try_currency_conversion(trimmed, fx) {
+    if let Some(ans) = try_currency_conversion(&lower, fx) {
         return Some(ans);
     }
 
     // 6. Unit converter (EN / FR)
-    if let Some(ans) = try_unit_conversion(trimmed) {
+    if let Some(ans) = try_unit_conversion(&lower) {
         return Some(ans);
     }
 
     // 7. Timezone converter
-    if let Some(ans) = try_timezone_conversion(trimmed, now_unix) {
+    if let Some(ans) = try_timezone_conversion(&lower, now_unix) {
         return Some(ans);
     }
 
     // 8. Scientific calculator (with percentages)
-    if let Some(ans) = try_scientific_calculator(trimmed) {
+    if let Some(ans) = try_scientific_calculator(trimmed, &lower) {
         return Some(ans);
     }
 
@@ -2422,10 +2873,9 @@ fn current_unix_secs() -> u64 {
 
 // --- 1. UUID v4 ---
 
-fn try_uuid_generator(input: &str) -> Option<InstantAnswer> {
-    let lower = input.to_ascii_lowercase();
+fn try_uuid_generator(lower: &str) -> Option<InstantAnswer> {
     if !matches!(
-        lower.as_str(),
+        lower,
         "uuid" | "uuid4" | "uuid v4" | "guid" | "new uuid" | "generate uuid"
     ) {
         return None;
@@ -2459,10 +2909,9 @@ pub fn generate_uuid_v4() -> String {
 
 // --- 2. Unix Timestamp ---
 
-fn try_unix_timestamp(input: &str, now_unix: u64) -> Option<InstantAnswer> {
-    let lower = input.to_ascii_lowercase();
+fn try_unix_timestamp(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
     if matches!(
-        lower.as_str(),
+        lower,
         "unix now" | "epoch now" | "timestamp now" | "ts now" | "unix timestamp"
     ) {
         let iso = format_unix_iso8601(now_unix as i64);
@@ -2540,8 +2989,8 @@ fn format_unix_human_utc(secs: i64) -> String {
 
 // --- 3. Color Converter (HEX / RGB / HSL -> HEX, RGB, HSL, OKLCH + WCAG 2.1) ---
 
-fn try_color_conversion(input: &str) -> Option<InstantAnswer> {
-    let (r, g, b, a_opt) = parse_color_rgba(input)?;
+fn try_color_conversion(input: &str, lower: &str) -> Option<InstantAnswer> {
+    let (r, g, b, a_opt) = parse_color_rgba(input, lower)?;
     let hex = if let Some(a) = a_opt {
         format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, (a * 255.0).round() as u8)
     } else {
@@ -2594,7 +3043,7 @@ fn try_color_conversion(input: &str) -> Option<InstantAnswer> {
     })
 }
 
-fn parse_color_rgba(input: &str) -> Option<(u8, u8, u8, Option<f64>)> {
+fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>)> {
     let t = input.trim();
     if let Some(hex) = t.strip_prefix('#') {
         let bytes = hex.as_bytes();
@@ -2632,7 +3081,6 @@ fn parse_color_rgba(input: &str) -> Option<(u8, u8, u8, Option<f64>)> {
         };
     }
 
-    let lower = t.to_ascii_lowercase();
     if let Some(inner) = lower
         .strip_prefix("rgb(")
         .or_else(|| lower.strip_prefix("rgba("))
@@ -2791,7 +3239,7 @@ fn parse_prefixed_int(s: &str) -> Option<(i128, u32)> {
     }
 }
 
-fn try_dev_radix_or_bitwise(input: &str) -> Option<InstantAnswer> {
+fn try_dev_radix_or_bitwise(input: &str, lower: &str) -> Option<InstantAnswer> {
     let t = input.trim();
 
     // Direct radix literal: 0xFF, 0b1010, 0o755
@@ -2809,7 +3257,6 @@ fn try_dev_radix_or_bitwise(input: &str) -> Option<InstantAnswer> {
     }
 
     // Explicit conversion: `255 to hex`, `42 in bin`, `0xFF en dec`, `755 to oct`
-    let lower = t.to_ascii_lowercase();
     for sep in [" to ", " in ", " en ", " -> "] {
         if let Some((left, right)) = lower.split_once(sep) {
             let target_base = match right.trim() {
@@ -2963,9 +3410,8 @@ fn parse_currency_code(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn try_currency_conversion(input: &str, fx: &FxRatesCache) -> Option<InstantAnswer> {
-    let lower = input.trim().to_ascii_lowercase();
-    let (left, right) = split_conversion_connector(&lower)?;
+fn try_currency_conversion(lower: &str, fx: &FxRatesCache) -> Option<InstantAnswer> {
+    let (left, right) = split_conversion_connector(lower)?;
     let to_code = parse_currency_code(right)?;
     let (amount, from_token) = split_leading_number_and_unit(left)?;
     let from_code = parse_currency_code(from_token)?;
@@ -3012,8 +3458,14 @@ struct UnitSpec {
 }
 
 fn lookup_unit(raw: &str) -> Option<UnitSpec> {
-    let key = fold_french_accents(&raw.trim().to_ascii_lowercase());
-    let u = match key.as_str() {
+    let trimmed = raw.trim();
+    let lowered: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let key = fold_french_accents(&lowered);
+    let u = match key.as_ref() {
         // Length (base: meter)
         "m" | "meter" | "meters" | "metre" | "metres" => UnitSpec { category: UnitCategory::Length, canonical_symbol: "m", to_base: 1.0 },
         "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => UnitSpec { category: UnitCategory::Length, canonical_symbol: "km", to_base: 1000.0 },
@@ -3139,9 +3591,8 @@ fn split_leading_number_and_unit(s: &str) -> Option<(f64, &str)> {
     Some((val, unit))
 }
 
-fn try_unit_conversion(input: &str) -> Option<InstantAnswer> {
-    let lower = input.trim().to_ascii_lowercase();
-    let (left, right) = split_conversion_connector(&lower)?;
+fn try_unit_conversion(lower: &str) -> Option<InstantAnswer> {
+    let (left, right) = split_conversion_connector(lower)?;
     let (value, from_raw) = split_leading_number_and_unit(left)?;
     let from_u = lookup_unit(from_raw)?;
     let to_u = lookup_unit(right)?;
@@ -3226,10 +3677,17 @@ const TIMEZONES: &[TimezoneEntry] = &[
 ];
 
 fn lookup_timezone(raw: &str) -> Option<&'static TimezoneEntry> {
-    let key = fold_french_accents(&raw.trim().to_ascii_lowercase());
+    let trimmed = raw.trim();
+    let lowered: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let key = fold_french_accents(&lowered);
+    let key_str = key.as_ref();
     TIMEZONES
         .iter()
-        .find(|tz| tz.keys.iter().any(|&k| k == key))
+        .find(|tz| tz.keys.iter().any(|&k| k == key_str))
 }
 
 fn format_utc_offset(offset_minutes: i32) -> String {
@@ -3244,8 +3702,8 @@ fn format_utc_offset(offset_minutes: i32) -> String {
     }
 }
 
-fn try_timezone_conversion(input: &str, now_unix: u64) -> Option<InstantAnswer> {
-    let folded = fold_french_accents(&input.trim().to_ascii_lowercase());
+fn try_timezone_conversion(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
+    let folded = fold_french_accents(lower);
 
     // Pattern A: `time in tokyo` / `heure a paris` / `heure paris` / `now in nyc`
     for prefix in [
@@ -3359,14 +3817,14 @@ fn parse_time_and_zone(left: &str) -> Option<(u32, u32, &str)> {
 
 // --- 8. Scientific Calculator (Recursive Descent Parser) ---
 
-fn try_scientific_calculator(input: &str) -> Option<InstantAnswer> {
-    let trimmed = input.trim().trim_start_matches('=').trim();
+fn try_scientific_calculator(input: &str, lower_input: &str) -> Option<InstantAnswer> {
+    let trimmed = input.trim_start_matches('=').trim();
     if trimmed.is_empty() {
         return None;
     }
 
     // Special natural percentage forms: `15% of 360`, `15% de 360`
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = lower_input.trim_start_matches('=').trim();
     for kw in ["% of ", "% de "] {
         if let Some((pct_s, base_s)) = lower.split_once(kw) {
             let pct = eval_math_expr(pct_s.trim())?;
@@ -3392,7 +3850,7 @@ fn try_scientific_calculator(input: &str) -> Option<InstantAnswer> {
         || trimmed.contains('×')
         || trimmed.contains('÷')
         || trimmed.contains('π')
-        || matches!(lower.as_str(), "pi" | "tau" | "phi");
+        || matches!(lower, "pi" | "tau" | "phi");
     if !has_math_cue {
         return None;
     }
@@ -4334,13 +4792,14 @@ pub fn generate_qr_svg(data: &str) -> String {
                     x += 1;
                 }
                 let run_len = x - run_start;
-                path.push_str(&format!(
+                let _ = write!(
+                    path,
                     "M{},{}h{}v1h-{}z",
                     run_start + quiet,
                     y + quiet,
                     run_len,
                     run_len
-                ));
+                );
             } else {
                 x += 1;
             }
@@ -4491,65 +4950,91 @@ impl OmniboxEngine {
         };
 
         let trimmed = raw_input.trim();
-        let input_kind = classify_omnibox_input(trimmed);
+        let (input_kind, instant_answer) =
+            classify_omnibox_input_with_fx(trimmed, &self.fx_rates, now_unix);
         let tab_to_search_hint = self.search_engines.find_tab_to_search_hint(trimmed);
 
-        let mut active_scope: Option<OmniboxScope> = None;
-        let effective_query: String;
-
-        match &input_kind {
-            OmniboxInputKind::ScopedQuery { scope, query } => {
-                active_scope = Some(*scope);
-                effective_query = query.clone();
-            }
-            _ => {
-                effective_query = trimmed.to_string();
-            }
-        }
-
-        let instant_answer = if active_scope.is_none() {
-            evaluate_instant_answer_with_fx(trimmed, &self.fx_rates, now_unix)
-        } else {
-            None
+        let (active_scope, effective_query): (Option<OmniboxScope>, &str) = match &input_kind {
+            OmniboxInputKind::ScopedQuery { scope, query } => (Some(*scope), query.as_str()),
+            _ => (None, trimmed),
         };
 
-        let mut items: Vec<OmniboxItem> = Vec::new();
-        let mut seen_urls: HashSet<String> = HashSet::new();
+        let need_bookmarks_index = active_scope.is_none()
+            || matches!(
+                active_scope,
+                Some(OmniboxScope::Tabs | OmniboxScope::Bookmarks | OmniboxScope::History)
+            );
+        let need_history_index = active_scope.is_none()
+            || matches!(
+                active_scope,
+                Some(OmniboxScope::Bookmarks | OmniboxScope::History)
+            );
+
+        // Canonicalize each bookmark & history URL at most ONCE per query (instead of 2x)
+        // and borrow those strings inside HashSet<&str> / HashMap<&str, _> / seen_urls.
+        let bm_canons: Vec<String> = if need_bookmarks_index {
+            ctx.bookmarks
+                .iter()
+                .map(|bm| canonical_dedup_key(&bm.url))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hist_canons: Vec<String> = if need_history_index {
+            ctx.history
+                .iter()
+                .map(|h| canonical_dedup_key(&h.url))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut items: Vec<OmniboxItem> = Vec::with_capacity((max_results * 2).min(64));
+        let mut seen_urls: HashSet<Cow<'_, str>> =
+            HashSet::with_capacity((max_results * 2).min(64));
 
         // Pre-index canonical bookmark URLs and aggregated history stats so bookmarks and
         // history entries pointing to the same canonical URL merge visits, typed intent,
         // recency, and favicon cleanly without duplicates.
-        let mut bookmark_urls: HashSet<String> = HashSet::new();
-        for bm in &ctx.bookmarks {
-            let canon = canonical_dedup_key(&bm.url);
+        let mut bookmark_urls: HashSet<&str> = HashSet::with_capacity(bm_canons.len());
+        for canon in &bm_canons {
             if !canon.is_empty() {
-                bookmark_urls.insert(canon);
+                bookmark_urls.insert(canon.as_str());
             }
         }
 
-        let mut history_by_canon: HashMap<String, MergedHistoryStats> = HashMap::new();
-        for h in &ctx.history {
-            let canon = canonical_dedup_key(&h.url);
+        let mut history_by_canon: HashMap<&str, MergedHistoryStats<'_>> =
+            HashMap::with_capacity(hist_canons.len());
+        for (h, canon) in ctx.history.iter().zip(hist_canons.iter()) {
             if canon.is_empty() {
                 continue;
             }
             history_by_canon
-                .entry(canon)
+                .entry(canon.as_str())
                 .and_modify(|acc| {
                     acc.visit_count = acc.visit_count.saturating_add(h.visit_count);
                     acc.typed_count = acc.typed_count.saturating_add(h.typed_count);
                     acc.last_visit_unix = acc.last_visit_unix.max(h.last_visit_unix);
                     if acc.favicon_url.is_none() && h.favicon_url.is_some() {
-                        acc.favicon_url = h.favicon_url.clone();
+                        acc.favicon_url = h.favicon_url.as_deref();
                     }
                 })
                 .or_insert_with(|| MergedHistoryStats {
                     visit_count: h.visit_count,
                     typed_count: h.typed_count,
                     last_visit_unix: h.last_visit_unix,
-                    favicon_url: h.favicon_url.clone(),
+                    favicon_url: h.favicon_url.as_deref(),
                 });
         }
+
+        // Precompute query pattern & lowercase helpers ONCE outside all candidate loops
+        let mut prepared_pat = PreparedPattern::new(effective_query);
+        let mut fuzzy_scratch = FuzzyScratch::default();
+        let effective_query_lower = effective_query.to_ascii_lowercase();
+        let eq_has_slash = effective_query_lower.contains('/');
+        let eq_has_ws = effective_query_lower.contains(char::is_whitespace);
+        let trimmed_has_ws = trimmed.contains(char::is_whitespace);
+        let trimmed_has_slash = trimmed.contains('/');
 
         // 1. Instant answer top item
         if let Some(ref ans) = instant_answer {
@@ -4573,8 +5058,8 @@ impl OmniboxEngine {
                 OmniboxInputKind::DirectUrl { normalized_url }
                 | OmniboxInputKind::LocalHostOrIp { normalized_url } => {
                     let canon = canonical_dedup_key(normalized_url);
-                    let is_bm = bookmark_urls.contains(&canon);
-                    seen_urls.insert(canon);
+                    let is_bm = bookmark_urls.contains(canon.as_str());
+                    seen_urls.insert(Cow::Owned(canon));
                     items.push(OmniboxItem {
                         kind: OmniboxItemKind::NavigateUrl,
                         title: trimmed.to_string(),
@@ -4594,7 +5079,7 @@ impl OmniboxEngine {
                     } else {
                         format!("{}://{}", scheme, target)
                     };
-                    seen_urls.insert(canonical_dedup_key(&full));
+                    seen_urls.insert(Cow::Owned(canonical_dedup_key(&full)));
                     items.push(OmniboxItem {
                         kind: OmniboxItemKind::NavigateUrl,
                         title: full.clone(),
@@ -4674,9 +5159,19 @@ impl OmniboxEngine {
                 let matched = if effective_query.is_empty() {
                     Some((500, Vec::new()))
                 } else {
-                    best_fuzzy_pair(&effective_query, &tab.title, &tab.url)
+                    best_fuzzy_pair_with_scratch(
+                        &mut prepared_pat,
+                        &tab.title,
+                        &tab.url,
+                        &mut fuzzy_scratch,
+                    )
                 };
                 if let Some((fscore, indices)) = matched {
+                    let is_bm = if bookmark_urls.is_empty() {
+                        false
+                    } else {
+                        bookmark_urls.contains(canonical_dedup_key(&tab.url).as_str())
+                    };
                     items.push(OmniboxItem {
                         kind: OmniboxItemKind::SwitchToTab,
                         title: tab.title.clone(),
@@ -4687,7 +5182,7 @@ impl OmniboxEngine {
                         favicon_url: tab.favicon_url.clone(),
                         score: 4_500.0 + fscore as f64,
                         match_indices: indices,
-                        is_bookmark: bookmark_urls.contains(&canonical_dedup_key(&tab.url)),
+                        is_bookmark: is_bm,
                     });
                 }
             }
@@ -4698,23 +5193,27 @@ impl OmniboxEngine {
         let mut exact_root_matched = false;
 
         if active_scope.is_none() || active_scope == Some(OmniboxScope::Bookmarks) {
-            for bm in &ctx.bookmarks {
+            for (bm, canon) in ctx.bookmarks.iter().zip(bm_canons.iter()) {
                 // Exact nickname match gets huge priority
                 let nickname_exact = bm
                     .nickname
                     .as_deref()
-                    .map_or(false, |n| !n.is_empty() && n.eq_ignore_ascii_case(&effective_query));
+                    .map_or(false, |n| !n.is_empty() && n.eq_ignore_ascii_case(effective_query));
                 let matched = if effective_query.is_empty() {
                     Some((300, Vec::new()))
                 } else if nickname_exact {
                     Some((1200, Vec::new()))
                 } else {
-                    best_fuzzy_pair(&effective_query, &bm.title, &bm.url)
+                    best_fuzzy_pair_with_scratch(
+                        &mut prepared_pat,
+                        &bm.title,
+                        &bm.url,
+                        &mut fuzzy_scratch,
+                    )
                 };
 
                 if let Some((fscore, indices)) = matched {
-                    let canon = canonical_dedup_key(&bm.url);
-                    let hist_stats = history_by_canon.get(&canon);
+                    let hist_stats = history_by_canon.get(canon.as_str());
                     let merged_visits = bm
                         .visit_count
                         .max(hist_stats.map_or(0, |s| s.visit_count));
@@ -4738,8 +5237,14 @@ impl OmniboxEngine {
                         now_unix.saturating_sub(merged_last_visit)
                     };
                     let frecency = compute_frecency(merged_visits, merged_typed, age, true);
-                    let (rank_adj, path_depth) =
-                        url_rank_adjustment(&effective_query, &bm.url, true, merged_typed);
+                    let (rank_adj, path_depth) = url_rank_adjustment_fast(
+                        &effective_query_lower,
+                        eq_has_slash,
+                        eq_has_ws,
+                        &bm.url,
+                        true,
+                        merged_typed,
+                    );
                     let total_score =
                         if effective_query.is_empty() && merged_visits == 0 && merged_last_visit == 0
                         {
@@ -4748,11 +5253,12 @@ impl OmniboxEngine {
                             3_350.0 + frecency * 5.2 + fscore as f64 * 5.0 + rank_adj
                         };
 
-                    if active_scope.is_none() {
+                    if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
                         consider_inline_completion(
                             &mut best_inline,
                             &mut exact_root_matched,
                             trimmed,
+                            trimmed_has_slash,
                             &bm.url,
                             total_score,
                             true,
@@ -4760,7 +5266,7 @@ impl OmniboxEngine {
                         );
                     }
 
-                    if seen_urls.insert(canon) {
+                    if seen_urls.insert(Cow::Borrowed(canon.as_str())) {
                         items.push(OmniboxItem {
                             kind: OmniboxItemKind::Bookmark,
                             title: bm.title.clone(),
@@ -4768,7 +5274,7 @@ impl OmniboxEngine {
                             url: Some(bm.url.clone()),
                             tab_id: None,
                             quick_action: None,
-                            favicon_url: hist_stats.and_then(|s| s.favicon_url.clone()),
+                            favicon_url: hist_stats.and_then(|s| s.favicon_url).map(str::to_string),
                             score: total_score,
                             match_indices: indices,
                             is_bookmark: true,
@@ -4780,15 +5286,19 @@ impl OmniboxEngine {
 
         // 5. History
         if active_scope.is_none() || active_scope == Some(OmniboxScope::History) {
-            for h in &ctx.history {
+            for (h, canon) in ctx.history.iter().zip(hist_canons.iter()) {
                 let matched = if effective_query.is_empty() {
                     Some((200, Vec::new()))
                 } else {
-                    best_fuzzy_pair(&effective_query, &h.title, &h.url)
+                    best_fuzzy_pair_with_scratch(
+                        &mut prepared_pat,
+                        &h.title,
+                        &h.url,
+                        &mut fuzzy_scratch,
+                    )
                 };
                 if let Some((fscore, indices)) = matched {
-                    let canon = canonical_dedup_key(&h.url);
-                    let merged = history_by_canon.get(&canon);
+                    let merged = history_by_canon.get(canon.as_str());
                     let visits = merged.map_or(h.visit_count, |s| s.visit_count);
                     let typed = merged.map_or(h.typed_count, |s| s.typed_count);
                     let last_visit = merged.map_or(h.last_visit_unix, |s| s.last_visit_unix);
@@ -4797,19 +5307,26 @@ impl OmniboxEngine {
                     } else {
                         now_unix.saturating_sub(last_visit)
                     };
-                    let is_bm = bookmark_urls.contains(&canon);
+                    let is_bm = bookmark_urls.contains(canon.as_str());
                     let frecency = compute_frecency(visits, typed, age, is_bm);
-                    let (rank_adj, path_depth) =
-                        url_rank_adjustment(&effective_query, &h.url, is_bm, typed);
+                    let (rank_adj, path_depth) = url_rank_adjustment_fast(
+                        &effective_query_lower,
+                        eq_has_slash,
+                        eq_has_ws,
+                        &h.url,
+                        is_bm,
+                        typed,
+                    );
                     let total_score =
                         2_500.0 + frecency * 5.0 + fscore as f64 * 4.0 + rank_adj;
 
                     // Compute inline URL autocompletion when user typed a clean host/path prefix
-                    if active_scope.is_none() {
+                    if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
                         consider_inline_completion(
                             &mut best_inline,
                             &mut exact_root_matched,
                             trimmed,
+                            trimmed_has_slash,
                             &h.url,
                             total_score,
                             is_bm,
@@ -4817,7 +5334,7 @@ impl OmniboxEngine {
                         );
                     }
 
-                    if seen_urls.insert(canon) {
+                    if seen_urls.insert(Cow::Borrowed(canon.as_str())) {
                         items.push(OmniboxItem {
                             kind: OmniboxItemKind::History,
                             title: h.title.clone(),
@@ -4826,7 +5343,8 @@ impl OmniboxEngine {
                             tab_id: None,
                             quick_action: None,
                             favicon_url: merged
-                                .and_then(|s| s.favicon_url.clone())
+                                .and_then(|s| s.favicon_url)
+                                .map(str::to_string)
                                 .or_else(|| h.favicon_url.clone()),
                             score: total_score,
                             match_indices: indices,
@@ -4837,7 +5355,7 @@ impl OmniboxEngine {
             }
         }
 
-        if exact_root_matched && !trimmed.contains('/') {
+        if exact_root_matched && !trimmed_has_slash {
             best_inline = None;
         }
 
@@ -4847,7 +5365,12 @@ impl OmniboxEngine {
                 let matched = if effective_query.is_empty() {
                     Some((200, Vec::new()))
                 } else {
-                    best_fuzzy_pair(&effective_query, &s.label, &s.key)
+                    best_fuzzy_pair_with_scratch(
+                        &mut prepared_pat,
+                        &s.label,
+                        &s.key,
+                        &mut fuzzy_scratch,
+                    )
                 };
                 if let Some((fscore, indices)) = matched {
                     items.push(OmniboxItem {
@@ -4872,7 +5395,12 @@ impl OmniboxEngine {
                 let matched = if effective_query.is_empty() {
                     Some((200, Vec::new()))
                 } else {
-                    best_fuzzy_pair(&effective_query, &ext.name, &ext.description)
+                    best_fuzzy_pair_with_scratch(
+                        &mut prepared_pat,
+                        &ext.name,
+                        &ext.description,
+                        &mut fuzzy_scratch,
+                    )
                 };
                 if let Some((fscore, indices)) = matched {
                     let state = if ext.enabled { "Enabled" } else { "Disabled" };
@@ -4894,7 +5422,10 @@ impl OmniboxEngine {
 
         // 8. Quick Actions EN/FR (when not in narrow non-matching scope)
         if active_scope.is_none() && !trimmed.is_empty() {
-            for qa in match_quick_actions(trimmed).into_iter().take(2) {
+            for qa in match_quick_actions_with_scratch(trimmed, &mut fuzzy_scratch)
+                .into_iter()
+                .take(2)
+            {
                 items.push(OmniboxItem {
                     kind: OmniboxItemKind::QuickAction,
                     title: qa.title,
@@ -4951,11 +5482,11 @@ impl OmniboxEngine {
     }
 }
 
-struct MergedHistoryStats {
+struct MergedHistoryStats<'a> {
     visit_count: u32,
     typed_count: u32,
     last_visit_unix: u64,
-    favicon_url: Option<String>,
+    favicon_url: Option<&'a str>,
 }
 
 fn canonical_dedup_key(raw_url: &str) -> String {
@@ -4963,11 +5494,10 @@ fn canonical_dedup_key(raw_url: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://") {
         crate::bookmarks_store::canonicalize_bookmark_url(trimmed)
     } else {
-        lower
+        trimmed.to_ascii_lowercase()
     }
 }
 
@@ -4989,33 +5519,41 @@ fn strip_scheme_and_www(raw_url: &str) -> &str {
     }
 }
 
-/// Returns `(host_lower, path_and_query_lower, path_depth, path_len)` for ranking root domains
-/// above deep subpaths when the user types a host prefix.
-fn url_path_depth_and_host(raw_url: &str) -> (String, String, usize, usize) {
+/// Zero-allocation slice extraction returning `(host, path_and_query, path_depth, path_len)`
+/// for ranking root domains above deep subpaths when the user types a host prefix.
+fn url_path_depth_and_host_slices(raw_url: &str) -> (&str, &str, usize, usize) {
     let stripped = strip_scheme_and_www(raw_url);
     let before_hash = stripped.split('#').next().unwrap_or(stripped);
     let (before_query, query_opt) = match before_hash.split_once('?') {
         Some((bq, q)) => (bq, Some(q)),
         None => (before_hash, None),
     };
-    let (authority, raw_path) = match before_query.find('/') {
-        Some(idx) => (&before_query[..idx], &before_query[idx..]),
-        None => (before_query, ""),
+    let (authority, raw_path, path_and_query) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..], &before_hash[idx..]),
+        None => (
+            before_query,
+            "",
+            if query_opt.is_some() {
+                &before_hash[before_query.len()..]
+            } else {
+                ""
+            },
+        ),
     };
     let host_port = authority
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
-    let host_lower = if host_port.starts_with('[') {
+    let host = if host_port.starts_with('[') {
         host_port
             .find(']')
-            .map(|end| host_port[..=end].to_ascii_lowercase())
-            .unwrap_or_else(|| host_port.to_ascii_lowercase())
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
     } else {
         host_port
             .split_once(':')
-            .map(|(h, _)| h.to_ascii_lowercase())
-            .unwrap_or_else(|| host_port.to_ascii_lowercase())
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
     };
     let raw_depth = raw_path.split('/').filter(|s| !s.is_empty()).count();
     let has_query = query_opt.is_some_and(|q| !q.is_empty());
@@ -5029,22 +5567,19 @@ fn url_path_depth_and_host(raw_url: &str) -> (String, String, usize, usize) {
     } else {
         raw_path.len() + query_opt.map_or(0, |q| q.len() + 1)
     };
-    let path_and_query_lower = if let Some(q) = query_opt {
-        format!("{}?{}", raw_path.to_ascii_lowercase(), q.to_ascii_lowercase())
-    } else {
-        raw_path.to_ascii_lowercase()
-    };
-    (host_lower, path_and_query_lower, path_depth, path_len)
+    (host, path_and_query, path_depth, path_len)
 }
 
-fn url_rank_adjustment(
-    effective_query: &str,
+fn url_rank_adjustment_fast(
+    q_lower: &str,
+    q_has_slash: bool,
+    q_has_ws: bool,
     raw_url: &str,
     is_bookmark: bool,
     typed_count: u32,
 ) -> (f64, usize) {
-    let (host_lower, path_lower, path_depth, path_len) = url_path_depth_and_host(raw_url);
-    if effective_query.is_empty() {
+    let (host, path_and_query, path_depth, path_len) = url_path_depth_and_host_slices(raw_url);
+    if q_lower.is_empty() {
         let mut adj = 0.0;
         if path_depth == 0 {
             adj += 220.0;
@@ -5057,12 +5592,11 @@ fn url_rank_adjustment(
         return (adj, path_depth);
     }
 
-    let q_lower = effective_query.to_ascii_lowercase();
     let mut adj = 0.0;
-    if !q_lower.contains('/') && !q_lower.contains(char::is_whitespace) {
-        let host_prefix = host_lower.starts_with(&q_lower);
-        let host_contains = !host_prefix && host_lower.contains(&q_lower);
-        let path_matches = !path_lower.is_empty() && path_lower.contains(&q_lower);
+    if !q_has_slash && !q_has_ws {
+        let host_prefix = starts_with_ascii_ci(host, q_lower);
+        let host_contains = !host_prefix && contains_ascii_ci(host, q_lower);
+        let path_matches = !path_and_query.is_empty() && contains_ascii_ci(path_and_query, q_lower);
 
         if host_prefix {
             if path_depth == 0 {
@@ -5089,9 +5623,9 @@ fn url_rank_adjustment(
         } else if path_matches {
             adj += 320.0;
         }
-    } else if q_lower.contains('/') {
-        let stripped_lower = strip_scheme_and_www(raw_url).to_ascii_lowercase();
-        if stripped_lower.starts_with(&q_lower) {
+    } else if q_has_slash {
+        let stripped = strip_scheme_and_www(raw_url);
+        if starts_with_ascii_ci(stripped, q_lower) {
             adj += 650.0;
         }
     }
@@ -5099,59 +5633,62 @@ fn url_rank_adjustment(
     (adj, path_depth)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consider_inline_completion(
     best_inline: &mut Option<(f64, String)>,
     exact_root_matched: &mut bool,
     trimmed: &str,
+    trimmed_has_slash: bool,
     raw_url: &str,
     base_score: f64,
     is_bookmark: bool,
     path_depth: usize,
 ) {
-    if trimmed.len() < 2 || trimmed.contains(char::is_whitespace) {
-        return;
-    }
     let stripped = strip_scheme_and_www(raw_url);
     let candidate = if path_depth == 0 && !trimmed.ends_with('/') {
         stripped.trim_end_matches('/')
     } else {
         stripped
     };
-    let lower_in = trimmed.to_ascii_lowercase();
-    let lower_cand = candidate.to_ascii_lowercase();
-    if path_depth == 0 && lower_cand == lower_in {
+    if path_depth == 0 && candidate.eq_ignore_ascii_case(trimmed) {
         *exact_root_matched = true;
         return;
     }
-    if !lower_cand.starts_with(&lower_in) {
+    if !starts_with_ascii_ci(candidate, trimmed) {
         return;
     }
-    let trimmed_chars = trimmed.chars().count();
-    let suffix: String = candidate.chars().skip(trimmed_chars).collect();
+    let suffix = &candidate[trimmed.len()..];
     if suffix.is_empty() {
         return;
     }
-    let completion = format!("{}{}", trimmed, suffix);
     let mut inline_score = base_score;
     if is_bookmark {
         inline_score += 1_500.0;
     }
     if path_depth == 0 {
         inline_score += 1_200.0;
-    } else if path_depth >= 2 && !trimmed.contains('/') {
+    } else if path_depth >= 2 && !trimmed_has_slash {
         inline_score -= 350.0 * (path_depth - 1).min(6) as f64;
     }
     if best_inline
         .as_ref()
         .map_or(true, |(s, _)| inline_score > *s)
     {
+        let mut completion = String::with_capacity(trimmed.len() + suffix.len());
+        completion.push_str(trimmed);
+        completion.push_str(suffix);
         *best_inline = Some((inline_score, completion));
     }
 }
 
-fn best_fuzzy_pair(query: &str, primary: &str, secondary: &str) -> Option<(i64, Vec<usize>)> {
-    let m1 = fuzzy_score(query, primary);
-    let m2 = fuzzy_score(query, secondary);
+fn best_fuzzy_pair_with_scratch(
+    pat: &mut PreparedPattern,
+    primary: &str,
+    secondary: &str,
+    scratch: &mut FuzzyScratch,
+) -> Option<(i64, Vec<usize>)> {
+    let m1 = fuzzy_score_prepared(pat, primary, true, scratch);
+    let m2 = fuzzy_score_prepared(pat, secondary, false, scratch);
     match (m1, m2) {
         (Some((s1, i1)), Some((s2, _))) => {
             if s1 >= s2 {

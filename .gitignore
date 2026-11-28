@@ -21,5 +21,16 @@ dist/Singularity-Setup.exe
 dist/singularity-linux-x86_64
 dist/SHA256SUMS.txt
 dist/SHA256SUMS.txt.sig
+dist/stage/
+dist/singularity-bundle.zip
+dist/Singularity-setup.exe
 assets/singularity.exe
 assets/Singularity-Setup.exe
+release-artifacts/
+unsigned-artifacts/
+
+# Local Python caches and untracked MSVC debug symbol files
+__pycache__/
+*.pyc
+*.pyo
+*.pdb

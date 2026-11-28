@@ -1,5 +1,6 @@
 use super::windows_state::*;
 use super::*;
+use std::borrow::Cow;
 use tao::event_loop::EventLoopProxy;
 use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowId;
@@ -42,12 +43,12 @@ pub(super) fn spawn_content_tab(
     let bar_h = (((APPLE_BAR_LOGICAL_HEIGHT + st.top_bar_extra_logical_px as f64) * scale)
         .round() as u32)
         .min(phys.height.max(1));
-    let effective_url = resume_time_sec
-        .filter(|&t| t >= 3)
-        .map(|t| apply_media_timestamp_to_url(url, t))
-        .unwrap_or_else(|| url.to_string());
+    let effective_url: Cow<'_, str> = match resume_time_sec.filter(|&t| t >= 3) {
+        Some(t) => Cow::Owned(apply_media_timestamp_to_url(url, t)),
+        None => Cow::Borrowed(url),
+    };
 
-    let want_drm = should_tab_use_drm(st, tab_id, &effective_url, enable_widevine_drm);
+    let want_drm = should_tab_use_drm(st, tab_id, effective_url.as_ref(), enable_widevine_drm);
     let mut drm_fallback = false;
     if want_drm {
         let web_ctx = drm_web_context
@@ -67,7 +68,7 @@ pub(super) fn spawn_content_tab(
             bar_h as i32,
             phys.width.max(1),
             phys.height.saturating_sub(bar_h).max(1),
-            &effective_url,
+            effective_url.as_ref(),
             tab_id,
             bind_port,
             is_private,
@@ -78,11 +79,14 @@ pub(super) fn spawn_content_tab(
                 st.tab_browsers.insert(tab_id, TabBrowser::Drm(handle));
                 emit_ui_sync(
                     &st.ui_browser,
-                    &serde_json::json!({
-                        "tab_id": tab_id,
-                        "drm_engine": true,
-                        "drm_service": crate::drm_webview::drm_service_label(&effective_url)
-                    }),
+                    &UiDrmEngineSync {
+                        tab_id,
+                        drm_engine: true,
+                        drm_service: Some(crate::drm_webview::drm_service_label(
+                            effective_url.as_ref(),
+                        )),
+                        drm_fallback: None,
+                    },
                 );
                 return;
             }
@@ -121,7 +125,7 @@ pub(super) fn spawn_content_tab(
         bar_h as i32,
         phys.width.max(1),
         phys.height.saturating_sub(bar_h).max(1),
-        &effective_url,
+        effective_url.as_ref(),
         false,
         false,
         tab_id,
@@ -138,20 +142,22 @@ pub(super) fn spawn_content_tab(
             if drm_fallback {
                 emit_ui_sync(
                     &st.ui_browser,
-                    &serde_json::json!({
-                        "tab_id": tab_id,
-                        "drm_engine": false,
-                        "drm_fallback": true
-                    }),
+                    &UiDrmEngineSync {
+                        tab_id,
+                        drm_engine: false,
+                        drm_service: None,
+                        drm_fallback: Some(true),
+                    },
                 );
             } else {
                 emit_ui_sync(
                     &st.ui_browser,
-                    &serde_json::json!({
-                        "tab_id": tab_id,
-                        "drm_engine": false,
-                        "drm_service": serde_json::Value::Null
-                    }),
+                    &UiDrmEngineSync {
+                        tab_id,
+                        drm_engine: false,
+                        drm_service: Some(None),
+                        drm_fallback: None,
+                    },
                 );
             }
         }
@@ -239,11 +245,11 @@ pub(super) fn emit_tab_nav_state(st: &BrowserWindowState, tab_id: u64) {
         .unwrap_or((cef_back, cef_fwd));
     emit_ui_sync(
         &st.ui_browser,
-        &serde_json::json!({
-            "tab_id": tab_id,
-            "can_go_back": can_back,
-            "can_go_forward": can_fwd
-        }),
+        &UiTabNavStateSync {
+            tab_id,
+            can_go_back: can_back,
+            can_go_forward: can_fwd,
+        },
     );
 }
 
@@ -276,11 +282,12 @@ pub(super) fn perform_tab_go_back(
     if let Some(reason) = check_killswitch_global_block(shared_shell) {
         emit_ui_sync(
             &st.ui_browser,
-            &serde_json::json!({
-                "tab_id": tid,
-                "nav_blocked": true,
-                "reason": reason
-            }),
+            &UiNavBlockedSync {
+                tab_id: Some(tid),
+                nav_blocked: true,
+                url: None,
+                reason: &reason,
+            },
         );
         return;
     }
@@ -334,15 +341,15 @@ pub(super) fn perform_tab_go_back(
                 .unwrap_or((false, true));
             emit_ui_sync(
                 &st.ui_browser,
-                &serde_json::json!({
-                    "tab_id": tid,
-                    "nav_to_home": true,
-                    "drm_engine": false,
-                    "drm_service": serde_json::Value::Null,
-                    "can_go_back": can_back,
-                    "can_go_forward": can_fwd,
-                    "ram_active_count": st.tab_browsers.len()
-                }),
+                &UiNavToHomeSync {
+                    tab_id: tid,
+                    nav_to_home: true,
+                    drm_engine: false,
+                    drm_service: None,
+                    can_go_back: can_back,
+                    can_go_forward: can_fwd,
+                    ram_active_count: st.tab_browsers.len(),
+                },
             );
         } else {
             let scrubbed_target = match check_navigation_policy(&target_url, shared_shell) {
@@ -350,12 +357,12 @@ pub(super) fn perform_tab_go_back(
                 Err(reason) => {
                     emit_ui_sync(
                         &st.ui_browser,
-                        &serde_json::json!({
-                            "tab_id": tid,
-                            "nav_blocked": true,
-                            "url": target_url,
-                            "reason": reason
-                        }),
+                        &UiNavBlockedSync {
+                            tab_id: Some(tid),
+                            nav_blocked: true,
+                            url: Some(&target_url),
+                            reason: &reason,
+                        },
                     );
                     return;
                 }
@@ -367,7 +374,6 @@ pub(super) fn perform_tab_go_back(
                 }
             }
             st.web_visible = true;
-            st.tab_last_urls.insert(tid, scrubbed_target.clone());
             let want_drm =
                 should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
             let needs_swap = st
@@ -388,15 +394,16 @@ pub(super) fn perform_tab_go_back(
                 existing.load_url(&scrubbed_target);
                 emit_ui_sync(
                     &st.ui_browser,
-                    &serde_json::json!({
-                        "tab_id": tid,
-                        "drm_engine": existing.is_drm(),
-                        "drm_service": if existing.is_drm() {
+                    &UiDrmEngineSync {
+                        tab_id: tid,
+                        drm_engine: existing.is_drm(),
+                        drm_service: Some(if existing.is_drm() {
                             crate::drm_webview::drm_service_label(&scrubbed_target)
                         } else {
                             None
-                        }
-                    }),
+                        }),
+                        drm_fallback: None,
+                    },
                 );
             } else {
                 spawn_content_tab(
@@ -426,13 +433,14 @@ pub(super) fn perform_tab_go_back(
             }
             emit_ui_sync(
                 &st.ui_browser,
-                &serde_json::json!({
-                    "tab_id": tid,
-                    "url": scrubbed_target,
-                    "nav_restore_web": true,
-                    "ram_active_count": st.tab_browsers.len()
-                }),
+                &UiNavRestoreWebSync {
+                    tab_id: tid,
+                    url: &scrubbed_target,
+                    nav_restore_web: true,
+                    ram_active_count: st.tab_browsers.len(),
+                },
             );
+            st.tab_last_urls.insert(tid, scrubbed_target);
             emit_tab_nav_state(st, tid);
         }
         return;
@@ -475,11 +483,12 @@ pub(super) fn perform_tab_go_forward(
     if let Some(reason) = check_killswitch_global_block(shared_shell) {
         emit_ui_sync(
             &st.ui_browser,
-            &serde_json::json!({
-                "tab_id": tid,
-                "nav_blocked": true,
-                "reason": reason
-            }),
+            &UiNavBlockedSync {
+                tab_id: Some(tid),
+                nav_blocked: true,
+                url: None,
+                reason: &reason,
+            },
         );
         return;
     }
@@ -513,12 +522,12 @@ pub(super) fn perform_tab_go_forward(
                 Err(reason) => {
                     emit_ui_sync(
                         &st.ui_browser,
-                        &serde_json::json!({
-                            "tab_id": tid,
-                            "nav_blocked": true,
-                            "url": target_url,
-                            "reason": reason
-                        }),
+                        &UiNavBlockedSync {
+                            tab_id: Some(tid),
+                            nav_blocked: true,
+                            url: Some(&target_url),
+                            reason: &reason,
+                        },
                     );
                     return;
                 }
@@ -530,7 +539,6 @@ pub(super) fn perform_tab_go_forward(
                 }
             }
             st.web_visible = true;
-            st.tab_last_urls.insert(tid, scrubbed_target.clone());
             let want_drm =
                 should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
             let needs_swap = st
@@ -551,15 +559,16 @@ pub(super) fn perform_tab_go_forward(
                 existing.load_url(&scrubbed_target);
                 emit_ui_sync(
                     &st.ui_browser,
-                    &serde_json::json!({
-                        "tab_id": tid,
-                        "drm_engine": existing.is_drm(),
-                        "drm_service": if existing.is_drm() {
+                    &UiDrmEngineSync {
+                        tab_id: tid,
+                        drm_engine: existing.is_drm(),
+                        drm_service: Some(if existing.is_drm() {
                             crate::drm_webview::drm_service_label(&scrubbed_target)
                         } else {
                             None
-                        }
-                    }),
+                        }),
+                        drm_fallback: None,
+                    },
                 );
             } else {
                 spawn_content_tab(
@@ -589,13 +598,14 @@ pub(super) fn perform_tab_go_forward(
             }
             emit_ui_sync(
                 &st.ui_browser,
-                &serde_json::json!({
-                    "tab_id": tid,
-                    "url": scrubbed_target,
-                    "nav_restore_web": true,
-                    "ram_active_count": st.tab_browsers.len()
-                }),
+                &UiNavRestoreWebSync {
+                    tab_id: tid,
+                    url: &scrubbed_target,
+                    nav_restore_web: true,
+                    ram_active_count: st.tab_browsers.len(),
+                },
             );
+            st.tab_last_urls.insert(tid, scrubbed_target);
             emit_tab_nav_state(st, tid);
         }
         return;
@@ -619,7 +629,7 @@ pub(super) fn perform_tab_zoom(st: &BrowserWindowState, action: &str) {
             "zoom_reset" => b.zoom_reset(),
             _ => return,
         };
-        emit_ui_sync(&st.ui_browser, &serde_json::json!({ "zoom_pct": pct }));
+        emit_ui_sync(&st.ui_browser, &UiZoomPctSync { zoom_pct: pct });
     }
 }
 
@@ -652,68 +662,65 @@ pub(super) fn apply_private_mode_all_windows(
     if !enabled {
         *incognito_ctx = None;
     }
-    let all_wids: Vec<WindowId> = windows.keys().copied().collect();
-    for cur_wid in all_wids {
-        if let Some(st) = windows.get_mut(&cur_wid) {
-            st.close_ext_popup();
-            let active_url = st.tab_last_urls.get(&st.active_tab_id).cloned();
-            let active_sec = st.tab_media_times.get(&st.active_tab_id).copied();
-            let active_sy = st.tab_scroll_ys.get(&st.active_tab_id).copied();
-            let active_tid = st.active_tab_id;
-            for (_, old) in st.tab_browsers.drain() {
-                if old.is_drm() {
-                    old.close_force();
-                }
-                drop(old);
+    for (&cur_wid, st) in windows.iter_mut() {
+        st.close_ext_popup();
+        let active_url = st.tab_last_urls.get(&st.active_tab_id).cloned();
+        let active_sec = st.tab_media_times.get(&st.active_tab_id).copied();
+        let active_sy = st.tab_scroll_ys.get(&st.active_tab_id).copied();
+        let active_tid = st.active_tab_id;
+        for (_, old) in st.tab_browsers.drain() {
+            if old.is_drm() {
+                old.close_force();
             }
-            st.layout_cache.invalidate_tab(None);
-            if st.web_visible {
-                if let Some(u) = active_url {
-                    match check_navigation_policy(&u, shared_shell) {
-                        Ok(scrubbed) => {
-                            spawn_content_tab(
-                                cur_wid,
-                                st,
-                                active_tid,
-                                &scrubbed,
-                                bind_port,
-                                enabled,
-                                enable_widevine_drm,
-                                root_dir,
-                                incognito_ctx,
-                                drm_web_context,
-                                active_sec,
-                                active_sy,
-                                false,
-                                proxy,
-                                shared_shell,
-                                download_resolver,
-                            );
-                        }
-                        Err(reason) => {
-                            st.web_visible = false;
-                            emit_ui_sync(
-                                &st.ui_browser,
-                                &serde_json::json!({
-                                    "tab_id": active_tid,
-                                    "nav_blocked": true,
-                                    "url": u,
-                                    "reason": reason
-                                }),
-                            );
-                        }
+            drop(old);
+        }
+        st.layout_cache.invalidate_tab(None);
+        if st.web_visible {
+            if let Some(u) = active_url {
+                match check_navigation_policy(&u, shared_shell) {
+                    Ok(scrubbed) => {
+                        spawn_content_tab(
+                            cur_wid,
+                            st,
+                            active_tid,
+                            &scrubbed,
+                            bind_port,
+                            enabled,
+                            enable_widevine_drm,
+                            root_dir,
+                            incognito_ctx,
+                            drm_web_context,
+                            active_sec,
+                            active_sy,
+                            false,
+                            proxy,
+                            shared_shell,
+                            download_resolver,
+                        );
+                    }
+                    Err(reason) => {
+                        st.web_visible = false;
+                        emit_ui_sync(
+                            &st.ui_browser,
+                            &UiNavBlockedSync {
+                                tab_id: Some(active_tid),
+                                nav_blocked: true,
+                                url: Some(&u),
+                                reason: &reason,
+                            },
+                        );
                     }
                 }
             }
-            st.sync_layout();
-            emit_ui_sync(
-                &st.ui_browser,
-                &serde_json::json!({
-                    "private_browsing": enabled,
-                    "ram_active_count": st.tab_browsers.len()
-                }),
-            );
         }
+        st.sync_layout();
+        emit_ui_sync(
+            &st.ui_browser,
+            &UiPrivateModeSync {
+                private_browsing: enabled,
+                ram_active_count: st.tab_browsers.len(),
+            },
+        );
     }
 }
 

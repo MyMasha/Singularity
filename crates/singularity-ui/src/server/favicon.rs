@@ -26,8 +26,8 @@ pub(super) fn is_valid_favicon_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-pub(super) fn favicon_ram_cache() -> &'static Mutex<HashMap<String, (Vec<u8>, &'static str)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<u8>, &'static str)>>> = OnceLock::new();
+pub(super) fn favicon_ram_cache() -> &'static Mutex<HashMap<String, (Arc<[u8]>, &'static str)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Arc<[u8]>, &'static str)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -190,20 +190,20 @@ pub(super) fn prune_favicon_cache_if_needed(favicons_dir: &std::path::Path) {
     }
 }
 
-pub(super) fn cache_favicon_in_ram(key: &str, bytes: &[u8], mime: &'static str) {
+pub(super) fn cache_favicon_in_ram(key: &str, bytes: Arc<[u8]>, mime: &'static str) {
     if let Ok(mut ram) = favicon_ram_cache().lock() {
         if ram.len() >= 400 {
             ram.clear();
         }
-        ram.insert(key.to_string(), (bytes.to_vec(), mime));
+        ram.insert(key.to_string(), (bytes, mime));
     }
 }
 
 pub(super) fn favicon_cache_key(url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
-    let key_full = hex::encode(hasher.finalize());
-    key_full[..32].to_string()
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
 }
 
 pub(super) fn is_fresh_favicon_miss(miss_path: &Path) -> bool {
@@ -213,6 +213,38 @@ pub(super) fn is_fresh_favicon_miss(miss_path: &Path) -> bool {
         }
     }
     false
+}
+
+fn read_cached_favicon_bytes_safe(bin_path: &Path) -> Option<Vec<u8>> {
+    const MAX_FAVICON_BYTES: usize = 131_072;
+    let meta = std::fs::symlink_metadata(bin_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    if meta.len() == 0 || meta.len() > MAX_FAVICON_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(bin_path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_FAVICON_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(MAX_FAVICON_BYTES));
+    file.take((MAX_FAVICON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 pub(super) fn handle_favicon_request(
@@ -226,11 +258,11 @@ pub(super) fn handle_favicon_request(
         .get("host")
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let icon_raw = q.get("icon").map(|s| s.trim().to_string()).unwrap_or_default();
+    let icon_raw = q.get("icon").map(|s| s.trim()).unwrap_or("");
 
-    let mut candidates: Vec<String> = Vec::new();
-    if !icon_raw.is_empty() && icon_raw.len() <= 512 && parse_http_url_authority(&icon_raw).is_ok() {
-        candidates.push(strip_trailing_dot_from_url_host(&icon_raw));
+    let mut candidates: Vec<String> = Vec::with_capacity(2);
+    if !icon_raw.is_empty() && icon_raw.len() <= 512 && parse_http_url_authority(icon_raw).is_ok() {
+        candidates.push(strip_trailing_dot_from_url_host(icon_raw));
     }
     if is_valid_favicon_host(&host_raw) {
         let root_ico = format!("https://{}/favicon.ico", host_raw);
@@ -264,41 +296,32 @@ pub(super) fn handle_favicon_request(
             .with_header("Cache-Control", "no-store");
     }
 
-    let cand_keys: Vec<(&String, String)> = candidates
-        .iter()
-        .map(|c| (c, favicon_cache_key(c)))
-        .collect();
-
-    // Fast path 1: zero-disk, zero-lock-on-shell RAM cache hit keyed per candidate URL
-    if let Ok(ram) = favicon_ram_cache().lock() {
-        for (_, key) in &cand_keys {
-            if let Some((bytes, ct)) = ram.get(key) {
-                return HttpResponse::new("200 OK", ct, bytes.clone())
-                    .with_header("Cache-Control", "private, max-age=86400")
-                    .with_header("Content-Security-Policy", FAVICON_CSP);
-            }
-        }
+    let mut cand_keys: Vec<(&String, String)> = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        cand_keys.push((c, favicon_cache_key(c)));
     }
 
-    // Fast path 2: disk cache lookup keyed strictly by each candidate's own URL hash
+    // Fast path 1: zero-disk, zero-copy, zero-lock-on-shell RAM cache hit keyed per candidate URL
+    let ram_hit = favicon_ram_cache().lock().ok().and_then(|ram| {
+        cand_keys
+            .iter()
+            .find_map(|(_, key)| ram.get(key).map(|(b, ct)| (Arc::clone(b), *ct)))
+    });
+    if let Some((shared_bytes, ct)) = ram_hit {
+        return HttpResponse::shared("200 OK", ct, shared_bytes)
+            .with_header("Cache-Control", "private, max-age=86400")
+            .with_header("Content-Security-Policy", FAVICON_CSP);
+    }
+
+    // Fast path 2: disk cache lookup keyed strictly by each candidate's own URL hash.
+    // Always derive Content-Type from magic-byte / SVG verification (never trust `.mime` on disk).
     for (_, key) in &cand_keys {
         let bin_path = favicons_dir.join(format!("{}.bin", key));
-        let mime_path = favicons_dir.join(format!("{}.mime", key));
-        if let (Ok(bytes), Ok(mime_str)) =
-            (std::fs::read(&bin_path), std::fs::read_to_string(&mime_path))
-        {
+        if let Some(bytes) = read_cached_favicon_bytes_safe(&bin_path) {
             if let Some(verified_mime) = detect_favicon_mime(&bytes) {
-                let ct = match mime_str.trim() {
-                    "image/png" => "image/png",
-                    "image/x-icon" => "image/x-icon",
-                    "image/gif" => "image/gif",
-                    "image/jpeg" => "image/jpeg",
-                    "image/webp" => "image/webp",
-                    "image/svg+xml" => "image/svg+xml",
-                    _ => verified_mime,
-                };
-                cache_favicon_in_ram(key, &bytes, ct);
-                return HttpResponse::new("200 OK", ct, bytes)
+                let shared: Arc<[u8]> = Arc::from(bytes);
+                cache_favicon_in_ram(key, Arc::clone(&shared), verified_mime);
+                return HttpResponse::shared("200 OK", verified_mime, shared)
                     .with_header("Cache-Control", "private, max-age=86400")
                     .with_header("Content-Security-Policy", FAVICON_CSP);
             }
@@ -336,15 +359,14 @@ pub(super) fn handle_favicon_request(
                 let _ = std::fs::write(&bin_path, &bytes);
                 let _ = std::fs::write(&mime_path, mime);
                 let _ = std::fs::remove_file(&miss_path);
-                cache_favicon_in_ram(key, &bytes, mime);
+                let shared: Arc<[u8]> = Arc::from(bytes);
+                cache_favicon_in_ram(key, Arc::clone(&shared), mime);
+                return HttpResponse::shared("200 OK", mime, shared)
+                    .with_header("Cache-Control", "private, max-age=86400")
+                    .with_header("Content-Security-Policy", FAVICON_CSP);
             }
-            let cache_ctrl = if now_private {
-                "no-store"
-            } else {
-                "private, max-age=86400"
-            };
             return HttpResponse::new("200 OK", mime, bytes)
-                .with_header("Cache-Control", cache_ctrl)
+                .with_header("Cache-Control", "no-store")
                 .with_header("Content-Security-Policy", FAVICON_CSP);
         } else {
             let now_private = {

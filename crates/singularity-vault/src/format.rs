@@ -2,8 +2,9 @@
 //! Envelope Serialization, Zeroizing Item Models, Folders, Trash, History, and AAD Binding.
 
 use crate::crypto::{
-    generate_salt_and_xnonce, Argon2idConfig, DataEncryptionKey, DekSlotKind, DerivedVaultKey,
-    SealedAttachment, VaultCryptoError, WrappedDekSlot,
+    decode_24_b64, decode_32_b64, decode_b64_zeroizing, generate_salt_and_xnonce, Argon2idConfig,
+    DataEncryptionKey, DekSlotKind, DerivedVaultKey, SealedAttachment, VaultCryptoError,
+    WrappedDekSlot,
 };
 use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
 use crate::passkey::StoredPasskeyCredential;
@@ -12,8 +13,9 @@ use crate::totp::{OtpKind, TotpAlgorithm};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SINGULARITY_VAULT_MAGIC_HEADER: &str = "SINGULARITY-VAULT-V1-XCHACHA20-POLY1305";
 pub const SINGULARITY_VAULT_V2_MAGIC_HEADER: &str = "SINGULARITY-VAULT-V2-DEK-XCHACHA20-POLY1305";
@@ -132,8 +134,14 @@ impl EncryptedSingularityVaultEnvelope {
         kdf_config.validate_bounds()?;
         let (salt, xnonce) = generate_salt_and_xnonce();
         let key = DerivedVaultKey::derive_argon2id(master_password, &salt, kdf_config)?;
-        let mut plaintext_json =
-            serde_json::to_vec(payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
+        let est_cap = payload
+            .credentials
+            .len()
+            .saturating_mul(256)
+            .saturating_add(payload.passkeys.len().saturating_mul(256))
+            .saturating_add(256);
+        let mut buf = Zeroizing::new(Vec::with_capacity(est_cap));
+        serde_json::to_writer(&mut *buf, payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
 
         let aad = build_authenticated_header_aad(
             SINGULARITY_VAULT_MAGIC_HEADER,
@@ -141,16 +149,14 @@ impl EncryptedSingularityVaultEnvelope {
             &salt,
             &xnonce,
         );
-        let enc_result = key.encrypt_xchacha20_poly1305(&plaintext_json, &xnonce, &aad);
-        plaintext_json.zeroize();
-        let ciphertext = enc_result?;
+        key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
 
         let envelope = Self {
             magic: SINGULARITY_VAULT_MAGIC_HEADER.to_string(),
             kdf_config,
             salt_base64: BASE64.encode(salt),
             xnonce_base64: BASE64.encode(xnonce),
-            ciphertext_base64: BASE64.encode(ciphertext),
+            ciphertext_base64: BASE64.encode(&*buf),
         };
 
         serde_json::to_string_pretty(&envelope).map_err(|_| VaultCryptoError::EncryptionFailed)
@@ -171,22 +177,9 @@ impl EncryptedSingularityVaultEnvelope {
         // Enforce strict Argon2id memory/CPU bounds BEFORE running KDF to defeat DoS
         envelope.kdf_config.validate_bounds()?;
 
-        let salt_vec = BASE64
-            .decode(&envelope.salt_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let nonce_vec = BASE64
-            .decode(&envelope.xnonce_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let ciphertext = BASE64
-            .decode(&envelope.ciphertext_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-
-        let salt: [u8; 32] = salt_vec
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let xnonce: [u8; 24] = nonce_vec
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        let salt = decode_32_b64(&envelope.salt_base64)?;
+        let xnonce = decode_24_b64(&envelope.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&envelope.ciphertext_base64)?;
 
         let key = DerivedVaultKey::derive_argon2id(master_password, &salt, envelope.kdf_config)?;
         let aad = build_authenticated_header_aad(
@@ -196,20 +189,17 @@ impl EncryptedSingularityVaultEnvelope {
             &xnonce,
         );
         // Verify full-header AAD first; fall back to legacy magic-only AAD for existing vaults on disk
-        let mut plaintext = match key.decrypt_xchacha20_poly1305(&ciphertext, &xnonce, &aad) {
-            Ok(pt) => pt,
-            Err(_) => key.decrypt_xchacha20_poly1305(
-                &ciphertext,
-                &xnonce,
-                envelope.magic.as_bytes(),
-            )?,
-        };
+        if key.decrypt_in_place(&mut buf, &xnonce, &aad).is_err() {
+            // Re-decode only on the rare legacy V1 magic-only AAD fallback path
+            buf.clear();
+            BASE64
+                .decode_vec(&envelope.ciphertext_base64, &mut *buf)
+                .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+            key.decrypt_in_place(&mut buf, &xnonce, envelope.magic.as_bytes())?;
+        }
 
-        let parse_result = serde_json::from_slice::<VaultPlaintextPayload>(&plaintext);
-        plaintext.zeroize();
-        let payload = parse_result.map_err(|_| VaultCryptoError::DecryptionFailed)?;
-
-        Ok(payload)
+        serde_json::from_slice::<VaultPlaintextPayload>(&buf)
+            .map_err(|_| VaultCryptoError::DecryptionFailed)
     }
 }
 
@@ -303,19 +293,21 @@ impl LoginPayload {
     /// (capped at [`PASSWORD_HISTORY_CAP`] = 20 entries).
     pub fn update_password(&mut self, new_password: String, now_unix: u64) {
         if !self.password.is_empty() && self.password != new_password {
+            let old_password = std::mem::replace(&mut self.password, new_password);
             self.password_history.insert(
                 0,
                 PasswordHistoryEntry {
-                    password: self.password.clone(),
+                    password: old_password,
                     changed_at_unix: now_unix,
                 },
             );
             if self.password_history.len() > PASSWORD_HISTORY_CAP {
                 self.password_history.truncate(PASSWORD_HISTORY_CAP);
             }
+        } else {
+            self.password.zeroize();
+            self.password = new_password;
         }
-        self.password.zeroize();
-        self.password = new_password;
     }
 
     /// Returns the primary URI string if at least one URI is attached.
@@ -1076,12 +1068,15 @@ impl VaultPlaintextPayloadV2 {
 
     /// Checks whether `domain_or_uri` matches an entry in `never_save_domains`.
     pub fn is_never_save_domain(&self, domain_or_uri: &str) -> bool {
-        let normalized = extract_etld_plus_one(domain_or_uri)
-            .unwrap_or_else(|| domain_or_uri.trim().to_ascii_lowercase());
-        let raw_lower = domain_or_uri.trim().to_ascii_lowercase();
-        self.never_save_domains
-            .iter()
-            .any(|d| d == &normalized || d == &raw_lower)
+        if self.never_save_domains.is_empty() {
+            return false;
+        }
+        let raw_trimmed = domain_or_uri.trim();
+        let normalized = extract_etld_plus_one(raw_trimmed);
+        self.never_save_domains.iter().any(|d| {
+            d.eq_ignore_ascii_case(raw_trimmed)
+                || normalized.as_deref().map(|n| d == n).unwrap_or(false)
+        })
     }
 }
 
@@ -1116,13 +1111,20 @@ fn build_v2_envelope_aad(
     aad
 }
 
+/// Lightweight streaming header probe avoiding full `serde_json::Value` tree allocation.
+#[derive(Deserialize)]
+struct VaultMagicProbe<'a> {
+    #[serde(borrow)]
+    magic: Option<Cow<'a, str>>,
+}
+
 /// Inspects a serialized `.singularity-vault` JSON document to detect V1 vs V2 schema version.
 pub fn detect_vault_schema_version(vault_json: &str) -> Result<VaultSchemaVersion, VaultCryptoError> {
-    let val: serde_json::Value =
+    let probe: VaultMagicProbe<'_> =
         serde_json::from_str(vault_json).map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    let magic = val
-        .get("magic")
-        .and_then(|v| v.as_str())
+    let magic = probe
+        .magic
+        .as_deref()
         .ok_or_else(|| VaultCryptoError::UnsupportedVersion("Missing 'magic' header".into()))?;
     if magic == SINGULARITY_VAULT_MAGIC_HEADER {
         Ok(VaultSchemaVersion::V1)
@@ -1146,8 +1148,14 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         let mut payload_xnonce = [0u8; 24];
         OsRng.fill_bytes(&mut payload_xnonce);
 
-        let mut plaintext_json =
-            serde_json::to_vec(payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
+        let est_cap = payload
+            .items
+            .len()
+            .saturating_mul(256)
+            .saturating_add(payload.passkeys.len().saturating_mul(256))
+            .saturating_add(512);
+        let mut buf = Zeroizing::new(Vec::with_capacity(est_cap));
+        serde_json::to_writer(&mut *buf, payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
         let aad = build_v2_envelope_aad(
             SINGULARITY_VAULT_V2_MAGIC_HEADER,
             &vault_id,
@@ -1155,9 +1163,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             now_unix,
             &payload_xnonce,
         );
-        let enc_res = dek.encrypt_xchacha20_poly1305(&plaintext_json, &payload_xnonce, &aad);
-        plaintext_json.zeroize();
-        let ciphertext = enc_res?;
+        dek.encrypt_in_place(&mut buf, &payload_xnonce, &aad)?;
 
         Ok(Self {
             magic: SINGULARITY_VAULT_V2_MAGIC_HEADER.to_string(),
@@ -1167,7 +1173,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             updated_at_unix: now_unix,
             slots,
             payload_xnonce_base64: BASE64.encode(payload_xnonce),
-            ciphertext_base64: BASE64.encode(ciphertext),
+            ciphertext_base64: BASE64.encode(&*buf),
         })
     }
 
@@ -1214,15 +1220,8 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         if self.magic != SINGULARITY_VAULT_V2_MAGIC_HEADER {
             return Err(VaultCryptoError::UnsupportedVersion(self.magic.clone()));
         }
-        let nonce_vec = BASE64
-            .decode(&self.payload_xnonce_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let payload_xnonce: [u8; 24] = nonce_vec
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let ciphertext = BASE64
-            .decode(&self.ciphertext_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        let payload_xnonce = decode_24_b64(&self.payload_xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let aad = build_v2_envelope_aad(
             &self.magic,
@@ -1231,10 +1230,9 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             self.updated_at_unix,
             &payload_xnonce,
         );
-        let mut plaintext = dek.decrypt_xchacha20_poly1305(&ciphertext, &payload_xnonce, &aad)?;
-        let parsed = serde_json::from_slice::<VaultPlaintextPayloadV2>(&plaintext);
-        plaintext.zeroize();
-        parsed.map_err(|_| VaultCryptoError::DecryptionFailed)
+        dek.decrypt_in_place(&mut buf, &payload_xnonce, &aad)?;
+        serde_json::from_slice::<VaultPlaintextPayloadV2>(&buf)
+            .map_err(|_| VaultCryptoError::DecryptionFailed)
     }
 
     /// Unlocks this V2 envelope using its `MasterPassword` KEK slot.
@@ -1252,8 +1250,29 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         Ok((payload, dek))
     }
 
-    /// Unlocks this V2 envelope using its `PinCode` slot (mutating `failed_attempts` and
-    /// permanently self-destructing the slot upon reaching `max_attempts`).
+    /// Unlocks this V2 envelope using its `PinCode` slot bound to the 32-byte OS keychain
+    /// `device_pepper` (mutating `failed_attempts` and permanently self-destructing the slot upon
+    /// reaching `max_attempts`).
+    pub fn unseal_with_pin_with_pepper(
+        &mut self,
+        pin: &[u8],
+        device_pepper: &[u8; 32],
+    ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
+        let slot_idx = self
+            .slots
+            .iter()
+            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
+        let dek = self.slots[slot_idx].unwrap_pin_code_with_pepper(pin, device_pepper)?;
+        let payload = self.unseal_with_dek(&dek)?;
+        Ok((payload, dek))
+    }
+
+    /// Legacy unpeppered PIN unlock shim (always fails closed).
+    /// Use [`Self::unseal_with_pin_with_pepper`] with the 32-byte OS keychain `device_pepper`.
+    #[deprecated(
+        note = "Unpeppered PIN slots are vulnerable to offline brute-force; use unseal_with_pin_with_pepper"
+    )]
     pub fn unseal_with_pin(
         &mut self,
         pin: &[u8],
@@ -1263,6 +1282,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             .iter()
             .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
             .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
+        #[allow(deprecated)]
         let dek = self.slots[slot_idx].unwrap_pin_code(pin)?;
         let payload = self.unseal_with_dek(&dek)?;
         Ok((payload, dek))

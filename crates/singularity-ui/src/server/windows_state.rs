@@ -1,5 +1,6 @@
 use super::win32_native::*;
 use super::*;
+use std::cell::Cell;
 use tao::dpi::{LogicalSize, PhysicalPosition as TaoPhysicalPosition, PhysicalSize as TaoPhysicalSize, Size};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
@@ -598,7 +599,9 @@ pub(super) struct BrowserWindowState {
     pub(super) tab_bg_intents: HashMap<u64, BgLinkIntent>,
     pub(super) last_favicon_at: HashMap<u64, std::time::Instant>,
     pub(super) tab_crash_recoveries: HashMap<u64, u8>,
+    pub(super) tab_cookie_mismatch_repaired_at: HashMap<u64, std::time::Instant>,
     pub(super) layout_cache: WebViewLayoutCache,
+    pub(super) last_captured_geometry: Cell<Option<(bool, Option<(i32, i32)>, u32, u32)>>,
     pub(super) active_tab_id: u64,
     pub(super) web_visible: bool,
     pub(super) overlay_open: bool,
@@ -733,7 +736,7 @@ impl BrowserWindowState {
             apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some(ui_rect));
 
             // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
-            let split_rects: Option<HashMap<u64, (i32, i32, u32, u32)>> =
+            let split_rects: Option<Vec<(u64, (i32, i32, u32, u32))>> =
                 self.split_layout.as_ref().and_then(|tree| {
                     let panes = tree.compute_pane_rects(
                         content_x as f32,
@@ -767,8 +770,8 @@ impl BrowserWindowState {
                 });
 
             for (&tid, b) in &self.tab_browsers {
-                if let Some(ref map) = split_rects {
-                    if let Some(&rect) = map.get(&tid) {
+                if let Some(ref rects) = split_rects {
+                    if let Some(&(_, rect)) = rects.iter().find(|&&(id, _)| id == tid) {
                         apply_tab(&mut self.layout_cache, tid, b, true, Some(rect));
                     } else {
                         apply_tab(&mut self.layout_cache, tid, b, false, None);
@@ -799,7 +802,7 @@ impl BrowserWindowState {
         let is_max = self.window.is_maximized() || self.window.fullscreen().is_some();
         if force || self.last_maximized != Some(is_max) {
             self.last_maximized = Some(is_max);
-            emit_ui_sync(&self.ui_browser, &serde_json::json!({ "maximized": is_max }));
+            emit_ui_sync(&self.ui_browser, &UiMaximizedSync { maximized: is_max });
         }
     }
 
@@ -817,7 +820,7 @@ impl BrowserWindowState {
         self.layout_cache.invalidate_ui();
         self.sync_layout();
         self.sync_maximized(false);
-        emit_ui_sync(&self.ui_browser, &serde_json::json!({ "fullscreen": next_fs }));
+        emit_ui_sync(&self.ui_browser, &UiFullscreenSync { fullscreen: next_fs });
     }
 
     pub(super) fn capture_geometry(
@@ -834,17 +837,27 @@ impl BrowserWindowState {
         }
         let is_max = self.window.is_maximized();
         let pos = self.window.outer_position().ok();
+        let snapshot = (
+            is_max,
+            pos.map(|p| (p.x, p.y)),
+            phys.width.max(480),
+            phys.height.max(360),
+        );
+        if self.last_captured_geometry.get() == Some(snapshot) {
+            return;
+        }
+        self.last_captured_geometry.set(Some(snapshot));
 
         if let Ok(mut map) = server_cfg.window_sessions.lock() {
             if let Some(sess) = map.get_mut(&self.session_id) {
                 sess.geometry.maximized = is_max;
                 if !is_max {
-                    if let Some(p) = pos {
-                        sess.geometry.pos_x = Some(p.x);
-                        sess.geometry.pos_y = Some(p.y);
+                    if let Some((px, py)) = snapshot.1 {
+                        sess.geometry.pos_x = Some(px);
+                        sess.geometry.pos_y = Some(py);
                     }
-                    sess.geometry.width = Some(phys.width.max(480));
-                    sess.geometry.height = Some(phys.height.max(360));
+                    sess.geometry.width = Some(snapshot.2);
+                    sess.geometry.height = Some(snapshot.3);
                 }
             }
         }
@@ -852,23 +865,163 @@ impl BrowserWindowState {
             if shell.roaming.window_id() == self.session_id {
                 shell.roaming.window_geometry.maximized = is_max;
                 if !is_max {
-                    if let Some(p) = pos {
-                        shell.roaming.window_geometry.pos_x = Some(p.x);
-                        shell.roaming.window_geometry.pos_y = Some(p.y);
+                    if let Some((px, py)) = snapshot.1 {
+                        shell.roaming.window_geometry.pos_x = Some(px);
+                        shell.roaming.window_geometry.pos_y = Some(py);
                     }
-                    shell.roaming.window_geometry.width = Some(phys.width.max(480));
-                    shell.roaming.window_geometry.height = Some(phys.height.max(360));
+                    shell.roaming.window_geometry.width = Some(snapshot.2);
+                    shell.roaming.window_geometry.height = Some(snapshot.3);
                 }
             }
         }
     }
 }
 
-pub(super) fn emit_ui_sync(ui_b: &CefBrowserHandle, payload: &serde_json::Value) {
-    ui_b.evaluate_script(&format!(
-        "window.__singularitySyncWeb && window.__singularitySyncWeb({});",
-        payload
-    ));
+#[derive(Serialize)]
+pub(super) struct UiMaximizedSync {
+    pub(super) maximized: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiFullscreenSync {
+    pub(super) fullscreen: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiZoomPctSync {
+    pub(super) zoom_pct: i32,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiTabNavStateSync {
+    pub(super) tab_id: u64,
+    pub(super) can_go_back: bool,
+    pub(super) can_go_forward: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiNavBlockedSync<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tab_id: Option<u64>,
+    pub(super) nav_blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) url: Option<&'a str>,
+    pub(super) reason: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiDrmEngineSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) drm_engine: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) drm_service: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) drm_fallback: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiNavToHomeSync {
+    pub(super) tab_id: u64,
+    pub(super) nav_to_home: bool,
+    pub(super) drm_engine: bool,
+    pub(super) drm_service: Option<&'static str>,
+    pub(super) can_go_back: bool,
+    pub(super) can_go_forward: bool,
+    pub(super) ram_active_count: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiNavRestoreWebSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) url: &'a str,
+    pub(super) nav_restore_web: bool,
+    pub(super) ram_active_count: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiPrivateModeSync {
+    pub(super) private_browsing: bool,
+    pub(super) ram_active_count: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiTabUrlSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) drm_service: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiTabTitleSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiFaviconSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) favicon_url: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiStatusMessageSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) status_message: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiLoadingProgressSync {
+    pub(super) tab_id: u64,
+    pub(super) loading_progress: f64,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiMediaStateSync {
+    pub(super) tab_id: u64,
+    pub(super) media_time_sec: u64,
+    pub(super) scroll_y: u32,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiAudioMutedSync {
+    pub(super) tab_id: u64,
+    pub(super) audio_muted: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiShortcutSync<'a> {
+    pub(super) shortcut: &'a str,
+    pub(super) shortcut_index: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiRamCountSync {
+    pub(super) ram_active_count: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiTabActiveCountSync {
+    pub(super) tab_id: u64,
+    pub(super) unloaded: bool,
+    pub(super) ram_active_count: usize,
+}
+
+/// Serializes `payload` directly into a single pre-sized JS invocation buffer (zero intermediate
+/// `serde_json::Value` tree or extra `format!` String allocation).
+pub(super) fn emit_ui_sync<T: serde::Serialize + ?Sized>(ui_b: &CefBrowserHandle, payload: &T) {
+    const PREFIX: &[u8] = b"window.__singularitySyncWeb && window.__singularitySyncWeb(";
+    const SUFFIX: &[u8] = b");";
+    let mut buf = Vec::with_capacity(PREFIX.len() + 96 + SUFFIX.len());
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, payload).is_ok() {
+        buf.extend_from_slice(SUFFIX);
+        if let Ok(script) = String::from_utf8(buf) {
+            ui_b.evaluate_script(&script);
+        }
+    }
 }
 
 pub(super) fn read_live_http_url(b: &TabBrowser) -> Option<String> {
@@ -1307,7 +1460,9 @@ pub(super) fn create_browser_window(
         tab_bg_intents: HashMap::new(),
         last_favicon_at: HashMap::new(),
         tab_crash_recoveries: HashMap::new(),
+        tab_cookie_mismatch_repaired_at: HashMap::new(),
         layout_cache: WebViewLayoutCache::default(),
+        last_captured_geometry: Cell::new(None),
         active_tab_id: 1,
         web_visible: false,
         overlay_open: false,

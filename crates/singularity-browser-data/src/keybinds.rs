@@ -140,10 +140,38 @@ pub struct CommandSearchResult {
     pub score: i32,
 }
 
+#[derive(Debug, Clone)]
+struct FoldedCommandIndex {
+    id_fold: String,
+    en_fold: String,
+    fr_fold: String,
+    cat_en: String,
+    cat_fr: String,
+    kw_folds: Vec<String>,
+}
+
+impl FoldedCommandIndex {
+    fn from_command(cmd: &BrowserCommand) -> Self {
+        Self {
+            id_fold: fold_ascii_lowercase(&cmd.id),
+            en_fold: fold_ascii_lowercase(&cmd.title_en),
+            fr_fold: fold_ascii_lowercase(&cmd.title_fr),
+            cat_en: fold_ascii_lowercase(cmd.category.label_en()),
+            cat_fr: fold_ascii_lowercase(cmd.category.label_fr()),
+            kw_folds: cmd
+                .keywords
+                .iter()
+                .map(|k| fold_ascii_lowercase(k))
+                .collect(),
+        }
+    }
+}
+
 /// Central searchable catalog of built-in and user/extension browser commands.
 #[derive(Debug, Clone)]
 pub struct CommandRegistry {
     commands: Vec<BrowserCommand>,
+    folded: Vec<FoldedCommandIndex>,
     index_by_id: HashMap<String, usize>,
 }
 
@@ -158,6 +186,7 @@ impl CommandRegistry {
     pub fn new() -> Self {
         let mut reg = Self {
             commands: Vec::with_capacity(96),
+            folded: Vec::with_capacity(96),
             index_by_id: HashMap::with_capacity(96),
         };
         for cmd in Self::builtin_commands() {
@@ -168,12 +197,15 @@ impl CommandRegistry {
 
     /// Registers or updates a command by ID.
     pub fn register(&mut self, cmd: BrowserCommand) {
+        let folded = FoldedCommandIndex::from_command(&cmd);
         if let Some(&idx) = self.index_by_id.get(&cmd.id) {
             self.commands[idx] = cmd;
+            self.folded[idx] = folded;
         } else {
             let idx = self.commands.len();
             self.index_by_id.insert(cmd.id.clone(), idx);
             self.commands.push(cmd);
+            self.folded.push(folded);
         }
     }
 
@@ -217,20 +249,9 @@ impl CommandRegistry {
         }
 
         let tokens: Vec<&str> = normalized_query.split_whitespace().collect();
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(self.commands.len().min(32));
 
-        for cmd in &self.commands {
-            let id_fold = fold_ascii_lowercase(&cmd.id);
-            let en_fold = fold_ascii_lowercase(&cmd.title_en);
-            let fr_fold = fold_ascii_lowercase(&cmd.title_fr);
-            let cat_en = fold_ascii_lowercase(cmd.category.label_en());
-            let cat_fr = fold_ascii_lowercase(cmd.category.label_fr());
-            let kw_folds: Vec<String> = cmd
-                .keywords
-                .iter()
-                .map(|k| fold_ascii_lowercase(k))
-                .collect();
-
+        for (cmd, idx) in self.commands.iter().zip(self.folded.iter()) {
             let mut total_score: i32 = 0;
             let mut all_tokens_matched = true;
 
@@ -243,12 +264,12 @@ impl CommandRegistry {
                     }
                 };
 
-                consider(fuzzy_field_score(token, &id_fold, 140));
-                consider(fuzzy_field_score(token, &en_fold, 130));
-                consider(fuzzy_field_score(token, &fr_fold, 130));
-                consider(fuzzy_field_score(token, &cat_en, 70));
-                consider(fuzzy_field_score(token, &cat_fr, 70));
-                for kw in &kw_folds {
+                consider(fuzzy_field_score(token, &idx.id_fold, 140));
+                consider(fuzzy_field_score(token, &idx.en_fold, 130));
+                consider(fuzzy_field_score(token, &idx.fr_fold, 130));
+                consider(fuzzy_field_score(token, &idx.cat_en, 70));
+                consider(fuzzy_field_score(token, &idx.cat_fr, 70));
+                for kw in &idx.kw_folds {
                     consider(fuzzy_field_score(token, kw, 100));
                 }
 
@@ -262,13 +283,13 @@ impl CommandRegistry {
 
             if all_tokens_matched {
                 // Full-phrase bonus on titles or ID
-                if id_fold == normalized_query
-                    || en_fold == normalized_query
-                    || fr_fold == normalized_query
+                if idx.id_fold == normalized_query
+                    || idx.en_fold == normalized_query
+                    || idx.fr_fold == normalized_query
                 {
                     total_score += 500;
-                } else if en_fold.starts_with(&normalized_query)
-                    || fr_fold.starts_with(&normalized_query)
+                } else if idx.en_fold.starts_with(&normalized_query)
+                    || idx.fr_fold.starts_with(&normalized_query)
                 {
                     total_score += 200;
                 }
@@ -491,6 +512,41 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
     }
 
     // Subsequence fuzzy match with consecutive-character & word-boundary bonuses
+    if token.is_ascii() && field.is_ascii() {
+        let q = token.as_bytes();
+        let f = field.as_bytes();
+        if q.len() > f.len() {
+            return None;
+        }
+        let mut qi = 0usize;
+        let mut streak = 0i32;
+        let mut subseq_bonus = 0i32;
+        let mut last_match_idx: Option<usize> = None;
+
+        for (fi, &fb) in f.iter().enumerate() {
+            if qi < q.len() && fb == q[qi] {
+                if last_match_idx.map_or(false, |prev| prev + 1 == fi) {
+                    streak += 1;
+                    subseq_bonus += 8 * streak;
+                } else {
+                    streak = 0;
+                }
+                if fi == 0 || matches!(f[fi - 1], b' ' | b'.' | b'_' | b'-' | b'/') {
+                    subseq_bonus += 12;
+                }
+                last_match_idx = Some(fi);
+                qi += 1;
+            }
+        }
+
+        return if qi == q.len() {
+            let penalty = (f.len().saturating_sub(q.len()) as i32).min(60);
+            Some((weight + subseq_bonus - penalty).max(1))
+        } else {
+            None
+        };
+    }
+
     let q_chars: Vec<char> = token.chars().collect();
     let f_chars: Vec<char> = field.chars().collect();
     let mut qi = 0usize;

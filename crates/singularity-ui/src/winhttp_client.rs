@@ -106,10 +106,19 @@ pub fn parse_http_url_parts(raw_url: &str) -> Result<ParsedHttpUrl, String> {
     })
 }
 
-/// Compares full RFC 6454 origin tuple `(scheme, host, port)` so `Authorization` headers are
+/// Compares full RFC 6454 origin tuple `(scheme, host, port)` so credential headers are
 /// stripped on cross-scheme, cross-host, OR cross-port redirects.
 pub fn is_same_origin(a: &ParsedHttpUrl, b: &ParsedHttpUrl) -> bool {
     a.is_https == b.is_https && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
+/// Returns `true` for sensitive credential/session headers that MUST be stripped when redirecting
+/// to a different `(scheme, host, port)` origin.
+pub(crate) fn is_sensitive_cross_origin_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("authorization")
+        || trimmed.eq_ignore_ascii_case("proxy-authorization")
+        || trimmed.eq_ignore_ascii_case("cookie")
 }
 
 /// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their underlying `IpAddr::V4`.
@@ -219,18 +228,26 @@ pub fn is_remote_ip_allowed(
     true
 }
 
+/// Official Win32 `WINHTTP_OPTION_ENABLE_FEATURE` option ID (`winhttp.h` = 79).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINHTTP_OPTION_ENABLE_FEATURE: u32 = 79;
+
+/// Official Win32 `WINHTTP_ENABLE_SSL_REVOCATION` feature flag (`winhttp.h` = 0x0000_0001).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINHTTP_ENABLE_SSL_REVOCATION: u32 = 0x0000_0001;
+
 /// Official Win32 `WINHTTP_OPTION_CONNECTION_INFO` option ID (`winhttp.h` = 93).
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WINHTTP_OPTION_CONNECTION_INFO: u32 = 93;
 
 /// Official Win32 `WINHTTP_QUERY_CONTENT_TYPE` info level (`winhttp.h` = 1).
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
 
 /// Parses a WinHTTP status callback IP string (`LPWSTR` from `CONNECTING_TO_SERVER` /
 /// `CONNECTED_TO_SERVER` / `NAME_RESOLVED`), stripping optional IPv6 brackets `[...]`,
 /// ports, and IPv6 zone indices (`%scope`), and normalizing IPv4-mapped IPv6 addresses.
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn parse_winhttp_callback_ip_str(raw: &str) -> Option<IpAddr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -249,7 +266,7 @@ pub(crate) fn parse_winhttp_callback_ip_str(raw: &str) -> Option<IpAddr> {
 
 /// Exact Win32 `SOCKADDR_STORAGE` layout (128 bytes, 8-byte aligned) used by
 /// `WINHTTP_CONNECTION_INFO` (`WINHTTP_OPTION_CONNECTION_INFO = 93`).
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub(crate) struct Win32SockAddrStorage {
@@ -258,7 +275,7 @@ pub(crate) struct Win32SockAddrStorage {
 }
 
 /// Exact Win32 `WINHTTP_CONNECTION_INFO` layout (264 bytes on 64-bit MSVC ABI; 260 bytes packed(4) on x86).
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 #[cfg_attr(target_arch = "x86", repr(C, packed(4)))]
 #[cfg_attr(not(target_arch = "x86"), repr(C))]
 #[derive(Clone, Copy)]
@@ -270,7 +287,7 @@ pub(crate) struct Win32WinHttpConnectionInfo {
 
 /// Extracts an `IpAddr` from a Win32 `SOCKADDR_STORAGE` (`AF_INET = 2`, `AF_INET6 = 23`),
 /// normalizing IPv4-mapped IPv6 addresses to `IpAddr::V4`.
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn parse_win32_sockaddr_storage_ip(sa: &Win32SockAddrStorage) -> Option<IpAddr> {
     const WIN32_AF_INET: u16 = 2;
     const WIN32_AF_INET6: u16 = 23;
@@ -349,14 +366,17 @@ pub fn resolve_http_redirect(base_url: &str, location: &str) -> Option<String> {
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use super::{
-        is_public_routable_ip, is_remote_ip_allowed, is_same_origin, normalize_ip_addr,
-        parse_http_url_parts, parse_win32_sockaddr_storage_ip, parse_winhttp_callback_ip_str,
-        resolve_http_redirect, Win32SockAddrStorage, Win32WinHttpConnectionInfo, WinHttpResponse,
-        WINHTTP_OPTION_CONNECTION_INFO, WINHTTP_QUERY_CONTENT_TYPE,
+        is_public_routable_ip, is_remote_ip_allowed, is_same_origin,
+        is_sensitive_cross_origin_header, normalize_ip_addr, parse_http_url_parts,
+        parse_win32_sockaddr_storage_ip, parse_winhttp_callback_ip_str, resolve_http_redirect,
+        Win32SockAddrStorage, Win32WinHttpConnectionInfo, WinHttpResponse,
+        WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_OPTION_CONNECTION_INFO,
+        WINHTTP_OPTION_ENABLE_FEATURE, WINHTTP_QUERY_CONTENT_TYPE,
     };
     use rand_core::{OsRng, RngCore};
+    use std::borrow::Cow;
     use std::ffi::c_void;
-    use std::io::Write;
+    use std::io::{BufWriter, Write};
     use std::net::{IpAddr, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -677,15 +697,11 @@ mod win32_impl {
             }
             return Ok(norm);
         }
-        let addrs: Vec<std::net::SocketAddr> = (bare, port)
+        let addrs_iter = (bare, port)
             .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for {}: {}", bare, e))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("DNS resolution returned no addresses for {}", bare));
-        }
+            .map_err(|e| format!("DNS resolution failed for {}: {}", bare, e))?;
         let mut first_allowed = None;
-        for sa in addrs {
+        for sa in addrs_iter {
             let norm = normalize_ip_addr(sa.ip());
             if !is_allowed(norm) {
                 return Err(format!(
@@ -698,7 +714,7 @@ mod win32_impl {
             }
         }
         first_allowed
-            .ok_or_else(|| format!("DNS resolution returned no permitted addresses for {}", bare))
+            .ok_or_else(|| format!("DNS resolution returned no addresses for {}", bare))
     }
 
     struct TempFileGuard {
@@ -829,6 +845,77 @@ mod win32_impl {
         s.trim_end_matches('\0').trim().parse::<u64>().ok()
     }
 
+    const VERB_GET_W: [u16; 4] = [b'G' as u16, b'E' as u16, b'T' as u16, 0];
+
+    fn open_winhttp_session(
+        user_agent: &str,
+        connect_timeout_ms: i32,
+        receive_timeout_ms: i32,
+    ) -> Result<HandleGuard, String> {
+        let ua_w = to_wide(user_agent);
+
+        // Strictly disable WPAD auto-proxy discovery to prevent local LAN proxy hijacking.
+        let h_session = unsafe {
+            WinHttpOpen(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+            )
+        };
+        if h_session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        let session_guard = HandleGuard(h_session);
+
+        unsafe {
+            let _ = WinHttpSetTimeouts(
+                h_session,
+                connect_timeout_ms,
+                connect_timeout_ms,
+                receive_timeout_ms,
+                receive_timeout_ms,
+            );
+        }
+        // Prefer TLS 1.2 + TLS 1.3 (fallback to TLS 1.2 if OS predates TLS 1.3 flag); fail closed if neither succeeds.
+        let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        let tls_ok = unsafe {
+            WinHttpSetOption(
+                h_session,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                &tls_12_13 as *const u32 as *const c_void,
+                4,
+            ) != 0
+                || {
+                    let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                    WinHttpSetOption(
+                        h_session,
+                        WINHTTP_OPTION_SECURE_PROTOCOLS,
+                        &tls_12 as *const u32 as *const c_void,
+                        4,
+                    ) != 0
+                }
+        };
+        if !tls_ok {
+            let err_code = unsafe { GetLastError() };
+            return Err(format!(
+                "WinHttpSetOption(SECURE_PROTOCOLS) failed (win32={})",
+                err_code
+            ));
+        }
+        unsafe {
+            let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            let _ = WinHttpSetOption(
+                h_session,
+                WINHTTP_OPTION_DECOMPRESSION,
+                &decomp as *const u32 as *const c_void,
+                4,
+            );
+        }
+        Ok(session_guard)
+    }
+
     /// Executes a single HTTP/HTTPS GET without following redirects, writing body chunks into `sink`.
     /// Disables WPAD (`WINHTTP_ACCESS_TYPE_NO_PROXY`), pre-resolves and validates all target IPs
     /// before `WinHttpConnect`, installs a `WinHttpSetStatusCallback` IP guard on
@@ -843,6 +930,31 @@ mod win32_impl {
         extra_headers: &[(&str, &str)],
         connect_timeout_ms: i32,
         receive_timeout_ms: i32,
+        max_bytes: usize,
+        pinned_ip: Option<IpAddr>,
+        allowed_ip_check: Option<fn(IpAddr) -> bool>,
+        on_chunk: F,
+    ) -> Result<(u16, Option<String>, Option<String>), String>
+    where
+        F: FnMut(&[u8], u64, u64) -> Result<(), String>,
+    {
+        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
+        single_hop_get_with_session(
+            session_guard.0,
+            url,
+            extra_headers,
+            max_bytes,
+            pinned_ip,
+            allowed_ip_check,
+            on_chunk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_hop_get_with_session<F>(
+        h_session: HInternet,
+        url: &str,
+        extra_headers: &[(&str, &str)],
         max_bytes: usize,
         pinned_ip: Option<IpAddr>,
         allowed_ip_check: Option<fn(IpAddr) -> bool>,
@@ -889,102 +1001,45 @@ mod win32_impl {
             }
         };
 
-        let ua_w = to_wide(user_agent);
-
-        // Strictly disable WPAD auto-proxy discovery to prevent local LAN proxy hijacking.
-        let h_session = unsafe {
-            WinHttpOpen(
-                ua_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                core::ptr::null(),
-                core::ptr::null(),
-                0,
-            )
-        };
-        if h_session.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        let _session_guard = HandleGuard(h_session);
-
-        unsafe {
-            let _ = WinHttpSetTimeouts(
-                h_session,
-                connect_timeout_ms,
-                connect_timeout_ms,
-                receive_timeout_ms,
-                receive_timeout_ms,
-            );
-            // Prefer TLS 1.2 + TLS 1.3 (fallback gracefully to TLS 1.2 if OS predates TLS 1.3 flag)
-            let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-            if WinHttpSetOption(
-                h_session,
-                WINHTTP_OPTION_SECURE_PROTOCOLS,
-                &tls_12_13 as *const u32 as *const c_void,
-                4,
-            ) == 0
-            {
-                let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-                let _ = WinHttpSetOption(
-                    h_session,
-                    WINHTTP_OPTION_SECURE_PROTOCOLS,
-                    &tls_12 as *const u32 as *const c_void,
-                    4,
-                );
-            }
-            let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
-            let _ = WinHttpSetOption(
-                h_session,
-                WINHTTP_OPTION_DECOMPRESSION,
-                &decomp as *const u32 as *const c_void,
-                4,
-            );
-        }
-
         // For plaintext HTTP, connect directly to the validated pinned IP and pass the original
         // host in the `Host:` header (for HTTPS, pass the hostname for TLS SNI + cert check and
         // enforce pre-send IP validation in `winhttp_ip_guard_callback` + `WINHTTP_OPTION_CONNECTION_INFO`).
-        let (connect_target, explicit_host_header) = if !parsed.is_https {
+        let (connect_target, explicit_host_header): (Cow<'_, str>, Option<String>) = if !parsed.is_https {
             if let Some(pin) = effective_pinned_ip {
                 let target = match normalize_ip_addr(pin) {
-                    IpAddr::V4(v4) => v4.to_string(),
-                    IpAddr::V6(v6) => format!("[{}]", v6),
+                    IpAddr::V4(v4) => Cow::Owned(v4.to_string()),
+                    IpAddr::V6(v6) => Cow::Owned(format!("[{}]", v6)),
                 };
-                let host_fmt = if parsed.host.contains(':') {
-                    format!("[{}]", parsed.host)
-                } else {
+                let host_hdr = if parsed.host.contains(':') {
+                    if parsed.port == 80 {
+                        format!("[{}]", parsed.host)
+                    } else {
+                        format!("[{}]:{}", parsed.host, parsed.port)
+                    }
+                } else if parsed.port == 80 {
                     parsed.host.clone()
-                };
-                let host_hdr = if parsed.port == 80 {
-                    host_fmt
                 } else {
-                    format!("{}:{}", host_fmt, parsed.port)
+                    format!("{}:{}", parsed.host, parsed.port)
                 };
                 (target, Some(host_hdr))
+            } else if parsed.host.contains(':') {
+                (Cow::Owned(format!("[{}]", parsed.host)), None)
             } else {
-                let target = if parsed.host.contains(':') {
-                    format!("[{}]", parsed.host)
-                } else {
-                    parsed.host.clone()
-                };
-                (target, None)
+                (Cow::Borrowed(parsed.host.as_str()), None)
             }
+        } else if parsed.host.contains(':') {
+            (Cow::Owned(format!("[{}]", parsed.host)), None)
         } else {
-            let target = if parsed.host.contains(':') {
-                format!("[{}]", parsed.host)
-            } else {
-                parsed.host.clone()
-            };
-            (target, None)
+            (Cow::Borrowed(parsed.host.as_str()), None)
         };
 
-        let host_w = to_wide(&connect_target);
+        let host_w = to_wide(connect_target.as_ref());
         let h_connect = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), parsed.port, 0) };
         if h_connect.is_null() {
             return Err("WinHttpConnect failed".into());
         }
         let _connect_guard = HandleGuard(h_connect);
 
-        let verb_w = to_wide("GET");
         let path_w = to_wide(&parsed.path_and_query);
         let req_flags = if parsed.is_https {
             WINHTTP_FLAG_SECURE
@@ -994,7 +1049,7 @@ mod win32_impl {
         let h_request = unsafe {
             WinHttpOpenRequest(
                 h_connect,
-                verb_w.as_ptr(),
+                VERB_GET_W.as_ptr(),
                 path_w.as_ptr(),
                 core::ptr::null(),
                 core::ptr::null(),
@@ -1054,14 +1109,40 @@ mod win32_impl {
             raw_ctx,
         };
 
-        unsafe {
-            let no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            let _ = WinHttpSetOption(
+        let no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let redir_ok = unsafe {
+            WinHttpSetOption(
                 h_request,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 &no_redir as *const u32 as *const c_void,
                 4,
-            );
+            ) != 0
+        };
+        if !redir_ok {
+            let err_code = unsafe { GetLastError() };
+            return Err(format!(
+                "WinHttpSetOption(REDIRECT_POLICY) failed (win32={})",
+                err_code
+            ));
+        }
+
+        if parsed.is_https {
+            let rev_flag = WINHTTP_ENABLE_SSL_REVOCATION;
+            let rev_ok = unsafe {
+                WinHttpSetOption(
+                    h_request,
+                    WINHTTP_OPTION_ENABLE_FEATURE,
+                    &rev_flag as *const u32 as *const c_void,
+                    4,
+                ) != 0
+            };
+            if !rev_ok {
+                let err_code = unsafe { GetLastError() };
+                return Err(format!(
+                    "WinHttpSetOption(ENABLE_FEATURE/SSL_REVOCATION) failed (win32={})",
+                    err_code
+                ));
+            }
         }
 
         if let Some(ref host_hdr) = explicit_host_header {
@@ -1114,7 +1195,7 @@ mod win32_impl {
                 .blocked_reason
                 .lock()
                 .ok()
-                .and_then(|g| g.clone())
+                .and_then(|mut g| g.take())
                 .unwrap_or_else(|| {
                     "DNS rebinding / SSRF blocked before send: disallowed remote IP".to_string()
                 });
@@ -1130,7 +1211,7 @@ mod win32_impl {
                 .blocked_reason
                 .lock()
                 .ok()
-                .and_then(|g| g.clone())
+                .and_then(|mut g| g.take())
                 .unwrap_or_else(|| {
                     "DNS rebinding / SSRF blocked before receive: disallowed remote IP".to_string()
                 });
@@ -1241,7 +1322,10 @@ mod win32_impl {
             max_bytes,
             None,
             None,
-            |chunk, _, _| {
+            |chunk, _, total| {
+                if body.is_empty() && total > 0 {
+                    body.reserve((total as usize).min(max_bytes));
+                }
                 body.extend_from_slice(chunk);
                 Ok(())
             },
@@ -1276,7 +1360,10 @@ mod win32_impl {
             max_bytes,
             pinned_ip,
             allowed_ip_check,
-            |chunk, _, _| {
+            |chunk, _, total| {
+                if body.is_empty() && total > 0 {
+                    body.reserve((total as usize).min(max_bytes));
+                }
                 body.extend_from_slice(chunk);
                 Ok(())
             },
@@ -1300,6 +1387,7 @@ mod win32_impl {
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let initial = parse_http_url_parts(start_url)?;
+        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
         let mut current = start_url.to_string();
 
         for _ in 0..=6 {
@@ -1308,32 +1396,45 @@ mod win32_impl {
                 return Err("Refused non-HTTPS URL".into());
             }
             let same_origin = is_same_origin(&initial, &parsed);
-            let filtered_headers: Vec<(&str, &str)> = extra_headers
-                .iter()
-                .copied()
-                .filter(|(k, _)| same_origin || !k.eq_ignore_ascii_case("authorization"))
-                .collect();
+            let filtered_storage: Vec<(&str, &str)>;
+            let headers_slice: &[(&str, &str)] = if same_origin || extra_headers.is_empty() {
+                extra_headers
+            } else {
+                filtered_storage = extra_headers
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| !is_sensitive_cross_origin_header(k))
+                    .collect();
+                &filtered_storage
+            };
 
-            let resp = winhttp_get_no_redirect(
+            let mut body = Vec::new();
+            let (status_code, location, _) = single_hop_get_with_session(
+                session_guard.0,
                 &current,
-                user_agent,
-                &filtered_headers,
-                connect_timeout_ms,
-                receive_timeout_ms,
+                headers_slice,
                 max_bytes,
+                None,
+                None,
+                |chunk, _, total| {
+                    if body.is_empty() && total > 0 {
+                        body.reserve((total as usize).min(max_bytes));
+                    }
+                    body.extend_from_slice(chunk);
+                    Ok(())
+                },
             )?;
-            if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
-                let loc = resp
-                    .location
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let loc = location
                     .ok_or_else(|| "Redirect response missing Location header".to_string())?;
                 current = resolve_http_redirect(&current, &loc)
                     .ok_or_else(|| "Invalid redirect target".to_string())?;
                 continue;
             }
-            if !(200..300).contains(&resp.status_code) {
-                return Err(format!("HTTP error status {}", resp.status_code));
+            if !(200..300).contains(&status_code) {
+                return Err(format!("HTTP error status {}", status_code));
             }
-            return Ok(resp.body);
+            return Ok(body);
         }
         Err("Too many HTTPS redirects".into())
     }
@@ -1355,6 +1456,7 @@ mod win32_impl {
         F: FnMut(u64, u64),
     {
         let initial = parse_http_url_parts(start_url)?;
+        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
         let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
         let base_name = dest_path
             .file_name()
@@ -1368,11 +1470,17 @@ mod win32_impl {
                 return Err("Refused non-HTTPS download URL".into());
             }
             let same_origin = is_same_origin(&initial, &parsed);
-            let filtered_headers: Vec<(&str, &str)> = extra_headers
-                .iter()
-                .copied()
-                .filter(|(k, _)| same_origin || !k.eq_ignore_ascii_case("authorization"))
-                .collect();
+            let filtered_storage: Vec<(&str, &str)>;
+            let headers_slice: &[(&str, &str)] = if same_origin || extra_headers.is_empty() {
+                extra_headers
+            } else {
+                filtered_storage = extra_headers
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| !is_sensitive_cross_origin_header(k))
+                    .collect();
+                &filtered_storage
+            };
 
             let mut rnd = [0u8; 8];
             OsRng.fill_bytes(&mut rnd);
@@ -1383,14 +1491,12 @@ mod win32_impl {
                 hex::encode(rnd)
             ));
             let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-            let mut file_opt: Option<std::fs::File> = None;
+            let mut file_opt: Option<BufWriter<std::fs::File>> = None;
 
-            let (status_code, location, _content_type) = single_hop_get(
+            let (status_code, location, _content_type) = single_hop_get_with_session(
+                session_guard.0,
                 &current,
-                user_agent,
-                &filtered_headers,
-                connect_timeout_ms,
-                receive_timeout_ms,
+                headers_slice,
                 max_bytes,
                 None,
                 None,
@@ -1403,10 +1509,10 @@ mod win32_impl {
                             .map_err(|e| {
                                 format!("Failed creating temp file {}: {}", tmp_path.display(), e)
                             })?;
-                        file_opt = Some(f);
+                        file_opt = Some(BufWriter::with_capacity(64 * 1024, f));
                     }
-                    if let Some(ref mut f) = file_opt {
-                        f.write_all(chunk)
+                    if let Some(ref mut w) = file_opt {
+                        w.write_all(chunk)
                             .map_err(|e| format!("Failed writing download: {}", e))?;
                     }
                     on_progress(downloaded, total);
@@ -1429,9 +1535,10 @@ mod win32_impl {
                 return Err(format!("HTTP download error status {}", status_code));
             }
 
-            if let Some(mut f) = file_opt.take() {
-                f.flush()
-                    .map_err(|e| format!("Failed flushing download: {}", e))?;
+            if let Some(w) = file_opt.take() {
+                let f = w
+                    .into_inner()
+                    .map_err(|e| format!("Failed flushing download: {}", e.into_error()))?;
                 f.sync_all()
                     .map_err(|e| format!("Failed syncing download: {}", e))?;
             } else {
@@ -1528,6 +1635,31 @@ mod tests {
             resolve_http_redirect("https://github.com/a", "HTTPS://objects.githubusercontent.com/x"),
             Some("HTTPS://objects.githubusercontent.com/x".to_string())
         );
+
+        // Cross-origin redirect credential stripping covers Authorization, Proxy-Authorization, and Cookie
+        for sensitive in [
+            "Authorization",
+            "authorization",
+            "Proxy-Authorization",
+            "PROXY-AUTHORIZATION",
+            "Cookie",
+            "cookie",
+        ] {
+            assert!(
+                is_sensitive_cross_origin_header(sensitive),
+                "Expected '{}' to be stripped on cross-origin redirects",
+                sensitive
+            );
+        }
+        for benign in ["Accept", "User-Agent", "If-None-Match", "Range"] {
+            assert!(
+                !is_sensitive_cross_origin_header(benign),
+                "Did not expect '{}' to be treated as sensitive",
+                benign
+            );
+        }
+        assert_eq!(WINHTTP_OPTION_ENABLE_FEATURE, 79);
+        assert_eq!(WINHTTP_ENABLE_SSL_REVOCATION, 0x0000_0001);
     }
 
     #[test]

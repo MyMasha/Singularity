@@ -91,12 +91,10 @@ pub fn is_valid_ed25519_pubkey_hex(pubkey_hex: &str) -> bool {
     if trimmed.len() != 64 {
         return false;
     }
-    let Ok(bytes) = hex::decode(trimmed) else {
+    let mut arr = [0u8; 32];
+    if hex::decode_to_slice(trimmed, &mut arr).is_err() {
         return false;
-    };
-    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
-        return false;
-    };
+    }
     VerifyingKey::from_bytes(&arr).is_ok()
 }
 
@@ -169,8 +167,9 @@ pub fn is_allowed_update_https_url(url: &str) -> bool {
     if !parsed.is_https || parsed.port != 443 {
         return false;
     }
-    let host = parsed.host.to_ascii_lowercase();
-    ALLOWED_UPDATE_HOSTS.iter().any(|allowed| host == *allowed)
+    ALLOWED_UPDATE_HOSTS
+        .iter()
+        .any(|allowed| parsed.host.eq_ignore_ascii_case(allowed))
 }
 
 /// Resolves an HTTP 3xx `Location` header against `current_url` and enforces both HTTPS-on-443
@@ -192,6 +191,7 @@ fn validate_and_resolve_update_redirect(
 
 /// Follows up to `MAX_UPDATE_REDIRECTS` hops using `probe_hop`, validating the initial URL and
 /// every resolved `Location` target against HTTPS-on-443 and `ALLOWED_UPDATE_HOSTS`.
+#[cfg(any(target_os = "windows", test))]
 fn resolve_allowed_redirect_chain<F>(start_url: &str, mut probe_hop: F) -> Result<String, String>
 where
     F: FnMut(&str) -> Result<Option<String>, String>,
@@ -281,39 +281,429 @@ fn winhttp_get_allowed_https_bytes(
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_allowed_winhttp_redirect_url(
+#[allow(clippy::too_many_arguments)]
+fn winhttp_download_allowed_https_to_file_with_progress<F>(
     start_url: &str,
+    dest_path: &Path,
     user_agent: &str,
     connect_timeout_ms: i32,
     receive_timeout_ms: i32,
-) -> Result<String, String> {
-    resolve_allowed_redirect_chain(start_url, |url| {
-        match crate::winhttp_client::winhttp_get_no_redirect(
-            url,
-            user_agent,
-            &[("Range", "bytes=0-0")],
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
+    use core::ffi::c_void;
+    use std::io::Write;
+    use std::net::ToSocketAddrs;
+
+    type HInternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+    const WINHTTP_OPTION_DECOMPRESSION: u32 = 118;
+    const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 = 0x0000_0003;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_LOCATION: u32 = 33;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *const c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+        fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *const c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        fn WinHttpQueryDataAvailable(
+            h_request: HInternet,
+            lpdw_number_of_bytes_available: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    struct HandleGuard(HInternet);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn query_location(h_req: HInternet) -> Option<String> {
+        let mut byte_len: u32 = 0;
+        let mut idx: u32 = 0;
+        unsafe {
+            let _ = WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_LOCATION,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &mut byte_len,
+                &mut idx,
+            );
+            if byte_len < 2 || byte_len > 16_384 {
+                return None;
+            }
+            let mut buf = vec![0u16; (byte_len as usize / 2) + 2];
+            let mut actual = (buf.len() * 2) as u32;
+            idx = 0;
+            if WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_LOCATION,
+                core::ptr::null(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut actual,
+                &mut idx,
+            ) == 0
+            {
+                return None;
+            }
+            let u16_len = (actual as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..u16_len]);
+            let trimmed = s.trim_end_matches('\0').trim().to_string();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+    }
+
+    fn query_content_length(h_req: HInternet) -> u64 {
+        let mut buf = [0u16; 64];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let mut idx: u32 = 0;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                core::ptr::null(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut byte_len,
+                &mut idx,
+            )
+        };
+        if ok == 0 || byte_len < 2 {
+            return 0;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..u16_len]);
+        s.trim_end_matches('\0').trim().parse::<u64>().unwrap_or(0)
+    }
+
+    if !is_allowed_update_https_url(start_url) {
+        return Err("Update download URL failed strict GitHub HTTPS host allowlist.".into());
+    }
+
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+
+    // Reuse a single WinHTTP session, wide GET verb, and 128 KiB streaming read buffer across
+    // redirect hops (GitHub Releases always redirects to objects/release-assets CDN).
+    let ua_w = to_wide(user_agent);
+    let h_session = unsafe {
+        WinHttpOpen(
+            ua_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+        )
+    };
+    if h_session.is_null() {
+        return Err("WinHttpOpen failed".into());
+    }
+    let _session_guard = HandleGuard(h_session);
+
+    unsafe {
+        let _ = WinHttpSetTimeouts(
+            h_session,
+            connect_timeout_ms,
             connect_timeout_ms,
             receive_timeout_ms,
-            1024,
-        ) {
-            Ok(resp) if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) => {
-                let loc = resp
-                    .location
-                    .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
-                Ok(Some(loc))
-            }
-            Ok(resp) if (200..300).contains(&resp.status_code) || resp.status_code == 416 => {
-                Ok(None)
-            }
-            Ok(resp) => Err(format!("HTTP error status {}", resp.status_code)),
-            Err(err) if err.contains("exceeded maximum allowed size") => {
-                // `single_hop_get` returns before body reads on 3xx; reaching max_bytes means
-                // this validated host returned a direct non-redirect response body.
-                Ok(None)
-            }
-            Err(err) => Err(err),
+            receive_timeout_ms,
+        );
+        let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if WinHttpSetOption(
+            h_session,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            &tls_12_13 as *const u32 as *const c_void,
+            4,
+        ) == 0
+        {
+            let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            let _ = WinHttpSetOption(
+                h_session,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                &tls_12 as *const u32 as *const c_void,
+                4,
+            );
         }
+        let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        let _ = WinHttpSetOption(
+            h_session,
+            WINHTTP_OPTION_DECOMPRESSION,
+            &decomp as *const u32 as *const c_void,
+            4,
+        );
+    }
+
+    let verb_w = to_wide("GET");
+    let mut buf = vec![0u8; 128 * 1024];
+
+    // Single atomic redirect-following loop: WinHTTP automatic redirects are DISABLED on every
+    // request so EVERY 3xx hop during the actual download strictly revalidates HTTPS:443 +
+    // ALLOWED_UPDATE_HOSTS (zero TOCTOU between probe and full download).
+    resolve_allowed_redirect_chain(start_url, |url| {
+        if !is_allowed_update_https_url(url) {
+            return Err("Update download URL failed strict GitHub HTTPS host allowlist.".into());
+        }
+        let parsed = crate::winhttp_client::parse_http_url_parts(url)?;
+        if !parsed.is_https || parsed.port != 443 {
+            return Err("Refused non-HTTPS or non-443 update download URL.".into());
+        }
+        let addrs: Vec<std::net::SocketAddr> = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {}: {}", parsed.host, e))?
+            .collect();
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|sa| !crate::winhttp_client::is_public_routable_ip(crate::winhttp_client::normalize_ip_addr(sa.ip())))
+        {
+            return Err("Refused update download resolving to non-public IP address.".into());
+        }
+
+        let host_w = to_wide(&parsed.host);
+        let h_connect = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), parsed.port, 0) };
+        if h_connect.is_null() {
+            return Err("WinHttpConnect failed".into());
+        }
+        let _connect_guard = HandleGuard(h_connect);
+
+        let path_w = to_wide(&parsed.path_and_query);
+        let h_request = unsafe {
+            WinHttpOpenRequest(
+                h_connect,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if h_request.is_null() {
+            return Err("WinHttpOpenRequest failed".into());
+        }
+        let _req_guard = HandleGuard(h_request);
+
+        unsafe {
+            let no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if WinHttpSetOption(
+                h_request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                &no_redir as *const u32 as *const c_void,
+                4,
+            ) == 0
+            {
+                return Err("WinHttpSetOption(REDIRECT_POLICY_NEVER) failed".into());
+            }
+        }
+
+        if unsafe {
+            WinHttpSendRequest(
+                h_request,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                0,
+                0,
+            )
+        } == 0
+        {
+            return Err("WinHttpSendRequest failed".into());
+        }
+        if unsafe { WinHttpReceiveResponse(h_request, core::ptr::null_mut()) } == 0 {
+            return Err("WinHttpReceiveResponse failed".into());
+        }
+
+        let mut status_u32: u32 = 0;
+        let mut status_len: u32 = 4;
+        let mut idx: u32 = 0;
+        if unsafe {
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                core::ptr::null(),
+                &mut status_u32 as *mut u32 as *mut c_void,
+                &mut status_len,
+                &mut idx,
+            )
+        } == 0
+        {
+            return Err("WinHttpQueryHeaders(status) failed".into());
+        }
+        let status_code = status_u32 as u16;
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let loc = query_location(h_request)
+                .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
+            return Ok(Some(loc));
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(format!("HTTP download error status {}", status_code));
+        }
+
+        let content_length = query_content_length(h_request);
+        if content_length > max_bytes as u64 {
+            return Err("Update download exceeded maximum allowed size.".into());
+        }
+
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let tmp_path = parent.join(format!(
+            ".{}.{}.{}.dl.tmp",
+            base_name,
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
+        let mut out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp download {}: {}", tmp_path.display(), e))?;
+
+        let mut total_read: usize = 0;
+        loop {
+            let mut avail: u32 = 0;
+            if unsafe { WinHttpQueryDataAvailable(h_request, &mut avail) } == 0 {
+                return Err("WinHttpQueryDataAvailable failed".into());
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len());
+            let mut got: u32 = 0;
+            if unsafe {
+                WinHttpReadData(
+                    h_request,
+                    buf.as_mut_ptr() as *mut c_void,
+                    want as u32,
+                    &mut got,
+                )
+            } == 0
+            {
+                return Err("WinHttpReadData failed".into());
+            }
+            if got == 0 {
+                break;
+            }
+            let n = got as usize;
+            total_read = total_read.saturating_add(n);
+            if total_read > max_bytes {
+                return Err("Update download exceeded maximum allowed size.".into());
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing update download: {}", e))?;
+            on_progress(total_read as u64, content_length);
+        }
+
+        out_file
+            .flush()
+            .map_err(|e| format!("Failed flushing update download: {}", e))?;
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Failed syncing update download: {}", e))?;
+        drop(out_file);
+
+        std::fs::rename(&tmp_path, dest_path)
+            .map_err(|e| format!("Failed committing update download {}: {}", dest_path.display(), e))?;
+        tmp_guard.0 = None;
+        Ok(None)
     })
+    .map(|_| ())
 }
 
 #[cfg(any(not(target_os = "windows"), test))]
@@ -346,12 +736,14 @@ fn curl_get_allowed_https_bytes(
     accept_json: bool,
     auth_token: Option<&str>,
     timeout_secs: &str,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if !is_allowed_update_https_url(start_url) {
         return Err("Update URL failed strict GitHub HTTPS host allowlist.".into());
     }
     let initial = crate::winhttp_client::parse_http_url_parts(start_url)?;
     let mut current = start_url.to_string();
+    let max_bytes_str = max_bytes.to_string();
 
     for hop in 0..=MAX_UPDATE_REDIRECTS {
         if !is_allowed_update_https_url(&current) {
@@ -366,6 +758,10 @@ fn curl_get_allowed_https_bytes(
                 "--proto",
                 "=https",
                 "--tlsv1.2",
+                "--max-redirs",
+                "0",
+                "--max-filesize",
+                &max_bytes_str,
                 "--max-time",
                 timeout_secs,
                 "-w",
@@ -420,6 +816,9 @@ fn curl_get_allowed_https_bytes(
         if !(200..300).contains(&status_code) {
             return Err(format!("HTTP error status {}", status_code));
         }
+        if body.len() > max_bytes {
+            return Err("Update metadata response exceeded maximum allowed size.".into());
+        }
         return Ok(body.to_vec());
     }
 
@@ -434,11 +833,13 @@ fn curl_download_allowed_https(
     start_url: &str,
     out_path: &Path,
     timeout_secs: &str,
+    max_bytes: u64,
 ) -> Result<(), String> {
     if !is_allowed_update_https_url(start_url) {
         return Err("Update URL failed strict GitHub HTTPS host allowlist.".into());
     }
     let mut current = start_url.to_string();
+    let max_bytes_str = max_bytes.to_string();
 
     for hop in 0..=MAX_UPDATE_REDIRECTS {
         if !is_allowed_update_https_url(&current) {
@@ -450,6 +851,10 @@ fn curl_download_allowed_https(
                 "--proto",
                 "=https",
                 "--tlsv1.2",
+                "--max-redirs",
+                "0",
+                "--max-filesize",
+                &max_bytes_str,
                 "--max-time",
                 timeout_secs,
                 "-w",
@@ -500,6 +905,14 @@ fn curl_download_allowed_https(
         if !(200..300).contains(&status_code) {
             let _ = std::fs::remove_file(out_path);
             return Err(format!("HTTP download error status {}", status_code));
+        }
+        let meta = std::fs::symlink_metadata(out_path).map_err(|e| {
+            let _ = std::fs::remove_file(out_path);
+            format!("Failed inspecting downloaded artifact: {}", e)
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+            let _ = std::fs::remove_file(out_path);
+            return Err("Downloaded update artifact exceeded maximum allowed size or is unsafe.".into());
         }
         return Ok(());
     }
@@ -728,20 +1141,30 @@ pub fn verify_sha256sums_ed25519(
     sig_b64: &str,
     pubkey_hex: &str,
 ) -> Result<(), String> {
-    let pk_bytes = hex::decode(pubkey_hex.trim())
-        .map_err(|_| "Invalid Ed25519 release signing public key hex.".to_string())?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| "Ed25519 release signing public key must be 32 bytes.".to_string())?;
+    let pk_trimmed = pubkey_hex.trim();
+    let mut pk_arr = [0u8; 32];
+    hex::decode_to_slice(pk_trimmed, &mut pk_arr).map_err(|e| match e {
+        hex::FromHexError::InvalidStringLength => {
+            "Ed25519 release signing public key must be 32 bytes.".to_string()
+        }
+        _ => "Invalid Ed25519 release signing public key hex.".to_string(),
+    })?;
     let verifying_key = VerifyingKey::from_bytes(&pk_arr)
         .map_err(|_| "Malformed Ed25519 release signing public key.".to_string())?;
 
-    let sig_bytes = BASE64
-        .decode(sig_b64.trim())
-        .map_err(|_| "Invalid base64 encoding in SHA256SUMS.txt.sig.".to_string())?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .as_slice()
+    let sig_trimmed = sig_b64.trim();
+    let mut sig_buf = [0u8; 80];
+    let sig_len = if sig_trimmed.len() <= 96 {
+        BASE64
+            .decode_slice(sig_trimmed, &mut sig_buf)
+            .map_err(|_| "Invalid base64 encoding in SHA256SUMS.txt.sig.".to_string())?
+    } else {
+        return Err("Ed25519 signature must be exactly 64 bytes.".to_string());
+    };
+    if sig_len != 64 {
+        return Err("Ed25519 signature must be exactly 64 bytes.".to_string());
+    }
+    let sig_arr: [u8; 64] = sig_buf[..64]
         .try_into()
         .map_err(|_| "Ed25519 signature must be exactly 64 bytes.".to_string())?;
     let signature = Signature::from_bytes(&sig_arr);
@@ -759,24 +1182,23 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
     let opt_token = resolve_github_token();
 
     #[cfg(target_os = "windows")]
-    let raw_json = {
+    let raw_bytes = {
         let ua = format!("Singularity-Browser/{}", CURRENT_VERSION);
-        let fetch_rel = |tok: Option<&str>| -> Result<String, String> {
+        let fetch_rel = |tok: Option<&str>| -> Result<Vec<u8>, String> {
             let mut headers = vec![("Accept", "application/vnd.github+json")];
             let auth_val;
             if let Some(t) = tok {
                 auth_val = format!("Bearer {}", t);
                 headers.push(("Authorization", auth_val.as_str()));
             }
-            let bytes = winhttp_get_allowed_https_bytes(
+            winhttp_get_allowed_https_bytes(
                 RELEASES_API_URL,
                 &ua,
                 &headers,
                 6_000,
                 10_000,
                 512 * 1024,
-            )?;
-            Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+            )
         };
         match opt_token.as_deref() {
             Some(tok) => fetch_rel(Some(tok)).or_else(|_| fetch_rel(None)),
@@ -789,12 +1211,10 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
     };
 
     #[cfg(not(target_os = "windows"))]
-    let raw_json = {
+    let raw_bytes = {
         let ua = format!("Singularity-Browser/{}", CURRENT_VERSION);
-        let fetch_release_json = |tok: Option<&str>| -> Option<String> {
-            let bytes =
-                curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "8").ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+        let fetch_release_json = |tok: Option<&str>| -> Option<Vec<u8>> {
+            curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "8", 512 * 1024).ok()
         };
 
         let res = match opt_token.as_deref() {
@@ -804,7 +1224,7 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
         res.ok_or_else(|| "Unable to reach GitHub Releases.".to_string())?
     };
 
-    let val: serde_json::Value = serde_json::from_str(&raw_json)
+    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|_| "Invalid GitHub Releases API response.".to_string())?;
     let raw_tag = val
         .get("tag_name")
@@ -1049,17 +1469,17 @@ pub fn parse_sha256sums_for_asset(manifest: &str, asset_name: &str) -> Option<[u
         };
         let file = file_tok.trim_start_matches('*');
         if file == asset_name && hash_hex.len() == 64 {
-            if let Ok(decoded) = hex::decode(hash_hex) {
-                if let Ok(arr) = <[u8; 32]>::try_from(decoded.as_slice()) {
-                    return Some(arr);
-                }
+            let mut arr = [0u8; 32];
+            if hex::decode_to_slice(hash_hex, &mut arr).is_ok() {
+                return Some(arr);
             }
         }
     }
     None
 }
 
-/// Computes and verifies the SHA-256 digest of `file_path` in constant time against `SHA256SUMS.txt`.
+/// Computes and verifies the SHA-256 digest of `file_path` in constant time against `SHA256SUMS.txt`
+/// using bounded streaming I/O (64 KiB buffer, avoiding loading 150-350 MiB installers into RAM).
 pub fn verify_downloaded_binary_sha256(
     file_path: &Path,
     sums_manifest: &str,
@@ -1076,9 +1496,19 @@ pub fn verify_downloaded_binary_sha256(
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("Refused unsafe update artifact (symlink or non-regular file).".into());
     }
-    let bytes = std::fs::read(file_path)
+    let mut file = std::fs::File::open(file_path)
         .map_err(|e| format!("Failed reading downloaded binary: {}", e))?;
-    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .map_err(|e| format!("Failed reading downloaded binary: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
     if !bool::from(actual.ct_eq(&expected)) {
         return Err(format!(
             "SHA-256 integrity verification failed for '{}'. Update aborted.",
@@ -1089,7 +1519,7 @@ pub fn verify_downloaded_binary_sha256(
 }
 
 /// Checks whether the Pure Chromium (CEF) runtime (`libcef.dll`, `icudtl.dat`, `resources.pak`)
-/// is installed alongside the currently running `singularity.exe`.
+/// is installed as regular non-symlink files alongside the currently running `singularity.exe`.
 #[cfg(target_os = "windows")]
 pub fn has_local_cef_runtime() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -1098,25 +1528,53 @@ pub fn has_local_cef_runtime() -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
-    dir.join("libcef.dll").is_file()
-        && dir.join("icudtl.dat").is_file()
-        && dir.join("resources.pak").is_file()
+    let is_regular = |name: &str| {
+        std::fs::symlink_metadata(dir.join(name))
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    };
+    is_regular("libcef.dll") && is_regular("icudtl.dat") && is_regular("resources.pak")
 }
 
-/// Ensures Windows searches the `singularity.exe` directory first when delay-loading `libcef.dll`
-/// and its Chromium dependencies, even if launched with an arbitrary working directory.
+/// Locks bare-name Windows DLL resolution strictly to `System32` (`SetDefaultDllDirectories`)
+/// and pre-loads `libcef.dll` by absolute path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+/// LOAD_LIBRARY_SEARCH_SYSTEM32` so `/DELAYLOAD:libcef.dll` resolves cleanly without reopening
+/// DLL sideloading via `SetDllDirectoryW(exe_dir)`.
 #[cfg(target_os = "windows")]
 pub fn configure_local_cef_dll_directory() {
     use std::os::windows::ffi::OsStrExt;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+        ) -> *mut core::ffi::c_void;
+    }
+    unsafe {
+        // Lock bare-name LoadLibrary calls strictly to System32 (never CWD, exe_dir, or PATH).
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                let _ = SetDllDirectoryW(wide.as_ptr());
+            let libcef = dir.join("libcef.dll");
+            let is_regular = std::fs::symlink_metadata(&libcef)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            if is_regular {
+                let wide: Vec<u16> = libcef.as_os_str().encode_wide().chain(Some(0)).collect();
+                unsafe {
+                    // Pre-load libcef.dll by absolute path so /DELAYLOAD resolves to this handle
+                    // while sibling dependencies search only exe_dir + System32.
+                    let _ = LoadLibraryExW(
+                        wide.as_ptr(),
+                        core::ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    );
+                }
             }
         }
     }
@@ -1182,8 +1640,6 @@ fn download_and_run_verified_setup_installer(
 
     let updates_dir = prepare_private_updates_dir()?;
     let setup_tmp = allocate_exclusive_update_file(&updates_dir, "Singularity-setup", ".exe")?;
-    let sums_file = allocate_exclusive_update_file(&updates_dir, "SHA256SUMS", ".txt")?;
-    let sig_file = allocate_exclusive_update_file(&updates_dir, "SHA256SUMS", ".txt.sig")?;
 
     let opt_token = resolve_github_token();
     let ua = format!("Singularity-Updater/{}", CURRENT_VERSION);
@@ -1215,8 +1671,6 @@ fn download_and_run_verified_setup_installer(
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&setup_tmp);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err(e);
         }
     };
@@ -1236,19 +1690,17 @@ fn download_and_run_verified_setup_installer(
     // (rejects malformed/non-SemVer tags even when `allow_same_version` is true).
     if !is_allowed_update_semver(&latest_tag_raw, CURRENT_VERSION, allow_same_version) {
         let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
         return Err(format!(
             "Refused non-newer, malformed, or downgrade release version '{}' (current v{}).",
             latest_tag_raw, CURRENT_VERSION
         ));
     }
 
-    let assets = rel
+    let assets: &[serde_json::Value] = rel
         .get("assets")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let find_asset_info = |name: &str| -> Option<(String, u64)> {
         assets.iter().find_map(|a| {
             if a.get("name").and_then(|n| n.as_str()) == Some(name) {
@@ -1267,16 +1719,12 @@ fn download_and_run_verified_setup_installer(
 
     let Some((setup_url, setup_api_size)) = find_asset_info("Singularity-setup.exe") else {
         let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
         return Err(
             "Release asset 'Singularity-setup.exe' is unavailable or failed host allowlist.".into(),
         );
     };
     let Some((sums_url, _)) = find_asset_info("SHA256SUMS.txt") else {
         let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
         return Err(
             "Release asset 'SHA256SUMS.txt' is unavailable or failed host allowlist.".into(),
         );
@@ -1285,8 +1733,6 @@ fn download_and_run_verified_setup_installer(
 
     if signing_pubkey.is_some() && sig_url.is_none() {
         let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
         return Err("Missing SHA256SUMS.txt.sig Ed25519 signature asset. Update aborted.".into());
     }
 
@@ -1310,47 +1756,42 @@ fn download_and_run_verified_setup_installer(
     let mut last_report = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_millis(200))
         .unwrap_or(dl_started);
-    let dl_setup = resolve_allowed_winhttp_redirect_url(&setup_url, &ua, 10_000, 15_000).and_then(
-        |resolved_setup_url| {
-            crate::winhttp_client::winhttp_download_https_to_file_with_progress(
-                &resolved_setup_url,
-                &setup_tmp,
-                &ua,
-                &[],
-                10_000,
-                240_000,
-                350 * 1024 * 1024,
-                |downloaded, http_total| {
-                    let total = if http_total > 0 {
-                        http_total
-                    } else {
-                        setup_api_size
-                    };
-                    let now = std::time::Instant::now();
-                    if now.duration_since(last_report) >= std::time::Duration::from_millis(80)
-                        || (total > 0 && downloaded >= total)
-                    {
-                        last_report = now;
-                        let elapsed = now.duration_since(dl_started).as_secs_f64().max(0.05);
-                        let speed = (downloaded as f64 / elapsed) as u64;
-                        let pct = if total > 0 {
-                            ((downloaded.saturating_mul(99)) / total).min(99) as u8
-                        } else {
-                            0
-                        };
-                        update_progress_state(|st| {
-                            st.phase = "downloading".into();
-                            st.downloaded_bytes = downloaded;
-                            st.total_bytes = total;
-                            st.percent = pct;
-                            st.speed_bps = speed;
-                        });
-                    }
-                },
-            )
+    let dl_setup = winhttp_download_allowed_https_to_file_with_progress(
+        &setup_url,
+        &setup_tmp,
+        &ua,
+        10_000,
+        240_000,
+        350 * 1024 * 1024,
+        |downloaded, http_total| {
+            let total = if http_total > 0 {
+                http_total
+            } else {
+                setup_api_size
+            };
+            let now = std::time::Instant::now();
+            if now.duration_since(last_report) >= std::time::Duration::from_millis(80)
+                || (total > 0 && downloaded >= total)
+            {
+                last_report = now;
+                let elapsed = now.duration_since(dl_started).as_secs_f64().max(0.05);
+                let speed = (downloaded as f64 / elapsed) as u64;
+                let pct = if total > 0 {
+                    ((downloaded.saturating_mul(99)) / total).min(99) as u8
+                } else {
+                    0
+                };
+                update_progress_state(|st| {
+                    st.phase = "downloading".into();
+                    st.downloaded_bytes = downloaded;
+                    st.total_bytes = total;
+                    st.percent = pct;
+                    st.speed_bps = speed;
+                });
+            }
         },
     );
-    let dl_sums = if dl_setup.is_ok() {
+    let sums_bytes = if dl_setup.is_ok() {
         update_progress_state(|st| {
             st.phase = "verifying".into();
             st.percent = 99;
@@ -1358,60 +1799,42 @@ fn download_and_run_verified_setup_installer(
             st.message = "Verifying Ed25519 signature and SHA-256 checksum...".into();
         });
         winhttp_get_allowed_https_bytes(&sums_url, &ua, &[], 10_000, 25_000, 512 * 1024)
-            .and_then(|bytes| {
-                std::fs::write(&sums_file, &bytes)
-                    .map_err(|e| format!("Failed writing SHA256SUMS.txt: {}", e))
-            })
     } else {
         Err("Skipped sums".into())
     };
-    if dl_setup.is_err() || dl_sums.is_err() || !setup_tmp.exists() || !sums_file.exists() {
-        let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
-        return Err(
-            "Failed downloading Singularity-setup.exe or SHA256SUMS.txt from GitHub Releases."
-                .into(),
-        );
-    }
-
-    let sums_bytes = std::fs::read(&sums_file).map_err(|e| {
-        let _ = std::fs::remove_file(&setup_tmp);
-        let _ = std::fs::remove_file(&sums_file);
-        let _ = std::fs::remove_file(&sig_file);
-        format!("Failed reading SHA256SUMS.txt: {}", e)
-    })?;
-    let sums_content = String::from_utf8_lossy(&sums_bytes).into_owned();
-    let _ = std::fs::remove_file(&sums_file);
+    let sums_bytes = match sums_bytes {
+        Ok(b) if dl_setup.is_ok() && setup_tmp.exists() => b,
+        _ => {
+            let _ = std::fs::remove_file(&setup_tmp);
+            return Err(
+                "Failed downloading Singularity-setup.exe or SHA256SUMS.txt from GitHub Releases."
+                    .into(),
+            );
+        }
+    };
+    let sums_content = String::from_utf8_lossy(&sums_bytes);
 
     if let Some(ref pk_hex) = signing_pubkey {
         let Some(s_url) = sig_url else {
             let _ = std::fs::remove_file(&setup_tmp);
-            let _ = std::fs::remove_file(&sig_file);
             return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
         };
-        let dl_sig = winhttp_get_allowed_https_bytes(&s_url, &ua, &[], 8_000, 15_000, 64 * 1024)
-            .and_then(|bytes| {
-                std::fs::write(&sig_file, &bytes)
-                    .map_err(|e| format!("Failed writing SHA256SUMS.txt.sig: {}", e))
-            });
-        if dl_sig.is_err() {
+        let sig_bytes =
+            match winhttp_get_allowed_https_bytes(&s_url, &ua, &[], 8_000, 15_000, 64 * 1024) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&setup_tmp);
+                    return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());
+                }
+            };
+        let sig_str = std::str::from_utf8(&sig_bytes).map_err(|_| {
             let _ = std::fs::remove_file(&setup_tmp);
-            let _ = std::fs::remove_file(&sig_file);
-            return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());
-        }
-        let sig_str = std::fs::read_to_string(&sig_file).map_err(|_| {
-            let _ = std::fs::remove_file(&setup_tmp);
-            let _ = std::fs::remove_file(&sig_file);
             "Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".to_string()
         })?;
-        let _ = std::fs::remove_file(&sig_file);
-        if let Err(err) = verify_sha256sums_ed25519(&sums_bytes, &sig_str, pk_hex) {
+        if let Err(err) = verify_sha256sums_ed25519(&sums_bytes, sig_str, pk_hex) {
             let _ = std::fs::remove_file(&setup_tmp);
             return Err(err);
         }
-    } else {
-        let _ = std::fs::remove_file(&sig_file);
     }
 
     let require_signed_header = signing_pubkey.is_some()
@@ -1597,7 +2020,8 @@ pub fn execute_self_update() -> Result<String, String> {
         let ua = format!("Singularity-Updater/{}", CURRENT_VERSION);
         let fetch_api = |tok: Option<&str>| -> Option<serde_json::Value> {
             let bytes =
-                curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "10").ok()?;
+                curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "10", 512 * 1024)
+                    .ok()?;
             serde_json::from_slice(&bytes).ok()
         };
 
@@ -1628,11 +2052,11 @@ pub fn execute_self_update() -> Result<String, String> {
             ));
         }
 
-        let assets = rel
+        let assets: &[serde_json::Value] = rel
             .get("assets")
             .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let find_asset_url = |name: &str| -> Option<String> {
             assets.iter().find_map(|a| {
                 if a.get("name").and_then(|n| n.as_str()) == Some(name) {
@@ -1671,11 +2095,14 @@ pub fn execute_self_update() -> Result<String, String> {
             return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
         }
 
-        let curl_download = |url: &str, out_path: &Path, timeout_secs: &str| -> bool {
-            curl_download_allowed_https(url, out_path, timeout_secs).is_ok()
-        };
+        let curl_download =
+            |url: &str, out_path: &Path, timeout_secs: &str, max_bytes: u64| -> bool {
+                curl_download_allowed_https(url, out_path, timeout_secs, max_bytes).is_ok()
+            };
 
-        if !curl_download(&bin_url, &new_exe, "180") || !curl_download(&sums_url, &sums_file, "30") {
+        if !curl_download(&bin_url, &new_exe, "180", 350 * 1024 * 1024)
+            || !curl_download(&sums_url, &sums_file, "30", 512 * 1024)
+        {
             let _ = std::fs::remove_file(&new_exe);
             let _ = std::fs::remove_file(&sums_file);
             let _ = std::fs::remove_file(&sig_file);
@@ -1699,7 +2126,7 @@ pub fn execute_self_update() -> Result<String, String> {
                 let _ = std::fs::remove_file(&sig_file);
                 return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
             };
-            if !curl_download(&s_url, &sig_file, "30") {
+            if !curl_download(&s_url, &sig_file, "30", 64 * 1024) {
                 let _ = std::fs::remove_file(&new_exe);
                 let _ = std::fs::remove_file(&sig_file);
                 return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());

@@ -1,7 +1,7 @@
 //! Resource Limiter (RAM Soft/Hard Cap, CPU % Cap, EcoQoS, CPU Affinity, Network Throttling),
 //! Lock-Free Atomic Token Bucket Bandwidth Shaper, Performance Profiles, and Per-Origin Policies.
 
-use crate::blocker::normalize_host;
+use crate::blocker::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::wildcard_match;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -296,17 +296,17 @@ pub struct OriginPerformancePolicy {
 
 impl OriginPerformancePolicy {
     pub fn matches_host(&self, host: &str) -> bool {
-        let norm_host = normalize_host(host);
-        let pat = self.origin_pattern.trim().to_ascii_lowercase();
+        let norm_host = normalize_host_cow(host);
+        let pat = to_ascii_lowercase_cow(self.origin_pattern.trim());
         if norm_host.is_empty() || pat.is_empty() {
             return false;
         }
         if let Some(suffix) = pat.strip_prefix("*.") {
-            norm_host == suffix || norm_host.ends_with(&format!(".{}", suffix))
+            host_is_or_subdomain(&norm_host, suffix)
         } else if pat.contains('*') || pat.contains('?') {
             wildcard_match(&pat, &norm_host)
         } else {
-            norm_host == pat || norm_host.ends_with(&format!(".{}", pat))
+            host_is_or_subdomain(&norm_host, &pat)
         }
     }
 }

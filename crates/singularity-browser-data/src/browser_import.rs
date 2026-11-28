@@ -59,23 +59,118 @@ struct BrowserSpec {
     exe_paths: Vec<PathBuf>,
 }
 
+fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for p in &parts {
+        if p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.starts_with('0') && p.len() > 1 {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u32::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals.push(v);
+    }
+    let addr = match vals.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+fn is_loopback_or_unspecified_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bare_with_zone = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare == "::1"
+        || bare == "::"
+    {
+        return true;
+    }
+    if let Some(v4) = parse_flexible_ipv4(bare) {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                let segs = v6.segments();
+                if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                    let mapped = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
+                    );
+                    return mapped.is_loopback() || mapped.is_unspecified();
+                }
+                false
+            }
+        };
+    }
+    false
+}
+
+fn extract_http_host_for_import(url: &str) -> Option<&str> {
+    let sep = url.find("://")?;
+    let after_scheme = &url[sep + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        host_port.find(']').map(|end| &host_port[..=end])
+    } else {
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        if host.is_empty() {
+            None
+        } else {
+            Some(host)
+        }
+    }
+}
+
 fn is_importable_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.len() < 10 || trimmed.len() > 2048 {
+        return false;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) || trimmed.chars().any(|c| c.is_control()) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return false;
     }
-    // Skip local loopback / blank / browser internal redirect pages
-    if lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-    {
+    let Some(host) = extract_http_host_for_import(trimmed) else {
         return false;
-    }
-    !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    };
+    !is_loopback_or_unspecified_host(host)
 }
 
 fn clean_title(raw: &str, url: &str) -> String {
@@ -98,12 +193,58 @@ fn clean_title(raw: &str, url: &str) -> String {
         .to_string()
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !is_symlink_or_reparse(&meta) && meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn is_real_file(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !is_symlink_or_reparse(&meta) && meta.is_file(),
+        Err(_) => false,
+    }
+}
+
 fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SESSION_FILE_BYTES {
+    use std::io::Read;
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&sym_meta)
+        || !sym_meta.is_file()
+        || sym_meta.len() == 0
+        || sym_meta.len() > MAX_SESSION_FILE_BYTES
+    {
         return None;
     }
-    std::fs::read(path).ok()
+    let file = std::fs::File::open(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() || file_meta.len() == 0 || file_meta.len() > MAX_SESSION_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_SESSION_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_SESSION_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn build_browser_catalog() -> Vec<BrowserSpec> {
@@ -395,21 +536,24 @@ fn build_browser_catalog() -> Vec<BrowserSpec> {
 }
 
 fn spec_is_installed(spec: &BrowserSpec) -> bool {
-    spec.data_dirs.iter().any(|d| d.is_dir()) || spec.exe_paths.iter().any(|p| p.is_file())
+    spec.data_dirs.iter().any(|d| is_real_dir(d)) || spec.exe_paths.iter().any(|p| p.is_file())
 }
 
 fn collect_chromium_profile_dirs(data_dir: &Path, include_root: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if !is_real_dir(data_dir) {
+        return dirs;
+    }
     if include_root
-        && (data_dir.join("Sessions").is_dir()
-            || data_dir.join("Bookmarks").is_file()
-            || data_dir.join("Current Session").is_file()
-            || data_dir.join("Last Session").is_file())
+        && (is_real_dir(&data_dir.join("Sessions"))
+            || is_real_file(&data_dir.join("Bookmarks"))
+            || is_real_file(&data_dir.join("Current Session"))
+            || is_real_file(&data_dir.join("Last Session")))
     {
         dirs.push(data_dir.to_path_buf());
     }
     let default_dir = data_dir.join("Default");
-    if default_dir.is_dir() {
+    if is_real_dir(&default_dir) {
         dirs.push(default_dir);
     }
     if let Ok(entries) = std::fs::read_dir(data_dir) {
@@ -417,7 +561,7 @@ fn collect_chromium_profile_dirs(data_dir: &Path, include_root: bool) -> Vec<Pat
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.is_dir()
+                is_real_dir(p)
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .map(|n| n.starts_with("Profile "))
@@ -812,10 +956,13 @@ pub fn parse_firefox_bookmarks_lz4(bytes: &[u8]) -> Vec<ImportedBookmark> {
 
 fn extract_chromium_profile(profile_dir: &Path) -> ExtractedBrowserData {
     let mut data = ExtractedBrowserData::default();
+    if !is_real_dir(profile_dir) {
+        return data;
+    }
 
     // 1. Modern Chromium `Sessions/Session_<timestamp>` (newest first; fallback to previous if empty)
     let sessions_dir = profile_dir.join("Sessions");
-    if sessions_dir.is_dir() {
+    if is_real_dir(&sessions_dir) {
         let mut session_files: Vec<(std::time::SystemTime, String, PathBuf)> =
             std::fs::read_dir(&sessions_dir)
                 .ok()
@@ -828,10 +975,12 @@ fn extract_chromium_profile(profile_dir: &Path) -> ExtractedBrowserData {
                         return None;
                     }
                     let path = e.path();
-                    let mtime = e
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
+                    let sym_meta = std::fs::symlink_metadata(&path).ok()?;
+                    if is_symlink_or_reparse(&sym_meta) || !sym_meta.is_file() {
+                        return None;
+                    }
+                    let mtime = sym_meta
+                        .modified()
                         .unwrap_or(std::time::UNIX_EPOCH);
                     Some((mtime, name, path))
                 })
@@ -873,15 +1022,24 @@ fn extract_chromium_profile(profile_dir: &Path) -> ExtractedBrowserData {
 
 fn extract_firefox_profile(profile_dir: &Path) -> ExtractedBrowserData {
     let mut data = ExtractedBrowserData::default();
+    if !is_real_dir(profile_dir) {
+        return data;
+    }
 
     // Priority: live `recovery.jsonlz4` -> `sessionstore.jsonlz4` -> `recovery.baklz4` -> `previous.jsonlz4` -> legacy `sessionstore.js`
-    let candidates = [
-        profile_dir.join("sessionstore-backups").join("recovery.jsonlz4"),
-        profile_dir.join("sessionstore.jsonlz4"),
-        profile_dir.join("sessionstore-backups").join("recovery.baklz4"),
-        profile_dir.join("sessionstore-backups").join("previous.jsonlz4"),
-        profile_dir.join("sessionstore.js"),
-    ];
+    let backups_dir = profile_dir.join("sessionstore-backups");
+    let backups_dir_safe = is_real_dir(&backups_dir);
+    let mut candidates = Vec::with_capacity(5);
+    if backups_dir_safe {
+        candidates.push(backups_dir.join("recovery.jsonlz4"));
+    }
+    candidates.push(profile_dir.join("sessionstore.jsonlz4"));
+    if backups_dir_safe {
+        candidates.push(backups_dir.join("recovery.baklz4"));
+        candidates.push(backups_dir.join("previous.jsonlz4"));
+    }
+    candidates.push(profile_dir.join("sessionstore.js"));
+
     for path in candidates {
         if let Some(bytes) = read_bounded_file(&path) {
             let parsed = parse_firefox_session(&bytes);
@@ -894,7 +1052,7 @@ fn extract_firefox_profile(profile_dir: &Path) -> ExtractedBrowserData {
 
     // Latest `bookmarkbackups/*.jsonlz4`
     let bm_dir = profile_dir.join("bookmarkbackups");
-    if bm_dir.is_dir() {
+    if is_real_dir(&bm_dir) {
         let mut backups: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&bm_dir)
             .ok()
             .into_iter()
@@ -906,10 +1064,12 @@ fn extract_firefox_profile(profile_dir: &Path) -> ExtractedBrowserData {
                 if ext != "jsonlz4" && ext != "json" {
                     return None;
                 }
-                let mtime = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
+                let sym_meta = std::fs::symlink_metadata(&path).ok()?;
+                if is_symlink_or_reparse(&sym_meta) || !sym_meta.is_file() {
+                    return None;
+                }
+                let mtime = sym_meta
+                    .modified()
                     .unwrap_or(std::time::UNIX_EPOCH);
                 Some((mtime, path))
             })
@@ -931,7 +1091,7 @@ fn extract_spec_data(spec: &BrowserSpec) -> ExtractedBrowserData {
     let mut seen_bm_urls: HashSet<String> = HashSet::new();
 
     for data_dir in &spec.data_dirs {
-        if !data_dir.is_dir() {
+        if !is_real_dir(data_dir) {
             continue;
         }
         let profile_dirs: Vec<PathBuf> = match spec.engine {
@@ -943,7 +1103,7 @@ fn extract_spec_data(spec: &BrowserSpec) -> ExtractedBrowserData {
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| is_real_dir(p))
                 .collect(),
         };
 
@@ -1185,8 +1345,9 @@ fn strip_html_tags(raw: &str) -> String {
 /// Brave, Opera, Vivaldi, Firefox, Safari, Arc, etc., safely in pure Rust in strictly linear `O(N)` time.
 pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
     const MAX_ANCHOR_INNER_BYTES: usize = 4096;
-    let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let est = (html.len() / 128).clamp(16, MAX_BOOKMARKS_PER_BROWSER);
+    let mut out = Vec::with_capacity(est);
+    let mut seen: HashSet<String> = HashSet::with_capacity(est);
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1251,14 +1412,21 @@ pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
                 k += 1;
             }
             if let Some(href) = extract_href_from_anchor_attrs(attrs) {
-                let url = href.trim().to_string();
-                if is_importable_http_url(&url) && seen.insert(url.clone()) {
-                    let mut bounded_end = content_end.min(content_start.saturating_add(MAX_ANCHOR_INNER_BYTES));
+                let url_trimmed = href.trim();
+                if is_importable_http_url(url_trimmed) && !seen.contains(url_trimmed) {
+                    let url = url_trimmed.to_string();
+                    seen.insert(url.clone());
+                    let mut bounded_end =
+                        content_end.min(content_start.saturating_add(MAX_ANCHOR_INNER_BYTES));
                     while bounded_end > content_start && !html.is_char_boundary(bounded_end) {
                         bounded_end -= 1;
                     }
                     let raw_inner = &html[content_start..bounded_end];
-                    let stripped = strip_html_tags(raw_inner);
+                    let stripped: std::borrow::Cow<'_, str> = if raw_inner.contains('<') {
+                        std::borrow::Cow::Owned(strip_html_tags(raw_inner))
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_inner)
+                    };
                     let decoded_title = decode_html_entities(&stripped);
                     let title = clean_title(&decoded_title, &url);
                     out.push(ImportedBookmark { title, url });
@@ -1296,8 +1464,10 @@ fn collect_generic_json_bookmarks(
                 .or_else(|| map.get("uri").and_then(|v| v.as_str()))
                 .or_else(|| map.get("href").and_then(|v| v.as_str()));
             if let Some(u) = url_opt {
-                let url = u.trim().to_string();
-                if is_importable_http_url(&url) && seen.insert(url.clone()) {
+                let url_trimmed = u.trim();
+                if is_importable_http_url(url_trimmed) && !seen.contains(url_trimmed) {
+                    let url = url_trimmed.to_string();
+                    seen.insert(url.clone());
                     let raw_title = map
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -1329,16 +1499,16 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let lower_name = filename.to_ascii_lowercase();
-    let looks_json = trimmed.starts_with('{')
-        || trimmed.starts_with('[')
-        || lower_name.ends_with(".json");
+    let has_json_ext = filename.len() >= 5
+        && filename.is_char_boundary(filename.len() - 5)
+        && filename[filename.len() - 5..].eq_ignore_ascii_case(".json");
+    let looks_json = trimmed.starts_with('{') || trimmed.starts_with('[') || has_json_ext;
 
     if looks_json {
         // 1. Chromium native `Bookmarks` JSON structure first
         let mut from_chromium = parse_chromium_bookmarks(trimmed.as_bytes());
         if !from_chromium.is_empty() {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(from_chromium.len());
             from_chromium.retain(|b| seen.insert(b.url.clone()));
             from_chromium.truncate(MAX_BOOKMARKS_PER_BROWSER);
             return from_chromium;
@@ -1357,8 +1527,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
     parse_netscape_bookmarks_html(trimmed)
 }
 
-fn escape_html_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn escape_html_text_into(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -1369,13 +1538,13 @@ fn escape_html_text(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
 /// Formats Singularity bookmarks as a standards-compliant Netscape Bookmarks HTML file
 /// directly importable by Chrome, Edge, Firefox, Brave, Opera, Safari, and Singularity.
 pub fn format_netscape_bookmarks_html(bookmarks: &[(String, String)]) -> String {
-    let mut out = String::from(
+    let mut out = String::with_capacity(bookmarks.len() * 112 + 320);
+    out.push_str(
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
          <!-- This is an automatically generated file exported by Singularity Browser. -->\n\
          <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
@@ -1390,9 +1559,9 @@ pub fn format_netscape_bookmarks_html(bookmarks: &[(String, String)]) -> String 
             continue;
         }
         out.push_str("    <DT><A HREF=\"");
-        out.push_str(&escape_html_text(url.trim()));
+        escape_html_text_into(&mut out, url.trim());
         out.push_str("\">");
-        out.push_str(&escape_html_text(title.trim()));
+        escape_html_text_into(&mut out, title.trim());
         out.push_str("</A>\n");
     }
     out.push_str("  </DL><p>\n</DL><p>\n");
@@ -1633,5 +1802,61 @@ mod tests {
         assert_eq!(parsed2.len(), 1);
         assert_eq!(parsed2[0].url, "https://rust-lang.org/");
         assert_eq!(parsed2[0].title, "Rust");
+    }
+
+    #[test]
+    fn test_importable_url_blocks_all_loopback_and_unspecified_variants() {
+        assert!(is_importable_http_url("https://example.org/docs"));
+        assert!(is_importable_http_url("http://rust-lang.org/learn"));
+
+        for blocked in [
+            "http://127.0.0.1:8080/",
+            "https://127.0.0.1/",
+            "http://127.0.0.2/admin",
+            "http://127.1:9000/",
+            "http://0177.0.0.1/",
+            "http://0x7f.0.0.1/",
+            "http://2130706433/",
+            "http://0.0.0.0:8080/",
+            "http://[::1]:8080/",
+            "https://[::1]/",
+            "http://[::1%25lo]:8080/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost:3000/",
+            "https://sub.localhost/api",
+            "http://user:pass@127.0.0.1:8080/",
+            "https://user@localhost/secret",
+        ] {
+            assert!(
+                !is_importable_http_url(blocked),
+                "expected loopback/unspecified URL to be blocked: {}",
+                blocked
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_bounded_file_rejects_empty_and_missing_and_reads_valid() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_bi_bounded_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_file = dir.join("empty.bin");
+        std::fs::write(&empty_file, b"").unwrap();
+        assert!(read_bounded_file(&empty_file).is_none());
+
+        let ok_file = dir.join("ok.bin");
+        std::fs::write(&ok_file, b"hello-singularity").unwrap();
+        assert_eq!(
+            read_bounded_file(&ok_file).as_deref(),
+            Some(&b"hello-singularity"[..])
+        );
+        assert!(read_bounded_file(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

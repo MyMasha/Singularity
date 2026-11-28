@@ -4,7 +4,8 @@
 //! constant-time `X-Singularity-Token`, `Host`, `Origin`, and `Sec-Fetch-Site` guards.
 
 use crate::bookmarks_store::{
-    BookmarkNodeKind, BookmarkNodeUpdate, NewBookmarkNode, ROOT_BOOKMARK_BAR,
+    parse_netscape_html_tree_with_stats, BookmarkNodeKind, BookmarkNodeUpdate, BookmarkTreeNode,
+    ROOT_BOOKMARK_BAR,
 };
 use crate::crash_guard::{delete_crash_report, list_crash_reports, purge_all_crash_reports};
 use crate::drm_webview::inspect_widevine_status;
@@ -62,7 +63,7 @@ use singularity_vault::{
 };
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
@@ -160,90 +161,175 @@ fn extract_display_host(raw_url: &str) -> String {
     lower.strip_prefix("www.").unwrap_or(&lower).to_string()
 }
 
+#[derive(serde::Serialize)]
+struct RecentLinkDto {
+    title: String,
+    url: String,
+    host: String,
+    visit_count: u32,
+    is_bookmark: bool,
+    favicon: Option<String>,
+}
+
 fn build_omnibox_response_and_recent_links(
     shell: &SingularityBrowserShell,
     q: &str,
     max_results: usize,
     exclude_tabs: bool,
-) -> (crate::omnibox::OmniboxResponse, Vec<serde_json::Value>) {
-    let effective_q = crate::omnibox::parse_scope_prefix(q)
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| q.trim().to_string());
+    include_recent_links: bool,
+) -> (crate::omnibox::OmniboxResponse, Vec<RecentLinkDto>) {
+    let trimmed_q = q.trim();
+    let parsed_scope = crate::omnibox::parse_scope_prefix(q);
+    let active_scope = parsed_scope.as_ref().map(|(s, _)| *s);
+    let effective_q_cow: std::borrow::Cow<'_, str> = match parsed_scope {
+        Some((_, rest)) => std::borrow::Cow::Owned(rest),
+        None => std::borrow::Cow::Borrowed(trimmed_q),
+    };
+    let effective_q = effective_q_cow.as_ref();
 
-    let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs {
+    let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs
+        || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Tabs)
+    {
         Vec::new()
     } else {
-        shell
-            .roaming
-            .profile
-            .saved_tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, t)| OmniboxOpenTab {
+        let saved = &shell.roaming.profile.saved_tabs;
+        let mut out = Vec::with_capacity(saved.len());
+        for (idx, t) in saved.iter().enumerate() {
+            out.push(OmniboxOpenTab {
                 tab_id: (idx + 1).to_string(),
                 title: t.title.clone(),
                 url: t.url.clone(),
                 favicon_url: t.favicon_url.clone(),
-            })
-            .collect()
+            });
+        }
+        out
     };
 
-    let mut seen_hist_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut history: Vec<OmniboxHistoryCandidate> = shell
-        .history_store
-        .query(&HistoryQueryParams {
-            query: effective_q.clone(),
-            limit: 128,
-            deduplicate_urls: true,
-            ..Default::default()
-        })
-        .items
-        .into_iter()
-        .map(|h| {
-            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
-            if !canon.is_empty() {
-                seen_hist_canon.insert(canon);
+    let mut visit_count_by_canon: HashMap<String, u32> = if include_recent_links {
+        HashMap::with_capacity(64)
+    } else {
+        HashMap::new()
+    };
+
+    let history: Vec<OmniboxHistoryCandidate> = if active_scope
+        .is_some_and(|s| s != crate::omnibox::OmniboxScope::History)
+    {
+        Vec::new()
+    } else {
+        let raw_items = shell
+            .history_store
+            .query(&HistoryQueryParams {
+                query: effective_q.to_string(),
+                limit: 128,
+                deduplicate_urls: true,
+                ..Default::default()
+            })
+            .items;
+        let will_merge_profile_hist = raw_items.is_empty() || effective_q.is_empty();
+        let mut seen_hist_canon: std::collections::HashSet<String> = if will_merge_profile_hist {
+            std::collections::HashSet::with_capacity(raw_items.len())
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut history = Vec::with_capacity(
+            raw_items.len()
+                + if will_merge_profile_hist {
+                    shell.roaming.profile.history.len()
+                } else {
+                    0
+                },
+        );
+        for h in raw_items {
+            if will_merge_profile_hist || include_recent_links {
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+                if !canon.is_empty() {
+                    if will_merge_profile_hist && include_recent_links {
+                        visit_count_by_canon
+                            .entry(canon.clone())
+                            .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                            .or_insert(h.visit_count);
+                        seen_hist_canon.insert(canon);
+                    } else if include_recent_links {
+                        visit_count_by_canon
+                            .entry(canon)
+                            .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                            .or_insert(h.visit_count);
+                    } else if will_merge_profile_hist {
+                        seen_hist_canon.insert(canon);
+                    }
+                }
             }
-            OmniboxHistoryCandidate {
+            history.push(OmniboxHistoryCandidate {
                 url: h.url,
                 title: h.title,
                 visit_count: h.visit_count,
                 typed_count: h.typed_count,
                 last_visit_unix: h.visit_time_unix,
                 favicon_url: h.favicon_url,
-            }
-        })
-        .collect();
-
-    if history.is_empty() || effective_q.is_empty() {
-        for h in &shell.roaming.profile.history {
-            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
-            if canon.is_empty() || !seen_hist_canon.insert(canon) {
-                continue;
-            }
-            history.push(OmniboxHistoryCandidate {
-                url: h.url.clone(),
-                title: h.title.clone(),
-                visit_count: 1,
-                typed_count: 0,
-                last_visit_unix: h.visited_unix,
-                favicon_url: None,
             });
         }
-    }
 
-    let mut seen_bm_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut bookmarks: Vec<OmniboxBookmarkCandidate> = shell
-        .bookmarks_store
-        .search("")
-        .into_iter()
-        .filter_map(|b| {
-            b.url.as_ref().map(|u| {
-                let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
-                if !canon.is_empty() {
-                    seen_bm_canon.insert(canon);
+        if will_merge_profile_hist {
+            for h in &shell.roaming.profile.history {
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+                if canon.is_empty() || !seen_hist_canon.insert(canon.clone()) {
+                    continue;
                 }
-                OmniboxBookmarkCandidate {
+                if include_recent_links {
+                    visit_count_by_canon
+                        .entry(canon)
+                        .and_modify(|v| *v = v.saturating_add(1))
+                        .or_insert(1);
+                }
+                history.push(OmniboxHistoryCandidate {
+                    url: h.url.clone(),
+                    title: h.title.clone(),
+                    visit_count: 1,
+                    typed_count: 0,
+                    last_visit_unix: h.visited_unix,
+                    favicon_url: None,
+                });
+            }
+        }
+        history
+    };
+
+    let bookmarks: Vec<OmniboxBookmarkCandidate> = if active_scope
+        .is_some_and(|s| s != crate::omnibox::OmniboxScope::Bookmarks)
+    {
+        Vec::new()
+    } else {
+        let store_nodes = shell.bookmarks_store.search("");
+        let has_profile_bms = !shell.roaming.profile.bookmarks.is_empty();
+        let mut seen_bm_canon: std::collections::HashSet<String> = if has_profile_bms {
+            std::collections::HashSet::with_capacity(store_nodes.len())
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut bookmarks =
+            Vec::with_capacity(store_nodes.len() + shell.roaming.profile.bookmarks.len());
+        for b in store_nodes {
+            if let Some(u) = b.url.as_ref() {
+                if has_profile_bms || include_recent_links {
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
+                    if !canon.is_empty() {
+                        if has_profile_bms && include_recent_links {
+                            visit_count_by_canon
+                                .entry(canon.clone())
+                                .and_modify(|v| *v = (*v).max(b.visit_count))
+                                .or_insert(b.visit_count);
+                            seen_bm_canon.insert(canon);
+                        } else if include_recent_links {
+                            visit_count_by_canon
+                                .entry(canon)
+                                .and_modify(|v| *v = (*v).max(b.visit_count))
+                                .or_insert(b.visit_count);
+                        } else if has_profile_bms {
+                            seen_bm_canon.insert(canon);
+                        }
+                    }
+                }
+                bookmarks.push(OmniboxBookmarkCandidate {
                     id: b.id.clone(),
                     url: u.clone(),
                     title: b.title.clone(),
@@ -251,66 +337,58 @@ fn build_omnibox_response_and_recent_links(
                     tags: b.tags.clone(),
                     visit_count: b.visit_count,
                     last_visited_unix: b.last_visited_unix,
-                }
-            })
-        })
-        .collect();
-
-    // Merge any residual roaming profile bookmarks missing from bookmarks_store
-    for b in &shell.roaming.profile.bookmarks {
-        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
-        if canon.is_empty() || !seen_bm_canon.insert(canon) {
-            continue;
+                });
+            }
         }
-        bookmarks.push(OmniboxBookmarkCandidate {
-            id: b.id.clone(),
-            url: b.url.clone(),
-            title: b.title.clone(),
-            nickname: None,
-            tags: Vec::new(),
-            visit_count: 0,
-            last_visited_unix: None,
-        });
-    }
 
-    let mut visit_count_by_canon: HashMap<String, u32> = HashMap::new();
-    for h in &history {
-        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
-        if !canon.is_empty() {
-            visit_count_by_canon
-                .entry(canon)
-                .and_modify(|v| *v = v.saturating_add(h.visit_count))
-                .or_insert(h.visit_count);
+        // Merge any residual roaming profile bookmarks missing from bookmarks_store
+        for b in &shell.roaming.profile.bookmarks {
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
+            if canon.is_empty() || !seen_bm_canon.insert(canon.clone()) {
+                continue;
+            }
+            if include_recent_links {
+                visit_count_by_canon.entry(canon).or_insert(0);
+            }
+            bookmarks.push(OmniboxBookmarkCandidate {
+                id: b.id.clone(),
+                url: b.url.clone(),
+                title: b.title.clone(),
+                nickname: None,
+                tags: Vec::new(),
+                visit_count: 0,
+                last_visited_unix: None,
+            });
         }
-    }
-    for b in &bookmarks {
-        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
-        if !canon.is_empty() {
-            visit_count_by_canon
-                .entry(canon)
-                .and_modify(|v| *v = (*v).max(b.visit_count))
-                .or_insert(b.visit_count);
-        }
-    }
-
-    let settings: Vec<OmniboxSettingCandidate> = if q.trim().is_empty() {
-        Vec::new()
-    } else {
-        shell
-            .core
-            .settings
-            .query_virtualized(None, &effective_q, 0, 400, 50)
-            .visible_slice
-            .into_iter()
-            .take(8)
-            .map(|s| OmniboxSettingCandidate {
-                key: s.key.clone(),
-                label: s.description.clone(),
-                category: s.category.display_name().to_string(),
-            })
-            .collect()
+        bookmarks
     };
-    let extensions: Vec<OmniboxExtensionCandidate> = if q.trim().is_empty() {
+
+    // Only scan the 2,500+ settings registry when the user explicitly targets Settings (`@settings` / `>`).
+    let settings: Vec<OmniboxSettingCandidate> =
+        if active_scope == Some(crate::omnibox::OmniboxScope::Settings)
+            || trimmed_q.starts_with('>')
+        {
+            let settings_q = effective_q.strip_prefix('>').unwrap_or(effective_q).trim();
+            shell
+                .core
+                .settings
+                .query_virtualized(None, settings_q, 0, 400, 50)
+                .visible_slice
+                .into_iter()
+                .take(8)
+                .map(|s| OmniboxSettingCandidate {
+                    key: s.key.clone(),
+                    label: s.description.clone(),
+                    category: s.category.display_name().to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    let extensions: Vec<OmniboxExtensionCandidate> = if trimmed_q.is_empty()
+        || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Extensions)
+    {
         Vec::new()
     } else {
         crate::extensions::list_extensions_cached(
@@ -340,47 +418,49 @@ fn build_omnibox_response_and_recent_links(
     };
     let result = shell.omnibox.query(q, &ctx);
 
-    let recent_links: Vec<serde_json::Value> = result
-        .items
-        .iter()
-        .filter(|it| {
-            matches!(
+    let recent_links: Vec<RecentLinkDto> = if include_recent_links {
+        let mut links = Vec::with_capacity(result.items.len());
+        for it in &result.items {
+            if !matches!(
                 it.kind,
                 crate::omnibox::OmniboxItemKind::Bookmark
                     | crate::omnibox::OmniboxItemKind::History
                     | crate::omnibox::OmniboxItemKind::SwitchToTab
-            )
-        })
-        .filter_map(|it| {
-            let url = it.url.as_deref()?;
+            ) {
+                continue;
+            }
+            let Some(url) = it.url.as_deref() else {
+                continue;
+            };
             let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
             let visits = visit_count_by_canon.get(&canon).copied().unwrap_or(0);
-            Some(serde_json::json!({
-                "title": it.title,
-                "url": url,
-                "host": extract_display_host(url),
-                "visit_count": visits,
-                "is_bookmark": it.is_bookmark,
-                "favicon": it.favicon_url,
-            }))
-        })
-        .collect();
+            links.push(RecentLinkDto {
+                title: it.title.clone(),
+                url: url.to_string(),
+                host: extract_display_host(url),
+                visit_count: visits,
+                is_bookmark: it.is_bookmark,
+                favicon: it.favicon_url.clone(),
+            });
+        }
+        links
+    } else {
+        Vec::new()
+    };
 
     (result, recent_links)
 }
 
-/// Builds a live [`InternalPageContext`] snapshot from `shell` for `browser://*` OLED HTML pages.
-pub(crate) fn build_internal_page_context(
+fn build_internal_page_context_in_memory(
     shell: &SingularityBrowserShell,
     api_token: &str,
-) -> InternalPageContext {
+) -> (InternalPageContext, PathBuf, PathBuf) {
     let mut ctx = InternalPageContext::default();
+    let roaming_root = shell.roaming.root_dir().to_path_buf();
+    let cef_profile_dir = shell.roaming.chromium_profile_dir();
     ctx.language = shell.roaming.profile.language.clone();
     ctx.api_token = api_token.to_string();
-    ctx.profile_path = shell.roaming.root_dir().to_string_lossy().to_string();
-    ctx.executable_path = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "singularity".to_string());
+    ctx.profile_path = roaming_root.to_string_lossy().to_string();
 
     ctx.flags = shell
         .flags
@@ -425,34 +505,9 @@ pub(crate) fn build_internal_page_context(
         })
         .collect();
 
-    ctx.crashes = list_crash_reports(shell.roaming.root_dir())
-        .into_iter()
-        .map(|c| CrashReportEntry {
-            id: c.id,
-            timestamp: c.timestamp_unix.to_string(),
-            process_kind: c.kind,
-            reason: c.summary,
-            recovered_tabs: 0,
-        })
-        .collect();
-
-    let cef_profile_dir = shell.roaming.chromium_profile_dir();
-    let wv = inspect_widevine_status(&cef_profile_dir);
-    ctx.components.push(ComponentEntry {
-        id: "widevine-cdm".to_string(),
-        name: "Widevine Content Decryption Module".to_string(),
-        version: wv
-            .detected_version
-            .unwrap_or_else(|| "bundled/pending".to_string()),
-        status: if wv.cef_widevine_ready {
-            "Ready".to_string()
-        } else {
-            "Not seeded".to_string()
-        },
-        signature_verified: wv.cef_widevine_ready,
-    });
-
-    for entry in shell.policy.list_policies() {
+    let policies = shell.policy.list_policies();
+    ctx.policies.reserve(policies.len());
+    for entry in policies {
         ctx.policies.push(PolicyEntry {
             key: entry.key.clone(),
             value: format!("{:?}", entry.value),
@@ -510,6 +565,54 @@ pub(crate) fn build_internal_page_context(
         })
         .collect();
 
+    (ctx, roaming_root, cef_profile_dir)
+}
+
+fn populate_internal_page_disk_fields(
+    ctx: &mut InternalPageContext,
+    roaming_root: &Path,
+    cef_profile_dir: &Path,
+) {
+    ctx.executable_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "singularity".to_string());
+
+    ctx.crashes = list_crash_reports(roaming_root)
+        .into_iter()
+        .map(|c| CrashReportEntry {
+            id: c.id,
+            timestamp: c.timestamp_unix.to_string(),
+            process_kind: c.kind,
+            reason: c.summary,
+            recovered_tabs: 0,
+        })
+        .collect();
+
+    let wv = inspect_widevine_status(cef_profile_dir);
+    ctx.components.push(ComponentEntry {
+        id: "widevine-cdm".to_string(),
+        name: "Widevine Content Decryption Module".to_string(),
+        version: wv
+            .detected_version
+            .unwrap_or_else(|| "bundled/pending".to_string()),
+        status: if wv.cef_widevine_ready {
+            "Ready".to_string()
+        } else {
+            "Not seeded".to_string()
+        },
+        signature_verified: wv.cef_widevine_ready,
+    });
+}
+
+/// Builds a live [`InternalPageContext`] snapshot from `shell` for `browser://*` OLED HTML pages.
+#[allow(dead_code)]
+pub(crate) fn build_internal_page_context(
+    shell: &SingularityBrowserShell,
+    api_token: &str,
+) -> InternalPageContext {
+    let (mut ctx, roaming_root, cef_profile_dir) =
+        build_internal_page_context_in_memory(shell, api_token);
+    populate_internal_page_disk_fields(&mut ctx, &roaming_root, &cef_profile_dir);
     ctx
 }
 
@@ -519,10 +622,11 @@ pub(crate) fn handle_browser_internal_page(
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     api_token: &str,
 ) -> HttpResponse {
-    let ctx = {
+    let (mut ctx, roaming_root, cef_profile_dir) = {
         let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        build_internal_page_context(&shell, api_token)
+        build_internal_page_context_in_memory(&shell, api_token)
     };
+    populate_internal_page_disk_fields(&mut ctx, &roaming_root, &cef_profile_dir);
     let normalized_slug = slug.trim().trim_start_matches('/').to_ascii_lowercase();
     let target = if normalized_slug.is_empty() {
         "urls"
@@ -559,6 +663,191 @@ fn enforce_v3_vault_auto_lock(shell: &mut SingularityBrowserShell, cfg: Option<&
     }
 }
 
+fn filter_safe_bookmark_tree_nodes(
+    nodes: Vec<BookmarkTreeNode>,
+    valid_urls: &mut usize,
+    rejected_urls: &mut usize,
+) -> Vec<BookmarkTreeNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        match node.kind {
+            BookmarkNodeKind::Url => {
+                let Some(raw_url) = node.url.as_deref().map(str::trim) else {
+                    *rejected_urls += 1;
+                    continue;
+                };
+                if crate::server::parse_http_url_authority(raw_url).is_err() {
+                    *rejected_urls += 1;
+                    continue;
+                }
+                *valid_urls += 1;
+                node.url = Some(raw_url.to_string());
+                node.children.clear();
+                out.push(node);
+            }
+            BookmarkNodeKind::Folder => {
+                node.url = None;
+                node.children =
+                    filter_safe_bookmark_tree_nodes(node.children, valid_urls, rejected_urls);
+                out.push(node);
+            }
+            BookmarkNodeKind::Separator => {
+                node.url = None;
+                node.children.clear();
+                out.push(node);
+            }
+        }
+    }
+    out
+}
+
+/// Persists the unlocked vault to disk while executing Argon2id sealing outside `shell_mutex`
+/// whenever a V1 envelope is sealed, and preserving V2 DEK-slot envelopes (e.g. recovery key)
+/// without re-running Argon2id. Caller must hold `vault_op_lock` (if `cfg` is present) and must
+/// NOT hold `shell_mutex`.
+fn persist_unlocked_vault_off_lock(
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
+    now_unix: u64,
+) -> Result<(), String> {
+    let cached_master = cfg.and_then(|c| c.cached_vault_master());
+    enum SealPlan {
+        AlreadySealedV2(String),
+        SealV1OffLock {
+            payload: singularity_vault::VaultPlaintextPayload,
+            master: Zeroizing<Vec<u8>>,
+            kdf_cfg: singularity_vault::Argon2idConfig,
+        },
+    }
+
+    let plan = {
+        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if shell.vault.is_locked() {
+            return Err("Vault is locked.".to_string());
+        }
+        let master = cached_master
+            .or_else(|| {
+                shell
+                    .verified_vault_master_bytes()
+                    .map(|b| Zeroizing::new(b.to_vec()))
+            })
+            .ok_or_else(|| {
+                "Vault is locked or master key is absent from the session".to_string()
+            })?;
+        if !shell.vault.dek_slots().is_empty() {
+            let has_active_master_slot = shell.vault.dek_slots().iter().any(|s| {
+                matches!(s.kind, singularity_vault::DekSlotKind::MasterPassword { .. })
+                    && !s.is_destroyed()
+            });
+            let sealed = if has_active_master_slot {
+                // Fast path: DEK is already wrapped by an active MasterPassword slot — seal with
+                // in-memory XChaCha20-Poly1305 directly without re-running Argon2id under lock.
+                shell
+                    .vault
+                    .seal_v2_envelope(now_unix)
+                    .and_then(|env| env.to_json_pretty())
+                    .map_err(|e| e.to_string())?
+            } else {
+                shell
+                    .vault
+                    .export_encrypted_vault_v2(master.as_slice(), now_unix)
+                    .map_err(|e| e.to_string())?
+            };
+            SealPlan::AlreadySealedV2(sealed)
+        } else {
+            let creds = shell
+                .vault
+                .credentials()
+                .map(|c| c.to_vec())
+                .unwrap_or_default();
+            let passkeys = shell
+                .vault
+                .passkeys()
+                .map(|p| p.to_vec())
+                .unwrap_or_default();
+            let kdf_cfg = crate::server::extract_vault_kdf_config(&shell);
+            SealPlan::SealV1OffLock {
+                payload: singularity_vault::VaultPlaintextPayload {
+                    credentials: creds,
+                    passkeys,
+                },
+                master,
+                kdf_cfg,
+            }
+        }
+    };
+
+    let sealed = match plan {
+        SealPlan::AlreadySealedV2(s) => s,
+        SealPlan::SealV1OffLock {
+            payload,
+            master,
+            kdf_cfg,
+        } => singularity_vault::EncryptedSingularityVaultEnvelope::seal(
+            &payload,
+            master.as_slice(),
+            kdf_cfg,
+        )
+        .map_err(|e| e.to_string())?,
+    };
+
+    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if shell.vault.is_locked() {
+        return Err("Vault was locked before save completed.".to_string());
+    }
+    shell
+        .roaming
+        .write_vault_envelope_to_disk(&sealed)
+        .map(|()| shell.touch_vault_activity())
+}
+
+fn resolve_stage_review_allowed_roots_for(roaming_root: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        crate::server::resolve_downloads_dir(),
+        roaming_root.join("downloads"),
+        crate::extensions::enabled_extensions_dir(roaming_root),
+        crate::extensions::disabled_extensions_dir(roaming_root),
+        roaming_root.join("extensions-staging"),
+    ];
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("Desktop"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg_desktop) = std::env::var("XDG_DESKTOP_DIR") {
+            let trimmed = xdg_desktop.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join("Desktop"));
+            }
+        }
+    }
+
+    let mut allowed = Vec::new();
+    for dir in candidates {
+        if let Ok(canon) = std::fs::canonicalize(&dir) {
+            if !canon
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("\\\\?\\UNC\\")
+                && !allowed.contains(&canon)
+            {
+                allowed.push(canon);
+            }
+        }
+    }
+    allowed
+}
+
 /// Dispatches all v3.0 API routes across all 10 domains (test-only 3-arg convenience wrapper).
 /// Production callers MUST use [`try_handle_v3_route_with_config`] with `Some(cfg)`.
 #[cfg(test)]
@@ -567,6 +856,13 @@ pub(crate) fn try_handle_v3_route(
     params: &HashMap<String, String>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> Option<HttpResponse> {
+    match req.path.as_str() {
+        "/api/bookmarks/add" => return Some(crate::server::handle_bookmarks_add(req, shell_mutex)),
+        "/api/bookmarks/delete" => {
+            return Some(crate::server::handle_bookmarks_delete(req, shell_mutex));
+        }
+        _ => {}
+    }
     try_handle_v3_route_with_config(req, params, shell_mutex, None)
 }
 
@@ -596,31 +892,49 @@ pub(crate) fn try_handle_v3_route_with_config(
             })).collect::<Vec<_>>()
         })),
         "/api/internal/version" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let (settings_count, flags_count, profile_dir) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.core.settings.len(),
+                    shell.flags.len(),
+                    shell.roaming.root_dir().to_string_lossy().into_owned(),
+                )
+            };
             ok_json(&serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
-                "settings_count": shell.core.settings.len(),
-                "flags_count": shell.flags.len(),
-                "profile_dir": shell.roaming.root_dir().to_string_lossy(),
+                "settings_count": settings_count,
+                "flags_count": flags_count,
+                "profile_dir": profile_dir,
                 "telemetry_enabled": false,
                 "engine": "Pure Rust + Chromium CEF 150.2.1",
             }))
         }
         "/api/internal/flags" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let q = params.get("q").map(String::as_str).unwrap_or("");
             let modified_only = params
                 .get("modified_only")
                 .is_some_and(|v| v == "1" || v == "true");
-            let flags = shell.flags.list_filtered(q, modified_only);
-            let (ef, df, sw) = shell.flags.compile_chromium_args();
+            let (flags_val, total, modified_count, pending_restart, ef, df, sw) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let flags = shell.flags.list_filtered(q, modified_only);
+                let (ef, df, sw) = shell.flags.compile_chromium_args();
+                (
+                    serde_json::to_value(&flags).unwrap_or(serde_json::Value::Array(Vec::new())),
+                    shell.flags.len(),
+                    shell.flags.modified_count(),
+                    shell.flags.has_pending_restart(),
+                    ef,
+                    df,
+                    sw,
+                )
+            };
             ok_json(&serde_json::json!({
-                "flags": flags,
-                "total": shell.flags.len(),
-                "modified_count": shell.flags.modified_count(),
-                "pending_restart": shell.flags.has_pending_restart(),
+                "flags": flags_val,
+                "total": total,
+                "modified_count": modified_count,
+                "pending_restart": pending_restart,
                 "compiled_args": { "enable_features": ef, "disable_features": df, "switches": sw }
             }))
         }
@@ -634,16 +948,25 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("option_index")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.flags.set_flag(id, idx) {
-                Ok(()) => {
-                    let _ = shell.save_flags();
-                    ok_json(&serde_json::json!({
-                        "ok": true,
-                        "pending_restart": shell.flags.has_pending_restart(),
-                        "modified_count": shell.flags.modified_count()
-                    }))
+            let res = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                match shell.flags.set_flag(id, idx) {
+                    Ok(()) => {
+                        let _ = shell.save_flags();
+                        Ok((
+                            shell.flags.has_pending_restart(),
+                            shell.flags.modified_count(),
+                        ))
+                    }
+                    Err(e) => Err(e),
                 }
+            };
+            match res {
+                Ok((pending_restart, modified_count)) => ok_json(&serde_json::json!({
+                    "ok": true,
+                    "pending_restart": pending_restart,
+                    "modified_count": modified_count
+                })),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
@@ -651,14 +974,20 @@ pub(crate) fn try_handle_v3_route_with_config(
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let count = shell.flags.reset_all();
-            let _ = shell.save_flags();
+            let count = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let count = shell.flags.reset_all();
+                let _ = shell.save_flags();
+                count
+            };
             ok_json(&serde_json::json!({ "ok": true, "reset_count": count }))
         }
         "/api/internal/crashes" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let list = list_crash_reports(shell.roaming.root_dir());
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            let list = list_crash_reports(&root);
             ok_json(&serde_json::json!({ "crashes": list }))
         }
         "/api/crashes/delete" => {
@@ -667,29 +996,33 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = delete_crash_report(shell.roaming.root_dir(), id);
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            let removed = delete_crash_report(&root, id);
             ok_json(&serde_json::json!({ "ok": removed }))
         }
         "/api/crashes/purge" => {
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = purge_all_crash_reports(shell.roaming.root_dir());
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            let removed = purge_all_crash_reports(&root);
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/internal/process-manager" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let mem = SystemMemorySnapshot::capture();
-            let (_, _, cache_bytes) = shell.core.asset_cache.stats();
-            let tasks: Vec<_> = shell
-                .core
-                .tab_manager
-                .tabs()
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
+            let (tasks, reclaimed_ram_bytes, cache_bytes) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, _, cache_bytes) = shell.core.asset_cache.stats();
+                let tabs = shell.core.tab_manager.tabs();
+                let mut tasks = Vec::with_capacity(tabs.len());
+                for t in tabs {
+                    tasks.push(serde_json::json!({
                         "tab_id": t.tab_id,
                         "title": t.title,
                         "url": t.url,
@@ -702,22 +1035,34 @@ pub(crate) fn try_handle_v3_route_with_config(
                         "state": format!("{:?}", t.lifecycle),
                         "pinned": t.pinned,
                         "audible": t.playing_audio,
-                    })
-                })
-                .collect();
+                    }));
+                }
+                (
+                    tasks,
+                    shell.core.tab_manager.total_reclaimed_ram_bytes(),
+                    cache_bytes,
+                )
+            };
             ok_json(&serde_json::json!({
                 "tasks": tasks,
                 "system_memory": mem,
-                "reclaimed_ram_bytes": shell.core.tab_manager.total_reclaimed_ram_bytes(),
+                "reclaimed_ram_bytes": reclaimed_ram_bytes,
                 "ram_cache_bytes": cache_bytes,
             }))
         }
         "/api/internal/net-internals" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let (dns_cache, preconnect_sessions, mullvad_dns_ip) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.core.dns_resolver.snapshot_cache_entries(),
+                    shell.core.preconnect_pool.snapshot_sessions(),
+                    shell.core.mullvad_vpn.effective_in_tunnel_dns_ipv4(),
+                )
+            };
             ok_json(&serde_json::json!({
-                "dns_cache": shell.core.dns_resolver.snapshot_cache_entries(),
-                "preconnect_sessions": shell.core.preconnect_pool.snapshot_sessions(),
-                "mullvad_dns_ip": shell.core.mullvad_vpn.effective_in_tunnel_dns_ipv4(),
+                "dns_cache": dns_cache,
+                "preconnect_sessions": preconnect_sessions,
+                "mullvad_dns_ip": mullvad_dns_ip,
             }))
         }
         "/api/internal/policy" => {
@@ -728,30 +1073,43 @@ pub(crate) fn try_handle_v3_route_with_config(
             }))
         }
         "/api/internal/histograms" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let items: Vec<_> = shell
-                .core
-                .histograms
-                .metric_names()
-                .into_iter()
-                .filter_map(|m| shell.core.histograms.summary(&m))
-                .collect();
+            let items: Vec<_> = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .core
+                    .histograms
+                    .metric_names()
+                    .into_iter()
+                    .filter_map(|m| shell.core.histograms.summary(&m))
+                    .collect()
+            };
             ok_json(&serde_json::json!({ "histograms": items }))
         }
         "/api/internal/components" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let cef_profile_dir = shell.roaming.chromium_profile_dir();
+            let (cef_profile_dir, filter_lists, threat_signatures, translate_pairs) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.chromium_profile_dir(),
+                    serde_json::to_value(shell.core.adblocker.subscriptions())
+                        .unwrap_or(serde_json::Value::Array(Vec::new())),
+                    shell.core.threat_guard.signature_count(),
+                    serde_json::to_value(shell.translate_engine.available_pairs())
+                        .unwrap_or(serde_json::Value::Array(Vec::new())),
+                )
+            };
             let wv = inspect_widevine_status(&cef_profile_dir);
             ok_json(&serde_json::json!({
                 "widevine": wv,
-                "filter_lists": shell.core.adblocker.subscriptions(),
-                "threat_signatures": shell.core.threat_guard.signature_count(),
-                "translate_pairs": shell.translate_engine.available_pairs(),
+                "filter_lists": filter_lists,
+                "threat_signatures": threat_signatures,
+                "translate_pairs": translate_pairs,
             }))
         }
         "/api/settings/diff" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let rows = shell.core.settings.diff_modified_settings();
+            let rows = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.core.settings.diff_modified_settings()
+            };
             ok_json(&serde_json::json!({ "modified": rows, "count": rows.len() }))
         }
         "/api/settings/reset_key" => {
@@ -841,20 +1199,28 @@ pub(crate) fn try_handle_v3_route_with_config(
                 || params
                     .get("mode")
                     .is_some_and(|v| v.eq_ignore_ascii_case("ntp"));
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let (result, recent_links) =
-                build_omnibox_response_and_recent_links(&shell, q, max_results, exclude_tabs);
-            if q.trim().is_empty() || exclude_tabs {
-                match serde_json::to_value(&result) {
-                    Ok(serde_json::Value::Object(mut map)) => {
-                        map.insert(
-                            "recent_links".to_string(),
-                            serde_json::Value::Array(recent_links),
-                        );
-                        ok_json(&serde_json::Value::Object(map))
-                    }
-                    _ => ok_json(&result),
+            let include_recent = q.trim().is_empty() || exclude_tabs;
+            let (result, recent_links) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                build_omnibox_response_and_recent_links(
+                    &shell,
+                    q,
+                    max_results,
+                    exclude_tabs,
+                    include_recent,
+                )
+            };
+            if include_recent {
+                #[derive(serde::Serialize)]
+                struct OmniboxSuggestWithRecent<'a> {
+                    #[serde(flatten)]
+                    result: &'a crate::omnibox::OmniboxResponse,
+                    recent_links: &'a [RecentLinkDto],
                 }
+                ok_json(&OmniboxSuggestWithRecent {
+                    result: &result,
+                    recent_links: &recent_links,
+                })
             } else {
                 ok_json(&result)
             }
@@ -865,14 +1231,21 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(8)
                 .clamp(1, 30);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let (result, recent_links) =
-                build_omnibox_response_and_recent_links(&shell, "", max_results, true);
-            ok_json(&serde_json::json!({
-                "ok": true,
-                "recent_links": recent_links,
-                "items": result.items,
-            }))
+            let (result, recent_links) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                build_omnibox_response_and_recent_links(&shell, "", max_results, true, true)
+            };
+            #[derive(serde::Serialize)]
+            struct NtpRecentResp<'a, I: serde::Serialize> {
+                ok: bool,
+                recent_links: &'a [RecentLinkDto],
+                items: &'a I,
+            }
+            ok_json(&NtpRecentResp {
+                ok: true,
+                recent_links: &recent_links,
+                items: &result.items,
+            })
         }
         "/api/omnibox/qr" => {
             let data = params.get("data").map(String::as_str).unwrap_or("");
@@ -934,7 +1307,6 @@ pub(crate) fn try_handle_v3_route_with_config(
             }
         }
         "/api/history/query" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let qp = HistoryQueryParams {
                 query: params.get("q").cloned().unwrap_or_default(),
                 offset: params.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -948,19 +1320,27 @@ pub(crate) fn try_handle_v3_route_with_config(
                 domain: params.get("domain").cloned(),
                 ..Default::default()
             };
-            let page = shell.history_store.query(&qp);
+            let page = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.history_store.query(&qp)
+            };
             ok_json(&page)
         }
         "/api/history/journeys" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let max = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
-            let journeys = shell.history_store.build_history_journeys(max);
+            let journeys = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.history_store.build_history_journeys(max)
+            };
             ok_json(&serde_json::json!({ "journeys": journeys }))
         }
         "/api/history/stats" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let days = params.get("days").and_then(|v| v.parse().ok()).unwrap_or(30);
-            ok_json(&shell.history_store.compute_visit_stats(days))
+            let stats = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.history_store.compute_visit_stats(days)
+            };
+            ok_json(&stats)
         }
         "/api/history/record" => {
             let body = match require_post(req) {
@@ -1075,76 +1455,25 @@ pub(crate) fn try_handle_v3_route_with_config(
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             ok_json(&serde_json::json!({ "items": shell.bookmarks_store.search(q) }))
         }
-        "/api/bookmarks/add" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let input = NewBookmarkNode {
-                parent_id: body
-                    .get("parent_id")
-                    .or_else(|| body.get("folder_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(ROOT_BOOKMARK_BAR)
-                    .to_string(),
-                position: body
-                    .get("position")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize),
-                kind: match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
-                    "folder" => BookmarkNodeKind::Folder,
-                    "separator" => BookmarkNodeKind::Separator,
-                    _ => BookmarkNodeKind::Url,
-                },
-                title: body
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                url: body.get("url").and_then(|v| v.as_str()).map(String::from),
-                nickname: body
-                    .get("nickname")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                description: body
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                tags: body
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                icon_only: body
-                    .get("icon_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                custom_icon: body
-                    .get("custom_icon")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.bookmarks_store.add_node(input, unix_now()) {
-                Ok(id) => {
-                    let _ = shell.save_bookmarks_store();
-                    ok_json(&serde_json::json!({ "ok": true, "id": id }))
-                }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
-            }
-        }
         "/api/bookmarks/update" => {
             let body = match require_post(req) {
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let update: BookmarkNodeUpdate =
-                serde_json::from_value(body.clone()).unwrap_or_default();
+            let Ok(mut update) = serde_json::from_value::<BookmarkNodeUpdate>(body.clone()) else {
+                return Some(err_json("400 Bad Request", "Invalid bookmark update payload"));
+            };
+            if let Some(Some(ref raw_url)) = update.url {
+                let trimmed_url = raw_url.trim();
+                if crate::server::parse_http_url_authority(trimmed_url).is_err() {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid bookmark URL: only http:// and https:// URLs are allowed",
+                    ));
+                }
+                update.url = Some(Some(trimmed_url.to_string()));
+            }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.bookmarks_store.update_node(id, update, unix_now()) {
                 Ok(()) => {
@@ -1170,21 +1499,6 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .bookmarks_store
                 .move_node(id, new_parent, pos, unix_now())
             {
-                Ok(()) => {
-                    let _ = shell.save_bookmarks_store();
-                    ok_json(&serde_json::json!({ "ok": true }))
-                }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
-            }
-        }
-        "/api/bookmarks/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.bookmarks_store.soft_delete(id, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_bookmarks_store();
                     ok_json(&serde_json::json!({ "ok": true }))
@@ -1274,14 +1588,40 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let (parsed_trees, parser_rejected) = match parse_netscape_html_tree_with_stats(html) {
+                Ok(res) => res,
+                Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+            };
+            let mut valid_urls = 0usize;
+            let mut rejected_urls = parser_rejected;
+            let filtered =
+                filter_safe_bookmark_tree_nodes(parsed_trees, &mut valid_urls, &mut rejected_urls);
+            if rejected_urls > 0 && valid_urls == 0 {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Disallowed bookmark URL scheme: only http:// and https:// URLs are allowed",
+                ));
+            }
+            let mut routed = Vec::new();
+            for node in filtered {
+                if node.is_bookmark_bar && node.kind == BookmarkNodeKind::Folder {
+                    routed.extend(node.children);
+                } else {
+                    routed.push(node);
+                }
+            }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell
                 .bookmarks_store
-                .import_netscape_html(html, ROOT_BOOKMARK_BAR, true, unix_now())
+                .import_tree_nodes(&routed, ROOT_BOOKMARK_BAR, unix_now())
             {
                 Ok(count) => {
                     let _ = shell.save_bookmarks_store();
-                    ok_json(&serde_json::json!({ "ok": true, "imported": count }))
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "imported": count,
+                        "rejected_urls": rejected_urls
+                    }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -1773,20 +2113,37 @@ pub(crate) fn try_handle_v3_route_with_config(
             let Ok(item) = serde_json::from_value::<VaultItem>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid VaultItem JSON"));
             };
+            let item_id = item.id.clone();
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.upsert_item(item, unix_now()) {
-                Ok(()) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&serde_json::json!({ "ok": true }))
+            let prev_item = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
+                match shell.vault.upsert_item(item, now) {
+                    Ok(()) => {
+                        shell.touch_vault_activity();
+                        prev
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = prev_item {
+                    let _ = shell.vault.upsert_item(old, now);
+                } else {
+                    let _ = shell.vault.delete_item_permanently(&item_id, now);
+                }
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist vault to disk: {}", e),
+                ));
             }
+            ok_json(&serde_json::json!({ "ok": true }))
         }
         "/api/vault/items/trash" => {
             let body = match require_post(req) {
@@ -1794,20 +2151,40 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.trash_item(id, unix_now()) {
-                Ok(ok) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&serde_json::json!({ "ok": ok }))
+            let (trashed, was_already_trashed) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                let already = shell
+                    .vault
+                    .get_item(id)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.is_trashed())
+                    .unwrap_or(true);
+                match shell.vault.trash_item(id, now) {
+                    Ok(ok) => {
+                        shell.touch_vault_activity();
+                        (ok, already)
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if trashed && !was_already_trashed {
+                if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shell.vault.restore_item(id, now);
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to persist vault to disk: {}", e),
+                    ));
+                }
             }
+            ok_json(&serde_json::json!({ "ok": trashed }))
         }
         "/api/vault/items/restore" => {
             let body = match require_post(req) {
@@ -1815,20 +2192,41 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.restore_item(id, unix_now()) {
-                Ok(ok) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&serde_json::json!({ "ok": ok }))
+            let (restored, prev_trashed_at) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                let prev_ts = shell
+                    .vault
+                    .get_item(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|i| i.trashed_at);
+                match shell.vault.restore_item(id, now) {
+                    Ok(ok) => {
+                        shell.touch_vault_activity();
+                        (ok, prev_ts)
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if restored && prev_trashed_at.is_some() {
+                if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                    if let Some(ts) = prev_trashed_at {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = shell.vault.trash_item(id, ts);
+                    }
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to persist vault to disk: {}", e),
+                    ));
+                }
             }
+            ok_json(&serde_json::json!({ "ok": restored }))
         }
         "/api/vault/folders" => {
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1851,20 +2249,41 @@ pub(crate) fn try_handle_v3_route_with_config(
             let Ok(folder) = serde_json::from_value::<VaultFolder>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid VaultFolder JSON"));
             };
+            let folder_id = folder.id.clone();
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.upsert_folder(folder, unix_now()) {
-                Ok(()) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&serde_json::json!({ "ok": true }))
+            let prev_folder = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                let prev = shell
+                    .vault
+                    .folders()
+                    .ok()
+                    .and_then(|fs| fs.iter().find(|f| f.id == folder_id).cloned());
+                match shell.vault.upsert_folder(folder, now) {
+                    Ok(()) => {
+                        shell.touch_vault_activity();
+                        prev
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = prev_folder {
+                    let _ = shell.vault.upsert_folder(old, now);
+                } else {
+                    let _ = shell.vault.remove_folder(&folder_id, now);
+                }
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist vault to disk: {}", e),
+                ));
             }
+            ok_json(&serde_json::json!({ "ok": true }))
         }
         "/api/vault/generate" => {
             let body = match require_post(req) {
@@ -2003,36 +2422,52 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("display_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(user_name);
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.enroll_passkey_v2(
-                rp_id,
-                rp_name,
-                user_name,
-                display_name,
-                PasskeyAlgorithm::Ed25519,
-                None,
-                unix_now(),
-            ) {
-                Ok(cred) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&serde_json::json!({ "ok": true, "passkey": cred }))
+            let cred = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                match shell.vault.enroll_passkey_v2(
+                    rp_id,
+                    rp_name,
+                    user_name,
+                    display_name,
+                    PasskeyAlgorithm::Ed25519,
+                    None,
+                    now,
+                ) {
+                    Ok(cred) => {
+                        shell.touch_vault_activity();
+                        cred
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = shell.vault.signal_unknown_credential(
+                    &cred.rp_id,
+                    &cred.credential_id_hex,
+                    now,
+                );
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist vault to disk: {}", e),
+                ));
             }
+            ok_json(&serde_json::json!({ "ok": true, "passkey": cred }))
         }
         "/api/vault/totp_live" => {
             let body = match require_post(req) {
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
             {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_v3_vault_auto_lock(&mut shell, cfg);
                 if !shell.vault.is_locked() {
@@ -2066,30 +2501,43 @@ pub(crate) fn try_handle_v3_route_with_config(
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
+            let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            match shell.vault.generate_and_bind_recovery_key(unix_now()) {
-                Ok(key_str) => {
-                    shell.touch_vault_activity();
-                    let key_zero = Zeroizing::new(key_str);
-                    #[derive(serde::Serialize)]
-                    struct RecoveryKeyResp<'a> {
-                        ok: bool,
-                        recovery_key: &'a str,
-                    }
-                    let json_bytes = serde_json::to_vec(&RecoveryKeyResp {
-                        ok: true,
-                        recovery_key: key_zero.as_str(),
-                    })
-                    .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-                    HttpResponse::new("200 OK", "application/json; charset=utf-8", json_bytes)
+            let has_cached_master = cfg.and_then(|c| c.cached_vault_master()).is_some();
+            let key_zero = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
+                if !has_cached_master && shell.verified_vault_master_bytes().is_none() {
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        "Vault master key is absent from the session",
+                    ));
+                }
+                match shell.vault.generate_and_bind_recovery_key(now) {
+                    Ok(key_str) => Zeroizing::new(key_str),
+                    Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                }
+            };
+            if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist recovery key to disk: {}", e),
+                ));
             }
+            #[derive(serde::Serialize)]
+            struct RecoveryKeyResp<'a> {
+                ok: bool,
+                recovery_key: &'a str,
+            }
+            let json_bytes = serde_json::to_vec(&RecoveryKeyResp {
+                ok: true,
+                recovery_key: key_zero.as_str(),
+            })
+            .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+            HttpResponse::new("200 OK", "application/json; charset=utf-8", json_bytes)
         }
         "/api/vault/import_preview" => {
             let body = match require_post(req) {
@@ -2136,23 +2584,72 @@ pub(crate) fn try_handle_v3_route_with_config(
             };
             let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            let preview = match shell.vault.preview_import(raw.as_str(), None, now) {
-                Ok(p) => p,
-                Err(e) => return Some(err_json("400 Bad Request", e)),
-            };
-            match shell.vault.apply_import(preview, strategy, now) {
-                Ok(res) => {
-                    shell.touch_vault_activity();
-                    let _ = shell.persist_unlocked_vault_to_disk();
-                    ok_json(&res)
+            let (res, prev_items, prev_folders) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-                Err(e) => err_json("400 Bad Request", e),
+                let prev_items = shell.vault.items().map(|s| s.to_vec()).unwrap_or_default();
+                let prev_folders = shell.vault.folders().map(|s| s.to_vec()).unwrap_or_default();
+                let preview = match shell.vault.preview_import(raw.as_str(), None, now) {
+                    Ok(p) => p,
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                };
+                match shell.vault.apply_import(preview, strategy, now) {
+                    Ok(res) => {
+                        shell.touch_vault_activity();
+                        (res, prev_items, prev_folders)
+                    }
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                }
+            };
+            if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_item_ids: std::collections::HashSet<String> =
+                    prev_items.iter().map(|i| i.id.clone()).collect();
+                let added_item_ids: Vec<String> = shell
+                    .vault
+                    .items()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|i| !prev_item_ids.contains(&i.id))
+                            .map(|i| i.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in added_item_ids {
+                    let _ = shell.vault.delete_item_permanently(&id, now);
+                }
+                for old_item in prev_items {
+                    let _ = shell.vault.upsert_item(old_item, now);
+                }
+                let prev_folder_ids: std::collections::HashSet<String> =
+                    prev_folders.iter().map(|f| f.id.clone()).collect();
+                let added_folder_ids: Vec<String> = shell
+                    .vault
+                    .folders()
+                    .map(|folders| {
+                        folders
+                            .iter()
+                            .filter(|f| !prev_folder_ids.contains(&f.id))
+                            .map(|f| f.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in added_folder_ids {
+                    let _ = shell.vault.remove_folder(&id, now);
+                }
+                for old_folder in prev_folders {
+                    let _ = shell.vault.upsert_folder(old_folder, now);
+                }
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist vault to disk: {}", e),
+                ));
             }
+            ok_json(&res)
         }
         "/api/vault/export_format" => {
             let body = match require_post(req) {
@@ -2164,21 +2661,24 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .and_then(|v| v.as_str())
                 .or_else(|| params.get("format").map(String::as_str))
                 .unwrap_or("json");
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            shell.touch_vault_activity();
-            let res = match fmt {
-                "csv" => shell.vault.export_csv().map(Zeroizing::new),
-                "cxf" => shell
-                    .vault
-                    .export_cxf("local@singularity.browser", unix_now())
-                    .and_then(|doc| serialize_cxf_json(&doc).map_err(|e| e.to_string()))
-                    .map(Zeroizing::new),
-                _ => shell.vault.export_plain_json().map(Zeroizing::new),
+            let res = {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
+                }
+                shell.touch_vault_activity();
+                match fmt {
+                    "csv" => shell.vault.export_csv().map(Zeroizing::new),
+                    "cxf" => shell
+                        .vault
+                        .export_cxf("local@singularity.browser", unix_now())
+                        .and_then(|doc| serialize_cxf_json(&doc).map_err(|e| e.to_string()))
+                        .map(Zeroizing::new),
+                    _ => shell.vault.export_plain_json().map(Zeroizing::new),
+                }
             };
             match res {
                 Ok(data) => {
@@ -2207,8 +2707,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
             {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_v3_vault_auto_lock(&mut shell, cfg);
                 if !shell.vault.is_locked() {
@@ -2364,16 +2865,16 @@ pub(crate) fn try_handle_v3_route_with_config(
                     "UNC network paths are not permitted",
                 ));
             }
-            let mut allowed_roots = Vec::new();
+            let mut allowed_roots = Vec::with_capacity(2);
             if let Ok(canon_dl) = std::fs::canonicalize(crate::server::resolve_downloads_dir()) {
                 allowed_roots.push(canon_dl);
             }
-            {
+            let profile_dl = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let profile_dl = shell.roaming.root_dir().join("downloads");
-                if let Ok(canon_pdl) = std::fs::canonicalize(profile_dl) {
-                    allowed_roots.push(canon_pdl);
-                }
+                shell.roaming.root_dir().join("downloads")
+            };
+            if let Ok(canon_pdl) = std::fs::canonicalize(profile_dl) {
+                allowed_roots.push(canon_pdl);
             }
             if !allowed_roots
                 .iter()
@@ -2653,8 +3154,11 @@ pub(crate) fn try_handle_v3_route_with_config(
                         .collect()
                 })
                 .unwrap_or_default();
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match set_extension_site_access(shell.roaming.root_dir(), id, mode, sites) {
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            match set_extension_site_access(&root, id, mode, sites) {
                 Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
                 Err(e) => err_json("400 Bad Request", e),
             }
@@ -2665,9 +3169,12 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
             match set_extension_privacy_flags(
-                shell.roaming.root_dir(),
+                &root,
                 id,
                 body.get("allow_in_incognito").and_then(|v| v.as_bool()),
                 body.get("allow_file_urls").and_then(|v| v.as_bool()),
@@ -2688,17 +3195,23 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("shortcut")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match set_extension_command_shortcut(shell.roaming.root_dir(), id, cmd_name, shortcut) {
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            match set_extension_command_shortcut(&root, id, cmd_name, shortcut) {
                 Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/extensions/errors" => {
             let id = params.get("id").map(String::as_str).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
             ok_json(&serde_json::json!({
-                "errors": get_extension_errors(shell.roaming.root_dir(), id)
+                "errors": get_extension_errors(&root, id)
             }))
         }
         "/api/extensions/errors_clear" => {
@@ -2707,8 +3220,11 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match clear_extension_errors(shell.roaming.root_dir(), id) {
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            match clear_extension_errors(&root, id) {
                 Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
                 Err(e) => err_json("400 Bad Request", e),
             }
@@ -2728,8 +3244,11 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("bg_color")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match set_extension_action_badge(shell.roaming.root_dir(), id, text, bg) {
+            let root = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.root_dir().to_path_buf()
+            };
+            match set_extension_action_badge(&root, id, text, bg) {
                 Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
                 Err(e) => err_json("400 Bad Request", e),
             }
@@ -2741,21 +3260,72 @@ pub(crate) fn try_handle_v3_route_with_config(
             };
             if let Some(p) = body.get("path").and_then(|v| v.as_str()) {
                 let trimmed = p.trim();
-                if is_unc_or_device_path(trimmed) || has_parent_dir_component(trimmed) {
+                if trimmed.len() > 1024
+                    || is_unc_or_device_path(trimmed)
+                    || has_parent_dir_component(trimmed)
+                {
                     return Some(err_json(
                         "400 Bad Request",
                         "Invalid or disallowed extension package path",
                     ));
                 }
                 let target = Path::new(trimmed);
-                let meta = match std::fs::symlink_metadata(target) {
-                    Ok(m) => m,
-                    Err(e) => {
+                if !target.is_absolute() {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid or disallowed extension package path",
+                    ));
+                }
+                for comp in target.components() {
+                    match comp {
+                        Component::ParentDir => {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Invalid or disallowed extension package path",
+                            ));
+                        }
+                        Component::Prefix(pref) => {
+                            if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                                return Some(err_json(
+                                    "400 Bad Request",
+                                    "Invalid or disallowed extension package path",
+                                ));
+                            }
+                        }
+                        Component::Normal(seg) => {
+                            if seg.to_string_lossy().contains(':') {
+                                return Some(err_json(
+                                    "400 Bad Request",
+                                    "Alternate data streams are not permitted",
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Inspect every ancestor directory and leaf for symlinks / NTFS reparse points
+                for anc in target.ancestors() {
+                    if anc.as_os_str().is_empty() || anc.parent().is_none() {
+                        break;
+                    }
+                    let Ok(ameta) = std::fs::symlink_metadata(anc) else {
                         return Some(err_json(
                             "400 Bad Request",
-                            format!("Cannot inspect extension package: {}", e),
-                        ))
+                            "Extension package path is not accessible",
+                        ));
+                    };
+                    if is_symlink_or_reparse_meta(&ameta) {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Symbolic links and reparse points are not permitted",
+                        ));
                     }
+                }
+                let Ok(meta) = std::fs::symlink_metadata(target) else {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Extension package path is not accessible",
+                    ));
                 };
                 if is_symlink_or_reparse_meta(&meta) || !meta.file_type().is_file() {
                     return Some(err_json(
@@ -2785,9 +3355,33 @@ pub(crate) fn try_handle_v3_route_with_config(
                         "UNC network paths are not permitted",
                     ));
                 }
+                let roaming_root = {
+                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    shell.roaming.root_dir().to_path_buf()
+                };
+                let allowed_roots = resolve_stage_review_allowed_roots_for(&roaming_root);
+                if !allowed_roots
+                    .iter()
+                    .any(|root| canon_target.starts_with(root))
+                {
+                    return Some(err_json(
+                        "403 Forbidden",
+                        "Extension package path must reside inside an allowed user directory",
+                    ));
+                }
                 match stage_extension_for_review(&canon_target) {
-                    Ok(rev) => ok_json(&rev),
-                    Err(e) => err_json("400 Bad Request", e),
+                    Ok(mut rev) => {
+                        rev.staged_path = canon_target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("staged_ext")
+                            .to_string();
+                        ok_json(&rev)
+                    }
+                    Err(_) => err_json(
+                        "400 Bad Request",
+                        "Invalid or unreadable extension package",
+                    ),
                 }
             } else {
                 let perms: Vec<String> = body
@@ -3025,17 +3619,26 @@ pub(crate) fn try_handle_v3_route_with_config(
             }))
         }
         "/api/performance/status" => {
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let power = shell.core.power_orchestrator.refresh_and_evaluate();
             let mem = SystemMemorySnapshot::capture();
-            let health = shell.core.health_detector.evaluate_health();
-            let (_, _, cache_bytes) = shell.core.asset_cache.stats();
+            let (limiter, power, health, reclaimed_ram_bytes, cache_bytes) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let power = shell.core.power_orchestrator.refresh_and_evaluate();
+                let health = shell.core.health_detector.evaluate_health();
+                let (_, _, cache_bytes) = shell.core.asset_cache.stats();
+                (
+                    shell.core.resource_limiter.config().clone(),
+                    power,
+                    health,
+                    shell.core.tab_manager.total_reclaimed_ram_bytes(),
+                    cache_bytes,
+                )
+            };
             ok_json(&serde_json::json!({
-                "limiter": shell.core.resource_limiter.config(),
+                "limiter": limiter,
                 "power": power,
                 "memory": mem,
                 "health": health,
-                "reclaimed_ram_bytes": shell.core.tab_manager.total_reclaimed_ram_bytes(),
+                "reclaimed_ram_bytes": reclaimed_ram_bytes,
                 "cache_bytes": cache_bytes,
             }))
         }
@@ -3289,42 +3892,51 @@ pub(crate) fn try_handle_v3_route_with_config(
         "/api/palette/query" => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
             let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let cmds: Vec<_> = shell
-                .commands
-                .search_commands(q)
-                .into_iter()
-                .take(limit)
-                .map(|hit| {
-                    let c = &hit.command;
-                    let shortcut = shell
-                        .keybinds
-                        .binding_for(&c.id)
-                        .map(|s| s.to_canonical_string());
-                    serde_json::json!({
-                        "id": c.id,
-                        "category": c.category,
-                        "label_en": c.title_en,
-                        "label_fr": c.title_fr,
-                        "score": hit.score,
-                        "shortcut": shortcut,
+            let cmds: Vec<_> = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .commands
+                    .search_commands(q)
+                    .into_iter()
+                    .take(limit)
+                    .map(|hit| {
+                        let c = &hit.command;
+                        let shortcut = shell
+                            .keybinds
+                            .binding_for(&c.id)
+                            .map(|s| s.to_canonical_string());
+                        serde_json::json!({
+                            "id": c.id,
+                            "category": c.category,
+                            "label_en": c.title_en,
+                            "label_fr": c.title_fr,
+                            "score": hit.score,
+                            "shortcut": shortcut,
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             ok_json(&serde_json::json!({ "commands": cmds }))
         }
         "/api/keybinds/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let bindings: HashMap<String, String> = shell
-                .keybinds
-                .effective_bindings()
-                .into_iter()
-                .map(|(k, v)| (k, v.to_canonical_string()))
-                .collect();
+            let (preset, bindings, conflicts) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let bindings: HashMap<String, String> = shell
+                    .keybinds
+                    .effective_bindings()
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_canonical_string()))
+                    .collect();
+                (
+                    shell.keybinds.preset,
+                    bindings,
+                    shell.keybinds.find_conflicts(),
+                )
+            };
             ok_json(&serde_json::json!({
-                "preset": shell.keybinds.preset,
+                "preset": preset,
                 "bindings": bindings,
-                "conflicts": shell.keybinds.find_conflicts(),
+                "conflicts": conflicts,
             }))
         }
         "/api/keybinds/set" => {
@@ -3565,11 +4177,13 @@ pub(crate) fn try_handle_v3_route_with_config(
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref sync) = shell.sync_engine else {
-                return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+            let phrase = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(ref sync) = shell.sync_engine else {
+                    return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+                };
+                Zeroizing::new(sync.current_25_word_phrase(unix_now()))
             };
-            let phrase = Zeroizing::new(sync.current_25_word_phrase(unix_now()));
             #[derive(serde::Serialize)]
             struct DailySyncPhraseResp<'a> {
                 ok: bool,
@@ -3599,8 +4213,10 @@ pub(crate) fn try_handle_v3_route_with_config(
                 SingularitySyncEngine::create_new_chain(device_name, std::env::consts::OS, now);
             let chain_id = engine.chain_id().to_string();
             let device_id = engine.local_device_id().to_string();
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            shell.sync_engine = Some(engine);
+            {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.sync_engine = Some(engine);
+            }
             ok_json(&serde_json::json!({
                 "ok": true,
                 "chain_id": chain_id,
@@ -3715,4 +4331,219 @@ pub(crate) fn try_handle_v3_route_with_config(
         _ => return None,
     };
     Some(resp)
+}
+
+#[cfg(test)]
+mod u1_api_v3_security_tests {
+    use super::*;
+    use singularity_vault::{
+        EncryptedSingularityVaultEnvelopeV2, LoginPayload, SingularityVault, VaultItemKind,
+    };
+
+    fn make_post(path: &str, payload: serde_json::Value) -> ParsedHttpRequest {
+        ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(serde_json::to_vec(&payload).expect("serialize")),
+        }
+    }
+
+    fn temp_shell(prefix: &str) -> (Arc<Mutex<SingularityBrowserShell>>, PathBuf) {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        (shell, dir)
+    }
+
+    #[test]
+    fn test_bookmarks_update_and_import_netscape_reject_unsafe_schemes() {
+        let (shell, dir) = temp_shell("u1-bm");
+
+        // Production router no longer holds dead duplicate /api/bookmarks/add or /delete branches
+        let add_req = make_post(
+            "/api/bookmarks/add",
+            serde_json::json!({ "title": "Safe", "url": "https://example.org/safe", "tags": ["t"] }),
+        );
+        assert!(
+            try_handle_v3_route_with_config(&add_req, &HashMap::new(), &shell, None).is_none()
+        );
+
+        // Test wrapper delegates to canonical routes.rs handler
+        let add_resp = try_handle_v3_route(&add_req, &HashMap::new(), &shell).expect("add routed");
+        assert_eq!(add_resp.status, "200 OK");
+        let add_json: serde_json::Value = serde_json::from_slice(&add_resp.body).unwrap();
+        let bm_id = add_json["id"].as_str().expect("bookmark id").to_string();
+
+        // /api/bookmarks/update rejects dangerous schemes
+        for bad_url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+        ] {
+            let upd = make_post(
+                "/api/bookmarks/update",
+                serde_json::json!({ "id": bm_id, "url": bad_url }),
+            );
+            let resp = try_handle_v3_route(&upd, &HashMap::new(), &shell).expect("update routed");
+            assert_eq!(resp.status, "400 Bad Request", "must reject {}", bad_url);
+        }
+
+        // Valid https:// update succeeds
+        let good_upd = make_post(
+            "/api/bookmarks/update",
+            serde_json::json!({ "id": bm_id, "url": "https://example.org/updated" }),
+        );
+        let good_resp =
+            try_handle_v3_route(&good_upd, &HashMap::new(), &shell).expect("update routed");
+        assert_eq!(good_resp.status, "200 OK");
+
+        // /api/bookmarks/import_netscape rejects all-malicious payload
+        let evil_html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF="javascript:alert(1)">XSS</A></DL><p>"#;
+        let evil_req = make_post(
+            "/api/bookmarks/import_netscape",
+            serde_json::json!({ "html": evil_html }),
+        );
+        let evil_resp =
+            try_handle_v3_route(&evil_req, &HashMap::new(), &shell).expect("import routed");
+        assert_eq!(evil_resp.status, "400 Bad Request");
+
+        // Mixed Netscape import keeps only valid http(s) URLs and drops dangerous schemes
+        let mixed_html = concat!(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>",
+            "<DT><A HREF=\"javascript:alert(2)\">Evil</A>",
+            "<DT><A HREF=\"https://rust-lang.org/\">Rust</A>",
+            "</DL><p>"
+        );
+        let mixed_req = make_post(
+            "/api/bookmarks/import_netscape",
+            serde_json::json!({ "html": mixed_html }),
+        );
+        let mixed_resp =
+            try_handle_v3_route(&mixed_req, &HashMap::new(), &shell).expect("import routed");
+        assert_eq!(mixed_resp.status, "200 OK");
+        let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_resp.body).unwrap();
+        assert_eq!(mixed_json["rejected_urls"], 1);
+        assert!(shell
+            .lock()
+            .unwrap()
+            .bookmarks_store
+            .search("javascript:")
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vault_recovery_key_persists_and_upsert_rolls_back_on_persist_error() {
+        let (shell, dir) = temp_shell("u1-vault");
+
+        // 1. Unlock vault without master key -> persist must fail (500) and rollback in-memory upsert
+        {
+            let mut s = shell.lock().unwrap();
+            s.vault.reset_unlocked_empty();
+        }
+        let item = VaultItem::new(
+            "rollback-item-1",
+            "Rollback Test",
+            VaultItemKind::Login(LoginPayload::default()),
+            unix_now(),
+        );
+        let upsert_req = make_post(
+            "/api/vault/items/upsert",
+            serde_json::to_value(&item).unwrap(),
+        );
+        let resp =
+            try_handle_v3_route(&upsert_req, &HashMap::new(), &shell).expect("upsert routed");
+        assert_eq!(resp.status, "500 Internal Server Error");
+        assert!(
+            shell
+                .lock()
+                .unwrap()
+                .vault
+                .get_item("rollback-item-1")
+                .unwrap()
+                .is_none(),
+            "failed disk persistence must rollback in-memory item"
+        );
+
+        // 2. With verified master key, /api/vault/recovery_key persists V2 envelope to disk
+        {
+            let mut s = shell.lock().unwrap();
+            s.vault.set_kdf_config(singularity_vault::Argon2idConfig {
+                memory_kib: 4096,
+                iterations: 1,
+                parallelism: 1,
+            });
+            s.set_verified_vault_master(b"S1ngularity!Recovery#2026".to_vec());
+        }
+        let rk_req = make_post("/api/vault/recovery_key", serde_json::json!({}));
+        let rk_resp = try_handle_v3_route(&rk_req, &HashMap::new(), &shell).expect("rk routed");
+        assert_eq!(rk_resp.status, "200 OK");
+        let rk_json: serde_json::Value = serde_json::from_slice(&rk_resp.body).unwrap();
+        let recovery_key = rk_json["recovery_key"].as_str().expect("recovery_key");
+
+        let vault_file = shell.lock().unwrap().roaming.vault_file_path();
+        let disk_raw = std::fs::read_to_string(&vault_file).expect("persisted vault on disk");
+        let env = EncryptedSingularityVaultEnvelopeV2::from_json(&disk_raw)
+            .expect("persisted vault must be a valid V2 envelope");
+        let mut fresh_vault = SingularityVault::new_locked(singularity_vault::Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        });
+        assert!(
+            fresh_vault
+                .unlock_v2_envelope_with_recovery_key(&env, recovery_key)
+                .is_ok(),
+            "persisted recovery key must unlock vault after reload"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stage_review_confines_directory_and_rejects_ads() {
+        let (shell, dir) = temp_shell("u1-stage");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let outside_file = dir.join("unconfined.crx");
+        std::fs::write(&outside_file, b"PK\x03\x04dummy").expect("write dummy");
+
+        // File outside allowed user directories (Downloads / Desktop / profile extensions) -> 403
+        let req_outside = make_post(
+            "/api/extensions/stage_review",
+            serde_json::json!({ "path": outside_file.to_string_lossy() }),
+        );
+        let resp_outside =
+            try_handle_v3_route(&req_outside, &HashMap::new(), &shell).expect("stage routed");
+        assert_eq!(resp_outside.status, "403 Forbidden");
+
+        // ADS and relative paths -> 400
+        let req_ads = make_post(
+            "/api/extensions/stage_review",
+            serde_json::json!({ "path": format!("{}:hidden", outside_file.to_string_lossy()) }),
+        );
+        let resp_ads =
+            try_handle_v3_route(&req_ads, &HashMap::new(), &shell).expect("stage routed");
+        assert_eq!(resp_ads.status, "400 Bad Request");
+
+        let req_rel = make_post(
+            "/api/extensions/stage_review",
+            serde_json::json!({ "path": "relative.crx" }),
+        );
+        let resp_rel =
+            try_handle_v3_route(&req_rel, &HashMap::new(), &shell).expect("stage routed");
+        assert_eq!(resp_rel.status, "400 Bad Request");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

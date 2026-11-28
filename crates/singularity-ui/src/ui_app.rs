@@ -5,9 +5,17 @@
 //! - Zero-knowledge Argon2id Vault, Local WireGuard/Kill-Switch module, Bookmarks/History, Mandatory Onboarding & 2,165+ Settings
 //!
 //! Frontend assets are split under `crates/singularity-ui/assets/ui/` for native CSS/HTML/JS editing
-//! (`node --check crates/singularity-ui/assets/ui/app.js`) and faster incremental compilation,
-//! assembled byte-for-byte into `SINGULARITY_UI_HTML` at compile time.
+//! (`node --check crates/singularity-ui/assets/ui/app.js`).
+//! - In **release builds** (`#[cfg(not(debug_assertions))]`), assets are embedded byte-for-byte via
+//!   `concat!(include_str!(...))` so the binary is 100% standalone.
+//! - In **debug builds** (`#[cfg(debug_assertions)]`), assets are loaded dynamically from disk
+//!   (`SINGULARITY_UI_DEV_DIR` or `CARGO_MANIFEST_DIR/assets/ui`, with clean fallbacks) so editing
+//!   HTML/CSS/JS never invalidates Rust compilation of `singularity-ui`.
 
+#[cfg(not(debug_assertions))]
+use std::borrow::Cow;
+
+#[cfg(not(debug_assertions))]
 pub const SINGULARITY_UI_HTML: &str = concat!(
     include_str!("../assets/ui/head.html"),
     include_str!("../assets/ui/styles.css"),
@@ -15,3 +23,223 @@ pub const SINGULARITY_UI_HTML: &str = concat!(
     include_str!("../assets/ui/app.js"),
     include_str!("../assets/ui/tail.html"),
 );
+
+/// Returns the assembled Singularity UI HTML document.
+///
+/// In release builds this returns a zero-copy `Cow::Borrowed` slice embedded at compile time.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn load_ui_html() -> Cow<'static, str> {
+    Cow::Borrowed(SINGULARITY_UI_HTML)
+}
+
+#[cfg(debug_assertions)]
+mod dev_hot_reload {
+    use std::borrow::Cow;
+    use std::fmt;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    const UI_ASSET_FILES: [&str; 5] = [
+        "head.html",
+        "styles.css",
+        "body.html",
+        "app.js",
+        "tail.html",
+    ];
+
+    const DEV_FALLBACK_HTML: &str =
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">\
+         <title>Singularity UI Dev Fallback</title></head>\
+         <body style=\"background:#000;color:#fff;font-family:sans-serif;padding:24px\">\
+         <h1>Singularity UI assets not found</h1>\
+         <p>Set <code>SINGULARITY_UI_DEV_DIR</code> to <code>crates/singularity-ui/assets/ui</code> \
+         or run from the repository checkout.</p></body></html>";
+
+    fn resolve_candidate_dir(base: &Path) -> Option<PathBuf> {
+        if base.join(UI_ASSET_FILES[0]).is_file() {
+            return Some(base.to_path_buf());
+        }
+        let nested = base.join("assets").join("ui");
+        if nested.join(UI_ASSET_FILES[0]).is_file() {
+            return Some(nested);
+        }
+        None
+    }
+
+    pub(super) fn read_ui_html_from_dir(dir: &Path) -> std::io::Result<String> {
+        let mut total_bytes = 0usize;
+        for name in UI_ASSET_FILES {
+            if let Ok(meta) = std::fs::metadata(dir.join(name)) {
+                total_bytes = total_bytes.saturating_add(meta.len() as usize);
+            }
+        }
+        let mut assembled = String::with_capacity(total_bytes);
+        for name in UI_ASSET_FILES {
+            let chunk = std::fs::read_to_string(dir.join(name))?;
+            assembled.push_str(&chunk);
+        }
+        Ok(assembled)
+    }
+
+    /// Loads the assembled Singularity UI HTML directly from disk on every call (dev hot-reload).
+    ///
+    /// Lookup order:
+    /// 1. `SINGULARITY_UI_DEV_DIR` (accepts `<dir>` containing `head.html` or `<dir>/assets/ui`)
+    /// 2. `CARGO_MANIFEST_DIR/assets/ui`
+    /// 3. Relative fallbacks (`<cwd>/crates/singularity-ui/assets/ui`, `<cwd>/assets/ui`, `<exe_dir>/assets/ui`)
+    /// 4. Safe diagnostic fallback HTML if no asset directory is readable.
+    pub fn load_ui_html() -> Cow<'static, str> {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+
+        if let Ok(raw) = std::env::var("SINGULARITY_UI_DEV_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Some(dir) = resolve_candidate_dir(Path::new(trimmed)) {
+                    candidates.push(dir);
+                }
+            }
+        }
+
+        let manifest_assets = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("ui");
+        if !candidates.contains(&manifest_assets) {
+            candidates.push(manifest_assets);
+        }
+
+        if let Ok(cwd) = std::env::current_dir() {
+            for rel in [
+                cwd.join("crates")
+                    .join("singularity-ui")
+                    .join("assets")
+                    .join("ui"),
+                cwd.join("assets").join("ui"),
+            ] {
+                if !candidates.contains(&rel) {
+                    candidates.push(rel);
+                }
+            }
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let rel = exe_dir.join("assets").join("ui");
+                if !candidates.contains(&rel) {
+                    candidates.push(rel);
+                }
+            }
+        }
+
+        for dir in &candidates {
+            if let Ok(html) = read_ui_html_from_dir(dir) {
+                return Cow::Owned(html);
+            }
+        }
+
+        Cow::Borrowed(DEV_FALLBACK_HTML)
+    }
+
+    /// Zero-sized debug handle that dereferences to `&'static str`, keeping `SINGULARITY_UI_HTML`
+    /// source-compatible with all `&str` callers and tests without embedding `assets/ui/*` via
+    /// `include_str!` in debug builds.
+    #[derive(Clone, Copy, Debug)]
+    pub struct DevUiHtml;
+
+    impl DevUiHtml {
+        #[inline]
+        pub fn as_str(&self) -> &'static str {
+            static CACHED: OnceLock<String> = OnceLock::new();
+            CACHED.get_or_init(|| load_ui_html().into_owned()).as_str()
+        }
+    }
+
+    impl Deref for DevUiHtml {
+        type Target = str;
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<str> for DevUiHtml {
+        #[inline]
+        fn as_ref(&self) -> &str {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<[u8]> for DevUiHtml {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_str().as_bytes()
+        }
+    }
+
+    impl fmt::Display for DevUiHtml {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    impl PartialEq<str> for DevUiHtml {
+        #[inline]
+        fn eq(&self, other: &str) -> bool {
+            self.as_str() == other
+        }
+    }
+
+    impl PartialEq<&str> for DevUiHtml {
+        #[inline]
+        fn eq(&self, other: &&str) -> bool {
+            self.as_str() == *other
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub use dev_hot_reload::{load_ui_html, DevUiHtml};
+
+#[cfg(debug_assertions)]
+pub const SINGULARITY_UI_HTML: &DevUiHtml = &DevUiHtml;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_html_loads_and_preserves_str_compat() {
+        let html_ref: &str = SINGULARITY_UI_HTML;
+        let loaded = load_ui_html();
+        assert!(html_ref.starts_with("<!DOCTYPE html>"));
+        assert!(html_ref.contains("__SINGULARITY_IPC_TOKEN__"));
+        assert_eq!(html_ref, loaded.as_ref());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_hot_reload_reads_updated_files_from_disk() {
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity_ui_hot_reload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp ui dir");
+        std::fs::write(tmp.join("head.html"), "<h1>").unwrap();
+        std::fs::write(tmp.join("styles.css"), "a").unwrap();
+        std::fs::write(tmp.join("body.html"), "v1").unwrap();
+        std::fs::write(tmp.join("app.js"), "b").unwrap();
+        std::fs::write(tmp.join("tail.html"), "</h1>").unwrap();
+
+        let first = dev_hot_reload::read_ui_html_from_dir(&tmp).expect("read v1");
+        assert_eq!(first, "<h1>av1b</h1>");
+
+        std::fs::write(tmp.join("body.html"), "v2-hot").unwrap();
+        let second = dev_hot_reload::read_ui_html_from_dir(&tmp).expect("read v2");
+        assert_eq!(second, "<h1>av2-hotb</h1>");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

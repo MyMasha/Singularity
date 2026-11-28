@@ -4,10 +4,10 @@
 //! Post-Quantum preshared key (PSK) mixing, and ChaCha20-Poly1305 AEAD transport packet
 //! encapsulation with DAITA and receiver_index validation.
 
-use crate::daita::{pad_daita_frame, unpad_daita_frame};
+use crate::daita::{pad_daita_frame_into, unpad_daita_frame};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
     ChaCha20Poly1305, Key, Nonce,
 };
 use rand_core::{OsRng, RngCore};
@@ -322,28 +322,39 @@ impl UserspaceWireGuardTunnel {
         if counter >= REJECT_AFTER_MESSAGES {
             return Err("WireGuard session counter exhausted; rekey required".into());
         }
-        let mut plaintext = if self.daita_enabled {
-            pad_daita_frame(payload, self.daita_block_size).map_err(|e| e.to_string())?
+
+        // Single-allocation WireGuard Type-4 buffer:
+        // [type=4, reserved(3), receiver_index(4), counter(8), ciphertext, poly1305_tag(16)]
+        let body_cap = if self.daita_enabled {
+            self.daita_block_size.max(64)
         } else {
-            payload.to_vec()
+            payload.len()
         };
+        let mut wg_packet = Vec::with_capacity(16 + body_cap + 16);
+        wg_packet.extend_from_slice(&[4u8, 0, 0, 0]);
+        wg_packet.extend_from_slice(&self.remote_index.to_le_bytes());
+        wg_packet.extend_from_slice(&counter.to_le_bytes());
+
+        if self.daita_enabled {
+            pad_daita_frame_into(payload, self.daita_block_size, &mut wg_packet)
+                .map_err(|e| e.to_string())?;
+        } else {
+            wg_packet.extend_from_slice(payload);
+        }
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.tx_key));
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&counter.to_le_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let enc_res = cipher.encrypt(nonce, plaintext.as_ref());
-        plaintext.zeroize();
-        let ciphertext =
-            enc_res.map_err(|_| "WireGuard ChaCha20-Poly1305 encryption failed".to_string())?;
-
-        // WireGuard Type-4 Transport Data Header: [type=4, reserved(3), receiver_index(4), counter(8), ciphertext+tag]
-        let mut wg_packet = Vec::with_capacity(16 + ciphertext.len());
-        wg_packet.extend_from_slice(&[4u8, 0, 0, 0]);
-        wg_packet.extend_from_slice(&self.remote_index.to_le_bytes());
-        wg_packet.extend_from_slice(&counter.to_le_bytes());
-        wg_packet.extend_from_slice(&ciphertext);
+        let tag = match cipher.encrypt_in_place_detached(nonce, b"", &mut wg_packet[16..]) {
+            Ok(tag) => tag,
+            Err(_) => {
+                wg_packet.zeroize();
+                return Err("WireGuard ChaCha20-Poly1305 encryption failed".to_string());
+            }
+        };
+        wg_packet.extend_from_slice(tag.as_ref());
 
         Ok(wg_packet)
     }

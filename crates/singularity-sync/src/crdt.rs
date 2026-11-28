@@ -8,7 +8,37 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use thiserror::Error;
+use zeroize::Zeroize;
+
+/// Recursively zeroizes all string keys and string values inside a `serde_json::Value`.
+pub(crate) fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            *value = serde_json::Value::Null;
+        }
+        serde_json::Value::String(s) => {
+            s.zeroize();
+            *value = serde_json::Value::Null;
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+            *value = serde_json::Value::Null;
+        }
+        serde_json::Value::Object(map) => {
+            let owned = std::mem::take(map);
+            for (mut k, mut v) in owned {
+                k.zeroize();
+                zeroize_json_value(&mut v);
+            }
+            *value = serde_json::Value::Null;
+        }
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CrdtError {
@@ -130,16 +160,23 @@ impl VectorClock {
 
     /// Increments the logical counter for `device_id` and returns the new sequence number.
     pub fn tick(&mut self, device_id: &str) -> u64 {
-        let next = self.get(device_id).saturating_add(1);
-        self.entries.insert(device_id.to_string(), next);
-        next
+        if let Some(entry) = self.entries.get_mut(device_id) {
+            *entry = entry.saturating_add(1);
+            *entry
+        } else {
+            self.entries.insert(device_id.to_string(), 1);
+            1
+        }
     }
 
     /// Records an observed sequence number for `device_id` (join = pointwise max).
     pub fn observe(&mut self, device_id: &str, seq: u64) {
-        let entry = self.entries.entry(device_id.to_string()).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
+        if let Some(entry) = self.entries.get_mut(device_id) {
+            if seq > *entry {
+                *entry = seq;
+            }
+        } else {
+            self.entries.insert(device_id.to_string(), seq);
         }
     }
 
@@ -189,17 +226,56 @@ impl PartialOrd for LwwTimestamp {
 }
 
 /// Last-Write-Wins add record holding payload value, HLC timestamp, and deterministic tie-break hash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Redacts payload contents in `Debug` output and zeroizes JSON strings on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LwwAddRecord {
     pub value: serde_json::Value,
     pub timestamp: LwwTimestamp,
     pub value_digest_hex: String,
 }
 
+impl fmt::Debug for LwwAddRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LwwAddRecord")
+            .field("value", &"[REDACTED]")
+            .field("timestamp", &self.timestamp)
+            .field("value_digest_hex", &self.value_digest_hex)
+            .finish()
+    }
+}
+
+impl Drop for LwwAddRecord {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.value);
+        self.value_digest_hex.zeroize();
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compute_value_digest_hex(value: &serde_json::Value) -> String {
+    let mut writer = Sha256Writer(Sha256::new());
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        hex::encode(writer.0.finalize())
+    } else {
+        hex::encode(Sha256::digest([]))
+    }
+}
+
 impl LwwAddRecord {
     pub fn new(value: serde_json::Value, timestamp: LwwTimestamp) -> Self {
-        let canonical = serde_json::to_vec(&value).unwrap_or_default();
-        let digest_hex = hex::encode(Sha256::digest(&canonical));
+        let digest_hex = compute_value_digest_hex(&value);
         Self {
             value,
             timestamp,
@@ -269,10 +345,45 @@ impl LwwElementState {
             }
         }
     }
+
+    /// Applies an incoming Upsert directly without cloning `value` or hashing when dominated.
+    fn apply_upsert(&mut self, value: &serde_json::Value, timestamp: &LwwTimestamp) {
+        let digest_hex = match &self.add {
+            None => compute_value_digest_hex(value),
+            Some(current) => match timestamp.cmp(&current.timestamp) {
+                Ordering::Less => return,
+                Ordering::Greater => compute_value_digest_hex(value),
+                Ordering::Equal => {
+                    let candidate_digest = compute_value_digest_hex(value);
+                    if candidate_digest <= current.value_digest_hex {
+                        return;
+                    }
+                    candidate_digest
+                }
+            },
+        };
+        self.add = Some(LwwAddRecord {
+            value: value.clone(),
+            timestamp: timestamp.clone(),
+            value_digest_hex: digest_hex,
+        });
+    }
+
+    /// Applies an incoming Delete tombstone directly without allocating an intermediate `LwwElementState`.
+    fn apply_delete(&mut self, timestamp: &LwwTimestamp) {
+        let should_replace = match &self.remove {
+            None => true,
+            Some(current_rem) => timestamp > current_rem,
+        };
+        if should_replace {
+            self.remove = Some(timestamp.clone());
+        }
+    }
 }
 
 /// Operation variant inside a `CrdtOperation`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Redacts payload values in `Debug` output and zeroizes JSON strings on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrdtOperationKind {
     Upsert {
         item_id: String,
@@ -285,12 +396,50 @@ pub enum CrdtOperationKind {
     },
 }
 
+impl fmt::Debug for CrdtOperationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Upsert {
+                item_id, timestamp, ..
+            } => f
+                .debug_struct("Upsert")
+                .field("item_id", item_id)
+                .field("value", &"[REDACTED]")
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::Delete { item_id, timestamp } => f
+                .debug_struct("Delete")
+                .field("item_id", item_id)
+                .field("timestamp", timestamp)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for CrdtOperationKind {
+    fn drop(&mut self) {
+        if let Self::Upsert { value, .. } = self {
+            zeroize_json_value(value);
+        }
+    }
+}
+
 /// An atomic replicated CRDT operation tagged with its originating `(device_id, device_seq)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrdtOperation {
     pub device_id: String,
     pub device_seq: u64,
     pub kind: CrdtOperationKind,
+}
+
+impl fmt::Debug for CrdtOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrdtOperation")
+            .field("device_id", &self.device_id)
+            .field("device_seq", &self.device_seq)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 impl CrdtOperation {
@@ -310,7 +459,7 @@ impl CrdtOperation {
 }
 
 /// Wire-ready delta packet containing CRDT operations and the sender's vector clock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrdtDeltaPacket {
     pub collection: SyncCollectionKind,
     pub origin_device_id: String,
@@ -318,8 +467,24 @@ pub struct CrdtDeltaPacket {
     pub operations: Vec<CrdtOperation>,
 }
 
+impl fmt::Debug for CrdtDeltaPacket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CrdtDeltaPacket");
+        s.field("collection", &self.collection)
+            .field("origin_device_id", &self.origin_device_id)
+            .field("vector_clock", &self.vector_clock);
+        if self.collection == SyncCollectionKind::VaultCredentials {
+            s.field("operations", &"[REDACTED]")
+                .field("operations_len", &self.operations.len())
+                .finish()
+        } else {
+            s.field("operations", &self.operations).finish()
+        }
+    }
+}
+
 /// Replicated LWW-Element-Set + Vector Clock document for one `SyncCollectionKind`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrdtDocument {
     pub collection: SyncCollectionKind,
     pub vector_clock: VectorClock,
@@ -327,6 +492,28 @@ pub struct CrdtDocument {
     max_logical: u64,
     elements: BTreeMap<String, LwwElementState>,
     op_log: BTreeMap<(String, u64), CrdtOperation>,
+}
+
+impl fmt::Debug for CrdtDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrdtDocument")
+            .field("collection", &self.collection)
+            .field("vector_clock", &self.vector_clock)
+            .field("max_wall_ms", &self.max_wall_ms)
+            .field("max_logical", &self.max_logical)
+            .field("elements_len", &self.elements.len())
+            .field("op_log_len", &self.op_log.len())
+            .field("payloads", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for CrdtDocument {
+    fn drop(&mut self) {
+        // Clearing drops all `LwwAddRecord` and `CrdtOperationKind` entries, zeroizing JSON payloads.
+        self.elements.clear();
+        self.op_log.clear();
+    }
 }
 
 impl CrdtDocument {
@@ -408,6 +595,84 @@ impl CrdtDocument {
         op
     }
 
+    /// Purges and zeroizes the `add` payload and any dominated historical `Upsert` operations
+    /// from `op_log` when a tombstone dominates an item in `VaultCredentials`.
+    fn purge_tombstoned_vault_item(&mut self, item_id: &str) {
+        if self.collection != SyncCollectionKind::VaultCredentials {
+            return;
+        }
+        let Some(state) = self.elements.get_mut(item_id) else {
+            return;
+        };
+        if state.is_tombstoned() {
+            if let Some(mut old_add) = state.add.take() {
+                zeroize_json_value(&mut old_add.value);
+                old_add.value_digest_hex.zeroize();
+            }
+            if let Some(ref rem_ts) = state.remove {
+                self.op_log.retain(|_, logged| match &logged.kind {
+                    CrdtOperationKind::Upsert {
+                        item_id: logged_id,
+                        timestamp: logged_ts,
+                        ..
+                    } => !(logged_id == item_id && logged_ts <= rem_ts),
+                    CrdtOperationKind::Delete { .. } => true,
+                });
+            }
+        }
+    }
+
+    fn is_dominated_vault_upsert(&self, kind: &CrdtOperationKind) -> bool {
+        if self.collection != SyncCollectionKind::VaultCredentials {
+            return false;
+        }
+        if let CrdtOperationKind::Upsert {
+            ref item_id,
+            ref timestamp,
+            ..
+        } = kind
+        {
+            if let Some(existing_rem) = self
+                .elements
+                .get(item_id.as_str())
+                .and_then(|s| s.remove.as_ref())
+            {
+                if timestamp <= existing_rem {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn apply_kind_to_elements(&mut self, kind: &CrdtOperationKind) {
+        match kind {
+            CrdtOperationKind::Upsert {
+                item_id,
+                value,
+                timestamp,
+            } => {
+                if let Some(state) = self.elements.get_mut(item_id.as_str()) {
+                    state.apply_upsert(value, timestamp);
+                } else {
+                    let mut state = LwwElementState::default();
+                    state.apply_upsert(value, timestamp);
+                    self.elements.insert(item_id.clone(), state);
+                }
+            }
+            CrdtOperationKind::Delete { item_id, timestamp } => {
+                if let Some(state) = self.elements.get_mut(item_id.as_str()) {
+                    state.apply_delete(timestamp);
+                } else {
+                    let mut state = LwwElementState::default();
+                    state.apply_delete(timestamp);
+                    self.elements.insert(item_id.clone(), state);
+                }
+                self.purge_tombstoned_vault_item(item_id.as_str());
+            }
+        }
+    }
+
     /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
     /// had not been seen previously.
     pub fn apply_operation(&mut self, op: CrdtOperation) -> bool {
@@ -417,35 +682,36 @@ impl CrdtDocument {
         self.vector_clock.observe(&op.device_id, op.device_seq);
         self.observe_hlc_timestamp(op.timestamp());
 
-        match &op.kind {
-            CrdtOperationKind::Upsert {
-                item_id,
-                value,
-                timestamp,
-            } => {
-                let incoming = LwwElementState {
-                    add: Some(LwwAddRecord::new(value.clone(), timestamp.clone())),
-                    remove: None,
-                };
-                self.elements
-                    .entry(item_id.clone())
-                    .or_default()
-                    .merge(&incoming);
-            }
-            CrdtOperationKind::Delete { item_id, timestamp } => {
-                let incoming = LwwElementState {
-                    add: None,
-                    remove: Some(timestamp.clone()),
-                };
-                self.elements
-                    .entry(item_id.clone())
-                    .or_default()
-                    .merge(&incoming);
-            }
+        // For VaultCredentials, if an incoming Upsert is already dominated by a tombstone,
+        // never retain its secret payload in `elements` or `op_log`.
+        if self.is_dominated_vault_upsert(&op.kind) {
+            return false;
         }
+
+        self.apply_kind_to_elements(&op.kind);
 
         if is_new {
             self.op_log.insert(key, op);
+        }
+        is_new
+    }
+
+    /// Applies an incoming `&CrdtOperation` without cloning it when already seen or dominated.
+    fn apply_operation_ref(&mut self, op: &CrdtOperation) -> bool {
+        let key = (op.device_id.clone(), op.device_seq);
+        let is_new = !self.op_log.contains_key(&key);
+
+        self.vector_clock.observe(&op.device_id, op.device_seq);
+        self.observe_hlc_timestamp(op.timestamp());
+
+        if self.is_dominated_vault_upsert(&op.kind) {
+            return false;
+        }
+
+        self.apply_kind_to_elements(&op.kind);
+
+        if is_new {
+            self.op_log.insert(key, op.clone());
         }
         is_new
     }
@@ -461,7 +727,25 @@ impl CrdtDocument {
         }
         let mut newly_applied = 0usize;
         for op in &delta.operations {
-            if self.apply_operation(op.clone()) {
+            if self.apply_operation_ref(op) {
+                newly_applied += 1;
+            }
+        }
+        self.vector_clock.merge(&delta.vector_clock);
+        Ok(newly_applied)
+    }
+
+    /// Zero-clone owned variant of [`Self::merge_delta`] for already-owned packets.
+    pub(crate) fn merge_delta_owned(&mut self, delta: CrdtDeltaPacket) -> Result<usize, CrdtError> {
+        if delta.collection != self.collection {
+            return Err(CrdtError::CollectionMismatch {
+                expected: self.collection,
+                actual: delta.collection,
+            });
+        }
+        let mut newly_applied = 0usize;
+        for op in delta.operations {
+            if self.apply_operation(op) {
                 newly_applied += 1;
             }
         }
@@ -478,14 +762,33 @@ impl CrdtDocument {
             });
         }
         for (item_id, state) in &other.elements {
-            self.elements
-                .entry(item_id.clone())
-                .or_default()
-                .merge(state);
+            if let Some(existing) = self.elements.get_mut(item_id.as_str()) {
+                existing.merge(state);
+            } else {
+                self.elements.insert(item_id.clone(), state.clone());
+            }
         }
         for (key, op) in &other.op_log {
-            self.op_log.entry(key.clone()).or_insert_with(|| op.clone());
+            if !self.op_log.contains_key(key) {
+                self.op_log.insert(key.clone(), op.clone());
+            }
             self.observe_hlc_timestamp(op.timestamp());
+        }
+        if self.collection == SyncCollectionKind::VaultCredentials {
+            let tombstoned_ids: Vec<String> = self
+                .elements
+                .iter()
+                .filter_map(|(id, state)| {
+                    if state.is_tombstoned() {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for id in tombstoned_ids {
+                self.purge_tombstoned_vault_item(&id);
+            }
         }
         self.vector_clock.merge(&other.vector_clock);
         if other.max_wall_ms > self.max_wall_ms {
@@ -642,5 +945,44 @@ mod tests {
         dev1.merge_delta(&d2).unwrap();
         assert!(dev1.is_tombstoned("theme"));
         assert_eq!(dev1.get("theme"), None);
+    }
+
+    #[test]
+    fn vault_credentials_redacts_debug_and_purges_deleted_secrets() {
+        let secret = "ULTRA_SECRET_VAULT_PASSWORD_42";
+        let mut doc = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        let op = doc.upsert("dev-1", "cred-1", json!({"password": secret}), 1_000);
+        let delta_before = doc.export_full_delta("dev-1");
+
+        // Debug output MUST redact secret values across all CRDT types
+        for dbg in [
+            format!("{:?}", doc),
+            format!("{:?}", op),
+            format!("{:?}", delta_before),
+            format!("{:?}", doc.elements.get("cred-1").unwrap()),
+        ] {
+            assert!(dbg.contains("[REDACTED]"));
+            assert!(!dbg.contains(secret), "Debug leaked secret: {}", dbg);
+        }
+
+        // Deleting a VaultCredentials item MUST purge LwwElementState.add and dominated op_log Upserts
+        doc.delete("dev-1", "cred-1", 2_000);
+        assert!(doc.is_tombstoned("cred-1"));
+        assert!(doc.elements.get("cred-1").unwrap().add.is_none());
+        let delta_after = doc.export_full_delta("dev-1");
+        let serialized_after = serde_json::to_string(&delta_after).unwrap();
+        assert!(!serialized_after.contains(secret));
+        assert_eq!(delta_after.operations.len(), 1);
+        assert!(matches!(
+            delta_after.operations[0].kind,
+            CrdtOperationKind::Delete { .. }
+        ));
+
+        // Re-applying an older dominated Upsert MUST NOT re-introduce the deleted secret
+        doc.apply_operation(op);
+        assert!(doc.is_tombstoned("cred-1"));
+        assert!(doc.elements.get("cred-1").unwrap().add.is_none());
+        let serialized_replayed = serde_json::to_string(&doc.export_full_delta("dev-1")).unwrap();
+        assert!(!serialized_replayed.contains(secret));
     }
 }

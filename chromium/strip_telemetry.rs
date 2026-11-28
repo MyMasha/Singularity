@@ -115,17 +115,21 @@ pub const CHROMIUM_SOURCE_PATCHES: &[SourcePatch] = &[
     },
     SourcePatch {
         relative_path: "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
-        description: "Inject deterministic aperiodic per-origin sub-LSB noise into Canvas2D getImageData",
+        description: "Inject deterministic per-session per-origin sub-LSB noise into Canvas2D getImageData",
         target_pattern: "return image_data;",
         replacement: concat!(
             "if (image_data && image_data->data()) {\n",
-            "    // [SINGULARITY] deterministic aperiodic per-origin Canvas2D sub-LSB noise\n",
+            "    // [SINGULARITY] deterministic per-session per-origin Canvas2D sub-LSB noise\n",
+            "    static const uint64_t kSingularitySessionSeed = base::RandUint64();\n",
             "    uint8_t* rgba = image_data->data()->Data();\n",
             "    const size_t byte_len = image_data->data()->length();\n",
-            "    uint64_t state = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(byte_len);\n",
+            "    uint64_t state = kSingularitySessionSeed ^ 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(byte_len);\n",
             "    if (const ExecutionContext* ctx = GetTopExecutionContext()) {\n",
             "      if (const SecurityOrigin* origin = ctx->GetSecurityOrigin()) {\n",
-            "        state ^= static_cast<uint64_t>(origin->ToString().Impl()->GetHash());\n",
+            "        const String origin_str = origin->ToString();\n",
+            "        if (const StringImpl* impl = origin_str.Impl()) {\n",
+            "          state ^= static_cast<uint64_t>(impl->GetHash());\n",
+            "        }\n",
             "      }\n",
             "    }\n",
             "    for (size_t i = 0; i + 3 < byte_len; i += 4) {\n",
@@ -144,7 +148,13 @@ pub const CHROMIUM_SOURCE_PATCHES: &[SourcePatch] = &[
     },
     SourcePatch {
         relative_path: "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
-        description: "Spoof WebGL UNMASKED_VENDOR_WEBGL and UNMASKED_RENDERER_WEBGL to uniform generic profile",
+        description: "Spoof WebGL UNMASKED_VENDOR_WEBGL to uniform generic profile",
+        target_pattern: "case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:",
+        replacement: "case WebGLDebugRendererInfo::kUnmaskedVendorWebgl: /* [SINGULARITY_VENDOR] */ return WebGLAny(script_state, String(\"Google Inc. (Generic)\"));",
+    },
+    SourcePatch {
+        relative_path: "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
+        description: "Spoof WebGL UNMASKED_RENDERER_WEBGL to uniform generic profile",
         target_pattern: "case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:",
         replacement: "case WebGLDebugRendererInfo::kUnmaskedRendererWebgl: /* [SINGULARITY] */ return WebGLAny(script_state, String(\"ANGLE (Generic, Vulkan 1.3.0)\"));",
     },
@@ -175,37 +185,40 @@ fn is_scannable_source_file(path: &Path) -> bool {
 
 fn scrub_file_telemetry_domains(
     path: &Path,
+    file_len: u64,
+    canon_root: &Path,
     visited: &mut HashSet<PathBuf>,
     report: &mut StripTelemetryReport,
 ) -> io::Result<()> {
-    let canonical = path.to_path_buf();
-    if !visited.insert(canonical) {
+    if file_len > MAX_SCANNABLE_FILE_BYTES || !is_scannable_source_file(path) {
         return Ok(());
     }
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SCANNABLE_FILE_BYTES {
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return Ok(());
+    };
+    if !canonical.starts_with(canon_root) {
         return Ok(());
     }
-    if !is_scannable_source_file(path) {
+    if !visited.insert(canonical.clone()) {
         return Ok(());
     }
 
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(content) = fs::read_to_string(&canonical) else {
         // Skip non-UTF-8 binary files gracefully
         return Ok(());
     };
     report.files_scanned += 1;
 
-    let (scrubbed, count) = scrub_source_buffer(&content);
-    if count > 0 {
+    if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&content) {
         report.urls_neutered += count;
-        fs::write(path, scrubbed)?;
+        fs::write(&canonical, scrubbed)?;
     }
     Ok(())
 }
 
 fn walk_dir_scrub(
     dir: &Path,
+    canon_root: &Path,
     visited: &mut HashSet<PathBuf>,
     report: &mut StripTelemetryReport,
 ) -> io::Result<()> {
@@ -216,8 +229,14 @@ fn walk_dir_scrub(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
     }
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return Ok(());
+    };
+    if !canon_dir.starts_with(canon_root) {
+        return Ok(());
+    }
 
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&canon_dir)? {
         let entry = entry?;
         let path = entry.path();
         let entry_meta = fs::symlink_metadata(&path)?;
@@ -230,10 +249,10 @@ fn walk_dir_scrub(
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| matches!(name, ".git" | "out" | "target" | "node_modules"));
             if !skip {
-                walk_dir_scrub(&path, visited, report)?;
+                walk_dir_scrub(&path, canon_root, visited, report)?;
             }
         } else if entry_meta.is_file() {
-            scrub_file_telemetry_domains(&path, visited, report)?;
+            scrub_file_telemetry_domains(&path, entry_meta.len(), canon_root, visited, report)?;
         }
     }
     Ok(())
@@ -242,65 +261,139 @@ fn walk_dir_scrub(
 /// Applies all targeted C++ source patches AND recursively scrubs telemetry domains across
 /// all known Chromium telemetry target subtrees under `chromium_src_root`.
 pub fn apply_chromium_telemetry_strip(chromium_src_root: &Path) -> io::Result<StripTelemetryReport> {
+    let canon_root = fs::canonicalize(chromium_src_root)?;
     let mut report = StripTelemetryReport::default();
     let mut visited: HashSet<PathBuf> = HashSet::new();
 
     // 1. Apply deterministic C++ behavior patches and scrub domains in patched files
     for patch in CHROMIUM_SOURCE_PATCHES {
         let full_path: PathBuf = chromium_src_root.join(patch.relative_path);
-        if full_path.exists() {
-            let meta = fs::symlink_metadata(&full_path)?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            visited.insert(full_path.clone());
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(canon_path) = fs::canonicalize(&full_path) else {
+            continue;
+        };
+        if !canon_path.starts_with(&canon_root) {
+            continue;
+        }
+        if visited.insert(canon_path.clone()) {
             report.files_scanned += 1;
+        }
 
-            let content = fs::read_to_string(&full_path)?;
-            let mut modified = content.clone();
+        let content = fs::read_to_string(&canon_path)?;
+        let mut modified = std::borrow::Cow::Borrowed(content.as_str());
+        let mut changed = false;
 
-            if modified.contains(patch.target_pattern) && !modified.contains("[SINGULARITY]") {
-                modified = modified.replacen(patch.target_pattern, patch.replacement, 1);
-                report.patches_applied += 1;
-            }
+        if modified.contains(patch.target_pattern) && !modified.contains(patch.replacement) {
+            modified =
+                std::borrow::Cow::Owned(modified.replacen(patch.target_pattern, patch.replacement, 1));
+            report.patches_applied += 1;
+            changed = true;
+        }
 
-            let (scrubbed, count) = scrub_source_buffer(&modified);
-            if count > 0 {
-                modified = scrubbed;
-                report.urls_neutered += count;
-            }
+        if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&modified) {
+            modified = std::borrow::Cow::Owned(scrubbed);
+            report.urls_neutered += count;
+            changed = true;
+        }
 
-            if modified != content {
-                fs::write(&full_path, modified)?;
-            }
+        if changed {
+            fs::write(&canon_path, modified.as_bytes())?;
         }
     }
 
     // 2. Recursively scrub all known Chromium telemetry target subtrees beyond the hardcoded patches
     for &subdir in TELEMETRY_SCAN_SUBDIRS {
         let target_dir = chromium_src_root.join(subdir);
-        if target_dir.exists() {
-            walk_dir_scrub(&target_dir, &mut visited, &mut report)?;
+        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
         }
+        let Ok(canon_dir) = fs::canonicalize(&target_dir) else {
+            continue;
+        };
+        if !canon_dir.starts_with(&canon_root) {
+            continue;
+        }
+        walk_dir_scrub(&canon_dir, &canon_root, &mut visited, &mut report)?;
     }
 
     Ok(report)
 }
 
-/// Scrubs an arbitrary C++ source buffer of all Google telemetry endpoints in-memory.
-pub fn scrub_source_buffer(source: &str) -> (String, usize) {
-    let mut scrubbed = source.to_string();
-    let mut total_replaced = 0;
-
-    for &domain in TELEMETRY_DOMAINS_BLACKLIST {
-        let count = scrubbed.matches(domain).count();
-        if count > 0 {
-            scrubbed = scrubbed.replace(domain, "0.0.0.0.invalid");
-            total_replaced += count;
+/// Fast ASCII case-insensitive substring presence check (zero heap allocation).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hay.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        let b = hay[i];
+        if b == first || b == first_upper {
+            if hay[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+                return true;
+            }
         }
+        i += 1;
+    }
+    false
+}
+
+/// Scrubs telemetry endpoints only when at least one blacklisted domain is present,
+/// returning `None` with zero buffer copy on clean files.
+fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
+    // Every entry in `TELEMETRY_DOMAINS_BLACKLIST` contains "google": fast-reject clean files
+    // in a single zero-allocation scan before allocating any lowercased copy.
+    if !contains_ascii_ci(source, b"google") {
+        return None;
     }
 
-    (scrubbed, total_replaced)
+    let mut lower = source.to_ascii_lowercase();
+    let mut scrubbed: Option<String> = None;
+    let mut total_replaced = 0usize;
+
+    for &domain in TELEMETRY_DOMAINS_BLACKLIST {
+        let Some(first_rel) = lower.find(domain) else {
+            continue;
+        };
+        let cur_src: &str = scrubbed.as_deref().unwrap_or(source);
+        let mut out = String::with_capacity(cur_src.len());
+        let mut cursor = 0usize;
+        let mut found = 0usize;
+        let mut next_match = Some(first_rel);
+        while let Some(abs) = next_match {
+            out.push_str(&cur_src[cursor..abs]);
+            out.push_str("0.0.0.0.invalid");
+            cursor = abs + domain.len();
+            found += 1;
+            next_match = lower[cursor..].find(domain).map(|rel| cursor + rel);
+        }
+        out.push_str(&cur_src[cursor..]);
+        lower = out.to_ascii_lowercase();
+        scrubbed = Some(out);
+        total_replaced += found;
+    }
+
+    scrubbed.map(|s| (s, total_replaced))
+}
+
+/// Scrubs an arbitrary C++ source buffer of all Google telemetry endpoints in-memory (case-insensitive).
+pub fn scrub_source_buffer(source: &str) -> (String, usize) {
+    match scrub_source_buffer_if_matched(source) {
+        Some(res) => res,
+        None => (source.to_string(), 0),
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +489,67 @@ mod tests {
         let report2 = apply_chromium_telemetry_strip(&root).expect("strip telemetry 2nd pass");
         assert_eq!(report2.patches_applied, 0);
         assert_eq!(report2.urls_neutered, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_canvas2d_nullsafe_csprng_webgl_vendor_and_case_insensitive_scrub() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "singularity_strip_telemetry_sec_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let canvas_path = root.join(
+            "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
+        );
+        fs::create_dir_all(canvas_path.parent().unwrap()).unwrap();
+        fs::write(
+            &canvas_path,
+            "ImageData* BaseRenderingContext2D::getImageDataInternal() {\n  return image_data;\n}\n",
+        )
+        .unwrap();
+
+        let webgl_path = root.join(
+            "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
+        );
+        fs::create_dir_all(webgl_path.parent().unwrap()).unwrap();
+        fs::write(
+            &webgl_path,
+            "switch (pname) {\n  case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:\n    return v;\n  case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:\n    return r;\n}\n",
+        )
+        .unwrap();
+
+        let report = apply_chromium_telemetry_strip(&root).expect("strip telemetry");
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.patches_applied, 3);
+
+        let canvas_after = fs::read_to_string(&canvas_path).unwrap();
+        assert!(canvas_after.contains("base::RandUint64()"));
+        assert!(canvas_after.contains("if (const StringImpl* impl = origin_str.Impl())"));
+
+        let webgl_after = fs::read_to_string(&webgl_path).unwrap();
+        assert!(webgl_after.contains("[SINGULARITY_VENDOR]"));
+        assert!(webgl_after.contains("Google Inc. (Generic)"));
+        assert!(webgl_after.contains("ANGLE (Generic, Vulkan 1.3.0)"));
+
+        let report2 = apply_chromium_telemetry_strip(&root).expect("2nd pass");
+        assert_eq!(report2.patches_applied, 0);
+
+        // Case-insensitive scrubbing preserving non-ASCII UTF-8 comments
+        let (scrubbed, count) = scrub_source_buffer(
+            "// résumé\nconst char* a = \"HTTPS://SAFEBROWSING.GOOGLEAPIS.COM/v4\";\nconst char* b = \"Clients4.Google.Com\";\n",
+        );
+        assert_eq!(count, 2);
+        assert!(scrubbed.contains("résumé"));
+        assert!(!scrubbed.to_ascii_lowercase().contains("safebrowsing.googleapis.com"));
+        assert!(!scrubbed.to_ascii_lowercase().contains("clients4.google.com"));
 
         let _ = fs::remove_dir_all(&root);
     }

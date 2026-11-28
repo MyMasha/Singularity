@@ -10,6 +10,7 @@
 //!    hardened child WebView2 inside `tao` with **zero `window.ipc` exposure**, fail-closed
 //!    local-IPC/file/policy navigation filtering, and native fullscreen + history COM callbacks.
 
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,10 +54,10 @@ fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option
     }
 }
 
-/// Strictly parses an `http://` or `https://` URL (case-insensitive) and returns the normalized
-/// lowercase host with userinfo, port, and trailing `.` removed. Returns `None` for non-HTTP(S)
-/// schemes, control characters, empty/ambiguous authorities, or invalid ports.
-fn extract_http_host(url: &str) -> Option<String> {
+/// Strictly parses an `http://` or `https://` URL (case-insensitive) and returns the validated
+/// host slice with userinfo, port, and trailing `.` removed (zero heap allocation). Returns `None`
+/// for non-HTTP(S) schemes, control characters, empty/ambiguous authorities, or invalid ports.
+fn extract_http_host_slice(url: &str) -> Option<&str> {
     if url.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return None;
     }
@@ -96,7 +97,7 @@ fn extract_http_host(url: &str) -> Option<String> {
                 return None;
             }
         }
-        return Some(host.to_ascii_lowercase());
+        return Some(host);
     }
 
     if hostport.contains('[') || hostport.contains(']') {
@@ -121,7 +122,7 @@ fn extract_http_host(url: &str) -> Option<String> {
         None => hostport,
     };
 
-    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let host = raw_host.trim_end_matches('.');
     if host.is_empty() || host.contains('%') || host.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
@@ -129,18 +130,22 @@ fn extract_http_host(url: &str) -> Option<String> {
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host == domain
-        || (host.len() > domain.len()
-            && host.ends_with(domain)
-            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+    if host.len() == domain.len() {
+        host.eq_ignore_ascii_case(domain)
+    } else if host.len() > domain.len() {
+        let split = host.len() - domain.len();
+        host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
+    } else {
+        false
+    }
 }
 
 /// Returns a human-readable streaming service label when `url` requires the signed VMP/PlayReady
 /// DRM engine (`Netflix`, `Disney+`, `Prime Video`, `Canal+`, `Apple TV+`, `Max`, etc.).
 pub fn drm_service_label(url: &str) -> Option<&'static str> {
-    let host = extract_http_host(url)?;
+    let host = extract_http_host_slice(url)?;
     for &(domain, label) in VMP_DRM_DOMAINS {
-        if host_matches_domain(&host, domain) {
+        if host_matches_domain(host, domain) {
             return Some(label);
         }
     }
@@ -157,10 +162,13 @@ pub fn requires_vmp_drm_engine(url: &str) -> bool {
 /// strictly limited to `http://` and `https://` URLs when either `manually_pinned` is active
 /// or `requires_vmp_drm_engine(url)` matches.
 pub fn should_use_drm_engine(url: &str, manually_pinned: bool) -> bool {
-    if extract_http_host(url).is_none() {
+    let Some(host) = extract_http_host_slice(url) else {
         return false;
-    }
-    manually_pinned || requires_vmp_drm_engine(url)
+    };
+    manually_pinned
+        || VMP_DRM_DOMAINS
+            .iter()
+            .any(|&(domain, _)| host_matches_domain(host, domain))
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -388,20 +396,14 @@ fn read_manifest_version(dir: &Path) -> Option<(String, Vec<u64>)> {
     Some((ver_str, parsed))
 }
 
-fn find_newest_widevine_candidate(roots: &[PathBuf]) -> Option<(String, PathBuf)> {
-    let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+fn collect_widevine_candidates_sorted(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
 
     let mut consider = |ver_str: String, parsed: Vec<u64>, dir: PathBuf| {
         if !is_valid_widevine_cdm_dir(&dir) {
             return;
         }
-        let replace = match best.as_ref() {
-            Some((best_ver, _, _)) => parsed > *best_ver,
-            None => true,
-        };
-        if replace {
-            best = Some((parsed, ver_str, dir));
-        }
+        candidates.push((parsed, ver_str, dir));
     };
 
     for root in roots {
@@ -440,7 +442,115 @@ fn find_newest_widevine_candidate(roots: &[PathBuf]) -> Option<(String, PathBuf)
         }
     }
 
-    best.map(|(_, ver_str, dir)| (ver_str, dir))
+    // Stable sort descending by parsed numeric version so higher versions win,
+    // and earlier (more trusted) roots take precedence on version ties.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates
+        .into_iter()
+        .map(|(_, ver_str, dir)| (ver_str, dir))
+        .collect()
+}
+
+fn find_newest_widevine_candidate(roots: &[PathBuf]) -> Option<(String, PathBuf)> {
+    collect_widevine_candidates_sorted(roots).into_iter().next()
+}
+
+#[cfg(target_os = "windows")]
+fn verify_authenticode_signed_file(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    #[repr(C)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut core::ffi::c_void,
+        pg_known_subject: *const Guid,
+    }
+    #[repr(C)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut core::ffi::c_void,
+        p_sip_client_data: *mut core::ffi::c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WinTrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut core::ffi::c_void,
+        pwsz_url_reference: *const u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut core::ffi::c_void,
+    }
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(
+            hwnd: *mut core::ffi::c_void,
+            pg_action_id: *mut Guid,
+            p_wvt_data: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_REVOCATION_CHECK_CHAIN: u32 = 0x0000_0040;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
+    }
+    let mut action = Guid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: core::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: core::ptr::null_mut(),
+        pg_known_subject: core::ptr::null(),
+    };
+    let mut data = WinTrustData {
+        cb_struct: core::mem::size_of::<WinTrustData>() as u32,
+        p_policy_callback_data: core::ptr::null_mut(),
+        p_sip_client_data: core::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: core::ptr::null_mut(),
+        pwsz_url_reference: core::ptr::null(),
+        dw_prov_flags: WTD_REVOCATION_CHECK_CHAIN,
+        dw_ui_context: 0,
+        p_signature_settings: core::ptr::null_mut(),
+    };
+    let status = unsafe {
+        let st = WinVerifyTrust(
+            (-1isize) as *mut core::ffi::c_void,
+            &mut action,
+            &mut data as *mut WinTrustData as *mut core::ffi::c_void,
+        );
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(
+            (-1isize) as *mut core::ffi::c_void,
+            &mut action,
+            &mut data as *mut WinTrustData as *mut core::ffi::c_void,
+        );
+        st
+    };
+    status == 0
 }
 
 #[cfg(target_os = "windows")]
@@ -533,18 +643,7 @@ fn copy_widevine_tree_no_symlinks(
 #[cfg(target_os = "windows")]
 fn collect_windows_widevine_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local_app_data);
-        roots.push(base.join("Google").join("Chrome").join("User Data").join("WidevineCdm"));
-        roots.push(base.join("Microsoft").join("Edge").join("User Data").join("WidevineCdm"));
-        roots.push(
-            base.join("BraveSoftware")
-                .join("Brave-Browser")
-                .join("User Data")
-                .join("WidevineCdm"),
-        );
-    }
-
+    // Prefer admin-protected `%ProgramFiles%` installations before user-writable `%LOCALAPPDATA%`.
     if let Ok(program_files) = std::env::var("ProgramFiles") {
         let chrome_app = PathBuf::from(program_files)
             .join("Google")
@@ -571,6 +670,18 @@ fn collect_windows_widevine_search_roots() -> Vec<PathBuf> {
                 }
             }
         }
+    }
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        roots.push(base.join("Google").join("Chrome").join("User Data").join("WidevineCdm"));
+        roots.push(base.join("Microsoft").join("Edge").join("User Data").join("WidevineCdm"));
+        roots.push(
+            base.join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data")
+                .join("WidevineCdm"),
+        );
     }
 
     roots
@@ -611,6 +722,7 @@ fn resolve_valid_cef_widevine_hint_dir(widevine_root: &Path) -> Option<PathBuf> 
     Some(canon_candidate)
 }
 
+#[cfg(test)]
 fn existing_cef_widevine_is_valid(widevine_root: &Path) -> bool {
     resolve_valid_cef_widevine_hint_dir(widevine_root).is_some()
 }
@@ -621,78 +733,106 @@ fn bootstrap_windows_cef_widevine_cdm(cef_profile_dir: &Path) -> bool {
         return false;
     }
     let widevine_root = cef_profile_dir.join("WidevineCdm");
-    if existing_cef_widevine_is_valid(&widevine_root) {
-        return true;
+    if let Some(existing_dir) = resolve_valid_cef_widevine_hint_dir(&widevine_root) {
+        let existing_dll = existing_dir
+            .join("_platform_specific")
+            .join("win_x64")
+            .join("widevinecdm.dll");
+        if verify_authenticode_signed_file(&existing_dll) {
+            return true;
+        }
     }
 
     let search_roots = collect_windows_widevine_search_roots();
-    let Some((ver_str, src_dir)) = find_newest_widevine_candidate(&search_roots) else {
-        return false;
-    };
-
-    if !ensure_safe_dir(&widevine_root) {
+    let candidates = collect_widevine_candidates_sorted(&search_roots);
+    if candidates.is_empty() || !ensure_safe_dir(&widevine_root) {
         return false;
     }
 
-    let target_ver_dir = widevine_root.join(&ver_str);
-    if !is_valid_widevine_cdm_dir(&target_ver_dir) {
-        if let Ok(meta) = std::fs::symlink_metadata(&target_ver_dir) {
-            if is_symlink_or_reparse(&meta) {
-                return false;
-            }
-        }
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let staging_dir = widevine_root.join(format!(
-            ".staging-{}-{}-{}",
-            ver_str,
-            std::process::id(),
-            seq
-        ));
-        if let Ok(meta) = std::fs::symlink_metadata(&staging_dir) {
-            if is_symlink_or_reparse(&meta) {
-                return false;
-            }
-            let _ = std::fs::remove_dir_all(&staging_dir);
+    for (ver_str, src_dir) in candidates {
+        let src_dll = src_dir
+            .join("_platform_specific")
+            .join("win_x64")
+            .join("widevinecdm.dll");
+        if !verify_authenticode_signed_file(&src_dll) {
+            continue;
         }
 
-        let mut files_copied = 0usize;
-        let copied = copy_widevine_tree_no_symlinks(&src_dir, &staging_dir, 0, &mut files_copied)
-            && is_valid_widevine_cdm_dir(&staging_dir);
-        if !copied {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return false;
-        }
-
-        if let Ok(meta) = std::fs::symlink_metadata(&target_ver_dir) {
-            if is_symlink_or_reparse(&meta) {
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                return false;
-            }
-            if meta.is_dir() {
-                if std::fs::remove_dir_all(&target_ver_dir).is_err() {
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                    return false;
+        let target_ver_dir = widevine_root.join(&ver_str);
+        let target_dll = target_ver_dir
+            .join("_platform_specific")
+            .join("win_x64")
+            .join("widevinecdm.dll");
+        if !(is_valid_widevine_cdm_dir(&target_ver_dir)
+            && verify_authenticode_signed_file(&target_dll))
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&target_ver_dir) {
+                if is_symlink_or_reparse(&meta) {
+                    continue;
                 }
-            } else if std::fs::remove_file(&target_ver_dir).is_err() {
+            }
+            let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let staging_dir = widevine_root.join(format!(
+                ".staging-{}-{}-{}",
+                ver_str,
+                std::process::id(),
+                seq
+            ));
+            if let Ok(meta) = std::fs::symlink_metadata(&staging_dir) {
+                if is_symlink_or_reparse(&meta) {
+                    continue;
+                }
                 let _ = std::fs::remove_dir_all(&staging_dir);
-                return false;
+            }
+
+            let mut files_copied = 0usize;
+            let staged_dll = staging_dir
+                .join("_platform_specific")
+                .join("win_x64")
+                .join("widevinecdm.dll");
+            let copied = copy_widevine_tree_no_symlinks(&src_dir, &staging_dir, 0, &mut files_copied)
+                && is_valid_widevine_cdm_dir(&staging_dir)
+                && verify_authenticode_signed_file(&staged_dll);
+            if !copied {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                continue;
+            }
+
+            if let Ok(meta) = std::fs::symlink_metadata(&target_ver_dir) {
+                if is_symlink_or_reparse(&meta) {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    continue;
+                }
+                if meta.is_dir() {
+                    if std::fs::remove_dir_all(&target_ver_dir).is_err() {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                        continue;
+                    }
+                } else if std::fs::remove_file(&target_ver_dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    continue;
+                }
+            }
+
+            if std::fs::rename(&staging_dir, &target_ver_dir).is_err() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                continue;
             }
         }
 
-        if std::fs::rename(&staging_dir, &target_ver_dir).is_err() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+        let abs_ver_dir = std::fs::canonicalize(&target_ver_dir).unwrap_or(target_ver_dir);
+        let clean_abs = strip_win_verbatim_prefix(&abs_ver_dir);
+        let hint_json = serde_json::json!({ "Path": clean_abs });
+        let Ok(bytes) = serde_json::to_vec(&hint_json) else {
             return false;
+        };
+        let hint_path = widevine_root.join("latest-component-updated-widevine-cdm");
+        if atomic_write_regular_file(&hint_path, &bytes) {
+            return true;
         }
     }
 
-    let abs_ver_dir = std::fs::canonicalize(&target_ver_dir).unwrap_or(target_ver_dir);
-    let clean_abs = strip_win_verbatim_prefix(&abs_ver_dir);
-    let hint_json = serde_json::json!({ "Path": clean_abs });
-    let Ok(bytes) = serde_json::to_vec(&hint_json) else {
-        return false;
-    };
-    let hint_path = widevine_root.join("latest-component-updated-widevine-cdm");
-    atomic_write_regular_file(&hint_path, &bytes)
+    false
 }
 
 /// Prepares the Chromium CEF profile for Widevine CDM playback:
@@ -755,15 +895,17 @@ mod windows_drm {
     /// Normalizes HTTP(S)/WS(S) scheme prefixes to lowercase `http://`/`https://` so
     /// `check_navigation_policy` (which requires lowercase `http://`/`https://`) enforces
     /// Mullvad Kill-Switch, Emergency Lockdown, and Adblocker uniformly across subresources & WS.
-    fn normalize_drm_policy_url(trimmed: &str) -> Option<String> {
-        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
-            Some(format!("https://{rest}"))
+    fn normalize_drm_policy_url(trimmed: &str) -> Option<Cow<'_, str>> {
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            Some(Cow::Borrowed(trimmed))
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+            Some(Cow::Owned(format!("https://{rest}")))
         } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
-            Some(format!("http://{rest}"))
+            Some(Cow::Owned(format!("http://{rest}")))
         } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "wss://") {
-            Some(format!("https://{rest}"))
+            Some(Cow::Owned(format!("https://{rest}")))
         } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "ws://") {
-            Some(format!("http://{rest}"))
+            Some(Cow::Owned(format!("http://{rest}")))
         } else {
             None
         }
@@ -820,7 +962,7 @@ mod windows_drm {
         {
             return false;
         }
-        if extract_http_host(trimmed).is_none() {
+        if extract_http_host_slice(trimmed).is_none() {
             return false;
         }
         let Some(policy_url) = normalize_drm_policy_url(trimmed) else {
@@ -925,9 +1067,11 @@ mod windows_drm {
                     {
                         return false;
                     }
-                    if extract_http_host(&nav_url).is_some() {
+                    if extract_http_host_slice(&nav_url).is_some() {
                         if let Ok(mut guard) = nav_last_url.lock() {
-                            *guard = nav_url.clone();
+                            if *guard != nav_url {
+                                *guard = nav_url.clone();
+                            }
                         }
                         (nav_sink)(CefCallbackEvent::AddressChanged {
                             tab_id,
@@ -937,7 +1081,7 @@ mod windows_drm {
                     true
                 })
                 .with_new_window_req_handler(move |req_url, _features| {
-                    if extract_http_host(&req_url).is_some()
+                    if extract_http_host_slice(&req_url).is_some()
                         && !is_blocked_local_ipc_url(&req_url, bind_port)
                         && (nw_policy_cb)(&req_url)
                     {
@@ -950,9 +1094,11 @@ mod windows_drm {
                     wry::NewWindowResponse::Deny
                 })
                 .with_on_page_load_handler(move |event, load_url| {
-                    if extract_http_host(&load_url).is_some() {
+                    if extract_http_host_slice(&load_url).is_some() {
                         if let Ok(mut guard) = pl_last_url.lock() {
-                            *guard = load_url.clone();
+                            if *guard != load_url {
+                                *guard = load_url.clone();
+                            }
                         }
                         match event {
                             wry::PageLoadEvent::Started => {
@@ -990,9 +1136,10 @@ mod windows_drm {
                 .map_err(|e| format!("Failed to spawn DRM WebView2 tab: {}", e))?;
 
             // Attach native WebView2 COM handlers directly on `ICoreWebView2` (zero JS injection!).
+            // Fail closed if any security-critical COM filter registration fails.
             let core_wv = webview.webview();
             let core_env = webview.environment();
-            unsafe {
+            let com_filters_res: Result<(), String> = unsafe {
                 if let Ok(settings) = core_wv.Settings() {
                     let _ = settings.SetIsStatusBarEnabled(false);
                 }
@@ -1023,16 +1170,20 @@ mod windows_drm {
                             Ok(())
                         },
                     ));
-                let _ = core_wv.add_FrameNavigationStarting(&frame_nav_handler, &mut frame_nav_token);
+                core_wv
+                    .add_FrameNavigationStarting(&frame_nav_handler, &mut frame_nav_token)
+                    .map_err(|e| format!("Failed registering FrameNavigationStarting filter: {e}"))?;
 
                 // 2. Network-layer subresource filter across ALL resource contexts (fetch, XHR,
                 //    scripts, media, images, iframes, WebSockets) — short-circuits disallowed
                 //    requests with a synthetic 403 before WebView2 opens any socket.
                 let wildcard_filter = webview2_com::CoTaskMemPWSTR::from("*");
-                let _ = core_wv.AddWebResourceRequestedFilter(
-                    *wildcard_filter.as_ref().as_pcwstr(),
-                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                );
+                core_wv
+                    .AddWebResourceRequestedFilter(
+                        *wildcard_filter.as_ref().as_pcwstr(),
+                        webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )
+                    .map_err(|e| format!("Failed registering WebResourceRequested filter: {e}"))?;
                 let res_policy_cb = Arc::clone(&nav_policy);
                 let mut res_token: i64 = 0;
                 let res_handler = webview2_com::WebResourceRequestedEventHandler::create(Box::new(
@@ -1074,8 +1225,18 @@ mod windows_drm {
                         Ok(())
                     },
                 ));
-                let _ = core_wv.add_WebResourceRequested(&res_handler, &mut res_token);
+                core_wv
+                    .add_WebResourceRequested(&res_handler, &mut res_token)
+                    .map_err(|e| format!("Failed registering WebResourceRequested handler: {e}"))?;
+                Ok(())
+            };
+            if let Err(err) = com_filters_res {
+                let _ = webview.set_visible(false);
+                let _ = unsafe { webview.controller().Close() };
+                return Err(err);
+            }
 
+            unsafe {
                 let fs_sink = Arc::clone(&sink);
                 let mut fs_token: i64 = 0;
                 let fs_handler = webview2_com::ContainsFullScreenElementChangedEventHandler::create(
@@ -1119,7 +1280,7 @@ mod windows_drm {
                             let mut src_pwstr = Default::default();
                             if wv.Source(&mut src_pwstr).is_ok() {
                                 let src = webview2_com::take_pwstr(src_pwstr);
-                                if extract_http_host(&src).is_some() {
+                                if extract_http_host_slice(&src).is_some() {
                                     let changed = hist_last_url
                                         .lock()
                                         .map(|mut g| {
@@ -1179,7 +1340,9 @@ mod windows_drm {
             if let Ok(current) = self.webview.url() {
                 if !current.is_empty() {
                     if let Ok(mut guard) = self.last_url.lock() {
-                        *guard = current.clone();
+                        if *guard != current {
+                            *guard = current.clone();
+                        }
                     }
                     return Some(current);
                 }
@@ -1269,13 +1432,12 @@ mod windows_drm {
         }
 
         pub fn set_audio_muted(&self, muted: bool) -> bool {
+            const MUTE_JS: &str = "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;});}catch(_e){}})();";
+            const UNMUTE_JS: &str = "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.muted=false;});}catch(_e){}})();";
             self.muted.store(muted, Ordering::Release);
-            let flag = if muted { "true" } else { "false" };
-            let js = format!(
-                "(function(){{try{{document.querySelectorAll('video,audio').forEach(function(m){{m.muted={};}});}}catch(_e){{}}}})();",
-                flag
-            );
-            self.webview.evaluate_script(&js).is_ok()
+            self.webview
+                .evaluate_script(if muted { MUTE_JS } else { UNMUTE_JS })
+                .is_ok()
         }
 
         pub fn is_audio_muted(&self) -> bool {
@@ -1323,13 +1485,11 @@ pub fn inspect_widevine_status(cef_profile_dir: &Path) -> WidevineStatusReport {
     let mut detected_version: Option<String> = None;
 
     for cdm_root in [&direct_root, &nested_root] {
-        if existing_cef_widevine_is_valid(cdm_root) {
-            if let Some(valid_dir) = resolve_valid_cef_widevine_hint_dir(cdm_root) {
-                if let Some((ver, _)) = read_manifest_version(&valid_dir) {
-                    detected_version = Some(ver);
-                    ready_dir = Some(valid_dir);
-                    break;
-                }
+        if let Some(valid_dir) = resolve_valid_cef_widevine_hint_dir(cdm_root) {
+            if let Some((ver, _)) = read_manifest_version(&valid_dir) {
+                detected_version = Some(ver);
+                ready_dir = Some(valid_dir);
+                break;
             }
         } else if std::fs::symlink_metadata(
             cdm_root.join("latest-component-updated-widevine-cdm"),
@@ -1862,5 +2022,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&no_dll_profile);
         let _ = std::fs::remove_dir_all(&roaming);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_verify_authenticode_rejects_unsigned_and_missing_widevine_dll() {
+        let dir = unique_test_dir("authenticode_reject");
+        let unsigned_dll = dir.join("widevinecdm.dll");
+        std::fs::write(&unsigned_dll, b"MZ-unsigned-dummy-widevine-payload")
+            .expect("write unsigned dummy dll");
+        assert!(
+            !verify_authenticode_signed_file(&unsigned_dll),
+            "Unsigned dummy DLL must fail WinVerifyTrust Authenticode verification"
+        );
+        assert!(
+            !verify_authenticode_signed_file(&dir.join("nonexistent.dll")),
+            "Missing DLL must fail WinVerifyTrust Authenticode verification"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

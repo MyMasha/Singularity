@@ -49,30 +49,32 @@ pub(super) fn handle_web_proxy(
         }
     };
 
-    {
+    let blocked_rule = {
         let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let decision = shell.core.adblocker.evaluate_request(
+        match shell.core.adblocker.evaluate_request(
             &scrubbed_url,
             &host,
             &host,
             NetworkResourceType::MainFrameDocument,
-        );
-        if let FilterDecision::BlockedByDomainRule(rule)
-        | FilterDecision::BlockedByPatternRule(rule) = decision
-        {
-            let blocked_html = render_proxy_error_page(
-                &scrubbed_url,
-                "SINGULARITY SHIELD — TRACKER BLOCKED",
-                &format!("Filter rule: {}", rule),
-            );
-            return HttpResponse::new(
-                "200 OK",
-                "text/html; charset=utf-8",
-                blocked_html.into_bytes(),
-            )
-            .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP);
+        ) {
+            FilterDecision::BlockedByDomainRule(rule)
+            | FilterDecision::BlockedByPatternRule(rule) => Some(rule),
+            _ => None,
         }
         // NOTE: Never mutate persistent browsing history on a `GET /api/web_proxy` request.
+    };
+    if let Some(rule) = blocked_rule {
+        let blocked_html = render_proxy_error_page(
+            &scrubbed_url,
+            "SINGULARITY SHIELD — TRACKER BLOCKED",
+            &format!("Filter rule: {}", rule),
+        );
+        return HttpResponse::new(
+            "200 OK",
+            "text/html; charset=utf-8",
+            blocked_html.into_bytes(),
+        )
+        .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP);
     }
 
     let (body_bytes, content_type, is_html) =
@@ -123,11 +125,27 @@ pub(super) fn is_allowed_public_ip(ip: IpAddr) -> bool {
         && crate::winhttp_client::is_public_routable_ip(ip)
 }
 
-/// Spawns `curl` on non-Windows platforms. On Windows, Singularity uses native `winhttp.dll`
-/// (`crate::winhttp_client`) so ZERO `curl.exe` child processes are ever spawned at runtime.
+/// Spawns `curl` on non-Windows platforms with all proxy environment variables stripped and
+/// `--noproxy *` / `--max-redirs 0` enforced so `--resolve` DNS pinning and SSRF/Kill-Switch
+/// checks can never be bypassed by external proxy settings. On Windows, Singularity uses native
+/// `winhttp.dll` (`crate::winhttp_client`) so ZERO `curl.exe` child processes are ever spawned.
 #[cfg(not(target_os = "windows"))]
 pub(super) fn system_curl_command() -> Command {
-    Command::new("curl")
+    let mut cmd = Command::new("curl");
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.args(["--noproxy", "*", "--max-redirs", "0"]);
+    cmd
 }
 
 /// Executes `curl` and streams `ChildStdout` with a strict byte ceiling (`max_total_bytes`).
@@ -185,6 +203,12 @@ pub(super) fn run_curl_bounded(mut cmd: Command, max_total_bytes: usize) -> Opti
 }
 
 pub(super) fn rewrite_duckduckgo_proxy_url(url: &str) -> String {
+    let Some((_, query_part)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    if !query_part.split('&').any(|kv| kv.starts_with("q=")) {
+        return url.to_string();
+    }
     let is_ddg_host = parse_http_url_authority(url)
         .ok()
         .map(|(h, _)| {
@@ -192,13 +216,11 @@ pub(super) fn rewrite_duckduckgo_proxy_url(url: &str) -> String {
             is_ddg && h != "html.duckduckgo.com"
         })
         .unwrap_or(false);
-    let has_query_q = url
-        .split_once('?')
-        .map(|(_, q)| q.split('&').any(|kv| kv.starts_with("q=")))
-        .unwrap_or(false);
-    if is_ddg_host && has_query_q {
-        let query_part = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-        format!("https://html.duckduckgo.com/html/?{}", query_part)
+    if is_ddg_host {
+        let mut out = String::with_capacity("https://html.duckduckgo.com/html/?".len() + query_part.len());
+        out.push_str("https://html.duckduckgo.com/html/?");
+        out.push_str(query_part);
+        out
     } else {
         url.to_string()
     }
@@ -219,8 +241,10 @@ pub(super) fn fetch_and_rewrite_external_page(
         None
     };
 
-    for _hop in 0..=MAX_PROXY_REDIRECTS {
-        current_url = strip_trailing_dot_from_url_host(&current_url);
+    for hop in 0..=MAX_PROXY_REDIRECTS {
+        if hop > 0 {
+            current_url = strip_trailing_dot_from_url_host(&current_url);
+        }
         let (host, port) = match parse_http_url_authority(&current_url) {
             Ok(hp) => hp,
             Err(reason) => {
@@ -366,15 +390,16 @@ pub(super) fn fetch_and_rewrite_external_page(
             continue;
         }
 
-        let capped = &body_vec[..body_vec.len().min(MAX_PROXY_BODY_BYTES)];
+        let mut body_vec = body_vec;
+        body_vec.truncate(MAX_PROXY_BODY_BYTES);
         let (safe_ct, is_html) =
-            classify_safe_proxy_content_type(raw_content_type.as_deref(), capped);
+            classify_safe_proxy_content_type(raw_content_type.as_deref(), &body_vec);
 
         if !is_html {
-            return (capped.to_vec(), safe_ct, false);
+            return (body_vec, safe_ct, false);
         }
 
-        let raw_html = String::from_utf8_lossy(capped).into_owned();
+        let raw_html = String::from_utf8_lossy(&body_vec);
         let origin_base = escape_html_str(&extract_origin_base(&current_url));
 
         let base_injection = format!(
@@ -398,11 +423,10 @@ pub(super) fn fetch_and_rewrite_external_page(
             rewritten.push_str(&raw_html[insert_pos..]);
             return (rewritten.into_bytes(), safe_ct, true);
         }
-        return (
-            format!("{}{}", base_injection, raw_html).into_bytes(),
-            safe_ct,
-            true,
-        );
+        let mut rewritten = String::with_capacity(base_injection.len() + raw_html.len());
+        rewritten.push_str(&base_injection);
+        rewritten.push_str(&raw_html);
+        return (rewritten.into_bytes(), safe_ct, true);
     }
 
     let err_html = render_proxy_error_page(
@@ -419,53 +443,74 @@ pub(super) fn fetch_and_rewrite_external_page(
 pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]) -> (&'static str, bool) {
     let media = raw_ct
         .and_then(|s| s.split(';').next())
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if let Some(ref m) = media {
-        return match m.as_str() {
-            "text/html" | "application/xhtml+xml" => {
-                if detect_image_magic_mime(body).is_some() || body.starts_with(b"%PDF-") {
-                    ("application/octet-stream", false)
-                } else {
-                    ("text/html; charset=utf-8", true)
-                }
-            }
-            "text/plain" => ("text/plain; charset=utf-8", false),
-            "text/css" => ("text/css; charset=utf-8", false),
-            "application/json" => ("application/json; charset=utf-8", false),
-            s if s.ends_with("+json") => ("application/json; charset=utf-8", false),
-            "image/png" => match detect_image_magic_mime(body) {
+    if let Some(m) = media {
+        if m.eq_ignore_ascii_case("text/html") || m.eq_ignore_ascii_case("application/xhtml+xml") {
+            return if detect_image_magic_mime(body).is_some() || body.starts_with(b"%PDF-") {
+                ("application/octet-stream", false)
+            } else {
+                ("text/html; charset=utf-8", true)
+            };
+        }
+        if m.eq_ignore_ascii_case("text/plain") {
+            return ("text/plain; charset=utf-8", false);
+        }
+        if m.eq_ignore_ascii_case("text/css") {
+            return ("text/css; charset=utf-8", false);
+        }
+        if m.eq_ignore_ascii_case("application/json")
+            || (m.len() >= 5 && m.as_bytes()[m.len() - 5..].eq_ignore_ascii_case(b"+json"))
+        {
+            return ("application/json; charset=utf-8", false);
+        }
+        if m.eq_ignore_ascii_case("image/png") {
+            return match detect_image_magic_mime(body) {
                 Some("image/png") => ("image/png", false),
                 _ => ("application/octet-stream", false),
-            },
-            "image/jpeg" | "image/jpg" => match detect_image_magic_mime(body) {
+            };
+        }
+        if m.eq_ignore_ascii_case("image/jpeg") || m.eq_ignore_ascii_case("image/jpg") {
+            return match detect_image_magic_mime(body) {
                 Some("image/jpeg") => ("image/jpeg", false),
                 _ => ("application/octet-stream", false),
-            },
-            "image/gif" => match detect_image_magic_mime(body) {
+            };
+        }
+        if m.eq_ignore_ascii_case("image/gif") {
+            return match detect_image_magic_mime(body) {
                 Some("image/gif") => ("image/gif", false),
                 _ => ("application/octet-stream", false),
-            },
-            "image/webp" => match detect_image_magic_mime(body) {
+            };
+        }
+        if m.eq_ignore_ascii_case("image/webp") {
+            return match detect_image_magic_mime(body) {
                 Some("image/webp") => ("image/webp", false),
                 _ => ("application/octet-stream", false),
-            },
-            "image/x-icon" | "image/vnd.microsoft.icon" => match detect_image_magic_mime(body) {
+            };
+        }
+        if m.eq_ignore_ascii_case("image/x-icon")
+            || m.eq_ignore_ascii_case("image/vnd.microsoft.icon")
+        {
+            return match detect_image_magic_mime(body) {
                 Some("image/x-icon") => ("image/x-icon", false),
                 _ => ("application/octet-stream", false),
-            },
-            "image/svg+xml" => {
-                if std::str::from_utf8(body).map(is_safe_svg).unwrap_or(false) {
-                    ("image/svg+xml", false)
-                } else {
-                    ("text/plain; charset=utf-8", false)
-                }
-            }
-            "application/pdf" if body.starts_with(b"%PDF-") => ("application/pdf", false),
-            "application/xml" | "text/xml" => ("text/plain; charset=utf-8", false),
-            _ => ("application/octet-stream", false),
-        };
+            };
+        }
+        if m.eq_ignore_ascii_case("image/svg+xml") {
+            return if std::str::from_utf8(body).map(is_safe_svg).unwrap_or(false) {
+                ("image/svg+xml", false)
+            } else {
+                ("text/plain; charset=utf-8", false)
+            };
+        }
+        if m.eq_ignore_ascii_case("application/pdf") && body.starts_with(b"%PDF-") {
+            return ("application/pdf", false);
+        }
+        if m.eq_ignore_ascii_case("application/xml") || m.eq_ignore_ascii_case("text/xml") {
+            return ("text/plain; charset=utf-8", false);
+        }
+        return ("application/octet-stream", false);
     }
 
     if let Some(img_mime) = detect_image_magic_mime(body) {

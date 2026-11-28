@@ -2,7 +2,9 @@
 //! Uses a local SHA-256 hash-prefix lookup table + pure-Rust Bloom filter, RFC 3492 Punycode
 //! decoding, multi-script Cyrillic/Greek/Latin confusable detection, and Levenshtein distance.
 
-use crate::blocker::{extract_etld_plus_one, normalize_host};
+use crate::blocker::{
+    extract_etld_plus_one, normalize_host, normalize_host_cow, registrable_suffix, DomainHierarchy,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -259,24 +261,35 @@ impl ThreatGuard {
         &self.protected_domains
     }
 
-    /// Adds a temporary session-only bypass for a user-acknowledged host or URL.
+    /// Adds a temporary session-only bypass for a user-acknowledged host or exact URL indicator.
+    /// When `host_or_url` includes a specific path, only that exact URL indicator is whitelisted
+    /// so other paths on shared hosting domains (e.g. `appspot.com`, `github.io`) remain protected.
     pub fn add_session_exception(&mut self, host_or_url: &str) {
         let canon = canonicalize_threat_indicator(host_or_url);
         if !canon.is_empty() {
             self.session_exceptions.insert(canon);
-        }
-        let host = normalize_host(host_or_url);
-        if !host.is_empty() {
-            self.session_exceptions.insert(host);
+        } else {
+            let host = normalize_host(host_or_url);
+            if !host.is_empty() {
+                self.session_exceptions.insert(host);
+            }
         }
     }
 
     pub fn remove_session_exception(&mut self, host_or_url: &str) -> bool {
         let canon = canonicalize_threat_indicator(host_or_url);
-        let host = normalize_host(host_or_url);
-        let a = self.session_exceptions.remove(&canon);
-        let b = self.session_exceptions.remove(&host);
-        a || b
+        if !canon.is_empty() {
+            if canon.contains('/') {
+                return self.session_exceptions.remove(&canon);
+            }
+            let host = normalize_host(host_or_url);
+            let a = self.session_exceptions.remove(&canon);
+            let b = !host.is_empty() && self.session_exceptions.remove(&host);
+            a || b
+        } else {
+            let host = normalize_host(host_or_url);
+            !host.is_empty() && self.session_exceptions.remove(&host)
+        }
     }
 
     pub fn clear_session_exceptions(&mut self) {
@@ -300,14 +313,15 @@ impl ThreatGuard {
     /// 4. Levenshtein & ASCII lookalike typosquatting detector against protected domains
     pub fn evaluate_url(&self, raw_url: &str) -> ThreatVerdict {
         let canonical_url = canonicalize_threat_indicator(raw_url);
-        let host = normalize_host(raw_url);
+        let host = normalize_host_cow(raw_url);
         if host.is_empty() && canonical_url.is_empty() {
             return ThreatVerdict::Safe;
         }
 
         // 1. Session exception check
-        if self.session_exceptions.contains(&canonical_url)
-            || self.session_exceptions.contains(&host)
+        if !self.session_exceptions.is_empty()
+            && (self.session_exceptions.contains(&canonical_url)
+                || self.session_exceptions.contains(host.as_ref()))
         {
             return ThreatVerdict::Safe;
         }
@@ -316,7 +330,8 @@ impl ThreatGuard {
         if let Some(rec) = self.lookup_indicator(&canonical_url) {
             return record_to_verdict(rec);
         }
-        for candidate_host in host_suffix_candidates(&host) {
+        let host_hierarchy = DomainHierarchy::from_host(&host);
+        for &candidate_host in host_hierarchy.as_slice() {
             if let Some(rec) = self.lookup_indicator(candidate_host) {
                 return record_to_verdict(rec);
             }
@@ -350,10 +365,15 @@ impl ThreatGuard {
     }
 
     fn check_idn_homograph(&self, raw_host: &str) -> Option<ThreatVerdict> {
+        // Fast path: pure ASCII hostnames with no `xn--` Punycode label cannot contain
+        // non-ASCII characters or mixed scripts; return immediately with zero allocations.
+        if raw_host.is_ascii() && !contains_punycode_label(raw_host) {
+            return None;
+        }
         let decoded_host = decode_idn_hostname(raw_host);
         let mut has_non_ascii = false;
         let mut mixed_scripts = false;
-        let mut all_scripts: Vec<String> = Vec::new();
+        let mut all_scripts: Vec<String> = Vec::with_capacity(3);
 
         for label in decoded_host.split('.') {
             let mut has_latin = false;
@@ -393,11 +413,11 @@ impl ThreatGuard {
         }
 
         let skeleton = confusable_ascii_skeleton(&decoded_host);
-        let skeleton_etld = extract_etld_plus_one(&skeleton);
+        let skeleton_etld = registrable_suffix(&skeleton);
         let impersonates_protected = self
             .protected_domains
             .iter()
-            .any(|p| p == &skeleton_etld || p == &skeleton);
+            .any(|p| p == skeleton_etld || p == &skeleton);
 
         if mixed_scripts || impersonates_protected {
             return Some(ThreatVerdict::IdnHomograph {
@@ -410,24 +430,27 @@ impl ThreatGuard {
     }
 
     fn check_typosquat(&self, host: &str) -> Option<ThreatVerdict> {
-        let etld = extract_etld_plus_one(host);
-        if etld.is_empty() {
+        if host.len() > MAX_DNS_HOSTNAME_BYTES {
+            return None;
+        }
+        let etld = registrable_suffix(host);
+        if etld.is_empty() || etld.len() > MAX_DNS_HOSTNAME_BYTES {
             return None;
         }
         // Legitimate exact domain or subdomain of a protected domain is safe.
-        if self.protected_domains.iter().any(|p| p == &etld) {
+        if self.protected_domains.iter().any(|p| p == etld) {
             return None;
         }
 
-        let ascii_lookalike = ascii_homoglyph_skeleton(&etld);
-        let cand_stem = etld.split('.').next().unwrap_or(&etld);
+        let ascii_lookalike = ascii_homoglyph_skeleton(etld);
+        let cand_stem = etld.split('.').next().unwrap_or(etld);
 
         for protected in &self.protected_domains {
             let prot_stem = protected.split('.').next().unwrap_or(protected);
 
             // Visual ASCII lookalike match (e.g. `paypa1.com`, `g00gle.com`, `arnazon.com`)
             if ascii_lookalike == *protected {
-                let dist = levenshtein_distance(&etld, protected).max(1);
+                let dist = levenshtein_distance(etld, protected).max(1);
                 return Some(ThreatVerdict::Typosquat {
                     suspicious_host: host.to_string(),
                     impersonated_domain: protected.clone(),
@@ -435,10 +458,16 @@ impl ThreatGuard {
                 });
             }
 
-            let dist = levenshtein_distance(&etld, protected);
+            if cand_stem.len() < 4 || prot_stem.len() < 4 {
+                continue;
+            }
             let max_allowed_dist = if protected.len() >= 11 { 2 } else { 1 };
-            if dist > 0 && dist <= max_allowed_dist && cand_stem.len() >= 4 && prot_stem.len() >= 4
-            {
+            // Length-difference lower bound skips impossible edit-distance computations.
+            if etld.len().abs_diff(protected.len()) > max_allowed_dist {
+                continue;
+            }
+            let dist = levenshtein_distance(etld, protected);
+            if dist > 0 && dist <= max_allowed_dist {
                 return Some(ThreatVerdict::Typosquat {
                     suspicious_host: host.to_string(),
                     impersonated_domain: protected.clone(),
@@ -473,76 +502,199 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+const MAX_DNS_HOSTNAME_BYTES: usize = 253;
+const MAX_DNS_LABEL_BYTES: usize = 63;
+
 fn canonicalize_threat_indicator(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
         return String::new();
     }
-    let without_scheme = trimmed
+    let without_scheme = lower
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("//"))
+        .unwrap_or(&lower);
     let without_frag = without_scheme.split('#').next().unwrap_or(without_scheme);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    let lower = without_query.to_ascii_lowercase();
-    lower.trim_end_matches('/').to_string()
+    let normalized_slashes = if without_query.contains('\\') {
+        std::borrow::Cow::Owned(without_query.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(without_query)
+    };
+
+    let (authority, path) = match normalized_slashes.find('/') {
+        Some(idx) => (&normalized_slashes[..idx], &normalized_slashes[idx..]),
+        None => (normalized_slashes.as_ref(), ""),
+    };
+
+    // Strip RFC 3986 userinfo (`user:pass@host`) using the last `@`
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+
+    // Strip trailing dot on host and default HTTP/HTTPS ports (:80 / :443)
+    let clean_authority = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, after_bracket)) => {
+                let port = after_bracket.strip_prefix(':');
+                match port {
+                    None | Some("") | Some("80") | Some("443") => format!("[{}]", ipv6),
+                    Some(p) => format!("[{}]:{}", ipv6, p),
+                }
+            }
+            None => return String::new(),
+        }
+    } else if let Some((h, port)) = host_port.rsplit_once(':') {
+        let clean_h = h.trim().trim_end_matches('.');
+        if clean_h.is_empty() {
+            return String::new();
+        }
+        match port {
+            "" | "80" | "443" => clean_h.to_string(),
+            p => format!("{}:{}", clean_h, p),
+        }
+    } else {
+        host_port.trim().trim_end_matches('.').to_string()
+    };
+
+    if clean_authority.is_empty() {
+        return String::new();
+    }
+
+    let trimmed_path = path.trim_end_matches('/');
+    if trimmed_path.is_empty() {
+        clean_authority
+    } else {
+        format!("{}{}", clean_authority, trimmed_path)
+    }
 }
 
-fn host_suffix_candidates(host: &str) -> Vec<&str> {
-    let mut out = vec![host];
-    for (idx, ch) in host.char_indices() {
-        if ch == '.' && idx + 1 < host.len() {
-            out.push(&host[idx + 1..]);
+#[inline]
+fn contains_punycode_label(host: &str) -> bool {
+    host.split('.').any(|label| {
+        label.len() >= 4
+            && label.len() <= MAX_DNS_LABEL_BYTES
+            && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
+    })
+}
+
+/// Computes exact Unicode character Levenshtein edit distance between `a` and `b`
+/// (bounded to `MAX_DNS_HOSTNAME_BYTES` to prevent $O(N^2)$ CPU DoS on adversarial inputs).
+/// Uses stack-allocated DP rows (zero heap allocations).
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    if a.len() > MAX_DNS_HOSTNAME_BYTES || b.len() > MAX_DNS_HOSTNAME_BYTES {
+        return a.len().abs_diff(b.len()).max(MAX_DNS_HOSTNAME_BYTES);
+    }
+
+    if a.is_ascii() && b.is_ascii() {
+        let mut ab = a.as_bytes();
+        let mut bb = b.as_bytes();
+        // Trim common prefix & suffix to shrink the DP table.
+        while !ab.is_empty() && !bb.is_empty() && ab[0] == bb[0] {
+            ab = &ab[1..];
+            bb = &bb[1..];
+        }
+        while !ab.is_empty() && !bb.is_empty() && ab[ab.len() - 1] == bb[bb.len() - 1] {
+            ab = &ab[..ab.len() - 1];
+            bb = &bb[..bb.len() - 1];
+        }
+        if ab.is_empty() {
+            return bb.len();
+        }
+        if bb.is_empty() {
+            return ab.len();
+        }
+        let mut prev = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+        let mut curr = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+        let blen = bb.len();
+        for (j, slot) in prev.iter_mut().enumerate().take(blen + 1) {
+            *slot = j;
+        }
+        for (i, &ca) in ab.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &cb) in bb.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            prev[..=blen].copy_from_slice(&curr[..=blen]);
+        }
+        return prev[blen];
+    }
+
+    let mut a_buf = ['\0'; MAX_DNS_HOSTNAME_BYTES];
+    let mut a_len = 0usize;
+    for ch in a.chars() {
+        a_buf[a_len] = ch;
+        a_len += 1;
+    }
+    let mut b_buf = ['\0'; MAX_DNS_HOSTNAME_BYTES];
+    let mut b_len = 0usize;
+    for ch in b.chars() {
+        b_buf[b_len] = ch;
+        b_len += 1;
+    }
+    if a_len == 0 {
+        return b_len;
+    }
+    if b_len == 0 {
+        return a_len;
+    }
+
+    let mut prev = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+    let mut curr = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+    for (j, slot) in prev.iter_mut().enumerate().take(b_len + 1) {
+        *slot = j;
+    }
+    for (i, &ca) in a_buf[..a_len].iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_buf[..b_len].iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        prev[..=b_len].copy_from_slice(&curr[..=b_len]);
+    }
+    prev[b_len]
+}
+
+/// Decodes any `xn--` Punycode labels in `hostname` into Unicode per RFC 3492.
+pub fn decode_idn_hostname(hostname: &str) -> String {
+    let mut out = String::with_capacity(hostname.len());
+    for (idx, label) in hostname.split('.').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        if label.len() >= 4
+            && label.len() <= MAX_DNS_LABEL_BYTES
+            && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
+        {
+            let lower_encoded = label[4..].to_ascii_lowercase();
+            if let Some(decoded) = decode_punycode_label(&lower_encoded) {
+                out.push_str(&decoded);
+                continue;
+            }
+        }
+        if label.bytes().any(|b| b.is_ascii_uppercase()) {
+            for ch in label.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            out.push_str(label);
         }
     }
     out
 }
 
-/// Computes exact Unicode character Levenshtein edit distance between `a` and `b`.
-pub fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    if a_chars.is_empty() {
-        return b_chars.len();
-    }
-    if b_chars.is_empty() {
-        return a_chars.len();
-    }
-
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0usize; b_chars.len() + 1];
-
-    for (i, &ca) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
-}
-
-/// Decodes any `xn--` Punycode labels in `hostname` into Unicode per RFC 3492.
-pub fn decode_idn_hostname(hostname: &str) -> String {
-    hostname
-        .split('.')
-        .map(|label| {
-            let lower = label.to_ascii_lowercase();
-            if let Some(encoded) = lower.strip_prefix("xn--") {
-                decode_punycode_label(encoded).unwrap_or(lower)
-            } else {
-                lower
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 /// Pure-Rust RFC 3492 Bootstring/Punycode decoder for a single label (without `xn--` prefix).
 pub fn decode_punycode_label(input: &str) -> Option<String> {
+    if input.is_empty() || input.len() > MAX_DNS_LABEL_BYTES {
+        return None;
+    }
+
     const BASE: u32 = 36;
     const TMIN: u32 = 1;
     const TMAX: u32 = 26;
@@ -606,6 +758,9 @@ pub fn decode_punycode_label(input: &str) -> Option<String> {
             }
             w = w.checked_mul(BASE - t)?;
             k += BASE;
+        }
+        if output.len() >= MAX_DNS_LABEL_BYTES {
+            return None;
         }
         let out_len = (output.len() + 1) as u32;
         bias = adapt(i - oldi, out_len, oldi == 0);
@@ -695,17 +850,26 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
 }
 
 fn ascii_homoglyph_skeleton(domain: &str) -> String {
-    let single_mapped: String = domain
-        .chars()
-        .map(|c| match c {
-            '0' => 'o',
-            '1' => 'l',
-            '3' => 'e',
-            '5' => 's',
-            _ => c,
-        })
-        .collect();
-    single_mapped.replace("rn", "m").replace("vv", "w")
+    let mut out = String::with_capacity(domain.len());
+    let mut chars = domain.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '0' => out.push('o'),
+            '1' => out.push('l'),
+            '3' => out.push('e'),
+            '5' => out.push('s'),
+            'r' if chars.peek() == Some(&'n') => {
+                chars.next();
+                out.push('m');
+            }
+            'v' if chars.peek() == Some(&'v') => {
+                chars.next();
+                out.push('w');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -795,5 +959,42 @@ mod tests {
         // Legitimate domains & subdomains stay Safe
         assert_eq!(guard.evaluate_url("https://docs.github.com/en"), ThreatVerdict::Safe);
         assert_eq!(guard.evaluate_url("https://am.i.mullvad.net/"), ThreatVerdict::Safe);
+    }
+
+    #[test]
+    fn test_uppercase_scheme_port_narrow_session_exception_and_bounded_dos() {
+        let mut guard = ThreatGuard::default();
+
+        // Uppercase scheme, default port :443/:80, userinfo@, and trailing dot must not bypass signatures
+        assert!(matches!(
+            guard.evaluate_url("HTTPS://testsafebrowsing.appspot.com/s/malware.html"),
+            ThreatVerdict::Malware { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_url("HTTPS://user:pass@testsafebrowsing.appspot.com.:443/s/malware.html"),
+            ThreatVerdict::Malware { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_url("HTTP://testsafebrowsing.appspot.com:80/s/phishing.html"),
+            ThreatVerdict::Phishing { .. }
+        ));
+
+        // URL-scoped session exception must NOT whitelist other paths on the same shared host
+        guard.add_session_exception("https://testsafebrowsing.appspot.com/s/phishing.html");
+        assert_eq!(
+            guard.evaluate_url("https://testsafebrowsing.appspot.com/s/phishing.html"),
+            ThreatVerdict::Safe
+        );
+        assert!(matches!(
+            guard.evaluate_url("https://testsafebrowsing.appspot.com/s/malware.html"),
+            ThreatVerdict::Malware { .. }
+        ));
+
+        // Oversized Punycode labels (>63 bytes) and oversized Levenshtein inputs (>253 bytes) are bounded
+        let huge_puny = "a".repeat(64);
+        assert!(decode_punycode_label(&huge_puny).is_none());
+        let huge_a = "a".repeat(300);
+        let huge_b = "b".repeat(300);
+        assert!(levenshtein_distance(&huge_a, &huge_b) >= 253);
     }
 }

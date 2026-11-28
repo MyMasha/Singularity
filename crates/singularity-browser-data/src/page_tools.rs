@@ -232,17 +232,19 @@ impl CollectionsStore {
     }
 
     pub fn export_collection_markdown(&self, collection_id: &str) -> Result<String, PageToolsError> {
+        use std::fmt::Write as _;
         let col = self
             .get_collection(collection_id)
             .ok_or_else(|| PageToolsError::NotFound(collection_id.to_string()))?;
-        let mut out = format!("# {}\n\n", col.title);
+        let mut out = String::with_capacity(col.items.len() * 96 + col.title.len() + col.description.len() + 32);
+        let _ = write!(out, "# {}\n\n", col.title);
         if !col.description.is_empty() {
-            out.push_str(&format!("{}\n\n", col.description));
+            let _ = write!(out, "{}\n\n", col.description);
         }
         for item in &col.items {
             match &item.kind {
                 CollectionItemKind::PageLink { url, title, .. } => {
-                    out.push_str(&format!("- [{}]({})\n", escape_md_label(title), url));
+                    let _ = writeln!(out, "- [{}]({})", escape_md_label(title), url);
                 }
                 CollectionItemKind::TextExcerpt {
                     text,
@@ -250,16 +252,16 @@ impl CollectionsStore {
                     source_title,
                 } => {
                     for line in text.lines() {
-                        out.push_str(&format!("> {}\n", line));
+                        let _ = writeln!(out, "> {}", line);
                     }
                     if let Some(u) = source_url {
                         let lbl = source_title.as_deref().unwrap_or(u);
-                        out.push_str(&format!("> — [{}]({})\n", escape_md_label(lbl), u));
+                        let _ = writeln!(out, "> — [{}]({})", escape_md_label(lbl), u);
                     }
                     out.push('\n');
                 }
                 CollectionItemKind::ImageAsset { image_url, alt, .. } => {
-                    out.push_str(&format!("![{}]({})\n\n", escape_md_label(alt), image_url));
+                    let _ = write!(out, "![{}]({})\n\n", escape_md_label(alt), image_url);
                 }
                 CollectionItemKind::Note { markdown } => {
                     out.push_str(markdown);
@@ -271,26 +273,27 @@ impl CollectionsStore {
     }
 
     pub fn export_collection_html(&self, collection_id: &str) -> Result<String, PageToolsError> {
+        use std::fmt::Write as _;
         let col = self
             .get_collection(collection_id)
             .ok_or_else(|| PageToolsError::NotFound(collection_id.to_string()))?;
-        let mut body = format!(
-            "<h1>{}</h1>\n",
-            html_escape(&col.title)
-        );
+        let escaped_title = html_escape(&col.title);
+        let mut body = String::with_capacity(col.items.len() * 144 + escaped_title.len() + 64);
+        let _ = writeln!(body, "<h1>{}</h1>", escaped_title);
         if !col.description.is_empty() {
-            body.push_str(&format!("<p class=\"desc\">{}</p>\n", html_escape(&col.description)));
+            let _ = writeln!(body, "<p class=\"desc\">{}</p>", html_escape(&col.description));
         }
         for item in &col.items {
             body.push_str("<article class=\"card\">");
             match &item.kind {
                 CollectionItemKind::PageLink { url, title, .. } => {
                     if is_safe_link_url(url) {
-                        body.push_str(&format!(
+                        let _ = write!(
+                            body,
                             "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
                             html_escape(url),
                             html_escape(title)
-                        ));
+                        );
                     } else {
                         body.push_str(&html_escape(title));
                     }
@@ -300,25 +303,27 @@ impl CollectionsStore {
                     source_url,
                     source_title,
                 } => {
-                    body.push_str(&format!("<blockquote>{}</blockquote>", html_escape(text)));
+                    let _ = write!(body, "<blockquote>{}</blockquote>", html_escape(text));
                     if let Some(u) = source_url {
                         if is_safe_link_url(u) {
                             let lbl = source_title.as_deref().unwrap_or(u);
-                            body.push_str(&format!(
+                            let _ = write!(
+                                body,
                                 "<cite><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></cite>",
                                 html_escape(u),
                                 html_escape(lbl)
-                            ));
+                            );
                         }
                     }
                 }
                 CollectionItemKind::ImageAsset { image_url, alt, .. } => {
                     if is_safe_http_url(image_url) {
-                        body.push_str(&format!(
+                        let _ = write!(
+                            body,
                             "<img src=\"{}\" alt=\"{}\" loading=\"lazy\"/>",
                             html_escape(image_url),
                             html_escape(alt)
-                        ));
+                        );
                     }
                 }
                 CollectionItemKind::Note { markdown } => {
@@ -334,7 +339,7 @@ impl CollectionsStore {
              .card{{background:#0C0D12;border:1px solid #1A1B20;border-radius:10px;padding:1rem;margin:1rem 0;}}\
              a{{color:#38D9F5;}}blockquote{{border-left:3px solid #B975FF;margin:0;padding-left:1rem;}}</style>\
              </head><body>{}</body></html>",
-            html_escape(&col.title),
+            escaped_title,
             body
         ))
     }
@@ -547,20 +552,28 @@ impl NotesStore {
     }
 
     pub fn notes_for_url(&self, url: &str) -> Vec<&NoteEntry> {
-        let target = url.trim().to_ascii_lowercase();
+        let target = url.trim();
         self.notes
             .iter()
             .filter(|n| {
                 n.trashed_unix.is_none()
                     && n.source_url
                         .as_deref()
-                        .map_or(false, |u| u.trim().to_ascii_lowercase() == target)
+                        .map_or(false, |u| u.trim().eq_ignore_ascii_case(target))
             })
             .collect()
     }
 
     pub fn search_notes(&self, query: &str, include_trash: bool) -> Vec<&NoteEntry> {
         let q = query.trim().to_lowercase();
+        let q_ascii = q.is_ascii();
+        let matches_field = |haystack: &str| -> bool {
+            if q_ascii && haystack.is_ascii() {
+                contains_ascii_ci_lower(haystack, &q)
+            } else {
+                haystack.to_lowercase().contains(&q)
+            }
+        };
         self.notes
             .iter()
             .filter(|n| {
@@ -570,15 +583,44 @@ impl NotesStore {
                 if q.is_empty() {
                     return true;
                 }
-                n.title.to_lowercase().contains(&q)
-                    || n.markdown.to_lowercase().contains(&q)
-                    || n.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                matches_field(&n.title)
+                    || matches_field(&n.markdown)
+                    || n.tags.iter().any(|t| matches_field(t))
                     || n.source_url
                         .as_deref()
-                        .map_or(false, |u| u.to_lowercase().contains(&q))
+                        .map_or(false, matches_field)
             })
             .collect()
     }
+}
+
+#[inline]
+fn contains_ascii_ci_lower(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    for i in 0..=limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut ok = true;
+            for j in 1..nb.len() {
+                if hb[i + j].to_ascii_lowercase() != nb[j] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 const MAX_MARKDOWN_BLOCKQUOTE_DEPTH: usize = 32;
@@ -965,8 +1007,110 @@ fn parse_md_bracket_link(chars: &[char], open_bracket: usize) -> Option<(String,
 }
 
 fn is_safe_http_url(url: &str) -> bool {
-    let l = url.trim().to_ascii_lowercase();
+    let t = url.trim();
+    if t.is_empty() || t.len() > 8192 || t.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let l = t.to_ascii_lowercase();
     l.starts_with("https://") || l.starts_with("http://")
+}
+
+fn parse_flexible_ipv4_pt(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for p in &parts {
+        if p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.starts_with('0') && p.len() > 1 {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u32::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals.push(v);
+    }
+    let addr = match vals.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+fn is_loopback_or_local_url_host(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(sep) = trimmed.find("://") else {
+        return true;
+    };
+    let after_scheme = &trimmed[sep + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let raw_host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let norm = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    let bare_with_zone = norm.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare == "::1"
+        || bare == "::"
+    {
+        return true;
+    }
+    if let Some(v4) = parse_flexible_ipv4_pt(bare) {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                let segs = v6.segments();
+                if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                    let mapped = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
+                    );
+                    return mapped.is_loopback() || mapped.is_unspecified();
+                }
+                false
+            }
+        };
+    }
+    false
+}
+
+fn is_safe_public_http_url(url: &str) -> bool {
+    is_safe_http_url(url) && !is_loopback_or_local_url_host(url)
 }
 
 fn is_safe_link_url(url: &str) -> bool {
@@ -2226,6 +2370,19 @@ pub fn format_view_source_html(url: &str, raw_html: &str) -> String {
     )
 }
 
+fn html_escape_into(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
 fn highlight_html_source_line(line: &str, in_comment: &mut bool) -> String {
     let mut out = String::with_capacity(line.len() + 64);
     let mut i = 0usize;
@@ -2235,11 +2392,15 @@ fn highlight_html_source_line(line: &str, in_comment: &mut bool) -> String {
         if *in_comment {
             if let Some(end_rel) = line[i..].find("-->") {
                 let chunk = &line[i..i + end_rel + 3];
-                out.push_str(&format!("<span class=\"hl-cmt\">{}</span>", html_escape(chunk)));
+                out.push_str("<span class=\"hl-cmt\">");
+                html_escape_into(&mut out, chunk);
+                out.push_str("</span>");
                 i += end_rel + 3;
                 *in_comment = false;
             } else {
-                out.push_str(&format!("<span class=\"hl-cmt\">{}</span>", html_escape(&line[i..])));
+                out.push_str("<span class=\"hl-cmt\">");
+                html_escape_into(&mut out, &line[i..]);
+                out.push_str("</span>");
                 break;
             }
             continue;
@@ -2249,11 +2410,15 @@ fn highlight_html_source_line(line: &str, in_comment: &mut bool) -> String {
             *in_comment = true;
             if let Some(end_rel) = line[i + 4..].find("-->") {
                 let chunk = &line[i..i + 4 + end_rel + 3];
-                out.push_str(&format!("<span class=\"hl-cmt\">{}</span>", html_escape(chunk)));
+                out.push_str("<span class=\"hl-cmt\">");
+                html_escape_into(&mut out, chunk);
+                out.push_str("</span>");
                 i += 4 + end_rel + 3;
                 *in_comment = false;
             } else {
-                out.push_str(&format!("<span class=\"hl-cmt\">{}</span>", html_escape(&line[i..])));
+                out.push_str("<span class=\"hl-cmt\">");
+                html_escape_into(&mut out, &line[i..]);
+                out.push_str("</span>");
                 break;
             }
             continue;
@@ -2262,84 +2427,85 @@ fn highlight_html_source_line(line: &str, in_comment: &mut bool) -> String {
         if bytes[i] == b'<' {
             let end_rel = find_tag_end(&line[i..]).unwrap_or(line.len() - i - 1);
             let tag_slice = &line[i..=i + end_rel];
-            out.push_str(&highlight_tag_tokens(tag_slice));
+            highlight_tag_tokens_into(tag_slice, &mut out);
             i += end_rel + 1;
         } else {
             let next_lt = line[i..].find('<').unwrap_or(line.len() - i);
-            out.push_str(&html_escape(&line[i..i + next_lt]));
+            html_escape_into(&mut out, &line[i..i + next_lt]);
             i += next_lt;
         }
     }
     out
 }
 
-fn highlight_tag_tokens(tag: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = tag.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
+fn highlight_tag_tokens_into(tag: &str, out: &mut String) {
+    let bytes = tag.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
 
     // Emit '<' + optional '/'/'!' + tag name
-    let mut head = String::new();
-    while i < n && !chars[i].is_whitespace() && chars[i] != '>' {
-        head.push(chars[i]);
+    while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
         i += 1;
     }
-    out.push_str(&format!("<span class=\"hl-tag\">{}</span>", html_escape(&head)));
+    out.push_str("<span class=\"hl-tag\">");
+    html_escape_into(out, &tag[..i]);
+    out.push_str("</span>");
 
-    let mut last_attr_name = String::new();
+    let mut last_attr_is_url = false;
     while i < n {
-        if chars[i] == '>' || (chars[i] == '/' && i + 1 < n && chars[i + 1] == '>') {
-            let rest: String = chars[i..].iter().collect();
-            out.push_str(&format!("<span class=\"hl-tag\">{}</span>", html_escape(&rest)));
+        if bytes[i] == b'>' || (bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'>') {
+            out.push_str("<span class=\"hl-tag\">");
+            html_escape_into(out, &tag[i..]);
+            out.push_str("</span>");
             break;
         }
-        if chars[i].is_whitespace() {
-            out.push(chars[i]);
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
             i += 1;
             continue;
         }
-        if chars[i] == '"' || chars[i] == '\'' {
-            let q = chars[i];
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let q_esc = if q == b'"' { "&quot;" } else { "&#39;" };
             let start = i + 1;
             i += 1;
-            while i < n && chars[i] != q {
+            while i < n && bytes[i] != q {
                 i += 1;
             }
-            let val: String = chars[start..i.min(n)].iter().collect();
+            let val = &tag[start..i.min(n)];
             if i < n {
                 i += 1;
             }
-            let is_url_attr = matches!(last_attr_name.as_str(), "href" | "src");
-            if is_url_attr && is_safe_http_url(&val) {
-                out.push_str(&format!(
-                    "<span class=\"hl-str\">{q}<a class=\"hl-link\" href=\"{u}\" rel=\"noopener noreferrer\">{u}</a>{q}</span>",
-                    q = html_escape(&q.to_string()),
-                    u = html_escape(&val)
-                ));
+            out.push_str("<span class=\"hl-str\">");
+            out.push_str(q_esc);
+            if last_attr_is_url && is_safe_http_url(val) {
+                out.push_str("<a class=\"hl-link\" href=\"");
+                html_escape_into(out, val);
+                out.push_str("\" rel=\"noopener noreferrer\">");
+                html_escape_into(out, val);
+                out.push_str("</a>");
             } else {
-                out.push_str(&format!(
-                    "<span class=\"hl-str\">{q}{v}{q}</span>",
-                    q = html_escape(&q.to_string()),
-                    v = html_escape(&val)
-                ));
+                html_escape_into(out, val);
             }
+            out.push_str(q_esc);
+            out.push_str("</span>");
             continue;
         }
-        if chars[i] == '=' {
+        if bytes[i] == b'=' {
             out.push('=');
             i += 1;
             continue;
         }
         let start = i;
-        while i < n && !chars[i].is_whitespace() && !matches!(chars[i], '=' | '>' | '/') {
+        while i < n && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/') {
             i += 1;
         }
-        let attr: String = chars[start..i].iter().collect();
-        last_attr_name = attr.to_ascii_lowercase();
-        out.push_str(&format!("<span class=\"hl-attr\">{}</span>", html_escape(&attr)));
+        let attr = &tag[start..i];
+        last_attr_is_url = attr.eq_ignore_ascii_case("href") || attr.eq_ignore_ascii_case("src");
+        out.push_str("<span class=\"hl-attr\">");
+        html_escape_into(out, attr);
+        out.push_str("</span>");
     }
-    out
 }
 
 // --- JSONPath Evaluator & Collapsible JSON Viewer ---
@@ -2354,18 +2520,28 @@ enum JsonPathStep {
     RecursiveWildcard,
 }
 
+const MAX_QUERY_STEPS: usize = 32;
+const MAX_QUERY_MATCHES: usize = 10_000;
+const MAX_XML_QUERY_DEPTH: usize = 96;
+const MAX_QUERY_VISITS: usize = 200_000;
+
 /// Evaluates JSONPath expressions (`$.a.b[0]`, `$..key`, `[*]`, `['key']`, `[-1]`, `[0:2]`)
-/// over a `serde_json::Value` in pure Rust.
+/// over a `serde_json::Value` in pure Rust with strict step, cardinality, and visit bounds.
 pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_json::Value> {
     let steps = match parse_jsonpath(expr) {
-        Some(s) => s,
-        None => return Vec::new(),
+        Some(s) if s.len() <= MAX_QUERY_STEPS => s,
+        _ => return Vec::new(),
     };
     let mut current: Vec<&serde_json::Value> = vec![value];
+    let mut visit_budget = MAX_QUERY_VISITS;
 
     for step in steps {
         let mut next: Vec<&serde_json::Value> = Vec::new();
         for node in current {
+            if next.len() >= MAX_QUERY_MATCHES || visit_budget == 0 {
+                break;
+            }
+            visit_budget = visit_budget.saturating_sub(1);
             match &step {
                 JsonPathStep::Key(k) => {
                     if let Some(v) = node.as_object().and_then(|o| o.get(k)) {
@@ -2394,77 +2570,113 @@ pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_jso
                             .map(|v| if v < 0 { (len + v).max(0) } else { v.min(len) })
                             .unwrap_or(len) as usize;
                         if s < e {
-                            for item in &arr[s..e] {
-                                next.push(item);
-                            }
+                            let remaining = MAX_QUERY_MATCHES.saturating_sub(next.len());
+                            next.extend(arr[s..e].iter().take(remaining));
                         }
                     }
                 }
-                JsonPathStep::Wildcard => match node {
-                    serde_json::Value::Array(arr) => next.extend(arr.iter()),
-                    serde_json::Value::Object(obj) => next.extend(obj.values()),
-                    _ => {}
-                },
+                JsonPathStep::Wildcard => {
+                    let remaining = MAX_QUERY_MATCHES.saturating_sub(next.len());
+                    match node {
+                        serde_json::Value::Array(arr) => next.extend(arr.iter().take(remaining)),
+                        serde_json::Value::Object(obj) => next.extend(obj.values().take(remaining)),
+                        _ => {}
+                    }
+                }
                 JsonPathStep::RecursiveKey(k) => {
-                    collect_recursive_key(node, k, &mut next, 0);
+                    collect_recursive_key_bounded(
+                        node,
+                        k,
+                        &mut next,
+                        0,
+                        MAX_QUERY_MATCHES,
+                        &mut visit_budget,
+                    );
                 }
                 JsonPathStep::RecursiveWildcard => {
-                    collect_recursive_all(node, &mut next, 0);
+                    collect_recursive_all_bounded(
+                        node,
+                        &mut next,
+                        0,
+                        MAX_QUERY_MATCHES,
+                        &mut visit_budget,
+                    );
                 }
             }
         }
+        next.truncate(MAX_QUERY_MATCHES);
         current = next;
     }
 
     current.into_iter().cloned().collect()
 }
 
-fn collect_recursive_key<'a>(
+fn collect_recursive_key_bounded<'a>(
     node: &'a serde_json::Value,
     key: &str,
     out: &mut Vec<&'a serde_json::Value>,
     depth: usize,
+    limit: usize,
+    budget: &mut usize,
 ) {
-    if depth > 64 {
+    if depth > 64 || out.len() >= limit || *budget == 0 {
         return;
     }
+    *budget = budget.saturating_sub(1);
     match node {
         serde_json::Value::Object(map) => {
             if let Some(v) = map.get(key) {
-                out.push(v);
+                if out.len() < limit {
+                    out.push(v);
+                }
             }
             for v in map.values() {
-                collect_recursive_key(v, key, out, depth + 1);
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_key_bounded(v, key, out, depth + 1, limit, budget);
             }
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
-                collect_recursive_key(item, key, out, depth + 1);
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_key_bounded(item, key, out, depth + 1, limit, budget);
             }
         }
         _ => {}
     }
 }
 
-fn collect_recursive_all<'a>(
+fn collect_recursive_all_bounded<'a>(
     node: &'a serde_json::Value,
     out: &mut Vec<&'a serde_json::Value>,
     depth: usize,
+    limit: usize,
+    budget: &mut usize,
 ) {
-    if depth > 64 {
+    if depth > 64 || out.len() >= limit || *budget == 0 {
         return;
     }
+    *budget = budget.saturating_sub(1);
     match node {
         serde_json::Value::Object(map) => {
             for v in map.values() {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
                 out.push(v);
-                collect_recursive_all(v, out, depth + 1);
+                collect_recursive_all_bounded(v, out, depth + 1, limit, budget);
             }
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
                 out.push(item);
-                collect_recursive_all(item, out, depth + 1);
+                collect_recursive_all_bounded(item, out, depth + 1, limit, budget);
             }
         }
         _ => {}
@@ -2481,6 +2693,9 @@ fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
     let mut steps = Vec::new();
 
     while i < bytes.len() {
+        if steps.len() >= MAX_QUERY_STEPS {
+            return None;
+        }
         if trimmed[i..].starts_with("..") {
             i += 2;
             if i < bytes.len() && bytes[i] == b'*' {
@@ -2570,8 +2785,10 @@ fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
 
 /// Renders a `serde_json::Value` into an interactive collapsible OLED HTML JSON Viewer.
 pub fn render_json_viewer_html(title: &str, value: &serde_json::Value) -> String {
-    let mut tree = String::new();
-    render_json_node(value, "$", 0, &mut tree);
+    let mut tree = String::with_capacity(1024);
+    let mut path_buf = String::with_capacity(64);
+    path_buf.push('$');
+    render_json_node(value, &mut path_buf, 0, &mut tree);
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><title>{title}</title>\
          <style>body{{background:#000;color:#F5F3EE;font:13px/1.6 ui-monospace,monospace;padding:16px;}}\
@@ -2583,47 +2800,61 @@ pub fn render_json_viewer_html(title: &str, value: &serde_json::Value) -> String
     )
 }
 
-fn render_json_node(val: &serde_json::Value, path: &str, depth: usize, out: &mut String) {
+fn render_json_node(
+    val: &serde_json::Value,
+    path_buf: &mut String,
+    depth: usize,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
     if depth > 48 {
         out.push_str("<span class=\"jnull\">[max depth]</span>");
         return;
     }
     match val {
         serde_json::Value::Null => out.push_str("<span class=\"jnull\">null</span>"),
-        serde_json::Value::Bool(b) => out.push_str(&format!("<span class=\"jb\">{}</span>", b)),
-        serde_json::Value::Number(n) => out.push_str(&format!("<span class=\"jn\">{}</span>", n)),
+        serde_json::Value::Bool(b) => {
+            let _ = write!(out, "<span class=\"jb\">{}</span>", b);
+        }
+        serde_json::Value::Number(n) => {
+            let _ = write!(out, "<span class=\"jn\">{}</span>", n);
+        }
         serde_json::Value::String(s) => {
-            out.push_str(&format!("<span class=\"js\">\"{}\"</span>", html_escape(s)))
+            out.push_str("<span class=\"js\">\"");
+            html_escape_into(out, s);
+            out.push_str("\"</span>");
         }
         serde_json::Value::Array(arr) => {
-            out.push_str(&format!(
-                "<details open data-path=\"{}\"><summary>[ {} items ]</summary>",
-                html_escape(path),
-                arr.len()
-            ));
+            out.push_str("<details open data-path=\"");
+            html_escape_into(out, path_buf);
+            let _ = write!(out, "\"><summary>[ {} items ]</summary>", arr.len());
+            let base_len = path_buf.len();
             for (idx, item) in arr.iter().enumerate() {
-                let child_path = format!("{}[{}]", path, idx);
-                out.push_str(&format!("<div><span class=\"jk\">[{}]</span>: ", idx));
-                render_json_node(item, &child_path, depth + 1, out);
+                path_buf.truncate(base_len);
+                let _ = write!(path_buf, "[{}]", idx);
+                let _ = write!(out, "<div><span class=\"jk\">[{}]</span>: ", idx);
+                render_json_node(item, path_buf, depth + 1, out);
                 out.push_str("</div>");
             }
+            path_buf.truncate(base_len);
             out.push_str("</details>");
         }
         serde_json::Value::Object(map) => {
-            out.push_str(&format!(
-                "<details open data-path=\"{}\"><summary>{{ {} keys }}</summary>",
-                html_escape(path),
-                map.len()
-            ));
+            out.push_str("<details open data-path=\"");
+            html_escape_into(out, path_buf);
+            let _ = write!(out, "\"><summary>{{ {} keys }}</summary>", map.len());
+            let base_len = path_buf.len();
             for (k, v) in map {
-                let child_path = format!("{}.{}", path, k);
-                out.push_str(&format!(
-                    "<div><span class=\"jk\">\"{}\"</span>: ",
-                    html_escape(k)
-                ));
-                render_json_node(v, &child_path, depth + 1, out);
+                path_buf.truncate(base_len);
+                path_buf.push('.');
+                path_buf.push_str(k);
+                out.push_str("<div><span class=\"jk\">\"");
+                html_escape_into(out, k);
+                out.push_str("\"</span>: ");
+                render_json_node(v, path_buf, depth + 1, out);
                 out.push_str("</div>");
             }
+            path_buf.truncate(base_len);
             out.push_str("</details>");
         }
     }
@@ -2809,7 +3040,7 @@ impl<'a> XmlTreeParser<'a> {
 }
 
 /// Evaluates simple XPath expressions (`/root/item`, `//item`, `//item[1]`, `//item[@id='2']`,
-/// `//item/@href`, `//title/text()`) against a parsed `XmlElement`.
+/// `//item/@href`, `//title/text()`) against a parsed `XmlElement` with strict step/match bounds.
 pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -2832,6 +3063,9 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
         if rest.is_empty() {
             break;
         }
+        if steps.len() >= MAX_QUERY_STEPS {
+            return Vec::new();
+        }
         let next_slash = rest.find('/').unwrap_or(rest.len());
         steps.push((recursive, &rest[..next_slash]));
         rest = &rest[next_slash..];
@@ -2843,13 +3077,15 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
 
     let mut current: Vec<&XmlElement> = Vec::new();
     let mut start_step = 0usize;
+    let mut visit_budget = MAX_QUERY_VISITS;
 
     // Handle root step
     let (first_rec, first_seg) = steps[0];
     if first_rec {
         let mut all = Vec::new();
-        collect_xml_descendants(root, &mut all);
+        collect_xml_descendants_bounded(root, &mut all, 0, MAX_QUERY_MATCHES, &mut visit_budget);
         current = filter_xml_step(&all, first_seg);
+        current.truncate(MAX_QUERY_MATCHES);
         start_step = 1;
     } else if xml_matches_segment(root, first_seg) {
         current.push(root);
@@ -2864,6 +3100,7 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
             return current
                 .into_iter()
                 .filter_map(|el| el.attr(attr_name).map(|s| s.to_string()))
+                .take(MAX_QUERY_MATCHES)
                 .collect();
         }
         if seg == "text()" {
@@ -2871,16 +3108,30 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
                 .into_iter()
                 .map(|el| el.text_content().trim().to_string())
                 .filter(|s| !s.is_empty())
+                .take(MAX_QUERY_MATCHES)
                 .collect();
         }
 
         let mut next: Vec<&XmlElement> = Vec::new();
         for el in current {
+            if next.len() >= MAX_QUERY_MATCHES || visit_budget == 0 {
+                break;
+            }
+            visit_budget = visit_budget.saturating_sub(1);
             let candidates: Vec<&XmlElement> = if recursive {
                 let mut desc = Vec::new();
                 for ch in &el.children {
+                    if desc.len() >= MAX_QUERY_MATCHES || visit_budget == 0 {
+                        break;
+                    }
                     if let XmlNode::Element(cel) = ch {
-                        collect_xml_descendants(cel, &mut desc);
+                        collect_xml_descendants_bounded(
+                            cel,
+                            &mut desc,
+                            0,
+                            MAX_QUERY_MATCHES,
+                            &mut visit_budget,
+                        );
                     }
                 }
                 desc
@@ -2891,24 +3142,41 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
                         XmlNode::Element(cel) => Some(cel),
                         _ => None,
                     })
+                    .take(MAX_QUERY_MATCHES)
                     .collect()
             };
-            next.extend(filter_xml_step(&candidates, seg));
+            let remaining = MAX_QUERY_MATCHES.saturating_sub(next.len());
+            next.extend(filter_xml_step(&candidates, seg).into_iter().take(remaining));
         }
+        next.truncate(MAX_QUERY_MATCHES);
         current = next;
     }
 
     current
         .into_iter()
+        .take(MAX_QUERY_MATCHES)
         .map(|el| el.text_content().trim().to_string())
         .collect()
 }
 
-fn collect_xml_descendants<'a>(el: &'a XmlElement, out: &mut Vec<&'a XmlElement>) {
+fn collect_xml_descendants_bounded<'a>(
+    el: &'a XmlElement,
+    out: &mut Vec<&'a XmlElement>,
+    depth: usize,
+    limit: usize,
+    budget: &mut usize,
+) {
+    if depth > MAX_XML_QUERY_DEPTH || out.len() >= limit || *budget == 0 {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
     out.push(el);
     for ch in &el.children {
+        if out.len() >= limit || *budget == 0 {
+            break;
+        }
         if let XmlNode::Element(cel) = ch {
-            collect_xml_descendants(cel, out);
+            collect_xml_descendants_bounded(cel, out, depth + 1, limit, budget);
         }
     }
 }
@@ -3356,7 +3624,7 @@ pub fn extract_rss_feeds_from_html_with_base(
 
         if is_alt && is_feed && !href_val.trim().is_empty() {
             let resolved = resolve_relative_url(base_url, href_val.trim());
-            if seen.insert(resolved.to_ascii_lowercase()) {
+            if is_safe_public_http_url(&resolved) && seen.insert(resolved.to_ascii_lowercase()) {
                 feeds.push(DiscoveredFeed {
                     title: if title_val.trim().is_empty() {
                         resolved.clone()
@@ -3375,25 +3643,43 @@ pub fn extract_rss_feeds_from_html_with_base(
     feeds
 }
 
-fn resolve_relative_url(base_url: Option<&str>, href: &str) -> String {
-    if href.starts_with("https://") || href.starts_with("http://") {
-        return href.to_string();
+fn has_explicit_url_scheme(href: &str) -> bool {
+    let bytes = href.as_bytes();
+    let Some(colon) = bytes.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if colon == 0 || !bytes[0].is_ascii_alphabetic() {
+        return false;
     }
-    if let Some(base) = base_url {
-        if href.starts_with("//") {
+    bytes[1..colon]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn resolve_relative_url(base_url: Option<&str>, href: &str) -> String {
+    let trimmed = href.trim();
+    if has_explicit_url_scheme(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(base) = base_url.map(str::trim) {
+        if trimmed.starts_with("//") {
             let scheme = base.split("://").next().unwrap_or("https");
-            return format!("{}:{}", scheme, href);
+            return format!("{}:{}", scheme, trimmed);
         }
         if let Some((scheme, rest)) = base.split_once("://") {
             let origin = rest.split('/').next().unwrap_or(rest);
-            if href.starts_with('/') {
-                return format!("{}://{}{}", scheme, origin, href);
+            if trimmed.starts_with('/') {
+                return format!("{}://{}{}", scheme, origin, trimmed);
             }
-            let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
-            return format!("{}/{}", dir.trim_end_matches('/'), href);
+            let dir = if rest.contains('/') {
+                base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base)
+            } else {
+                base
+            };
+            return format!("{}/{}", dir.trim_end_matches('/'), trimmed);
         }
     }
-    href.to_string()
+    trimmed.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4117,7 +4403,8 @@ mod tests {
         let feeds = extract_rss_feeds_from_html_with_base(rss_html, Some("https://example.org/post"));
         assert_eq!(feeds.len(), 2);
         assert_eq!(feeds[0].url, "https://example.org/feed.xml");
-        assert_eq!(extract_rss_feeds_from_html(rss_html).len(), 2);
+        // Without a base URL, only absolute public http(s):// feeds are returned
+        assert_eq!(extract_rss_feeds_from_html(rss_html).len(), 1);
 
         // Smart Copy
         let tracked = "https://example.org/a?utm_source=x&id=42&fbclid=zzz#top";
@@ -4186,5 +4473,42 @@ mod tests {
         assert!(rendered.matches("<blockquote>").count() <= MAX_MARKDOWN_BLOCKQUOTE_DEPTH);
         assert!(rendered.contains("hello"));
         assert!(!rendered.contains("<script>"));
+    }
+
+    #[test]
+    fn test_jsonpath_xpath_amplification_bounds_and_rss_scheme_filtering() {
+        // Exponential recursive JSONPath chains must stay strictly bounded
+        let nested = serde_json::json!({
+            "a": {"b": {"c": [1, 2, 3, {"d": [4, 5, 6]}]}},
+            "e": {"f": {"g": [7, 8, 9]}}
+        });
+        let jp_res = evaluate_jsonpath(&nested, "$..*..*..*..*..*..*..*");
+        assert!(jp_res.len() <= MAX_QUERY_MATCHES);
+        // Exceeding MAX_QUERY_STEPS returns empty cleanly
+        let too_many_steps = format!("${}", "..*".repeat(MAX_QUERY_STEPS + 5));
+        assert!(evaluate_jsonpath(&nested, &too_many_steps).is_empty());
+
+        // Exponential recursive XPath chains must stay strictly bounded
+        let xml = "<a><b><c><d>1</d><d>2</d></c><c><d>3</d></c></b><b><c><d>4</d></c></b></a>";
+        let root = parse_xml_tree(xml).unwrap();
+        let xp_res = evaluate_xpath_simple(&root, "//*//*//*//*//*//*//*");
+        assert!(xp_res.len() <= MAX_QUERY_MATCHES);
+        let too_many_xpath = "//*".repeat(MAX_QUERY_STEPS + 5);
+        assert!(evaluate_xpath_simple(&root, &too_many_xpath).is_empty());
+
+        // RSS discovery blocks dangerous schemes, control chars, and loopback hosts
+        let hostile_rss = r#"<head>
+            <link rel="alternate" type="application/rss+xml" title="JS" href="javascript:alert(1)"/>
+            <link rel="alternate" type="application/rss+xml" title="File" href="file:///etc/passwd"/>
+            <link rel="alternate" type="application/rss+xml" title="Loopback" href="http://127.0.0.1:8080/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="Localhost" href="https://sub.localhost/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="IPv6Loopback" href="http://[::1]:8080/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="UserinfoLoopback" href="http://user@127.0.0.2/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="Control" href="https://example.org/feed.xml&#10;evil"/>
+            <link rel="alternate" type="application/atom+xml" title="Legit" href="https://news.example.org/atom.xml"/>
+        </head>"#;
+        let feeds = extract_rss_feeds_from_html_with_base(hostile_rss, Some("https://news.example.org/"));
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].url, "https://news.example.org/atom.xml");
     }
 }

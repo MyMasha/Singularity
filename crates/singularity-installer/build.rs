@@ -4,6 +4,13 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX");
+    if let Ok(pubkey) = std::env::var("SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX") {
+        let trimmed = pubkey.trim();
+        if !trimmed.is_empty() {
+            println!("cargo:rustc-env=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX={trimmed}");
+        }
+    }
+
     let target_is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let linux_rel_payload = "../../dist/singularity-linux-x86_64";
     if !target_is_windows {
@@ -12,8 +19,6 @@ fn main() {
         // unnecessary rebuilds of `Singularity-Setup`.
         println!("cargo:rerun-if-changed={linux_rel_payload}");
     }
-    println!("cargo:rerun-if-changed=../singularity-ui/assets/singularity.ico");
-    println!("cargo:rerun-if-changed=../singularity-ui/assets/logo_128.rgba");
 
     if let (Ok(manifest_dir), Ok(out_dir)) = (
         std::env::var("CARGO_MANIFEST_DIR"),
@@ -24,27 +29,100 @@ fn main() {
             // Pure Chromium CEF bundle is attached as an authenticated SGX1 PE SFX ZIP overlay
             // after linking (`scripts/package-windows-cef.py --attach-sfx`), avoiding 100+ MB
             // LLVM LTO bitcode bloat and keeping installer startup <5ms.
-            std::fs::write(&dst, b"").expect("Failed to write empty embedded_singularity.bin stub");
+            write_if_changed(&dst, b"")
+                .expect("Failed to write empty embedded_singularity.bin stub");
         } else {
             let raw_src = Path::new(&manifest_dir).join(linux_rel_payload);
             if raw_src.is_file() {
-                std::fs::copy(&raw_src, &dst)
-                    .expect("Failed to copy Linux payload into embedded_singularity.bin");
+                let payload = std::fs::read(&raw_src)
+                    .expect("Failed to read Linux payload for embedded_singularity.bin");
+                write_if_changed(&dst, &payload)
+                    .expect("Failed to write Linux payload into embedded_singularity.bin");
             } else {
-                std::fs::write(&dst, b"").expect("Failed to write empty embedded_singularity.bin");
+                write_if_changed(&dst, b"")
+                    .expect("Failed to write empty embedded_singularity.bin");
             }
         }
     }
 
     if target_is_windows {
+        println!("cargo:rerun-if-changed=../singularity-ui/assets/singularity.ico");
+        println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
         let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         if is_msvc {
+            if !cfg!(target_os = "windows") {
+                println!("cargo:rerun-if-env-changed=SINGULARITY_CROSS_CHECK_SKIP_RC");
+            }
             // Restrict Windows PE loader dependent DLL search to System32 (0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32)
             // before CRT / main() runs, neutralizing DLL hijacking from Downloads / current directory.
             println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+        } else {
+            println!("cargo:rerun-if-env-changed=CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER");
+            if mingw_linker_supports_dependent_load_flag() {
+                println!("cargo:rustc-link-arg=-Wl,--dependent-load-flag=0x800");
+            } else if std::env::var("PROFILE").as_deref() == Ok("release") {
+                panic!(
+                    "Refusing Windows non-MSVC release build without PE loader /DEPENDENTLOADFLAG:0x800 \
+                     anti-DLL-hijacking protection. Build with the x86_64-pc-windows-msvc target or a \
+                     MinGW/LLD linker that supports --dependent-load-flag=0x800."
+                );
+            } else {
+                println!(
+                    "cargo:warning=Non-MSVC Windows linker does not advertise --dependent-load-flag; \
+                     release builds will be rejected without PE loader DLL hijacking protection."
+                );
+            }
         }
         embed_windows_exe_resources(is_msvc);
     }
+}
+
+/// Writes `content` to `path` only if the file does not exist or its bytes differ,
+/// preserving mtime in `OUT_DIR` to avoid phantom rebuilds and redundant `rc.exe` runs.
+fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+    std::fs::write(path, content)?;
+    Ok(true)
+}
+
+/// Returns `true` when `output` exists, is non-empty, and is at least as new as every
+/// existing file in `inputs`.
+fn is_output_fresh(output: &Path, inputs: &[&Path]) -> bool {
+    let Ok(out_meta) = std::fs::metadata(output) else {
+        return false;
+    };
+    if !out_meta.is_file() || out_meta.len() == 0 {
+        return false;
+    }
+    let Ok(out_mtime) = out_meta.modified() else {
+        return false;
+    };
+    for input in inputs {
+        if !input.is_file() {
+            continue;
+        }
+        let Ok(in_mtime) = std::fs::metadata(input).and_then(|m| m.modified()) else {
+            return false;
+        };
+        if in_mtime > out_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+fn pkg_version_quad() -> (String, String) {
+    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
+    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".to_string());
+    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_string());
+    (
+        format!("{major},{minor},{patch},0"),
+        format!("{major}.{minor}.{patch}.0"),
+    )
 }
 
 fn embed_windows_exe_resources(is_msvc: bool) {
@@ -91,18 +169,19 @@ fn embed_windows_exe_resources(is_msvc: bool) {
   </asmv3:application>
 </assembly>
 "#;
-    std::fs::write(&manifest_path, manifest_xml)
+    let manifest_changed = write_if_changed(&manifest_path, manifest_xml.as_bytes())
         .expect("Failed to write Windows asInvoker manifest file");
     let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
 
+    let (ver_comma, ver_dot) = pkg_version_quad();
     let rc_path = out_path.join("singularity_setup_res.rc");
     let rc_content = format!(
         "#pragma code_page(65001)\r\n\
          {icon_line}\
          1 24 \"{manifest_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 3,0,6,0\r\n\
-         PRODUCTVERSION 3,0,6,0\r\n\
+         FILEVERSION {ver_comma}\r\n\
+         PRODUCTVERSION {ver_comma}\r\n\
          FILEFLAGSMASK 0x3fL\r\n\
          FILEFLAGS 0x0L\r\n\
          FILEOS 0x40004L\r\n\
@@ -115,11 +194,11 @@ fn embed_windows_exe_resources(is_msvc: bool) {
              BEGIN\r\n\
                VALUE \"CompanyName\", \"Singularity\\0\"\r\n\
                VALUE \"FileDescription\", \"Singularity Setup\\0\"\r\n\
-               VALUE \"FileVersion\", \"3.0.6.0\\0\"\r\n\
+               VALUE \"FileVersion\", \"{ver_dot}\\0\"\r\n\
                VALUE \"InternalName\", \"Singularity-Setup\\0\"\r\n\
                VALUE \"OriginalFilename\", \"Singularity-Setup.exe\\0\"\r\n\
                VALUE \"ProductName\", \"Singularity\\0\"\r\n\
-               VALUE \"ProductVersion\", \"3.0.6.0\\0\"\r\n\
+               VALUE \"ProductVersion\", \"{ver_dot}\\0\"\r\n\
              END\r\n\
            END\r\n\
            BLOCK \"VarFileInfo\"\r\n\
@@ -128,11 +207,21 @@ fn embed_windows_exe_resources(is_msvc: bool) {
            END\r\n\
          END\r\n"
     );
-    std::fs::write(&rc_path, rc_content)
+    let rc_changed = write_if_changed(&rc_path, rc_content.as_bytes())
         .expect("Failed to write Windows resource script (singularity_setup_res.rc)");
 
+    let inputs: [&Path; 3] = [&rc_path, &manifest_path, &ico_path];
     if is_msvc {
         let res_path = out_path.join("singularity_setup_res.res");
+        let needs_rc = manifest_changed || rc_changed || !is_output_fresh(&res_path, &inputs);
+        if !needs_rc {
+            println!(
+                "cargo:rustc-link-arg-bin=Singularity-Setup={}",
+                res_path.display()
+            );
+            return;
+        }
+
         let compiled_rc = find_msvc_rc_exe()
             .is_some_and(|rc_exe| {
                 Command::new(rc_exe)
@@ -174,13 +263,22 @@ fn embed_windows_exe_resources(is_msvc: bool) {
         return;
     }
 
+    let obj_output = out_path.join("singularity_setup_res.o");
+    let needs_obj = manifest_changed || rc_changed || !is_output_fresh(&obj_output, &inputs);
+    if !needs_obj {
+        println!(
+            "cargo:rustc-link-arg-bin=Singularity-Setup={}",
+            obj_output.display()
+        );
+        return;
+    }
+
     let Some(windres) = find_windres_exe() else {
         panic!(
             "No Windows resource compiler (x86_64-w64-mingw32-windres / llvm-windres) found. \
              Refusing to build Singularity-Setup.exe without an embedded asInvoker manifest."
         );
     };
-    let obj_output = out_path.join("singularity_setup_res.o");
     let compiled = Command::new(&windres)
         .arg("-i")
         .arg(&rc_path)
@@ -203,8 +301,13 @@ fn embed_windows_exe_resources(is_msvc: bool) {
 }
 
 fn find_msvc_rc_exe() -> Option<PathBuf> {
-    if Command::new("rc.exe").arg("/?").output().is_ok() {
-        return Some(PathBuf::from("rc.exe"));
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("rc.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
     }
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
@@ -222,6 +325,41 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn mingw_linker_supports_dependent_load_flag() -> bool {
+    let mut candidates: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER") {
+        let trimmed = linker.trim();
+        if !trimmed.is_empty() {
+            candidates.push((PathBuf::from(trimmed), vec!["-Wl,--help"]));
+            candidates.push((PathBuf::from(trimmed), vec!["--help"]));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let llvm_mingw_bin = Path::new(&home).join(".cache").join("llvm-mingw").join("bin");
+        candidates.push((
+            llvm_mingw_bin.join("x86_64-w64-mingw32-gcc"),
+            vec!["-Wl,--help"],
+        ));
+    }
+    candidates.push((PathBuf::from("x86_64-w64-mingw32-gcc"), vec!["-Wl,--help"]));
+    candidates.push((PathBuf::from("x86_64-w64-mingw32-ld"), vec!["--help"]));
+    candidates.push((PathBuf::from("gcc"), vec!["-Wl,--help"]));
+
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(&bin).args(&args).output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stdout.contains("--dependent-load-flag") || stderr.contains("--dependent-load-flag") {
+                return true;
+            }
+            if out.status.success() {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn find_windres_exe() -> Option<PathBuf> {

@@ -1,7 +1,10 @@
 //! Automatic Tab Organizer: eTLD+1 Domain Auto-Grouping, Glob URL Grouping Rules,
 //! Normalized Duplicate Tab Detection, and Domain Clustering.
 
-use crate::blocker::{extract_etld_plus_one, normalize_host, UBlockNetworkEngine};
+use crate::blocker::{
+    extract_etld_plus_one, host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow,
+    UBlockNetworkEngine,
+};
 use crate::tabs::{wildcard_match, BrowserTab, TabLifecycleState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -74,21 +77,21 @@ impl AutoGroupRule {
         if !self.enabled {
             return false;
         }
-        let pat = self.pattern.trim().to_ascii_lowercase();
+        let pat = to_ascii_lowercase_cow(self.pattern.trim());
         if pat.is_empty() {
             return false;
         }
-        let url_lower = url.trim().to_ascii_lowercase();
-        let host_lower = normalize_host(&url_lower);
+        let url_lower = to_ascii_lowercase_cow(url.trim());
+        let host_lower = normalize_host_cow(&url_lower);
 
         if pat.contains("://") || pat.contains('/') {
             glob_matches(&pat, &url_lower)
         } else if let Some(suffix) = pat.strip_prefix("*.") {
-            host_lower == suffix || host_lower.ends_with(&format!(".{}", suffix))
+            host_is_or_subdomain(&host_lower, suffix)
         } else if pat.contains('*') || pat.contains('?') {
             glob_matches(&pat, &host_lower) || glob_matches(&pat, &url_lower)
         } else {
-            host_lower == pat || host_lower.ends_with(&format!(".{}", pat))
+            host_is_or_subdomain(&host_lower, &pat)
         }
     }
 }
@@ -159,13 +162,22 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
         path_raw.trim_end_matches('/').to_string()
     };
 
-    let mut out = format!("{}://{}{}", scheme, authority, normalized_path);
+    let mut out = String::with_capacity(without_frag.len());
+    out.push_str(&scheme);
+    out.push_str("://");
+    out.push_str(&authority);
+    out.push_str(&normalized_path);
     if let Some(q) = query_opt {
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
         pairs.sort_unstable();
         if !pairs.is_empty() {
             out.push('?');
-            out.push_str(&pairs.join("&"));
+            for (idx, pair) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    out.push('&');
+                }
+                out.push_str(pair);
+            }
         }
     }
     out
@@ -296,33 +308,47 @@ impl TabOrganizer {
         tabs: &[BrowserTab],
         min_domain_group_size: usize,
     ) -> Vec<SuggestedTabGroup> {
-        let mut rule_buckets: HashMap<String, (&AutoGroupRule, Vec<u64>)> = HashMap::new();
-        let mut unmatched_tabs: Vec<BrowserTab> = Vec::new();
+        let mut rule_buckets: HashMap<&str, (&AutoGroupRule, Vec<u64>)> = HashMap::new();
+        let mut unmatched_grouped: BTreeMap<String, Vec<u64>> = BTreeMap::new();
 
         for tab in tabs {
             if let Some(rule) = self.rules.iter().find(|r| r.matches_url(&tab.url)) {
                 rule_buckets
-                    .entry(rule.id.clone())
+                    .entry(rule.id.as_str())
                     .or_insert_with(|| (rule, Vec::new()))
                     .1
                     .push(tab.tab_id);
             } else {
-                unmatched_tabs.push(tab.clone());
+                let key = tab_etld(tab);
+                if !key.is_empty() {
+                    unmatched_grouped.entry(key).or_default().push(tab.tab_id);
+                }
             }
         }
 
-        let mut results: Vec<SuggestedTabGroup> = rule_buckets
-            .into_iter()
-            .map(|(rule_id, (rule, tab_ids))| SuggestedTabGroup {
+        let threshold = min_domain_group_size.max(1);
+        let mut results: Vec<SuggestedTabGroup> =
+            Vec::with_capacity(rule_buckets.len() + unmatched_grouped.len());
+        for (rule_id, (rule, tab_ids)) in rule_buckets {
+            results.push(SuggestedTabGroup {
                 group_key: format!("rule:{}", rule_id),
                 title: rule.group_name.clone(),
                 color: rule.color.clone(),
                 tab_ids,
-                matched_rule_id: Some(rule_id),
-            })
-            .collect();
-
-        results.extend(suggest_domain_groups(&unmatched_tabs, min_domain_group_size));
+                matched_rule_id: Some(rule_id.to_string()),
+            });
+        }
+        for (etld, tab_ids) in unmatched_grouped {
+            if tab_ids.len() >= threshold {
+                results.push(SuggestedTabGroup {
+                    color: TabGroupColor::from_key(&etld),
+                    title: etld.clone(),
+                    group_key: etld,
+                    tab_ids,
+                    matched_rule_id: None,
+                });
+            }
+        }
         results.sort_by(|a, b| {
             b.matched_rule_id
                 .is_some()

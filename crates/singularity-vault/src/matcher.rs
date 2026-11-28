@@ -3,6 +3,9 @@
 
 use crate::format::{VaultItem, VaultItemKind};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// Matching strategy for a URI attached to a vault login item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,87 +68,141 @@ pub struct ParsedUri {
 }
 
 /// Multi-label Public Suffix List subset covering common ccSLDs and platform hosting suffixes.
+/// Kept strictly sorted in ASCII lexicographical order for O(log N) binary search.
 const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    // 3-label suffixes
-    "s3.amazonaws.com",
-    "compute.amazonaws.com",
-    "execute-api.amazonaws.com",
-    // 2-label ccTLDs & common hosting public suffixes
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "id.au",
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
-    "com.br", "net.br", "org.br", "gov.br", "edu.br",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-    "com.mx", "org.mx", "gob.mx", "edu.mx",
-    "com.tr", "org.tr", "gov.tr", "edu.tr", "gen.tr",
-    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
-    "co.in", "net.in", "org.in", "gov.in", "ac.in", "res.in",
-    "co.za", "org.za", "gov.za", "ac.za", "net.za",
-    "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr",
-    "com.sg", "org.sg", "gov.sg", "edu.sg",
-    "com.hk", "org.hk", "gov.hk", "edu.hk",
-    "com.tw", "org.tw", "gov.tw", "edu.tw",
-    "com.ar", "org.ar", "gob.ar", "edu.ar",
-    "com.ua", "org.ua", "gov.ua", "net.ua",
-    "com.pl", "net.pl", "org.pl", "gov.pl", "edu.pl",
-    "gouv.fr", "asso.fr", "tm.fr", "nom.fr",
-    "com.es", "org.es", "gob.es", "edu.es",
-    "co.il", "org.il", "gov.il", "ac.il",
-    "co.id", "or.id", "go.id", "ac.id",
-    "com.my", "org.my", "gov.my", "edu.my",
-    "com.ph", "org.ph", "gov.ph", "edu.ph",
-    "com.vn", "org.vn", "gov.vn", "edu.vn",
-    "com.co", "org.co", "gov.co", "edu.co",
-    "com.pe", "org.pe", "gob.pe", "edu.pe",
-    "com.ve", "org.ve", "gob.ve",
-    "com.eg", "org.eg", "gov.eg",
-    "com.ng", "org.ng", "gov.ng",
-    "co.ke", "or.ke", "go.ke",
-    "com.sa", "org.sa", "gov.sa",
-    "co.th", "or.th", "go.th", "ac.th",
-    // Cloud / platform public suffixes (PSL private section)
-    "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
-    "herokuapp.com", "appspot.com", "cloudfront.net", "azurewebsites.net", "blogspot.com",
-    "wordpress.com", "firebaseapp.com", "web.app", "fly.dev", "onrender.com", "railway.app",
-    "eu.org", "us.org", "uk.com", "eu.com",
+    "ac.id", "ac.il", "ac.in", "ac.jp", "ac.kr", "ac.nz",
+    "ac.th", "ac.uk", "ac.za", "appspot.com", "asso.fr", "azurewebsites.net",
+    "blogspot.com", "cloudfront.net", "co.id", "co.il", "co.in", "co.jp",
+    "co.ke", "co.kr", "co.nz", "co.th", "co.uk", "co.za",
+    "com.ar", "com.au", "com.br", "com.cn", "com.co", "com.eg",
+    "com.es", "com.hk", "com.mx", "com.my", "com.ng", "com.pe",
+    "com.ph", "com.pl", "com.sa", "com.sg", "com.tr", "com.tw",
+    "com.ua", "com.ve", "com.vn", "compute.amazonaws.com", "ed.jp", "edu.ar",
+    "edu.au", "edu.br", "edu.cn", "edu.co", "edu.es", "edu.hk",
+    "edu.mx", "edu.my", "edu.pe", "edu.ph", "edu.pl", "edu.sg",
+    "edu.tr", "edu.tw", "edu.vn", "eu.com", "eu.org", "execute-api.amazonaws.com",
+    "firebaseapp.com", "fly.dev", "gen.tr", "github.io", "gitlab.io", "go.id",
+    "go.jp", "go.ke", "go.kr", "go.th", "gob.ar", "gob.es",
+    "gob.mx", "gob.pe", "gob.ve", "gouv.fr", "gov.au", "gov.br",
+    "gov.cn", "gov.co", "gov.eg", "gov.hk", "gov.il", "gov.in",
+    "gov.my", "gov.ng", "gov.ph", "gov.pl", "gov.sa", "gov.sg",
+    "gov.tr", "gov.tw", "gov.ua", "gov.uk", "gov.vn", "gov.za",
+    "govt.nz", "gr.jp", "herokuapp.com", "id.au", "ltd.uk", "me.uk",
+    "ne.jp", "ne.kr", "net.au", "net.br", "net.cn", "net.in",
+    "net.nz", "net.pl", "net.ua", "net.uk", "net.za", "netlify.app",
+    "nom.fr", "onrender.com", "or.id", "or.jp", "or.ke", "or.kr",
+    "or.th", "org.ar", "org.au", "org.br", "org.cn", "org.co",
+    "org.eg", "org.es", "org.hk", "org.il", "org.in", "org.mx",
+    "org.my", "org.ng", "org.nz", "org.pe", "org.ph", "org.pl",
+    "org.sa", "org.sg", "org.tr", "org.tw", "org.ua", "org.uk",
+    "org.ve", "org.vn", "org.za", "pages.dev", "plc.uk", "railway.app",
+    "res.in", "s3.amazonaws.com", "tm.fr", "uk.com", "us.org", "vercel.app",
+    "web.app", "wordpress.com", "workers.dev",
 ];
 
+#[inline]
+fn is_known_multi_label_public_suffix(lower_ascii: &str) -> bool {
+    MULTI_LABEL_PUBLIC_SUFFIXES.binary_search(&lower_ascii).is_ok()
+}
+
+/// Returns `true` if `host` (domain string) is a public suffix rather than a registrable `eTLD+1`
+/// (either a single-label TLD other than `localhost`, or a known multi-label public suffix).
+pub fn is_public_suffix(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !trimmed.contains('.') {
+        return !trimmed.eq_ignore_ascii_case("localhost");
+    }
+    // All entries in MULTI_LABEL_PUBLIC_SUFFIXES are pure ASCII with length <= 25.
+    if !trimmed.is_ascii() || trimmed.len() > 32 {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let Ok(lower) = std::str::from_utf8(&buf[..trimmed.len()]) else {
+        return false;
+    };
+    is_known_multi_label_public_suffix(lower)
+}
+
 fn is_ipv4_host(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count >= 4 || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
 }
 
 fn is_ipv6_host(host: &str) -> bool {
     host.starts_with('[') && host.ends_with(']') && host.contains(':')
 }
 
-/// Parses a URL or bare host string into normalized URI components including `eTLD+1`.
-pub fn parse_uri_components(input: &str) -> Option<ParsedUri> {
+/// Borrowed URI representation avoiding heap allocations on normalized ASCII URLs.
+struct ParsedUriRef<'a> {
+    scheme: Option<Cow<'a, str>>,
+    host: Cow<'a, str>,
+    port: Option<u16>,
+    path_and_query: Cow<'a, str>,
+    is_ip: bool,
+    is_secure: bool,
+}
+
+impl<'a> ParsedUriRef<'a> {
+    fn etld_plus_one(&self) -> Cow<'_, str> {
+        compute_etld_plus_one_cow(self.host.as_ref(), self.is_ip)
+    }
+
+    fn effective_port(&self) -> Option<u16> {
+        self.port.or(match self.scheme.as_deref() {
+            Some("http") => Some(80),
+            _ => Some(443),
+        })
+    }
+}
+
+fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     let (scheme, after_scheme) = if let Some((s, rest)) = trimmed.split_once("://") {
-        let s_lower = s.trim().to_ascii_lowercase();
-        if s_lower.is_empty()
-            || !s_lower
+        let s_trim = s.trim();
+        if s_trim.is_empty()
+            || !s_trim
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         {
             return None;
         }
-        (Some(s_lower), rest)
+        let s_cow = if s_trim.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s_trim.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s_trim)
+        };
+        (Some(s_cow), rest)
     } else {
         (None, trimmed)
     };
 
-    // Split authority vs path/query/fragment
+    // Split authority vs path/query/fragment (WHATWG: '\\' terminates authority for special schemes)
     let split_idx = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority_raw = &after_scheme[..split_idx];
-    let path_and_query = after_scheme[split_idx..].to_string();
+    let raw_path = &after_scheme[split_idx..];
+    let path_and_query = if raw_path.contains('\\') {
+        Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw_path)
+    };
 
     // Strip optional userinfo@
     let host_port = authority_raw
@@ -156,8 +213,13 @@ pub fn parse_uri_components(input: &str) -> Option<ParsedUri> {
         return None;
     }
 
-    let (host_raw, port) = if let Some(rest) = host_port.strip_prefix('[') {
-        let (v6, after_bracket) = rest.split_once(']')?;
+    let (host_raw, port): (&str, Option<u16>) = if let Some(rest) = host_port.strip_prefix('[') {
+        let close_idx = rest.find(']')?;
+        let v6 = &rest[..close_idx];
+        let after_bracket = &rest[close_idx + 1..];
+        if v6.is_empty() || !v6.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')) {
+            return None;
+        }
         let port = if let Some(p_str) = after_bracket.strip_prefix(':') {
             Some(p_str.parse::<u16>().ok()?)
         } else if after_bracket.is_empty() {
@@ -165,87 +227,139 @@ pub fn parse_uri_components(input: &str) -> Option<ParsedUri> {
         } else {
             return None;
         };
-        (format!("[{}]", v6), port)
+        (&host_port[..close_idx + 2], port)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
         if !p_str.is_empty() && p_str.bytes().all(|b| b.is_ascii_digit()) {
-            (h.to_string(), Some(p_str.parse::<u16>().ok()?))
+            (h, Some(p_str.parse::<u16>().ok()?))
         } else {
-            (host_port.to_string(), None)
+            return None;
         }
     } else {
-        (host_port.to_string(), None)
+        (host_port, None)
     };
 
-    let host = host_raw.trim().trim_end_matches('.').to_lowercase();
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    let host_trimmed = host_raw.trim().trim_end_matches('.');
+    let host: Cow<'_, str> = if host_trimmed
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(host_trimmed)
+    } else {
+        Cow::Owned(host_trimmed.to_lowercase())
+    };
+
+    let is_ip = is_ipv4_host(&host) || is_ipv6_host(&host);
+    if host.is_empty()
+        || (!is_ip
+            && !host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')))
+    {
         return None;
     }
 
-    let is_ip = is_ipv4_host(&host) || is_ipv6_host(&host);
-    let etld_plus_one = compute_etld_plus_one_from_host(&host, is_ip);
     let is_secure = match scheme.as_deref() {
         Some("https") | Some("wss") => true,
-        Some("http") | Some("ws") => matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"),
+        Some("http") | Some("ws") => matches!(host.as_ref(), "localhost" | "127.0.0.1" | "[::1]"),
         None => true, // bare domain defaults to HTTPS semantics
         _ => false,
     };
 
-    Some(ParsedUri {
+    Some(ParsedUriRef {
         scheme,
         host,
         port,
         path_and_query,
-        etld_plus_one,
         is_ip,
         is_secure,
     })
 }
 
-fn compute_etld_plus_one_from_host(host: &str, is_ip: bool) -> String {
+/// Parses a URL or bare host string into normalized URI components including `eTLD+1`.
+pub fn parse_uri_components(input: &str) -> Option<ParsedUri> {
+    let parsed = parse_uri_ref(input)?;
+    let etld_plus_one = parsed.etld_plus_one().into_owned();
+    Some(ParsedUri {
+        scheme: parsed.scheme.map(Cow::into_owned),
+        host: parsed.host.into_owned(),
+        port: parsed.port,
+        path_and_query: parsed.path_and_query.into_owned(),
+        etld_plus_one,
+        is_ip: parsed.is_ip,
+        is_secure: parsed.is_secure,
+    })
+}
+
+fn compute_etld_plus_one_cow<'a>(host: &'a str, is_ip: bool) -> Cow<'a, str> {
     if is_ip || !host.contains('.') {
-        return host.to_string();
+        return Cow::Borrowed(host);
     }
+    // Fast zero-alloc path for standard hostnames without leading/trailing/consecutive dots
+    if !host.starts_with('.') && !host.ends_with('.') && !host.contains("..") {
+        let bytes = host.as_bytes();
+        let mut dot_positions = [0usize; 4];
+        let mut dots_found = 0usize;
+        for (idx, &b) in bytes.iter().enumerate().rev() {
+            if b == b'.' {
+                dot_positions[dots_found] = idx;
+                dots_found += 1;
+                if dots_found == 4 {
+                    break;
+                }
+            }
+        }
+        if dots_found <= 1 {
+            return Cow::Borrowed(host);
+        }
+        // Check 3-label public suffix first (requires >= 4 labels, i.e. >= 3 dots)
+        if dots_found >= 3 {
+            let last3 = &host[dot_positions[2] + 1..];
+            if is_known_multi_label_public_suffix(last3) {
+                let start = if dots_found >= 4 {
+                    dot_positions[3] + 1
+                } else {
+                    0
+                };
+                return Cow::Borrowed(&host[start..]);
+            }
+        }
+        // Check 2-label public suffix
+        let last2 = &host[dot_positions[1] + 1..];
+        if is_known_multi_label_public_suffix(last2) {
+            let start = if dots_found >= 3 {
+                dot_positions[2] + 1
+            } else {
+                0
+            };
+            return Cow::Borrowed(&host[start..]);
+        }
+        return Cow::Borrowed(last2);
+    }
+
+    // Fallback when empty labels need filtering
     let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
     if labels.len() <= 2 {
-        return labels.join(".");
+        return Cow::Owned(labels.join("."));
     }
-
-    // Check 3-label public suffix first
     if labels.len() >= 4 {
         let last3 = labels[labels.len() - 3..].join(".");
-        if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last3.as_str()) {
-            return labels[labels.len() - 4..].join(".");
+        if is_known_multi_label_public_suffix(&last3) {
+            return Cow::Owned(labels[labels.len() - 4..].join("."));
         }
     }
-
-    // Check 2-label public suffix
     let last2 = labels[labels.len() - 2..].join(".");
-    if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last2.as_str()) {
-        return labels[labels.len() - 3..].join(".");
+    if is_known_multi_label_public_suffix(&last2) {
+        return Cow::Owned(labels[labels.len() - 3..].join("."));
     }
-
-    last2
+    Cow::Owned(last2)
 }
 
 /// Extracts the effective top-level domain + 1 label (`eTLD+1`) from a URL or hostname.
 /// Examples: `"https://login.app.example.co.uk/auth"` -> `Some("example.co.uk")`,
 /// `"https://gist.github.com/user"` -> `Some("github.com")`.
 pub fn extract_etld_plus_one(input: &str) -> Option<String> {
-    parse_uri_components(input).map(|p| p.etld_plus_one)
-}
-
-fn normalized_uri_string(p: &ParsedUri) -> String {
-    let scheme = p.scheme.as_deref().unwrap_or("https");
-    let effective_port = match (scheme, p.port) {
-        ("https", Some(443)) | ("http", Some(80)) => None,
-        (_, port) => port,
-    };
-    let mut s = format!("{}://{}", scheme, p.host);
-    if let Some(port) = effective_port {
-        s.push_str(&format!(":{}", port));
-    }
-    s.push_str(&p.path_and_query);
-    s
+    let parsed = parse_uri_ref(input)?;
+    Some(parsed.etld_plus_one().into_owned())
 }
 
 /// Linear-time DP glob matcher (`*` matches 0+ chars, `?` matches 1 char, all else literal).
@@ -254,6 +368,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let (m, n) = (p.len(), t.len());
     let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
     dp[0] = true;
     for i in 0..m {
         if p[i] == '*' {
@@ -261,13 +376,13 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 dp[j] = dp[j] || dp[j - 1];
             }
         } else {
-            let mut next = vec![false; n + 1];
+            next.fill(false);
             for j in 1..=n {
                 if p[i] == '?' || p[i].eq_ignore_ascii_case(&t[j - 1]) {
                     next[j] = dp[j - 1];
                 }
             }
-            dp = next;
+            std::mem::swap(&mut dp, &mut next);
         }
     }
     dp[n]
@@ -448,6 +563,7 @@ fn simple_regex_match_budgeted(
         vec![true; n + 1]
     };
 
+    let mut next = vec![false; n + 1];
     let token_step_cost = 1 + (n / 32);
     for ti in 0..m {
         if *remaining_steps < token_step_cost {
@@ -457,7 +573,7 @@ fn simple_regex_match_budgeted(
         *remaining_steps -= token_step_cost;
 
         let (ref atom, ref quant) = tokens[ti];
-        let mut next = vec![false; n + 1];
+        next.fill(false);
         match quant {
             Quant::One => {
                 for pos in 0..n {
@@ -496,7 +612,7 @@ fn simple_regex_match_budgeted(
                 }
             }
         }
-        reachable = next;
+        std::mem::swap(&mut reachable, &mut next);
     }
 
     if anchored_end {
@@ -518,7 +634,7 @@ fn is_regex_like(pattern: &str) -> bool {
         || pattern.contains("\\w")
 }
 
-fn is_web_scheme_compatible(stored: &ParsedUri, target: &ParsedUri) -> bool {
+fn is_web_scheme_compatible_ref(stored: &ParsedUriRef<'_>, target: &ParsedUriRef<'_>) -> bool {
     let stored_scheme = match stored.scheme.as_deref() {
         Some("https") | None => "https",
         Some("http") => "http",
@@ -536,60 +652,122 @@ fn is_web_scheme_compatible(stored: &ParsedUri, target: &ParsedUri) -> bool {
     true
 }
 
-/// Evaluates whether `target_uri` matches `stored_uri` under `rule`.
-pub fn matches_uri_rule(stored_uri: &str, rule: UriMatchRule, target_uri: &str) -> bool {
+fn matches_uri_rule_with_parsed_target(
+    stored_uri: &str,
+    rule: UriMatchRule,
+    target_trimmed: &str,
+    target_parsed: Option<&ParsedUriRef<'_>>,
+    target_etld: Option<&str>,
+) -> bool {
     if rule == UriMatchRule::Never {
         return false;
     }
     if rule == UriMatchRule::GlobRegex {
         let pat = stored_uri.trim();
-        let tgt = target_uri.trim();
-        if pat.is_empty() || tgt.is_empty() {
+        if pat.is_empty() || target_trimmed.is_empty() {
             return false;
         }
         return if is_regex_like(pat) {
-            simple_regex_match(pat, tgt)
+            simple_regex_match(pat, target_trimmed)
         } else {
-            glob_match(pat, tgt)
+            glob_match(pat, target_trimmed)
         };
     }
 
-    let (Some(stored), Some(target)) = (
-        parse_uri_components(stored_uri),
-        parse_uri_components(target_uri),
-    ) else {
+    let (Some(stored), Some(target)) = (parse_uri_ref(stored_uri), target_parsed) else {
         return false;
     };
 
     match rule {
         UriMatchRule::Never | UriMatchRule::GlobRegex => unreachable!(),
         UriMatchRule::BaseDomain => {
-            is_web_scheme_compatible(&stored, &target)
-                && stored.etld_plus_one == target.etld_plus_one
-        }
-        UriMatchRule::Host => {
-            if !is_web_scheme_compatible(&stored, &target) || stored.host != target.host {
+            if !is_web_scheme_compatible_ref(&stored, target) {
                 return false;
             }
-            let stored_port = stored.port.or(match stored.scheme.as_deref() {
-                Some("http") => Some(80),
-                _ => Some(443),
-            });
-            let target_port = target.port.or(match target.scheme.as_deref() {
-                Some("http") => Some(80),
-                _ => Some(443),
-            });
-            stored_port == target_port
+            let stored_etld = stored.etld_plus_one();
+            match target_etld {
+                Some(t_etld) => stored_etld.as_ref() == t_etld,
+                None => stored_etld.as_ref() == target.etld_plus_one().as_ref(),
+            }
+        }
+        UriMatchRule::Host => {
+            is_web_scheme_compatible_ref(&stored, target)
+                && stored.host == target.host
+                && stored.effective_port() == target.effective_port()
         }
         UriMatchRule::StartsWith => {
-            let s_norm = normalized_uri_string(&stored);
-            let t_norm = normalized_uri_string(&target);
-            t_norm.starts_with(&s_norm)
+            if !is_web_scheme_compatible_ref(&stored, target)
+                || stored.host != target.host
+                || stored.effective_port() != target.effective_port()
+            {
+                return false;
+            }
+            let s_path = stored.path_and_query.as_ref();
+            let t_path = target.path_and_query.as_ref();
+            if s_path.is_empty() || s_path == "/" {
+                return true;
+            }
+            if t_path == s_path {
+                return true;
+            }
+            if let Some(rest) = t_path.strip_prefix(s_path) {
+                s_path.ends_with('/') || matches!(rest.as_bytes().first(), Some(b'/' | b'?' | b'#'))
+            } else {
+                false
+            }
         }
         UriMatchRule::Exact => {
-            let s_norm = normalized_uri_string(&stored);
-            let t_norm = normalized_uri_string(&target);
-            s_norm.trim_end_matches('/') == t_norm.trim_end_matches('/')
+            is_web_scheme_compatible_ref(&stored, target)
+                && stored.host == target.host
+                && stored.effective_port() == target.effective_port()
+                && stored.path_and_query.trim_end_matches('/')
+                    == target.path_and_query.trim_end_matches('/')
+        }
+    }
+}
+
+/// Evaluates whether `target_uri` matches `stored_uri` under `rule`.
+pub fn matches_uri_rule(stored_uri: &str, rule: UriMatchRule, target_uri: &str) -> bool {
+    if rule == UriMatchRule::Never {
+        return false;
+    }
+    let target_trimmed = target_uri.trim();
+    if rule == UriMatchRule::GlobRegex {
+        return matches_uri_rule_with_parsed_target(stored_uri, rule, target_trimmed, None, None);
+    }
+    let target_parsed = parse_uri_ref(target_trimmed);
+    matches_uri_rule_with_parsed_target(
+        stored_uri,
+        rule,
+        target_trimmed,
+        target_parsed.as_ref(),
+        None,
+    )
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ac), Some(bc)) => {
+                let ord = ac.cmp(&bc);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
         }
     }
 }
@@ -609,6 +787,11 @@ pub fn match_items_for_uri<'a>(
     items: &'a [VaultItem],
     target_uri: &str,
 ) -> Vec<UriMatchResult<'a>> {
+    let target_trimmed = target_uri.trim();
+    let target_parsed = parse_uri_ref(target_trimmed);
+    let target_etld = target_parsed.as_ref().map(|t| t.etld_plus_one());
+    let target_etld_str = target_etld.as_deref();
+
     let mut results = Vec::new();
     for item in items {
         if item.is_trashed() {
@@ -618,15 +801,21 @@ pub fn match_items_for_uri<'a>(
             continue;
         };
 
-        let mut best: Option<(String, UriMatchRule, u16)> = None;
+        let mut best: Option<(&str, UriMatchRule, u16)> = None;
         for entry in &login.uris {
-            if matches_uri_rule(&entry.uri, entry.match_rule, target_uri) {
+            if matches_uri_rule_with_parsed_target(
+                &entry.uri,
+                entry.match_rule,
+                target_trimmed,
+                target_parsed.as_ref(),
+                target_etld_str,
+            ) {
                 let mut score = u16::from(entry.match_rule.specificity_score());
                 if item.favorite {
                     score += 10;
                 }
                 if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
-                    best = Some((entry.uri.clone(), entry.match_rule, score));
+                    best = Some((entry.uri.as_str(), entry.match_rule, score));
                 }
             }
         }
@@ -634,7 +823,7 @@ pub fn match_items_for_uri<'a>(
         if let Some((matched_uri, match_rule, score)) = best {
             results.push(UriMatchResult {
                 item,
-                matched_uri,
+                matched_uri: matched_uri.to_string(),
                 match_rule,
                 score,
             });
@@ -644,23 +833,39 @@ pub fn match_items_for_uri<'a>(
     results.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| a.item.name.to_lowercase().cmp(&b.item.name.to_lowercase()))
+            .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
     });
     results
 }
 
 // --- Levenshtein Distance, RFC 3492 Punycode Decoder & Anti-Phishing Engine ---
 
-/// Computes exact Unicode character-level Levenshtein edit distance between `a` and `b`.
-pub fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let (m, n) = (ac.len(), bc.len());
+fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    let (m, n) = (a.len(), b.len());
     if m == 0 {
         return n;
     }
     if n == 0 {
         return m;
+    }
+    if n <= 64 {
+        let mut prev = [0usize; 65];
+        let mut curr = [0usize; 65];
+        for (j, slot) in prev[..=n].iter_mut().enumerate() {
+            *slot = j;
+        }
+        for i in 1..=m {
+            curr[0] = i;
+            let ai = &a[i - 1];
+            for j in 1..=n {
+                let cost = usize::from(ai != &b[j - 1]);
+                curr[j] = (prev[j] + 1)
+                    .min(curr[j - 1] + 1)
+                    .min(prev[j - 1] + cost);
+            }
+            prev[..=n].copy_from_slice(&curr[..=n]);
+        }
+        return prev[n];
     }
 
     let mut prev: Vec<usize> = (0..=n).collect();
@@ -668,8 +873,9 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
 
     for i in 1..=m {
         curr[0] = i;
+        let ai = &a[i - 1];
         for j in 1..=n {
-            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let cost = usize::from(ai != &b[j - 1]);
             curr[j] = (prev[j] + 1)
                 .min(curr[j - 1] + 1)
                 .min(prev[j - 1] + cost);
@@ -677,6 +883,16 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
+}
+
+/// Computes exact Unicode character-level Levenshtein edit distance between `a` and `b`.
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    if a.is_ascii() && b.is_ascii() {
+        return levenshtein_slice(a.as_bytes(), b.as_bytes());
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    levenshtein_slice(&ac, &bc)
 }
 
 /// Pure-Rust RFC 3492 Punycode decoder for a single DNS label (e.g. `"xn--pple-43d"` -> `"аpple"`).
@@ -841,8 +1057,14 @@ pub fn confusable_skeleton(domain: &str) -> String {
         };
         mapped.push(ascii);
     }
-    // Common multi-character visual spoofs
-    mapped.replace("rn", "m").replace("vv", "w")
+    // Common multi-character visual spoofs (avoid extra allocations when absent)
+    if mapped.contains("rn") {
+        mapped = mapped.replace("rn", "m");
+    }
+    if mapped.contains("vv") {
+        mapped = mapped.replace("vv", "w");
+    }
+    mapped
 }
 
 /// Specific anti-phishing risk signal detected on a candidate URL/domain.
@@ -873,7 +1095,18 @@ pub fn assess_phishing_risk(
     candidate_uri: &str,
     known_vault_domains: &[String],
 ) -> PhishingAssessment {
-    let Some(parsed) = parse_uri_components(candidate_uri) else {
+    assess_phishing_risk_refs(
+        candidate_uri,
+        known_vault_domains.iter().map(String::as_str),
+    )
+}
+
+/// Zero-copy iterator variant of [`assess_phishing_risk`] avoiding `Vec<String>` cloning at callers.
+pub(crate) fn assess_phishing_risk_refs<'a>(
+    candidate_uri: &str,
+    known_vault_domains: impl IntoIterator<Item = &'a str>,
+) -> PhishingAssessment {
+    let Some(parsed) = parse_uri_ref(candidate_uri) else {
         return PhishingAssessment {
             candidate_host: candidate_uri.to_string(),
             decoded_unicode_host: candidate_uri.to_string(),
@@ -892,59 +1125,92 @@ pub fn assess_phishing_risk(
         risk_score = risk_score.saturating_add(25);
     }
 
-    // Decode Punycode labels and check for mixed scripts
-    let mut decoded_labels = Vec::new();
+    // Decode Punycode labels and check for mixed scripts using a 4-bit script mask (0 alloc per label)
     let mut has_punycode = false;
-    for label in parsed.host.split('.') {
-        let decoded = if label.starts_with("xn--") {
+    let mut decoded_buf_started = false;
+    let mut decoded_host_buf = String::new();
+    for (idx, label) in parsed.host.split('.').enumerate() {
+        let decoded: Cow<'_, str> = if label.starts_with("xn--") {
             has_punycode = true;
-            decode_punycode_label(label).unwrap_or_else(|| label.to_string())
+            match decode_punycode_label(label) {
+                Some(d) => Cow::Owned(d),
+                None => Cow::Borrowed(label),
+            }
         } else {
-            label.to_string()
+            Cow::Borrowed(label)
         };
 
-        let mut scripts = Vec::new();
+        let mut script_mask: u8 = 0;
         for ch in decoded.chars() {
             if let Some(script) = classify_letter_script(ch) {
-                if !scripts.contains(&script) {
-                    scripts.push(script);
-                }
+                script_mask |= match script {
+                    CharScript::Latin => 1 << 0,
+                    CharScript::Cyrillic => 1 << 1,
+                    CharScript::Greek => 1 << 2,
+                    CharScript::Other => 1 << 3,
+                };
             }
         }
-        if scripts.len() > 1 {
+        if script_mask.count_ones() > 1 {
             risks.push(PhishingRiskKind::MixedScriptHomograph {
-                label: decoded.clone(),
+                label: decoded.as_ref().to_string(),
             });
             risk_score = risk_score.saturating_add(65);
         }
-        decoded_labels.push(decoded);
+
+        if has_punycode {
+            if !decoded_buf_started {
+                decoded_buf_started = true;
+                decoded_host_buf.reserve(parsed.host.len() + decoded.len());
+                if idx > 0 {
+                    // Backfill already-seen ASCII prefix labels before this punycode label
+                    let prefix_len = parsed
+                        .host
+                        .split('.')
+                        .take(idx)
+                        .map(|l| l.len() + 1)
+                        .sum::<usize>();
+                    decoded_host_buf.push_str(&parsed.host[..prefix_len]);
+                }
+            } else {
+                decoded_host_buf.push('.');
+            }
+            decoded_host_buf.push_str(&decoded);
+        }
     }
 
-    let decoded_unicode_host = decoded_labels.join(".");
-    if has_punycode {
+    let decoded_unicode_host = if has_punycode {
         risks.push(PhishingRiskKind::PunycodeIdn {
-            decoded_domain: decoded_unicode_host.clone(),
+            decoded_domain: decoded_host_buf.clone(),
         });
         risk_score = risk_score.saturating_add(30);
-    }
+        decoded_host_buf
+    } else {
+        parsed.host.as_ref().to_string()
+    };
 
-    let decoded_etld = compute_etld_plus_one_from_host(&decoded_unicode_host, parsed.is_ip);
-    let cand_skeleton = confusable_skeleton(&decoded_etld);
+    let parsed_etld = parsed.etld_plus_one();
+    let decoded_etld = compute_etld_plus_one_cow(&decoded_unicode_host, parsed.is_ip);
+    let cand_skeleton = confusable_skeleton(decoded_etld.as_ref());
+    let cand_label = decoded_etld.split('.').next().unwrap_or(decoded_etld.as_ref());
+    let cand_etld_chars = decoded_etld.chars().count();
+    let cand_label_chars = cand_label.chars().count();
 
-    // Compare against known vault domains
-    let mut seen_known = Vec::new();
+    // Compare against known vault domains with O(1) dedup via HashSet
+    let mut seen_known: HashSet<String> = HashSet::new();
     for raw_known in known_vault_domains {
-        let Some(known_parsed) = parse_uri_components(raw_known) else {
+        let Some(known_parsed) = parse_uri_ref(raw_known) else {
             continue;
         };
-        let known_etld = known_parsed.etld_plus_one;
-        if seen_known.contains(&known_etld) {
+        let known_etld_cow = known_parsed.etld_plus_one();
+        if seen_known.contains(known_etld_cow.as_ref()) {
             continue;
         }
-        seen_known.push(known_etld.clone());
+        let known_etld = known_etld_cow.into_owned();
+        seen_known.insert(known_etld.clone());
 
         // Exact same eTLD+1 is legitimate (not phishing)
-        if parsed.etld_plus_one == known_etld || decoded_etld == known_etld {
+        if parsed_etld.as_ref() == known_etld || decoded_etld.as_ref() == known_etld {
             continue;
         }
 
@@ -958,18 +1224,27 @@ pub fn assess_phishing_risk(
         }
 
         // Check Levenshtein typosquatting on the registrable label (before TLD) and full eTLD+1
-        let cand_label = decoded_etld.split('.').next().unwrap_or(&decoded_etld);
         let known_label = known_etld.split('.').next().unwrap_or(&known_etld);
-        let max_typo_dist = if known_label.chars().count() >= 6 {
+        let known_label_chars = known_label.chars().count();
+        let max_typo_dist = if known_label_chars >= 6 {
             2
-        } else if known_label.chars().count() >= 4 {
+        } else if known_label_chars >= 4 {
             1
         } else {
             0
         };
         if max_typo_dist > 0 {
-            let full_dist = levenshtein_distance(&decoded_etld, &known_etld);
-            let label_dist = levenshtein_distance(cand_label, known_label);
+            let known_etld_chars = known_etld.chars().count();
+            let full_dist = if cand_etld_chars.abs_diff(known_etld_chars) > max_typo_dist {
+                usize::MAX
+            } else {
+                levenshtein_distance(decoded_etld.as_ref(), &known_etld)
+            };
+            let label_dist = if cand_label_chars.abs_diff(known_label_chars) > max_typo_dist {
+                usize::MAX
+            } else {
+                levenshtein_distance(cand_label, known_label)
+            };
             let best_dist = full_dist.min(label_dist);
             if best_dist > 0 && best_dist <= max_typo_dist {
                 risks.push(PhishingRiskKind::Typosquatting {
@@ -983,7 +1258,7 @@ pub fn assess_phishing_risk(
 
     let capped_score = risk_score.min(100);
     PhishingAssessment {
-        candidate_host: parsed.host,
+        candidate_host: parsed.host.into_owned(),
         decoded_unicode_host,
         normalized_skeleton: cand_skeleton,
         is_suspicious: !risks.is_empty(),
@@ -1006,8 +1281,15 @@ fn fuzzy_field_score(query_lower: &str, field_text: &str) -> i32 {
     if query_lower.is_empty() || field_text.is_empty() {
         return 0;
     }
-    let text_lower = field_text.to_lowercase();
-    if text_lower == query_lower {
+    let text_lower: Cow<'_, str> = if field_text
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(field_text)
+    } else {
+        Cow::Owned(field_text.to_lowercase())
+    };
+    if text_lower.as_ref() == query_lower {
         return 120;
     }
     if text_lower.starts_with(query_lower) {
@@ -1038,7 +1320,8 @@ fn fuzzy_field_score(query_lower: &str, field_text: &str) -> i32 {
     let q_len = query_lower.chars().count();
     if q_len >= 4 {
         for token in text_lower.split(|c: char| !c.is_alphanumeric()) {
-            if token.chars().count() >= 3 {
+            let tok_len = token.chars().count();
+            if tok_len >= 3 && tok_len.abs_diff(q_len) <= 2 {
                 let d = levenshtein_distance(query_lower, token);
                 if d == 1 {
                     return 55;
@@ -1061,6 +1344,8 @@ pub fn fuzzy_search_items<'a>(
     let tokens: Vec<&str> = q.split_whitespace().collect();
 
     let mut hits = Vec::new();
+    let mut fields: Vec<(&'static str, Cow<'a, str>)> = Vec::with_capacity(8);
+
     for item in items {
         if !include_trashed && item.is_trashed() {
             continue;
@@ -1074,48 +1359,55 @@ pub fn fuzzy_search_items<'a>(
             continue;
         }
 
-        // Collect non-secret searchable (field_label, text) pairs
-        let mut fields: Vec<(&'static str, String)> = vec![("name", item.name.clone())];
+        // Borrow non-secret searchable (field_label, text) pairs without cloning Strings
+        fields.clear();
+        fields.push(("name", Cow::Borrowed(item.name.as_str())));
         for tag in &item.tags {
-            fields.push(("tag", tag.clone()));
+            fields.push(("tag", Cow::Borrowed(tag.as_str())));
         }
         match &item.kind {
             VaultItemKind::Login(l) => {
-                fields.push(("username", l.username.clone()));
+                fields.push(("username", Cow::Borrowed(l.username.as_str())));
                 for u in &l.uris {
-                    fields.push(("uri", u.uri.clone()));
+                    fields.push(("uri", Cow::Borrowed(u.uri.as_str())));
                 }
             }
             VaultItemKind::Card(c) => {
-                fields.push(("cardholder", c.cardholder_name.clone()));
-                fields.push(("brand", c.brand.display_name().to_string()));
+                fields.push(("cardholder", Cow::Borrowed(c.cardholder_name.as_str())));
+                fields.push(("brand", Cow::Borrowed(c.brand.display_name())));
             }
             VaultItemKind::Identity(id) => {
-                fields.push((
-                    "full_name",
-                    format!("{} {}", id.first_name, id.last_name).trim().to_string(),
-                ));
-                fields.push(("email", id.email.clone()));
-                fields.push(("company", id.company.clone()));
-                fields.push(("city", id.city.clone()));
+                if id.first_name.is_empty() {
+                    fields.push(("full_name", Cow::Borrowed(id.last_name.trim())));
+                } else if id.last_name.is_empty() {
+                    fields.push(("full_name", Cow::Borrowed(id.first_name.trim())));
+                } else {
+                    fields.push((
+                        "full_name",
+                        Cow::Owned(format!("{} {}", id.first_name, id.last_name).trim().to_string()),
+                    ));
+                }
+                fields.push(("email", Cow::Borrowed(id.email.as_str())));
+                fields.push(("company", Cow::Borrowed(id.company.as_str())));
+                fields.push(("city", Cow::Borrowed(id.city.as_str())));
             }
             VaultItemKind::SecureNote(_) => {}
             VaultItemKind::SshKey(s) => {
-                fields.push(("fingerprint", s.fingerprint_sha256.clone()));
-                fields.push(("key_type", s.key_type.clone()));
+                fields.push(("fingerprint", Cow::Borrowed(s.fingerprint_sha256.as_str())));
+                fields.push(("key_type", Cow::Borrowed(s.key_type.as_str())));
             }
             VaultItemKind::ApiSecret(a) => {
-                fields.push(("service", a.service_name.clone()));
+                fields.push(("service", Cow::Borrowed(a.service_name.as_str())));
                 if let Some(ref ep) = a.endpoint_url {
-                    fields.push(("endpoint", ep.clone()));
+                    fields.push(("endpoint", Cow::Borrowed(ep.as_str())));
                 }
             }
             VaultItemKind::License(lic) => {
-                fields.push(("product", lic.product_name.clone()));
-                fields.push(("licensed_to", lic.licensed_to.clone()));
+                fields.push(("product", Cow::Borrowed(lic.product_name.as_str())));
+                fields.push(("licensed_to", Cow::Borrowed(lic.licensed_to.as_str())));
             }
             VaultItemKind::Wifi(w) => {
-                fields.push(("ssid", w.ssid.clone()));
+                fields.push(("ssid", Cow::Borrowed(w.ssid.as_str())));
             }
         }
 
@@ -1127,7 +1419,7 @@ pub fn fuzzy_search_items<'a>(
             let mut best_tok_score = 0i32;
             let mut best_field: Option<&'static str> = None;
             for (label, text) in &fields {
-                let s = fuzzy_field_score(tok, text);
+                let s = fuzzy_field_score(tok, text.as_ref());
                 if s > best_tok_score {
                     best_tok_score = s;
                     best_field = Some(*label);
@@ -1160,7 +1452,7 @@ pub fn fuzzy_search_items<'a>(
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| a.item.name.to_lowercase().cmp(&b.item.name.to_lowercase()))
+            .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
     });
     hits
 }
@@ -1372,6 +1664,68 @@ mod tests {
             "github.com",
             UriMatchRule::BaseDomain,
             "https://gist.github.com/login"
+        ));
+    }
+
+    #[test]
+    fn test_whatwg_backslash_authority_bypass_and_startswith_origin_boundaries() {
+        // WHATWG: '\' terminates authority just like '/'
+        let parsed = parse_uri_components(r"https://attacker.com\@github.com/login").unwrap();
+        assert_eq!(parsed.host, "attacker.com");
+        assert_eq!(parsed.etld_plus_one, "attacker.com");
+        assert_eq!(parsed.path_and_query, "/@github.com/login");
+
+        assert!(!matches_uri_rule(
+            "https://github.com",
+            UriMatchRule::BaseDomain,
+            r"https://attacker.com\@github.com/login"
+        ));
+        assert!(!matches_uri_rule(
+            "https://github.com",
+            UriMatchRule::Host,
+            r"https://attacker.com\@github.com/login"
+        ));
+
+        // StartsWith MUST enforce host, effective port, web scheme compatibility, and path boundary
+        assert!(!matches_uri_rule(
+            "https://bank.com",
+            UriMatchRule::StartsWith,
+            "https://bank.com.attacker.com/login"
+        ));
+        assert!(!matches_uri_rule(
+            "https://bank.com",
+            UriMatchRule::StartsWith,
+            "https://bank.com-phish.org/"
+        ));
+        assert!(!matches_uri_rule(
+            "https://bank.com:80",
+            UriMatchRule::StartsWith,
+            "https://bank.com:8080/"
+        ));
+        assert!(!matches_uri_rule(
+            "https://bank.com/app",
+            UriMatchRule::StartsWith,
+            "https://bank.com/app-evil"
+        ));
+        assert!(!matches_uri_rule(
+            "https://bank.com/login",
+            UriMatchRule::StartsWith,
+            "http://bank.com/login"
+        ));
+        assert!(!matches_uri_rule(
+            "https://bank.com/login",
+            UriMatchRule::Exact,
+            "http://bank.com/login"
+        ));
+        assert!(matches_uri_rule(
+            "https://bank.com/app",
+            UriMatchRule::StartsWith,
+            "https://bank.com/app/dashboard?tab=1"
+        ));
+        assert!(matches_uri_rule(
+            "https://bank.com",
+            UriMatchRule::StartsWith,
+            "https://bank.com/login"
         ));
     }
 }

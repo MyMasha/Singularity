@@ -17,9 +17,9 @@ use chacha20poly1305::{
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "windows"))]
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub const ENABLED_EXTENSIONS_SUBDIR: &str = "extensions";
 const TOKENS_ENVELOPE_MAGIC: &str = "SINGULARITY-ROAMING-TOKENS-V3-XCHACHA20-POLY1305";
 #[cfg(not(target_os = "windows"))]
 const UNIX_SEALED_KEY_MAGIC: &str = "SINGULARITY-UNIX-MASTER-V3";
@@ -139,18 +140,20 @@ impl fmt::Debug for EncryptedAuthTokenRecord {
 impl EncryptedAuthTokenRecord {
     /// Returns a strictly redacted preview without exposing prefix characters or exact byte length.
     pub fn masked_preview(&self) -> String {
-        let len = self.secret_value.chars().count();
+        let mut len = 0usize;
+        let mut prev = '\0';
+        let mut last = '\0';
+        for ch in self.secret_value.chars() {
+            prev = last;
+            last = ch;
+            len += 1;
+        }
         if len >= 20 {
-            let suffix: String = self
-                .secret_value
-                .chars()
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("••••••••••{}", suffix)
+            let mut out = String::with_capacity("••••••••••".len() + prev.len_utf8() + last.len_utf8());
+            out.push_str("••••••••••");
+            out.push(prev);
+            out.push(last);
+            out
         } else {
             "••••••••••".to_string()
         }
@@ -249,6 +252,20 @@ pub struct WindowGeometry {
     pub height: Option<u32>,
     #[serde(default)]
     pub maximized: bool,
+}
+
+/// Borrowing serialization view of `WindowSessionFile` to serialize without cloning
+/// `tabs`, `tab_groups`, or `window_id`.
+#[derive(Serialize)]
+struct WindowSessionFileRef<'a> {
+    window_id: &'a str,
+    pid: u32,
+    updated_unix: u64,
+    active_tab_index: usize,
+    tabs: &'a [SavedTabEntry],
+    tab_groups: &'a [SavedTabGroup],
+    geometry: WindowGeometry,
+    closed_while_other_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,25 +379,30 @@ fn default_tab_unload_custom_minutes() -> u64 {
 /// Strips volatile timestamp query parameters (`t=`, `time_continue=`, `start=`) so we can match
 /// the same video across reloads or update its resume second cleanly.
 pub fn normalize_url_without_media_time(url: &str) -> String {
-    let (without_hash, _hash) = match url.split_once('#') {
-        Some((b, h)) => (b, Some(h)),
-        None => (url, None),
+    let without_hash = match url.split_once('#') {
+        Some((b, _)) => b,
+        None => url,
     };
     let Some((base, query)) = without_hash.split_once('?') else {
         return without_hash.to_string();
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !matches!(key.as_str(), "" | "t" | "time_continue" | "start")
-        })
-        .collect();
-    if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{}?{}", base, kept.join("&"))
+    let mut out = String::with_capacity(without_hash.len());
+    out.push_str(base);
+    let mut first = true;
+    for pair in query.split('&') {
+        let key = pair.split('=').next().unwrap_or("");
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("t")
+            || key.eq_ignore_ascii_case("time_continue")
+            || key.eq_ignore_ascii_case("start")
+        {
+            continue;
+        }
+        out.push(if first { '?' } else { '&' });
+        out.push_str(pair);
+        first = false;
     }
+    out
 }
 
 /// Injects an exact video playback timestamp into supported video URLs (YouTube watch/youtu.be,
@@ -390,7 +412,7 @@ pub fn apply_media_timestamp_to_url(url: &str, time_sec: u64) -> String {
     if time_sec < 3 {
         return url.to_string();
     }
-    let lower = url.to_ascii_lowercase();
+    let lower = to_ascii_lowercase_cow(url);
     let is_youtube_watch = (lower.contains("://www.youtube.com/watch")
         || lower.contains("://youtube.com/watch")
         || lower.contains("://m.youtube.com/watch")
@@ -414,26 +436,38 @@ pub fn apply_media_timestamp_to_url(url: &str, time_sec: u64) -> String {
         None => (without_hash, None),
     };
 
-    let mut params: Vec<String> = existing_query
-        .unwrap_or("")
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !matches!(key.as_str(), "" | "t" | "time_continue" | "start")
-        })
-        .map(|s| s.to_string())
-        .collect();
-
+    let mut rebuilt = String::with_capacity(url.len() + 20);
+    rebuilt.push_str(base);
+    rebuilt.push('?');
+    let mut has_param = false;
+    if let Some(q) = existing_query {
+        for pair in q.split('&') {
+            let key = pair.split('=').next().unwrap_or("");
+            if key.is_empty()
+                || key.eq_ignore_ascii_case("t")
+                || key.eq_ignore_ascii_case("time_continue")
+                || key.eq_ignore_ascii_case("start")
+            {
+                continue;
+            }
+            if has_param {
+                rebuilt.push('&');
+            }
+            rebuilt.push_str(pair);
+            has_param = true;
+        }
+    }
+    if has_param {
+        rebuilt.push('&');
+    }
     if is_youtube_watch {
-        params.push(format!("t={}s", time_sec));
+        let _ = std::fmt::Write::write_fmt(&mut rebuilt, format_args!("t={}s", time_sec));
     } else {
         let h = time_sec / 3600;
         let m = (time_sec % 3600) / 60;
         let s = time_sec % 60;
-        params.push(format!("t={}h{}m{}s", h, m, s));
+        let _ = std::fmt::Write::write_fmt(&mut rebuilt, format_args!("t={}h{}m{}s", h, m, s));
     }
-
-    let mut rebuilt = format!("{}?{}", base, params.join("&"));
     if let Some(h) = hash {
         rebuilt.push('#');
         rebuilt.push_str(h);
@@ -1257,20 +1291,21 @@ impl RoamingSingularityStore {
         let sessions_dir = self.sessions_dir();
         let path = Self::window_session_path_checked(&sessions_dir, window_id)?;
         let _ = std::fs::create_dir_all(&sessions_dir);
-        let sess = WindowSessionFile {
-            window_id: window_id.to_string(),
+        let sess = WindowSessionFileRef {
+            window_id,
             pid: std::process::id(),
             updated_unix: unix_now(),
             active_tab_index: active_tab_index.min(tabs.len().saturating_sub(1)),
-            tabs: tabs.to_vec(),
-            tab_groups: tab_groups.to_vec(),
+            tabs,
+            tab_groups,
             geometry,
             closed_while_other_live,
         };
-        let bytes = serde_json::to_vec(&sess)
+        let mut bytes = Vec::with_capacity(256 + tabs.len() * 192 + tab_groups.len() * 64);
+        serde_json::to_writer(&mut bytes, &sess)
             .map_err(|e| format!("Window session serialization error: {}", e))?;
         atomic_write(&path, &bytes)?;
-        if write_backup && !sess.tabs.is_empty() {
+        if write_backup && !tabs.is_empty() {
             let _ = atomic_write(&path.with_extension("json.bak"), &bytes);
         }
         Ok(())
@@ -1395,7 +1430,7 @@ impl RoamingSingularityStore {
     }
 
     pub fn extensions_dir(&self) -> PathBuf {
-        crate::extensions::enabled_extensions_dir(&self.root_dir)
+        self.root_dir.join(ENABLED_EXTENSIONS_SUBDIR)
     }
 
     pub fn effective_tab_unload_seconds(&self) -> u64 {
@@ -1471,31 +1506,35 @@ impl RoamingSingularityStore {
         let sessions_dir = root_dir.join("sessions");
         let path = Self::window_session_path_checked(&sessions_dir, window_id)?;
         let _ = std::fs::create_dir_all(&sessions_dir);
-        let sess = WindowSessionFile {
-            window_id: window_id.to_string(),
+        let sess = WindowSessionFileRef {
+            window_id,
             pid: std::process::id(),
             updated_unix: unix_now(),
             active_tab_index: profile.active_tab_index,
-            tabs: profile.saved_tabs.clone(),
-            tab_groups: profile.saved_tab_groups.clone(),
+            tabs: &profile.saved_tabs,
+            tab_groups: &profile.saved_tab_groups,
             geometry,
             closed_while_other_live,
         };
-        let bytes = serde_json::to_vec(&sess)
+        let mut bytes = Vec::with_capacity(
+            256 + profile.saved_tabs.len() * 192 + profile.saved_tab_groups.len() * 64,
+        );
+        serde_json::to_writer(&mut bytes, &sess)
             .map_err(|e| format!("Window session serialization error: {}", e))?;
         atomic_write(&path, &bytes)?;
-        if write_backup && !sess.tabs.is_empty() {
+        if write_backup && !profile.saved_tabs.is_empty() {
             let _ = atomic_write(&path.with_extension("json.bak"), &bytes);
         }
         Ok(())
     }
 
-    fn write_profile_snapshot(
+    fn write_profile_snapshot_with_json(
         root_dir: &Path,
         window_id: &str,
         profile: &UserProfile,
         geometry: WindowGeometry,
         write_backup: bool,
+        pre_serialized_json: Option<Vec<u8>>,
     ) -> Result<(), String> {
         if !is_valid_window_id(window_id) {
             return Err("Invalid window_id".into());
@@ -1508,24 +1547,57 @@ impl RoamingSingularityStore {
             false,
             write_backup,
         );
+        // Pre-serialize BEFORE acquiring `.profile.lock` so CPU serialization runs off-lock and
+        // avoids cloning `UserProfile` on the common single-window path.
+        let mut json = match pre_serialized_json {
+            Some(buf) => buf,
+            None => serialize_user_profile_prealloc(profile)?,
+        };
+        let mut has_saved_tabs = !profile.saved_tabs.is_empty();
+
         // Serialize read-modify-write on profile.json across concurrent processes/threads.
         let _profile_lock = InterProcessFileLock::acquire(&root_dir.join(".profile.lock"))?;
-        let mut to_write = profile.clone();
         if Self::has_other_live_windows_at(root_dir, window_id) {
             let existing_disk = load_profile_unlocked(root_dir);
             if !existing_disk.saved_tabs.is_empty() {
-                to_write.saved_tabs = existing_disk.saved_tabs;
-                to_write.saved_tab_groups = existing_disk.saved_tab_groups;
-                to_write.active_tab_index = existing_disk.active_tab_index;
+                let mut merged = profile.clone();
+                merged.saved_tabs = existing_disk.saved_tabs;
+                merged.saved_tab_groups = existing_disk.saved_tab_groups;
+                merged.active_tab_index = existing_disk.active_tab_index;
+                has_saved_tabs = true;
+                json.clear();
+                serde_json::to_writer(&mut json, &merged)
+                    .map_err(|e| format!("Profile serialization error: {}", e))?;
             }
         }
-        let json = serde_json::to_vec(&to_write)
-            .map_err(|e| format!("Profile serialization error: {}", e))?;
-        atomic_write(&root_dir.join("profile.json"), &json)?;
-        if write_backup && !to_write.saved_tabs.is_empty() {
-            let _ = atomic_write(&root_dir.join("profile.json.bak"), &json);
+        let profile_path = root_dir.join("profile.json");
+        if !file_bytes_equal(&profile_path, &json) {
+            atomic_write(&profile_path, &json)?;
+        }
+        if write_backup && has_saved_tabs {
+            let bak_path = root_dir.join("profile.json.bak");
+            if !file_bytes_equal(&bak_path, &json) {
+                let _ = atomic_write(&bak_path, &json);
+            }
         }
         Ok(())
+    }
+
+    fn write_profile_snapshot(
+        root_dir: &Path,
+        window_id: &str,
+        profile: &UserProfile,
+        geometry: WindowGeometry,
+        write_backup: bool,
+    ) -> Result<(), String> {
+        Self::write_profile_snapshot_with_json(
+            root_dir,
+            window_id,
+            profile,
+            geometry,
+            write_backup,
+            None,
+        )
     }
 
     /// Atomically persists THIS window's own tabs, active tab, tab groups, and window geometry to
@@ -1584,9 +1656,25 @@ impl RoamingSingularityStore {
         );
     }
 
-    /// Synchronously drains any pending background profile writes (called on clean shutdown).
+    /// Synchronously drains any pending background profile/settings/tokens writes (called on clean shutdown).
     pub fn flush_async_persistence(&self) {
         profile_persist_worker().flush_now();
+    }
+
+    /// Zero-stall non-blocking persistence for `settings.toml`: coalesces rapid setting edits on
+    /// the background I/O thread and skips disk writes when the content is unchanged.
+    pub fn schedule_save_settings_toml(&self, toml_content: String) {
+        profile_persist_worker().enqueue_settings(self.root_dir.clone(), toml_content);
+    }
+
+    /// Zero-stall non-blocking persistence for `tokens.enc`: clones only the token payload and a
+    /// `Zeroizing` copy of the master key, encrypting and writing off-lock on the background I/O thread.
+    pub fn schedule_save_tokens(&self) {
+        profile_persist_worker().enqueue_tokens(
+            self.root_dir.clone(),
+            self.tokens.clone(),
+            Zeroizing::new(self.master_key),
+        );
     }
 
     /// Updates the saved video playback timestamp & scroll offset of the matching saved tab
@@ -1615,7 +1703,11 @@ impl RoamingSingularityStore {
     }
 
     pub fn save_settings_toml(&self, toml_content: &str) -> Result<(), String> {
-        atomic_write(&self.settings_file_path(), toml_content.as_bytes())
+        let path = self.settings_file_path();
+        if file_bytes_equal(&path, toml_content.as_bytes()) {
+            return Ok(());
+        }
+        atomic_write(&path, toml_content.as_bytes())
     }
 
     pub fn load_settings_toml(&self) -> Option<String> {
@@ -1623,50 +1715,35 @@ impl RoamingSingularityStore {
     }
 
     fn write_tokens_unlocked(&self) -> Result<(), String> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.master_key));
-        let mut nonce_bytes = [0u8; 24];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let xnonce = XNonce::from_slice(&nonce_bytes);
-
-        let mut plaintext = serde_json::to_vec(&self.tokens)
-            .map_err(|e| format!("Token store serialization error: {}", e))?;
-
-        let payload = Payload {
-            msg: &plaintext,
-            aad: TOKENS_ENVELOPE_MAGIC.as_bytes(),
-        };
-        let enc_res = cipher.encrypt(xnonce, payload);
-        plaintext.zeroize();
-        let ciphertext =
-            enc_res.map_err(|_| "XChaCha20-Poly1305 token encryption failed".to_string())?;
-
-        let env = EncryptedTokensEnvelope {
-            magic: TOKENS_ENVELOPE_MAGIC.to_string(),
-            xnonce_base64: BASE64.encode(nonce_bytes),
-            ciphertext_base64: BASE64.encode(ciphertext),
-        };
-        let encoded = serde_json::to_vec_pretty(&env)
-            .map_err(|e| format!("Envelope serialization error: {}", e))?;
+        let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
         atomic_write(&self.tokens_file_path(), &encoded)
     }
 
-    /// Encrypts `self.tokens` with XChaCha20-Poly1305 AEAD and writes atomically to `tokens.enc`
-    /// under an inter-process exclusive file lock.
+    /// Encrypts `self.tokens` with XChaCha20-Poly1305 AEAD OFF-LOCK and writes atomically to
+    /// `tokens.enc` while holding `.tokens.lock` solely for the atomic disk commit.
     pub fn save_tokens(&self) -> Result<(), String> {
+        let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.write_tokens_unlocked()
+        atomic_write(&self.tokens_file_path(), &encoded)
     }
 
-    fn merge_disk_tokens_unlocked(&mut self) {
+    fn merge_disk_tokens_unlocked(&mut self) -> bool {
         let now_unix = unix_now() as i64;
+        let mut disk_needs_rewrite = false;
         if let Ok(mut disk_tokens) =
             load_encrypted_tokens_unlocked(&self.root_dir, &self.master_key)
         {
+            let mut id_to_idx: HashMap<String, usize> =
+                HashMap::with_capacity(self.tokens.sessions.len());
+            for (idx, rec) in self.tokens.sessions.iter().enumerate() {
+                id_to_idx.insert(rec.id.clone(), idx);
+            }
             for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
                 if disk_rec.kind == "cookie_session"
                     && (disk_rec.expires_unix.is_some_and(|exp| exp <= now_unix)
                         || is_transient_google_login_cookie(&disk_rec.domain, &disk_rec.token_name))
                 {
+                    disk_needs_rewrite = true;
                     continue;
                 }
                 if self
@@ -1674,22 +1751,26 @@ impl RoamingSingularityStore {
                     .get(&disk_rec.id)
                     .map_or(false, |&deleted_at| disk_rec.updated_unix <= deleted_at)
                 {
+                    disk_needs_rewrite = true;
                     continue;
                 }
-                if let Some(existing) =
-                    self.tokens.sessions.iter_mut().find(|r| r.id == disk_rec.id)
-                {
+                if let Some(&idx) = id_to_idx.get(&disk_rec.id) {
+                    let existing = &mut self.tokens.sessions[idx];
                     if disk_rec.updated_unix > existing.updated_unix {
                         *existing = disk_rec;
                     }
                 } else {
+                    let idx = self.tokens.sessions.len();
+                    let id = disk_rec.id.clone();
                     self.tokens.sessions.push(disk_rec);
+                    id_to_idx.insert(id, idx);
                 }
             }
             if self.tokens.saved_mullvad_account.is_none() {
-                self.tokens.saved_mullvad_account = disk_tokens.saved_mullvad_account.clone();
+                self.tokens.saved_mullvad_account = disk_tokens.saved_mullvad_account.take();
             }
         }
+        disk_needs_rewrite
     }
 
     fn record_deleted_token_id(&mut self, token_id: String, deleted_at: u64) {
@@ -1719,16 +1800,33 @@ impl RoamingSingularityStore {
     }
 
     /// Inserts or updates a session/OAuth token and persists `tokens.enc` encrypted on disk
-    /// under an inter-process exclusive lock (merging concurrent disk updates by newest timestamp
-    /// and preventing resurrection of tokens deleted during this session).
+    /// under an inter-process exclusive lock (merging concurrent disk updates by newest timestamp,
+    /// preventing resurrection of tokens deleted during this session, and skipping disk rewrites
+    /// when a stale or identical record causes no state change).
     pub fn upsert_token(&mut self, record: EncryptedAuthTokenRecord) -> Result<(), String> {
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let mut changed = false;
         if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == record.id) {
             if record.updated_unix >= existing.updated_unix {
+                let differs = existing.secret_value != record.secret_value
+                    || existing.expires_unix != record.expires_unix
+                    || existing.same_site != record.same_site
+                    || existing.host_only != record.host_only
+                    || existing.http_only != record.http_only
+                    || existing.secure != record.secure
+                    || existing.path != record.path
+                    || existing.provider != record.provider
+                    || existing.domain != record.domain
+                    || existing.token_name != record.token_name
+                    || existing.kind != record.kind
+                    || record.updated_unix > existing.updated_unix;
                 let id = record.id.clone();
                 *existing = record;
                 self.deleted_token_ids.remove(&id);
+                if differs {
+                    changed = true;
+                }
             }
         } else if !self
             .deleted_token_ids
@@ -1737,8 +1835,12 @@ impl RoamingSingularityStore {
         {
             self.deleted_token_ids.remove(&record.id);
             self.tokens.sessions.push(record);
+            changed = true;
         }
-        self.write_tokens_unlocked()
+        if changed || disk_needs_rewrite || !self.tokens_file_path().exists() {
+            self.write_tokens_unlocked()?;
+        }
+        Ok(())
     }
 
     /// Batch-upserts multiple captured browser cookies/tokens and writes `tokens.enc` once if changed,
@@ -1752,24 +1854,40 @@ impl RoamingSingularityStore {
             return Ok(0);
         }
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.merge_disk_tokens_unlocked();
+        let _ = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
+
+        let mut drop_ids: HashSet<String> = HashSet::new();
+        let mut valid_incoming: Vec<EncryptedAuthTokenRecord> = Vec::with_capacity(incoming.len());
         for rec in incoming {
             if rec.kind == "cookie_session"
                 && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
                     || is_transient_google_login_cookie(&rec.domain, &rec.token_name))
             {
-                let before = self.tokens.sessions.len();
-                self.tokens.sessions.retain(|r| r.id != rec.id);
-                if self.tokens.sessions.len() < before {
-                    changed += before - self.tokens.sessions.len();
-                }
-                self.record_deleted_token_id(rec.id.clone(), now_u64.max(rec.updated_unix));
-                continue;
+                let id = rec.id.clone();
+                self.record_deleted_token_id(id.clone(), now_u64.max(rec.updated_unix));
+                drop_ids.insert(id);
+            } else {
+                valid_incoming.push(rec);
             }
-            if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == rec.id) {
+        }
+        if !drop_ids.is_empty() {
+            let before = self.tokens.sessions.len();
+            self.tokens.sessions.retain(|r| !drop_ids.contains(&r.id));
+            changed += before.saturating_sub(self.tokens.sessions.len());
+        }
+
+        let mut id_to_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tokens.sessions.len() + valid_incoming.len());
+        for (idx, r) in self.tokens.sessions.iter().enumerate() {
+            id_to_idx.insert(r.id.clone(), idx);
+        }
+
+        for rec in valid_incoming {
+            if let Some(&idx) = id_to_idx.get(&rec.id) {
+                let existing = &mut self.tokens.sessions[idx];
                 if rec.updated_unix < existing.updated_unix {
                     continue;
                 }
@@ -1793,7 +1911,10 @@ impl RoamingSingularityStore {
                 .map_or(false, |&deleted_at| rec.updated_unix <= deleted_at)
             {
                 self.deleted_token_ids.remove(&rec.id);
+                let idx = self.tokens.sessions.len();
+                let id = rec.id.clone();
                 self.tokens.sessions.push(rec);
+                id_to_idx.insert(id, idx);
                 changed += 1;
             }
         }
@@ -1814,7 +1935,7 @@ impl RoamingSingularityStore {
         prune_missing: bool,
     ) -> Result<usize, String> {
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.merge_disk_tokens_unlocked();
+        let _ = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
@@ -1829,8 +1950,7 @@ impl RoamingSingularityStore {
             .collect();
 
         if prune_missing {
-            let live_ids: std::collections::HashSet<&str> =
-                filtered.iter().map(|r| r.id.as_str()).collect();
+            let live_ids: HashSet<&str> = filtered.iter().map(|r| r.id.as_str()).collect();
             let before = self.tokens.sessions.len();
             let mut pruned: Vec<(String, u64)> = Vec::new();
             self.tokens.sessions.retain(|existing| {
@@ -1847,8 +1967,15 @@ impl RoamingSingularityStore {
             changed += before.saturating_sub(self.tokens.sessions.len());
         }
 
+        let mut id_to_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tokens.sessions.len() + filtered.len());
+        for (idx, r) in self.tokens.sessions.iter().enumerate() {
+            id_to_idx.insert(r.id.clone(), idx);
+        }
+
         for rec in filtered {
-            if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == rec.id) {
+            if let Some(&idx) = id_to_idx.get(&rec.id) {
+                let existing = &mut self.tokens.sessions[idx];
                 if rec.updated_unix < existing.updated_unix {
                     continue;
                 }
@@ -1872,7 +1999,10 @@ impl RoamingSingularityStore {
                 .map_or(false, |&deleted_at| rec.updated_unix <= deleted_at)
             {
                 self.deleted_token_ids.remove(&rec.id);
+                let idx = self.tokens.sessions.len();
+                let id = rec.id.clone();
                 self.tokens.sessions.push(rec);
+                id_to_idx.insert(id, idx);
                 changed += 1;
             }
         }
@@ -1990,6 +2120,49 @@ impl RoamingSingularityStore {
     }
 }
 
+fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn domain_in_set(domain_no_leading_dot: &str, set: &HashSet<&'static str>) -> bool {
+    let mut cur = domain_no_leading_dot;
+    loop {
+        if set.contains(cur) {
+            return true;
+        }
+        match cur.find('.') {
+            Some(dot) => cur = &cur[dot + 1..],
+            None => return false,
+        }
+    }
+}
+
 fn matches_domain_or_sub(domain_no_leading_dot: &str, suffix: &str) -> bool {
     domain_no_leading_dot == suffix
         || (domain_no_leading_dot.len() > suffix.len()
@@ -1999,54 +2172,62 @@ fn matches_domain_or_sub(domain_no_leading_dot: &str, suffix: &str) -> bool {
 }
 
 fn is_google_or_youtube_domain(d: &str) -> bool {
-    const GOOGLE_DOMAINS: &[&str] = &[
-        "google.com",
-        "google.fr",
-        "google.be",
-        "google.ch",
-        "google.ca",
-        "google.co.uk",
-        "google.de",
-        "google.es",
-        "google.it",
-        "google.nl",
-        "google.jp",
-        "google.co.jp",
-        "google.com.au",
-        "google.co.in",
-        "google.com.br",
-        "youtube.com",
-        "youtu.be",
-    ];
-    GOOGLE_DOMAINS
-        .iter()
-        .any(|g| matches_domain_or_sub(d, g))
+    static GOOGLE_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = GOOGLE_DOMAINS.get_or_init(|| {
+        [
+            "google.com",
+            "google.fr",
+            "google.be",
+            "google.ch",
+            "google.ca",
+            "google.co.uk",
+            "google.de",
+            "google.es",
+            "google.it",
+            "google.nl",
+            "google.jp",
+            "google.co.jp",
+            "google.com.au",
+            "google.co.in",
+            "google.com.br",
+            "youtube.com",
+            "youtu.be",
+        ]
+        .into_iter()
+        .collect()
+    });
+    domain_in_set(d, set)
 }
 
-/// Returns `true` for Google / YouTube authentication hostnames whose cookies belong strictly to
-/// Chromium's native SQLite cookie store and must never be scrubbed or overwritten externally.
-pub fn is_google_accounts_domain(domain: &str) -> bool {
-    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+#[inline]
+fn is_google_accounts_domain_norm(d: &str) -> bool {
     d == "accounts.google.com"
         || d.ends_with(".accounts.google.com")
         || d == "accounts.youtube.com"
         || d.ends_with(".accounts.youtube.com")
 }
 
+/// Returns `true` for Google / YouTube authentication hostnames whose cookies belong strictly to
+/// Chromium's native SQLite cookie store and must never be scrubbed or overwritten externally.
+pub fn is_google_accounts_domain(domain: &str) -> bool {
+    let d = to_ascii_lowercase_cow(domain.trim().trim_start_matches('.'));
+    is_google_accounts_domain_norm(&d)
+}
+
 /// Returns `true` for transient, rotating, or login-challenge Google/YouTube cookies that MUST
 /// NEVER be captured into `tokens.enc` or re-injected into Chromium on startup (doing so creates
 /// mismatches against live `.google.com` cookies and triggers `accounts.google.com/CookieMismatch`).
 pub fn is_transient_google_login_cookie(domain: &str, cookie_name: &str) -> bool {
-    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if is_google_accounts_domain(&d) {
+    let d = to_ascii_lowercase_cow(domain.trim().trim_start_matches('.'));
+    if is_google_accounts_domain_norm(&d) {
         return true;
     }
     if !is_google_or_youtube_domain(&d) {
         return false;
     }
-    let n = cookie_name.trim().to_ascii_lowercase();
+    let n = to_ascii_lowercase_cow(cookie_name.trim());
     matches!(
-        n.as_str(),
+        n.as_ref(),
         "__host-gaps"
             | "gaps"
             | "galx"
@@ -2069,14 +2250,8 @@ pub fn is_transient_google_login_cookie(domain: &str, cookie_name: &str) -> bool
     )
 }
 
-/// Classifies whether a browser cookie is an authentication/login session token (Google, Microsoft,
-/// GitHub, Discord, Twitch, Apple, X, or OAuth/SSO session cookies) that should be encrypted in
-/// `%APPDATA%\.singularity\tokens.enc`.
-pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static str> {
-    let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    let n = cookie_name.to_ascii_lowercase();
-
-    if is_google_or_youtube_domain(&d) {
+fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str> {
+    if is_google_or_youtube_domain(d) {
         const GOOGLE_AUTH: &[&str] = &[
             "sid",
             "hsid",
@@ -2099,16 +2274,16 @@ pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static 
             "login_info",
             "smsv",
         ];
-        if GOOGLE_AUTH.contains(&n.as_str()) || n.contains("psid") || n.contains("oauth") {
+        if GOOGLE_AUTH.contains(&n) || n.contains("psid") || n.contains("oauth") {
             return Some("Google");
         }
     }
 
-    let is_microsoft = matches_domain_or_sub(&d, "live.com")
-        || matches_domain_or_sub(&d, "microsoft.com")
-        || matches_domain_or_sub(&d, "microsoftonline.com")
-        || matches_domain_or_sub(&d, "office.com")
-        || matches_domain_or_sub(&d, "outlook.com");
+    let is_microsoft = matches_domain_or_sub(d, "live.com")
+        || matches_domain_or_sub(d, "microsoft.com")
+        || matches_domain_or_sub(d, "microsoftonline.com")
+        || matches_domain_or_sub(d, "office.com")
+        || matches_domain_or_sub(d, "outlook.com");
     if is_microsoft {
         const MS_AUTH: &[&str] = &[
             "estsauth",
@@ -2125,45 +2300,45 @@ pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static 
             "anon",
             "nap",
         ];
-        if MS_AUTH.contains(&n.as_str()) || n.contains("auth") || n.contains("token") {
+        if MS_AUTH.contains(&n) || n.contains("auth") || n.contains("token") {
             return Some("Microsoft");
         }
     }
 
-    if matches_domain_or_sub(&d, "github.com") {
+    if matches_domain_or_sub(d, "github.com") {
         if matches!(
-            n.as_str(),
+            n,
             "user_session" | "__host-user_session_same_site" | "logged_in" | "dotcom_user" | "_gh_sess"
         ) {
             return Some("GitHub");
         }
     }
 
-    if matches_domain_or_sub(&d, "discord.com") {
+    if matches_domain_or_sub(d, "discord.com") {
         if n.contains("token") || n == "__dcfduid" || n == "__sdcfduid" {
             return Some("Discord");
         }
     }
 
-    if matches_domain_or_sub(&d, "twitch.tv") {
-        if matches!(n.as_str(), "auth-token" | "persistent" | "login" | "twilight-user") {
+    if matches_domain_or_sub(d, "twitch.tv") {
+        if matches!(n, "auth-token" | "persistent" | "login" | "twilight-user") {
             return Some("Twitch");
         }
     }
 
-    if matches_domain_or_sub(&d, "apple.com") || matches_domain_or_sub(&d, "icloud.com") {
+    if matches_domain_or_sub(d, "apple.com") || matches_domain_or_sub(d, "icloud.com") {
         if n.contains("myacinfo") || n.contains("webauth") || n == "dsid" {
             return Some("Apple");
         }
     }
 
-    if matches_domain_or_sub(&d, "x.com") || matches_domain_or_sub(&d, "twitter.com") {
-        if matches!(n.as_str(), "auth_token" | "ct0" | "twid") {
+    if matches_domain_or_sub(d, "x.com") || matches_domain_or_sub(d, "twitter.com") {
+        if matches!(n, "auth_token" | "ct0" | "twid") {
             return Some("X / Twitter");
         }
     }
 
-    if is_tiktok_domain(&d) {
+    if is_tiktok_domain(d) {
         const TIKTOK_AUTH: &[&str] = &[
             "sessionid",
             "sessionid_ss",
@@ -2179,7 +2354,7 @@ pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static 
             "passport_auth_status",
             "passport_auth_status_ss",
         ];
-        if TIKTOK_AUTH.contains(&n.as_str()) {
+        if TIKTOK_AUTH.contains(&n) {
             return Some("TikTok");
         }
     }
@@ -2199,32 +2374,46 @@ pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static 
     None
 }
 
+/// Classifies whether a browser cookie is an authentication/login session token (Google, Microsoft,
+/// GitHub, Discord, Twitch, Apple, X, or OAuth/SSO session cookies) that should be encrypted in
+/// `%APPDATA%\.singularity\tokens.enc`.
+pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static str> {
+    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
+    let n = to_ascii_lowercase_cow(cookie_name);
+    classify_auth_cookie_norm(&d, &n)
+}
+
 fn is_tiktok_domain(d: &str) -> bool {
-    const TIKTOK_DOMAINS: &[&str] = &[
-        "tiktok.com",
-        "tiktokv.com",
-        "tiktokv.eu",
-        "tiktokv.us",
-        "tiktokw.us",
-        "tiktokw.eu",
-        "byteoversea.com",
-        "bytedance.com",
-        "byteimg.com",
-        "bytescm.com",
-        "tiktokcdn.com",
-        "tiktokcdn-us.com",
-        "tiktokcdn-eu.com",
-        "tiktokcdn-in.com",
-        "ttwstatic.com",
-        "ttlivecdn.com",
-        "tiktokstaticb.com",
-        "ibytedtos.com",
-        "ibyteimg.com",
-        "muscdn.com",
-        "musical.ly",
-        "tiktokglobalshop.com",
-    ];
-    TIKTOK_DOMAINS.iter().any(|t| matches_domain_or_sub(d, t))
+    static TIKTOK_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = TIKTOK_DOMAINS.get_or_init(|| {
+        [
+            "tiktok.com",
+            "tiktokv.com",
+            "tiktokv.eu",
+            "tiktokv.us",
+            "tiktokw.us",
+            "tiktokw.eu",
+            "byteoversea.com",
+            "bytedance.com",
+            "byteimg.com",
+            "bytescm.com",
+            "tiktokcdn.com",
+            "tiktokcdn-us.com",
+            "tiktokcdn-eu.com",
+            "tiktokcdn-in.com",
+            "ttwstatic.com",
+            "ttlivecdn.com",
+            "tiktokstaticb.com",
+            "ibytedtos.com",
+            "ibyteimg.com",
+            "muscdn.com",
+            "musical.ly",
+            "tiktokglobalshop.com",
+        ]
+        .into_iter()
+        .collect()
+    });
+    domain_in_set(d, set)
 }
 
 /// Classification for selective cookie scrubbing: ONLY trackers, ad-network cookies, and
@@ -2237,102 +2426,102 @@ pub enum CookieThreatKind {
     Malicious,
 }
 
-/// Returns `true` for cookies that are strictly protected (auth tokens, `__Host-`/`__Secure-`
-/// security cookies, Google/YouTube consent & anti-abuse cookies, TikTok first-party session &
-/// anti-bot cookies, Cloudflare/CSRF/session cookies) and must NEVER be deleted by selective cleanup.
-pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str) -> bool {
-    if classify_auth_cookie(domain, cookie_name).is_some() {
+fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -> bool {
+    if classify_auth_cookie_norm(d, n).is_some() {
         return true;
     }
-    let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    let n = cookie_name.trim().to_ascii_lowercase();
     if n.starts_with("__host-") || n.starts_with("__secure-") {
         return true;
     }
     // Preserve ALL first-party TikTok anti-bot, feed, device & pixel-compat cookies on TikTok's own
     // domains (while still blocking 3rd-party `_ttp` ad pixel cookies on external websites).
-    if is_tiktok_domain(&d) {
+    if is_tiktok_domain(d) {
         return true;
     }
     // Preserve ALL cookies on `accounts.google.com` and `accounts.youtube.com` unconditionally
     // so Google login/OAuth flows never lose challenge or CSRF state.
-    if is_google_accounts_domain(&d) {
+    if is_google_accounts_domain_norm(d) {
         return true;
     }
-    const ESSENTIAL_COOKIES: &[&str] = &[
-        // Google / YouTube consent, login-flow, security & playback state
-        "socs",
-        "consent",
-        "aec",
-        "nid",
-        "otz",
-        "gaps",
-        "galx",
-        "lsolh",
-        "checkcookie",
-        "osid",
-        "sidcc",
-        "1p_jar",
-        "search_samesite",
-        "google_abuse_exemption",
-        "pref",
-        "gps",
-        "ysc",
-        "visitor_info1_live",
-        "visitor_privacy_metadata",
-        "login_info",
-        "ogp",
-        "ogpc",
-        "dv",
-        "cgic",
-        "stx_gp",
-        // TikTok / anti-bot / Cloudflare / Akamai / DataDome / WAF / CSRF / standard web sessions
-        "ttwid",
-        "mstoken",
-        "s_v_web_id",
-        "tt_csrf_token",
-        "passport_csrf_token",
-        "passport_csrf_token_default",
-        "passport_fe_beating_status",
-        "tt_webid",
-        "tt_webid_v2",
-        "store-idc",
-        "store-country-code",
-        "tt-target-idc",
-        "webapp_launch_mode",
-        "ak_bmsc",
-        "bm_sz",
-        "_abck",
-        "datadome",
-        "px3",
-        "_px3",
-        "_pxvid",
-        "cf_clearance",
-        "__cf_bm",
-        "_cfuvid",
-        "cf_chl_2",
-        "cf_chl_prog",
-        "csrftoken",
-        "csrf_token",
-        "xsrf-token",
-        "__requestverificationtoken",
-        "phpsessid",
-        "jsessionid",
-        "aspsessionid",
-        "asp.net_sessionid",
-        "laravel_session",
-        "_session_id",
-        "session_id",
-        "session",
-        "sid",
-        "remember_me",
-        "c_user",
-        "xs",
-        "datr",
-        "sb",
-        "wd",
-    ];
-    if ESSENTIAL_COOKIES.contains(&n.as_str()) {
+    static ESSENTIAL_COOKIES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let essential = ESSENTIAL_COOKIES.get_or_init(|| {
+        [
+            // Google / YouTube consent, login-flow, security & playback state
+            "socs",
+            "consent",
+            "aec",
+            "nid",
+            "otz",
+            "gaps",
+            "galx",
+            "lsolh",
+            "checkcookie",
+            "osid",
+            "sidcc",
+            "1p_jar",
+            "search_samesite",
+            "google_abuse_exemption",
+            "pref",
+            "gps",
+            "ysc",
+            "visitor_info1_live",
+            "visitor_privacy_metadata",
+            "login_info",
+            "ogp",
+            "ogpc",
+            "dv",
+            "cgic",
+            "stx_gp",
+            // TikTok / anti-bot / Cloudflare / Akamai / DataDome / WAF / CSRF / standard web sessions
+            "ttwid",
+            "mstoken",
+            "s_v_web_id",
+            "tt_csrf_token",
+            "passport_csrf_token",
+            "passport_csrf_token_default",
+            "passport_fe_beating_status",
+            "tt_webid",
+            "tt_webid_v2",
+            "store-idc",
+            "store-country-code",
+            "tt-target-idc",
+            "webapp_launch_mode",
+            "ak_bmsc",
+            "bm_sz",
+            "_abck",
+            "datadome",
+            "px3",
+            "_px3",
+            "_pxvid",
+            "cf_clearance",
+            "__cf_bm",
+            "_cfuvid",
+            "cf_chl_2",
+            "cf_chl_prog",
+            "csrftoken",
+            "csrf_token",
+            "xsrf-token",
+            "__requestverificationtoken",
+            "phpsessid",
+            "jsessionid",
+            "aspsessionid",
+            "asp.net_sessionid",
+            "laravel_session",
+            "_session_id",
+            "session_id",
+            "session",
+            "sid",
+            "remember_me",
+            "c_user",
+            "xs",
+            "datr",
+            "sb",
+            "wd",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if essential.contains(n) {
         return true;
     }
     // Never protect unambiguous ad/analytics cookie prefixes even if they contain words like "session".
@@ -2374,6 +2563,15 @@ pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str
         || n.contains("member")
 }
 
+/// Returns `true` for cookies that are strictly protected (auth tokens, `__Host-`/`__Secure-`
+/// security cookies, Google/YouTube consent & anti-abuse cookies, TikTok first-party session &
+/// anti-bot cookies, Cloudflare/CSRF/session cookies) and must NEVER be deleted by selective cleanup.
+pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str) -> bool {
+    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
+    let n = to_ascii_lowercase_cow(cookie_name.trim());
+    is_protected_session_or_functional_cookie_norm(&d, &n)
+}
+
 /// Classifies whether a cookie is strictly a tracker, advertising cookie, or malicious cookie
 /// eligible for surgical deletion. Returns `None` for all legitimate session, login, consent,
 /// and functional cookies.
@@ -2382,220 +2580,234 @@ pub fn classify_tracker_or_malicious_cookie(
     cookie_name: &str,
     cookie_value: &str,
 ) -> Option<CookieThreatKind> {
-    let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    let n = cookie_name.trim().to_ascii_lowercase();
-
     // 1. Malicious / XSS-injected / cookie-bombing payloads (checked even before name allowlist
     //    except for pure auth tokens — an oversized >8 KiB or `<script>` payload is never valid).
-    let val_lower = cookie_value.to_ascii_lowercase();
-    let has_injection_payload = cookie_value.len() > 8192
-        || val_lower.contains("<script")
-        || val_lower.contains("</script")
-        || val_lower.contains("javascript:")
-        || val_lower.contains("vbscript:")
-        || val_lower.contains("onerror=")
-        || val_lower.contains("onload=")
-        || val_lower.contains("document.cookie");
+    let val_bytes = cookie_value.as_bytes();
+    let has_injection_payload = val_bytes.len() > 8192
+        || contains_ascii_ignore_case(val_bytes, b"<script")
+        || contains_ascii_ignore_case(val_bytes, b"</script")
+        || contains_ascii_ignore_case(val_bytes, b"javascript:")
+        || contains_ascii_ignore_case(val_bytes, b"vbscript:")
+        || contains_ascii_ignore_case(val_bytes, b"onerror=")
+        || contains_ascii_ignore_case(val_bytes, b"onload=")
+        || contains_ascii_ignore_case(val_bytes, b"document.cookie");
     if has_injection_payload {
         return Some(CookieThreatKind::Malicious);
     }
 
-    const MALICIOUS_DOMAINS: &[&str] = &[
-        "coinhive.com",
-        "coin-hive.com",
-        "cryptoloot.pro",
-        "jsecoin.com",
-        "minero.cc",
-        "webminepool.com",
-        "propellerads.com",
-        "popads.net",
-        "popcash.net",
-        "exoclick.com",
-        "juicyads.com",
-        "trafficjunky.net",
-        "clickadu.com",
-        "hilltopads.net",
-        "adsterra.com",
-        "acscdn.com",
-        "pushame.com",
-        "monetag.com",
-        "onclickalgo.com",
-        "onclkds.com",
-        "pushwelcome.com",
-        "notifpush.com",
-    ];
-    if MALICIOUS_DOMAINS
-        .iter()
-        .any(|m| matches_domain_or_sub(&d, m))
-    {
+    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
+    let n = to_ascii_lowercase_cow(cookie_name.trim());
+
+    static MALICIOUS_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let mal_set = MALICIOUS_DOMAINS.get_or_init(|| {
+        [
+            "coinhive.com",
+            "coin-hive.com",
+            "cryptoloot.pro",
+            "jsecoin.com",
+            "minero.cc",
+            "webminepool.com",
+            "propellerads.com",
+            "popads.net",
+            "popcash.net",
+            "exoclick.com",
+            "juicyads.com",
+            "trafficjunky.net",
+            "clickadu.com",
+            "hilltopads.net",
+            "adsterra.com",
+            "acscdn.com",
+            "pushame.com",
+            "monetag.com",
+            "onclickalgo.com",
+            "onclkds.com",
+            "pushwelcome.com",
+            "notifpush.com",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if domain_in_set(&d, mal_set) {
         return Some(CookieThreatKind::Malicious);
     }
 
     // 2. Dedicated advertising network domains (never host user login accounts; checked BEFORE
     //    cookie-name protection so ad-network cookies named `*sess*`, `*token*`, or `__Secure-*`
     //    are still scrubbed).
-    const AD_DOMAINS: &[&str] = &[
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adservice.google.com",
-        "adservice.google.fr",
-        "ads.google.com",
-        "adnxs.com",
-        "criteo.com",
-        "criteo.net",
-        "taboola.com",
-        "outbrain.com",
-        "pubmatic.com",
-        "rubiconproject.com",
-        "openx.net",
-        "casalemedia.com",
-        "advertising.com",
-        "adsrvr.org",
-        "amazon-adsystem.com",
-        "sharethrough.com",
-        "smartadserver.com",
-        "bidswitch.net",
-        "moatads.com",
-        "doubleverify.com",
-        "adsafeprotected.com",
-        "indexww.com",
-        "lijit.com",
-        "yieldmo.com",
-        "teads.tv",
-        "33across.com",
-        "mathtag.com",
-        "turn.com",
-        "adform.net",
-        "adroll.com",
-        "rtbhouse.com",
-        "zemanta.com",
-        "revcontent.com",
-        "mgid.com",
-        "ads-twitter.com",
-        "ads.linkedin.com",
-        "px.ads.linkedin.com",
-        "bat.bing.com",
-        "media.net",
-        "sovrn.com",
-        "gumgum.com",
-        "triplelift.com",
-        "spotxchange.com",
-        "springserve.com",
-        "lkqd.net",
-        "adcolony.com",
-        "applovin.com",
-        "unityads.unity3d.com",
-        "vungle.com",
-        "ironsrc.com",
-        "flurry.com",
-    ];
-    if AD_DOMAINS.iter().any(|a| matches_domain_or_sub(&d, a)) {
+    static AD_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let ad_dom_set = AD_DOMAINS.get_or_init(|| {
+        [
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adservice.google.com",
+            "adservice.google.fr",
+            "ads.google.com",
+            "adnxs.com",
+            "criteo.com",
+            "criteo.net",
+            "taboola.com",
+            "outbrain.com",
+            "pubmatic.com",
+            "rubiconproject.com",
+            "openx.net",
+            "casalemedia.com",
+            "advertising.com",
+            "adsrvr.org",
+            "amazon-adsystem.com",
+            "sharethrough.com",
+            "smartadserver.com",
+            "bidswitch.net",
+            "moatads.com",
+            "doubleverify.com",
+            "adsafeprotected.com",
+            "indexww.com",
+            "lijit.com",
+            "yieldmo.com",
+            "teads.tv",
+            "33across.com",
+            "mathtag.com",
+            "turn.com",
+            "adform.net",
+            "adroll.com",
+            "rtbhouse.com",
+            "zemanta.com",
+            "revcontent.com",
+            "mgid.com",
+            "ads-twitter.com",
+            "ads.linkedin.com",
+            "px.ads.linkedin.com",
+            "bat.bing.com",
+            "media.net",
+            "sovrn.com",
+            "gumgum.com",
+            "triplelift.com",
+            "spotxchange.com",
+            "springserve.com",
+            "lkqd.net",
+            "adcolony.com",
+            "applovin.com",
+            "unityads.unity3d.com",
+            "vungle.com",
+            "ironsrc.com",
+            "flurry.com",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if domain_in_set(&d, ad_dom_set) {
         return Some(CookieThreatKind::Advertising);
     }
 
     // 3. Dedicated analytics, behavioral tracking & data-broker domains (checked BEFORE
     //    cookie-name protection so tracker domains cannot evade scrubbing with `*sess*`/`*token*`).
-    const TRACKER_DOMAINS: &[&str] = &[
-        "google-analytics.com",
-        "googletagmanager.com",
-        "analytics.google.com",
-        "facebook.net",
-        "connect.facebook.net",
-        "scorecardresearch.com",
-        "quantserve.com",
-        "hotjar.com",
-        "mouseflow.com",
-        "fullstory.com",
-        "mixpanel.com",
-        "segment.io",
-        "segment.com",
-        "amplitude.com",
-        "clarity.ms",
-        "demdex.net",
-        "krxd.net",
-        "bluekai.com",
-        "rlcdn.com",
-        "tapad.com",
-        "exelator.com",
-        "eyeota.net",
-        "agkn.com",
-        "crwdcntrl.net",
-        "lotame.com",
-        "omtrdc.net",
-        "2o7.net",
-        "everesttech.net",
-        "newrelic.com",
-        "nr-data.net",
-        "bugsnag.com",
-        "sentry-cdn.com",
-        "branch.io",
-        "adjust.com",
-        "appsflyer.com",
-        "kochava.com",
-        "singular.net",
-        "chartbeat.net",
-        "parsely.com",
-        "kissmetrics.com",
-        "crazyegg.com",
-        "luckyorange.com",
-        "inspectlet.com",
-        "heap.io",
-        "heapanalytics.com",
-        "pendo.io",
-    ];
-    if TRACKER_DOMAINS
-        .iter()
-        .any(|t| matches_domain_or_sub(&d, t))
-    {
+    static TRACKER_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let trk_dom_set = TRACKER_DOMAINS.get_or_init(|| {
+        [
+            "google-analytics.com",
+            "googletagmanager.com",
+            "analytics.google.com",
+            "facebook.net",
+            "connect.facebook.net",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "hotjar.com",
+            "mouseflow.com",
+            "fullstory.com",
+            "mixpanel.com",
+            "segment.io",
+            "segment.com",
+            "amplitude.com",
+            "clarity.ms",
+            "demdex.net",
+            "krxd.net",
+            "bluekai.com",
+            "rlcdn.com",
+            "tapad.com",
+            "exelator.com",
+            "eyeota.net",
+            "agkn.com",
+            "crwdcntrl.net",
+            "lotame.com",
+            "omtrdc.net",
+            "2o7.net",
+            "everesttech.net",
+            "newrelic.com",
+            "nr-data.net",
+            "bugsnag.com",
+            "sentry-cdn.com",
+            "branch.io",
+            "adjust.com",
+            "appsflyer.com",
+            "kochava.com",
+            "singular.net",
+            "chartbeat.net",
+            "parsely.com",
+            "kissmetrics.com",
+            "crazyegg.com",
+            "luckyorange.com",
+            "inspectlet.com",
+            "heap.io",
+            "heapanalytics.com",
+            "pendo.io",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if domain_in_set(&d, trk_dom_set) {
         return Some(CookieThreatKind::Tracker);
     }
 
     // 4. Hard protection for all first-party auth tokens, sessions, consent, security & functional cookies.
-    if is_protected_session_or_functional_cookie(&d, &n) {
+    if is_protected_session_or_functional_cookie_norm(&d, &n) {
         return None;
     }
 
     // 5. Unambiguous first-party-injected advertising cookies (Meta Pixel, Google Ads, Criteo, Prebid, etc.).
-    const AD_COOKIE_NAMES: &[&str] = &[
-        "_gcl_au",
-        "_gcl_aw",
-        "_gcl_dc",
-        "_gcl_gb",
-        "_gcl_gf",
-        "_gcl_ha",
-        "_fbp",
-        "_fbc",
-        "_uetvid",
-        "_uetsid",
-        "_ttp",
-        "_tt_enable_cookie",
-        "_pin_unauth",
-        "_scid",
-        "_sctr",
-        "_rdt_uuid",
-        "li_fat_id",
-        "li_sugr",
-        "_li_dcdm_c",
-        "cto_bundle",
-        "cto_bidid",
-        "cto_tld_test",
-        "_sharedid",
-        "sharedid",
-        "_pubcid",
-        "anj",
-        "uuid2",
-        "tuuid",
-        "tuuid_lu",
-        "everest_g_v2",
-        "ad-id",
-        "ad-privacy",
-        "ads_prefs",
-        "taboola_select",
-        "trc_cookie_storage",
-        "outbrain_cid_fetch",
-    ];
-    if AD_COOKIE_NAMES.contains(&n.as_str())
+    static AD_COOKIE_NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let ad_names = AD_COOKIE_NAMES.get_or_init(|| {
+        [
+            "_gcl_au",
+            "_gcl_aw",
+            "_gcl_dc",
+            "_gcl_gb",
+            "_gcl_gf",
+            "_gcl_ha",
+            "_fbp",
+            "_fbc",
+            "_uetvid",
+            "_uetsid",
+            "_ttp",
+            "_tt_enable_cookie",
+            "_pin_unauth",
+            "_scid",
+            "_sctr",
+            "_rdt_uuid",
+            "li_fat_id",
+            "li_sugr",
+            "_li_dcdm_c",
+            "cto_bundle",
+            "cto_bidid",
+            "cto_tld_test",
+            "_sharedid",
+            "sharedid",
+            "_pubcid",
+            "anj",
+            "uuid2",
+            "tuuid",
+            "tuuid_lu",
+            "everest_g_v2",
+            "ad-id",
+            "ad-privacy",
+            "ads_prefs",
+            "taboola_select",
+            "trc_cookie_storage",
+            "outbrain_cid_fetch",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if ad_names.contains(n.as_ref())
         || n.starts_with("_gcl_")
         || n.starts_with("_gac_")
         || n.starts_with("pbjs_")
@@ -2607,49 +2819,54 @@ pub fn classify_tracker_or_malicious_cookie(
     }
 
     // 6. Unambiguous analytics / session-replay / behavioral tracker cookies.
-    const TRACKER_COOKIE_NAMES: &[&str] = &[
-        "_ga",
-        "_gid",
-        "_gat",
-        "__utma",
-        "__utmb",
-        "__utmc",
-        "__utmt",
-        "__utmz",
-        "__utmv",
-        "_clck",
-        "_clsk",
-        "_hjid",
-        "_hjfirstseen",
-        "_hjabsolutesessioninprogress",
-        "_hjincludedinpageviewsample",
-        "_hjtldtest",
-        "ajs_anonymous_id",
-        "ajs_group_id",
-        "hubspotutk",
-        "__hstc",
-        "__hssc",
-        "__hssrc",
-        "_mkto_trk",
-        "optimizelyenduserid",
-        "demdex",
-        "dpm",
-        "s_vi",
-        "s_fid",
-        "s_cc",
-        "s_sq",
-        "_ym_uid",
-        "_ym_d",
-        "_ym_isad",
-        "_ym_visorc",
-        "_cc_id",
-        "_cc_aud",
-        "_cc_cc",
-        "_cc_dc",
-        "lotame_domain_check",
-        "personalization_id",
-    ];
-    if TRACKER_COOKIE_NAMES.contains(&n.as_str())
+    static TRACKER_COOKIE_NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let trk_names = TRACKER_COOKIE_NAMES.get_or_init(|| {
+        [
+            "_ga",
+            "_gid",
+            "_gat",
+            "__utma",
+            "__utmb",
+            "__utmc",
+            "__utmt",
+            "__utmz",
+            "__utmv",
+            "_clck",
+            "_clsk",
+            "_hjid",
+            "_hjfirstseen",
+            "_hjabsolutesessioninprogress",
+            "_hjincludedinpageviewsample",
+            "_hjtldtest",
+            "ajs_anonymous_id",
+            "ajs_group_id",
+            "hubspotutk",
+            "__hstc",
+            "__hssc",
+            "__hssrc",
+            "_mkto_trk",
+            "optimizelyenduserid",
+            "demdex",
+            "dpm",
+            "s_vi",
+            "s_fid",
+            "s_cc",
+            "s_sq",
+            "_ym_uid",
+            "_ym_d",
+            "_ym_isad",
+            "_ym_visorc",
+            "_cc_id",
+            "_cc_aud",
+            "_cc_cc",
+            "_cc_dc",
+            "lotame_domain_check",
+            "personalization_id",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if trk_names.contains(n.as_ref())
         || n.starts_with("_ga_")
         || n.starts_with("_gat_")
         || n.starts_with("_hjsession")
@@ -3113,6 +3330,64 @@ fn load_profile(root_dir: &Path) -> Result<UserProfile, String> {
     Ok(load_profile_unlocked(root_dir))
 }
 
+fn serialize_user_profile_prealloc(profile: &UserProfile) -> Result<Vec<u8>, String> {
+    let cap = 1024
+        + profile.saved_tabs.len() * 192
+        + profile.bookmarks.len() * 96
+        + profile.history.len() * 96;
+    let mut json = Vec::with_capacity(cap);
+    serde_json::to_writer(&mut json, profile)
+        .map_err(|e| format!("Profile serialization error: {}", e))?;
+    Ok(json)
+}
+
+fn encode_tokens_envelope(
+    tokens: &RoamingTokensPlaintext,
+    master_key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let xnonce = XNonce::from_slice(&nonce_bytes);
+
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(64 + tokens.sessions.len() * 320));
+    serde_json::to_writer(&mut *plaintext, tokens)
+        .map_err(|e| format!("Token store serialization error: {}", e))?;
+
+    let payload = Payload {
+        msg: plaintext.as_slice(),
+        aad: TOKENS_ENVELOPE_MAGIC.as_bytes(),
+    };
+    let ciphertext = cipher
+        .encrypt(xnonce, payload)
+        .map_err(|_| "XChaCha20-Poly1305 token encryption failed".to_string())?;
+    drop(plaintext);
+
+    let env = EncryptedTokensEnvelope {
+        magic: TOKENS_ENVELOPE_MAGIC.to_string(),
+        xnonce_base64: BASE64.encode(nonce_bytes),
+        ciphertext_base64: BASE64.encode(&ciphertext),
+    };
+    let mut encoded = Vec::with_capacity(160 + (ciphertext.len() * 4 / 3) + 16);
+    serde_json::to_writer(&mut encoded, &env)
+        .map_err(|e| format!("Envelope serialization error: {}", e))?;
+    Ok(encoded)
+}
+
+/// Returns `true` iff `path` is a regular non-symlink file whose on-disk bytes already match
+/// `expected`, letting callers skip temp-file creation, `FlushFileBuffers` (`sync_all`), and rename.
+fn file_bytes_equal(path: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    std::fs::read(path)
+        .map(|existing| existing.as_slice() == expected)
+        .unwrap_or(false)
+}
+
 fn load_encrypted_tokens_unlocked(
     root_dir: &Path,
     master_key: &[u8; 32],
@@ -3121,17 +3396,25 @@ fn load_encrypted_tokens_unlocked(
     if !path.is_file() {
         return Ok(RoamingTokensPlaintext::default());
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let raw = std::fs::read(&path).map_err(|e| e.to_string())?;
     let env: EncryptedTokensEnvelope =
-        serde_json::from_str(&raw).map_err(|_| "Invalid tokens.enc envelope".to_string())?;
+        serde_json::from_slice(&raw).map_err(|_| "Invalid tokens.enc envelope".to_string())?;
     if env.magic != TOKENS_ENVELOPE_MAGIC {
         return Err("Unsupported tokens.enc magic header".into());
     }
 
-    let nonce_vec = BASE64
-        .decode(&env.xnonce_base64)
-        .map_err(|_| "Invalid nonce base64".to_string())?;
-    let nonce_arr: [u8; 24] = nonce_vec
+    let mut nonce_buf = [0u8; 36];
+    let nonce_len = if env.xnonce_base64.len() <= 44 {
+        BASE64
+            .decode_slice(&env.xnonce_base64, &mut nonce_buf)
+            .map_err(|_| "Invalid nonce base64".to_string())?
+    } else {
+        return Err("Invalid XNonce length".to_string());
+    };
+    if nonce_len != 24 {
+        return Err("Invalid XNonce length".to_string());
+    }
+    let nonce_arr: [u8; 24] = nonce_buf[..24]
         .try_into()
         .map_err(|_| "Invalid XNonce length".to_string())?;
     let ciphertext = BASE64
@@ -3139,20 +3422,20 @@ fn load_encrypted_tokens_unlocked(
         .map_err(|_| "Invalid ciphertext base64".to_string())?;
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
-    let mut plaintext = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce_arr),
-            Payload {
-                msg: &ciphertext,
-                aad: env.magic.as_bytes(),
-            },
-        )
-        .map_err(|_| "AEAD authentication failed for tokens.enc".to_string())?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&nonce_arr),
+                Payload {
+                    msg: &ciphertext,
+                    aad: env.magic.as_bytes(),
+                },
+            )
+            .map_err(|_| "AEAD authentication failed for tokens.enc".to_string())?,
+    );
 
-    let decoded = serde_json::from_slice::<RoamingTokensPlaintext>(&plaintext)
-        .map_err(|_| "Malformed decrypted token payload".to_string());
-    plaintext.zeroize();
-    decoded
+    serde_json::from_slice::<RoamingTokensPlaintext>(&plaintext)
+        .map_err(|_| "Malformed decrypted token payload".to_string())
 }
 
 fn load_encrypted_tokens(
@@ -3663,21 +3946,42 @@ fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[u8; 32], St
         .as_slice()
         .try_into()
         .map_err(|_| "Invalid legacy master.key length".to_string())?;
-    let _ = save_unix_sealed_master_key(key_path, root_dir, &arr);
+    save_unix_sealed_master_key(key_path, root_dir, &arr)
+        .map_err(|e| format!("Failed migrating legacy plaintext master.key to sealed v3 envelope: {}", e))?;
     Ok(arr)
 }
 
 fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
+    // Lock-free fast path on Windows: once `master.dpapi` is atomically committed on disk, it is
+    // immutable; unseal via DPAPI outside `MASTER_KEY_INIT_LOCK` and `.keyring.lock`.
+    // Any read/unseal failure falls through to the serialized fail-closed path below.
+    #[cfg(target_os = "windows")]
+    {
+        let dpapi_path = root_dir.join("master.dpapi");
+        if dpapi_path.is_file() {
+            if let Ok(key) = read_dpapi_master_key(&dpapi_path) {
+                return Ok(key);
+            }
+        }
+    }
+
     let _guard = MASTER_KEY_INIT_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = InterProcessFileLock::acquire(&root_dir.join(".keyring.lock"))?;
+    let tokens_exist = root_dir.join("tokens.enc").exists();
 
     #[cfg(target_os = "windows")]
     {
         let dpapi_path = root_dir.join("master.dpapi");
         if dpapi_path.exists() {
             return read_dpapi_master_key(&dpapi_path);
+        }
+        if tokens_exist {
+            return Err(
+                "Refusing to regenerate master.dpapi while encrypted tokens.enc already exists."
+                    .into(),
+            );
         }
 
         let mut fresh_key = Zeroizing::new([0u8; 32]);
@@ -3696,6 +4000,12 @@ fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
             if let Some(keyring_key) = try_load_unix_keyring_key(root_dir) {
                 return Ok(keyring_key);
             }
+            if tokens_exist {
+                return Err(
+                    "OS keyring unavailable or locked while encrypted tokens.enc already exists; refusing to generate a replacement master key."
+                        .into(),
+                );
+            }
         }
         if key_path.exists() {
             return read_unix_master_key(&key_path, root_dir);
@@ -3704,10 +4014,18 @@ fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
         let mut fresh_key = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(fresh_key.as_mut());
         // Prefer OS keyring (GNOME Keyring / KWallet via verified absolute secret-tool path or
-        // macOS Keychain via /usr/bin/security -i stdin); fall back to 0600 kek.seed + Argon2id
-        // sealed master.key only when running headless without a keyring daemon.
+        // macOS Keychain via /usr/bin/security -i stdin); fail closed without keyring unless
+        // explicitly opted in for headless environments.
         if try_store_unix_keyring_key(root_dir, &fresh_key) {
             return Ok(*fresh_key);
+        }
+        if std::env::var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK").as_deref() != Ok("1")
+            && !cfg!(test)
+        {
+            return Err(
+                "OS keyring unavailable; refusing insecure co-located kek.seed/master.key fallback (set SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK=1 only for headless environments)."
+                    .into(),
+            );
         }
         let encoded = encode_unix_sealed_master_key(root_dir, &fresh_key)?;
         if !atomic_write_create_new(&key_path, &encoded)? {
@@ -3796,16 +4114,15 @@ extern "system" {
 #[cfg(target_os = "windows")]
 fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    let mut in_buf = secret.to_vec();
-    let mut entropy_buf = DPAPI_ENTROPY.to_vec();
-
+    // `CryptProtectData` treats `pDataIn` and `pOptionalEntropy` strictly as read-only inputs;
+    // passing pointers directly avoids extra heap copies of secret key material.
     let data_in = CryptoApiBlob {
-        cb_data: in_buf.len() as u32,
-        pb_data: in_buf.as_mut_ptr(),
+        cb_data: secret.len() as u32,
+        pb_data: secret.as_ptr() as *mut u8,
     };
     let entropy = CryptoApiBlob {
-        cb_data: entropy_buf.len() as u32,
-        pb_data: entropy_buf.as_mut_ptr(),
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
     };
     let mut data_out = CryptoApiBlob {
         cb_data: 0,
@@ -3823,7 +4140,6 @@ fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
             &mut data_out,
         )
     };
-    in_buf.zeroize();
 
     if ok == 0 || data_out.pb_data.is_null() {
         return Err("Windows DPAPI CryptProtectData failed".into());
@@ -3841,16 +4157,13 @@ fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "windows")]
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    let mut in_buf = sealed.to_vec();
-    let mut entropy_buf = DPAPI_ENTROPY.to_vec();
-
     let data_in = CryptoApiBlob {
-        cb_data: in_buf.len() as u32,
-        pb_data: in_buf.as_mut_ptr(),
+        cb_data: sealed.len() as u32,
+        pb_data: sealed.as_ptr() as *mut u8,
     };
     let entropy = CryptoApiBlob {
-        cb_data: entropy_buf.len() as u32,
-        pb_data: entropy_buf.as_mut_ptr(),
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
     };
     let mut data_out = CryptoApiBlob {
         cb_data: 0,
@@ -3885,13 +4198,23 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 struct PersistQueueState {
-    /// Per-`(root_dir, window_id)` dirty snapshots so concurrent saves from multiple windows
-    /// or during active disk I/O are never overwritten or dropped.
+    /// Per-`(root_dir, window_id)` dirty profile snapshots so concurrent saves from multiple
+    /// windows or during active disk I/O are never overwritten or dropped.
     dirty: HashMap<(PathBuf, String), (UserProfile, WindowGeometry, u64)>,
+    /// Per-`root_dir` coalesced `settings.toml` payloads.
+    dirty_settings: HashMap<PathBuf, (String, u64)>,
+    /// Per-`root_dir` coalesced encrypted `tokens.enc` payloads (encrypted off-lock on worker).
+    dirty_tokens: HashMap<PathBuf, (RoamingTokensPlaintext, Zeroizing<[u8; 32]>, u64)>,
     in_flight: usize,
     flush_requested: bool,
     generation: u64,
     flushed_generation: u64,
+}
+
+impl PersistQueueState {
+    fn is_queues_empty(&self) -> bool {
+        self.dirty.is_empty() && self.dirty_settings.is_empty() && self.dirty_tokens.is_empty()
+    }
 }
 
 fn sort_and_filter_persist_batch(
@@ -3899,6 +4222,9 @@ fn sort_and_filter_persist_batch(
     last_written_gen_by_key: &HashMap<(PathBuf, String), u64>,
 ) -> Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> {
     batch.sort_by_key(|entry| entry.4);
+    if last_written_gen_by_key.is_empty() {
+        return batch;
+    }
     batch
         .into_iter()
         .filter(|(root_dir, window_id, _, _, gen_id)| {
@@ -3922,6 +4248,8 @@ impl ProfilePersistWorker {
             let worker = ProfilePersistWorker {
                 state: Mutex::new(PersistQueueState {
                     dirty: HashMap::new(),
+                    dirty_settings: HashMap::new(),
+                    dirty_tokens: HashMap::new(),
                     in_flight: 0,
                     flush_requested: false,
                     generation: 0,
@@ -3941,10 +4269,14 @@ impl ProfilePersistWorker {
                         .unwrap_or_else(Instant::now);
                     let mut last_written_gen_by_key: HashMap<(PathBuf, String), u64> =
                         HashMap::new();
+                    let mut last_written_state_by_key: HashMap<
+                        (PathBuf, String),
+                        ([u8; 32], WindowGeometry, bool),
+                    > = HashMap::new();
                     loop {
-                        let (batch, batch_max_gen, force_bak) = {
+                        let (batch, settings_batch, tokens_batch, batch_max_gen, force_bak) = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while st.dirty.is_empty() {
+                            while st.is_queues_empty() {
                                 if st.flush_requested {
                                     st.flush_requested = false;
                                     if st.generation > st.flushed_generation {
@@ -3963,47 +4295,103 @@ impl ProfilePersistWorker {
                                     .unwrap_or_else(|e| e.into_inner());
                                 st = guard;
                             }
-                            let mut batch: Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> =
+                            let batch: Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> =
                                 st.dirty
                                     .drain()
                                     .map(|((root_dir, window_id), (profile, geometry, gen_id))| {
                                         (root_dir, window_id, profile, geometry, gen_id)
                                     })
                                     .collect();
-                            batch.sort_by_key(|entry| entry.4);
-                            let batch_max_gen = batch
-                                .iter()
-                                .map(|entry| entry.4)
-                                .max()
-                                .unwrap_or(st.flushed_generation);
+                            let settings_batch: Vec<(PathBuf, String, u64)> = st
+                                .dirty_settings
+                                .drain()
+                                .map(|(root_dir, (toml, gen_id))| (root_dir, toml, gen_id))
+                                .collect();
+                            let tokens_batch: Vec<(
+                                PathBuf,
+                                RoamingTokensPlaintext,
+                                Zeroizing<[u8; 32]>,
+                                u64,
+                            )> = st
+                                .dirty_tokens
+                                .drain()
+                                .map(|(root_dir, (tokens, key, gen_id))| {
+                                    (root_dir, tokens, key, gen_id)
+                                })
+                                .collect();
+
+                            let max_profile_gen = batch.iter().map(|e| e.4).max().unwrap_or(0);
+                            let max_settings_gen =
+                                settings_batch.iter().map(|e| e.2).max().unwrap_or(0);
+                            let max_tokens_gen =
+                                tokens_batch.iter().map(|e| e.3).max().unwrap_or(0);
+                            let batch_max_gen = max_profile_gen
+                                .max(max_settings_gen)
+                                .max(max_tokens_gen)
+                                .max(st.flushed_generation);
                             let force_bak = st.flush_requested;
-                            st.in_flight += batch.len();
-                            (batch, batch_max_gen, force_bak)
+                            let total_items =
+                                batch.len() + settings_batch.len() + tokens_batch.len();
+                            st.in_flight += total_items;
+                            (batch, settings_batch, tokens_batch, batch_max_gen, force_bak)
                         };
 
-                        let batch_len = batch.len();
+                        let batch_len =
+                            batch.len() + settings_batch.len() + tokens_batch.len();
                         let ordered_batch =
                             sort_and_filter_persist_batch(batch, &last_written_gen_by_key);
                         let mut wrote_backup = false;
                         for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
-                            let key = (root_dir.clone(), window_id.clone());
-                            if last_written_gen_by_key
-                                .get(&key)
-                                .map_or(false, |&prev| gen_id <= prev)
-                            {
-                                continue;
-                            }
                             let write_backup =
                                 force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
-                            if RoamingSingularityStore::write_profile_snapshot(
+                            let pre_json = serialize_user_profile_prealloc(&profile).ok();
+                            let digest_opt: Option<[u8; 32]> =
+                                pre_json.as_deref().map(|b| Sha256::digest(b).into());
+                            let key = (root_dir.clone(), window_id.clone());
+                            if let Some(digest) = digest_opt {
+                                if let Some(&(prev_digest, prev_geom, prev_has_bak)) =
+                                    last_written_state_by_key.get(&key)
+                                {
+                                    let bak_satisfied = !write_backup
+                                        || prev_has_bak
+                                        || profile.saved_tabs.is_empty();
+                                    let session_exists = RoamingSingularityStore::window_session_path_checked(
+                                        &root_dir.join("sessions"),
+                                        &window_id,
+                                    )
+                                    .is_ok_and(|p| p.is_file());
+                                    if prev_digest == digest
+                                        && prev_geom == geometry
+                                        && bak_satisfied
+                                        && root_dir.join("profile.json").is_file()
+                                        && session_exists
+                                    {
+                                        last_written_gen_by_key.insert(key, gen_id);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if RoamingSingularityStore::write_profile_snapshot_with_json(
                                 &root_dir,
                                 &window_id,
                                 &profile,
                                 geometry,
                                 write_backup,
+                                pre_json,
                             )
                             .is_ok()
                             {
+                                if let Some(digest) = digest_opt {
+                                    let prev_has_bak = last_written_state_by_key
+                                        .get(&key)
+                                        .is_some_and(|&(d, g, hb)| {
+                                            d == digest && g == geometry && hb
+                                        });
+                                    last_written_state_by_key.insert(
+                                        key.clone(),
+                                        (digest, geometry, write_backup || prev_has_bak),
+                                    );
+                                }
                                 last_written_gen_by_key.insert(key, gen_id);
                                 if write_backup {
                                     wrote_backup = true;
@@ -4014,12 +4402,29 @@ impl ProfilePersistWorker {
                             last_backup_at = Instant::now();
                         }
 
+                        for (root_dir, toml_content, _) in settings_batch {
+                            let path = root_dir.join("settings.toml");
+                            if !file_bytes_equal(&path, toml_content.as_bytes()) {
+                                let _ = atomic_write(&path, toml_content.as_bytes());
+                            }
+                        }
+
+                        for (root_dir, tokens, master_key, _) in tokens_batch {
+                            if let Ok(encoded) = encode_tokens_envelope(&tokens, &master_key) {
+                                if let Ok(_lock) =
+                                    InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
+                                {
+                                    let _ = atomic_write(&root_dir.join("tokens.enc"), &encoded);
+                                }
+                            }
+                        }
+
                         let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight = st.in_flight.saturating_sub(batch_len);
                         if batch_max_gen > st.flushed_generation {
                             st.flushed_generation = batch_max_gen;
                         }
-                        if st.dirty.is_empty() && st.in_flight == 0 {
+                        if st.is_queues_empty() && st.in_flight == 0 {
                             st.flush_requested = false;
                         }
                         w.done_cond.notify_all();
@@ -4044,10 +4449,32 @@ impl ProfilePersistWorker {
         self.wake_cond.notify_one();
     }
 
+    fn enqueue_settings(&self, root_dir: PathBuf, toml_content: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let gen_id = st.generation;
+        st.dirty_settings.insert(root_dir, (toml_content, gen_id));
+        self.wake_cond.notify_one();
+    }
+
+    fn enqueue_tokens(
+        &self,
+        root_dir: PathBuf,
+        tokens: RoamingTokensPlaintext,
+        master_key: Zeroizing<[u8; 32]>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let gen_id = st.generation;
+        st.dirty_tokens
+            .insert(root_dir, (tokens, master_key, gen_id));
+        self.wake_cond.notify_one();
+    }
+
     fn flush_now(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let target = st.generation;
-        if st.dirty.is_empty() && st.in_flight == 0 && st.flushed_generation >= target {
+        if st.is_queues_empty() && st.in_flight == 0 && st.flushed_generation >= target {
             return;
         }
         st.flush_requested = true;
@@ -4713,6 +5140,28 @@ mod tests {
             !lock_path.exists(),
             "InterProcessFileLock::drop must never leave an orphaned .lock file on disk"
         );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_master_key_fails_closed_when_tokens_enc_exists_without_key() {
+        let test_dir = unique_test_dir("singularity_master_key_fail_closed");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // Simulate existing encrypted tokens.enc while master key is missing/unavailable.
+        std::fs::write(test_dir.join("tokens.enc"), b"{\"magic\":\"encrypted\"}").unwrap();
+        let err = load_or_create_master_key(&test_dir)
+            .expect_err("must refuse regenerating master key when tokens.enc already exists");
+        assert!(
+            err.contains("tokens.enc"),
+            "unexpected fail-closed error: {err}"
+        );
+        #[cfg(target_os = "windows")]
+        assert!(!test_dir.join("master.dpapi").exists());
+        #[cfg(not(target_os = "windows"))]
+        assert!(!test_dir.join("master.key").exists());
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

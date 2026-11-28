@@ -132,26 +132,23 @@ impl SingularityBrowserShell {
         let mut core = SingularityCoreOrchestrator::boot()?;
 
         // Restore persisted user overrides across the 2,500+ settings registry from `%APPDATA%\.singularity\settings.toml`
-        // and inspect any explicit `mullvad.killswitch.*` entries so they are never clobbered by default `false`.
+        // and inspect any explicit `mullvad.killswitch.*` entries with deterministic precedence:
+        // canonical key > legacy alias > `roaming.profile.strict_mullvad_killswitch`.
         let mut toml_strict_override: Option<bool> = None;
         let mut toml_block_lan_override: Option<bool> = None;
         if let Some(saved_toml) = roaming.load_settings_toml() {
-            if let Ok(snap) = TomlSettingsSnapshot::from_toml_str(&saved_toml) {
-                for key in [
-                    "mullvad.killswitch.strict_socket_drop",
-                    "mullvad.killswitch.strict_fail_closed",
-                ] {
-                    if let Some(SettingValue::Bool(b)) = snap.overrides.get(key) {
-                        toml_strict_override = Some(*b);
-                    }
-                }
-                for key in [
-                    "mullvad.killswitch.block_lan_traffic",
-                    "mullvad.killswitch.block_lan_rfc1918",
-                ] {
-                    if let Some(SettingValue::Bool(b)) = snap.overrides.get(key) {
-                        toml_block_lan_override = Some(*b);
-                    }
+            if saved_toml.contains("mullvad.killswitch.") {
+                if let Ok(snap) = TomlSettingsSnapshot::from_toml_str(&saved_toml) {
+                    toml_strict_override = resolve_bool_setting_override(
+                        &snap.overrides,
+                        "mullvad.killswitch.strict_socket_drop",
+                        "mullvad.killswitch.strict_fail_closed",
+                    );
+                    toml_block_lan_override = resolve_bool_setting_override(
+                        &snap.overrides,
+                        "mullvad.killswitch.block_lan_traffic",
+                        "mullvad.killswitch.block_lan_rfc1918",
+                    );
                 }
             }
             let _ = core.settings.import_toml(&saved_toml);
@@ -161,13 +158,12 @@ impl SingularityBrowserShell {
         let policy = PolicyEngine::load_default_linux_policies();
         let _ = core.settings.apply_policy_engine(&policy);
 
-        // Configure Mullvad Kill-Switch for real end users:
-        // By default, users without a Mullvad subscription browse freely with Singularity Shields active.
-        // Preserve strict kill-switch activation from EITHER `roaming.profile.strict_mullvad_killswitch`
-        // OR explicit `mullvad.killswitch.*` overrides in `settings.toml` (never overwrite an enabled
-        // `settings.toml` kill-switch with the profile's default `false`).
+        // Configure Mullvad Kill-Switch for real end users with explicit precedence:
+        // 1. Explicit `mullvad.killswitch.*` override in `settings.toml` (canonical key wins over legacy alias),
+        //    so both explicit activation (`true`) and explicit deactivation (`false`) are respected.
+        // 2. Fallback to `roaming.profile.strict_mullvad_killswitch` when `settings.toml` has no override.
         let effective_strict =
-            roaming.profile.strict_mullvad_killswitch || toml_strict_override.unwrap_or(false);
+            toml_strict_override.unwrap_or(roaming.profile.strict_mullvad_killswitch);
         let effective_block_lan = toml_block_lan_override.unwrap_or(effective_strict);
         core.mullvad_vpn
             .kill_switch()
@@ -242,10 +238,11 @@ impl SingularityBrowserShell {
             if trimmed_url.is_empty() || bookmarks_store.has_canonical_url(trimmed_url) {
                 continue;
             }
-            let title = if bm.title.trim().is_empty() {
+            let trimmed_title = bm.title.trim();
+            let title = if trimmed_title.is_empty() {
                 trimmed_url.to_string()
             } else {
-                bm.title.trim().to_string()
+                trimmed_title.to_string()
             };
             if bookmarks_store
                 .add_node(
@@ -335,8 +332,9 @@ impl SingularityBrowserShell {
             })
             .map_err(|e| format!("Failed to initialize PWA registry: {e}"))?;
         let mut translate_prefs = TranslationPrefs::default();
-        if !roaming.profile.language.trim().is_empty() {
-            translate_prefs.target_lang = roaming.profile.language.trim().to_ascii_lowercase();
+        let trimmed_lang = roaming.profile.language.trim();
+        if !trimmed_lang.is_empty() {
+            translate_prefs.target_lang = trimmed_lang.to_ascii_lowercase();
         }
         let translate_engine = OfflineTranslationEngine::new(translate_prefs);
 
@@ -393,7 +391,8 @@ impl SingularityBrowserShell {
     /// Enqueues validated positional URLs passed on the CLI (e.g. Linux `.desktop` `%U` or OS
     /// default-browser invocation) so the browser opens and focuses them immediately on launch.
     pub fn enqueue_cli_launch_urls(&mut self, urls: &[String]) {
-        let mut valid_urls: Vec<String> = Vec::new();
+        const SETTINGS_PREFIX: &str = "singularity://settings/";
+        let mut valid_urls: Vec<String> = Vec::with_capacity(urls.len().min(32));
         for raw in urls.iter().take(32) {
             let trimmed = raw.trim();
             if trimmed.is_empty()
@@ -402,15 +401,17 @@ impl SingularityBrowserShell {
             {
                 continue;
             }
-            let lower = trimmed.to_ascii_lowercase();
-            let is_http = (lower.starts_with("https://") && trimmed.len() > 8)
-                || (lower.starts_with("http://") && trimmed.len() > 7);
-            let is_safe_settings = lower == "singularity://settings"
-                || (lower.starts_with("singularity://settings/")
-                    && trimmed.len() <= 64
-                    && trimmed["singularity://settings/".len()..]
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            let bytes = trimmed.as_bytes();
+            let is_http = (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+                || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"));
+            let is_safe_settings = trimmed.eq_ignore_ascii_case("singularity://settings")
+                || (bytes.len() > SETTINGS_PREFIX.len()
+                    && bytes.len() <= 64
+                    && bytes[..SETTINGS_PREFIX.len()]
+                        .eq_ignore_ascii_case(SETTINGS_PREFIX.as_bytes())
+                    && bytes[SETTINGS_PREFIX.len()..]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'));
             if (is_http || is_safe_settings) && !valid_urls.iter().any(|u| u == trimmed) {
                 valid_urls.push(trimmed.to_string());
             }
@@ -424,7 +425,8 @@ impl SingularityBrowserShell {
             self.roaming.profile.active_tab_index = 0;
         }
         let first_idx = self.roaming.profile.saved_tabs.len();
-        for url in &valid_urls {
+        self.roaming.profile.saved_tabs.reserve(valid_urls.len());
+        for url in valid_urls {
             let title = url
                 .split("://")
                 .nth(1)
@@ -434,7 +436,7 @@ impl SingularityBrowserShell {
                 .to_string();
             self.roaming.profile.saved_tabs.push(SavedTabEntry {
                 title,
-                url: url.clone(),
+                url,
                 media_time_sec: None,
                 scroll_y: None,
                 group_id: None,
@@ -517,7 +519,9 @@ impl SingularityBrowserShell {
         let ks_strict = self.core.mullvad_vpn.kill_switch().is_strict_enabled();
         if self.roaming.profile.strict_mullvad_killswitch != ks_strict {
             self.roaming.profile.strict_mullvad_killswitch = ks_strict;
-            let _ = self.roaming.save_profile();
+            // Coalesce disk write off-lock on the background persistence worker so callers
+            // holding `shell_mutex` never stall on synchronous `FlushFileBuffers` I/O.
+            self.roaming.schedule_save_profile();
         }
     }
 
@@ -587,7 +591,7 @@ impl SingularityBrowserShell {
 
     pub fn save_flags(&self) -> Result<(), String> {
         let toml = self.flags.export_toml()?;
-        std::fs::write(self.roaming.root_dir().join("flags.toml"), toml).map_err(|e| e.to_string())
+        atomic_write_file(&self.roaming.root_dir().join("flags.toml"), toml.as_bytes())
     }
 
     pub fn save_history_store(&self) -> Result<(), String> {
@@ -669,6 +673,107 @@ impl SingularityBrowserShell {
     }
 }
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn resolve_bool_setting_override(
+    overrides: &std::collections::BTreeMap<String, SettingValue>,
+    primary_key: &str,
+    legacy_alias: &str,
+) -> Option<bool> {
+    if let Some(SettingValue::Bool(b)) = overrides.get(primary_key) {
+        return Some(*b);
+    }
+    if let Some(SettingValue::Bool(b)) = overrides.get(legacy_alias) {
+        return Some(*b);
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5) | Some(32))
+}
+
+fn rename_with_windows_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: u64 = 8;
+        for attempt in 0..MAX_ATTEMPTS {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
+                    let delay_ms = (2 * (attempt + 1)).min(25);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+fn atomic_write_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.is_dir() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent dir {}: {}", parent.display(), e))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("flags.toml");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {}", tmp.display(), e));
+    }
+
+    if let Err(e) = rename_with_windows_retry(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed committing {}: {}", target.display(), e));
+    }
+    Ok(())
+}
+
 fn quarantine_corrupt_store_file(path: &std::path::Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_file() {
@@ -718,6 +823,112 @@ mod tests {
         assert!(
             shell.pwas.registry_path().starts_with(&root),
             "pwa registry must remain inside root_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_flags_atomic_write_persists_without_leftover_tmp() {
+        let unique = format!(
+            "singularity_shell_flags_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let shell = SingularityBrowserShell::launch_at_dir(root.clone())
+            .expect("launch_at_dir should succeed");
+        shell.save_flags().expect("save_flags should succeed atomically");
+        let flags_path = root.join("flags.toml");
+        assert!(flags_path.is_file(), "flags.toml must exist after save_flags");
+        let entries: Vec<String> = std::fs::read_dir(&root)
+            .expect("read_dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            !entries.iter().any(|n| n.ends_with(".tmp")),
+            "atomic save_flags must not leave temporary files behind: {:?}",
+            entries
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_killswitch_override_precedence_canonical_and_explicit_disable() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "mullvad.killswitch.strict_socket_drop".to_string(),
+            SettingValue::Bool(false),
+        );
+        map.insert(
+            "mullvad.killswitch.strict_fail_closed".to_string(),
+            SettingValue::Bool(true),
+        );
+        assert_eq!(
+            resolve_bool_setting_override(
+                &map,
+                "mullvad.killswitch.strict_socket_drop",
+                "mullvad.killswitch.strict_fail_closed"
+            ),
+            Some(false),
+            "canonical key must take precedence over legacy alias"
+        );
+
+        let mut legacy_only = std::collections::BTreeMap::new();
+        legacy_only.insert(
+            "mullvad.killswitch.strict_fail_closed".to_string(),
+            SettingValue::Bool(true),
+        );
+        assert_eq!(
+            resolve_bool_setting_override(
+                &legacy_only,
+                "mullvad.killswitch.strict_socket_drop",
+                "mullvad.killswitch.strict_fail_closed"
+            ),
+            Some(true),
+            "legacy alias must still apply when canonical key is absent"
+        );
+
+        let unique = format!(
+            "singularity_shell_ks_precedence_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+
+        {
+            let mut shell = SingularityBrowserShell::launch_at_dir(root.clone())
+                .expect("initial launch_at_dir");
+            shell.roaming.profile.strict_mullvad_killswitch = true;
+            shell.roaming.save_profile().expect("save profile");
+            let snap = TomlSettingsSnapshot {
+                version: "1.0.0".to_string(),
+                overrides: map,
+            };
+            let toml = snap.to_toml_string().expect("serialize settings snapshot");
+            shell.roaming.save_settings_toml(&toml).expect("save settings.toml");
+        }
+
+        let reloaded = SingularityBrowserShell::launch_at_dir(root.clone())
+            .expect("reloaded launch_at_dir");
+        assert!(
+            !reloaded.core.mullvad_vpn.kill_switch().is_strict_enabled(),
+            "explicit false in settings.toml must disable kill-switch even when profile had true"
+        );
+        assert!(
+            !reloaded.roaming.profile.strict_mullvad_killswitch,
+            "profile field must be synchronized with effective kill-switch state"
         );
 
         let _ = std::fs::remove_dir_all(&root);

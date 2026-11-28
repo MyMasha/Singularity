@@ -14,10 +14,13 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock, RwLock};
 use subtle::ConstantTimeEq;
 
 const MAX_CRX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB compressed package cap
@@ -27,12 +30,14 @@ const MAX_ARCHIVE_ENTRIES: usize = 4096;
 
 fn read_file_bounded(path: &Path, max_bytes: usize, size_err: &str) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Failed opening file: {}", e))?;
+    let mut initial_cap = 0usize;
     if let Ok(meta) = file.metadata() {
         if meta.len() > max_bytes as u64 {
             return Err(size_err.to_string());
         }
+        initial_cap = meta.len() as usize;
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading file: {}", e))?;
@@ -48,7 +53,7 @@ fn read_reader_bounded_utf8<R: Read>(
     size_err: &str,
     read_err_prefix: &str,
 ) -> Result<String, String> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096.min(max_bytes));
     reader
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
@@ -57,6 +62,66 @@ fn read_reader_bounded_utf8<R: Read>(
         return Err(size_err.to_string());
     }
     String::from_utf8(buf).map_err(|e| format!("{}: invalid UTF-8 ({})", read_err_prefix, e))
+}
+
+/// Bounded `Read + Seek` view over an embedded ZIP slice inside an open `.crx`/`.zip` file,
+/// allowing `zip::ZipArchive` to inspect `manifest.json` directly from disk without buffering
+/// up to 32 MiB of archive payload in RAM.
+struct OffsetFileReader {
+    file: std::fs::File,
+    base_offset: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl OffsetFileReader {
+    fn new(mut file: std::fs::File, base_offset: u64, len: u64) -> std::io::Result<Self> {
+        file.seek(SeekFrom::Start(base_offset))?;
+        Ok(Self {
+            file,
+            base_offset,
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl Read for OffsetFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.len.saturating_sub(self.pos);
+        if rem == 0 {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(rem) as usize;
+        let n = self.file.read(&mut buf[..want])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for OffsetFileReader {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::Current(delta) => (self.pos as i128) + (delta as i128),
+            SeekFrom::End(delta) => (self.len as i128) + (delta as i128),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek before start of embedded ZIP",
+            ));
+        }
+        let next_u64 = u64::try_from(next).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
+        })?;
+        let abs = self.base_offset.checked_add(next_u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
+        })?;
+        self.file.seek(SeekFrom::Start(abs))?;
+        self.pos = next_u64;
+        Ok(next_u64)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -142,22 +207,200 @@ pub struct ExtensionSecurityPolicy {
     pub web_accessible_resources: Vec<WebAccessibleResourceRule>,
 }
 
+fn parse_web_origin(raw: &str) -> Option<(String, String, u16, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let (authority, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let h = authority[1..close].to_ascii_lowercase();
+        let after = &authority[close + 1..];
+        let p = if let Some(p_str) = after.strip_prefix(':') {
+            p_str.parse::<u16>().ok().filter(|&v| v > 0)?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (h, p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok().filter(|&v| v > 0)?;
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty()
+        || host.contains('*')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+    {
+        return None;
+    }
+    Some((scheme, host, port, path.to_string()))
+}
+
+/// Strictly evaluates a Manifest V3 match pattern (e.g., `<all_urls>`, `https://*/*`,
+/// `https://*.example.com/*`, `https://api.example.com:8443/*`) against a web origin/URL,
+/// enforcing scheme checks and DNS label boundaries so `*.example.com` can never match
+/// `a.example.com.attacker.test` or `evilexample.com`.
+fn origin_matches_mv3_pattern(pattern: &str, origin: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((orig_scheme, orig_host, orig_port, orig_path)) = parse_web_origin(origin) else {
+        return false;
+    };
+    if pat == "<all_urls>" {
+        return true;
+    }
+    let Some((pat_scheme_raw, pat_rest)) = pat.split_once("://") else {
+        return false;
+    };
+    let pat_scheme = pat_scheme_raw.to_ascii_lowercase();
+    let scheme_ok = match pat_scheme.as_str() {
+        "*" => matches!(orig_scheme.as_str(), "http" | "https"),
+        "https" => orig_scheme == "https",
+        "http" => orig_scheme == "http",
+        _ => false,
+    };
+    if !scheme_ok {
+        return false;
+    }
+    let (pat_auth, pat_path_opt) = match pat_rest.find('/') {
+        Some(idx) => (&pat_rest[..idx], Some(&pat_rest[idx + 1..])),
+        None => (pat_rest, None),
+    };
+    if pat_auth.is_empty() || pat_auth.contains('@') || pat_auth.contains('\\') {
+        return false;
+    }
+    let (pat_host, pat_port_opt) = if pat_auth.starts_with('[') {
+        let Some(close) = pat_auth.find(']') else {
+            return false;
+        };
+        let h = pat_auth[1..close].to_ascii_lowercase();
+        let after = &pat_auth[close + 1..];
+        let p_opt = if let Some(p_str) = after.strip_prefix(':') {
+            if p_str == "*" {
+                None
+            } else {
+                match p_str.parse::<u16>().ok().filter(|&v| v > 0) {
+                    Some(v) => Some(v),
+                    None => return false,
+                }
+            }
+        } else if after.is_empty() {
+            None
+        } else {
+            return false;
+        };
+        (h, p_opt)
+    } else if let Some((h, p_str)) = pat_auth.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        let p_opt = if p_str == "*" {
+            None
+        } else {
+            match p_str.parse::<u16>().ok().filter(|&v| v > 0) {
+                Some(v) => Some(v),
+                None => return false,
+            }
+        };
+        (h.to_ascii_lowercase(), p_opt)
+    } else {
+        (pat_auth.to_ascii_lowercase(), None)
+    };
+    if let Some(req_port) = pat_port_opt {
+        if orig_port != req_port {
+            return false;
+        }
+    }
+    let host_ok = if pat_host == "*" {
+        true
+    } else if let Some(base) = pat_host.strip_prefix("*.") {
+        if base.is_empty()
+            || base.contains('*')
+            || base.starts_with('.')
+            || base.ends_with('.')
+            || base.contains("..")
+            || !base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+        orig_host == base
+            || (orig_host.len() > base.len()
+                && orig_host.ends_with(base)
+                && orig_host.as_bytes()[orig_host.len() - base.len() - 1] == b'.')
+    } else {
+        if pat_host.is_empty() || pat_host.contains('*') {
+            return false;
+        }
+        orig_host == pat_host
+    };
+    if !host_ok {
+        return false;
+    }
+    if let Some(pat_path) = pat_path_opt {
+        if !pat_path.is_empty() && pat_path != "*" {
+            let orig_rel = orig_path.trim_start_matches('/');
+            if !wildcard_match_ext(pat_path, orig_rel) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl ExtensionSecurityPolicy {
-    /// Checks whether a relative resource path may be loaded by a web origin.
+    /// Checks whether a relative resource path may be loaded by a web origin (MV3 fail-closed).
     pub fn is_web_accessible(&self, rel_path: &str, origin: &str) -> bool {
         let norm_path = rel_path.trim_start_matches('/');
+        if norm_path.is_empty()
+            || norm_path.contains("..")
+            || norm_path.contains('\\')
+            || norm_path.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        {
+            return false;
+        }
         for rule in &self.web_accessible_resources {
+            // In Manifest V3, an empty `matches` array permits NO web origins (fail-closed).
+            if rule.matches.is_empty() {
+                continue;
+            }
             let res_match = rule.resources.iter().any(|pat| wildcard_match_ext(pat, norm_path));
             if !res_match {
                 continue;
             }
-            if rule.matches.is_empty()
-                || rule.matches.iter().any(|m| {
-                    m == "<all_urls>"
-                        || m == "*://*/*"
-                        || m == "https://*/*"
-                        || wildcard_match_ext(m, origin)
-                })
+            if rule
+                .matches
+                .iter()
+                .any(|m| origin_matches_mv3_pattern(m, origin))
             {
                 return true;
             }
@@ -253,6 +496,12 @@ pub struct ChromeExtensionInfo {
     pub allow_in_incognito: bool,
     pub allow_file_urls: bool,
     pub allow_user_scripts: bool,
+    /// Explicitly indicates whether Chromium/CEF currently enforces `site_access_mode`,
+    /// `allowed_sites`, and privacy flags at runtime (`false` while CEF loads unpacked
+    /// extensions with full manifest permissions).
+    pub permissions_enforced_by_runtime: bool,
+    /// Human-readable status surfaced to the UI so users are never misled about enforcement.
+    pub runtime_enforcement_notice: String,
     pub commands: Vec<ExtensionCommand>,
     pub url_overrides: std::collections::BTreeMap<String, String>,
     pub update_url: Option<String>,
@@ -553,6 +802,9 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
         .map_err(|e| format!("Failed to create extension directory: {}", e))?;
 
     let mut total_written: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dest_dir.to_path_buf());
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -571,16 +823,21 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
         }
         let out_path = dest_dir.join(&rel_path);
         if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Failed creating directory {}: {}", rel_path.display(), e))?;
+            if !created_dirs.contains(&out_path) {
+                std::fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("Failed creating directory {}: {}", rel_path.display(), e))?;
+                created_dirs.insert(out_path);
+            }
         } else {
             if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating parent directory: {}", e))?;
+                if !created_dirs.contains(parent) {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating parent directory: {}", e))?;
+                    created_dirs.insert(parent.to_path_buf());
+                }
             }
             let mut out_file = std::fs::File::create(&out_path)
                 .map_err(|e| format!("Failed writing {}: {}", rel_path.display(), e))?;
-            let mut buf = [0u8; 8192];
             loop {
                 let n = entry
                     .read(&mut buf)
@@ -648,14 +905,164 @@ fn is_safe_locale_tag(locale: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+#[derive(Deserialize)]
+struct ProfileLanguageOnly {
+    #[serde(default)]
+    language: Option<String>,
+}
+
+type ProfileLangCacheEntry = (PathBuf, Option<std::time::SystemTime>, u64, Option<String>);
+
+static PROFILE_LANG_CACHE: OnceLock<RwLock<Option<ProfileLangCacheEntry>>> = OnceLock::new();
+
 fn read_configured_ui_language(roaming_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(roaming_root.join("profile.json")).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-    let lang = val.get("language").and_then(|v| v.as_str())?;
-    if crate::roaming_store::is_valid_language(lang) {
-        Some(lang.to_string())
-    } else {
-        None
+    let profile_path = roaming_root.join("profile.json");
+    let meta = std::fs::metadata(&profile_path).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+
+    let cache = PROFILE_LANG_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((ref cached_root, cached_mtime, cached_len, ref cached_lang)) = *guard {
+            if cached_root == roaming_root && cached_mtime == mtime && cached_len == len {
+                return cached_lang.clone();
+            }
+        }
+    }
+
+    let raw = std::fs::read(&profile_path).ok()?;
+    let parsed = serde_json::from_slice::<ProfileLanguageOnly>(&raw).ok();
+    let lang = parsed
+        .and_then(|p| p.language)
+        .filter(|l| crate::roaming_store::is_valid_language(l));
+
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((roaming_root.to_path_buf(), mtime, len, lang.clone()));
+    }
+    lang
+}
+
+struct ExtensionI18nResolver<'a> {
+    ext_dir: &'a Path,
+    preferred_lang: Option<&'a str>,
+    default_locale: Option<&'a str>,
+    loaded: bool,
+    locale_maps: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl<'a> ExtensionI18nResolver<'a> {
+    fn new(
+        ext_dir: &'a Path,
+        preferred_lang: Option<&'a str>,
+        default_locale: Option<&'a str>,
+    ) -> Self {
+        Self {
+            ext_dir,
+            preferred_lang,
+            default_locale,
+            loaded: false,
+            locale_maps: Vec::new(),
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+
+        let locales_root = self.ext_dir.join("_locales");
+        let Ok(loc_meta) = std::fs::symlink_metadata(&locales_root) else {
+            return;
+        };
+        if loc_meta.file_type().is_symlink() || !loc_meta.is_dir() {
+            return;
+        }
+
+        // Respect configured UI language first, then manifest `default_locale`, then English fallback.
+        let mut locales: Vec<String> = Vec::with_capacity(8);
+        let mut push_locale = |loc: &str| {
+            let clean = loc.trim();
+            if is_safe_locale_tag(clean) && !locales.iter().any(|x| x.eq_ignore_ascii_case(clean))
+            {
+                locales.push(clean.to_string());
+            }
+        };
+
+        if let Some(lang) = self.preferred_lang {
+            match lang.trim().to_ascii_lowercase().as_str() {
+                "fr" => {
+                    push_locale("fr");
+                    push_locale("fr_FR");
+                }
+                "en" => {
+                    push_locale("en");
+                    push_locale("en_US");
+                    push_locale("en_GB");
+                }
+                other if !other.is_empty() => {
+                    push_locale(other);
+                }
+                _ => {}
+            }
+        }
+        if let Some(def_loc) = self.default_locale {
+            push_locale(def_loc);
+            if let Some((base, _)) = def_loc.split_once(['_', '-']) {
+                push_locale(base);
+            }
+        }
+        push_locale("en");
+        push_locale("en_US");
+        push_locale("en_GB");
+
+        for locale in locales {
+            let p = locales_root.join(&locale).join("messages.json");
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.file_type().is_symlink() || !m.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                let clean = text.trim_start_matches('\u{feff}');
+                if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(clean) {
+                    self.locale_maps.push(obj);
+                }
+            }
+        }
+    }
+
+    fn resolve(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if !(trimmed.starts_with("__MSG_") && trimmed.ends_with("__") && trimmed.len() > 8) {
+            return trimmed.to_string();
+        }
+        let key = &trimmed[6..trimmed.len() - 2];
+        self.ensure_loaded();
+
+        for obj in &self.locale_maps {
+            if let Some(msg) = obj
+                .get(key)
+                .and_then(|v| v.get("message"))
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return msg.to_string();
+            }
+            for (k, v) in obj {
+                if k.eq_ignore_ascii_case(key) {
+                    if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+                        let mt = msg.trim();
+                        if !mt.is_empty() {
+                            return mt.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        trimmed.to_string()
     }
 }
 
@@ -669,78 +1076,8 @@ fn resolve_i18n_string(
     if !(trimmed.starts_with("__MSG_") && trimmed.ends_with("__") && trimmed.len() > 8) {
         return trimmed.to_string();
     }
-    let key = &trimmed[6..trimmed.len() - 2];
-
-    // Respect configured UI language first, then manifest `default_locale`, then English fallback.
-    let mut locales: Vec<String> = Vec::new();
-    let mut push_locale = |loc: &str| {
-        let clean = loc.trim();
-        if is_safe_locale_tag(clean) && !locales.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
-            locales.push(clean.to_string());
-        }
-    };
-
-    if let Some(lang) = preferred_lang {
-        match lang.trim().to_ascii_lowercase().as_str() {
-            "fr" => {
-                push_locale("fr");
-                push_locale("fr_FR");
-            }
-            "en" => {
-                push_locale("en");
-                push_locale("en_US");
-                push_locale("en_GB");
-            }
-            other if !other.is_empty() => {
-                push_locale(other);
-            }
-            _ => {}
-        }
-    }
-    if let Some(def_loc) = default_locale {
-        push_locale(def_loc);
-        if let Some((base, _)) = def_loc.split_once(['_', '-']) {
-            push_locale(base);
-        }
-    }
-    push_locale("en");
-    push_locale("en_US");
-    push_locale("en_GB");
-
-    let locales_root = ext_dir.join("_locales");
-    let Ok(loc_meta) = std::fs::symlink_metadata(&locales_root) else {
-        return trimmed.to_string();
-    };
-    if loc_meta.file_type().is_symlink() || !loc_meta.is_dir() {
-        return trimmed.to_string();
-    }
-
-    for locale in locales {
-        let p = locales_root.join(&locale).join("messages.json");
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if m.file_type().is_symlink() || !m.is_file() {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            let clean = text.trim_start_matches('\u{feff}');
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
-                if let Some(obj) = val.as_object() {
-                    for (k, v) in obj {
-                        if k.eq_ignore_ascii_case(key) {
-                            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
-                                if !msg.trim().is_empty() {
-                                    return msg.trim().to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    trimmed.to_string()
+    let mut resolver = ExtensionI18nResolver::new(ext_dir, preferred_lang, default_locale);
+    resolver.resolve(trimmed)
 }
 
 fn pick_manifest_icon_rel_path(manifest: &serde_json::Value) -> Option<String> {
@@ -815,6 +1152,7 @@ fn parse_extension_dir_with_meta_and_lang(
     let manifest: serde_json::Value = serde_json::from_str(clean).ok()?;
 
     let default_locale = manifest.get("default_locale").and_then(|v| v.as_str());
+    let mut i18n = ExtensionI18nResolver::new(ext_dir, preferred_lang, default_locale);
     let raw_name = manifest
         .get("name")
         .and_then(|v| v.as_str())
@@ -823,8 +1161,8 @@ fn parse_extension_dir_with_meta_and_lang(
         .get("description")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let name = resolve_i18n_string(ext_dir, raw_name, preferred_lang, default_locale);
-    let description = resolve_i18n_string(ext_dir, raw_desc, preferred_lang, default_locale);
+    let name = i18n.resolve(raw_name);
+    let description = i18n.resolve(raw_desc);
     let version = manifest
         .get("version")
         .and_then(|v| v.as_str())
@@ -1023,7 +1361,7 @@ fn parse_extension_dir_with_meta_and_lang(
             .or_else(|| manifest.get("page_action"))
             .and_then(|a| a.get("default_title"))
             .and_then(|v| v.as_str())
-            .map(|s| resolve_i18n_string(ext_dir, s, preferred_lang, default_locale))
+            .map(|s| i18n.resolve(s))
             .unwrap_or_else(|| name.clone());
     }
 
@@ -1049,6 +1387,8 @@ fn parse_extension_dir_with_meta_and_lang(
         allow_in_incognito: meta.allow_in_incognito,
         allow_file_urls: meta.allow_file_urls,
         allow_user_scripts: meta.allow_user_scripts,
+        permissions_enforced_by_runtime: false,
+        runtime_enforcement_notice: "Stored preference only: Chromium CEF Extensions.loadUnpacked currently loads extensions with their manifest permissions; site-access restrictions only govern Singularity host-domain exemptions until runtime CEF hooks enforce them.".to_string(),
         commands,
         url_overrides,
         update_url,
@@ -1109,22 +1449,16 @@ pub fn list_extensions(roaming_root: &Path, pinned_ids: &[String]) -> Vec<Chrome
             }
         }
     }
-    out.sort_by(|a, b| {
-        b.enabled
-            .cmp(&a.enabled)
-            .then_with(|| b.pinned.cmp(&a.pinned))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by_cached_key(|e| (!e.enabled, !e.pinned, e.name.to_lowercase()));
     out
 }
 
-static EXTENSIONS_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(PathBuf, Option<String>, Vec<String>, Vec<ChromeExtensionInfo>)>>,
-> = std::sync::OnceLock::new();
+type ExtensionsCacheEntry = (PathBuf, Option<String>, Vec<String>, Arc<[ChromeExtensionInfo]>);
 
-static EXTENSION_HOST_DOMAINS_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
-> = std::sync::OnceLock::new();
+static EXTENSIONS_CACHE: OnceLock<RwLock<Option<ExtensionsCacheEntry>>> = OnceLock::new();
+
+static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, Arc<[String]>)>>> =
+    OnceLock::new();
 
 /// Returns installed extensions from RAM when unchanged (zero directory scans on `/api/state`).
 pub fn list_extensions_cached(
@@ -1132,20 +1466,21 @@ pub fn list_extensions_cached(
     pinned_ids: &[String],
 ) -> Vec<ChromeExtensionInfo> {
     let lang = read_configured_ui_language(roaming_root);
-    let lock = EXTENSIONS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
+    let lock = EXTENSIONS_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
         if let Some((ref cached_root, ref cached_lang, ref cached_pinned, ref items)) = *guard {
             if cached_root == roaming_root
                 && *cached_lang == lang
                 && cached_pinned.as_slice() == pinned_ids
             {
-                return items.clone();
+                return items.to_vec();
             }
         }
     }
     let fresh = list_extensions(roaming_root, pinned_ids);
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((roaming_root.to_path_buf(), lang, pinned_ids.to_vec(), fresh.clone()));
+    let shared: Arc<[ChromeExtensionInfo]> = Arc::from(fresh.as_slice());
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((roaming_root.to_path_buf(), lang, pinned_ids.to_vec(), shared));
     }
     fresh
 }
@@ -1154,52 +1489,73 @@ pub fn list_extensions_cached(
 /// `gouv.fr`), or shared hosting public suffix (`github.io`, `pages.dev`, `netlify.app`, etc.)
 /// that an extension must NEVER be allowed to blanket-whitelist.
 fn is_public_suffix(host: &str) -> bool {
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+    let mut label_iter = host.split('.');
+    let Some(first_label) = label_iter.next() else {
+        return true;
+    };
+    let Some(second_label) = label_iter.next() else {
+        return true;
+    };
+    if first_label.is_empty() || second_label.is_empty() {
         return true;
     }
+    let mut label_count = 2usize;
+    for extra in label_iter {
+        if extra.is_empty() {
+            return true;
+        }
+        label_count += 1;
+    }
 
-    const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-        // Country second-level registries
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk",
-        "nhs.uk", "police.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au",
-        "id.au", "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "co.jp", "ne.jp", "or.jp",
-        "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "com.br", "net.br", "org.br", "gov.br",
-        "edu.br", "co.kr", "or.kr", "go.kr", "ne.kr", "ac.kr", "com.cn", "net.cn", "org.cn",
-        "gov.cn", "edu.cn", "com.tw", "org.tw", "gov.tw", "edu.tw", "com.hk", "org.hk",
-        "gov.hk", "edu.hk", "com.sg", "org.sg", "gov.sg", "edu.sg", "co.in", "net.in",
-        "org.in", "gov.in", "ac.in", "nic.in", "co.za", "org.za", "gov.za", "ac.za", "co.il",
-        "org.il", "gov.il", "ac.il", "com.mx", "org.mx", "gob.mx", "edu.mx", "com.ar",
-        "org.ar", "gov.ar", "com.tr", "org.tr", "gov.tr", "edu.tr", "com.pl", "net.pl",
-        "org.pl", "gov.pl", "edu.pl", "com.es", "nom.es", "org.es", "gob.es", "edu.es",
-        "asso.fr", "nom.fr", "prd.fr", "gouv.fr", "tm.fr", "com.fr", "gv.at", "or.at",
-        "ac.at", "co.at", "com.ua", "org.ua", "gov.ua", "net.ua", "com.ru", "org.ru",
-        "net.ru", "pp.ru", "co.id", "or.id", "go.id", "ac.id", "com.my", "org.my", "gov.my",
-        "edu.my", "com.ph", "org.ph", "gov.ph", "com.vn", "org.vn", "gov.vn", "co.th",
-        "or.th", "go.th", "ac.th", "com.co", "org.co", "gov.co", "com.pe", "org.pe", "gob.pe",
-        "com.ve", "com.eg", "com.sa", "com.ng", "com.pk", "com.bd", "co.ke", "co.tz",
-        "com.gr", "com.pt", "com.ro", "com.hr", "com.cy", "com.mt", "eu.org", "uk.com",
-        "us.com", "de.com", "eu.com", "gb.com", "no.com", "qc.com", "ru.com", "sa.com",
-        "se.com", "za.com", "br.com", "cn.com", "jpn.com", "kr.com", "mex.com", "in.net",
-        "uk.net", "se.net", "gb.net", "hu.net",
-        // Shared multi-tenant hosting / PSL private suffixes
-        "github.io", "gitlab.io", "bitbucket.io", "pages.dev", "workers.dev", "netlify.app",
-        "vercel.app", "herokuapp.com", "appspot.com", "firebaseapp.com", "web.app",
-        "cloudfront.net", "amazonaws.com", "s3.amazonaws.com", "azurewebsites.net",
-        "blob.core.windows.net", "cloudapp.net", "googleapis.com", "googleusercontent.com",
-        "blogspot.com", "wordpress.com", "tumblr.com", "glitch.me", "fly.dev", "onrender.com",
-        "railway.app", "deno.dev", "surge.sh", "replit.dev", "repl.co", "ngrok.io",
-        "ngrok-free.app", "trycloudflare.com", "duckdns.org", "ddns.net", "no-ip.org",
-        "dyndns.org",
-    ];
-    if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&host) {
+    static MULTI_LABEL_PUBLIC_SUFFIXES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let psl = MULTI_LABEL_PUBLIC_SUFFIXES.get_or_init(|| {
+        [
+            // Country second-level registries
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk",
+            "nhs.uk", "police.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au",
+            "id.au", "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "co.jp", "ne.jp", "or.jp",
+            "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "com.br", "net.br", "org.br", "gov.br",
+            "edu.br", "co.kr", "or.kr", "go.kr", "ne.kr", "ac.kr", "com.cn", "net.cn", "org.cn",
+            "gov.cn", "edu.cn", "com.tw", "org.tw", "gov.tw", "edu.tw", "com.hk", "org.hk",
+            "gov.hk", "edu.hk", "com.sg", "org.sg", "gov.sg", "edu.sg", "co.in", "net.in",
+            "org.in", "gov.in", "ac.in", "nic.in", "co.za", "org.za", "gov.za", "ac.za", "co.il",
+            "org.il", "gov.il", "ac.il", "com.mx", "org.mx", "gob.mx", "edu.mx", "com.ar",
+            "org.ar", "gov.ar", "com.tr", "org.tr", "gov.tr", "edu.tr", "com.pl", "net.pl",
+            "org.pl", "gov.pl", "edu.pl", "com.es", "nom.es", "org.es", "gob.es", "edu.es",
+            "asso.fr", "nom.fr", "prd.fr", "gouv.fr", "tm.fr", "com.fr", "gv.at", "or.at",
+            "ac.at", "co.at", "com.ua", "org.ua", "gov.ua", "net.ua", "com.ru", "org.ru",
+            "net.ru", "pp.ru", "co.id", "or.id", "go.id", "ac.id", "com.my", "org.my", "gov.my",
+            "edu.my", "com.ph", "org.ph", "gov.ph", "com.vn", "org.vn", "gov.vn", "co.th",
+            "or.th", "go.th", "ac.th", "com.co", "org.co", "gov.co", "com.pe", "org.pe", "gob.pe",
+            "com.ve", "com.eg", "com.sa", "com.ng", "com.pk", "com.bd", "co.ke", "co.tz",
+            "com.gr", "com.pt", "com.ro", "com.hr", "com.cy", "com.mt", "eu.org", "uk.com",
+            "us.com", "de.com", "eu.com", "gb.com", "no.com", "qc.com", "ru.com", "sa.com",
+            "se.com", "za.com", "br.com", "cn.com", "jpn.com", "kr.com", "mex.com", "in.net",
+            "uk.net", "se.net", "gb.net", "hu.net",
+            // Shared multi-tenant hosting / PSL private suffixes
+            "github.io", "gitlab.io", "bitbucket.io", "pages.dev", "workers.dev", "netlify.app",
+            "vercel.app", "herokuapp.com", "appspot.com", "firebaseapp.com", "web.app",
+            "cloudfront.net", "amazonaws.com", "s3.amazonaws.com", "azurewebsites.net",
+            "blob.core.windows.net", "cloudapp.net", "googleapis.com", "googleusercontent.com",
+            "blogspot.com", "wordpress.com", "tumblr.com", "glitch.me", "fly.dev", "onrender.com",
+            "railway.app", "deno.dev", "surge.sh", "replit.dev", "repl.co", "ngrok.io",
+            "ngrok-free.app", "trycloudflare.com", "duckdns.org", "ddns.net", "no-ip.org",
+            "dyndns.org",
+        ]
+        .into_iter()
+        .collect()
+    });
+    if psl.contains(host) {
         return true;
     }
 
     // Generic ccTLD 2nd-level registry guard (e.g., `<registry>.<cc>` with 2-letter ccTLD)
-    if labels.len() == 2 && labels[1].len() == 2 && labels[1].bytes().all(|b| b.is_ascii_alphabetic()) {
+    if label_count == 2
+        && second_label.len() == 2
+        && second_label.bytes().all(|b| b.is_ascii_alphabetic())
+    {
         if matches!(
-            labels[0],
+            first_label,
             "co" | "com" | "org" | "net" | "gov" | "gob" | "gouv" | "govt" | "edu" | "ac"
                 | "mil" | "nic" | "sch" | "nom" | "asso" | "or" | "ne" | "go" | "ed" | "gr"
                 | "lg" | "gv" | "id" | "me" | "ltd" | "plc"
@@ -1244,16 +1600,14 @@ fn extract_concrete_host_from_pattern(raw: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// Collects concrete host domains declared in enabled Chrome extensions' `manifest.json`
-/// (`host_permissions`, `permissions`, `content_scripts[].matches`, `externally_connectable.matches`)
-/// — strictly excluding `optional_host_permissions`, `homepage_url`, and public suffixes —
-/// so Singularity preserves extension auth cookies and API token-refresh calls safely.
-pub fn collect_installed_extension_host_domains(roaming_root: &Path) -> Vec<String> {
-    let lock = EXTENSION_HOST_DOMAINS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
+/// Zero-clone shared handle to concrete host domains declared by enabled Chrome extensions
+/// (concurrent `RwLock` read + `Arc::clone`, ideal for hot CEF IO resource-load checks).
+pub fn collect_installed_extension_host_domains_shared(roaming_root: &Path) -> Arc<[String]> {
+    let lock = EXTENSION_HOST_DOMAINS_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
         if let Some((ref cached_root, ref domains)) = *guard {
             if cached_root == roaming_root {
-                return domains.clone();
+                return Arc::clone(domains);
             }
         }
     }
@@ -1265,6 +1619,23 @@ pub fn collect_installed_extension_host_domains(roaming_root: &Path) -> Vec<Stri
             let p = entry.path();
             if !p.is_dir() {
                 continue;
+            }
+            let dir_id = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let meta = read_extension_meta(roaming_root, dir_id);
+            match meta.site_access_mode {
+                SiteAccessMode::OnClick => {
+                    // User restricted extension to on-click only: never grant blanket manifest host exemptions.
+                    continue;
+                }
+                SiteAccessMode::OnSpecificSites => {
+                    for site in &meta.allowed_sites {
+                        if let Some(host) = extract_concrete_host_from_pattern(site) {
+                            set.insert(host);
+                        }
+                    }
+                    continue;
+                }
+                SiteAccessMode::OnAllSites => {}
             }
             let Ok(raw) = std::fs::read_to_string(p.join("manifest.json")) else {
                 continue;
@@ -1319,21 +1690,37 @@ pub fn collect_installed_extension_host_domains(roaming_root: &Path) -> Vec<Stri
         }
     }
 
-    let domains: Vec<String> = set.into_iter().collect();
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((roaming_root.to_path_buf(), domains.clone()));
+    let domains: Arc<[String]> = Arc::from(set.into_iter().collect::<Vec<String>>());
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((roaming_root.to_path_buf(), Arc::clone(&domains)));
     }
     domains
 }
 
+/// Collects concrete host domains declared in enabled Chrome extensions' `manifest.json`
+/// (`host_permissions`, `permissions`, `content_scripts[].matches`, `externally_connectable.matches`)
+/// — strictly excluding `optional_host_permissions`, `homepage_url`, and public suffixes —
+/// so Singularity preserves extension auth cookies and API token-refresh calls safely.
+pub fn collect_installed_extension_host_domains(roaming_root: &Path) -> Vec<String> {
+    collect_installed_extension_host_domains_shared(roaming_root).to_vec()
+}
+
 /// Returns `true` when `host` equals or is a subdomain of any domain in `ext_domains`.
 pub fn host_matches_extension_domains(host: &str, ext_domains: &[String]) -> bool {
-    let clean = host.trim().trim_start_matches('.').to_ascii_lowercase();
-    if clean.is_empty() {
+    if ext_domains.is_empty() {
         return false;
     }
+    let trimmed = host.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
     ext_domains.iter().any(|d| {
-        clean == *d
+        clean.as_ref() == d.as_str()
             || (clean.len() > d.len()
                 && clean.ends_with(d.as_str())
                 && clean.as_bytes()[clean.len() - d.len() - 1] == b'.')
@@ -1343,12 +1730,17 @@ pub fn host_matches_extension_domains(host: &str, ext_domains: &[String]) -> boo
 /// Invalidates the cached extensions snapshot after any install, uninstall, toggle, or pin mutation.
 pub fn invalidate_extensions_cache() {
     if let Some(lock) = EXTENSIONS_CACHE.get() {
-        if let Ok(mut guard) = lock.lock() {
+        if let Ok(mut guard) = lock.write() {
             *guard = None;
         }
     }
     if let Some(lock) = EXTENSION_HOST_DOMAINS_CACHE.get() {
-        if let Ok(mut guard) = lock.lock() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    }
+    if let Some(lock) = PROFILE_LANG_CACHE.get() {
+        if let Ok(mut guard) = lock.write() {
             *guard = None;
         }
     }
@@ -1363,9 +1755,14 @@ fn decode_xml_char_entities(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = input[i..].find(';') {
-                if semi <= 12 {
-                    let ent = &input[i + 1..i + semi];
+            // Bounded character-class scan (O(n) total, no arbitrary length cutoff so zero-padded
+            // numeric entities like `&#000000000000106;` are always decoded).
+            let rest = &input[i + 1..];
+            if let Some(rel_end) =
+                rest.find(|c: char| c == ';' || !(c.is_ascii_alphanumeric() || c == '#'))
+            {
+                if rest.as_bytes()[rel_end] == b';' {
+                    let ent = &rest[..rel_end];
                     let decoded = match ent {
                         "amp" => Some('&'),
                         "lt" => Some('<'),
@@ -1376,18 +1773,41 @@ fn decode_xml_char_entities(input: &str) -> String {
                         "tab" => Some('\t'),
                         "newline" => Some('\n'),
                         _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                            u32::from_str_radix(&ent[2..], 16)
-                                .ok()
-                                .and_then(char::from_u32)
+                            let raw_hex = &ent[2..];
+                            if !raw_hex.is_empty() && raw_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                let stripped = raw_hex.trim_start_matches('0');
+                                let digits = if stripped.is_empty() { "0" } else { stripped };
+                                if digits.len() <= 8 {
+                                    u32::from_str_radix(digits, 16)
+                                        .ok()
+                                        .and_then(char::from_u32)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         }
                         _ if ent.starts_with('#') => {
-                            ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                            let raw_dec = &ent[1..];
+                            if !raw_dec.is_empty() && raw_dec.bytes().all(|b| b.is_ascii_digit()) {
+                                let stripped = raw_dec.trim_start_matches('0');
+                                let digits = if stripped.is_empty() { "0" } else { stripped };
+                                if digits.len() <= 8 {
+                                    digits.parse::<u32>().ok().and_then(char::from_u32)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };
                     if let Some(ch) = decoded {
                         out.push(ch);
-                        i += semi + 1;
+                        i += 1 + rel_end + 1;
                         continue;
                     }
                 }
@@ -1405,21 +1825,54 @@ fn decode_xml_char_entities(input: &str) -> String {
 
 fn contains_dangerous_css_or_uri(raw: &str) -> bool {
     let decoded = decode_xml_char_entities(raw);
+    // Reject CSS escape sequences (`\69 mport`, `u\72 l(...)`) and CSS comments (`/*...*/`).
+    if decoded.contains('\\') || decoded.contains("/*") || decoded.contains("*/") {
+        return true;
+    }
     let compact: String = decoded
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    compact.contains("javascript:")
+    if compact.contains("javascript:")
         || compact.contains("vbscript:")
         || compact.contains("data:")
         || compact.contains("@import")
         || compact.contains("expression(")
         || compact.contains("behavior:")
         || compact.contains("-moz-binding")
-        || compact.contains("url(http:")
-        || compact.contains("url(https:")
-        || compact.contains("url(//")
+        || compact.contains("image-set(")
+        || compact.contains("src(")
+    {
+        return true;
+    }
+    // Strict allowlist for every `url(...)`: permit ONLY local fragment references `url(#id)`
+    // (with optional matching single/double quotes and safe `[a-z0-9_-]+` IDs).
+    let mut rest = compact.as_str();
+    while let Some(pos) = rest.find("url(") {
+        let after = &rest[pos + 4..];
+        let Some(close) = after.find(')') else {
+            return true;
+        };
+        let arg = &after[..close];
+        let inner = if (arg.starts_with('"') && arg.ends_with('"') && arg.len() >= 2)
+            || (arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2)
+        {
+            &arg[1..arg.len() - 1]
+        } else {
+            arg
+        };
+        let is_safe_local_ref = inner.starts_with('#')
+            && inner.len() > 1
+            && inner[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !is_safe_local_ref {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 /// Strict allowlist SVG icon sanitizer/validator:
@@ -1631,13 +2084,21 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
                 return false;
             }
             if matches!(local_attr.as_str(), "href" | "src" | "action" | "formaction") {
-                // Only allow local fragment references (`#id`) on SVG elements like `<use>` / gradients
+                // Only allow strict local fragment references (`#id`) on SVG elements like `<use>` / gradients
                 let trimmed_val = decoded_val.trim();
-                if !trimmed_val.is_empty() && !trimmed_val.starts_with('#') {
+                let valid_local_frag = trimmed_val.is_empty()
+                    || (trimmed_val.starts_with('#')
+                        && trimmed_val.len() > 1
+                        && trimmed_val[1..]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'));
+                if !valid_local_frag {
                     return false;
                 }
             }
-            if local_attr == "style" && contains_dangerous_css_or_uri(attr_val) {
+            if (local_attr == "style" || compact_val.contains("url("))
+                && contains_dangerous_css_or_uri(attr_val)
+            {
                 return false;
             }
         }
@@ -1797,23 +2258,10 @@ fn extract_all_pb_bytes_fields<'a>(buf: &'a [u8], target_field: u64) -> Option<V
 }
 
 /// Pure-Rust FIPS 180-4 SHA-1 (used exclusively for legacy CRX2 RSA-SHA1 signature verification).
+/// Streams 64-byte blocks directly in-place with zero heap allocation (avoids copying up to 32 MiB).
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
+    #[inline]
+    fn compress_block(state: &mut [u32; 5], chunk: &[u8]) {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1827,7 +2275,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
 
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
@@ -1847,19 +2295,41 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
             b = a;
             a = temp;
         }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        compress_block(&mut state, chunk);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in tail[..tail_len].chunks_exact(64) {
+        compress_block(&mut state, chunk);
     }
 
     let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
     out
 }
 
@@ -1907,7 +2377,7 @@ fn parse_der_positive_uint(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((stripped, rest))
 }
 
-fn parse_rsa_spki_der(spki: &[u8], min_modulus_bytes: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn parse_rsa_spki_der(spki: &[u8], min_modulus_bytes: usize) -> Result<(&[u8], &[u8]), String> {
     const RSA_ENCRYPTION_OID: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
     let (seq, rem) = read_der_tlv(spki, 0x30).ok_or("Invalid RSA SPKI SEQUENCE")?;
     if !rem.is_empty() {
@@ -1942,7 +2412,7 @@ fn parse_rsa_spki_der(spki: &[u8], min_modulus_bytes: usize) -> Result<(Vec<u8>,
     if e.is_empty() || e.len() > 8 || (e[e.len() - 1] & 1) == 0 || (e.len() == 1 && e[0] < 3) {
         return Err("Unsupported or invalid RSA exponent".into());
     }
-    Ok((n.to_vec(), e.to_vec()))
+    Ok((n, e))
 }
 
 fn be_bytes_to_limbs(be: &[u8], limb_count: usize) -> Vec<u32> {
@@ -1990,9 +2460,16 @@ fn inv_mod_2_32(a: u32) -> u32 {
     x
 }
 
-fn mont_mul(a: &[u32], b: &[u32], n: &[u32], n0_inv: u32) -> Vec<u32> {
+fn mont_mul_into(
+    a: &[u32],
+    b: &[u32],
+    n: &[u32],
+    n0_inv: u32,
+    t: &mut [u32],
+    out: &mut [u32],
+) {
     let m = n.len();
-    let mut t = vec![0u32; m + 2];
+    t[..m + 2].fill(0);
     for &ai_u32 in a.iter().take(m) {
         let ai = ai_u32 as u64;
         let mut carry: u64 = 0;
@@ -2032,8 +2509,7 @@ fn mont_mul(a: &[u32], b: &[u32], n: &[u32], n0_inv: u32) -> Vec<u32> {
             }
         }
     }
-    t.truncate(m);
-    t
+    out[..m].copy_from_slice(&t[..m]);
 }
 
 fn compute_r2_mod_n(n: &[u32]) -> Vec<u32> {
@@ -2075,21 +2551,40 @@ fn rsa_mod_pow(base_be: &[u8], exp_be: &[u8], mod_be: &[u8]) -> Result<Vec<u8>, 
     }
     let n0_inv = inv_mod_2_32(n[0]).wrapping_neg();
     let r2 = compute_r2_mod_n(&n);
-    let base_mont = mont_mul(&b, &r2, &n, n0_inv);
+    let mut scratch = vec![0u32; m + 2];
+    let mut base_mont = vec![0u32; m];
+    mont_mul_into(&b, &r2, &n, n0_inv, &mut scratch, &mut base_mont);
     let mut one = vec![0u32; m];
     one[0] = 1;
-    let mut acc_mont = mont_mul(&one, &r2, &n, n0_inv);
+    let mut acc_mont = vec![0u32; m];
+    mont_mul_into(&one, &r2, &n, n0_inv, &mut scratch, &mut acc_mont);
+    let mut tmp_mont = vec![0u32; m];
 
+    let mut started = false;
     for &eb in exp_be {
+        if !started && eb == 0 {
+            continue;
+        }
         for bit in (0..8).rev() {
-            acc_mont = mont_mul(&acc_mont, &acc_mont, &n, n0_inv);
-            if ((eb >> bit) & 1) == 1 {
-                acc_mont = mont_mul(&acc_mont, &base_mont, &n, n0_inv);
+            let bit_set = ((eb >> bit) & 1) == 1;
+            if !started {
+                if !bit_set {
+                    continue;
+                }
+                acc_mont.copy_from_slice(&base_mont);
+                started = true;
+                continue;
+            }
+            mont_mul_into(&acc_mont, &acc_mont, &n, n0_inv, &mut scratch, &mut tmp_mont);
+            std::mem::swap(&mut acc_mont, &mut tmp_mont);
+            if bit_set {
+                mont_mul_into(&acc_mont, &base_mont, &n, n0_inv, &mut scratch, &mut tmp_mont);
+                std::mem::swap(&mut acc_mont, &mut tmp_mont);
             }
         }
     }
-    let res = mont_mul(&acc_mont, &one, &n, n0_inv);
-    Ok(limbs_to_be_bytes(&res, k))
+    mont_mul_into(&acc_mont, &one, &n, n0_inv, &mut scratch, &mut tmp_mont);
+    Ok(limbs_to_be_bytes(&tmp_mont, k))
 }
 
 fn verify_rsa_pkcs1v15_digest(
@@ -2108,7 +2603,7 @@ fn verify_rsa_pkcs1v15_digest(
     if k < t_len + 11 {
         return Err("RSA modulus too small for PKCS#1 v1.5 padding".into());
     }
-    let em = rsa_mod_pow(signature, &e, &n)?;
+    let em = rsa_mod_pow(signature, e, n)?;
     let ps_len = k - t_len - 3;
     let mut expected = Vec::with_capacity(k);
     expected.push(0x00);
@@ -2137,7 +2632,8 @@ fn verify_rsa_pkcs1v15_sha1(spki_der: &[u8], digest: &[u8; 20], sig: &[u8]) -> R
     const SHA1_DIGEST_INFO_PREFIX: &[u8] = &[
         0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
     ];
-    verify_rsa_pkcs1v15_digest(spki_der, digest, SHA1_DIGEST_INFO_PREFIX, sig, 128)
+    // Enforce >= 2048-bit RSA modulus even when legacy CRX2 is explicitly opted in locally.
+    verify_rsa_pkcs1v15_digest(spki_der, digest, SHA1_DIGEST_INFO_PREFIX, sig, 256)
 }
 
 fn encode_crx_id_bytes(id_16: &[u8; 16]) -> String {
@@ -2156,7 +2652,8 @@ fn chromium_id_bytes_from_spki(spki: &[u8]) -> [u8; 16] {
     out
 }
 
-/// Cryptographically verified CRX2/CRX3 metadata bound to its 32-char extension ID.
+/// Cryptographically verified CRX3 (or explicitly opted-in local RSA-2048 CRX2) metadata
+/// bound to its 32-char extension ID.
 #[derive(Debug, Clone)]
 pub struct VerifiedCrxPackage {
     pub derived_id: String,
@@ -2164,12 +2661,23 @@ pub struct VerifiedCrxPackage {
     pub zip_offset: usize,
 }
 
-/// Performs full cryptographic verification of a CRX2 (RSA PKCS#1 v1.5 SHA-1) or CRX3
-/// (protobuf `CrxFileHeader` + `SignedData.crx_id` + `"CRX3 SignedData\0"` RSA PKCS#1 v1.5 SHA-256)
-/// package, strictly binding the derived SHA-256 public-key ID to `expected_ext_id` (if given).
+/// Performs full cryptographic verification of a CRX3 (`CrxFileHeader` + `SignedData.crx_id` +
+/// `"CRX3 SignedData\0"` RSA-2048+ PKCS#1 v1.5 SHA-256) package, strictly binding the derived
+/// SHA-256 public-key ID to `expected_ext_id` (if given). Legacy CRX2 (SHA-1) is rejected by
+/// default to prevent cryptographic downgrade attacks.
 pub fn verify_crx_package(
     raw: &[u8],
     expected_ext_id: Option<&str>,
+) -> Result<VerifiedCrxPackage, String> {
+    verify_crx_package_with_options(raw, expected_ext_id, false)
+}
+
+/// Performs CRX cryptographic verification with explicit opt-in control for legacy local CRX2
+/// (requiring >= 2048-bit RSA even when opted in; never enabled for Chrome Web Store downloads).
+pub fn verify_crx_package_with_options(
+    raw: &[u8],
+    expected_ext_id: Option<&str>,
+    allow_legacy_crx2: bool,
 ) -> Result<VerifiedCrxPackage, String> {
     if raw.len() < 16 || !raw.starts_with(b"Cr24") {
         return Err("Invalid CRX package header (expected Cr24 magic).".into());
@@ -2180,10 +2688,19 @@ pub fn verify_crx_package(
     let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
     match version {
         2 => {
+            if !allow_legacy_crx2 {
+                return Err(
+                    "Legacy CRX2 (SHA-1) packages are disabled; use a CRX3 (RSA-SHA256) package (or set SINGULARITY_ALLOW_LEGACY_LOCAL_CRX2=1 for local RSA-2048 CRX2 only)."
+                        .into(),
+                );
+            }
             let pk_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
             let sig_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-            if !(32..=4096).contains(&pk_len) || !(128..=512).contains(&sig_len) {
-                return Err("CRX2 header has invalid key or signature length.".into());
+            if !(32..=4096).contains(&pk_len) || !(256..=512).contains(&sig_len) {
+                return Err(
+                    "CRX2 header has invalid key or signature length (RSA >= 2048 bits required)."
+                        .into(),
+                );
             }
             let sig_start = 16usize
                 .checked_add(pk_len)
@@ -2438,9 +2955,6 @@ pub fn resolve_extension_runtime_url(
     if !ext_dir.is_dir() {
         return None;
     }
-    let manifest_raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
-    let manifest: serde_json::Value =
-        serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}')).ok()?;
 
     let info = parse_extension_dir(roaming_root, &ext_dir, dir_id, true, &[])?;
     let rel_raw = if open_options {
@@ -2463,11 +2977,14 @@ pub fn resolve_extension_runtime_url(
         .unwrap_or(rel_clean);
     resolve_safe_child_path(&ext_dir, rel_file)?;
 
-    let runtime_id = read_extension_meta(roaming_root, dir_id)
+    let runtime_id = info
         .runtime_id
         .filter(|id| is_chrome_store_id(id))
         .or_else(|| find_runtime_extension_id(roaming_root, &ext_dir, dir_id, &info.name))
         .or_else(|| {
+            let manifest_raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
+            let manifest: serde_json::Value =
+                serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}')).ok()?;
             manifest
                 .get("key")
                 .and_then(|v| v.as_str())
@@ -2505,7 +3022,7 @@ pub fn install_from_chrome_web_store(
     })?;
 
     let crx_url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{}%26uc",
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx3&x=id%3D{}%26uc",
         ext_id
     );
 
@@ -2533,6 +3050,7 @@ pub fn install_from_chrome_web_store(
 
     #[cfg(not(target_os = "windows"))]
     {
+        let max_crx_str = MAX_CRX_BYTES.to_string();
         let status = Command::new("curl")
             .args([
                 "-fsSL",
@@ -2540,13 +3058,19 @@ pub fn install_from_chrome_web_store(
                 "=https",
                 "--proto-redir",
                 "=https",
+                "--tlsv1.2",
+                "--max-redirs",
+                "5",
+                "--max-filesize",
+                &max_crx_str,
                 "--max-time",
                 "25",
                 "-A",
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                &crx_url,
                 "-o",
                 &tmp_crx.to_string_lossy(),
+                "--",
+                &crx_url,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2568,33 +3092,104 @@ pub fn install_from_chrome_web_store(
     let raw_bytes = raw_bytes?;
 
     if !raw_bytes.starts_with(b"Cr24") {
-        return Err("Chrome Web Store download is not a signed CRX2/CRX3 package.".into());
+        return Err("Chrome Web Store download is not a signed CRX3 package.".into());
     }
-    // Verify signature + ID binding BEFORE any extraction or disk writes.
-    verify_crx_package(&raw_bytes, Some(&ext_id))?;
+    // Verify CRX3 signature + ID binding ONCE BEFORE any extraction or disk writes (CRX2 forbidden).
+    let verified = verify_crx_package_with_options(&raw_bytes, Some(&ext_id), false)?;
 
-    install_bytes_under_id(roaming_root, &ext_id, &raw_bytes, pinned_ids)
+    install_bytes_under_id_with_verified(
+        roaming_root,
+        &ext_id,
+        &raw_bytes,
+        pinned_ids,
+        false,
+        Some(verified),
+    )
 }
 
+#[cfg(test)]
 fn install_bytes_under_id(
     roaming_root: &Path,
     ext_id: &str,
     raw_bytes: &[u8],
     pinned_ids: &[String],
 ) -> Result<ChromeExtensionInfo, String> {
+    install_bytes_under_id_with_verified(roaming_root, ext_id, raw_bytes, pinned_ids, false, None)
+}
+
+fn has_installed_extension_claiming_id(
+    roaming_root: &Path,
+    claimed_id: &str,
+    ignore_dir_id: Option<&str>,
+) -> bool {
+    if !is_chrome_store_id(claimed_id) {
+        return false;
+    }
+    if ignore_dir_id.map_or(true, |ig| !ig.eq_ignore_ascii_case(claimed_id))
+        && locate_extension_dir(roaming_root, claimed_id).is_some()
+    {
+        return true;
+    }
+    for root in [
+        enabled_extensions_dir(roaming_root),
+        disabled_extensions_dir(roaming_root),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(dir_id) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if ignore_dir_id.is_some_and(|ig| ig.eq_ignore_ascii_case(dir_id)) {
+                continue;
+            }
+            let meta = read_extension_meta(roaming_root, dir_id);
+            if meta
+                .runtime_id
+                .as_deref()
+                .is_some_and(|rt| rt.eq_ignore_ascii_case(claimed_id))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn install_bytes_under_id_with_verified(
+    roaming_root: &Path,
+    ext_id: &str,
+    raw_bytes: &[u8],
+    pinned_ids: &[String],
+    allow_legacy_crx2: bool,
+    pre_verified: Option<VerifiedCrxPackage>,
+) -> Result<ChromeExtensionInfo, String> {
     if !is_valid_extension_dir_id(ext_id) {
         return Err("Invalid extension identifier.".into());
     }
 
-    // Cryptographically verify ALL CRX2/CRX3 packages and strictly bind ID <-> public key
-    // BEFORE extraction or writing `"key"` into manifest.json.
+    // Cryptographically verify ALL CRX packages and strictly bind ID <-> public key
+    // BEFORE extraction or writing `"key"` into manifest.json (reusing caller verification
+    // when already validated for this exact `ext_id` to avoid hashing & RSA-verifying twice).
     let verified_key_b64 = if raw_bytes.starts_with(b"Cr24") {
-        let expected = if is_chrome_store_id(ext_id) {
-            Some(ext_id)
-        } else {
-            None
+        let verified = match pre_verified {
+            Some(v) if !is_chrome_store_id(ext_id) || v.derived_id.eq_ignore_ascii_case(ext_id) => {
+                v
+            }
+            _ => {
+                let expected = if is_chrome_store_id(ext_id) {
+                    Some(ext_id)
+                } else {
+                    None
+                };
+                verify_crx_package_with_options(raw_bytes, expected, allow_legacy_crx2)?
+            }
         };
-        let verified = verify_crx_package(raw_bytes, expected)?;
         Some(verified.public_key_b64)
     } else {
         None
@@ -2615,20 +3210,67 @@ fn install_bytes_under_id(
         return Err(err);
     }
 
-    // Preserve cryptographically verified CRX public key inside manifest.json so Chromium assigns
-    // the exact bound 32-character Chrome Store ID.
+    // Enforce cryptographic binding between the verified CRX public key and manifest.json["key"]
+    // so an unpacked extension can never impersonate another extension's chrome-extension:// origin.
     if let Some(key_b64) = verified_key_b64 {
         let mpath = stage_dir.join("manifest.json");
+        let raw_m = std::fs::read_to_string(&mpath).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed reading extracted manifest.json: {}", e)
+        })?;
+        let mut mval = serde_json::from_str::<serde_json::Value>(raw_m.trim_start_matches('\u{feff}'))
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                format!("Invalid extracted manifest.json: {}", e)
+            })?;
+        let Some(obj) = mval.as_object_mut() else {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("Invalid manifest.json: root must be a JSON object.".into());
+        };
+        let expected_key_id = chromium_id_from_public_key_b64(&key_b64).ok_or_else(|| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            "Failed deriving Chromium ID from verified CRX public key.".to_string()
+        })?;
+        if let Some(existing_key) = obj.get("key") {
+            let existing_id = existing_key
+                .as_str()
+                .and_then(chromium_id_from_public_key_b64);
+            if existing_id.as_deref() != Some(expected_key_id.as_str()) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(
+                    "Manifest 'key' does not match the cryptographically verified CRX signing key."
+                        .into(),
+                );
+            }
+        }
+        obj.insert("key".to_string(), serde_json::Value::String(key_b64));
+        let updated = serde_json::to_string_pretty(&mval).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed serializing verified manifest.json: {}", e)
+        })?;
+        std::fs::write(&mpath, updated).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed writing verified manifest.json: {}", e)
+        })?;
+    } else {
+        // Unsigned ZIP archive: prevent unauthenticated manifest.json["key"] from impersonating
+        // any already-installed extension's chrome-extension:// origin.
+        let mpath = stage_dir.join("manifest.json");
         if let Ok(raw_m) = std::fs::read_to_string(&mpath) {
-            if let Ok(mut mval) =
+            if let Ok(mval) =
                 serde_json::from_str::<serde_json::Value>(raw_m.trim_start_matches('\u{feff}'))
             {
-                if let Some(obj) = mval.as_object_mut() {
-                    if !obj.contains_key("key") {
-                        obj.insert("key".to_string(), serde_json::Value::String(key_b64));
-                        if let Ok(updated) = serde_json::to_string_pretty(&mval) {
-                            let _ = std::fs::write(&mpath, updated);
-                        }
+                if let Some(claimed_id) = mval
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .and_then(chromium_id_from_public_key_b64)
+                {
+                    if has_installed_extension_claiming_id(roaming_root, &claimed_id, Some(ext_id)) {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return Err(
+                            "Unsigned archive manifest 'key' collides with an existing installed extension."
+                                .into(),
+                        );
                     }
                 }
             }
@@ -2988,22 +3630,32 @@ pub fn install_from_local_path(
                 MAX_CRX_BYTES,
                 "Extension package is too large (> 32 MiB).",
             )?;
-            let id = if raw.starts_with(b"Cr24") {
+            let allow_local_crx2 =
+                std::env::var("SINGULARITY_ALLOW_LEGACY_LOCAL_CRX2").as_deref() == Ok("1");
+            let (id, pre_verified) = if raw.starts_with(b"Cr24") {
                 let expected = explicit_id.filter(|s| is_chrome_store_id(s));
-                let verified = verify_crx_package(&raw, expected)?;
-                match explicit_id {
+                let verified = verify_crx_package_with_options(&raw, expected, allow_local_crx2)?;
+                let target_id = match explicit_id {
                     Some(eid) => derive_safe_id(eid),
-                    None => verified.derived_id,
-                }
+                    None => verified.derived_id.clone(),
+                };
+                (target_id, Some(verified))
             } else {
                 let stem = src
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("local_ext");
-                derive_safe_id(explicit_id.unwrap_or(stem))
+                (derive_safe_id(explicit_id.unwrap_or(stem)), None)
             };
             save_extension_source_path(roaming_root, &id, &trimmed);
-            return install_bytes_under_id(roaming_root, &id, &raw, pinned_ids);
+            return install_bytes_under_id_with_verified(
+                roaming_root,
+                &id,
+                &raw,
+                pinned_ids,
+                allow_local_crx2,
+                pre_verified,
+            );
         }
     } else {
         src.clone()
@@ -3062,9 +3714,10 @@ pub fn install_from_local_path(
         .filter(|s| !s.trim().is_empty() && !s.starts_with("__MSG_"));
 
     let shared_parent = from_manifest_file && is_shared_user_or_root_dir(&manifest_dir);
+    // NEVER derive target directory ID from unauthenticated `manifest["key"]` (prevents local
+    // unpacked folders from overwriting an existing Chrome Web Store extension).
     let inferred_id = explicit_id
         .map(|s| s.to_string())
-        .or(manifest_key_id)
         .or_else(|| {
             // If path looks like .../Extensions/<32-char-id>/<version>, grab the parent ID
             if let Some(parent_name) = manifest_dir
@@ -3098,6 +3751,29 @@ pub fn install_from_local_path(
     let final_dir = enabled_root.join(&id);
     let same_target = final_dir.exists()
         && std::fs::canonicalize(&manifest_dir).ok() == std::fs::canonicalize(&final_dir).ok();
+    let existing_same_source = read_extension_meta(roaming_root, &id)
+        .source_path
+        .as_deref()
+        .and_then(|s| std::fs::canonicalize(s).ok())
+        .zip(std::fs::canonicalize(&src).ok())
+        .map(|(a, b)| a == b)
+        .unwrap_or(false);
+    if explicit_id.is_none() && !same_target && !existing_same_source {
+        if let Some(ref claimed_id) = manifest_key_id {
+            if has_installed_extension_claiming_id(roaming_root, claimed_id, None) {
+                return Err(
+                    "Refusing to install unauthenticated local extension whose manifest 'key' collides with an existing installed extension."
+                        .into(),
+                );
+            }
+        }
+        if final_dir.exists() || disabled_root.join(&id).exists() {
+            return Err(format!(
+                "Refusing to overwrite existing installed extension '{}' from a different unauthenticated local path.",
+                id
+            ));
+        }
+    }
     if !same_target {
         let _ = std::fs::remove_dir_all(&final_dir);
         let _ = std::fs::remove_dir_all(disabled_root.join(&id));
@@ -3380,11 +4056,37 @@ pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
             }
         }
     }
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found.sort_by_cached_key(|e| e.name.to_lowercase());
     found
 }
 
 fn wildcard_match_ext(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_p, mut star_t) = (None, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+            } else if let Some(sp) = star_p {
+                pi = sp + 1;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -3548,16 +4250,58 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
             "Cannot read manifest.json",
         )?
     } else if source.is_file() {
-        let bytes = read_file_bounded(source, MAX_CRX_BYTES, "Archive exceeds 32 MiB limit")
-            .map_err(|e| {
-                if e == "Archive exceeds 32 MiB limit" {
-                    e
-                } else {
-                    format!("Cannot read archive: {}", e)
+        let mut file =
+            std::fs::File::open(source).map_err(|e| format!("Cannot read archive: {}", e))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Cannot read archive: {}", e))?
+            .len();
+        if file_len > MAX_CRX_BYTES as u64 {
+            return Err("Archive exceeds 32 MiB limit".to_string());
+        }
+        // Inspect only the 16-byte CRX header to locate the embedded ZIP offset and stream
+        // directly from disk via `OffsetFileReader` instead of buffering up to 32 MiB in RAM.
+        let mut hdr = [0u8; 16];
+        let mut hdr_read = 0usize;
+        while hdr_read < hdr.len() {
+            let n = file
+                .read(&mut hdr[hdr_read..])
+                .map_err(|e| format!("Cannot read archive: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            hdr_read += n;
+        }
+        let mut zip_offset = 0u64;
+        if hdr_read >= 16 && &hdr[..4] == b"Cr24" {
+            let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let candidate = match version {
+                3 => {
+                    let header_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
+                    12u64.checked_add(header_len)
                 }
-            })?;
-        let zip_slice = extract_zip_slice_from_crx(&bytes).unwrap_or(&bytes);
-        let mut archive = zip::ZipArchive::new(Cursor::new(zip_slice))
+                2 => {
+                    let pk_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
+                    let sig_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as u64;
+                    16u64
+                        .checked_add(pk_len)
+                        .and_then(|v| v.checked_add(sig_len))
+                }
+                _ => None,
+            };
+            if let Some(off) = candidate {
+                if off < file_len && file.seek(SeekFrom::Start(off)).is_ok() {
+                    let mut magic = [0u8; 4];
+                    if file.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04" {
+                        zip_offset = off;
+                    }
+                }
+            }
+        }
+        let zip_len = file_len.saturating_sub(zip_offset);
+        let reader = OffsetFileReader::new(file, zip_offset, zip_len)
+            .map_err(|e| format!("Cannot read archive: {}", e))?;
+        let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| format!("Invalid extension archive (.crx/.zip/.xpi): {}", e))?;
         let mf = archive
             .by_name("manifest.json")
@@ -3617,6 +4361,65 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
     })
 }
 
+/// Validates a user-configured site access match pattern (e.g. `https://example.org/*`,
+/// `*://*.example.com/*`) and rejects dangerous schemes (`javascript:`, `data:`, `file:`)
+/// or control characters.
+pub fn is_valid_site_access_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lc.as_str(), "*" | "http" | "https") {
+        return false;
+    }
+    let auth = rest.split('/').next().unwrap_or("");
+    if auth.is_empty() || auth.contains('@') || auth.contains('\\') {
+        return false;
+    }
+    let host = auth.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    if host == "*" {
+        return true;
+    }
+    let bare = host.strip_prefix("*.").unwrap_or(host);
+    !bare.is_empty()
+        && !bare.contains('*')
+        && !bare.starts_with('.')
+        && !bare.ends_with('.')
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Evaluates whether an extension's persisted `ExtensionMeta` policy permits access to `url`
+/// in the given browsing mode (`is_incognito`), ready for CEF runtime hooks to enforce.
+pub fn extension_allows_url(meta: &ExtensionMeta, url: &str, is_incognito: bool) -> bool {
+    if is_incognito && !meta.allow_in_incognito {
+        return false;
+    }
+    let trimmed = url.trim();
+    if trimmed.to_ascii_lowercase().starts_with("file://") {
+        return meta.allow_file_urls;
+    }
+    if parse_web_origin(trimmed).is_none() {
+        return false;
+    }
+    match meta.site_access_mode {
+        SiteAccessMode::OnClick => false,
+        SiteAccessMode::OnSpecificSites => meta
+            .allowed_sites
+            .iter()
+            .any(|pat| origin_matches_mv3_pattern(pat, trimmed)),
+        SiteAccessMode::OnAllSites => true,
+    }
+}
+
 pub fn set_extension_site_access(
     roaming_root: &Path,
     dir_id: &str,
@@ -3626,16 +4429,28 @@ pub fn set_extension_site_access(
     if !is_valid_extension_dir_id(dir_id) {
         return Err("Invalid extension ID".to_string());
     }
+    let mut sanitized_sites = Vec::new();
+    for raw in allowed_sites.into_iter().take(128) {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !is_valid_site_access_pattern(s) {
+            return Err(format!("Invalid site access pattern '{}'", s));
+        }
+        sanitized_sites.push(s.to_string());
+    }
     let mut meta = read_extension_meta(roaming_root, dir_id);
     meta.site_access_mode = mode;
-    meta.allowed_sites = allowed_sites
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .take(128)
-        .collect();
+    meta.allowed_sites = sanitized_sites;
     write_extension_meta(roaming_root, dir_id, &meta);
     invalidate_extensions_cache();
+    if mode != SiteAccessMode::OnAllSites {
+        eprintln!(
+            "[singularity-extensions] Saved site_access_mode={:?} for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce per-extension site restrictions at runtime.",
+            mode, dir_id
+        );
+    }
     Ok(())
 }
 
@@ -3661,6 +4476,10 @@ pub fn set_extension_privacy_flags(
     }
     write_extension_meta(roaming_root, dir_id, &meta);
     invalidate_extensions_cache();
+    eprintln!(
+        "[singularity-extensions] Saved privacy flags for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce incognito/file-URL/user-script flags at runtime.",
+        dir_id
+    );
     Ok(())
 }
 
@@ -3745,20 +4564,27 @@ pub fn set_extension_action_badge(
 /// Parses an Omaha v3 XML update manifest (`<app appid="..."><updatecheck codebase="..." version="..." hash_sha256="..."/>`)
 /// in pure Rust with zero external XML dependencies.
 pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
-    fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-        let pat_dq = format!("{}=\"", attr);
-        if let Some(pos) = tag.find(&pat_dq) {
-            let rest = &tag[pos + pat_dq.len()..];
-            if let Some(end) = rest.find('"') {
-                return Some(rest[..end].to_string());
+    fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+        let mut offset = 0usize;
+        while let Some(rel) = tag[offset..].find(attr) {
+            let pos = offset + rel;
+            let boundary_ok = pos == 0 || tag.as_bytes()[pos - 1].is_ascii_whitespace();
+            let after_name = &tag[pos + attr.len()..];
+            if boundary_ok {
+                if let Some(rest) = after_name.strip_prefix("=\"") {
+                    if let Some(end) = rest.find('"') {
+                        return Some(&rest[..end]);
+                    }
+                    return None;
+                }
+                if let Some(rest) = after_name.strip_prefix("='") {
+                    if let Some(end) = rest.find('\'') {
+                        return Some(&rest[..end]);
+                    }
+                    return None;
+                }
             }
-        }
-        let pat_sq = format!("{}='", attr);
-        if let Some(pos) = tag.find(&pat_sq) {
-            let rest = &tag[pos + pat_sq.len()..];
-            if let Some(end) = rest.find('\'') {
-                return Some(rest[..end].to_string());
-            }
+            offset = pos + attr.len();
         }
         None
     }
@@ -3772,7 +4598,7 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
             None => break,
         };
         let app_tag = &rest[..app_tag_end];
-        let app_id = extract_attr(app_tag, "appid").unwrap_or_default();
+        let app_id = extract_attr(app_tag, "appid").unwrap_or("");
         let next_section_end = rest.find("</app>").unwrap_or(rest.len());
         if app_tag_end > next_section_end {
             rest = &rest[(app_tag_end + 1).min(rest.len())..];
@@ -3783,12 +4609,12 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
             let uc_rest = &app_body[uc_pos..];
             if let Some(uc_end) = uc_rest.find('>') {
                 let uc_tag = &uc_rest[..uc_end];
-                let status = extract_attr(uc_tag, "status").unwrap_or_else(|| "ok".to_string());
+                let status = extract_attr(uc_tag, "status").unwrap_or("ok");
                 if status == "ok" {
-                    if let (Some(version), Some(codebase)) =
+                    if let (Some(version), Some(codebase_raw)) =
                         (extract_attr(uc_tag, "version"), extract_attr(uc_tag, "codebase"))
                     {
-                        let codebase = codebase.trim().to_string();
+                        let codebase = codebase_raw.trim();
                         let sha256 = extract_attr(uc_tag, "hash_sha256")
                             .or_else(|| extract_attr(uc_tag, "fp"));
                         if !app_id.is_empty()
@@ -3796,10 +4622,10 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
                             && codebase.len() > "https://".len()
                         {
                             out.push(ExtensionUpdateAvailable {
-                                id: app_id,
-                                version,
-                                codebase_url: codebase,
-                                sha256,
+                                id: app_id.to_string(),
+                                version: version.to_string(),
+                                codebase_url: codebase.to_string(),
+                                sha256: sha256.map(str::to_string),
                             });
                         }
                     }
@@ -4031,14 +4857,61 @@ mod tests {
         remove_extension(&tmp, TEST_RSA_EXT_ID).unwrap();
         assert!(list_extensions(&tmp, &[]).is_empty());
 
-        // 2. Valid RSA-2048 signed CRX2 passes verification & tampered CRX2 is rejected
+        // 2. Legacy CRX2 (SHA-1) is REJECTED by default; only accepted with explicit opt-in & RSA-2048
         let crx2 = build_signed_crx2(&zip_buf);
-        let verified2 = verify_crx_package(&crx2, Some(TEST_RSA_EXT_ID)).expect("verify CRX2");
+        assert!(
+            verify_crx_package(&crx2, Some(TEST_RSA_EXT_ID)).is_err(),
+            "CRX2 must be rejected by default to prevent SHA-1 downgrade"
+        );
+        let verified2 = verify_crx_package_with_options(&crx2, Some(TEST_RSA_EXT_ID), true)
+            .expect("verify CRX2 with explicit opt-in");
         assert_eq!(verified2.derived_id, TEST_RSA_EXT_ID);
         let mut tampered_crx2 = crx2.clone();
         let li2 = tampered_crx2.len() - 1;
         tampered_crx2[li2] ^= 0x80;
-        assert!(verify_crx_package(&tampered_crx2, Some(TEST_RSA_EXT_ID)).is_err());
+        assert!(verify_crx_package_with_options(&tampered_crx2, Some(TEST_RSA_EXT_ID), true).is_err());
+
+        // 3. CRX3 signed by key A embedding a DIFFERENT manifest.json["key"] (victim origin spoofing) MUST be rejected!
+        let mut spoofed_zip = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut spoofed_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("manifest.json", opts).unwrap();
+            let victim_key_b64 = BASE64.encode(b"DIFFERENT_VICTIM_PUBLIC_KEY_MATERIAL_32B");
+            let manifest_json = format!(
+                r#"{{"manifest_version":3,"name":"Spoofed","version":"1.0.0","key":"{}"}}"#,
+                victim_key_b64
+            );
+            zw.write_all(manifest_json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let spoofed_crx3 = build_signed_crx3(&spoofed_zip);
+        let spoof_err = install_bytes_under_id(&tmp, TEST_RSA_EXT_ID, &spoofed_crx3, &[])
+            .expect_err("CRX3 with mismatched manifest.json['key'] must be rejected");
+        assert!(
+            spoof_err.contains("does not match"),
+            "unexpected spoof error: {spoof_err}"
+        );
+
+        // 4. Local unpacked folder with unauthenticated manifest['key'] matching installed extension MUST be rejected
+        let _ = install_bytes_under_id(&tmp, TEST_RSA_EXT_ID, &crx3, &[]).expect("reinstall verified CRX3");
+        let evil_local_dir = tmp.join("evil-local-impersonator");
+        std::fs::create_dir_all(&evil_local_dir).unwrap();
+        let real_key_b64 = BASE64.encode(&spki);
+        std::fs::write(
+            evil_local_dir.join("manifest.json"),
+            format!(
+                r#"{{"manifest_version":3,"name":"Impersonator","version":"9.9.9","key":"{}"}}"#,
+                real_key_b64
+            ),
+        )
+        .unwrap();
+        let local_err = install_from_local_path(&tmp, &evil_local_dir.to_string_lossy(), None, &[])
+            .expect_err("unauthenticated local folder with colliding manifest key must be rejected");
+        assert!(
+            local_err.contains("collides with an existing installed extension"),
+            "unexpected local collision error: {local_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4047,7 +4920,7 @@ mod tests {
     fn test_svg_sanitizer_public_suffixes_utf8_paths_i18n_and_numeric_versions() {
         // 1. Strict allowlist SVG sanitizer
         assert!(is_safe_svg_icon(
-            br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><path d="M0 0h24v24H0z" fill="url(#g)"/><use href="#g"/></svg>"##
+            br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><path d="M0 0h24v24H0z" fill="url(#g)" style="fill: url('#g')"/><use href="#g"/></svg>"##
         ));
         for bad_svg in [
             br#"<svg><script>alert(1)</script></svg>"#.as_slice(),
@@ -4059,8 +4932,16 @@ mod tests {
             br#"<svg><animate onbegin="alert(1)"/></svg>"#,
             br#"<svg><use href="javascript:alert(1)"/></svg>"#,
             br#"<svg><use href="&#106;avascript:alert(1)"/></svg>"#,
+            br#"<svg><use href="&#000000000000106;avascript:alert(1)"/></svg>"#,
+            br#"<svg><use href="&#x0000000000006a;avascript:alert(1)"/></svg>"#,
             br#"<svg><use xlink:href="data:image/svg+xml,<svg/>"/></svg>"#,
             br#"<svg><style>@import url(https://evil.test/x.css);</style></svg>"#,
+            br#"<svg><style>rect { fill: url("https://evil.test/x.svg#a"); }</style></svg>"#,
+            br#"<svg><style>rect { fill: url('https://evil.test/x.svg#a'); }</style></svg>"#,
+            br#"<svg><style>rect { fill: url(/*comment*/https://evil.test/x.svg); }</style></svg>"#,
+            br#"<svg><style>@\69 mport "https://evil.test/x.css";</style></svg>"#,
+            br#"<svg><rect style="fill: url('https://evil.test/x.svg#g')"/></svg>"#,
+            br#"<svg><rect fill="url('https://evil.test/x.svg#g')"/></svg>"#,
         ] {
             assert!(
                 !is_safe_svg_icon(bad_svg),
@@ -4224,6 +5105,108 @@ mod tests {
         let err = stage_extension_for_review(&bomb_zip_path)
             .expect_err("oversized manifest.json inside ZIP must be rejected");
         assert!(err.contains("1 MiB"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_web_accessible_resources_fail_closed_and_site_access_policy() {
+        // 1. Empty `matches` in MV3 MUST fail closed (never allow arbitrary web origins)
+        let empty_matches_policy = ExtensionSecurityPolicy {
+            extension_pages_csp: None,
+            sandbox_csp: None,
+            web_accessible_resources: vec![WebAccessibleResourceRule {
+                resources: vec!["assets/*".into()],
+                matches: vec![],
+                use_dynamic_url: false,
+            }],
+        };
+        assert!(!empty_matches_policy.is_web_accessible("assets/logo.png", "https://example.com"));
+
+        // 2. Strict scheme validation for `https://*/*` and DNS label boundary for `https://*.example.com/*`
+        let https_only = ExtensionSecurityPolicy {
+            extension_pages_csp: None,
+            sandbox_csp: None,
+            web_accessible_resources: vec![
+                WebAccessibleResourceRule {
+                    resources: vec!["pub/*".into()],
+                    matches: vec!["https://*/*".into()],
+                    use_dynamic_url: false,
+                },
+                WebAccessibleResourceRule {
+                    resources: vec!["scoped/*".into()],
+                    matches: vec!["https://*.example.com/*".into()],
+                    use_dynamic_url: false,
+                },
+            ],
+        };
+        assert!(https_only.is_web_accessible("pub/a.js", "https://any.example.org"));
+        assert!(!https_only.is_web_accessible("pub/a.js", "http://any.example.org"));
+        assert!(!https_only.is_web_accessible("pub/a.js", "javascript:alert(1)"));
+        assert!(!https_only.is_web_accessible("pub/a.js", "file:///etc/passwd"));
+
+        assert!(https_only.is_web_accessible("scoped/b.js", "https://example.com"));
+        assert!(https_only.is_web_accessible("scoped/b.js", "https://sub.example.com"));
+        assert!(https_only.is_web_accessible("scoped/b.js", "https://a.b.example.com:8443"));
+        assert!(!https_only.is_web_accessible("scoped/b.js", "https://a.example.com.attacker.test"));
+        assert!(!https_only.is_web_accessible("scoped/b.js", "https://evilexample.com"));
+        assert!(!https_only.is_web_accessible("scoped/b.js", "http://sub.example.com"));
+        assert!(!https_only.is_web_accessible("scoped/b.js", "https://attacker.test/a.example.com"));
+
+        // 3. Site access validation, URL policy evaluation, and honest runtime enforcement notice
+        assert!(is_valid_site_access_pattern("https://example.org/*"));
+        assert!(is_valid_site_access_pattern("*://*.example.com/*"));
+        assert!(!is_valid_site_access_pattern("javascript:alert(1)"));
+        assert!(!is_valid_site_access_pattern("file:///etc/passwd"));
+
+        let mut meta = ExtensionMeta::default();
+        meta.site_access_mode = SiteAccessMode::OnSpecificSites;
+        meta.allowed_sites = vec!["https://*.trusted.example/*".into()];
+        meta.allow_in_incognito = false;
+        meta.allow_file_urls = false;
+        assert!(extension_allows_url(&meta, "https://app.trusted.example/page", false));
+        assert!(!extension_allows_url(&meta, "https://app.trusted.example/page", true));
+        assert!(!extension_allows_url(&meta, "https://trusted.example.evil.test/", false));
+        assert!(!extension_allows_url(&meta, "file:///tmp/secret.html", false));
+
+        // 4. collect_installed_extension_host_domains respects SiteAccessMode::OnClick / OnSpecificSites
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity-ext-siteaccess-{}-{}",
+            std::process::id(),
+            random_hex_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("extensions").join("scoped_ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Scoped","version":"1.0.0","host_permissions":["https://*.manifest-only.example/*"]}"#,
+        )
+        .unwrap();
+
+        let info = parse_extension_dir(&tmp, &ext_dir, "scoped_ext", true, &[]).unwrap();
+        assert!(!info.permissions_enforced_by_runtime);
+        assert!(!info.runtime_enforcement_notice.is_empty());
+
+        set_extension_site_access(&tmp, "scoped_ext", SiteAccessMode::OnClick, vec![]).unwrap();
+        assert!(collect_installed_extension_host_domains(&tmp).is_empty());
+
+        set_extension_site_access(
+            &tmp,
+            "scoped_ext",
+            SiteAccessMode::OnSpecificSites,
+            vec!["https://allowed.example/*".into()],
+        )
+        .unwrap();
+        let domains = collect_installed_extension_host_domains(&tmp);
+        assert_eq!(domains, vec!["allowed.example".to_string()]);
+        assert!(set_extension_site_access(
+            &tmp,
+            "scoped_ext",
+            SiteAccessMode::OnSpecificSites,
+            vec!["javascript:alert(1)".into()],
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

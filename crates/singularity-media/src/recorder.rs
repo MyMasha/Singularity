@@ -19,6 +19,10 @@ pub const MAX_RECORDING_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum buffered cluster size in RAM during EBML disk streaming before flushing to disk.
 const DISK_EBML_CLUSTER_FLUSH_BYTES: usize = 64 * 1024;
 
+/// Maximum number of MP4 sample index records held in RAM during disk-streaming MP4 recording
+/// (~6 MiB cap at 24 bytes/record) to guarantee bounded memory usage.
+const MAX_MP4_DISK_SAMPLES: usize = 250_000;
+
 /// Default frame timestamp increment (ms) when packets are ingested without explicit PTS/DTS.
 const DEFAULT_FRAME_STEP_MS: u64 = 33;
 
@@ -179,6 +183,7 @@ pub struct DirectStreamRecorder {
     audio_channels: u16,
     audio_bits_per_sample: u16,
     audio_only: bool,
+    explicit_audio_only: bool,
     tab_id: Option<u64>,
     drm_protected_tab: bool,
     disk_sink: Option<DiskStreamSink>,
@@ -212,6 +217,7 @@ impl DirectStreamRecorder {
             audio_channels: 2,
             audio_bits_per_sample: 16,
             audio_only: false,
+            explicit_audio_only: false,
             tab_id: None,
             drm_protected_tab: false,
             disk_sink: None,
@@ -223,12 +229,22 @@ impl DirectStreamRecorder {
         self.tab_id = tab_id;
         self.drm_protected_tab = is_drm_protected;
         if is_drm_protected && self.is_recording {
-            // Immediately halt capture if DRM becomes active mid-session
+            // Immediately halt capture if DRM becomes active mid-session and delete any partial file
             self.is_recording = false;
-            self.disk_sink = None;
+            if let Some(sink) = self.disk_sink.take() {
+                let path = sink.path;
+                if let Ok(file) = sink.writer.into_inner() {
+                    let _ = file.set_len(0);
+                    drop(file);
+                }
+                let _ = std::fs::remove_file(&path);
+            }
             self.captured_packets.clear();
             self.total_bytes_captured = 0;
             self.total_payload_bytes_u64 = 0;
+            self.packet_count = 0;
+            self.first_pts_ms = None;
+            self.last_pts_ms = 0;
         }
     }
 
@@ -249,6 +265,7 @@ impl DirectStreamRecorder {
     /// Configures dynamic video dimensions and audio-only mode for subsequent muxing.
     pub fn configure_stream_geometry(&mut self, width: u32, height: u32, audio_only: bool) {
         self.audio_only = audio_only;
+        self.explicit_audio_only = audio_only;
         if !audio_only {
             self.video_width = width.clamp(16, 15360);
             self.video_height = height.clamp(16, 8640);
@@ -283,7 +300,11 @@ impl DirectStreamRecorder {
         self.disk_sink = None;
         self.is_recording = true;
         self.target_format = Some(format);
-        self.audio_only = self.audio_only || format.is_audio_only();
+        self.audio_only = self.explicit_audio_only || format.is_audio_only();
+        if !self.audio_only && (self.video_width == 0 || self.video_height == 0) {
+            self.video_width = 1920;
+            self.video_height = 1080;
+        }
         self.captured_packets.clear();
         self.total_bytes_captured = 0;
         self.total_payload_bytes_u64 = 0;
@@ -306,7 +327,9 @@ impl DirectStreamRecorder {
     /// Starts a disk-streaming recording session writing packets incrementally via `BufWriter<File>`,
     /// lifting the 256 MiB RAM cap for arbitrarily long recordings.
     ///
-    /// Refuses to open or create the output file if the bound tab is DRM-protected.
+    /// Refuses to open or create the output file if the bound tab is DRM-protected, if the path
+    /// contains parent directory traversal (`..`), mismatches the container extension, traverses
+    /// a symlinked parent, or points to an existing file or symlink.
     pub fn start_file_recording<P: AsRef<Path>>(
         &mut self,
         path: P,
@@ -323,6 +346,39 @@ impl DirectStreamRecorder {
                 "Output file path cannot be empty".into(),
             ));
         }
+        if path_buf
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(RecorderError::InvalidParameters(
+                "Output file path must not contain parent directory traversal ('..')".into(),
+            ));
+        }
+        let expected_ext = container.file_extension();
+        let has_valid_ext = path_buf
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        if !has_valid_ext {
+            return Err(RecorderError::InvalidParameters(format!(
+                "Output file extension must match container format '.{}'",
+                expected_ext
+            )));
+        }
+        if let Some(parent) = path_buf.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(RecorderError::InvalidParameters(
+                        "Refused symlinked or non-directory output parent path".into(),
+                    ));
+                }
+            }
+        }
+        if std::fs::symlink_metadata(&path_buf).is_ok() {
+            return Err(RecorderError::InvalidParameters(
+                "Refused to overwrite existing file or symlink at recording destination".into(),
+            ));
+        }
 
         let effective_audio_only = audio_only || container.is_audio_only();
         let eff_w = if effective_audio_only {
@@ -336,9 +392,12 @@ impl DirectStreamRecorder {
             height.clamp(16, 8640)
         };
 
-        let file = File::create(&path_buf)
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path_buf)
             .map_err(|e| RecorderError::IoError(format!("Failed to create output file: {}", e)))?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
 
         let state = match container {
             StreamContainerFormat::MatroskaMkvLossless
@@ -395,7 +454,7 @@ impl DirectStreamRecorder {
                 DiskFormatState::Mp4 {
                     mdat_slot_offset,
                     mdat_payload_offset: mdat_slot_offset + 16,
-                    samples: Vec::new(),
+                    samples: Vec::with_capacity(1024),
                 }
             }
             StreamContainerFormat::WavPcmAudioOnly => {
@@ -413,6 +472,7 @@ impl DirectStreamRecorder {
         self.video_width = eff_w;
         self.video_height = eff_h;
         self.audio_only = effective_audio_only;
+        self.explicit_audio_only = false;
         self.target_format = Some(container);
         self.captured_packets.clear();
         self.total_bytes_captured = 0;
@@ -487,25 +547,27 @@ impl DirectStreamRecorder {
                         }
                     }
 
-                    let rel_i16 = pts_ms.saturating_sub(*cluster_base_ts_ms).min(i16::MAX as u64) as i16;
-                    let mut simple_block = Vec::with_capacity(4 + packet_bytes.len());
-                    simple_block.push(0x81); // Track Number 1 as VINT
-                    simple_block.extend_from_slice(&rel_i16.to_be_bytes());
-                    simple_block.push(if is_keyframe { 0x80 } else { 0x00 });
-                    simple_block.extend_from_slice(packet_bytes);
-                    push_ebml_element(current_cluster_body, &[0xA3], &simple_block);
+                    let rel_i16 =
+                        pts_ms.saturating_sub(*cluster_base_ts_ms).min(i16::MAX as u64) as i16;
+                    push_ebml_simple_block(current_cluster_body, rel_i16, is_keyframe, packet_bytes);
                     Ok(())
                 }
                 DiskFormatState::Mp4 { samples, .. } => {
-                    let res = sink.writer.write_all(packet_bytes);
-                    if res.is_ok() {
-                        samples.push(Mp4DiskSampleRecord {
-                            size: packet_bytes.len().min(u32::MAX as usize) as u32,
-                            pts_ms,
-                            dts_ms,
-                        });
+                    if samples.len() >= MAX_MP4_DISK_SAMPLES {
+                        Err(std::io::Error::other(
+                            "MP4 disk sample index cap reached",
+                        ))
+                    } else {
+                        let res = sink.writer.write_all(packet_bytes);
+                        if res.is_ok() {
+                            samples.push(Mp4DiskSampleRecord {
+                                size: packet_bytes.len().min(u32::MAX as usize) as u32,
+                                pts_ms,
+                                dts_ms,
+                            });
+                        }
+                        res
                     }
-                    res
                 }
                 DiskFormatState::Wav => sink.writer.write_all(packet_bytes),
             };
@@ -799,40 +861,48 @@ fn io_err(err: std::io::Error) -> RecorderError {
 // EBML / Matroska / WebM Binary Muxer (RFC 8794 / Matroska v4)
 // ============================================================================
 
-fn push_ebml_vint_size(out: &mut Vec<u8>, size: u64) {
+fn encode_ebml_vint_size_stack(size: u64) -> ([u8; 8], usize) {
+    let mut buf = [0u8; 8];
     if size < 0x7F {
-        out.push(0x80 | (size as u8));
+        buf[0] = 0x80 | (size as u8);
+        (buf, 1)
     } else if size < 0x3FFF {
-        let v = 0x4000u16 | (size as u16);
-        out.extend_from_slice(&v.to_be_bytes());
+        let v = (0x4000u16 | (size as u16)).to_be_bytes();
+        buf[0..2].copy_from_slice(&v);
+        (buf, 2)
     } else if size < 0x1F_FFFF {
-        let v = 0x20_0000u32 | (size as u32);
-        let b = v.to_be_bytes();
-        out.extend_from_slice(&b[1..4]);
+        let b = (0x20_0000u32 | (size as u32)).to_be_bytes();
+        buf[0..3].copy_from_slice(&b[1..4]);
+        (buf, 3)
     } else if size < 0x0FFF_FFFF {
-        let v = 0x1000_0000u32 | (size as u32);
-        out.extend_from_slice(&v.to_be_bytes());
+        let v = (0x1000_0000u32 | (size as u32)).to_be_bytes();
+        buf[0..4].copy_from_slice(&v);
+        (buf, 4)
     } else {
-        let v = 0x0100_0000_0000_0000u64 | size;
-        out.extend_from_slice(&v.to_be_bytes());
+        let v = (0x0100_0000_0000_0000u64 | size).to_be_bytes();
+        buf.copy_from_slice(&v);
+        (buf, 8)
     }
+}
+
+fn push_ebml_vint_size(out: &mut Vec<u8>, size: u64) {
+    let (buf, len) = encode_ebml_vint_size_stack(size);
+    out.extend_from_slice(&buf[..len]);
 }
 
 fn write_ebml_element_to<W: Write>(writer: &mut W, id: &[u8], payload: &[u8]) -> std::io::Result<()> {
-    let mut header = Vec::with_capacity(id.len() + 8);
-    header.extend_from_slice(id);
-    push_ebml_vint_size(&mut header, payload.len() as u64);
-    writer.write_all(&header)?;
-    writer.write_all(payload)
-}
-
-fn encode_ebml_uint_bytes(value: u64) -> Vec<u8> {
-    if value == 0 {
-        return vec![0];
+    let (vint, vint_len) = encode_ebml_vint_size_stack(payload.len() as u64);
+    let mut header = [0u8; 16];
+    let id_len = id.len();
+    if id_len + vint_len <= header.len() {
+        header[..id_len].copy_from_slice(id);
+        header[id_len..id_len + vint_len].copy_from_slice(&vint[..vint_len]);
+        writer.write_all(&header[..id_len + vint_len])?;
+    } else {
+        writer.write_all(id)?;
+        writer.write_all(&vint[..vint_len])?;
     }
-    let be = value.to_be_bytes();
-    let first_non_zero = be.iter().position(|&b| b != 0).unwrap_or(7);
-    be[first_non_zero..].to_vec()
+    writer.write_all(payload)
 }
 
 fn push_ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
@@ -841,9 +911,25 @@ fn push_ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+fn push_ebml_simple_block(out: &mut Vec<u8>, rel_i16: i16, is_keyframe: bool, packet_bytes: &[u8]) {
+    let payload_len = 4usize.saturating_add(packet_bytes.len());
+    out.reserve(1 + 8 + payload_len);
+    out.push(0xA3); // SimpleBlock ID
+    push_ebml_vint_size(out, payload_len as u64);
+    out.push(0x81); // Track Number 1 as VINT
+    out.extend_from_slice(&rel_i16.to_be_bytes());
+    out.push(if is_keyframe { 0x80 } else { 0x00 });
+    out.extend_from_slice(packet_bytes);
+}
+
 fn push_ebml_uint(out: &mut Vec<u8>, id: &[u8], value: u64) {
-    let bytes = encode_ebml_uint_bytes(value);
-    push_ebml_element(out, id, &bytes);
+    if value == 0 {
+        push_ebml_element(out, id, &[0u8]);
+        return;
+    }
+    let be = value.to_be_bytes();
+    let first_non_zero = be.iter().position(|&b| b != 0).unwrap_or(7);
+    push_ebml_element(out, id, &be[first_non_zero..]);
 }
 
 fn build_ebml_header_element(doc_type: &[u8]) -> Vec<u8> {
@@ -926,17 +1012,25 @@ fn mux_ebml_matroska_container(
         channels,
     );
 
-    // Cluster(s) (ID 0x1F43B675) containing Timestamp (0xE7) + SimpleBlock (0xA3) frames
-    let mut clusters_buf = Vec::new();
+    // Segment body = Info + Tracks + Cluster(s) (ID 0x1F43B675) written directly without double-copying
+    let total_payload: usize = packets.iter().map(|p| p.data.len()).sum();
+    let estimated_clusters = total_payload
+        .saturating_add(packets.len().saturating_mul(16))
+        .saturating_add(64);
+    let mut segment_body = Vec::with_capacity(info_and_tracks.len().saturating_add(estimated_clusters));
+    segment_body.extend_from_slice(&info_and_tracks);
+
     let mut cluster_base_ts_ms: u64 = packets.first().map(|p| p.meta.pts_ms).unwrap_or(0);
-    let mut current_cluster_body = Vec::new();
+    let mut current_cluster_body = Vec::with_capacity(estimated_clusters.min(256 * 1024));
     push_ebml_uint(&mut current_cluster_body, &[0xE7], cluster_base_ts_ms);
 
     for pkt in packets {
         let abs_ts_ms = pkt.meta.pts_ms;
-        if abs_ts_ms < cluster_base_ts_ms || abs_ts_ms.saturating_sub(cluster_base_ts_ms) > i16::MAX as u64 {
+        if abs_ts_ms < cluster_base_ts_ms
+            || abs_ts_ms.saturating_sub(cluster_base_ts_ms) > i16::MAX as u64
+        {
             push_ebml_element(
-                &mut clusters_buf,
+                &mut segment_body,
                 &[0x1F, 0x43, 0xB6, 0x75],
                 &current_cluster_body,
             );
@@ -945,22 +1039,18 @@ fn mux_ebml_matroska_container(
             push_ebml_uint(&mut current_cluster_body, &[0xE7], cluster_base_ts_ms);
         }
         let rel_i16 = (abs_ts_ms - cluster_base_ts_ms) as i16;
-        let mut simple_block = Vec::with_capacity(4 + pkt.data.len());
-        simple_block.push(0x81); // Track Number 1 as VINT
-        simple_block.extend_from_slice(&rel_i16.to_be_bytes());
-        simple_block.push(if pkt.meta.is_keyframe { 0x80 } else { 0x00 });
-        simple_block.extend_from_slice(&pkt.data);
-        push_ebml_element(&mut current_cluster_body, &[0xA3], &simple_block);
+        push_ebml_simple_block(
+            &mut current_cluster_body,
+            rel_i16,
+            pkt.meta.is_keyframe,
+            &pkt.data,
+        );
     }
     push_ebml_element(
-        &mut clusters_buf,
+        &mut segment_body,
         &[0x1F, 0x43, 0xB6, 0x75],
         &current_cluster_body,
     );
-
-    let mut segment_body = Vec::with_capacity(info_and_tracks.len() + clusters_buf.len() + 16);
-    segment_body.extend_from_slice(&info_and_tracks);
-    segment_body.extend_from_slice(&clusters_buf);
 
     let mut out = Vec::with_capacity(ebml_header.len() + segment_body.len() + 16);
     out.extend_from_slice(&ebml_header);
@@ -1028,12 +1118,24 @@ fn mux_wav_pcm_container(
 // ============================================================================
 
 fn build_mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let total_size = (8usize + payload.len()) as u32;
-    let mut b = Vec::with_capacity(total_size as usize);
-    b.extend_from_slice(&total_size.to_be_bytes());
-    b.extend_from_slice(box_type);
-    b.extend_from_slice(payload);
-    b
+    let total_size_u64 = 8u64.saturating_add(payload.len() as u64);
+    if total_size_u64 <= u32::MAX as u64 {
+        let total_size = total_size_u64 as u32;
+        let mut b = Vec::with_capacity(total_size as usize);
+        b.extend_from_slice(&total_size.to_be_bytes());
+        b.extend_from_slice(box_type);
+        b.extend_from_slice(payload);
+        b
+    } else {
+        // ISO/IEC 14496-12 Section 4.2: 64-bit largesize box (`size == 1`, followed by 8-byte largesize)
+        let large_size = 16u64.saturating_add(payload.len() as u64);
+        let mut b = Vec::with_capacity(16usize.saturating_add(payload.len()));
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(box_type);
+        b.extend_from_slice(&large_size.to_be_bytes());
+        b.extend_from_slice(payload);
+        b
+    }
 }
 
 fn build_mp4_full_box(box_type: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
@@ -1295,7 +1397,13 @@ fn build_mp4_moov_box(
         build_mp4_full_box(b"co64", 0, 0, &co64_body)
     };
 
-    let mut stbl_payload = Vec::new();
+    let stbl_cap = stsd.len()
+        + stts.len()
+        + ctts.as_ref().map_or(0, |b| b.len())
+        + stsc.len()
+        + stsz.len()
+        + chunk_offset_box.len();
+    let mut stbl_payload = Vec::with_capacity(stbl_cap);
     stbl_payload.extend_from_slice(&stsd);
     stbl_payload.extend_from_slice(&stts);
     if let Some(ctts_box) = ctts {
@@ -1306,24 +1414,24 @@ fn build_mp4_moov_box(
     stbl_payload.extend_from_slice(&chunk_offset_box);
     let stbl = build_mp4_box(b"stbl", &stbl_payload);
 
-    let mut minf_payload = Vec::new();
+    let mut minf_payload = Vec::with_capacity(media_hdr.len() + dinf.len() + stbl.len());
     minf_payload.extend_from_slice(&media_hdr);
     minf_payload.extend_from_slice(&dinf);
     minf_payload.extend_from_slice(&stbl);
     let minf = build_mp4_box(b"minf", &minf_payload);
 
-    let mut mdia_payload = Vec::new();
+    let mut mdia_payload = Vec::with_capacity(mdhd.len() + hdlr.len() + minf.len());
     mdia_payload.extend_from_slice(&mdhd);
     mdia_payload.extend_from_slice(&hdlr);
     mdia_payload.extend_from_slice(&minf);
     let mdia = build_mp4_box(b"mdia", &mdia_payload);
 
-    let mut trak_payload = Vec::new();
+    let mut trak_payload = Vec::with_capacity(tkhd.len() + mdia.len());
     trak_payload.extend_from_slice(&tkhd);
     trak_payload.extend_from_slice(&mdia);
     let trak = build_mp4_box(b"trak", &trak_payload);
 
-    let mut moov_payload = Vec::new();
+    let mut moov_payload = Vec::with_capacity(mvhd.len() + trak.len());
     moov_payload.extend_from_slice(&mvhd);
     moov_payload.extend_from_slice(&trak);
     build_mp4_box(b"moov", &moov_payload)
@@ -1339,19 +1447,20 @@ fn mux_iso_bmff_mp4_container(
 ) -> Vec<u8> {
     let ftyp = build_mp4_ftyp_box();
 
-    let total_payload: usize = packets.iter().map(|p| p.data.len()).sum();
-    let mut mdat_payload = Vec::with_capacity(total_payload);
+    let mut total_payload: usize = 0;
     let mut records = Vec::with_capacity(packets.len());
     for pkt in packets {
-        mdat_payload.extend_from_slice(&pkt.data);
+        total_payload = total_payload.saturating_add(pkt.data.len());
         records.push(Mp4DiskSampleRecord {
             size: pkt.data.len().min(u32::MAX as usize) as u32,
             pts_ms: pkt.meta.pts_ms,
             dts_ms: pkt.meta.dts_ms,
         });
     }
-    let mdat_data_offset = (ftyp.len() + 8) as u64;
-    let mdat = build_mp4_box(b"mdat", &mdat_payload);
+    let total_payload_u64 = total_payload as u64;
+    let use_64bit_mdat = 8u64.saturating_add(total_payload_u64) > u32::MAX as u64;
+    let mdat_header_len: u64 = if use_64bit_mdat { 16 } else { 8 };
+    let mdat_data_offset = (ftyp.len() as u64).saturating_add(mdat_header_len);
 
     let moov = build_mp4_moov_box(
         &records,
@@ -1363,9 +1472,26 @@ fn mux_iso_bmff_mp4_container(
         channels,
     );
 
-    let mut out = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
+    let mut out = Vec::with_capacity(
+        ftyp.len()
+            .saturating_add(mdat_header_len as usize)
+            .saturating_add(total_payload)
+            .saturating_add(moov.len()),
+    );
     out.extend_from_slice(&ftyp);
-    out.extend_from_slice(&mdat);
+    if use_64bit_mdat {
+        let large_size = 16u64.saturating_add(total_payload_u64);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&large_size.to_be_bytes());
+    } else {
+        let box_size = (8u64 + total_payload_u64) as u32;
+        out.extend_from_slice(&box_size.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+    }
+    for pkt in packets {
+        out.extend_from_slice(&pkt.data);
+    }
     out.extend_from_slice(&moov);
     out
 }
@@ -1571,5 +1697,95 @@ mod tests {
         ));
         assert!(!blocked_path.exists());
         assert!(!rec.is_recording());
+    }
+
+    #[test]
+    fn test_start_file_recording_rejects_traversal_bad_ext_and_overwrite() {
+        let mut rec = DirectStreamRecorder::new();
+
+        // Parent dir traversal rejected
+        let traversal = std::env::temp_dir().join("..").join("escape.mkv");
+        assert!(matches!(
+            rec.start_file_recording(
+                &traversal,
+                StreamContainerFormat::MatroskaMkvLossless,
+                1920,
+                1080,
+                false,
+            ),
+            Err(RecorderError::InvalidParameters(_))
+        ));
+
+        // Mismatched extension rejected
+        let wrong_ext = temp_test_file("mismatch.exe");
+        let _ = std::fs::remove_file(&wrong_ext);
+        assert!(matches!(
+            rec.start_file_recording(
+                &wrong_ext,
+                StreamContainerFormat::MatroskaMkvLossless,
+                1920,
+                1080,
+                false,
+            ),
+            Err(RecorderError::InvalidParameters(_))
+        ));
+        assert!(!wrong_ext.exists());
+
+        // Existing destination must not be overwritten
+        let existing = temp_test_file("no_overwrite.mkv");
+        std::fs::write(&existing, b"EXISTING_DATA").unwrap();
+        assert!(matches!(
+            rec.start_file_recording(
+                &existing,
+                StreamContainerFormat::MatroskaMkvLossless,
+                1920,
+                1080,
+                false,
+            ),
+            Err(RecorderError::InvalidParameters(_))
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_DATA");
+        let _ = std::fs::remove_file(&existing);
+    }
+
+    #[test]
+    fn test_audio_only_not_sticky_and_mid_session_drm_deletes_partial_file() {
+        // 1. audio_only from an audio-only session must NOT stick to a subsequent video session
+        let mut rec = DirectStreamRecorder::new();
+        rec.start_recording(StreamContainerFormat::WavPcmAudioOnly);
+        assert!(rec.is_audio_only());
+        let _ = rec.stop_and_finalize();
+
+        rec.start_recording(StreamContainerFormat::MatroskaMkvLossless);
+        assert!(!rec.is_audio_only());
+        assert_eq!(rec.video_dimensions(), (1920, 1080));
+        let _ = rec.stop_and_finalize();
+
+        // Explicit audio-only geometry is still honored
+        rec.configure_stream_geometry(0, 0, true);
+        rec.start_recording(StreamContainerFormat::MatroskaMkvLossless);
+        assert!(rec.is_audio_only());
+        let _ = rec.stop_and_finalize();
+
+        // 2. Mid-session DRM activation deletes the partial file on disk
+        let partial_path = temp_test_file("drm_partial_deleted.mkv");
+        let _ = std::fs::remove_file(&partial_path);
+        let mut disk_rec = DirectStreamRecorder::new();
+        disk_rec
+            .start_file_recording(
+                &partial_path,
+                StreamContainerFormat::MatroskaMkvLossless,
+                1280,
+                720,
+                false,
+            )
+            .expect("start disk recording");
+        assert!(disk_rec.ingest_stream_segment(b"SENSITIVE_DRM_FRAME"));
+        assert!(partial_path.exists());
+
+        disk_rec.set_tab_context(Some(99), true);
+        assert!(!disk_rec.is_recording());
+        assert!(!disk_rec.is_file_streaming());
+        assert!(!partial_path.exists());
     }
 }

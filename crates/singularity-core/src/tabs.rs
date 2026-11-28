@@ -1,7 +1,9 @@
 //! Aggressive Tab Suspension & Freezing Engine in Rust with Sub-Millisecond State Restoration,
 //! Fine-Grained Tab Protection Bitflags, Per-Domain Sleep Policies, and Recursive Split Layout Tree.
 
-use crate::blocker::{extract_etld_plus_one, normalize_host};
+use crate::blocker::{
+    host_is_or_subdomain, normalize_host_cow, registrable_suffix, to_ascii_lowercase_cow,
+};
 use serde::{Deserialize, Serialize};
 use singularity_chromium_ffi::{CBrowserViewHandle, ChromiumEngineBridge};
 use std::collections::HashMap;
@@ -158,33 +160,44 @@ impl TabSleepDomainPolicy {
     }
 
     pub fn should_never_sleep(&self, host: &str) -> bool {
-        let norm_host = normalize_host(host);
+        if self.never_sleep_rules.is_empty() {
+            return false;
+        }
+        let norm_host = normalize_host_cow(host);
         if norm_host.is_empty() {
             return false;
         }
-        let host_etld = extract_etld_plus_one(&norm_host);
+        let host_etld = registrable_suffix(&norm_host);
         self.never_sleep_rules
             .iter()
-            .any(|rule| domain_rule_matches(&norm_host, &host_etld, rule))
+            .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
     }
 
     pub fn should_fast_sleep(&self, host: &str) -> bool {
-        if self.should_never_sleep(host) {
+        if self.fast_sleep_rules.is_empty() {
             return false;
         }
-        let norm_host = normalize_host(host);
+        let norm_host = normalize_host_cow(host);
         if norm_host.is_empty() {
             return false;
         }
-        let host_etld = extract_etld_plus_one(&norm_host);
+        let host_etld = registrable_suffix(&norm_host);
+        if !self.never_sleep_rules.is_empty()
+            && self
+                .never_sleep_rules
+                .iter()
+                .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
+        {
+            return false;
+        }
         self.fast_sleep_rules
             .iter()
-            .any(|rule| domain_rule_matches(&norm_host, &host_etld, rule))
+            .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
     }
 }
 
 fn domain_rule_matches(norm_host: &str, host_etld: &str, raw_rule: &str) -> bool {
-    let rule = raw_rule.trim().trim_end_matches('.').to_ascii_lowercase();
+    let rule = to_ascii_lowercase_cow(raw_rule.trim().trim_end_matches('.'));
     if rule.is_empty() {
         return false;
     }
@@ -192,21 +205,47 @@ fn domain_rule_matches(norm_host: &str, host_etld: &str, raw_rule: &str) -> bool
         return true;
     }
     if let Some(base) = rule.strip_prefix("*.") {
-        return norm_host == base || norm_host.ends_with(&format!(".{}", base));
+        return host_is_or_subdomain(norm_host, base);
     }
     if rule.contains('*') || rule.contains('?') {
         return wildcard_match(&rule, norm_host);
     }
-    let clean_rule = normalize_host(&rule);
+    let clean_rule = normalize_host_cow(&rule);
     if clean_rule.is_empty() {
         return false;
     }
-    norm_host == clean_rule
-        || norm_host.ends_with(&format!(".{}", clean_rule))
-        || host_etld == clean_rule
+    host_is_or_subdomain(norm_host, &clean_rule) || host_etld == clean_rule.as_ref()
 }
 
 pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_idx, mut match_idx) = (None, 0usize);
+
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_idx = Some(pi);
+                match_idx = ti;
+                pi += 1;
+            } else if let Some(si) = star_idx {
+                pi = si + 1;
+                match_idx += 1;
+                ti = match_idx;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -370,7 +409,7 @@ impl SplitLayoutTree {
 
     /// Returns all tab IDs hosted as leaves in left-to-right / top-to-bottom traversal order.
     pub fn leaf_tab_ids(&self) -> Vec<u64> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(4);
         self.collect_leaves(&mut out);
         out
     }
@@ -395,7 +434,7 @@ impl SplitLayoutTree {
         h: f32,
         gutter_px: f32,
     ) -> Vec<(u64, f32, f32, f32, f32)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(4);
         self.compute_rects_recursive(x, y, w.max(0.0), h.max(0.0), gutter_px.max(0.0), &mut out);
         out
     }
@@ -470,6 +509,7 @@ pub struct TabSuspensionManager {
     total_reclaimed_ram_bytes: u64,
     pub domain_policy: TabSleepDomainPolicy,
     protection_flags: HashMap<u64, TabProtectionFlags>,
+    view_handles: HashMap<u64, CBrowserViewHandle>,
 }
 
 impl Default for TabSuspensionManager {
@@ -489,7 +529,17 @@ impl TabSuspensionManager {
             total_reclaimed_ram_bytes: 0,
             domain_policy: TabSleepDomainPolicy::default(),
             protection_flags: HashMap::new(),
+            view_handles: HashMap::new(),
         }
+    }
+
+    /// Returns the authentic Chromium FFI [`CBrowserViewHandle`] (including real `os_process_id`)
+    /// recorded when `tab_id` was spawned.
+    pub fn tab_view_handle(&self, tab_id: u64) -> Option<CBrowserViewHandle> {
+        self.view_handles
+            .get(&tab_id)
+            .copied()
+            .filter(|h| h.view_id != 0)
     }
 
     pub fn open_tab(
@@ -511,8 +561,8 @@ impl TabSuspensionManager {
         let handle = bridge
             .spawn_isolated_view(url, first_party_etld)
             .unwrap_or(CBrowserViewHandle {
-                view_id: id,
-                os_process_id: 10000 + id as u32,
+                view_id: 0,
+                os_process_id: 0,
             });
 
         self.tabs.push(BrowserTab {
@@ -527,6 +577,9 @@ impl TabSuspensionManager {
             lifecycle: TabLifecycleState::ActiveForeground,
             view_handle_id: handle.view_id,
         });
+        if handle.view_id != 0 {
+            self.view_handles.insert(id, handle);
+        }
         self.protection_flags.insert(id, TabProtectionFlags::NONE);
         self.active_tab_id = id;
         id
@@ -572,21 +625,48 @@ impl TabSuspensionManager {
         flags
     }
 
-    /// Returns `true` if `tab_id` has any protection bitflag set or matches a `never_sleep` domain rule.
-    pub fn is_tab_protected(&self, tab_id: u64) -> bool {
-        if self.tab_protection_flags(tab_id).is_protected() {
+    #[inline]
+    fn flags_for_tab(&self, tab: &BrowserTab) -> TabProtectionFlags {
+        let mut flags = self
+            .protection_flags
+            .get(&tab.tab_id)
+            .copied()
+            .unwrap_or(TabProtectionFlags::NONE);
+        if tab.playing_audio {
+            flags.insert(TabProtectionFlags::AUDIO_ACTIVE);
+        }
+        if tab.pinned {
+            flags.insert(TabProtectionFlags::PINNED);
+        }
+        flags
+    }
+
+    fn is_tab_entry_protected(&self, tab: &BrowserTab) -> bool {
+        if self.flags_for_tab(tab).is_protected() {
             return true;
         }
-        if let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
-            let host = if !tab.url.is_empty() {
-                normalize_host(&tab.url)
-            } else {
-                normalize_host(&tab.first_party_etld)
-            };
-            return self.domain_policy.should_never_sleep(&host)
-                || self.domain_policy.should_never_sleep(&tab.first_party_etld);
+        if self.domain_policy.never_sleep_rules.is_empty() {
+            return false;
         }
-        false
+        let host = if !tab.url.is_empty() {
+            normalize_host_cow(&tab.url)
+        } else {
+            normalize_host_cow(&tab.first_party_etld)
+        };
+        self.domain_policy.should_never_sleep(&host)
+            || self.domain_policy.should_never_sleep(&tab.first_party_etld)
+    }
+
+    /// Returns `true` if `tab_id` has any protection bitflag set or matches a `never_sleep` domain rule.
+    pub fn is_tab_protected(&self, tab_id: u64) -> bool {
+        if let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
+            return self.is_tab_entry_protected(tab);
+        }
+        self.protection_flags
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(TabProtectionFlags::NONE)
+            .is_protected()
     }
 
     /// Soft-freezes a background tab into `FrozenZeroCpu` (0% CPU, DOM/RAM preserved).
@@ -600,6 +680,9 @@ impl TabSuspensionManager {
         if tab_id == self.active_tab_id || self.is_tab_protected(tab_id) {
             return false;
         }
+        let Some(handle) = self.tab_view_handle(tab_id) else {
+            return false;
+        };
         let Some(tab) = self.tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
             return false;
         };
@@ -609,10 +692,7 @@ impl TabSuspensionManager {
         ) {
             return false;
         }
-        let ok = bridge.freeze_view(CBrowserViewHandle {
-            view_id: tab.view_handle_id,
-            os_process_id: 10000 + tab.view_handle_id as u32,
-        });
+        let ok = bridge.freeze_view(handle);
         if ok {
             tab.lifecycle = TabLifecycleState::FrozenZeroCpu {
                 frozen_since_unix: now_unix,
@@ -634,6 +714,9 @@ impl TabSuspensionManager {
         if tab_id == self.active_tab_id || self.is_tab_protected(tab_id) {
             return false;
         }
+        let Some(handle) = self.tab_view_handle(tab_id) else {
+            return false;
+        };
         let Some(tab) = self.tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
             return false;
         };
@@ -645,10 +728,7 @@ impl TabSuspensionManager {
         }
         let snapshot = serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
             .unwrap_or_default();
-        let ok = bridge.freeze_view(CBrowserViewHandle {
-            view_id: tab.view_handle_id,
-            os_process_id: 10000 + tab.view_handle_id as u32,
-        });
+        let ok = bridge.freeze_view(handle);
         if ok {
             let reclaimed_mb = (reclaimed_ram_bytes / (1024 * 1024)) as u32;
             tab.lifecycle = TabLifecycleState::SuspendedFrozen {
@@ -668,58 +748,61 @@ impl TabSuspensionManager {
     /// exceeding `freeze_timeout_seconds` (honoring `TabProtectionFlags` and `TabSleepDomainPolicy`).
     pub fn tick_idle_and_freeze(&mut self, elapsed_sec: u64, bridge: &ChromiumEngineBridge) -> usize {
         let mut newly_frozen = 0;
-        let ids_and_hosts: Vec<(u64, String, String)> = self
-            .tabs
-            .iter()
-            .map(|t| (t.tab_id, normalize_host(&t.url), t.first_party_etld.clone()))
-            .collect();
+        let has_domain_rules = !self.domain_policy.never_sleep_rules.is_empty()
+            || !self.domain_policy.fast_sleep_rules.is_empty();
 
-        for (idx, (tab_id, host, etld)) in ids_and_hosts.into_iter().enumerate() {
-            let flags = self.tab_protection_flags(tab_id);
-            if flags.is_protected()
-                || self.domain_policy.should_never_sleep(&host)
-                || self.domain_policy.should_never_sleep(&etld)
-            {
+        for idx in 0..self.tabs.len() {
+            let TabLifecycleState::BackgroundWarm { idle_seconds } = self.tabs[idx].lifecycle else {
+                continue;
+            };
+            let tab_id = self.tabs[idx].tab_id;
+            if self.flags_for_tab(&self.tabs[idx]).is_protected() {
                 continue;
             }
-            let effective_timeout = if self.domain_policy.should_fast_sleep(&host)
-                || self.domain_policy.should_fast_sleep(&etld)
-            {
-                (self.freeze_timeout_seconds / 3).max(10)
+            let effective_timeout = if has_domain_rules {
+                let host = normalize_host_cow(&self.tabs[idx].url);
+                let etld = &self.tabs[idx].first_party_etld;
+                if self.domain_policy.should_never_sleep(&host)
+                    || self.domain_policy.should_never_sleep(etld)
+                {
+                    continue;
+                }
+                if self.domain_policy.should_fast_sleep(&host)
+                    || self.domain_policy.should_fast_sleep(etld)
+                {
+                    (self.freeze_timeout_seconds / 3).max(10)
+                } else {
+                    self.freeze_timeout_seconds
+                }
             } else {
                 self.freeze_timeout_seconds
             };
 
-            let tab = &mut self.tabs[idx];
-            if let TabLifecycleState::BackgroundWarm { idle_seconds } = tab.lifecycle {
-                let updated = idle_seconds.saturating_add(elapsed_sec);
-                if updated >= effective_timeout {
-                    let snapshot = serde_json::to_vec(&(
-                        &tab.url,
-                        &tab.title,
-                        tab.scroll_position_y_px,
-                    ))
-                    .unwrap_or_default();
-                    let ok = bridge.freeze_view(CBrowserViewHandle {
-                        view_id: tab.view_handle_id,
-                        os_process_id: 10000 + tab.view_handle_id as u32,
-                    });
-                    if ok {
-                        let reclaimed_mb: u32 = 185;
-                        tab.lifecycle = TabLifecycleState::SuspendedFrozen {
-                            compressed_snapshot_bytes: snapshot,
-                            reclaimed_ram_mb: reclaimed_mb,
-                        };
-                        self.total_reclaimed_ram_bytes = self
-                            .total_reclaimed_ram_bytes
-                            .saturating_add(u64::from(reclaimed_mb) * 1024 * 1024);
-                        newly_frozen += 1;
-                    }
-                } else {
-                    tab.lifecycle = TabLifecycleState::BackgroundWarm {
-                        idle_seconds: updated,
+            let updated = idle_seconds.saturating_add(elapsed_sec);
+            if updated >= effective_timeout {
+                let Some(handle) = self.tab_view_handle(tab_id) else {
+                    continue;
+                };
+                let tab = &mut self.tabs[idx];
+                let snapshot =
+                    serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
+                        .unwrap_or_default();
+                let ok = bridge.freeze_view(handle);
+                if ok {
+                    let reclaimed_mb: u32 = 185;
+                    tab.lifecycle = TabLifecycleState::SuspendedFrozen {
+                        compressed_snapshot_bytes: snapshot,
+                        reclaimed_ram_mb: reclaimed_mb,
                     };
+                    self.total_reclaimed_ram_bytes = self
+                        .total_reclaimed_ram_bytes
+                        .saturating_add(u64::from(reclaimed_mb) * 1024 * 1024);
+                    newly_frozen += 1;
                 }
+            } else {
+                self.tabs[idx].lifecycle = TabLifecycleState::BackgroundWarm {
+                    idle_seconds: updated,
+                };
             }
         }
         newly_frozen
@@ -738,20 +821,28 @@ impl TabSuspensionManager {
     ) -> (usize, usize) {
         let mut soft_frozen = 0usize;
         let mut discarded = 0usize;
+        let has_fast_rules = !self.domain_policy.fast_sleep_rules.is_empty();
 
-        let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.tab_id).collect();
-        for tab_id in tab_ids {
-            if tab_id == self.active_tab_id || self.is_tab_protected(tab_id) {
+        for idx in 0..self.tabs.len() {
+            if matches!(
+                self.tabs[idx].lifecycle,
+                TabLifecycleState::ActiveForeground | TabLifecycleState::SuspendedFrozen { .. }
+            ) {
                 continue;
             }
-            let Some(pos) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            let tab_id = self.tabs[idx].tab_id;
+            if tab_id == self.active_tab_id || self.is_tab_entry_protected(&self.tabs[idx]) {
                 continue;
+            }
+            let fast = if has_fast_rules {
+                let host = normalize_host_cow(&self.tabs[idx].url);
+                self.domain_policy.should_fast_sleep(&host)
+                    || self
+                        .domain_policy
+                        .should_fast_sleep(&self.tabs[idx].first_party_etld)
+            } else {
+                false
             };
-            let host = normalize_host(&self.tabs[pos].url);
-            let fast = self.domain_policy.should_fast_sleep(&host)
-                || self
-                    .domain_policy
-                    .should_fast_sleep(&self.tabs[pos].first_party_etld);
             let freeze_limit = if fast {
                 (self.freeze_timeout_seconds / 3).max(10)
             } else {
@@ -763,15 +854,21 @@ impl TabSuspensionManager {
                 self.discard_timeout_seconds
             };
 
-            match self.tabs[pos].lifecycle {
+            match self.tabs[idx].lifecycle {
                 TabLifecycleState::BackgroundWarm { idle_seconds } => {
                     let updated = idle_seconds.saturating_add(elapsed_sec);
                     if updated >= freeze_limit {
-                        if self.freeze_tab_soft(tab_id, now_unix, default_rss_bytes, bridge) {
-                            soft_frozen += 1;
+                        if let Some(handle) = self.tab_view_handle(tab_id) {
+                            if bridge.freeze_view(handle) {
+                                self.tabs[idx].lifecycle = TabLifecycleState::FrozenZeroCpu {
+                                    frozen_since_unix: now_unix,
+                                    rss_bytes: default_rss_bytes,
+                                };
+                                soft_frozen += 1;
+                            }
                         }
                     } else {
-                        self.tabs[pos].lifecycle = TabLifecycleState::BackgroundWarm {
+                        self.tabs[idx].lifecycle = TabLifecycleState::BackgroundWarm {
                             idle_seconds: updated,
                         };
                     }
@@ -786,8 +883,24 @@ impl TabSuspensionManager {
                         } else {
                             default_rss_bytes
                         };
-                        if self.discard_tab_with_reclaimed_ram(tab_id, reclaim, bridge) {
-                            discarded += 1;
+                        if let Some(handle) = self.tab_view_handle(tab_id) {
+                            let tab = &mut self.tabs[idx];
+                            let snapshot = serde_json::to_vec(&(
+                                &tab.url,
+                                &tab.title,
+                                tab.scroll_position_y_px,
+                            ))
+                            .unwrap_or_default();
+                            if bridge.freeze_view(handle) {
+                                let reclaimed_mb = (reclaim / (1024 * 1024)) as u32;
+                                tab.lifecycle = TabLifecycleState::SuspendedFrozen {
+                                    compressed_snapshot_bytes: snapshot,
+                                    reclaimed_ram_mb: reclaimed_mb,
+                                };
+                                self.total_reclaimed_ram_bytes =
+                                    self.total_reclaimed_ram_bytes.saturating_add(reclaim);
+                                discarded += 1;
+                            }
                         }
                     }
                 }
@@ -803,6 +916,7 @@ impl TabSuspensionManager {
     /// the currently active foreground tab.
     pub fn activate_tab(&mut self, tab_id: u64, bridge: &ChromiumEngineBridge) -> Option<&BrowserTab> {
         let target_idx = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
+        let target_handle = self.tab_view_handle(tab_id);
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if idx == target_idx {
@@ -818,16 +932,14 @@ impl TabSuspensionManager {
                         {
                             tab.scroll_position_y_px = saved_scroll;
                         }
-                        let _ = bridge.resume_view(CBrowserViewHandle {
-                            view_id: tab.view_handle_id,
-                            os_process_id: 10000 + tab.view_handle_id as u32,
-                        });
+                        if let Some(handle) = target_handle {
+                            let _ = bridge.resume_view(handle);
+                        }
                     }
                     TabLifecycleState::FrozenZeroCpu { .. } => {
-                        let _ = bridge.resume_view(CBrowserViewHandle {
-                            view_id: tab.view_handle_id,
-                            os_process_id: 10000 + tab.view_handle_id as u32,
-                        });
+                        if let Some(handle) = target_handle {
+                            let _ = bridge.resume_view(handle);
+                        }
                     }
                     TabLifecycleState::ActiveForeground
                     | TabLifecycleState::BackgroundWarm { .. } => {}
@@ -869,12 +981,71 @@ impl TabSuspensionManager {
         self.tabs.iter_mut().find(|t| t.tab_id == tab_id)
     }
 
+    /// Closes `tab_id`, removing its metadata and properly promoting any fallback active tab
+    /// to [`TabLifecycleState::ActiveForeground`]. Prefer [`Self::close_tab_with_bridge`] when a
+    /// live [`ChromiumEngineBridge`] is available so the underlying FFI view handle is destroyed.
     pub fn close_tab(&mut self, tab_id: u64) -> Option<BrowserTab> {
+        self.close_tab_inner(tab_id, None)
+    }
+
+    /// Closes `tab_id`, destroys its authentic Chromium FFI view handle via `bridge.destroy_view`,
+    /// and activates/resumes the fallback tab if the active tab was closed.
+    pub fn close_tab_with_bridge(
+        &mut self,
+        tab_id: u64,
+        bridge: &ChromiumEngineBridge,
+    ) -> Option<BrowserTab> {
+        self.close_tab_inner(tab_id, Some(bridge))
+    }
+
+    fn close_tab_inner(
+        &mut self,
+        tab_id: u64,
+        bridge: Option<&ChromiumEngineBridge>,
+    ) -> Option<BrowserTab> {
         let pos = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
         let removed = self.tabs.remove(pos);
         self.protection_flags.remove(&tab_id);
+        let removed_handle = self.view_handles.remove(&tab_id);
+        if let (Some(b), Some(handle)) = (bridge, removed_handle) {
+            if handle.view_id != 0 {
+                let _ = b.destroy_view(handle);
+            }
+        }
         if self.active_tab_id == tab_id {
-            self.active_tab_id = self.tabs.last().map(|t| t.tab_id).unwrap_or(0);
+            if let Some(fallback_id) = self.tabs.last().map(|t| t.tab_id) {
+                let fallback_handle = self.tab_view_handle(fallback_id);
+                if let Some(fallback_tab) = self.tabs.last_mut() {
+                    match fallback_tab.lifecycle {
+                        TabLifecycleState::SuspendedFrozen {
+                            ref compressed_snapshot_bytes,
+                            ..
+                        } => {
+                            if let Ok((_url, _title, saved_scroll)) =
+                                serde_json::from_slice::<(String, String, f64)>(
+                                    compressed_snapshot_bytes,
+                                )
+                            {
+                                fallback_tab.scroll_position_y_px = saved_scroll;
+                            }
+                            if let (Some(b), Some(h)) = (bridge, fallback_handle) {
+                                let _ = b.resume_view(h);
+                            }
+                        }
+                        TabLifecycleState::FrozenZeroCpu { .. } => {
+                            if let (Some(b), Some(h)) = (bridge, fallback_handle) {
+                                let _ = b.resume_view(h);
+                            }
+                        }
+                        TabLifecycleState::ActiveForeground
+                        | TabLifecycleState::BackgroundWarm { .. } => {}
+                    }
+                    fallback_tab.lifecycle = TabLifecycleState::ActiveForeground;
+                }
+                self.active_tab_id = fallback_id;
+            } else {
+                self.active_tab_id = 0;
+            }
         }
         Some(removed)
     }
@@ -998,5 +1169,31 @@ mod tests {
 
         let collapsed = tree.close_leaf(3).unwrap();
         assert_eq!(collapsed.leaf_tab_ids(), vec![1, 2]);
+    }
+
+    #[test]
+    fn test_authentic_view_handle_and_close_tab_lifecycle_and_destroy() {
+        let reg = SettingsRegistry::new();
+        let bridge = init_chromium_from_registry(&reg).expect("FFI bridge");
+        let mut mgr = TabSuspensionManager::new(60);
+
+        let t1 = mgr.open_tab("Tab 1", "https://example.org", "example.org", &bridge);
+        let t2 = mgr.open_tab("Tab 2", "https://mullvad.net", "mullvad.net", &bridge);
+
+        let h1 = mgr.tab_view_handle(t1).expect("authentic handle for t1");
+        let h2 = mgr.tab_view_handle(t2).expect("authentic handle for t2");
+        assert!(h1.view_id > 0 && h1.os_process_id > 0);
+        assert!(h2.view_id > 0 && h2.os_process_id > 0);
+
+        // Soft-freeze background t1, then close active t2 via close_tab_with_bridge
+        assert!(mgr.freeze_tab_soft(t1, 1000, 64 * 1024 * 1024, &bridge));
+        let closed = mgr.close_tab_with_bridge(t2, &bridge).expect("closed t2");
+        assert_eq!(closed.tab_id, t2);
+        assert!(mgr.tab_view_handle(t2).is_none());
+
+        // Fallback tab t1 must now be active AND transitioned to ActiveForeground
+        assert_eq!(mgr.active_tab_id(), t1);
+        let tab1 = mgr.tabs().iter().find(|t| t.tab_id == t1).unwrap();
+        assert_eq!(tab1.lifecycle, TabLifecycleState::ActiveForeground);
     }
 }

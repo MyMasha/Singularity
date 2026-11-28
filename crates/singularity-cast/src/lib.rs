@@ -281,9 +281,14 @@ impl OptInCastController {
     }
 
     fn insert_discovered_device(&mut self, device: CastDevice) {
-        if !self.discovered_devices.contains_key(&device.id)
-            && self.discovered_devices.len() >= MAX_DISCOVERED_DEVICES
-        {
+        if let Some(existing) = self.discovered_devices.get(&device.id) {
+            let is_active = self.active_device_id.as_deref() == Some(device.id.as_str());
+            if is_active
+                && normalize_ip_addr(existing.ip_addr) != normalize_ip_addr(device.ip_addr)
+            {
+                return;
+            }
+        } else if self.discovered_devices.len() >= MAX_DISCOVERED_DEVICES {
             let evict_key = self
                 .discovered_devices
                 .iter()
@@ -377,10 +382,9 @@ impl OptInCastController {
         &mut self,
         command: CastPlaybackCommand,
     ) -> Result<CastWireCommand, CastError> {
-        let device = self
-            .active_device()
-            .ok_or(CastError::NoActiveSession)?
-            .clone();
+        if self.active_device().is_none() {
+            return Err(CastError::NoActiveSession);
+        }
 
         match &command {
             CastPlaybackCommand::LoadMedia {
@@ -395,8 +399,9 @@ impl OptInCastController {
                         "start_position_sec must be finite and >= 0.0".into(),
                     ));
                 }
+                let device_id = self.active_device_id.clone().unwrap_or_default();
                 self.session_state = CastSessionState::Playing {
-                    device_id: device.id.clone(),
+                    device_id,
                     media_url: url.clone(),
                     title: title.clone(),
                     position_sec: *start_position_sec,
@@ -404,20 +409,23 @@ impl OptInCastController {
                 };
             }
             CastPlaybackCommand::Play => match &self.session_state {
-                CastSessionState::Paused {
-                    device_id,
-                    media_url,
-                    title,
-                    position_sec,
-                    volume,
-                } => {
-                    self.session_state = CastSessionState::Playing {
-                        device_id: device_id.clone(),
-                        media_url: media_url.clone(),
-                        title: title.clone(),
-                        position_sec: *position_sec,
-                        volume: *volume,
-                    };
+                CastSessionState::Paused { .. } => {
+                    if let CastSessionState::Paused {
+                        device_id,
+                        media_url,
+                        title,
+                        position_sec,
+                        volume,
+                    } = std::mem::replace(&mut self.session_state, CastSessionState::Idle)
+                    {
+                        self.session_state = CastSessionState::Playing {
+                            device_id,
+                            media_url,
+                            title,
+                            position_sec,
+                            volume,
+                        };
+                    }
                 }
                 CastSessionState::Playing { .. } => {}
                 _ => {
@@ -427,20 +435,23 @@ impl OptInCastController {
                 }
             },
             CastPlaybackCommand::Pause => match &self.session_state {
-                CastSessionState::Playing {
-                    device_id,
-                    media_url,
-                    title,
-                    position_sec,
-                    volume,
-                } => {
-                    self.session_state = CastSessionState::Paused {
-                        device_id: device_id.clone(),
-                        media_url: media_url.clone(),
-                        title: title.clone(),
-                        position_sec: *position_sec,
-                        volume: *volume,
-                    };
+                CastSessionState::Playing { .. } => {
+                    if let CastSessionState::Playing {
+                        device_id,
+                        media_url,
+                        title,
+                        position_sec,
+                        volume,
+                    } = std::mem::replace(&mut self.session_state, CastSessionState::Idle)
+                    {
+                        self.session_state = CastSessionState::Paused {
+                            device_id,
+                            media_url,
+                            title,
+                            position_sec,
+                            volume,
+                        };
+                    }
                 }
                 CastSessionState::Paused { .. } => {}
                 _ => {
@@ -484,13 +495,13 @@ impl OptInCastController {
                 }
             }
             CastPlaybackCommand::Stop => {
-                self.session_state = CastSessionState::Stopped {
-                    device_id: device.id.clone(),
-                };
+                let device_id = self.active_device_id.clone().unwrap_or_default();
+                self.session_state = CastSessionState::Stopped { device_id };
             }
         }
 
-        Ok(build_protocol_wire_command(&device, &command))
+        let device = self.active_device().ok_or(CastError::NoActiveSession)?;
+        Ok(build_protocol_wire_command(device, &command))
     }
 }
 
@@ -557,6 +568,45 @@ pub fn build_ssdp_msearch_request(search_target: &str, mx_secs: u8) -> Vec<u8> {
     .into_bytes()
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline]
+fn any_hint_contains_ascii_ci(hints: [Option<&str>; 3], needles: &[&str]) -> bool {
+    for h in hints.into_iter().flatten() {
+        for &needle in needles {
+            if contains_ignore_ascii_case(h, needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Parses an SSDP `HTTP/1.1 200 OK` or `NOTIFY * HTTP/1.1` UPnP/DIAL response into a `CastDevice`.
 pub fn parse_ssdp_response(
     raw: &[u8],
@@ -571,34 +621,50 @@ pub fn parse_ssdp_response(
         .ok_or_else(|| CastError::MalformedSsdp("Empty SSDP response".into()))?
         .trim();
 
-    let upper_status = status_line.to_ascii_uppercase();
-    if !(upper_status.starts_with("HTTP/1.1 200")
-        || upper_status.starts_with("HTTP/1.0 200")
-        || upper_status.starts_with("NOTIFY * HTTP/1.1"))
+    if !(starts_with_ignore_ascii_case(status_line, "HTTP/1.1 200")
+        || starts_with_ignore_ascii_case(status_line, "HTTP/1.0 200")
+        || starts_with_ignore_ascii_case(status_line, "NOTIFY * HTTP/1.1"))
     {
         return Err(CastError::MalformedSsdp(format!(
             "Unsupported SSDP start line: '{status_line}'"
         )));
     }
 
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut location: Option<&str> = None;
+    let mut st_hdr: Option<&str> = None;
+    let mut nt_hdr: Option<&str> = None;
+    let mut usn: Option<&str> = None;
+    let mut server: Option<&str> = None;
+    let mut friendly_hdr: Option<&str> = None;
+    let mut model_hdr: Option<&str> = None;
+
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("location") {
+                location = Some(val);
+            } else if key.eq_ignore_ascii_case("st") {
+                st_hdr = Some(val);
+            } else if key.eq_ignore_ascii_case("nt") {
+                nt_hdr = Some(val);
+            } else if key.eq_ignore_ascii_case("usn") {
+                usn = Some(val);
+            } else if key.eq_ignore_ascii_case("server") {
+                server = Some(val);
+            } else if key.eq_ignore_ascii_case("friendlyname.dlna.org") {
+                friendly_hdr = Some(val);
+            } else if key.eq_ignore_ascii_case("modelname.dlna.org") {
+                model_hdr = Some(val);
+            }
         }
     }
 
-    let location = headers.get("location").cloned();
-    let st = headers
-        .get("st")
-        .or_else(|| headers.get("nt"))
-        .cloned();
-    let usn = headers.get("usn").cloned();
-    let server = headers.get("server").cloned();
+    let st = st_hdr.or(nt_hdr);
 
     if location.is_none() && usn.is_none() && st.is_none() {
         return Err(CastError::MalformedSsdp(
@@ -606,59 +672,55 @@ pub fn parse_ssdp_response(
         ));
     }
 
-    let combined_hints = format!(
-        "{} {} {}",
-        st.as_deref().unwrap_or(""),
-        server.as_deref().unwrap_or(""),
-        usn.as_deref().unwrap_or("")
-    )
-    .to_ascii_lowercase();
-
-    let protocol = if combined_hints.contains("dial-multiscreen")
-        || combined_hints.contains("googlecast")
-        || combined_hints.contains("eureka")
-        || combined_hints.contains("chromecast")
-    {
+    let hints = [st, server, usn];
+    let protocol = if any_hint_contains_ascii_ci(
+        hints,
+        &["dial-multiscreen", "googlecast", "eureka", "chromecast"],
+    ) {
         CastProtocol::Chromecast
-    } else if combined_hints.contains("airplay") || combined_hints.contains("raop") {
+    } else if any_hint_contains_ascii_ci(hints, &["airplay", "raop"]) {
         CastProtocol::AirPlay
     } else {
         CastProtocol::DlnaUpnp
     };
 
-    let normalize_ip = |ip: IpAddr| match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    };
-    let (ip_addr, port) = match location
-        .as_deref()
-        .and_then(extract_ip_and_port_from_http_url)
-    {
-        Some((loc_ip, loc_port)) => {
-            if normalize_ip(loc_ip) != normalize_ip(source_ip) {
+    let (ip_addr, port, validated_location) = match location {
+        Some(loc) => {
+            if loc.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(CastError::MalformedSsdp(
+                    "SSDP LOCATION contains control or whitespace characters".into(),
+                ));
+            }
+            let (loc_ip, loc_port) = extract_ip_and_port_from_http_url(loc).ok_or_else(|| {
+                CastError::MalformedSsdp(format!(
+                    "SSDP LOCATION '{loc}' must be a valid http(s) literal IP URL"
+                ))
+            })?;
+            if loc_port == 0 {
+                return Err(CastError::MalformedSsdp(
+                    "SSDP LOCATION port must be non-zero".into(),
+                ));
+            }
+            if normalize_ip_addr(loc_ip) != normalize_ip_addr(source_ip) {
                 return Err(CastError::MalformedSsdp(format!(
                     "SSDP LOCATION IP {loc_ip} does not match packet source IP {source_ip}"
                 )));
             }
-            (source_ip, loc_port)
+            (source_ip, loc_port, Some(loc.to_string()))
         }
-        None => (source_ip, protocol.default_port()),
+        None => (source_ip, protocol.default_port(), None),
     };
 
     let id = usn
-        .as_deref()
-        .map(|u| u.split("::").next().unwrap_or(u).trim().to_string())
+        .map(|u| u.split("::").next().unwrap_or(u).trim())
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| format!("ssdp-{ip_addr}-{port}"));
 
-    let friendly_name = headers
-        .get("friendlyname.dlna.org")
-        .cloned()
+    let friendly_name = friendly_hdr
+        .map(str::to_string)
         .or_else(|| {
-            server.as_deref().map(|s| {
+            server.map(|s| {
                 s.split_whitespace()
                     .last()
                     .unwrap_or("UPnP Receiver")
@@ -667,7 +729,7 @@ pub fn parse_ssdp_response(
         })
         .unwrap_or_else(|| format!("{protocol:?} ({ip_addr})"));
 
-    let model_name = headers.get("modelname.dlna.org").cloned().or(server);
+    let model_name = model_hdr.or(server).map(str::to_string);
 
     Ok(CastDevice {
         id,
@@ -676,8 +738,8 @@ pub fn parse_ssdp_response(
         ip_addr,
         port,
         model_name,
-        location_url: location,
-        service_type: st,
+        location_url: validated_location,
+        service_type: st.map(str::to_string),
         discovered_at_ms: now_ms,
     })
 }
@@ -751,6 +813,15 @@ pub fn parse_mdns_query(raw: &[u8]) -> Result<Vec<MdnsQuestion>, CastError> {
     Ok(questions)
 }
 
+#[derive(Default)]
+struct MdnsTxtFields {
+    id: Option<String>,
+    deviceid: Option<String>,
+    fn_name: Option<String>,
+    md: Option<String>,
+    model: Option<String>,
+}
+
 /// Parses an RFC 6762 mDNS response packet (`PTR`, `SRV`, `TXT`, `A`, `AAAA`) into discovered
 /// Chromecast / AirPlay `CastDevice` entries, with full DNS compression pointer loop protection.
 pub fn parse_mdns_response(
@@ -776,7 +847,7 @@ pub fn parse_mdns_response(
 
     let mut offset = 12usize;
     for _ in 0..qdcount {
-        let (_, next_off) = read_dns_name(raw, offset)?;
+        let next_off = skip_dns_name(raw, offset)?;
         offset = next_off.checked_add(4).ok_or_else(|| {
             CastError::MalformedMdns("Offset overflow in DNS question".into())
         })?;
@@ -797,14 +868,16 @@ pub fn parse_mdns_response(
     // Maps assembled across Answer + Authority + Additional records
     let mut ptr_instances: Vec<(String, String)> = Vec::new(); // (service_type, instance_name)
     let mut srv_map: BTreeMap<String, (u16, String)> = BTreeMap::new(); // instance -> (port, target_host)
-    let mut txt_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut host_ips: BTreeMap<String, IpAddr> = BTreeMap::new();
+    let mut txt_map: BTreeMap<String, MdnsTxtFields> = BTreeMap::new();
+    let mut host_ips: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut rr_name_buf = String::with_capacity(64);
 
     for _ in 0..total_rrs {
         if offset >= raw.len() {
             break;
         }
-        let (rr_name, next_off) = read_dns_name(raw, offset)?;
+        rr_name_buf.clear();
+        let next_off = read_dns_name_into(raw, offset, &mut rr_name_buf)?;
         offset = next_off;
         if offset + 10 > raw.len() {
             return Err(CastError::MalformedMdns("Truncated DNS resource record header".into()));
@@ -820,37 +893,56 @@ pub fn parse_mdns_response(
             return Err(CastError::MalformedMdns("Truncated DNS RDATA".into()));
         }
 
-        let name_lower = rr_name.to_ascii_lowercase();
         match rtype {
             DNS_TYPE_PTR => {
+                rr_name_buf.make_ascii_lowercase();
                 let (target, _) = read_dns_name(raw, offset)?;
-                ptr_instances.push((name_lower, target));
+                ptr_instances.push((rr_name_buf.clone(), target));
             }
             DNS_TYPE_SRV => {
                 if rdlength < 7 {
                     return Err(CastError::MalformedMdns("Invalid SRV RDATA length".into()));
                 }
+                rr_name_buf.make_ascii_lowercase();
                 let port = u16::from_be_bytes([raw[offset + 4], raw[offset + 5]]);
-                let (target_host, _) = read_dns_name(raw, offset + 6)?;
-                srv_map.insert(name_lower, (port, target_host.to_ascii_lowercase()));
+                let (mut target_host, _) = read_dns_name(raw, offset + 6)?;
+                target_host.make_ascii_lowercase();
+                srv_map.insert(rr_name_buf.clone(), (port, target_host));
             }
             DNS_TYPE_TXT => {
-                let kv = parse_dns_txt_rdata(&raw[offset..rdata_end]);
-                txt_map.entry(name_lower).or_default().extend(kv);
+                rr_name_buf.make_ascii_lowercase();
+                if let Some(fields) = txt_map.get_mut(&rr_name_buf) {
+                    parse_dns_txt_rdata_into(&raw[offset..rdata_end], fields);
+                } else {
+                    let mut fields = MdnsTxtFields::default();
+                    parse_dns_txt_rdata_into(&raw[offset..rdata_end], &mut fields);
+                    txt_map.insert(rr_name_buf.clone(), fields);
+                }
             }
             DNS_TYPE_A if rdlength == 4 => {
+                rr_name_buf.make_ascii_lowercase();
                 let ip = IpAddr::V4(Ipv4Addr::new(
                     raw[offset],
                     raw[offset + 1],
                     raw[offset + 2],
                     raw[offset + 3],
                 ));
-                host_ips.insert(name_lower, ip);
+                if let Some(ips) = host_ips.get_mut(&rr_name_buf) {
+                    ips.push(ip);
+                } else {
+                    host_ips.insert(rr_name_buf.clone(), vec![ip]);
+                }
             }
             DNS_TYPE_AAAA if rdlength == 16 => {
+                rr_name_buf.make_ascii_lowercase();
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&raw[offset..rdata_end]);
-                host_ips.insert(name_lower, IpAddr::V6(Ipv6Addr::from(octets)));
+                let ip = IpAddr::V6(Ipv6Addr::from(octets));
+                if let Some(ips) = host_ips.get_mut(&rr_name_buf) {
+                    ips.push(ip);
+                } else {
+                    host_ips.insert(rr_name_buf.clone(), vec![ip]);
+                }
             }
             _ => {}
         }
@@ -867,43 +959,62 @@ pub fn parse_mdns_response(
         }
     }
 
-    let mut devices = Vec::new();
+    let mut devices = Vec::with_capacity(ptr_instances.len());
+    let norm_src = normalize_ip_addr(source_ip);
     for (service_type, instance_raw) in ptr_instances {
         let protocol = match classify_mdns_service(&service_type, &instance_raw) {
             Some(p) => p,
             None => continue,
         };
         let instance_key = instance_raw.to_ascii_lowercase();
-        let (port, target_host) = srv_map
-            .get(&instance_key)
-            .cloned()
-            .unwrap_or_else(|| (protocol.default_port(), String::new()));
+        let (port, target_host) = match srv_map.get(&instance_key) {
+            Some((p, host)) => (*p, host.as_str()),
+            None => (protocol.default_port(), ""),
+        };
+        if port == 0 {
+            continue;
+        }
 
         let ip_addr = if !target_host.is_empty() {
-            host_ips.get(&target_host).copied().unwrap_or(source_ip)
+            match host_ips.get(target_host) {
+                Some(announced_ips) if !announced_ips.is_empty() => {
+                    if !announced_ips
+                        .iter()
+                        .any(|ip| normalize_ip_addr(*ip) == norm_src)
+                    {
+                        continue;
+                    }
+                    source_ip
+                }
+                _ => source_ip,
+            }
         } else {
             source_ip
         };
 
         let txt = txt_map.get(&instance_key);
         let id = txt
-            .and_then(|m| m.get("id").or_else(|| m.get("deviceid")).cloned())
+            .and_then(|m| m.id.as_ref().or(m.deviceid.as_ref()))
             .filter(|s| !s.is_empty())
+            .cloned()
             .unwrap_or_else(|| format!("mdns-{instance_key}"));
 
-        let default_label = instance_raw
-            .split('.')
-            .next()
-            .unwrap_or(&instance_raw)
-            .to_string();
         let friendly_name = txt
-            .and_then(|m| m.get("fn").cloned())
+            .and_then(|m| m.fn_name.as_ref())
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_label);
+            .cloned()
+            .unwrap_or_else(|| {
+                instance_raw
+                    .split('.')
+                    .next()
+                    .unwrap_or(&instance_raw)
+                    .to_string()
+            });
 
         let model_name = txt
-            .and_then(|m| m.get("md").or_else(|| m.get("model")).cloned())
-            .filter(|s| !s.is_empty());
+            .and_then(|m| m.md.as_ref().or(m.model.as_ref()))
+            .filter(|s| !s.is_empty())
+            .cloned();
 
         devices.push(CastDevice {
             id,
@@ -922,14 +1033,14 @@ pub fn parse_mdns_response(
 }
 
 fn classify_mdns_service(service_type: &str, instance_name: &str) -> Option<CastProtocol> {
-    let lower_s = service_type.to_ascii_lowercase();
-    let lower_i = instance_name.to_ascii_lowercase();
-    if lower_s.contains("_googlecast") || lower_i.contains("_googlecast") {
+    if contains_ignore_ascii_case(service_type, "_googlecast")
+        || contains_ignore_ascii_case(instance_name, "_googlecast")
+    {
         Some(CastProtocol::Chromecast)
-    } else if lower_s.contains("_airplay")
-        || lower_s.contains("_raop")
-        || lower_i.contains("_airplay")
-        || lower_i.contains("_raop")
+    } else if contains_ignore_ascii_case(service_type, "_airplay")
+        || contains_ignore_ascii_case(service_type, "_raop")
+        || contains_ignore_ascii_case(instance_name, "_airplay")
+        || contains_ignore_ascii_case(instance_name, "_raop")
     {
         Some(CastProtocol::AirPlay)
     } else {
@@ -947,8 +1058,7 @@ fn infer_service_from_instance(instance: &str) -> Option<&'static str> {
     }
 }
 
-fn read_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize), CastError> {
-    let mut labels = Vec::new();
+fn skip_dns_name(packet: &[u8], start_offset: usize) -> Result<usize, CastError> {
     let mut offset = start_offset;
     let mut end_offset = start_offset;
     let mut jumped = false;
@@ -1016,9 +1126,8 @@ fn read_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize), 
             if label_end > packet.len() {
                 return Err(CastError::MalformedMdns("DNS label exceeds packet length".into()));
             }
-            let label = std::str::from_utf8(&packet[label_start..label_end])
+            std::str::from_utf8(&packet[label_start..label_end])
                 .map_err(|_| CastError::MalformedMdns("Non-UTF-8 DNS label".into()))?;
-            labels.push(label.to_string());
             offset = label_end;
             if !jumped {
                 end_offset = offset;
@@ -1026,11 +1135,106 @@ fn read_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize), 
         }
     }
 
-    Ok((labels.join("."), end_offset))
+    Ok(end_offset)
 }
 
-fn parse_dns_txt_rdata(rdata: &[u8]) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+fn read_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize), CastError> {
+    let mut out = String::with_capacity(64);
+    let end_offset = read_dns_name_into(packet, start_offset, &mut out)?;
+    Ok((out, end_offset))
+}
+
+fn read_dns_name_into(
+    packet: &[u8],
+    start_offset: usize,
+    out: &mut String,
+) -> Result<usize, CastError> {
+    let mut offset = start_offset;
+    let mut end_offset = start_offset;
+    let mut jumped = false;
+    let mut hops = 0usize;
+    let mut total_octets = 0usize;
+    let mut first_label = true;
+
+    loop {
+        if offset >= packet.len() {
+            return Err(CastError::MalformedMdns("DNS name out of bounds".into()));
+        }
+        let len_byte = packet[offset];
+        if len_byte == 0 {
+            total_octets = total_octets.saturating_add(1);
+            if total_octets > MAX_DNS_NAME_OCTETS {
+                return Err(CastError::MalformedMdns(
+                    "DNS name exceeds maximum 255 octets (RFC 1035)".into(),
+                ));
+            }
+            if !jumped {
+                end_offset = offset + 1;
+            }
+            break;
+        }
+        // RFC 1035 compression pointer (`11xxxxxx xxxxxxxx`)
+        if (len_byte & 0xC0) == 0xC0 {
+            if offset + 1 >= packet.len() {
+                return Err(CastError::MalformedMdns(
+                    "Truncated DNS compression pointer".into(),
+                ));
+            }
+            hops += 1;
+            if hops > MAX_DNS_COMPRESSION_HOPS {
+                return Err(CastError::MalformedMdns(
+                    "DNS compression pointer loop detected".into(),
+                ));
+            }
+            let ptr = (u16::from(len_byte & 0x3F) << 8) | u16::from(packet[offset + 1]);
+            let ptr_usize = ptr as usize;
+            if ptr_usize >= packet.len() {
+                return Err(CastError::MalformedMdns(
+                    "DNS compression pointer target out of bounds".into(),
+                ));
+            }
+            if !jumped {
+                end_offset = offset + 2;
+                jumped = true;
+            }
+            offset = ptr_usize;
+        } else if (len_byte & 0xC0) != 0 {
+            return Err(CastError::MalformedMdns(
+                "Invalid DNS label length prefix bits".into(),
+            ));
+        } else {
+            let label_len = len_byte as usize;
+            total_octets = total_octets.saturating_add(label_len + 1);
+            if total_octets > MAX_DNS_NAME_OCTETS {
+                return Err(CastError::MalformedMdns(
+                    "DNS name exceeds maximum 255 octets (RFC 1035)".into(),
+                ));
+            }
+            let label_start = offset + 1;
+            let label_end = label_start
+                .checked_add(label_len)
+                .ok_or_else(|| CastError::MalformedMdns("DNS label overflow".into()))?;
+            if label_end > packet.len() {
+                return Err(CastError::MalformedMdns("DNS label exceeds packet length".into()));
+            }
+            let label = std::str::from_utf8(&packet[label_start..label_end])
+                .map_err(|_| CastError::MalformedMdns("Non-UTF-8 DNS label".into()))?;
+            if !first_label {
+                out.push('.');
+            }
+            out.push_str(label);
+            first_label = false;
+            offset = label_end;
+            if !jumped {
+                end_offset = offset;
+            }
+        }
+    }
+
+    Ok(end_offset)
+}
+
+fn parse_dns_txt_rdata_into(rdata: &[u8], fields: &mut MdnsTxtFields) {
     let mut i = 0usize;
     while i < rdata.len() {
         let len = rdata[i] as usize;
@@ -1040,31 +1244,64 @@ fn parse_dns_txt_rdata(rdata: &[u8]) -> BTreeMap<String, String> {
         }
         if let Ok(entry) = std::str::from_utf8(&rdata[i..i + len]) {
             if let Some((k, v)) = entry.split_once('=') {
-                map.insert(k.to_ascii_lowercase(), v.to_string());
+                if k.eq_ignore_ascii_case("id") {
+                    fields.id = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("deviceid") {
+                    fields.deviceid = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("fn") {
+                    fields.fn_name = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("md") {
+                    fields.md = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("model") {
+                    fields.model = Some(v.to_string());
+                }
             }
         }
         i += len;
     }
-    map
+}
+
+fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
 }
 
 fn extract_ip_and_port_from_http_url(url: &str) -> Option<(IpAddr, u16)> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
-    let default_port = if url.starts_with("https://") { 443 } else { 80 };
-    let authority = rest.split('/').next()?;
+    let (rest, default_port) = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        (&url[7..], 80u16)
+    } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        (&url[8..], 443u16)
+    } else {
+        return None;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (ip_str, after) = bracketed.split_once(']')?;
         let ip: IpAddr = ip_str.parse().ok()?;
-        let port = after
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p = after.strip_prefix(':')?.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
         Some((ip, port))
     } else if let Some((host, port_str)) = authority.rsplit_once(':') {
         let ip: IpAddr = host.parse().ok()?;
         let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
         Some((ip, port))
     } else {
         let ip: IpAddr = authority.parse().ok()?;
@@ -1073,14 +1310,108 @@ fn extract_ip_and_port_from_http_url(url: &str) -> Option<(IpAddr, u16)> {
 }
 
 fn validate_media_url(url: &str) -> Result<(), CastError> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if url.len() <= 10 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
     }
-    if trimmed.len() <= 10 || trimmed.chars().any(|c| c.is_control()) {
+    let rest = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &url[7..]
+    } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &url[8..]
+    } else {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
+    let host = if let Some(b) = authority.strip_prefix('[') {
+        b.split_once(']').map(|(h, _)| h).unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    let host_clean = host.trim_end_matches('.');
+    if host_clean.is_empty()
+        || host_clean.eq_ignore_ascii_case("localhost")
+        || ends_with_ignore_ascii_case(host_clean, ".localhost")
+    {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        let is_forbidden_v4 = |v4: Ipv4Addr| {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        };
+        let forbidden = match ip {
+            IpAddr::V4(v4) => is_forbidden_v4(v4),
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0]
+                    && !(segs[6] == 0 && segs[7] <= 1);
+                let is_siit = segs[0..6] == [0, 0, 0, 0, 0xFFFF, 0];
+                let embedded_v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (segs[0] & 0xFFC0) == 0xFE80
+                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_v4)
+                    || (is_ipv4_compat && is_forbidden_v4(embedded_v4))
+                    || is_siit
+            }
+        };
+        if forbidden {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct ChromecastMediaMetadata<'a> {
+    title: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChromecastMediaDescriptor<'a> {
+    #[serde(rename = "contentId")]
+    content_id: &'a str,
+    #[serde(rename = "contentType")]
+    content_type: &'a str,
+    #[serde(rename = "streamType")]
+    stream_type: &'static str,
+    metadata: ChromecastMediaMetadata<'a>,
+}
+
+#[derive(Serialize)]
+struct ChromecastLoadPayload<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    autoplay: bool,
+    #[serde(rename = "currentTime")]
+    current_time: f64,
+    media: ChromecastMediaDescriptor<'a>,
+}
+
+#[derive(Serialize)]
+struct ChromecastSeekPayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    #[serde(rename = "currentTime")]
+    current_time: f64,
+}
+
+#[derive(Serialize)]
+struct ChromecastVolumeLevel {
+    level: f32,
+}
+
+#[derive(Serialize)]
+struct ChromecastSetVolumePayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    volume: ChromecastVolumeLevel,
 }
 
 fn build_protocol_wire_command(
@@ -1097,39 +1428,48 @@ fn build_protocol_wire_command(
                     start_position_sec,
                 } => (
                     "urn:x-cast:com.google.cast.media",
-                    serde_json::json!({
-                        "type": "LOAD",
-                        "autoplay": true,
-                        "currentTime": start_position_sec,
-                        "media": {
-                            "contentId": url,
-                            "contentType": content_type,
-                            "streamType": "BUFFERED",
-                            "metadata": { "title": title }
-                        }
+                    serde_json::to_string(&ChromecastLoadPayload {
+                        msg_type: "LOAD",
+                        autoplay: true,
+                        current_time: *start_position_sec,
+                        media: ChromecastMediaDescriptor {
+                            content_id: url,
+                            content_type,
+                            stream_type: "BUFFERED",
+                            metadata: ChromecastMediaMetadata { title },
+                        },
                     })
-                    .to_string(),
+                    .unwrap_or_default(),
                 ),
                 CastPlaybackCommand::Play => (
                     "urn:x-cast:com.google.cast.media",
-                    serde_json::json!({"type": "PLAY"}).to_string(),
+                    r#"{"type":"PLAY"}"#.to_string(),
                 ),
                 CastPlaybackCommand::Pause => (
                     "urn:x-cast:com.google.cast.media",
-                    serde_json::json!({"type": "PAUSE"}).to_string(),
+                    r#"{"type":"PAUSE"}"#.to_string(),
                 ),
                 CastPlaybackCommand::Seek(pos) => (
                     "urn:x-cast:com.google.cast.media",
-                    serde_json::json!({"type": "SEEK", "currentTime": pos}).to_string(),
+                    serde_json::to_string(&ChromecastSeekPayload {
+                        msg_type: "SEEK",
+                        current_time: *pos,
+                    })
+                    .unwrap_or_default(),
                 ),
                 CastPlaybackCommand::SetVolume(vol) => (
                     "urn:x-cast:com.google.cast.receiver",
-                    serde_json::json!({"type": "SET_VOLUME", "volume": {"level": vol.clamp(0.0, 1.0)}})
-                        .to_string(),
+                    serde_json::to_string(&ChromecastSetVolumePayload {
+                        msg_type: "SET_VOLUME",
+                        volume: ChromecastVolumeLevel {
+                            level: vol.clamp(0.0, 1.0),
+                        },
+                    })
+                    .unwrap_or_default(),
                 ),
                 CastPlaybackCommand::Stop => (
                     "urn:x-cast:com.google.cast.media",
-                    serde_json::json!({"type": "STOP"}).to_string(),
+                    r#"{"type":"STOP"}"#.to_string(),
                 ),
             };
             CastWireCommand {
@@ -1237,12 +1577,24 @@ fn build_protocol_wire_command(
 }
 
 fn escape_xml(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1602,5 +1954,93 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(ctrl.discovered_devices().len(), MAX_DISCOVERED_DEVICES);
+    }
+
+    #[test]
+    fn security_ssdp_location_ssrf_media_crlf_and_mdns_spoof_hijack_hardening() {
+        let lan_src = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+
+        // 1. SSDP LOCATION anti-SSRF: domain name, uppercase scheme with wrong IP, userinfo,
+        //    dangerous scheme, control/whitespace, and port 0 MUST all be rejected
+        for bad_loc in [
+            "http://169.254.169.254.nip.io/latest/meta-data/",
+            "http://attacker.example/desc.xml",
+            "HTTP://169.254.169.254:80/desc.xml",
+            "http://user@192.168.1.50:1400/desc.xml",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://192.168.1.50:0/desc.xml",
+            "http://192.168.1.50:1400/desc.xml foo",
+        ] {
+            let pkt = format!(
+                "HTTP/1.1 200 OK\r\nLOCATION: {bad_loc}\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:bad-loc::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+            );
+            assert!(
+                matches!(
+                    parse_ssdp_response(pkt.as_bytes(), lan_src, 100),
+                    Err(CastError::MalformedSsdp(_))
+                ),
+                "Expected SSDP LOCATION '{bad_loc}' to be rejected"
+            );
+        }
+
+        // Valid uppercase scheme matching source_ip is accepted with validated_location preserved
+        let valid_upper = b"HTTP/1.1 200 OK\r\nLOCATION: HTTP://192.168.1.50:1400/desc.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:ok-upper::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+        let dev = parse_ssdp_response(valid_upper, lan_src, 100).expect("Valid uppercase HTTP URL");
+        assert_eq!(dev.port, 1400);
+        assert_eq!(
+            dev.location_url.as_deref(),
+            Some("HTTP://192.168.1.50:1400/desc.xml")
+        );
+
+        // 2. validate_media_url: CRLF with leading/trailing newlines, internal whitespace,
+        //    userinfo, loopback, and cloud metadata SSRF MUST be rejected
+        for bad_media in [
+            "\r\nhttps://media.example/v.mp4\r\n",
+            "https://media.example/v.mp4\r\nInjected: 1",
+            "https://media.example/has space.mp4",
+            "https://user:pass@media.example/v.mp4",
+            "http://127.0.0.1:8008/setup/eureka_info",
+            "http://localhost:8008/setup",
+            "http://sub.localhost/video.mp4",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8008/setup",
+            "http://[::ffff:127.0.0.1]/setup",
+            "http://[fe80::1]/video.mp4",
+        ] {
+            assert!(
+                matches!(validate_media_url(bad_media), Err(CastError::InvalidMediaUrl(_))),
+                "Expected media URL '{bad_media:?}' to be rejected"
+            );
+        }
+        assert!(validate_media_url("https://cdn.example/video.mp4").is_ok());
+
+        // 3. mDNS IP spoofing & port 0 rejection + active device hijack protection
+        let resp = build_synthetic_chromecast_mdns_response(); // A = 192.168.1.42, id = cc-abc123
+        let spoofed_src = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        let spoofed = parse_mdns_response(&resp, spoofed_src, 5000).expect("Parse packet");
+        assert!(
+            spoofed.is_empty(),
+            "mDNS response announcing 192.168.1.42 from 192.168.1.99 must be dropped"
+        );
+
+        // Active device hijack attempt via SSDP from a different LAN IP reusing the same device id
+        let mut ctrl = OptInCastController::new();
+        ctrl.begin_user_discovery_session(1000).unwrap();
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        ctrl.ingest_mdns_packet(&resp, legit_ip, 1001).unwrap();
+        ctrl.connect_device("cc-abc123").unwrap();
+
+        ctrl.begin_user_discovery_session(2000).unwrap();
+        let hijack_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 200));
+        let hijack_ssdp = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.200:8009/desc.xml\r\nST: urn:dial-multiscreen-org:service:dial:1\r\nUSN: cc-abc123::urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+        let _ = ctrl.ingest_ssdp_packet(hijack_ssdp, hijack_ip, 2001);
+
+        let active = ctrl.active_device().expect("Active device must still exist");
+        assert_eq!(active.ip_addr, legit_ip);
+        assert_eq!(
+            ctrl.mullvad_lan_exception_target().unwrap().target_ip,
+            legit_ip
+        );
     }
 }

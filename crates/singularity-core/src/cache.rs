@@ -33,33 +33,35 @@ fn accounted_entry_bytes(first_party_etld: &str, url: &str, stored_payload_len: 
 /// Classifies whether a MIME type represents compressible text/structured web content
 /// (HTML, CSS, JavaScript, JSON, SVG, XML, plain text) vs already-compressed binary media.
 pub fn is_compressible_mime(mime_type: &str) -> bool {
-    let base = mime_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let base = mime_type.split(';').next().unwrap_or("").trim();
     if base.is_empty() {
         return false;
     }
-    if base.starts_with("text/") {
+    if base.len() >= 5 && base.as_bytes()[..5].eq_ignore_ascii_case(b"text/") {
         return true;
     }
-    matches!(
-        base.as_str(),
-        "application/javascript"
-            | "application/x-javascript"
-            | "application/ecmascript"
-            | "application/json"
-            | "application/ld+json"
-            | "application/manifest+json"
-            | "application/xml"
-            | "application/xhtml+xml"
-            | "application/rss+xml"
-            | "application/atom+xml"
-            | "image/svg+xml"
-    ) || base.ends_with("+json")
-        || base.ends_with("+xml")
+    if base.len() >= 5 && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b"+json") {
+        return true;
+    }
+    if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b"+xml") {
+        return true;
+    }
+    const COMPRESSIBLE_EXACT: &[&str] = &[
+        "application/javascript",
+        "application/x-javascript",
+        "application/ecmascript",
+        "application/json",
+        "application/ld+json",
+        "application/manifest+json",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/rss+xml",
+        "application/atom+xml",
+        "image/svg+xml",
+    ];
+    COMPRESSIBLE_EXACT
+        .iter()
+        .any(|&m| base.eq_ignore_ascii_case(m))
 }
 
 /// Pure-Rust lossless RLE + LZ77-compact compressor tuned for HTML/CSS/JS/JSON/SVG cache assets.

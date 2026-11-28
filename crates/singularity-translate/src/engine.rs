@@ -5,7 +5,8 @@ use crate::detect::{detect_language, DetectionResult};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tra
         });
     }
     let file = fs::File::open(path)?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if (buf.len() as u64) > max_bytes {
@@ -39,6 +40,46 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tra
         });
     }
     Ok(buf)
+}
+
+fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), TranslateError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(TranslateError::InvalidPackJson(
+                "Refused to write to symlink or non-regular file".to_string(),
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+    }
+    use std::io::Write;
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(TranslateError::InvalidPackJson(
+            "Refused to write to non-regular file descriptor".to_string(),
+        ));
+    }
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[derive(Debug, Error)]
@@ -132,16 +173,16 @@ impl TranslationPrefs {
         if !self.enabled {
             return PageTranslationAction::Disabled;
         }
-        let detected = normalize_lang(detected_lang);
-        let target = normalize_lang(&self.target_lang);
+        let detected = normalize_lang_cow(detected_lang);
+        let target = normalize_lang_cow(&self.target_lang);
         if detected.is_empty() || detected == "und" || detected == target {
             return PageTranslationAction::AlreadyTargetLanguage;
         }
 
-        let host = normalize_host(site_host);
+        let host = normalize_host_cow(site_host);
         if !host.is_empty()
             && self.never_translate_sites.iter().any(|blocked| {
-                host == *blocked
+                host.as_ref() == blocked.as_str()
                     || host
                         .strip_suffix(blocked.as_str())
                         .is_some_and(|prefix| prefix.ends_with('.'))
@@ -150,11 +191,11 @@ impl TranslationPrefs {
             return PageTranslationAction::NeverTranslateSite;
         }
 
-        if self.never_translate_langs.contains(&detected) {
+        if self.never_translate_langs.contains(detected.as_ref()) {
             return PageTranslationAction::NeverTranslateLanguage;
         }
 
-        if self.always_translate_langs.contains(&detected) {
+        if self.always_translate_langs.contains(detected.as_ref()) {
             return PageTranslationAction::AutoTranslate;
         }
 
@@ -215,13 +256,20 @@ impl OfflineLanguagePack {
         validate_lang_code(&src)?;
         validate_lang_code(&dst)?;
 
+        if (payload_bytes.len() as u64) > MAX_PACK_PAYLOAD_BYTES {
+            return Err(TranslateError::PackSizeMismatch {
+                expected: MAX_PACK_PAYLOAD_BYTES,
+                actual: payload_bytes.len() as u64,
+            });
+        }
+
         let id = format!("{src}-{dst}");
         let version = version.into();
         let size_bytes = payload_bytes.len() as u64;
         let sha256_hex = hex::encode(Sha256::digest(payload_bytes));
         let signer_pubkey_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
-        let msg = canonical_pack_signing_bytes(&id, &version, size_bytes, &sha256_hex);
+        let msg = canonical_pack_signing_bytes(&src, &dst, &version, size_bytes, &sha256_hex);
         let signature: Signature = signing_key.sign(&msg);
 
         Ok(Self {
@@ -254,6 +302,13 @@ impl OfflineLanguagePack {
             )));
         }
 
+        if (payload_bytes.len() as u64) > MAX_PACK_PAYLOAD_BYTES {
+            return Err(TranslateError::PackSizeMismatch {
+                expected: MAX_PACK_PAYLOAD_BYTES,
+                actual: payload_bytes.len() as u64,
+            });
+        }
+
         if payload_bytes.len() as u64 != self.size_bytes {
             return Err(TranslateError::PackSizeMismatch {
                 expected: self.size_bytes,
@@ -262,7 +317,7 @@ impl OfflineLanguagePack {
         }
 
         let computed_hash = hex::encode(Sha256::digest(payload_bytes));
-        if computed_hash != self.sha256_hex.to_ascii_lowercase() {
+        if !computed_hash.eq_ignore_ascii_case(&self.sha256_hex) {
             return Err(TranslateError::PackHashMismatch {
                 expected: self.sha256_hex.clone(),
                 actual: computed_hash,
@@ -292,7 +347,8 @@ impl OfflineLanguagePack {
         let signature = Signature::from_bytes(&sig_arr);
 
         let msg = canonical_pack_signing_bytes(
-            &self.id,
+            &self.source_lang,
+            &self.target_lang,
             &self.version,
             self.size_bytes,
             &computed_hash,
@@ -304,8 +360,9 @@ impl OfflineLanguagePack {
         Ok(())
     }
 
-    /// Verifies `payload_bytes` cryptographically and installs both the payload and manifest
-    /// under `<root>/models/translate/`.
+    /// Verifies `payload_bytes` cryptographically and structurally (valid `LocalTranslationTable`
+    /// whose language pair matches the signed manifest), then installs both the payload and
+    /// manifest under `<root>/models/translate/` without following symlinks.
     pub fn install_verified(
         &self,
         root: &Path,
@@ -313,31 +370,67 @@ impl OfflineLanguagePack {
         trusted_pubkey_hex: &str,
     ) -> Result<PathBuf, TranslateError> {
         self.verify_payload(payload_bytes, trusted_pubkey_hex)?;
+        let table: LocalTranslationTable = serde_json::from_slice(payload_bytes)
+            .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
+        if normalize_lang(&table.source_lang) != self.source_lang
+            || normalize_lang(&table.target_lang) != self.target_lang
+        {
+            return Err(TranslateError::InvalidPackJson(
+                "Payload language pair does not match signed manifest".to_string(),
+            ));
+        }
+
+        let models_dir = root.join("models");
+        if let Ok(meta) = fs::symlink_metadata(&models_dir) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(TranslateError::InvalidPackJson(
+                    "Refused symlinked translation models parent directory".to_string(),
+                ));
+            }
+        }
         let dir = Self::models_translate_dir(root);
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(TranslateError::InvalidPackJson(
+                    "Refused symlinked translation models directory".to_string(),
+                ));
+            }
+        }
         fs::create_dir_all(&dir)?;
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(TranslateError::InvalidPackJson(
+                "Refused symlinked translation models directory".to_string(),
+            ));
+        }
 
         let payload_path = self.payload_path(root)?;
         let manifest_path = self.manifest_path(root)?;
 
-        fs::write(&payload_path, payload_bytes)?;
+        write_regular_file_no_symlink(&payload_path, payload_bytes)?;
         let manifest_json = serde_json::to_vec_pretty(self)
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
-        fs::write(&manifest_path, manifest_json)?;
+        write_regular_file_no_symlink(&manifest_path, &manifest_json)?;
 
         Ok(payload_path)
     }
 }
 
 fn canonical_pack_signing_bytes(
-    id: &str,
+    source_lang: &str,
+    target_lang: &str,
     version: &str,
     size_bytes: u64,
     sha256_hex: &str,
 ) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(128 + id.len() + version.len() + sha256_hex.len());
+    let mut msg = Vec::with_capacity(
+        128 + source_lang.len() + target_lang.len() + version.len() + sha256_hex.len(),
+    );
     msg.extend_from_slice(PACK_SIGNING_DOMAIN);
     msg.push(0x00);
-    msg.extend_from_slice(id.as_bytes());
+    msg.extend_from_slice(source_lang.as_bytes());
+    msg.push(0x00);
+    msg.extend_from_slice(target_lang.as_bytes());
     msg.push(0x00);
     msg.extend_from_slice(version.as_bytes());
     msg.push(0x00);
@@ -360,14 +453,18 @@ pub struct LocalTranslationTable {
 
 #[derive(Debug, Clone, Default)]
 struct LexiconPair {
-    phrases: BTreeMap<String, String>,
-    words: BTreeMap<String, String>,
+    phrases: HashMap<String, String>,
+    words: HashMap<String, String>,
     max_phrase_words: usize,
 }
 
 impl LexiconPair {
     fn from_slices(phrases: &[(&str, &str)], words: &[(&str, &str)]) -> Self {
-        let mut pair = Self::default();
+        let mut pair = Self {
+            phrases: HashMap::with_capacity(phrases.len()),
+            words: HashMap::with_capacity(words.len()),
+            max_phrase_words: 0,
+        };
         for &(src, dst) in phrases {
             pair.insert_phrase(src, dst);
         }
@@ -391,9 +488,11 @@ impl LexiconPair {
     }
 
     fn merge_table(&mut self, table: &LocalTranslationTable) {
+        self.phrases.reserve(table.phrases.len());
         for (k, v) in &table.phrases {
             self.insert_phrase(k, v);
         }
+        self.words.reserve(table.words.len());
         for (k, v) in &table.words {
             self.insert_word(k, v);
         }
@@ -404,7 +503,7 @@ impl LexiconPair {
 /// and cryptographically verified local JSON pack loading.
 pub struct OfflineTranslationEngine {
     prefs: TranslationPrefs,
-    lexicons: BTreeMap<(String, String), LexiconPair>,
+    lexicons: BTreeMap<String, BTreeMap<String, LexiconPair>>,
     installed_packs: BTreeMap<String, OfflineLanguagePack>,
 }
 
@@ -417,19 +516,36 @@ impl Default for OfflineTranslationEngine {
 impl OfflineTranslationEngine {
     /// Creates an offline translation engine preloaded with built-in FR↔EN, ES↔EN, and DE↔EN packs.
     pub fn new(prefs: TranslationPrefs) -> Self {
+        fn insert_builtin(
+            lexicons: &mut BTreeMap<String, BTreeMap<String, LexiconPair>>,
+            src: &str,
+            dst: &str,
+            pair: LexiconPair,
+        ) {
+            lexicons
+                .entry(src.to_string())
+                .or_default()
+                .insert(dst.to_string(), pair);
+        }
+
         let mut lexicons = BTreeMap::new();
-        lexicons.insert(("fr".into(), "en".into()), builtin_fr_en());
-        lexicons.insert(("en".into(), "fr".into()), builtin_en_fr());
-        lexicons.insert(("es".into(), "en".into()), builtin_es_en());
-        lexicons.insert(("en".into(), "es".into()), builtin_en_es());
-        lexicons.insert(("de".into(), "en".into()), builtin_de_en());
-        lexicons.insert(("en".into(), "de".into()), builtin_en_de());
+        insert_builtin(&mut lexicons, "fr", "en", builtin_fr_en());
+        insert_builtin(&mut lexicons, "en", "fr", builtin_en_fr());
+        insert_builtin(&mut lexicons, "es", "en", builtin_es_en());
+        insert_builtin(&mut lexicons, "en", "es", builtin_en_es());
+        insert_builtin(&mut lexicons, "de", "en", builtin_de_en());
+        insert_builtin(&mut lexicons, "en", "de", builtin_en_de());
 
         Self {
             prefs,
             lexicons,
             installed_packs: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    fn get_lexicon(&self, src: &str, dst: &str) -> Option<&LexiconPair> {
+        self.lexicons.get(src).and_then(|targets| targets.get(dst))
     }
 
     pub fn prefs(&self) -> &TranslationPrefs {
@@ -446,7 +562,13 @@ impl OfflineTranslationEngine {
 
     /// Lists all directly available `(source_lang, target_lang)` pairs.
     pub fn available_pairs(&self) -> Vec<(String, String)> {
-        self.lexicons.keys().cloned().collect()
+        let mut pairs = Vec::new();
+        for (src, targets) in &self.lexicons {
+            for dst in targets.keys() {
+                pairs.push((src.clone(), dst.clone()));
+            }
+        }
+        pairs
     }
 
     /// Merges a local `LocalTranslationTable` into the engine without touching any network.
@@ -456,7 +578,9 @@ impl OfflineTranslationEngine {
         validate_lang_code(&src)?;
         validate_lang_code(&dst)?;
         self.lexicons
-            .entry((src, dst))
+            .entry(src)
+            .or_default()
+            .entry(dst)
             .or_default()
             .merge_table(&table);
         Ok(())
@@ -534,7 +658,15 @@ impl OfflineTranslationEngine {
             if pack.verify_payload(&payload_bytes, trusted_pubkey_hex).is_err() {
                 continue;
             }
-            if self.load_table_json(&payload_bytes).is_err() {
+            let Ok(table) = serde_json::from_slice::<LocalTranslationTable>(&payload_bytes) else {
+                continue;
+            };
+            if normalize_lang(&table.source_lang) != pack.source_lang
+                || normalize_lang(&table.target_lang) != pack.target_lang
+            {
+                continue;
+            }
+            if self.load_table(table).is_err() {
                 continue;
             }
             self.installed_packs.insert(pack.id.clone(), pack);
@@ -556,8 +688,8 @@ impl OfflineTranslationEngine {
         dst: &str,
         nodes: &[String],
     ) -> Result<Vec<String>, TranslateError> {
-        let src_norm = normalize_lang(src);
-        let dst_norm = normalize_lang(dst);
+        let src_norm = normalize_lang_cow(src);
+        let dst_norm = normalize_lang_cow(dst);
         validate_lang_code(&src_norm)?;
         validate_lang_code(&dst_norm)?;
 
@@ -565,32 +697,51 @@ impl OfflineTranslationEngine {
             return Ok(nodes.to_vec());
         }
 
-        if let Some(direct) = self.lexicons.get(&(src_norm.clone(), dst_norm.clone())) {
-            return Ok(nodes
-                .iter()
-                .map(|node| translate_node_preserving_markup(node, direct, &src_norm, &dst_norm))
-                .collect());
+        let mut key_buf = String::with_capacity(64);
+        if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
+            let mut out = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                out.push(translate_node_preserving_markup(
+                    node,
+                    direct,
+                    &src_norm,
+                    &dst_norm,
+                    &mut key_buf,
+                ));
+            }
+            return Ok(out);
         }
 
         // Offline pivot via English if both legs exist (e.g. fr -> en -> de)
         if src_norm != "en" && dst_norm != "en" {
             if let (Some(leg1), Some(leg2)) = (
-                self.lexicons.get(&(src_norm.clone(), "en".to_string())),
-                self.lexicons.get(&("en".to_string(), dst_norm.clone())),
+                self.get_lexicon(&src_norm, "en"),
+                self.get_lexicon("en", &dst_norm),
             ) {
-                return Ok(nodes
-                    .iter()
-                    .map(|node| {
-                        let mid = translate_node_preserving_markup(node, leg1, &src_norm, "en");
-                        translate_node_preserving_markup(&mid, leg2, "en", &dst_norm)
-                    })
-                    .collect());
+                let mut out = Vec::with_capacity(nodes.len());
+                for node in nodes {
+                    let mid = translate_node_preserving_markup(
+                        node,
+                        leg1,
+                        &src_norm,
+                        "en",
+                        &mut key_buf,
+                    );
+                    out.push(translate_node_preserving_markup(
+                        &mid,
+                        leg2,
+                        "en",
+                        &dst_norm,
+                        &mut key_buf,
+                    ));
+                }
+                return Ok(out);
             }
         }
 
         Err(TranslateError::UnsupportedLanguagePair {
-            src: src_norm,
-            dst: dst_norm,
+            src: src_norm.into_owned(),
+            dst: dst_norm.into_owned(),
         })
     }
 
@@ -601,8 +752,52 @@ impl OfflineTranslationEngine {
         dst: &str,
         text: &str,
     ) -> Result<String, TranslateError> {
-        let mut out = self.translate_batch(src, dst, &[text.to_string()])?;
-        Ok(out.pop().unwrap_or_default())
+        let src_norm = normalize_lang_cow(src);
+        let dst_norm = normalize_lang_cow(dst);
+        validate_lang_code(&src_norm)?;
+        validate_lang_code(&dst_norm)?;
+
+        if src_norm == dst_norm {
+            return Ok(text.to_string());
+        }
+
+        let mut key_buf = String::with_capacity(64);
+        if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
+            return Ok(translate_node_preserving_markup(
+                text,
+                direct,
+                &src_norm,
+                &dst_norm,
+                &mut key_buf,
+            ));
+        }
+
+        if src_norm != "en" && dst_norm != "en" {
+            if let (Some(leg1), Some(leg2)) = (
+                self.get_lexicon(&src_norm, "en"),
+                self.get_lexicon("en", &dst_norm),
+            ) {
+                let mid = translate_node_preserving_markup(
+                    text,
+                    leg1,
+                    &src_norm,
+                    "en",
+                    &mut key_buf,
+                );
+                return Ok(translate_node_preserving_markup(
+                    &mid,
+                    leg2,
+                    "en",
+                    &dst_norm,
+                    &mut key_buf,
+                ));
+            }
+        }
+
+        Err(TranslateError::UnsupportedLanguagePair {
+            src: src_norm.into_owned(),
+            dst: dst_norm.into_owned(),
+        })
     }
 }
 
@@ -667,14 +862,14 @@ fn is_inline_html_tag(candidate: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
-#[derive(Debug, Clone)]
-enum TextToken {
-    Word(String),
-    Literal(String),
+#[derive(Debug, Clone, Copy)]
+enum TextToken<'a> {
+    Word(&'a str),
+    Literal(&'a str),
 }
 
-fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
-    let mut tokens = Vec::new();
+fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>> {
+    let mut tokens = Vec::with_capacity((text.len() / 4).saturating_add(4));
     let mut chars = text.char_indices().peekable();
 
     while let Some(&(start, ch)) = chars.peek() {
@@ -692,19 +887,17 @@ fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
                 end = idx + c.len_utf8();
                 chars.next();
             }
-            tokens.push(TextToken::Literal(text[start..end].to_string()));
+            tokens.push(TextToken::Literal(&text[start..end]));
             continue;
         }
 
         // Preserve `{0}` / `{{var}}` placeholders verbatim
         if ch == '{' {
             let mut end = start;
-            let mut closed = false;
             while let Some(&(idx, c)) = chars.peek() {
                 end = idx + c.len_utf8();
                 chars.next();
                 if c == '}' {
-                    closed = true;
                     if chars.peek().is_some_and(|&(_, next_c)| next_c == '}') {
                         let (idx2, c2) = chars.next().unwrap();
                         end = idx2 + c2.len_utf8();
@@ -715,11 +908,7 @@ fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
                     break;
                 }
             }
-            if closed {
-                tokens.push(TextToken::Literal(text[start..end].to_string()));
-                continue;
-            }
-            tokens.push(TextToken::Literal(text[start..end].to_string()));
+            tokens.push(TextToken::Literal(&text[start..end]));
             continue;
         }
 
@@ -735,7 +924,7 @@ fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
                     break;
                 }
             }
-            tokens.push(TextToken::Literal(text[start..end].to_string()));
+            tokens.push(TextToken::Literal(&text[start..end]));
             continue;
         }
 
@@ -753,12 +942,12 @@ fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
             // Strip trailing apostrophe back to literal if word ended with one
             let trimmed = slice.trim_end_matches(['\'', '’']);
             if !trimmed.is_empty() {
-                tokens.push(TextToken::Word(trimmed.to_string()));
+                tokens.push(TextToken::Word(trimmed));
                 if trimmed.len() < slice.len() {
-                    tokens.push(TextToken::Literal(slice[trimmed.len()..].to_string()));
+                    tokens.push(TextToken::Literal(&slice[trimmed.len()..]));
                 }
             } else {
-                tokens.push(TextToken::Literal(slice.to_string()));
+                tokens.push(TextToken::Literal(slice));
             }
         } else {
             let mut end = start;
@@ -769,7 +958,7 @@ fn tokenize_text_preserving_punctuation(text: &str) -> Vec<TextToken> {
                 end = idx + c.len_utf8();
                 chars.next();
             }
-            tokens.push(TextToken::Literal(text[start..end].to_string()));
+            tokens.push(TextToken::Literal(&text[start..end]));
         }
     }
 
@@ -781,39 +970,59 @@ fn translate_node_preserving_markup(
     lexicon: &LexiconPair,
     src_lang: &str,
     dst_lang: &str,
+    key_buf: &mut String,
 ) -> String {
-    let mut out = String::with_capacity(node.len() + 16);
+    let mut out = String::with_capacity(node.len().saturating_add(16));
     let mut at_sentence_start = true;
     for seg in split_inline_markup(node) {
         match seg {
             MarkupSegment::Tag(tag) => out.push_str(tag),
             MarkupSegment::Text(text) => {
-                out.push_str(&translate_text_segment(
+                translate_text_segment_into(
                     text,
                     lexicon,
                     src_lang,
                     dst_lang,
                     &mut at_sentence_start,
-                ));
+                    &mut out,
+                    key_buf,
+                );
             }
         }
     }
     out
 }
 
-fn translate_text_segment(
+fn push_normalized_word(buf: &mut String, word: &str) {
+    for ch in word.chars() {
+        if ch == '’' {
+            buf.push('\'');
+        } else if ch.is_ascii() {
+            buf.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        }
+    }
+}
+
+fn translate_text_segment_into(
     text: &str,
     lexicon: &LexiconPair,
     src_lang: &str,
     dst_lang: &str,
     at_sentence_start: &mut bool,
-) -> String {
+    out: &mut String,
+    key_buf: &mut String,
+) {
     let tokens = tokenize_text_preserving_punctuation(text);
-    let mut out = String::with_capacity(text.len() + 16);
+    let max_window = lexicon.max_phrase_words.clamp(1, 5);
+    let mut orig_words = [""; 5];
     let mut i = 0usize;
 
     while i < tokens.len() {
-        match &tokens[i] {
+        match tokens[i] {
             TextToken::Literal(lit) => {
                 if lit
                     .chars()
@@ -826,97 +1035,103 @@ fn translate_text_segment(
             }
             TextToken::Word(first_word) => {
                 // Attempt longest greedy multi-word phrase match (words separated by single ASCII space)
-                let max_window = lexicon.max_phrase_words.clamp(1, 5);
-                let mut matched_phrase: Option<(usize, String, Vec<&str>)> = None;
+                let mut matched_phrase: Option<(usize, &str, usize)> = None;
 
                 if max_window > 1 {
                     for word_count in (2..=max_window).rev() {
-                        if let Some((end_token_idx, orig_words)) =
-                            collect_consecutive_space_words(&tokens, i, word_count)
-                        {
-                            let key = orig_words
-                                .iter()
-                                .map(|w| w.replace('’', "'").to_lowercase())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if let Some(translated) = lexicon.phrases.get(&key) {
+                        if let Some(end_token_idx) = collect_consecutive_space_words(
+                            &tokens,
+                            i,
+                            word_count,
+                            &mut orig_words,
+                        ) {
+                            key_buf.clear();
+                            for (w_idx, &w) in orig_words[..word_count].iter().enumerate() {
+                                if w_idx > 0 {
+                                    key_buf.push(' ');
+                                }
+                                push_normalized_word(key_buf, w);
+                            }
+                            if let Some(translated) = lexicon.phrases.get(key_buf.as_str()) {
                                 matched_phrase =
-                                    Some((end_token_idx, translated.clone(), orig_words));
+                                    Some((end_token_idx, translated.as_str(), word_count));
                                 break;
                             }
                         }
                     }
                 }
 
-                if let Some((next_idx, translated, orig_words)) = matched_phrase {
-                    let styled = apply_phrase_casing(&orig_words, &translated);
-                    out.push_str(&styled);
+                if let Some((next_idx, translated, word_count)) = matched_phrase {
+                    push_phrase_cased(out, &orig_words[..word_count], translated);
                     *at_sentence_start = false;
                     i = next_idx;
                     continue;
                 }
 
                 // Single-word translation (including French elisions like `l'utilisateur`, `d'accord`)
-                let translated_word = translate_single_word(
+                translate_single_word_into(
                     first_word,
                     lexicon,
                     src_lang,
                     dst_lang,
                     *at_sentence_start,
+                    out,
+                    key_buf,
                 );
-                out.push_str(&translated_word);
                 *at_sentence_start = false;
                 i += 1;
             }
         }
     }
-
-    out
 }
 
-fn collect_consecutive_space_words(
-    tokens: &[TextToken],
+fn collect_consecutive_space_words<'a>(
+    tokens: &[TextToken<'a>],
     start: usize,
     word_count: usize,
-) -> Option<(usize, Vec<&str>)> {
-    let mut words = Vec::with_capacity(word_count);
+    out_words: &mut [&'a str; 5],
+) -> Option<usize> {
     let mut idx = start;
-    for k in 0..word_count {
+    for slot in out_words.iter_mut().take(word_count) {
         match tokens.get(idx) {
-            Some(TextToken::Word(w)) => words.push(w.as_str()),
+            Some(TextToken::Word(w)) => *slot = *w,
             _ => return None,
         }
         idx += 1;
-        if k + 1 < word_count {
+        if idx < start + word_count * 2 - 1 {
             match tokens.get(idx) {
-                Some(TextToken::Literal(lit)) if lit == " " => idx += 1,
+                Some(TextToken::Literal(" ")) => idx += 1,
                 _ => return None,
             }
         }
     }
-    Some((idx, words))
+    Some(idx)
 }
 
-fn translate_single_word(
+fn translate_single_word_into(
     word: &str,
     lexicon: &LexiconPair,
     src_lang: &str,
     dst_lang: &str,
     at_sentence_start: bool,
-) -> String {
+    out: &mut String,
+    key_buf: &mut String,
+) {
     let suppress_mid_sentence_title = src_lang == "de" && dst_lang != "de" && !at_sentence_start;
-    let normalized = word.replace('’', "'").to_lowercase();
+    key_buf.clear();
+    push_normalized_word(key_buf, word);
     if let Some(direct) = lexicon
         .words
-        .get(&normalized)
-        .or_else(|| lexicon.phrases.get(&normalized))
+        .get(key_buf.as_str())
+        .or_else(|| lexicon.phrases.get(key_buf.as_str()))
     {
-        return apply_word_casing(word, direct, suppress_mid_sentence_title);
+        push_word_cased(out, word, direct, suppress_mid_sentence_title);
+        return;
     }
 
     // Handle French elisions (l', d', qu', n', c', j', s') cleanly
     if src_lang == "fr" {
-        if let Some((prefix, stem)) = normalized.split_once('\'') {
+        if let Some((prefix, stem)) = key_buf.split_once('\'') {
             let translated_prefix = match prefix {
                 "l" => Some("the"),
                 "d" => Some("of"),
@@ -933,41 +1148,127 @@ fn translate_single_word(
                     .get(stem)
                     .map(|s| s.as_str())
                     .unwrap_or(stem);
-                let combined = format!("{p_tr} {stem_tr}");
-                return apply_word_casing(word, &combined, false);
+                push_elision_cased(out, word, p_tr, stem_tr);
+                return;
             }
         }
     }
 
     // Unknown proper noun / technical term preserved verbatim
-    word.to_string()
+    out.push_str(word);
 }
 
-fn apply_word_casing(
+#[derive(Clone, Copy)]
+enum WordCasing {
+    Keep,
+    AllUpper,
+    CapitalizeFirst,
+}
+
+fn classify_word_casing(original: &str, suppress_mid_sentence_title: bool) -> WordCasing {
+    let mut alpha_count = 0usize;
+    let mut first_upper = false;
+    let mut all_upper = true;
+    for ch in original.chars() {
+        if ch.is_alphabetic() {
+            let is_up = ch.is_uppercase();
+            if alpha_count == 0 {
+                first_upper = is_up;
+            }
+            if !is_up {
+                all_upper = false;
+            }
+            alpha_count += 1;
+        }
+    }
+    if alpha_count == 0 {
+        WordCasing::Keep
+    } else if alpha_count > 1 && all_upper {
+        WordCasing::AllUpper
+    } else if first_upper && !suppress_mid_sentence_title {
+        WordCasing::CapitalizeFirst
+    } else {
+        WordCasing::Keep
+    }
+}
+
+fn push_uppercased(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+        }
+    }
+}
+
+fn push_capitalized_first(out: &mut String, s: &str) {
+    let mut chars = s.chars();
+    if let Some(first) = chars.next() {
+        if first.is_ascii() {
+            out.push(first.to_ascii_uppercase());
+        } else {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+        }
+        out.push_str(chars.as_str());
+    }
+}
+
+fn push_word_cased(
+    out: &mut String,
     original: &str,
     translated: &str,
     suppress_mid_sentence_title: bool,
-) -> String {
-    let alpha_chars: Vec<char> = original.chars().filter(|c| c.is_alphabetic()).collect();
-    if alpha_chars.is_empty() {
-        return translated.to_string();
+) {
+    match classify_word_casing(original, suppress_mid_sentence_title) {
+        WordCasing::AllUpper => push_uppercased(out, translated),
+        WordCasing::CapitalizeFirst => push_capitalized_first(out, translated),
+        WordCasing::Keep => out.push_str(translated),
     }
-    if alpha_chars.len() > 1 && alpha_chars.iter().all(|c| c.is_uppercase()) {
-        return translated.to_uppercase();
-    }
-    if alpha_chars[0].is_uppercase() && !suppress_mid_sentence_title {
-        return capitalize_first(translated);
-    }
-    translated.to_string()
 }
 
-fn apply_phrase_casing(orig_words: &[&str], translated: &str) -> String {
+fn push_elision_cased(out: &mut String, original: &str, p_tr: &str, stem_tr: &str) {
+    match classify_word_casing(original, false) {
+        WordCasing::AllUpper => {
+            push_uppercased(out, p_tr);
+            out.push(' ');
+            push_uppercased(out, stem_tr);
+        }
+        WordCasing::CapitalizeFirst => {
+            push_capitalized_first(out, p_tr);
+            out.push(' ');
+            out.push_str(stem_tr);
+        }
+        WordCasing::Keep => {
+            out.push_str(p_tr);
+            out.push(' ');
+            out.push_str(stem_tr);
+        }
+    }
+}
+
+fn push_phrase_cased(out: &mut String, orig_words: &[&str], translated: &str) {
     let all_upper = orig_words.iter().all(|w| {
-        let alphas: Vec<char> = w.chars().filter(|c| c.is_alphabetic()).collect();
-        !alphas.is_empty() && alphas.iter().all(|c| c.is_uppercase())
+        let mut has_alpha = false;
+        let mut all_up = true;
+        for ch in w.chars() {
+            if ch.is_alphabetic() {
+                has_alpha = true;
+                if !ch.is_uppercase() {
+                    all_up = false;
+                    break;
+                }
+            }
+        }
+        has_alpha && all_up
     });
     if all_upper {
-        return translated.to_uppercase();
+        push_uppercased(out, translated);
+        return;
     }
     if let Some(first) = orig_words.first() {
         if first
@@ -975,45 +1276,106 @@ fn apply_phrase_casing(orig_words: &[&str], translated: &str) -> String {
             .find(|c| c.is_alphabetic())
             .is_some_and(|c| c.is_uppercase())
         {
-            return capitalize_first(translated);
+            push_capitalized_first(out, translated);
+            return;
         }
     }
-    translated.to_string()
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-    }
+    out.push_str(translated);
 }
 
 fn normalize_lang(lang: &str) -> String {
     lang.trim().to_ascii_lowercase()
 }
 
+fn normalize_lang_cow(lang: &str) -> Cow<'_, str> {
+    let trimmed = lang.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+fn normalize_host_cow(host: &str) -> Cow<'_, str> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let needs_slow_path = trimmed.ends_with('.')
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_uppercase()
+                || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@' | b'[' | b':')
+        });
+    if !needs_slow_path {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(normalize_host(trimmed))
+    }
+}
+
 fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
+    let trimmed = host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if let Some((_, rest)) = trimmed.split_once("://") {
+        rest
+    } else {
+        trimmed.as_str()
+    };
+
+    let authority = without_scheme
+        .split(['/', '?', '#', '\\'])
         .next()
-        .unwrap_or("")
+        .unwrap_or("");
+    if authority.is_empty() {
+        return String::new();
+    }
+
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+
+    if let Some(after_lb) = host_port.strip_prefix('[') {
+        let Some((v6_inner, _after_rb)) = after_lb.split_once(']') else {
+            return String::new();
+        };
+        if v6_inner.is_empty() {
+            return String::new();
+        }
+        let canonical = v6_inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| v6_inner.to_string());
+        return format!("[{canonical}]");
+    }
+
+    if let Ok(addr) = host_port.parse::<std::net::Ipv6Addr>() {
+        return format!("[{addr}]");
+    }
+
+    host_port
         .split(':')
         .next()
         .unwrap_or("")
         .trim_end_matches('.')
-        .to_ascii_lowercase()
+        .to_string()
 }
 
 fn normalize_phrase_key(phrase: &str) -> String {
-    phrase
-        .replace('’', "'")
-        .split_whitespace()
-        .map(|w| w.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(phrase.len());
+    for (idx, word) in phrase.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        push_normalized_word(&mut out, word);
+    }
+    out
 }
 
 fn validate_lang_code(code: &str) -> Result<(), TranslateError> {
@@ -1667,5 +2029,85 @@ mod tests {
         assert!(reloaded.translate_text("pt", "en", "ola").is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_signing_bytes_distinguish_hyphenated_language_codes_and_validate_payload_before_write() {
+        let m1 = canonical_pack_signing_bytes("zh-cn", "en", "1.0.0", 42, "abcd");
+        let m2 = canonical_pack_signing_bytes("zh", "cn-en", "1.0.0", 42, "abcd");
+        assert_ne!(m1, m2);
+
+        let root = unique_temp_root("validate_before_write");
+        let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let trusted_pub = hex::encode(signing_key.verifying_key().as_bytes());
+
+        // 1. Signed invalid JSON must NOT be written to disk
+        let bad_json = b"{not valid json}";
+        let bad_pack =
+            OfflineLanguagePack::create_signed("it", "en", "1.0.0", bad_json, &signing_key)
+                .unwrap();
+        assert!(matches!(
+            bad_pack.install_verified(&root, bad_json, &trusted_pub),
+            Err(TranslateError::InvalidPackJson(_))
+        ));
+        assert!(!bad_pack.payload_path(&root).unwrap().exists());
+
+        // 2. Signed valid JSON whose table language pair mismatches manifest must NOT be written
+        let mismatched_table = LocalTranslationTable {
+            source_lang: "fr".to_string(),
+            target_lang: "de".to_string(),
+            phrases: BTreeMap::new(),
+            words: BTreeMap::new(),
+        };
+        let mismatched_bytes = serde_json::to_vec(&mismatched_table).unwrap();
+        let mismatched_pack = OfflineLanguagePack::create_signed(
+            "it",
+            "en",
+            "1.0.0",
+            &mismatched_bytes,
+            &signing_key,
+        )
+        .unwrap();
+        assert!(matches!(
+            mismatched_pack.install_verified(&root, &mismatched_bytes, &trusted_pub),
+            Err(TranslateError::InvalidPackJson(_))
+        ));
+        assert!(!mismatched_pack.payload_path(&root).unwrap().exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_host_blocks_never_translate_sites_bypasses() {
+        assert_eq!(normalize_host("HTTPS://bank.example/login"), "bank.example");
+        assert_eq!(
+            normalize_host("https://user:pass@bank.example:8443/path?x=1#top"),
+            "bank.example"
+        );
+        assert_eq!(
+            normalize_host("https://a@b@bank.example/"),
+            "bank.example"
+        );
+        assert_eq!(normalize_host("https://[::1]:8080/login"), "[::1]");
+        assert_eq!(normalize_host("https://[0:0:0:0:0:0:0:1]:8080"), "[::1]");
+        assert_eq!(normalize_host("::1"), "[::1]");
+
+        let mut prefs = TranslationPrefs::default();
+        prefs.add_always_translate_lang("fr");
+        prefs.add_never_translate_site("bank.example");
+        prefs.add_never_translate_site("[::1]");
+
+        assert_eq!(
+            prefs.evaluate_page_policy("fr", "HTTPS://bank.example/login"),
+            PageTranslationAction::NeverTranslateSite
+        );
+        assert_eq!(
+            prefs.evaluate_page_policy("fr", "https://user:pass@sub.bank.example:8443"),
+            PageTranslationAction::NeverTranslateSite
+        );
+        assert_eq!(
+            prefs.evaluate_page_policy("fr", "https://[::1]:8080/secret"),
+            PageTranslationAction::NeverTranslateSite
+        );
     }
 }

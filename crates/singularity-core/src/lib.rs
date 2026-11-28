@@ -408,7 +408,7 @@ mod tests {
         let jp = render_scriptlet("json-prune", &["adPlacements playerAds".into()]).unwrap();
         assert!(jp.contains("adPlacements playerAds"));
         let nfi = render_scriptlet("no-fetch-if", &["/telemetry/".into()]).unwrap();
-        assert!(nfi.contains("/telemetry/"));
+        assert!(nfi.contains(r"\/telemetry\/"));
 
         // Verify filter list subscriptions catalogue (all 10 standard lists + custom CRUD + ETag)
         let mut engine = UBlockNetworkEngine::default();

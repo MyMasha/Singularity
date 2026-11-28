@@ -1,9 +1,19 @@
+[build]
+# Explicitly enable metadata pipelining (.rmeta emitted before codegen completes).
+pipelining = true
+# Machine-specific parallelism tuning (e.g. Ryzen 5 5500 6C/12T / 16 MB L3): keep commented here
+# so 2-4 core CI runners are never oversubscribed; set `jobs = 10` in `~/.cargo/config.toml` locally.
+# jobs = 10
+
 [target.x86_64-pc-windows-msvc]
 # Fast bundled LLD linker from the Rust sysroot (no machine-specific paths; works identically on
 # local Windows and GitHub Actions `windows-latest`, and preserves /DELAYLOAD:libcef.dll,
 # /DEPENDENTLOADFLAG:0x800, /STACK:0x800000, and MSVC .res resources). Both flags live in `rustflags`
-# so any external `RUSTFLAGS` override never leaves `linker=rust-lld` without `linker-flavor=lld-link`.
-rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]
+# so any external target rustflags override never leaves `linker=rust-lld` without `linker-flavor=lld-link`.
+rustflags = [
+    "-C", "linker=rust-lld",
+    "-C", "linker-flavor=lld-link",
+]
 
 [target.x86_64-pc-windows-gnullvm]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
@@ -12,3 +22,10 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
 # Default local Windows CEF 150 (OBS 7871, H.264/AAC) SDK staged via `python scripts/prepare-cef-win64.py .cef-sdk`.
 # Non-forced: CI workflows and explicit user `CEF_PATH` environment variables always take precedence.
 CEF_PATH = { value = ".cef-sdk", relative = true }
+# Prevent silent fallback to Spotify's non-H.264 CDN and keep env uniform with dev-env-win64.ps1 / CI.
+CEF_DOWNLOAD_URL = "http://127.0.0.1:1/forbidden-spotify-fallback"
+
+[alias]
+b-fast = "build --profile release-fast --bin singularity"
+t-fast = "test --workspace --locked"
+chk = "check --workspace --all-targets --locked"

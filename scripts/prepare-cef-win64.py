@@ -29,13 +29,18 @@ from pathlib import Path
 
 OBS_CEF_URL = "https://cdn-fastly.obsproject.com/downloads/cef_binary_7871_windows_x64.zip"
 OBS_CEF_SHA256 = "54cd191a3f56bb1f05be22b95e1fa8041061b38bd5fe94e0776fb34dd599f341"
+# Pinned deterministic SHA-256 over the ENTIRE staged CEF directory tree (libcef_dll/, include/,
+# cmake/, locales/, root binaries/resources) produced from the OBS_CEF_SHA256-verified archive.
+# When empty, `is_already_staged()` fails closed and forces a clean re-stage from the verified zip
+# so an untrusted/poisoned cache can never self-attest its own file hashes.
+OBS_CEF_STAGED_TREE_SHA256 = ""
 EXPECTED_CEF_MAJOR = 150
 # `download-cef` validates `archive <= expected` where `cef-dll-sys = 150.2.1+150.0.14`
 # expects `<= 150.0.14`. Keeping `150.0.14` here guarantees `cef-dll-sys` uses our
 # staged CEF_PATH directly without ever falling back to Spotify CDN.
 ARCHIVE_JSON_NAME = "cef_binary_150.0.14+obs-7871_windows64_minimal.tar.bz2"
 STAMP_FILENAME = ".singularity-cef-stamp.json"
-STAMP_SCHEMA_VERSION = 2
+STAMP_SCHEMA_VERSION = 3
 
 REQUIRED_STAGED_FILES = (
     "archive.json",
@@ -67,97 +72,63 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def enumerate_critical_relpaths(cef_dir: Path) -> set[str]:
-    rels: set[str] = set(REQUIRED_STAGED_FILES)
-    if cef_dir.is_dir():
-        for entry in cef_dir.iterdir():
-            if entry.name == STAMP_FILENAME:
-                continue
-            if entry.is_symlink() or (entry.is_file() and entry.suffix.lower() in CRITICAL_ROOT_SUFFIXES):
-                rels.add(entry.name)
-        cmake_dir = cef_dir / "cmake"
-        if cmake_dir.is_dir() and not cmake_dir.is_symlink():
-            for entry in cmake_dir.iterdir():
-                if entry.is_symlink() or (entry.is_file() and entry.suffix.lower() == ".cmake"):
-                    rels.add(f"cmake/{entry.name}")
-    return rels
-
-
-def compute_critical_file_hashes(cef_dir: Path) -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    for rel in sorted(enumerate_critical_relpaths(cef_dir)):
-        full = cef_dir / rel
-        if full.is_symlink() or not full.is_file():
-            raise RuntimeError(f"Missing or symlinked critical CEF file: {rel}")
-        hashes[rel] = sha256_file(full)
-    return hashes
-
-
 def _is_valid_sha256_hex(val: object) -> bool:
     return isinstance(val, str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", val))
 
 
-def is_already_staged(cef_dir: Path) -> bool:
+def compute_staged_tree_sha256(cef_dir: Path) -> str:
+    """Computes a canonical SHA-256 digest over ALL files under `cef_dir`
+    (`libcef_dll/`, `include/`, `cmake/`, `locales/`, root files), refusing any symlink
+    or non-regular file."""
     if cef_dir.is_symlink() or not cef_dir.is_dir():
+        raise RuntimeError(f"Invalid or symlinked CEF directory: {cef_dir}")
+    entries: list[str] = []
+    for root, dirnames, filenames in os.walk(cef_dir, topdown=True, followlinks=False):
+        root_path = Path(root)
+        dirnames.sort()
+        filenames.sort()
+        for d in dirnames:
+            dp = root_path / d
+            if dp.is_symlink():
+                raise RuntimeError(f"Refusing symlinked directory in CEF cache: {dp}")
+        for fn in filenames:
+            if root_path == cef_dir and fn == STAMP_FILENAME:
+                continue
+            fp = root_path / fn
+            if fp.is_symlink() or not fp.is_file():
+                raise RuntimeError(f"Refusing symlink or non-regular file in CEF cache: {fp}")
+            rel = fp.relative_to(cef_dir).as_posix()
+            entries.append(rel)
+
+    tree_hash = hashlib.sha256()
+    for rel in sorted(entries):
+        file_digest = sha256_file(cef_dir / rel)
+        tree_hash.update(f"{rel}\0{file_digest}\n".encode("utf-8"))
+    return tree_hash.hexdigest()
+
+
+def is_already_staged(cef_dir: Path) -> bool:
+    if not _is_valid_sha256_hex(OBS_CEF_STAGED_TREE_SHA256):
         return False
-    stamp_path = cef_dir / STAMP_FILENAME
-    if stamp_path.is_symlink() or not stamp_path.is_file():
-        return False
-    try:
-        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    if not isinstance(stamp, dict):
-        return False
-    if (
-        stamp.get("schema_version") != STAMP_SCHEMA_VERSION
-        or stamp.get("url") != OBS_CEF_URL
-        or stamp.get("sha256") != OBS_CEF_SHA256
-        or stamp.get("upstream_sha256") != OBS_CEF_SHA256
-        or stamp.get("archive_name") != ARCHIVE_JSON_NAME
-    ):
+    if cef_dir.is_symlink() or not cef_dir.is_dir():
         return False
     # Ensure no versioned Spotify fallback subdirectory lingers inside CEF_PATH
     if (cef_dir / "150.0.14").exists():
         return False
-
-    recorded_hashes = stamp.get("file_hashes")
-    if not isinstance(recorded_hashes, dict) or not recorded_hashes:
-        return False
-
-    # Every required file must be recorded in the stamp
     for req in REQUIRED_STAGED_FILES:
-        if req not in recorded_hashes:
+        fp = cef_dir / req
+        if fp.is_symlink() or not fp.is_file():
             return False
-
-    # Reject unexpected/injected critical binaries or CMake files in the cached directory
-    current_critical = enumerate_critical_relpaths(cef_dir)
-    if set(recorded_hashes.keys()) != current_critical:
+    try:
+        actual_tree_hash = compute_staged_tree_sha256(cef_dir)
+    except (OSError, RuntimeError):
+        return False
+    if not hmac.compare_digest(actual_tree_hash.lower(), OBS_CEF_STAGED_TREE_SHA256.lower()):
         print(
-            "[WARN] Cached CEF directory file inventory differs from .singularity-cef-stamp.json; re-staging cleanly.",
+            f"[WARN] Cached CEF tree SHA-256 mismatch (expected {OBS_CEF_STAGED_TREE_SHA256}, got {actual_tree_hash}); re-staging cleanly.",
             file=sys.stderr,
         )
         return False
-
-    # Re-hash every critical CEF binary/resource/CMake file on disk and verify SHA-256
-    for rel, expected_hex in sorted(recorded_hashes.items()):
-        if not isinstance(rel, str) or "\\" in rel or rel.startswith("/") or ".." in Path(rel).parts:
-            return False
-        if not _is_valid_sha256_hex(expected_hex):
-            return False
-        full = cef_dir / rel
-        if full.is_symlink() or not full.is_file():
-            return False
-        try:
-            actual_hex = sha256_file(full)
-        except OSError:
-            return False
-        if not hmac.compare_digest(actual_hex.lower(), expected_hex.lower()):
-            print(
-                f"[WARN] Cached CEF integrity mismatch on '{rel}' (expected {expected_hex}, got {actual_hex}); re-staging cleanly.",
-                file=sys.stderr,
-            )
-            return False
     return True
 
 
@@ -325,7 +296,21 @@ def stage_sdk(cef_dir: Path) -> int:
             if not (staging / rel).is_file():
                 raise RuntimeError(f"Staged CEF SDK missing required file: {rel}")
 
-        file_hashes = compute_critical_file_hashes(staging)
+        staged_tree_sha256 = compute_staged_tree_sha256(staging)
+        if _is_valid_sha256_hex(OBS_CEF_STAGED_TREE_SHA256):
+            if not hmac.compare_digest(
+                staged_tree_sha256.lower(), OBS_CEF_STAGED_TREE_SHA256.lower()
+            ):
+                raise RuntimeError(
+                    f"Staged CEF tree SHA-256 mismatch: expected {OBS_CEF_STAGED_TREE_SHA256}, "
+                    f"got {staged_tree_sha256}"
+                )
+        else:
+            print(
+                f"[INFO] Staged CEF tree SHA-256: {staged_tree_sha256} "
+                "(OBS_CEF_STAGED_TREE_SHA256 is unset; cache reuse remains fail-closed)."
+            )
+
         stamp = {
             "schema_version": STAMP_SCHEMA_VERSION,
             "url": OBS_CEF_URL,
@@ -333,13 +318,13 @@ def stage_sdk(cef_dir: Path) -> int:
             "sha256": OBS_CEF_SHA256,
             "sha1": got_sha1,
             "archive_name": ARCHIVE_JSON_NAME,
-            "file_hashes": file_hashes,
+            "tree_sha256": staged_tree_sha256,
         }
         (staging / STAMP_FILENAME).write_text(
             json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        if not is_already_staged(staging):
-            raise RuntimeError("Internal self-check failed: staged CEF stamp verification failed.")
+        if _is_valid_sha256_hex(OBS_CEF_STAGED_TREE_SHA256) and not is_already_staged(staging):
+            raise RuntimeError("Internal self-check failed: staged CEF tree verification failed.")
 
         if cef_dir.is_symlink():
             cef_dir.unlink()

@@ -8,24 +8,32 @@ use singularity_ui::{
 };
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
     // 0. Pure Chromium (CEF) multi-process entry point: renderer, GPU, network, and utility
     //    subprocesses re-execute `singularity.exe --type=...`. Checking `--type=` / `--type` in
     //    pure Rust FIRST prevents delay-loaded `libcef.dll` from being touched during CLI flags
     //    (`--version`, `--update`, `--uninstall`) or self-healing runtime bootstrap!
     #[cfg(target_os = "windows")]
-    if std::env::args().any(|a| a.starts_with("--type=") || a == "--type") {
+    if args.iter().any(|a| a.starts_with("--type=") || a == "--type") {
+        if !singularity_ui::updater::has_local_cef_runtime() {
+            eprintln!(
+                "Refusing CEF subprocess launch: local CEF runtime is missing next to singularity.exe"
+            );
+            std::process::exit(1);
+        }
         singularity_ui::updater::configure_local_cef_dll_directory();
         if let Some(exit_code) = singularity_ui::cef_runtime::maybe_run_cef_subprocess() {
             std::process::exit(exit_code);
         }
     }
 
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("Singularity Browser v{}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
-    if std::env::args().any(|a| a == "--uninstall") {
+    if args.iter().any(|a| a == "--uninstall") {
         let _ = execute_uninstall();
         return;
     }
@@ -33,8 +41,7 @@ fn main() {
     // Wait cleanly for previous instance to release CEF profile lock during planned in-app restart
     #[cfg(target_os = "windows")]
     {
-        let cli_args: Vec<String> = std::env::args().collect();
-        if let Some(pid_str) = cli_args
+        if let Some(pid_str) = args
             .windows(2)
             .find(|w| w[0] == "--wait-pid")
             .map(|w| w[1].as_str())
@@ -72,7 +79,7 @@ fn main() {
     perform_startup_maintenance();
 
     // 2. Embedded 1-Click updater command line flag
-    if std::env::args().any(|a| a == "--update") {
+    if args.iter().any(|a| a == "--update") {
         println!("Singularity — Checking for and installing the latest release...");
         match execute_self_update() {
             Ok(msg) => println!("{}", msg),
@@ -81,8 +88,19 @@ fn main() {
         return;
     }
 
-    let args: Vec<String> = std::env::args().collect();
-    let smoke_test_cef = args.iter().any(|a| a == "--smoke-test-cef");
+    let smoke_test_cef_requested = args.iter().any(|a| a == "--smoke-test-cef");
+    let smoke_test_cef = if smoke_test_cef_requested {
+        let env_opt_in = std::env::var("SINGULARITY_ALLOW_SMOKE_TEST_CEF").as_deref() == Ok("1");
+        if !is_smoke_test_cef_allowed(env_opt_in) {
+            eprintln!(
+                "Refusing --smoke-test-cef in release build without explicit SINGULARITY_ALLOW_SMOKE_TEST_CEF=1 opt-in."
+            );
+            std::process::exit(2);
+        }
+        true
+    } else {
+        false
+    };
     let verify_only = args.iter().any(|a| a == "--verify-only");
     let force_new_window = args.iter().any(|a| a == "--new-window");
 
@@ -165,22 +183,53 @@ fn main() {
         let base_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-            .unwrap_or_else(std::env::temp_dir);
-        let log_path = args
+            .unwrap_or_else(singularity_ui::resolve_roaming_singularity_dir);
+        let raw_log_path = args
             .windows(2)
             .find(|w| w[0] == "--smoke-log")
             .map(|w| std::path::PathBuf::from(&w[1]))
             .unwrap_or_else(|| base_dir.join("singularity-smoke.log"));
-        let cef_log_path = args
+        let log_path = match validate_smoke_path(&raw_log_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Refused unsafe --smoke-log path: {}", err);
+                std::process::exit(2);
+            }
+        };
+        let raw_cef_log_path = args
             .windows(2)
             .find(|w| w[0] == "--smoke-cef-log")
             .map(|w| std::path::PathBuf::from(&w[1]))
             .unwrap_or_else(|| base_dir.join("singularity-smoke-cef.log"));
-        let profile_dir = args
+        let cef_log_path = match validate_smoke_path(&raw_cef_log_path, false) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Refused unsafe --smoke-cef-log path: {}", err);
+                std::process::exit(2);
+            }
+        };
+        let profile_dir = if let Some(explicit_profile) = args
             .windows(2)
             .find(|w| w[0] == "--smoke-profile")
             .map(|w| std::path::PathBuf::from(&w[1]))
-            .unwrap_or_else(|| std::env::temp_dir().join("singularity-smoke-cef-profile"));
+        {
+            match validate_smoke_path(&explicit_profile, true) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Refused unsafe --smoke-profile path: {}", err);
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            match create_private_smoke_profile_dir(&singularity_ui::resolve_roaming_singularity_dir())
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Failed creating private smoke profile directory: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        };
         let opts = CefSmokeTestOptions {
             log_path: log_path.clone(),
             cef_log_path,
@@ -188,7 +237,7 @@ fn main() {
             timeout_secs: 25,
         };
         if let Err(err) = run_interactive_browser_app_with_smoke(shell, Some(opts)) {
-            let _ = std::fs::write(&log_path, format!("[SMOKE] FATAL: {}\n", err));
+            let _ = write_smoke_log_no_symlink(&log_path, &format!("[SMOKE] FATAL: {}\n", err));
             eprintln!("Singularity CEF smoke test failed: {}", err);
             std::process::exit(1);
         }
@@ -234,15 +283,23 @@ fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
             }
         }
         if !arg.is_empty() && arg.len() <= 8192 && !arg.chars().any(|c| c.is_control()) {
-            let lower = arg.to_ascii_lowercase();
-            let is_http = (lower.starts_with("https://") && arg.len() > 8)
-                || (lower.starts_with("http://") && arg.len() > 7);
-            let is_safe_settings = lower == "singularity://settings"
-                || (lower.starts_with("singularity://settings/")
-                    && arg.len() <= 64
-                    && arg["singularity://settings/".len()..]
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            const SETTINGS_PREFIX: &str = "singularity://settings/";
+            let is_http = (arg.len() > 8
+                && arg
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+                || (arg.len() > 7
+                    && arg
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://")));
+            let is_safe_settings = arg.eq_ignore_ascii_case("singularity://settings")
+                || (arg.len() <= 64
+                    && arg
+                        .get(..SETTINGS_PREFIX.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(SETTINGS_PREFIX))
+                    && arg.as_bytes()[SETTINGS_PREFIX.len()..]
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
             if (is_http || is_safe_settings) && !urls.iter().any(|u| u == arg) {
                 urls.push(arg.to_string());
                 if urls.len() >= 32 {
@@ -253,4 +310,169 @@ fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
         i += 1;
     }
     urls
+}
+
+/// Gates `--smoke-test-cef` in release builds behind explicit `SINGULARITY_ALLOW_SMOKE_TEST_CEF=1`
+/// CI opt-in so end-user release binaries cannot disable crash handlers or write arbitrary paths.
+fn is_smoke_test_cef_allowed(env_opt_in: bool) -> bool {
+    cfg!(debug_assertions) || env_opt_in
+}
+
+/// Validates a CLI path supplied to `--smoke-log`, `--smoke-cef-log`, or `--smoke-profile`:
+/// rejects empty paths, NUL bytes, symbolic links on the target or any existing ancestor directory,
+/// and mismatched file/directory types.
+fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::path::PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("path is empty or contains NUL byte".into());
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "ancestor '{}' is a symbolic link",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("target '{}' is a symbolic link", path.display()));
+            }
+            if expect_dir && !meta.is_dir() {
+                return Err(format!(
+                    "target '{}' exists and is not a directory",
+                    path.display()
+                ));
+            }
+            if !expect_dir && !meta.is_file() {
+                return Err(format!(
+                    "target '{}' exists and is not a regular file",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("cannot inspect '{}': {}", path.display(), err));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Creates a private, unpredictable smoke-test profile directory inside `<roaming>/smoke-profiles/`
+/// using exclusive directory creation (`create_dir` fails if squatted) and `0o700` permissions on Unix.
+fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use rand_core::{OsRng, RngCore};
+
+    std::fs::create_dir_all(roaming_root)
+        .map_err(|e| format!("failed creating roaming dir: {}", e))?;
+    let parent = roaming_root.join("smoke-profiles");
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("failed creating smoke-profiles dir: {}", e))?;
+    let parent_meta = std::fs::symlink_metadata(&parent)
+        .map_err(|e| format!("failed inspecting smoke-profiles dir: {}", e))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err("refusing symlink or non-directory smoke-profiles parent".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = parent_meta.permissions();
+        perms.set_mode(0o700);
+        let _ = std::fs::set_permissions(&parent, perms);
+    }
+
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
+    let candidate = parent.join(format!("profile-{}-{}", std::process::id(), hex::encode(rnd)));
+    std::fs::create_dir(&candidate)
+        .map_err(|e| format!("failed exclusively creating {}: {}", candidate.display(), e))?;
+    let meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("failed inspecting {}: {}", candidate.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("smoke profile directory is not a regular directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = meta.permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&candidate, perms)
+            .map_err(|e| format!("failed setting 0700 permissions on smoke profile: {}", e))?;
+    }
+    Ok(candidate)
+}
+
+fn write_smoke_log_no_symlink(log_path: &std::path::Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let validated = validate_smoke_path(log_path, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&validated)
+            .map_err(|e| format!("failed opening smoke log: {}", e))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("failed writing smoke log: {}", e))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&validated)
+            .map_err(|e| format!("failed opening smoke log: {}", e))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("failed writing smoke log: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::RngCore;
+
+    #[test]
+    fn test_smoke_test_cef_release_gate_and_private_profile_dir() {
+        #[cfg(not(debug_assertions))]
+        assert!(!is_smoke_test_cef_allowed(false));
+        assert!(is_smoke_test_cef_allowed(true));
+
+        let mut rnd = [0u8; 6];
+        rand_core::OsRng.fill_bytes(&mut rnd);
+        let root = std::env::temp_dir().join(format!(
+            "singularity-smoke-main-test-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let p1 = create_private_smoke_profile_dir(&root).expect("create first private profile");
+        let p2 = create_private_smoke_profile_dir(&root).expect("create second private profile");
+        assert_ne!(p1, p2, "smoke profile directories must be randomly named");
+        assert!(p1.starts_with(root.join("smoke-profiles")));
+        assert!(p1.is_dir());
+        assert!(validate_smoke_path(&p1, true).is_ok());
+        assert!(validate_smoke_path(&p1, false).is_err());
+
+        let log_file = p1.join("smoke.log");
+        write_smoke_log_no_symlink(&log_file, "[SMOKE] OK\n").expect("write safe smoke log");
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "[SMOKE] OK\n");
+        assert!(validate_smoke_path(&log_file, false).is_ok());
+        assert!(validate_smoke_path(&log_file, true).is_err());
+        assert!(validate_smoke_path(std::path::Path::new(""), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

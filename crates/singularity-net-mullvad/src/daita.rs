@@ -26,11 +26,12 @@ pub enum DaitaError {
     MalformedFrame,
 }
 
-/// Pads an arbitrary application/IP packet to a fixed `target_block_size` (e.g. 1360 bytes)
-/// so an adversary observing encrypted WireGuard UDP packets sees identical constant-size datagrams.
-/// Strictly validates that the frame size and payload length fit within `u16` (`<= 65535`) with
-/// zero silent truncation.
-pub fn pad_daita_frame(payload: &[u8], target_block_size: usize) -> Result<Vec<u8>, DaitaError> {
+/// Appends a DAITA-padded constant-size frame directly into `out` without an extra buffer allocation.
+pub(crate) fn pad_daita_frame_into(
+    payload: &[u8],
+    target_block_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), DaitaError> {
     if target_block_size > DAITA_MAX_FRAME_SIZE {
         return Err(DaitaError::FrameSizeExceedsU16 {
             requested_size: target_block_size,
@@ -53,18 +54,33 @@ pub fn pad_daita_frame(payload: &[u8], target_block_size: usize) -> Result<Vec<u
         }
     })?;
 
-    let mut frame = vec![0u8; block_size];
-    frame[0] = DAITA_MAGIC_DATA_FRAME;
+    let start = out.len();
+    out.reserve(block_size);
+    out.push(DAITA_MAGIC_DATA_FRAME);
     let len_be = payload_len_u16.to_be_bytes();
-    frame[1] = len_be[0];
-    frame[2] = len_be[1];
-    frame[3..3 + payload.len()].copy_from_slice(payload);
+    out.push(len_be[0]);
+    out.push(len_be[1]);
+    out.extend_from_slice(payload);
+    out.resize(start + block_size, 0);
 
     // Deterministic non-zero padding fill so plaintext entropy before AEAD encryption is uniform
-    for (idx, b) in frame[3 + payload.len()..].iter_mut().enumerate() {
+    for (idx, b) in out[start + 3 + payload.len()..start + block_size]
+        .iter_mut()
+        .enumerate()
+    {
         *b = ((idx as u8).wrapping_mul(73)).wrapping_add(0x5A);
     }
 
+    Ok(())
+}
+
+/// Pads an arbitrary application/IP packet to a fixed `target_block_size` (e.g. 1360 bytes)
+/// so an adversary observing encrypted WireGuard UDP packets sees identical constant-size datagrams.
+/// Strictly validates that the frame size and payload length fit within `u16` (`<= 65535`) with
+/// zero silent truncation.
+pub fn pad_daita_frame(payload: &[u8], target_block_size: usize) -> Result<Vec<u8>, DaitaError> {
+    let mut frame = Vec::new();
+    pad_daita_frame_into(payload, target_block_size, &mut frame)?;
     Ok(frame)
 }
 

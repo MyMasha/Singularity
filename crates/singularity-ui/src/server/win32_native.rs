@@ -77,13 +77,19 @@ pub(super) fn enable_win32_dark_menus() {
     }
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const MIN_WIN10_1903_BUILD: u32 = 18362;
-    let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-    let lib_name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+    const NTDLL_W: [u16; 10] = [
+        b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, b'.' as u16, b'd' as u16,
+        b'l' as u16, b'l' as u16, 0,
+    ];
+    const UXTHEME_W: [u16; 12] = [
+        b'u' as u16, b'x' as u16, b't' as u16, b'h' as u16, b'e' as u16, b'm' as u16, b'e' as u16,
+        b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
     unsafe {
         // Ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes) changed ABI on
         // Windows 10 1903 (build 18362). Guard strictly via RtlGetVersion before calling.
         let h_ntdll = LoadLibraryExW(
-            ntdll_name.as_ptr(),
+            NTDLL_W.as_ptr(),
             core::ptr::null_mut(),
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
@@ -112,7 +118,7 @@ pub(super) fn enable_win32_dark_menus() {
         }
 
         let hmod = LoadLibraryExW(
-            lib_name.as_ptr(),
+            UXTHEME_W.as_ptr(),
             core::ptr::null_mut(),
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
@@ -484,6 +490,36 @@ pub(super) fn choose_unique_download_path(
     (candidate, safe_base)
 }
 
+fn resolve_system_explorer_exe() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let final_len = if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return None;
+        }
+        len2
+    } else {
+        len
+    };
+    let win_dir = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..final_len]));
+    let explorer_exe = win_dir.join("explorer.exe");
+    let meta = std::fs::symlink_metadata(&explorer_exe).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    Some((explorer_exe, win_dir))
+}
+
 pub(super) fn reveal_download_in_explorer(raw_path: &str) {
     let trimmed = raw_path.trim();
     if trimmed.is_empty()
@@ -519,6 +555,10 @@ pub(super) fn reveal_download_in_explorer(raw_path: &str) {
         return;
     }
 
+    let Some((explorer_exe, win_dir)) = resolve_system_explorer_exe() else {
+        return;
+    };
+
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "shell32")]
     extern "system" {
@@ -535,10 +575,12 @@ pub(super) fn reveal_download_in_explorer(raw_path: &str) {
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let exe: Vec<u16> = std::ffi::OsStr::new("explorer.exe")
+    let exe: Vec<u16> = explorer_exe
+        .as_os_str()
         .encode_wide()
         .chain(Some(0))
         .collect();
+    let dir: Vec<u16> = win_dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let params_str = format!("/select,\"{}\"", explorer_path);
     let params: Vec<u16> = std::ffi::OsStr::new(&params_str)
         .encode_wide()
@@ -550,7 +592,7 @@ pub(super) fn reveal_download_in_explorer(raw_path: &str) {
             op.as_ptr(),
             exe.as_ptr(),
             params.as_ptr(),
-            core::ptr::null(),
+            dir.as_ptr(),
             1,
         );
     }
@@ -867,12 +909,17 @@ pub(super) fn find_peer_in_process_window(
 }
 
 pub(super) fn encode_menu_wide(label: &str) -> Vec<u16> {
-    let clean: String = label
+    let mut out = Vec::with_capacity(label.len().min(80) + 1);
+    let mut buf = [0u16; 2];
+    for c in label
         .chars()
         .filter(|&c| c != '\0' && (!c.is_control() || c == '\t'))
         .take(80)
-        .collect();
-    clean.encode_utf16().chain(Some(0)).collect()
+    {
+        out.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    out.push(0);
+    out
 }
 
 pub(super) fn escape_menu_ampersand(s: &str, is_fr: bool) -> String {
@@ -1178,6 +1225,25 @@ pub(super) fn show_native_extension_context_menu(
             506 => Some("reload_ext"),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_system_explorer_exe;
+
+    #[test]
+    fn test_resolve_system_explorer_exe_returns_absolute_system_path() {
+        let (exe, win_dir) = resolve_system_explorer_exe()
+            .expect("Windows system explorer.exe must resolve via GetWindowsDirectoryW");
+        assert!(exe.is_absolute());
+        assert!(win_dir.is_absolute());
+        assert_eq!(
+            exe.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()),
+            Some("explorer.exe".to_string())
+        );
+        assert!(exe.starts_with(&win_dir));
+        assert!(exe.is_file());
     }
 }
 

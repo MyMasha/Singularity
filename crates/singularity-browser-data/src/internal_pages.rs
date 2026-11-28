@@ -391,33 +391,36 @@ pub const INTERNAL_PAGE_REGISTRY: &[InternalPageSpec] = &[
     },
 ];
 
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 /// Looks up a page specification by canonical slug or any registered alias (case-insensitive).
 pub fn find_internal_page(slug_or_alias: &str) -> Option<&'static InternalPageSpec> {
-    let key = slug_or_alias.trim().to_ascii_lowercase();
+    let key = slug_or_alias.trim();
     if key.is_empty() {
         return None;
     }
     INTERNAL_PAGE_REGISTRY.iter().find(|spec| {
-        spec.slug == key || spec.aliases.iter().any(|&alias| alias == key)
+        spec.slug.eq_ignore_ascii_case(key)
+            || spec.aliases.iter().any(|&alias| alias.eq_ignore_ascii_case(key))
     })
 }
 
-/// Unifies `browser://<page>`, `singularity://<page>`, and `chrome://<page>` into
-/// `browser://<canonical_slug>` (preserving optional safe subpaths/queries/fragments).
-///
-/// Returns `None` for non-internal schemes, unknown slugs, or malformed/control input.
-pub fn normalize_internal_url(raw: &str) -> Option<String> {
+fn parse_internal_parts(raw: &str) -> Option<(&'static InternalPageSpec, &str)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let prefix_len = if lower.starts_with("browser://") {
+    let prefix_len = if starts_with_ascii_ci(trimmed, "browser://") {
         "browser://".len()
-    } else if lower.starts_with("singularity://") {
+    } else if starts_with_ascii_ci(trimmed, "singularity://") {
         "singularity://".len()
-    } else if lower.starts_with("chrome://") {
+    } else if starts_with_ascii_ci(trimmed, "chrome://") {
         "chrome://".len()
     } else {
         return None;
@@ -443,23 +446,31 @@ pub fn normalize_internal_url(raw: &str) -> Option<String> {
     }
 
     let clean_suffix = if suffix == "/" { "" } else { suffix };
-    Some(format!("browser://{}{}", spec.slug, clean_suffix))
+    Some((spec, clean_suffix))
+}
+
+/// Unifies `browser://<page>`, `singularity://<page>`, and `chrome://<page>` into
+/// `browser://<canonical_slug>` (preserving optional safe subpaths/queries/fragments).
+///
+/// Returns `None` for non-internal schemes, unknown slugs, or malformed/control input.
+pub fn normalize_internal_url(raw: &str) -> Option<String> {
+    let (spec, clean_suffix) = parse_internal_parts(raw)?;
+    let mut out = String::with_capacity("browser://".len() + spec.slug.len() + clean_suffix.len());
+    out.push_str("browser://");
+    out.push_str(spec.slug);
+    out.push_str(clean_suffix);
+    Some(out)
 }
 
 /// Extracts `(canonical_slug, optional_suffix)` from an internal URL.
 pub fn extract_internal_slug(raw: &str) -> Option<(&'static str, Option<String>)> {
-    let norm = normalize_internal_url(raw)?;
-    let rest = &norm["browser://".len()..];
-    match rest.find(['/', '?', '#']) {
-        Some(idx) => {
-            let spec = find_internal_page(&rest[..idx])?;
-            Some((spec.slug, Some(rest[idx..].to_string())))
-        }
-        None => {
-            let spec = find_internal_page(rest)?;
-            Some((spec.slug, None))
-        }
-    }
+    let (spec, clean_suffix) = parse_internal_parts(raw)?;
+    let suffix_opt = if clean_suffix.is_empty() {
+        None
+    } else {
+        Some(clean_suffix.to_string())
+    };
+    Some((spec.slug, suffix_opt))
 }
 
 // ============================================================================
@@ -715,6 +726,14 @@ pub struct InternalPageContext {
     pub userscripts: Vec<UserscriptSummaryEntry>,
     pub cert_error: Option<CertErrorContext>,
     pub https_warning: Option<HttpsWarningContext>,
+    /// Explicit per-response CSP nonce passed directly to `<meta>` and `<script>` tags
+    /// (preferred over global `__CSP_NONCE__` string replacement).
+    #[serde(default)]
+    pub csp_nonce: Option<String>,
+    /// When `true`, omits `api_token` from the rendered HTML so sandboxed iframe pages
+    /// rely strictly on the parent `postMessage` relay (`sg-internal-api`).
+    #[serde(default)]
+    pub sandboxed_iframe_relay: bool,
 }
 
 impl Default for InternalPageContext {
@@ -836,6 +855,8 @@ impl Default for InternalPageContext {
             userscripts: Vec::new(),
             cert_error: None,
             https_warning: None,
+            csp_nonce: None,
+            sandboxed_iframe_relay: false,
         }
     }
 }
@@ -860,13 +881,36 @@ pub fn html_escape(input: &str) -> String {
     out
 }
 
-/// Escapes a JSON string so it can be embedded safely inside an inline `<script>` tag.
+/// Escapes a JSON string so it can be embedded safely inside an inline `<script>` tag
+/// and neutralizes the legacy `__CSP_NONCE__` placeholder marker.
 fn safe_json_for_script(json: &str) -> String {
     json.replace('<', "\\u003C")
         .replace('>', "\\u003E")
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+        .replace("__CSP_NONCE__", "\\u005F_CSP_NONCE__")
+}
+
+fn sanitize_csp_nonce(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 128
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn neutralize_csp_marker_html(html: &str) -> String {
+    if html.contains("__CSP_NONCE__") {
+        html.replace("__CSP_NONCE__", "&#95;_CSP_NONCE__")
+    } else {
+        html.to_string()
+    }
 }
 
 /// Renders a complete, self-contained, OLED Pure Black (`#000000`) interactive HTML document
@@ -956,13 +1000,24 @@ fn wrap_oled_shell(
     } else {
         "All URLs"
     };
+    let token_to_embed = if ctx.sandboxed_iframe_relay {
+        ""
+    } else {
+        ctx.api_token.as_str()
+    };
     let token_json = safe_json_for_script(
-        &serde_json::to_string(&ctx.api_token).unwrap_or_else(|_| "\"\"".into()),
+        &serde_json::to_string(token_to_embed).unwrap_or_else(|_| "\"\"".into()),
     );
     let api_base_json = safe_json_for_script(
         &serde_json::to_string(&ctx.api_base_url).unwrap_or_else(|_| "\"\"".into()),
     );
     let export_payload_js = safe_json_for_script(export_json);
+    let safe_body_html = neutralize_csp_marker_html(body_html);
+    let csp_nonce = ctx
+        .csp_nonce
+        .as_deref()
+        .and_then(sanitize_csp_nonce)
+        .unwrap_or_else(|| "__CSP_NONCE__".to_string());
 
     format!(
         r#"<!DOCTYPE html>
@@ -970,7 +1025,7 @@ fn wrap_oled_shell(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'nonce-__CSP_NONCE__'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'nonce-{csp_nonce}'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none';">
 <title>browser://{slug} — {title}</title>
 <style>
 :root {{
@@ -1077,11 +1132,19 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   </main>
 </div>
 <div id="sg-toast" class="sg-toast" role="status"></div>
-<script nonce="__CSP_NONCE__">
+<script nonce="{csp_nonce}">
 (function() {{
   "use strict";
   const SG_TOKEN = {token_json};
   const SG_API_BASE = {api_base_json};
+  const SG_API_ORIGIN = (function() {{
+    if (!SG_API_BASE) return "";
+    try {{
+      const u = new URL(SG_API_BASE);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+    }} catch (_) {{}}
+    return "";
+  }})();
   const SG_SLUG = "{slug}";
   const SG_DATA = {export_payload_js};
 
@@ -1098,7 +1161,9 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   let __sgReqSeq = 0;
 
   window.addEventListener("message", (ev) => {{
-    const msg = ev && ev.data;
+    if (!ev || ev.source !== window.parent) return;
+    if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+    const msg = ev.data;
     if (!msg || msg.type !== "sg-internal-api-reply" || !msg.reqId) return;
     const entry = __sgPendingReqs.get(msg.reqId);
     if (!entry) return;
@@ -1111,6 +1176,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     const m = method || "POST";
     if (window.parent && window.parent !== window && window.location.origin === "null") {{
       const reqId = "sg-" + (++__sgReqSeq) + "-" + Date.now();
+      const targetOrigin = SG_API_ORIGIN || "*";
       return new Promise((resolve) => {{
         const timer = setTimeout(() => {{
           __sgPendingReqs.delete(reqId);
@@ -1133,7 +1199,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         }});
         window.parent.postMessage(
           {{ type: "sg-internal-api", reqId, method: m, path, body: payload }},
-          "*"
+          targetOrigin
         );
       }});
     }}
@@ -1224,7 +1290,8 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         copy_lbl = html_escape(copy_lbl),
         export_lbl = html_escape(export_lbl),
         all_urls_lbl = html_escape(all_urls_lbl),
-        body_html = body_html,
+        body_html = safe_body_html,
+        csp_nonce = csp_nonce,
         token_json = token_json,
         api_base_json = api_base_json,
         export_payload_js = export_payload_js,
@@ -2236,5 +2303,37 @@ mod tests {
 
         // Unknown slug returns None
         assert!(render_internal_page_html("unknown-page", &ctx).is_none());
+    }
+
+    #[test]
+    fn test_csp_nonce_isolation_and_postmessage_relay_hardening() {
+        let mut ctx = InternalPageContext::default();
+        ctx.api_token = "super_secret_token_xyz".into();
+        ctx.api_base_url = "http://127.0.0.1:41901".into();
+        ctx.csp_nonce = Some("nonceAbc123XYZ".into());
+        ctx.sandboxed_iframe_relay = true;
+        ctx.cert_error = Some(CertErrorContext {
+            target_url: "https://evil.test/__CSP_NONCE__".into(),
+            host: "__CSP_NONCE__.evil.test".into(),
+            error_code: "ERR_CERT_INVALID".into(),
+            issuer: "Issuer __CSP_NONCE__".into(),
+            valid_range: "2026".into(),
+            spki_sha256: "abc".into(),
+        });
+
+        let html = render_internal_page_html("cert-error", &ctx).unwrap();
+        // Explicit CSP nonce is rendered into CSP meta and script tag
+        assert!(html.contains("'nonce-nonceAbc123XYZ'"));
+        assert!(html.contains("<script nonce=\"nonceAbc123XYZ\">"));
+        // Untrusted content cannot leak or spoof literal __CSP_NONCE__
+        assert!(!html.contains("__CSP_NONCE__"));
+        assert!(html.contains("&#95;_CSP_NONCE__"));
+        assert!(html.contains("\\u005F_CSP_NONCE__"));
+        // Sandboxed iframe relay mode suppresses api_token from rendered HTML
+        assert!(!html.contains("super_secret_token_xyz"));
+        // postMessage listener verifies ev.source === window.parent and restricts origin to SG_API_ORIGIN
+        assert!(html.contains("ev.source !== window.parent"));
+        assert!(html.contains("SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN"));
+        assert!(html.contains("const targetOrigin = SG_API_ORIGIN || \"*\";"));
     }
 }

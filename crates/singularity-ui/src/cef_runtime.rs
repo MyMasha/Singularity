@@ -27,12 +27,13 @@ use crate::shell::SingularityBrowserShell;
 use cef::*;
 use singularity_core::{FilterDecision, NetworkResourceType};
 use singularity_net_mullvad::AtomicSocketKillSwitch;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const WINDOWS_TO_UNIX_EPOCH_US: i64 = 11_644_473_600_000_000;
 const IPC_MESSAGE_NAME: &str = "sg_ipc";
@@ -222,7 +223,7 @@ struct RendererBrowserConfig {
 }
 
 thread_local! {
-    static RENDERER_CONFIGS: RefCell<HashMap<i32, RendererBrowserConfig>> =
+    static RENDERER_CONFIGS: RefCell<HashMap<i32, Arc<RendererBrowserConfig>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -245,7 +246,8 @@ fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option
     }
 }
 
-/// Strictly validates that `url` is on the exact local UI shell origin `http://127.0.0.1:<ui_port>`.
+/// Strictly validates that `url` is the exact local UI shell document (`/` or `/index.html`)
+/// on `http://127.0.0.1:<ui_port>`, excluding `/api/*` (notably `/api/web_proxy`) and other routes.
 pub(crate) fn is_exact_local_ui_origin(url: &str, ui_port: u16) -> bool {
     if ui_port == 0 {
         return false;
@@ -257,14 +259,23 @@ pub(crate) fn is_exact_local_ui_origin(url: &str, ui_port: u16) -> bool {
     let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") else {
         return false;
     };
-    let expected_authority = format!("127.0.0.1:{ui_port}");
-    let Some(after_auth) = rest.strip_prefix(&expected_authority) else {
+    let Some(after_host) = rest.strip_prefix("127.0.0.1:") else {
         return false;
     };
-    after_auth.is_empty()
-        || after_auth.starts_with('/')
-        || after_auth.starts_with('?')
-        || after_auth.starts_with('#')
+    let port_end = after_host
+        .find(['/', '?', '#'])
+        .unwrap_or(after_host.len());
+    let port_str = &after_host[..port_end];
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().ok() != Some(ui_port)
+    {
+        return false;
+    }
+    let after_auth = &after_host[port_end..];
+    let path = after_auth.split(['?', '#']).next().unwrap_or("");
+    matches!(path, "" | "/" | "/index.html")
 }
 
 /// Decision for a main-frame navigation attempt inside `ui_browser` (the 80px chrome shell).
@@ -639,25 +650,29 @@ fn parse_whatwg_ipv4(host: &str) -> Option<Ipv4Addr> {
     if trimmed.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
+    let mut nums = [0u64; 4];
+    let mut count = 0usize;
+    for part in trimmed.split('.') {
+        if count >= 4 {
+            return None;
+        }
+        nums[count] = parse_whatwg_ipv4_part(part)?;
+        count += 1;
+    }
+    if count == 0 {
         return None;
     }
-    let mut nums = Vec::with_capacity(parts.len());
-    for part in &parts {
-        nums.push(parse_whatwg_ipv4_part(part)?);
-    }
-    let last_idx = nums.len() - 1;
+    let last_idx = count - 1;
     for &n in &nums[..last_idx] {
         if n > 255 {
             return None;
         }
     }
-    let last_limit: u64 = 1u64 << (8 * (5 - nums.len()));
+    let last_limit: u64 = 1u64 << (8 * (5 - count));
     if nums[last_idx] >= last_limit {
         return None;
     }
-    let val: u32 = match nums.len() {
+    let val: u32 = match count {
         1 => nums[0] as u32,
         2 => ((nums[0] as u32) << 24) | (nums[1] as u32),
         3 => ((nums[0] as u32) << 24) | ((nums[1] as u32) << 16) | (nums[2] as u32),
@@ -677,22 +692,32 @@ fn is_local_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_local_or_ambiguous_host(host: &str) -> bool {
-    // Normalize IDNA fullwidth dot separators and fullwidth ASCII characters (`U+FF01..=U+FF5E`
-    // -> ASCII `0x21..=0x7E`) so `localhost。`, `ｌｏｃａｌｈｏｓｔ`, and `１２７．０．０．１`
-    // cannot slip past local-host detection via IDNA/NFKC normalization.
-    let mapped: String = host
-        .chars()
-        .map(|c| match c {
-            '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => '.',
-            '\u{FF01}'..='\u{FF5E}' => ((c as u32 - 0xFEE0) as u8) as char,
-            _ => c,
-        })
-        .collect();
-    let normalized = mapped
+    // Fast path: plain ASCII hosts avoid allocating an IDNA-mapped String.
+    // Non-ASCII hosts normalize IDNA fullwidth dot separators and fullwidth ASCII characters
+    // (`U+FF01..=U+FF5E` -> ASCII `0x21..=0x7E`) so `localhost。`, `ｌｏｃａｌｈｏｓｔ`, and
+    // `１２７．０．０．１` cannot slip past local-host detection via IDNA/NFKC normalization.
+    let mapped: Cow<'_, str> = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(
+            host.chars()
+                .map(|c| match c {
+                    '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => '.',
+                    '\u{FF01}'..='\u{FF5E}' => ((c as u32 - 0xFEE0) as u8) as char,
+                    _ => c,
+                })
+                .collect(),
+        )
+    };
+    let trimmed = mapped
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .trim_end_matches('.');
+    let normalized: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
     if normalized.is_empty() {
         return true;
     }
@@ -819,37 +844,43 @@ pub(crate) fn is_blocked_local_ipc_url(nav_url: &str, bind_port: u16) -> bool {
         return true;
     }
 
-    let scheme_lower = scheme.to_ascii_lowercase();
-    match scheme_lower.as_str() {
-        "http" | "https" | "ws" | "wss" => {
-            // Require strict `://` (reject ambiguous `http:127.0.0.1`, `http:/host`, `http:\\host`).
-            if !after_colon.starts_with("//") {
-                return true;
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("ws")
+        || scheme.eq_ignore_ascii_case("wss")
+    {
+        // Require strict `://` (reject ambiguous `http:127.0.0.1`, `http:/host`, `http:\\host`).
+        if !after_colon.starts_with("//") {
+            return true;
+        }
+        match parse_http_or_ws_host_port(current, true) {
+            Some((host, port)) => {
+                port == bind_port && (!host.is_ascii() || is_local_or_ambiguous_host(&host))
             }
-            match parse_http_or_ws_host_port(current, true) {
+            None => true, // Fail closed on any malformed/ambiguous HTTP(S)/WS(S) URL.
+        }
+    } else if scheme.eq_ignore_ascii_case("about") {
+        !(current.eq_ignore_ascii_case("about:blank")
+            || current.eq_ignore_ascii_case("about:srcdoc"))
+    } else if scheme.eq_ignore_ascii_case("data")
+        || scheme.eq_ignore_ascii_case("javascript")
+        || scheme.eq_ignore_ascii_case("chrome-extension")
+        || scheme.eq_ignore_ascii_case("mailto")
+        || scheme.eq_ignore_ascii_case("tel")
+    {
+        false
+    } else {
+        // For other authority-bearing schemes (e.g. `ftp://`), block if targeting local bind_port.
+        if let Some(after_slashes) = after_colon.strip_prefix("//") {
+            let synthetic = format!("http://{after_slashes}");
+            return match parse_http_or_ws_host_port(&synthetic, false) {
                 Some((host, port)) => {
                     port == bind_port && (!host.is_ascii() || is_local_or_ambiguous_host(&host))
                 }
-                None => true, // Fail closed on any malformed/ambiguous HTTP(S)/WS(S) URL.
-            }
+                None => true,
+            };
         }
-        "about" => !(current.eq_ignore_ascii_case("about:blank")
-            || current.eq_ignore_ascii_case("about:srcdoc")),
-        "data" | "javascript" | "chrome-extension" | "mailto" | "tel" => false,
-        _ => {
-            // For other authority-bearing schemes (e.g. `ftp://`), block if targeting local bind_port.
-            if let Some(after_slashes) = after_colon.strip_prefix("//") {
-                let synthetic = format!("http://{after_slashes}");
-                return match parse_http_or_ws_host_port(&synthetic, false) {
-                    Some((host, port)) => {
-                        port == bind_port
-                            && (!host.is_ascii() || is_local_or_ambiguous_host(&host))
-                    }
-                    None => true,
-                };
-            }
-            false
-        }
+        false
     }
 }
 
@@ -979,7 +1010,7 @@ wrap_render_process_handler! {
                 }
             }
             RENDERER_CONFIGS.with(|map| {
-                map.borrow_mut().insert(bid, cfg);
+                map.borrow_mut().insert(bid, Arc::new(cfg));
             });
         }
 
@@ -1006,12 +1037,10 @@ wrap_render_process_handler! {
                 return;
             }
             let is_main = frame.is_main() != 0;
-            let cfg = RENDERER_CONFIGS.with(|map| {
-                map.borrow()
-                    .get(&browser.identifier())
-                    .cloned()
-                    .unwrap_or_default()
-            });
+            let cfg_opt = RENDERER_CONFIGS.with(|map| map.borrow().get(&browser.identifier()).cloned());
+            let Some(cfg) = cfg_opt else {
+                return;
+            };
 
             // SECURITY (N4 #4): Expose `window.ipc.postMessage(payload)` EXCLUSIVELY to the main
             // frame of the local Singularity UI shell on exact origin `http://127.0.0.1:<ui_port>`.
@@ -1336,11 +1365,21 @@ pub fn maybe_run_cef_subprocess() -> Option<i32> {
     }
 }
 
+fn should_reject_inactive_sandbox(
+    disable_sandbox: bool,
+    sandbox_linked: bool,
+    sandbox_active: bool,
+    is_debug_build: bool,
+) -> bool {
+    !disable_sandbox && sandbox_linked && !sandbox_active && !is_debug_build
+}
+
 /// RAII guard for the single process-wide Chromium Embedded Framework runtime.
 pub struct CefRuntimeGuard {
     _initialized: bool,
     context_initialized: Arc<AtomicBool>,
     log_path: PathBuf,
+    sandbox_info: Option<ScopedCefSandboxInfo>,
 }
 
 impl CefRuntimeGuard {
@@ -1390,6 +1429,17 @@ impl CefRuntimeGuard {
 
         let disable_sandbox = is_unsafe_no_sandbox_opt_out();
         let sandbox_info = ScopedCefSandboxInfo::new(disable_sandbox);
+        if should_reject_inactive_sandbox(
+            disable_sandbox,
+            cfg!(singularity_cef_sandbox),
+            sandbox_info.is_active(),
+            cfg!(debug_assertions),
+        ) {
+            return Err(
+                "Refusing to start Singularity release build: cef_sandbox.lib is linked but cef_sandbox_info_create returned NULL."
+                    .to_string(),
+            );
+        }
         let no_sandbox_flag: ::std::os::raw::c_int = if disable_sandbox {
             eprintln!(
                 "[singularity-cef] SECURITY WARNING: Chromium sandbox disabled via SINGULARITY_ALLOW_UNSAFE_NO_SANDBOX=1 (debug build)."
@@ -1454,6 +1504,7 @@ impl CefRuntimeGuard {
             _initialized: true,
             context_initialized,
             log_path: resolved_log,
+            sandbox_info: Some(sandbox_info),
         })
     }
 
@@ -1488,6 +1539,8 @@ impl Drop for CefRuntimeGuard {
         if self._initialized {
             shutdown();
         }
+        // Release the Windows sandbox context STRICTLY after `cef::shutdown()`.
+        drop(self.sandbox_info.take());
     }
 }
 
@@ -1581,6 +1634,80 @@ fn is_url_blocked_by_kill_switch(
         || (kill_switch.is_strict_enabled() && !kill_switch.is_tunnel_established())
 }
 
+static EXT_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, u64, Arc<Vec<String>>)>>> =
+    OnceLock::new();
+static CACHED_GPC_ENABLED: AtomicBool = AtomicBool::new(true);
+static CACHED_HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
+static PRIVACY_CACHE_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn invalidate_extension_host_domains_cache() {
+    if let Some(lock) = EXT_DOMAINS_CACHE.get() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    }
+}
+
+/// Returns the enabled extensions' declared host domains as a shared `Arc<Vec<String>>` using a
+/// concurrent `RwLock` with a 2-second TTL (invalidated immediately on dynamic load/unload) so
+/// Chromium's IO thread never contends on `shell_mutex` or clones `Vec<String>` per subresource.
+fn cached_extension_host_domains(roaming_root: &Path) -> Arc<Vec<String>> {
+    const EXT_DOMAINS_TTL_MS: u64 = 2_000;
+    let now = monotonic_millis();
+    let lock = EXT_DOMAINS_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
+        if let Some((ref cached_root, ts, ref domains)) = *guard {
+            if cached_root == roaming_root && now.saturating_sub(ts) < EXT_DOMAINS_TTL_MS {
+                return Arc::clone(domains);
+            }
+        }
+    }
+    let fresh = Arc::new(crate::extensions::collect_installed_extension_host_domains(
+        roaming_root,
+    ));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((roaming_root.to_path_buf(), now, Arc::clone(&fresh)));
+    }
+    fresh
+}
+
+fn read_privacy_flags_from_shell(shell: &SingularityBrowserShell) -> (bool, bool) {
+    let gpc = matches!(
+        shell
+            .core
+            .settings
+            .get("privacy.gpc_signal")
+            .map(|e| &e.current_value),
+        Some(singularity_settings_registry::schema::SettingValue::Bool(true))
+    );
+    let https_only = matches!(
+        shell
+            .core
+            .settings
+            .get("privacy.https_only_mode")
+            .map(|e| &e.current_value),
+        Some(singularity_settings_registry::schema::SettingValue::Bool(true))
+    );
+    CACHED_GPC_ENABLED.store(gpc, Ordering::Relaxed);
+    CACHED_HTTPS_ONLY.store(https_only, Ordering::Relaxed);
+    PRIVACY_CACHE_UPDATED_MS.store(monotonic_millis(), Ordering::Release);
+    (gpc, https_only)
+}
+
+fn cached_gpc_enabled(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> bool {
+    const PRIVACY_TTL_MS: u64 = 250;
+    let now = monotonic_millis();
+    let updated = PRIVACY_CACHE_UPDATED_MS.load(Ordering::Acquire);
+    if updated != 0 && now.saturating_sub(updated) < PRIVACY_TTL_MS {
+        return CACHED_GPC_ENABLED.load(Ordering::Relaxed);
+    }
+    if let Ok(shell) = shared_shell.lock() {
+        read_privacy_flags_from_shell(&shell).0
+    } else {
+        CACHED_GPC_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone)]
 struct ClientConfig {
     is_ui: bool,
@@ -1590,6 +1717,7 @@ struct ClientConfig {
     bind_port: u16,
     sink: CefEventSink,
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    roaming_root: Arc<PathBuf>,
     kill_switch: Arc<AtomicSocketKillSwitch>,
     download_resolver: CefDownloadResolver,
     downloads: Arc<Mutex<HashMap<u32, (String, String)>>>,
@@ -1678,12 +1806,11 @@ impl ClientConfig {
         if is_local_or_ambiguous_host(&host) {
             return false;
         }
+        let ext_domains = cached_extension_host_domains(&self.roaming_root);
+        if crate::extensions::host_matches_extension_domains(&host, &ext_domains) {
+            return false;
+        }
         if let Ok(shell) = self.shared_shell.lock() {
-            let ext_domains =
-                crate::extensions::collect_installed_extension_host_domains(shell.roaming.root_dir());
-            if crate::extensions::host_matches_extension_domains(&host, &ext_domains) {
-                return false;
-            }
             return matches!(
                 shell.core.adblocker.evaluate_request(
                     url,
@@ -1822,6 +1949,49 @@ pub(crate) fn is_legitimate_oauth_popup_url(url: &str) -> bool {
     }
 }
 
+/// Checks whether a user-gesture-initiated popup URL is either an empty/`about:blank` placeholder
+/// (standard `const w = window.open("", ...); w.location = "https://accounts.google.com/..."`
+/// pattern) or a legitimate 1st-party HTTPS OAuth/SSO redirector path (`/auth/`, `/oauth`,
+/// `/login`, `/signin`, `/sso`, `/connect/google`) that requires preserving `window.opener`.
+pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    if is_blocked_local_ipc_url(trimmed, bind_port) {
+        return false;
+    }
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") else {
+        return false;
+    };
+    let Some((host, _port)) = parse_http_host_port(trimmed) else {
+        return false;
+    };
+    if !host.is_ascii() || is_local_or_ambiguous_host(&host) {
+        return false;
+    }
+    let after_auth = rest
+        .find(['/', '?', '#'])
+        .map(|idx| &rest[idx..])
+        .unwrap_or("/");
+    let path_lower = after_auth
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_ascii_lowercase();
+
+    if path_lower == "/connect/google"
+        || path_lower.starts_with("/connect/google/")
+        || path_lower.ends_with("/connect/google")
+        || path_lower.contains("/connect/google/")
+    {
+        return true;
+    }
+    path_lower
+        .split('/')
+        .any(|seg| matches!(seg, "auth" | "oauth" | "oauth2" | "login" | "signin" | "sso"))
+}
+
 wrap_life_span_handler! {
     struct SingularityLifeSpanHandler {
         cfg: ClientConfig,
@@ -1896,6 +2066,7 @@ wrap_life_span_handler! {
                             bind_port: self.cfg.bind_port,
                             sink: Arc::clone(&self.cfg.sink),
                             shared_shell: Arc::clone(&self.cfg.shared_shell),
+                            roaming_root: Arc::clone(&self.cfg.roaming_root),
                             kill_switch: Arc::clone(&self.cfg.kill_switch),
                             download_resolver: Arc::clone(&self.cfg.download_resolver),
                             downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -1928,6 +2099,7 @@ wrap_life_span_handler! {
                             bind_port: self.cfg.bind_port,
                             sink: Arc::clone(&self.cfg.sink),
                             shared_shell: Arc::clone(&self.cfg.shared_shell),
+                            roaming_root: Arc::clone(&self.cfg.roaming_root),
                             kill_switch: Arc::clone(&self.cfg.kill_switch),
                             download_resolver: Arc::clone(&self.cfg.download_resolver),
                             downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -1961,6 +2133,7 @@ wrap_life_span_handler! {
                         bind_port: self.cfg.bind_port,
                         sink: Arc::clone(&self.cfg.sink),
                         shared_shell: Arc::clone(&self.cfg.shared_shell),
+                        roaming_root: Arc::clone(&self.cfg.roaming_root),
                         kill_switch: Arc::clone(&self.cfg.kill_switch),
                         download_resolver: Arc::clone(&self.cfg.download_resolver),
                         downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -1973,11 +2146,21 @@ wrap_life_span_handler! {
                 }
                 return 0;
             }
+            let url_trimmed = url.trim();
+            let is_popup_window =
+                is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP;
+            let allow_direct_idp_popup = is_legitimate_oauth_popup_url(url_trimmed)
+                && !is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
+                && !self.cfg.is_blocked_by_kill_switch(url_trimmed);
+            let allow_user_gesture_oauth_popup = user_gesture != 0
+                && is_user_gesture_oauth_popup_url(url_trimmed, self.cfg.bind_port)
+                && (url_trimmed.is_empty()
+                    || (!is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
+                        && !self.cfg.is_blocked_by_kill_switch(url_trimmed)
+                        && !self.cfg.is_blocked_main_frame_by_adblocker(url_trimmed)));
             if !self.cfg.is_ui
-                && (is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP)
-                && is_legitimate_oauth_popup_url(&url)
-                && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
-                && !self.cfg.is_blocked_by_kill_switch(&url)
+                && is_popup_window
+                && (allow_direct_idp_popup || allow_user_gesture_oauth_popup)
             {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
@@ -1991,6 +2174,7 @@ wrap_life_span_handler! {
                         bind_port: self.cfg.bind_port,
                         sink: Arc::clone(&self.cfg.sink),
                         shared_shell: Arc::clone(&self.cfg.shared_shell),
+                        roaming_root: Arc::clone(&self.cfg.roaming_root),
                         kill_switch: Arc::clone(&self.cfg.kill_switch),
                         download_resolver: Arc::clone(&self.cfg.download_resolver),
                         downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -2147,9 +2331,14 @@ wrap_display_handler! {
                 return;
             }
             let text = value.map(CefString::to_string).unwrap_or_default();
+            let bounded = if text.len() <= 512 {
+                text
+            } else {
+                text.chars().take(512).collect()
+            };
             (self.cfg.sink)(CefCallbackEvent::StatusMessage {
                 tab_id: self.cfg.tab_id,
-                value: text.chars().take(512).collect(),
+                value: bounded,
             });
         }
 
@@ -2290,36 +2479,70 @@ fn map_cef_resource_type(rt: ResourceType) -> NetworkResourceType {
     }
 }
 
-fn registrable_site(host: &str) -> String {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let parts: Vec<&str> = h.split('.').filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 2 {
+fn registrable_site_slice(host: &str) -> &str {
+    let h = host.trim().trim_end_matches('.');
+    let bytes = h.as_bytes();
+    let mut dot_positions = [0usize; 3];
+    let mut dots_found = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'.' {
+            // Skip consecutive dots so empty labels behave identically to `.filter(|s| !s.is_empty())`
+            if i + 1 < bytes.len() && bytes[i + 1] != b'.' {
+                dot_positions[dots_found] = i;
+                dots_found += 1;
+                if dots_found == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if dots_found < 2 {
         return h;
     }
-    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-    if matches!(
-        last2.as_str(),
-        "co.uk" | "com.au" | "co.jp" | "com.br" | "co.kr" | "co.nz" | "com.mx" | "co.za"
-    ) && parts.len() >= 3
-    {
-        format!("{}.{}", parts[parts.len() - 3], last2)
+    let last2 = &h[dot_positions[1] + 1..];
+    let is_two_part_tld = last2.eq_ignore_ascii_case("co.uk")
+        || last2.eq_ignore_ascii_case("com.au")
+        || last2.eq_ignore_ascii_case("co.jp")
+        || last2.eq_ignore_ascii_case("com.br")
+        || last2.eq_ignore_ascii_case("co.kr")
+        || last2.eq_ignore_ascii_case("co.nz")
+        || last2.eq_ignore_ascii_case("com.mx")
+        || last2.eq_ignore_ascii_case("co.za");
+    if is_two_part_tld {
+        if dots_found >= 3 {
+            &h[dot_positions[2] + 1..]
+        } else {
+            h
+        }
     } else {
         last2
     }
 }
 
+fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.len() == domain.len() {
+        h.eq_ignore_ascii_case(domain)
+    } else if h.len() > domain.len() {
+        let split = h.len() - domain.len();
+        h.as_bytes()[split - 1] == b'.' && h[split..].eq_ignore_ascii_case(domain)
+    } else {
+        false
+    }
+}
+
 fn host_in_list(host: &str, domains: &[&str]) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    domains
-        .iter()
-        .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+    let h = host.trim().trim_end_matches('.');
+    domains.iter().any(|d| host_matches_domain_ci(h, d))
 }
 
 fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
     if doc_host.is_empty() || req_host.is_empty() {
         return false;
     }
-    if registrable_site(doc_host) == registrable_site(req_host) {
+    if registrable_site_slice(doc_host).eq_ignore_ascii_case(registrable_site_slice(req_host)) {
         return true;
     }
     const ECOSYSTEMS: &[&[&str]] = &[
@@ -2415,9 +2638,6 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if self.cfg.is_ext_popup {
-                return ReturnValue::CONTINUE;
-            }
             let Some(req) = request else {
                 return ReturnValue::CONTINUE;
             };
@@ -2425,7 +2645,7 @@ wrap_resource_request_handler! {
             if self.cfg.is_ui {
                 // Hard navigation lock for `ui_browser`: allow all UI sub-resources (favicons,
                 // images, API calls, stylesheets, scripts), but strictly cancel any main-frame
-                // request outside the exact local UI origin.
+                // request outside the exact local UI shell document (`/` or `/index.html`).
                 if req.resource_type() == ResourceType::MAIN_FRAME
                     && !is_exact_local_ui_origin(&url, self.cfg.bind_port)
                 {
@@ -2442,47 +2662,85 @@ wrap_resource_request_handler! {
             if self.cfg.is_blocked_by_kill_switch(&url) {
                 return ReturnValue::CANCEL;
             }
-            let (gpc_enabled, https_only_enabled) = self
-                .cfg
-                .shared_shell
-                .lock()
-                .map(|shell| {
-                    let gpc = matches!(
-                        shell.core.settings.get("privacy.gpc_signal").map(|e| &e.current_value),
-                        Some(singularity_settings_registry::schema::SettingValue::Bool(true))
-                    );
-                    let https_only = matches!(
-                        shell.core.settings.get("privacy.https_only_mode").map(|e| &e.current_value),
-                        Some(singularity_settings_registry::schema::SettingValue::Bool(true))
-                    );
-                    (gpc, https_only)
-                })
-                .unwrap_or((true, false));
-            if gpc_enabled {
-                req.set_header_by_name(
-                    Some(&CefString::from("Sec-GPC")),
-                    Some(&CefString::from("1")),
-                    1,
-                );
+            // Extension popups remain exempt from the adblocker, but NEVER from the Kill-Switch
+            // or local IPC / `file://` guard.
+            if self.cfg.is_ext_popup {
+                return ReturnValue::CONTINUE;
             }
             let rtype = req.resource_type();
             if rtype == ResourceType::MAIN_FRAME {
+                // Single lock for main-frame navigation: refresh privacy flags (updating the
+                // atomic subresource cache) and evaluate the adblocker without redundant locks.
                 let mut effective_url = url;
+                let parsed_host = parse_http_host_port(&effective_url).map(|(h, _)| h);
+                let is_local_or_ext = parsed_host.as_deref().map_or(true, |h| {
+                    is_local_or_ambiguous_host(h)
+                        || crate::extensions::host_matches_extension_domains(
+                            h,
+                            &cached_extension_host_domains(&self.cfg.roaming_root),
+                        )
+                });
+                let (gpc_enabled, https_only_enabled, blocked_before_upgrade) = self
+                    .cfg
+                    .shared_shell
+                    .lock()
+                    .map(|shell| {
+                        let (gpc, https_only) = read_privacy_flags_from_shell(&shell);
+                        let blocked = if !https_only && !is_local_or_ext {
+                            if let Some(ref host) = parsed_host {
+                                matches!(
+                                    shell.core.adblocker.evaluate_request(
+                                        &effective_url,
+                                        host,
+                                        host,
+                                        NetworkResourceType::MainFrameDocument,
+                                    ),
+                                    FilterDecision::BlockedByDomainRule(_)
+                                        | FilterDecision::BlockedByPatternRule(_)
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        (gpc, https_only, blocked)
+                    })
+                    .unwrap_or((true, false, false));
+                if gpc_enabled {
+                    req.set_header_by_name(
+                        Some(&CefString::from("Sec-GPC")),
+                        Some(&CefString::from("1")),
+                        1,
+                    );
+                }
+                if blocked_before_upgrade {
+                    return ReturnValue::CANCEL;
+                }
                 if https_only_enabled {
                     if let Some(rest) = strip_prefix_ignore_ascii_case(&effective_url, "http://") {
-                        let is_local = parse_http_host_port(&effective_url)
-                            .is_some_and(|(h, _)| is_local_or_ambiguous_host(&h));
+                        let is_local = parsed_host
+                            .as_deref()
+                            .is_some_and(is_local_or_ambiguous_host);
                         if !is_local {
                             let upgraded = format!("https://{}", rest);
                             req.set_url(Some(&CefString::from(upgraded.as_str())));
                             effective_url = upgraded;
                         }
                     }
-                }
-                if self.cfg.is_blocked_main_frame_by_adblocker(&effective_url) {
-                    return ReturnValue::CANCEL;
+                    if !is_local_or_ext && self.cfg.is_blocked_main_frame_by_adblocker(&effective_url)
+                    {
+                        return ReturnValue::CANCEL;
+                    }
                 }
                 return ReturnValue::CONTINUE;
+            }
+            if cached_gpc_enabled(&self.cfg.shared_shell) {
+                req.set_header_by_name(
+                    Some(&CefString::from("Sec-GPC")),
+                    Some(&CefString::from("1")),
+                    1,
+                );
             }
             let Some((req_host, _)) = parse_http_host_port(&url) else {
                 return ReturnValue::CONTINUE;
@@ -2535,13 +2793,12 @@ wrap_resource_request_handler! {
             if !doc_host.is_empty() && is_same_platform_ecosystem(&doc_host, &req_host) {
                 return ReturnValue::CONTINUE;
             }
+            let ext_domains = cached_extension_host_domains(&self.cfg.roaming_root);
+            if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
+                return ReturnValue::CONTINUE;
+            }
             let res_type = map_cef_resource_type(rtype);
             if let Ok(shell) = self.cfg.shared_shell.lock() {
-                let ext_domains =
-                    crate::extensions::collect_installed_extension_host_domains(shell.roaming.root_dir());
-                if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
-                    return ReturnValue::CONTINUE;
-                }
                 if !matches!(
                     shell.core.adblocker.evaluate_request(&url, &req_host, &doc_host, res_type),
                     FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
@@ -2701,11 +2958,7 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            if self.cfg.is_ext_popup {
-                None
-            } else {
-                Some(SingularityResourceRequestHandler::new(self.cfg.clone()))
-            }
+            Some(SingularityResourceRequestHandler::new(self.cfg.clone()))
         }
 
         fn on_render_process_terminated(
@@ -3669,10 +3922,13 @@ pub fn spawn_cef_child_browser(
         ..Default::default()
     };
 
-    let kill_switch = shared_shell
-        .lock()
-        .map(|shell| Arc::clone(shell.core.mullvad_vpn.kill_switch()))
-        .unwrap_or_else(|e| Arc::clone(e.into_inner().core.mullvad_vpn.kill_switch()));
+    let (kill_switch, roaming_root) = {
+        let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            Arc::clone(shell.core.mullvad_vpn.kill_switch()),
+            Arc::new(shell.roaming.root_dir().to_path_buf()),
+        )
+    };
 
     let cfg = ClientConfig {
         is_ui,
@@ -3682,6 +3938,7 @@ pub fn spawn_cef_child_browser(
         bind_port,
         sink,
         shared_shell,
+        roaming_root,
         kill_switch,
         download_resolver,
         downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -3779,6 +4036,7 @@ impl Drop for CookieHygieneFinalize {
 wrap_cookie_visitor! {
     struct SingularityCookieHygieneVisitor {
         purge_trackers: bool,
+        ext_domains: Arc<Vec<String>>,
         fin: Arc<CookieHygieneFinalize>,
     }
 
@@ -3798,30 +4056,15 @@ wrap_cookie_visitor! {
                 let path = c.path.to_string();
 
                 let mut deleted = false;
-                let dom_lower = domain.trim().to_ascii_lowercase();
-                let is_ext_scheme = dom_lower.starts_with("chrome-extension");
+                let is_ext_scheme = starts_with_ignore_ascii_case(domain.trim(), "chrome-extension");
                 let is_google_accounts = is_google_accounts_domain(&domain);
                 if self.purge_trackers && !is_ext_scheme && !is_google_accounts {
                     let mut threat = classify_tracker_or_malicious_cookie(&domain, &name, &value);
-                    let is_ext_host = if !domain.is_empty() {
-                        self.fin
-                            .shared_shell
-                            .lock()
-                            .ok()
-                            .map(|shell| {
-                                let ext_domains =
-                                    crate::extensions::collect_installed_extension_host_domains(
-                                        shell.roaming.root_dir(),
-                                    );
-                                crate::extensions::host_matches_extension_domains(
-                                    &domain,
-                                    &ext_domains,
-                                )
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                    let is_ext_host = !domain.is_empty()
+                        && crate::extensions::host_matches_extension_domains(
+                            &domain,
+                            &self.ext_domains,
+                        );
                     if is_ext_host && threat != Some(CookieThreatKind::Malicious) {
                         threat = None;
                     }
@@ -3830,9 +4073,9 @@ wrap_cookie_visitor! {
                         && !domain.is_empty()
                         && !is_protected_session_or_functional_cookie(&domain, &name)
                     {
+                        let clean_dom = domain.trim_start_matches('.');
+                        let probe_url = format!("https://{}/", clean_dom);
                         if let Ok(shell) = self.fin.shared_shell.lock() {
-                            let clean_dom = domain.trim_start_matches('.');
-                            let probe_url = format!("https://{}/", clean_dom);
                             if matches!(
                                 shell.core.adblocker.evaluate_request(
                                     &probe_url,
@@ -3882,7 +4125,7 @@ wrap_cookie_visitor! {
                             (false, None)
                         };
                         if !is_expired {
-                            let is_host_prefix = name.to_ascii_lowercase().starts_with("__host-");
+                            let is_host_prefix = starts_with_ignore_ascii_case(&name, "__host-");
                             let host_only = is_host_prefix || !domain.starts_with('.');
                             let effective_path = if is_host_prefix || path.is_empty() {
                                 "/".to_string()
@@ -4048,11 +4291,16 @@ pub(crate) fn should_hydrate_cookie_record(
     true
 }
 
+#[derive(Default)]
+struct HydrateSeenSets {
+    exact: HashSet<(String, String, String, bool)>,
+    domains: HashSet<String>,
+    providers: HashSet<&'static str>,
+}
+
 struct HydrateFinalize {
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
-    existing_exact: Mutex<HashSet<(String, String, String, bool)>>,
-    existing_domains: Mutex<HashSet<String>>,
-    existing_providers: Mutex<HashSet<&'static str>>,
+    seen: Mutex<HydrateSeenSets>,
     manager: CookieManager,
     visit_done: Arc<AtomicBool>,
     pending_sets: Arc<AtomicUsize>,
@@ -4068,32 +4316,20 @@ impl Drop for HydrateFinalize {
             .filter(|s| !s.private_browsing_active)
             .map(|s| s.roaming.tokens.sessions.clone())
             .unwrap_or_default();
-        let seen_exact = self
-            .existing_exact
+        let seen = self
+            .seen
             .lock()
             .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let seen_domains = self
-            .existing_domains
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let seen_providers = self
-            .existing_providers
-            .lock()
-            .ok()
-            .map(|g| g.clone())
+            .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         let now_unix = unix_now() as i64;
         for rec in sessions {
             if !should_hydrate_cookie_record(
                 &rec,
                 now_unix,
-                &seen_exact,
-                &seen_domains,
-                &seen_providers,
+                &seen.exact,
+                &seen.domains,
+                &seen.providers,
             ) {
                 continue;
             }
@@ -4198,17 +4434,15 @@ wrap_cookie_visitor! {
                 };
                 let host_only =
                     name_lower.starts_with("__host-") || !raw_dom_lower.starts_with('.');
-                if let Ok(mut set) = self.fin.existing_exact.lock() {
-                    set.insert((raw_dom_lower, name_lower, effective_path, host_only));
-                }
-                if !clean_dom.is_empty() {
-                    if let Ok(mut doms) = self.fin.existing_domains.lock() {
-                        doms.insert(clean_dom);
+                let provider = classify_auth_cookie(&raw_dom, &raw_name);
+                if let Ok(mut seen) = self.fin.seen.lock() {
+                    seen.exact
+                        .insert((raw_dom_lower, name_lower, effective_path, host_only));
+                    if !clean_dom.is_empty() {
+                        seen.domains.insert(clean_dom);
                     }
-                }
-                if let Some(provider) = classify_auth_cookie(&raw_dom, &raw_name) {
-                    if let Ok(mut provs) = self.fin.existing_providers.lock() {
-                        provs.insert(provider);
+                    if let Some(p) = provider {
+                        seen.providers.insert(p);
                     }
                 }
             }
@@ -4217,9 +4451,429 @@ wrap_cookie_visitor! {
     }
 }
 
+wrap_delete_cookies_callback! {
+    struct SingularityDeleteCookiesCounter {
+        remaining: Arc<AtomicUsize>,
+        deleted: Arc<AtomicUsize>,
+    }
+
+    impl DeleteCookiesCallback {
+        fn on_complete(&self, num_deleted: ::std::os::raw::c_int) {
+            if num_deleted > 0 {
+                self.deleted.fetch_add(num_deleted as usize, Ordering::AcqRel);
+            }
+            self.remaining.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Metadata-only cookie descriptor used for Google cookie corruption detection.
+/// Never carries cookie values so secrets can never be retained or logged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GoogleCookieDescriptor {
+    pub(crate) domain: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+fn is_google_com_or_youtube_com_host(clean_dom_lower: &str) -> bool {
+    clean_dom_lower == "google.com"
+        || clean_dom_lower.ends_with(".google.com")
+        || clean_dom_lower == "youtube.com"
+        || clean_dom_lower.ends_with(".youtube.com")
+}
+
+fn matches_accounts_google_com_host(raw_dom_lower: &str) -> bool {
+    raw_dom_lower == "accounts.google.com"
+        || raw_dom_lower == ".accounts.google.com"
+        || raw_dom_lower == ".google.com"
+}
+
+fn is_google_root_sid_cookie_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "sid" | "hsid" | "ssid" | "__secure-1psid" | "__secure-3psid"
+    )
+}
+
+fn is_google_accounts_host_only_cookie_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "lsid" | "__host-1plsid" | "__host-3plsid" | "__host-gaps" | "gaps"
+    )
+}
+
+fn is_google_cookiemismatch_critical_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "sid"
+            | "hsid"
+            | "ssid"
+            | "lsid"
+            | "__host-1plsid"
+            | "__host-3plsid"
+            | "__secure-1psid"
+            | "__secure-3psid"
+    )
+}
+
+/// Returns `true` when a single Google/YouTube cookie has an invalid or mis-scoped domain/path
+/// that can collide with legitimate Google auth cookies and trigger `CookieMismatch`.
+pub(crate) fn is_individually_corrupted_google_cookie(
+    domain: &str,
+    name: &str,
+    path: &str,
+) -> bool {
+    let raw_dom = domain.trim().to_ascii_lowercase();
+    if raw_dom.is_empty() {
+        return false;
+    }
+    let clean_dom = raw_dom.trim_start_matches('.');
+    let lower_name = name.trim().to_ascii_lowercase();
+    let effective_path = if path.trim().is_empty() {
+        "/"
+    } else {
+        path.trim()
+    };
+
+    // 1. Any domain cookie (leading '.') on `.accounts.google.com` or `.accounts.youtube.com`.
+    //    Google/YouTube exclusively issue host-only cookies on these hosts.
+    if raw_dom.starts_with('.') && is_google_accounts_domain(&raw_dom) {
+        return true;
+    }
+
+    if !is_google_com_or_youtube_com_host(clean_dom) {
+        return false;
+    }
+
+    // 2. Root-domain Google/YouTube SID cookies are valid ONLY on `.google.com` `/` or `.youtube.com` `/`.
+    if is_google_root_sid_cookie_name(&lower_name) {
+        let valid_scope =
+            (raw_dom == ".google.com" || raw_dom == ".youtube.com") && effective_path == "/";
+        return !valid_scope;
+    }
+
+    // 3. `LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `__Host-GAPS`, `GAPS` are valid ONLY as
+    //    host-only cookies on `accounts.google.com` (no leading '.') with `path == "/"`.
+    if is_google_accounts_host_only_cookie_name(&lower_name) {
+        let valid_scope = raw_dom == "accounts.google.com" && effective_path == "/";
+        return !valid_scope;
+    }
+
+    false
+}
+
+/// Pure, unit-testable detector for corrupted, mis-scoped, or duplicate Google auth cookies that
+/// cause `https://accounts.google.com/CookieMismatch` (even on pre-existing v2.0.0–v3.0.6 profiles).
+pub(crate) fn detect_corrupted_google_cookies(
+    cookies: &[GoogleCookieDescriptor],
+) -> Vec<GoogleCookieDescriptor> {
+    let mut corrupted_flags = vec![false; cookies.len()];
+
+    // Pass 1: Flag all individually invalid domain cookies & mis-scoped Google auth cookies.
+    for (idx, c) in cookies.iter().enumerate() {
+        if is_individually_corrupted_google_cookie(&c.domain, &c.name, &c.path) {
+            corrupted_flags[idx] = true;
+        }
+    }
+
+    // Pass 2: Detect residual duplicates among the 8 critical auth cookies (plus `__Host-GAPS` /
+    // `GAPS`) that would still send >= 2 matching cookies to `https://accounts.google.com/`.
+    let mut surviving_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, c) in cookies.iter().enumerate() {
+        if corrupted_flags[idx] {
+            continue;
+        }
+        let raw_dom = c.domain.trim().to_ascii_lowercase();
+        let lower_name = c.name.trim().to_ascii_lowercase();
+        if matches_accounts_google_com_host(&raw_dom)
+            && (is_google_cookiemismatch_critical_name(&lower_name)
+                || lower_name == "__host-gaps"
+                || lower_name == "gaps")
+        {
+            surviving_by_name.entry(lower_name).or_default().push(idx);
+        }
+    }
+    for indices in surviving_by_name.values() {
+        if indices.len() >= 2 {
+            for &idx in indices {
+                corrupted_flags[idx] = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, c) in cookies.iter().enumerate() {
+        if corrupted_flags[idx] {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Returns `true` when `url` is `accounts.google.com/CookieMismatch` (or `accounts.youtube.com/CookieMismatch`).
+pub(crate) fn is_google_cookie_mismatch_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((host, _port)) = parse_http_host_port(trimmed) else {
+        return false;
+    };
+    if host != "accounts.google.com" && host != "accounts.youtube.com" {
+        return false;
+    }
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))
+    else {
+        return false;
+    };
+    let after_auth = rest
+        .find(['/', '?', '#'])
+        .map(|idx| &rest[idx..])
+        .unwrap_or("/");
+    let path = after_auth.split(['?', '#']).next().unwrap_or("/");
+    path.eq_ignore_ascii_case("/cookiemismatch")
+        || starts_with_ignore_ascii_case(path, "/cookiemismatch/")
+}
+
+/// Picks the best login/destination URL to reload after recovering from `accounts.google.com/CookieMismatch`.
+pub(crate) fn select_google_cookie_mismatch_recovery_url(
+    prev_url: Option<&str>,
+    history_entries: &[String],
+) -> String {
+    let is_usable = |u: &str| {
+        let t = u.trim();
+        (starts_with_ignore_ascii_case(t, "https://")
+            || starts_with_ignore_ascii_case(t, "http://"))
+            && !is_google_cookie_mismatch_url(t)
+    };
+    if let Some(prev) = prev_url {
+        if is_usable(prev) {
+            return prev.trim().to_string();
+        }
+    }
+    for entry in history_entries.iter().rev() {
+        if is_usable(entry) {
+            return entry.trim().to_string();
+        }
+    }
+    "https://accounts.google.com/ServiceLogin".to_string()
+}
+
+/// Pure predicate deciding whether `SingularityProviderPurgeVisitor` should delete a cookie for `target`.
+pub(crate) fn should_purge_cookie_for_target(
+    target: &str,
+    domain: &str,
+    name: &str,
+    path: &str,
+) -> bool {
+    let effective_path = if path.is_empty() { "/" } else { path };
+    if let Some(prov) = classify_auth_cookie(domain, name) {
+        let cid = format!("{}::{}::{}", prov, domain, name);
+        let cid_with_path = format!("{}::{}::{}::{}", prov, domain, effective_path, name);
+        if target.eq_ignore_ascii_case("ALL")
+            || prov.eq_ignore_ascii_case(target)
+            || cid == target
+            || cid_with_path == target
+        {
+            return true;
+        }
+    }
+    if target.eq_ignore_ascii_case("Google") || target.eq_ignore_ascii_case("ALL") {
+        if is_google_accounts_domain(domain)
+            || is_transient_google_login_cookie(domain, name)
+            || is_individually_corrupted_google_cookie(domain, name, effective_path)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct GoogleCookieRepairFinalize {
+    collected: Mutex<Vec<GoogleCookieDescriptor>>,
+    corrupted_found: Arc<Mutex<Vec<GoogleCookieDescriptor>>>,
+    visitor_deleted: Arc<AtomicUsize>,
+    manager: CookieManager,
+    visit_done: Arc<AtomicBool>,
+    pending_deletes: Arc<AtomicUsize>,
+    cb_deleted: Arc<AtomicUsize>,
+}
+
+impl Drop for GoogleCookieRepairFinalize {
+    fn drop(&mut self) {
+        let all = self
+            .collected
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let corrupted = detect_corrupted_google_cookies(&all);
+        if !corrupted.is_empty() {
+            if let Ok(mut slot) = self.corrupted_found.lock() {
+                *slot = corrupted.clone();
+            }
+            let mut targets: HashSet<(String, String)> = HashSet::new();
+            for c in &corrupted {
+                let clean_dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                if clean_dom.is_empty() || c.name.is_empty() {
+                    continue;
+                }
+                let path = if c.path.is_empty() || !c.path.starts_with('/') {
+                    "/"
+                } else {
+                    c.path.as_str()
+                };
+                targets.insert((format!("https://{clean_dom}{path}"), c.name.clone()));
+            }
+            for (url, name) in targets {
+                self.pending_deletes.fetch_add(1, Ordering::AcqRel);
+                let mut cb = SingularityDeleteCookiesCounter::new(
+                    Arc::clone(&self.pending_deletes),
+                    Arc::clone(&self.cb_deleted),
+                );
+                let queued = self.manager.delete_cookies(
+                    Some(&CefString::from(url.as_str())),
+                    Some(&CefString::from(name.as_str())),
+                    Some(&mut cb),
+                );
+                if queued == 0 {
+                    self.pending_deletes.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        self.visit_done.store(true, Ordering::Release);
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularityGoogleCookieRepairVisitor {
+        fin: Arc<GoogleCookieRepairFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let domain = c.domain.to_string();
+                let name = c.name.to_string();
+                let path = c.path.to_string();
+                if is_individually_corrupted_google_cookie(&domain, &name, &path) {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                        self.fin.visitor_deleted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                if let Ok(mut list) = self.fin.collected.lock() {
+                    list.push(GoogleCookieDescriptor { domain, name, path });
+                }
+            }
+            1
+        }
+    }
+}
+
+struct ExactCookieDeleteFinalize {
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for ExactCookieDeleteFinalize {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularityExactCookieDeleteVisitor {
+        targets: Arc<HashSet<(String, String, String)>>,
+        deleted: Arc<AtomicUsize>,
+        _fin: Arc<ExactCookieDeleteFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let dom = c.domain.to_string().trim().to_ascii_lowercase();
+                let name = c.name.to_string().trim().to_ascii_lowercase();
+                let raw_path = c.path.to_string();
+                let path = if raw_path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    raw_path.trim().to_string()
+                };
+                if self.targets.contains(&(dom, name, path)) {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                        self.deleted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
+struct AccountsLoginPurgeFinalize {
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for AccountsLoginPurgeFinalize {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularityGoogleAccountsLoginPurgeVisitor {
+        deleted: Arc<AtomicUsize>,
+        _fin: Arc<AccountsLoginPurgeFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let dom = c.domain.to_string();
+                if is_google_accounts_domain(&dom) {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                        self.deleted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
+struct ProviderPurgeFinalize {
+    manager: CookieManager,
+}
+
+impl Drop for ProviderPurgeFinalize {
+    fn drop(&mut self) {
+        let _ = self.manager.flush_store(None);
+    }
+}
+
 wrap_cookie_visitor! {
     struct SingularityProviderPurgeVisitor {
         target: String,
+        _fin: Arc<ProviderPurgeFinalize>,
     }
 
     impl CookieVisitor {
@@ -4234,24 +4888,214 @@ wrap_cookie_visitor! {
                 let dom = c.domain.to_string();
                 let name = c.name.to_string();
                 let path = c.path.to_string();
-                let effective_path = if path.is_empty() { "/" } else { path.as_str() };
-                if let Some(prov) = classify_auth_cookie(&dom, &name) {
-                    let cid = format!("{}::{}::{}", prov, dom, name);
-                    let cid_with_path = format!("{}::{}::{}::{}", prov, dom, effective_path, name);
-                    if self.target.eq_ignore_ascii_case("ALL")
-                        || prov.eq_ignore_ascii_case(&self.target)
-                        || cid == self.target
-                        || cid_with_path == self.target
-                    {
-                        if let Some(del) = delete_cookie {
-                            *del = 1;
-                        }
+                if should_purge_cookie_for_target(&self.target, &dom, &name, &path) {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
                     }
                 }
             }
             1
         }
     }
+}
+
+/// Synchronously inspects Chromium's global `CookieManager` at startup (before restored tabs
+/// navigate) and repairs any corrupted, mis-scoped, or duplicate Google auth cookies that trigger
+/// `https://accounts.google.com/CookieMismatch`. Never logs cookie values.
+pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) -> usize {
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return 0;
+    };
+
+    let visit_done = Arc::new(AtomicBool::new(false));
+    let pending_deletes = Arc::new(AtomicUsize::new(0));
+    let visitor_deleted = Arc::new(AtomicUsize::new(0));
+    let cb_deleted = Arc::new(AtomicUsize::new(0));
+    let corrupted_found = Arc::new(Mutex::new(Vec::<GoogleCookieDescriptor>::new()));
+
+    {
+        let fin = Arc::new(GoogleCookieRepairFinalize {
+            collected: Mutex::new(Vec::new()),
+            corrupted_found: Arc::clone(&corrupted_found),
+            visitor_deleted: Arc::clone(&visitor_deleted),
+            manager: mgr.clone(),
+            visit_done: Arc::clone(&visit_done),
+            pending_deletes: Arc::clone(&pending_deletes),
+            cb_deleted: Arc::clone(&cb_deleted),
+        });
+        let mut visitor = SingularityGoogleCookieRepairVisitor::new(fin);
+        if mgr.visit_all_cookies(Some(&mut visitor)) == 0 {
+            return 0;
+        }
+    }
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        pump_cef_message_loop();
+        if visit_done.load(Ordering::Acquire) && pending_deletes.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let mut total_repaired =
+        visitor_deleted.load(Ordering::Acquire) + cb_deleted.load(Ordering::Acquire);
+
+    // Fallback for residual partitioned duplicates not matched by `delete_cookies(url, name)`:
+    // remove exact `(domain, name, path)` rows via a second `visit_all_cookies` pass.
+    let residual = corrupted_found
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !residual.is_empty() && total_repaired == 0 && start.elapsed() < timeout {
+        let targets: HashSet<(String, String, String)> = residual
+            .into_iter()
+            .map(|c| {
+                let p = if c.path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    c.path.trim().to_string()
+                };
+                (
+                    c.domain.trim().to_ascii_lowercase(),
+                    c.name.trim().to_ascii_lowercase(),
+                    p,
+                )
+            })
+            .collect();
+        let pass2_done = Arc::new(AtomicBool::new(false));
+        let pass2_deleted = Arc::new(AtomicUsize::new(0));
+        {
+            let fin = Arc::new(ExactCookieDeleteFinalize {
+                done: Arc::clone(&pass2_done),
+            });
+            let mut visitor = SingularityExactCookieDeleteVisitor::new(
+                Arc::new(targets),
+                Arc::clone(&pass2_deleted),
+                fin,
+            );
+            if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+                while !pass2_done.load(Ordering::Acquire) && start.elapsed() < timeout {
+                    pump_cef_message_loop();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        total_repaired += pass2_deleted.load(Ordering::Acquire);
+    }
+
+    if total_repaired > 0 {
+        if start.elapsed() < timeout {
+            let flushed = Arc::new(AtomicBool::new(false));
+            let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
+            if mgr.flush_store(Some(&mut flush_cb)) != 0 {
+                while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
+                    pump_cef_message_loop();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        } else {
+            let _ = mgr.flush_store(None);
+        }
+        eprintln!(
+            "[singularity-cef] Repaired {} corrupted/duplicate Google auth cookie(s) in Chromium CookieStore.",
+            total_repaired
+        );
+    }
+    total_repaired
+}
+
+/// Live recovery handler invoked when a web tab lands on `accounts.google.com/CookieMismatch`:
+/// runs `repair_corrupted_google_cookies_cef_sync`, and if nothing malformed was found or on
+/// recurrence (`escalate_purge_accounts`), purges `accounts.google.com` login cookies & colliding
+/// critical auth cookies + flushes the store synchronously so the reload breaks the redirect loop.
+pub fn recover_google_cookie_mismatch_cef_sync(
+    timeout: std::time::Duration,
+    escalate_purge_accounts: bool,
+) -> usize {
+    let start = std::time::Instant::now();
+    let mut removed = repair_corrupted_google_cookies_cef_sync(timeout / 2);
+
+    if removed > 0 && !escalate_purge_accounts {
+        return removed;
+    }
+
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return removed;
+    };
+
+    // 1. Purge all login cookies scoped to `accounts.google.com` / `accounts.youtube.com`
+    //    (both host-only and any residual leading-dot domain rows).
+    let purge_done = Arc::new(AtomicBool::new(false));
+    let purge_deleted = Arc::new(AtomicUsize::new(0));
+    {
+        let fin = Arc::new(AccountsLoginPurgeFinalize {
+            done: Arc::clone(&purge_done),
+        });
+        let mut visitor =
+            SingularityGoogleAccountsLoginPurgeVisitor::new(Arc::clone(&purge_deleted), fin);
+        if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+            while !purge_done.load(Ordering::Acquire) && start.elapsed() < timeout {
+                pump_cef_message_loop();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+    removed += purge_deleted.load(Ordering::Acquire);
+
+    // 2. Also delete the critical Google auth cookies matching `https://accounts.google.com/`
+    //    so a stale/mismatched `.google.com` `SID` pair can never keep triggering `CookieMismatch`.
+    const CRITICAL_ACCOUNTS_COOKIES: &[&str] = &[
+        "SID",
+        "HSID",
+        "SSID",
+        "LSID",
+        "__Host-1PLSID",
+        "__Host-3PLSID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Host-GAPS",
+        "GAPS",
+    ];
+    let pending_deletes = Arc::new(AtomicUsize::new(0));
+    let cb_deleted = Arc::new(AtomicUsize::new(0));
+    let accounts_url = CefString::from("https://accounts.google.com/");
+    for &cookie_name in CRITICAL_ACCOUNTS_COOKIES {
+        pending_deletes.fetch_add(1, Ordering::AcqRel);
+        let mut cb = SingularityDeleteCookiesCounter::new(
+            Arc::clone(&pending_deletes),
+            Arc::clone(&cb_deleted),
+        );
+        if mgr.delete_cookies(
+            Some(&accounts_url),
+            Some(&CefString::from(cookie_name)),
+            Some(&mut cb),
+        ) == 0
+        {
+            pending_deletes.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    while pending_deletes.load(Ordering::Acquire) > 0 && start.elapsed() < timeout {
+        pump_cef_message_loop();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    removed += cb_deleted.load(Ordering::Acquire);
+
+    if start.elapsed() < timeout {
+        let flushed = Arc::new(AtomicBool::new(false));
+        let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
+        if mgr.flush_store(Some(&mut flush_cb)) != 0 {
+            while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
+                pump_cef_message_loop();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    } else {
+        let _ = mgr.flush_store(None);
+    }
+
+    removed
 }
 
 /// Synchronously warms Chromium's persistent SQLite cookie store AND hydrates any missing
@@ -4279,9 +5123,7 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
     {
         let fin = Arc::new(HydrateFinalize {
             shared_shell: Arc::clone(shared_shell),
-            existing_exact: Mutex::new(HashSet::new()),
-            existing_domains: Mutex::new(HashSet::new()),
-            existing_providers: Mutex::new(HashSet::new()),
+            seen: Mutex::new(HydrateSeenSets::default()),
             manager: mgr.clone(),
             visit_done: Arc::clone(&visit_done),
             pending_sets: Arc::clone(&pending_sets),
@@ -4356,6 +5198,18 @@ pub fn run_cookie_hygiene_cef(
         }
         return;
     };
+    let ext_domains = if purge_trackers {
+        let root_dir = shared_shell
+            .lock()
+            .ok()
+            .map(|s| s.roaming.root_dir().to_path_buf());
+        match root_dir {
+            Some(root) => cached_extension_host_domains(&root),
+            None => Arc::new(Vec::new()),
+        }
+    } else {
+        Arc::new(Vec::new())
+    };
     let fin = Arc::new(CookieHygieneFinalize {
         shared_shell: Arc::clone(shared_shell),
         save_tokens,
@@ -4364,7 +5218,7 @@ pub fn run_cookie_hygiene_cef(
         stats: Mutex::new((0, 0, 0)),
         on_done,
     });
-    let mut visitor = SingularityCookieHygieneVisitor::new(purge_trackers, fin);
+    let mut visitor = SingularityCookieHygieneVisitor::new(purge_trackers, ext_domains, fin);
     let _ = mgr.visit_all_cookies(Some(&mut visitor));
 }
 
@@ -4373,7 +5227,10 @@ pub fn purge_provider_cookies_cef(target: &str) {
     let Some(mgr) = cookie_manager_get_global_manager(None) else {
         return;
     };
-    let mut visitor = SingularityProviderPurgeVisitor::new(target.to_string());
+    let fin = Arc::new(ProviderPurgeFinalize {
+        manager: mgr.clone(),
+    });
+    let mut visitor = SingularityProviderPurgeVisitor::new(target.to_string(), fin);
     let _ = mgr.visit_all_cookies(Some(&mut visitor));
 }
 
@@ -4904,6 +5761,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }
     }
 
+    invalidate_extension_host_domains_cache();
     DYNAMIC_EXTENSIONS_ACTIVE.store(true, Ordering::Release);
     true
 }
@@ -4931,6 +5789,7 @@ pub fn dynamic_load_extension_cef(
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| "Chromium did not return an extension ID from Extensions.loadUnpacked".to_string())?;
     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, &rt_id);
+    invalidate_extension_host_domains_cache();
     Ok(rt_id)
 }
 
@@ -5001,6 +5860,7 @@ pub fn dynamic_unload_extension_cef(
     );
     match res {
         Ok(_) => {
+            invalidate_extension_host_domains_cache();
             // Brief settle so Windows releases any file handle inside the unpacked directory.
             std::thread::sleep(std::time::Duration::from_millis(80));
             Ok(())
@@ -5138,6 +5998,41 @@ mod tests {
             classify_ui_browser_navigation("http://127.0.0.1:54321/", port),
             UiBrowserNavigationAction::AllowInUi
         );
+        assert_eq!(
+            classify_ui_browser_navigation("http://127.0.0.1:54321/index.html?boot=abc", port),
+            UiBrowserNavigationAction::AllowInUi
+        );
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/index.html", port));
+        // Non-root routes on the local UI server (especially `/api/web_proxy`) MUST be rejected
+        // so untrusted proxied HTML can NEVER receive `window.ipc` or run inside `ui_browser`.
+        for disallowed_ui_route in [
+            "http://127.0.0.1:54321/api/web_proxy?url=https://evil.example/",
+            "http://127.0.0.1:54321/api/state",
+            "http://127.0.0.1:54321//index.html",
+            "http://127.0.0.1:543210/",
+            "http://127.0.0.1:54321.evil.test/",
+        ] {
+            assert!(
+                !is_exact_local_ui_origin(disallowed_ui_route, port),
+                "Expected is_exact_local_ui_origin to reject '{}'",
+                disallowed_ui_route
+            );
+            assert_eq!(
+                classify_ui_browser_navigation(disallowed_ui_route, port),
+                UiBrowserNavigationAction::BlockSilent,
+                "Expected BlockSilent for ui_browser navigation to '{}'",
+                disallowed_ui_route
+            );
+        }
+        // Release builds with static cef_sandbox.lib linked MUST refuse to start if sandbox init returns NULL;
+        // CEF 150 builds without legacy cef_sandbox.lib (replaced upstream by CEF_USE_BOOTSTRAP) log a warning and proceed.
+        assert!(should_reject_inactive_sandbox(false, true, false, false));
+        assert!(!should_reject_inactive_sandbox(false, true, true, false));
+        assert!(!should_reject_inactive_sandbox(false, false, false, false));
+        assert!(!should_reject_inactive_sandbox(false, true, false, true));
+        assert!(!should_reject_inactive_sandbox(true, true, false, true));
         assert_eq!(
             classify_ui_browser_navigation("about:blank", port),
             UiBrowserNavigationAction::AllowInUi
@@ -5520,5 +6415,223 @@ mod tests {
             &empty_domains,
             &empty_providers
         ));
+    }
+
+    #[test]
+    fn test_detect_corrupted_google_cookies_and_mismatch_recovery() {
+        let mk = |domain: &str, name: &str, path: &str| GoogleCookieDescriptor {
+            domain: domain.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+        };
+
+        // 1. Healthy Google, YouTube, and non-Google cookies MUST remain 100% untouched.
+        let healthy = vec![
+            mk(".google.com", "SID", "/"),
+            mk(".google.com", "HSID", "/"),
+            mk(".google.com", "SSID", "/"),
+            mk(".google.com", "__Secure-1PSID", "/"),
+            mk(".google.com", "__Secure-3PSID", "/"),
+            mk(".google.com", "NID", "/"),
+            mk(".youtube.com", "SID", "/"),
+            mk(".youtube.com", "HSID", "/"),
+            mk(".youtube.com", "SSID", "/"),
+            mk(".youtube.com", "__Secure-1PSID", "/"),
+            mk(".youtube.com", "__Secure-3PSID", "/"),
+            mk("accounts.google.com", "LSID", "/"),
+            mk("accounts.google.com", "__Host-1PLSID", "/"),
+            mk("accounts.google.com", "__Host-3PLSID", "/"),
+            mk("accounts.google.com", "__Host-GAPS", "/"),
+            mk("accounts.google.com", "GAPS", "/"),
+            mk("accounts.google.com", "ACCOUNT_CHOOSER", "/"),
+            mk("example.com", "SID", "/app"),
+            mk("example.com", "LSID", "/"),
+            mk(".github.com", "user_session", "/"),
+        ];
+        assert!(
+            detect_corrupted_google_cookies(&healthy).is_empty(),
+            "Healthy Google/YouTube/third-party cookies must never be flagged as corrupted"
+        );
+
+        // 2. Classic v2.0.0–v3.0.5 poison: leading-dot `.accounts.google.com` LSID alongside
+        //    healthy host-only `accounts.google.com` LSID (+ `.accounts.youtube.com` domain cookie).
+        let poisoned_accounts_domain = vec![
+            mk("accounts.google.com", "LSID", "/"),
+            mk(".accounts.google.com", "LSID", "/"),
+            mk(".accounts.google.com", "ACCOUNT_CHOOSER", "/"),
+            mk(".accounts.youtube.com", "CheckCookie", "/"),
+            mk(".google.com", "SID", "/"),
+        ];
+        let found = detect_corrupted_google_cookies(&poisoned_accounts_domain);
+        assert_eq!(found.len(), 3);
+        assert!(found.contains(&mk(".accounts.google.com", "LSID", "/")));
+        assert!(found.contains(&mk(".accounts.google.com", "ACCOUNT_CHOOSER", "/")));
+        assert!(found.contains(&mk(".accounts.youtube.com", "CheckCookie", "/")));
+        assert!(!found.contains(&mk("accounts.google.com", "LSID", "/")));
+        assert!(!found.contains(&mk(".google.com", "SID", "/")));
+
+        // 3. Mis-scoped `SID`/`HSID`/`SSID`/`__Secure-1PSID`/`__Secure-3PSID` (wrong host or path).
+        let mis_scoped_sid = vec![
+            mk(".google.com", "SID", "/"),
+            mk("accounts.google.com", "SID", "/"),
+            mk("google.com", "HSID", "/"),
+            mk(".google.com", "SSID", "/ServiceLogin"),
+            mk("mail.google.com", "__Secure-1PSID", "/"),
+            mk(".youtube.com", "__Secure-3PSID", "/watch"),
+        ];
+        let found_sid = detect_corrupted_google_cookies(&mis_scoped_sid);
+        assert_eq!(found_sid.len(), 5);
+        assert!(!found_sid.contains(&mk(".google.com", "SID", "/")));
+        assert!(found_sid.contains(&mk("accounts.google.com", "SID", "/")));
+        assert!(found_sid.contains(&mk("google.com", "HSID", "/")));
+        assert!(found_sid.contains(&mk(".google.com", "SSID", "/ServiceLogin")));
+        assert!(found_sid.contains(&mk("mail.google.com", "__Secure-1PSID", "/")));
+        assert!(found_sid.contains(&mk(".youtube.com", "__Secure-3PSID", "/watch")));
+
+        // 4. Mis-scoped `LSID`/`__Host-1PLSID`/`__Host-3PLSID`/`__Host-GAPS`/`GAPS` (wrong host/path).
+        let mis_scoped_lsid = vec![
+            mk("accounts.google.com", "__Host-3PLSID", "/"),
+            mk(".google.com", "__Host-3PLSID", "/"),
+            mk(".accounts.google.com", "__Host-1PLSID", "/"),
+            mk("accounts.google.com", "__Host-3PLSID", "/ServiceLogin"),
+            mk(".google.com", "__Host-GAPS", "/"),
+            mk("accounts.youtube.com", "GAPS", "/"),
+        ];
+        let found_lsid = detect_corrupted_google_cookies(&mis_scoped_lsid);
+        assert_eq!(found_lsid.len(), 5);
+        assert!(!found_lsid.contains(&mk("accounts.google.com", "__Host-3PLSID", "/")));
+        assert!(found_lsid.contains(&mk(".google.com", "__Host-3PLSID", "/")));
+        assert!(found_lsid.contains(&mk(".accounts.google.com", "__Host-1PLSID", "/")));
+        assert!(found_lsid.contains(&mk("accounts.google.com", "__Host-3PLSID", "/ServiceLogin")));
+        assert!(found_lsid.contains(&mk(".google.com", "__Host-GAPS", "/")));
+        assert!(found_lsid.contains(&mk("accounts.youtube.com", "GAPS", "/")));
+
+        // 5. Residual duplicate (e.g. partitioned + unpartitioned identical `.google.com` `SID`
+        //    or `accounts.google.com` `LSID`) must flag all colliding entries while leaving
+        //    healthy `.youtube.com` `SID` untouched.
+        let residual_dup = vec![
+            mk(".google.com", "SID", "/"),
+            mk(".google.com", "SID", "/"),
+            mk(".youtube.com", "SID", "/"),
+            mk("accounts.google.com", "LSID", "/"),
+            mk("accounts.google.com", "LSID", "/"),
+            mk(".google.com", "HSID", "/"),
+        ];
+        let found_dup = detect_corrupted_google_cookies(&residual_dup);
+        assert_eq!(found_dup.len(), 4);
+        assert!(!found_dup.contains(&mk(".youtube.com", "SID", "/")));
+        assert!(!found_dup.contains(&mk(".google.com", "HSID", "/")));
+
+        // 6. CookieMismatch URL detector & recovery target selector.
+        assert!(is_google_cookie_mismatch_url(
+            "https://accounts.google.com/CookieMismatch"
+        ));
+        assert!(is_google_cookie_mismatch_url(
+            "https://accounts.google.com/cookiemismatch?hl=fr"
+        ));
+        assert!(is_google_cookie_mismatch_url(
+            "https://accounts.youtube.com/CookieMismatch"
+        ));
+        assert!(!is_google_cookie_mismatch_url(
+            "https://accounts.google.com/ServiceLogin"
+        ));
+        assert!(!is_google_cookie_mismatch_url(
+            "https://evil.example.com/CookieMismatch"
+        ));
+
+        assert_eq!(
+            select_google_cookie_mismatch_recovery_url(
+                Some("https://accounts.google.com/ServiceLogin?continue=https://mail.google.com"),
+                &[],
+            ),
+            "https://accounts.google.com/ServiceLogin?continue=https://mail.google.com"
+        );
+        assert_eq!(
+            select_google_cookie_mismatch_recovery_url(
+                Some("https://accounts.google.com/CookieMismatch"),
+                &[
+                    "https://mail.google.com/mail/u/0/".to_string(),
+                    "https://accounts.google.com/CookieMismatch".to_string(),
+                ],
+            ),
+            "https://mail.google.com/mail/u/0/"
+        );
+        assert_eq!(
+            select_google_cookie_mismatch_recovery_url(
+                Some("https://accounts.google.com/CookieMismatch"),
+                &[],
+            ),
+            "https://accounts.google.com/ServiceLogin"
+        );
+
+        // 7. Provider purge for "Google" covers ALL `accounts.google.com` / `.accounts.google.com`
+        //    and transient Google login cookies (`GAPS`, `__Host-GAPS`, `LSID`, `OTZ`, `NID`,
+        //    `ACCOUNT_CHOOSER`, `CheckCookie`, etc.) without touching unrelated providers.
+        for (dom, name) in [
+            ("accounts.google.com", "GAPS"),
+            ("accounts.google.com", "__Host-GAPS"),
+            ("accounts.google.com", "LSID"),
+            (".accounts.google.com", "LSID"),
+            ("accounts.google.com", "CheckCookie"),
+            ("accounts.google.com", "GALX"),
+            ("accounts.google.com", "ACCOUNT_CHOOSER"),
+            ("accounts.youtube.com", "OTZ"),
+            (".google.com", "OTZ"),
+            (".google.com", "NID"),
+            (".google.com", "SID"),
+        ] {
+            assert!(
+                should_purge_cookie_for_target("Google", dom, name, "/"),
+                "Google purge must delete ({dom}, {name})"
+            );
+        }
+        assert!(!should_purge_cookie_for_target(
+            "Google",
+            ".github.com",
+            "user_session",
+            "/"
+        ));
+        assert!(!should_purge_cookie_for_target(
+            "GitHub",
+            "accounts.google.com",
+            "__Host-GAPS",
+            "/"
+        ));
+
+        // 8. User-gesture OAuth popup allowlist: empty / `about:blank` + 1st-party HTTPS OAuth
+        //    redirectors allowed, while plain HTTP / local IPC / non-OAuth paths are rejected.
+        let port = 54321u16;
+        for ok in [
+            "",
+            "about:blank",
+            "ABOUT:BLANK",
+            "https://site.example.com/auth/google",
+            "https://platform.deepseek.com/api/v0/users/oauth/google/authorize",
+            "https://app.example.com/oauth2/authorize?client_id=1",
+            "https://app.example.com/login/google",
+            "https://app.example.com/signin?provider=google",
+            "https://corp.example.com/sso/google",
+            "https://app.example.com/connect/google",
+        ] {
+            assert!(
+                is_user_gesture_oauth_popup_url(ok, port),
+                "Expected user-gesture OAuth popup URL to be allowed: {ok}"
+            );
+        }
+        for bad in [
+            "http://site.example.com/auth/google",
+            "https://127.0.0.1:54321/auth/google",
+            "https://localhost/oauth/google",
+            "http://127.0.0.1:54321/login",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "https://site.example.com/author/profile",
+            "https://site.example.com/popup",
+        ] {
+            assert!(
+                !is_user_gesture_oauth_popup_url(bad, port),
+                "Expected non-OAuth / unsafe popup URL to be rejected: {bad}"
+            );
+        }
     }
 }

@@ -6,15 +6,83 @@
 //! inside [`SettingsRegistry`].
 
 use crate::schema::SettingValue;
-use crate::SettingsRegistry;
+use crate::{FlagsStore, SettingsRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 /// Maximum policy file size accepted from disk (2 MiB) to guard against accidental DoS.
 const MAX_POLICY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of JSON policy files loaded from a single policy directory.
+const MAX_POLICY_DIR_FILES: usize = 128;
+
+fn read_regular_policy_file_bounded(path: &Path) -> Result<String, String> {
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to stat policy file '{}': {}", path.display(), e))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(format!(
+            "Refused symlink or non-regular policy file '{}'",
+            path.display()
+        ));
+    }
+    if sym_meta.len() > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "Policy file '{}' exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+    }
+
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to open policy file '{}': {}", path.display(), e))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to fstat policy file '{}': {}", path.display(), e))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!(
+            "Refused non-regular policy file descriptor '{}'",
+            path.display()
+        ));
+    }
+
+    let initial_cap = (fd_meta.len().min(MAX_POLICY_FILE_BYTES) as usize).saturating_add(1);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(MAX_POLICY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read policy file '{}': {}", path.display(), e))?;
+    if (buf.len() as u64) > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "Policy file '{}' exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("Policy file '{}' is not valid UTF-8: {}", path.display(), e))
+}
 
 /// Origin source from which a managed policy entry was loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -69,13 +137,13 @@ pub struct ManagedPolicyEntry {
     pub scope: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PolicyExportSnapshot {
-    version: String,
+#[derive(Serialize)]
+struct PolicyExportSnapshotRef<'a> {
+    version: &'static str,
     total_policies: usize,
     mandatory_count: usize,
     recommended_count: usize,
-    policies: Vec<ManagedPolicyEntry>,
+    policies: Vec<&'a ManagedPolicyEntry>,
 }
 
 /// Coerces plain JSON-derived `SettingValue` variants to match a target setting's expected type
@@ -125,28 +193,62 @@ pub(crate) fn json_value_to_setting_value(v: &JsonValue) -> Result<SettingValue,
 }
 
 fn parse_enforcement(raw: &str) -> Result<PolicyEnforcement, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mandatory" | "locked" | "enforced" => Ok(PolicyEnforcement::Mandatory),
-        "recommended" | "default" | "optional" => Ok(PolicyEnforcement::Recommended),
-        other => Err(format!("Unknown policy enforcement '{}'", other)),
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("mandatory")
+        || trimmed.eq_ignore_ascii_case("locked")
+        || trimmed.eq_ignore_ascii_case("enforced")
+    {
+        Ok(PolicyEnforcement::Mandatory)
+    } else if trimmed.eq_ignore_ascii_case("recommended")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("optional")
+    {
+        Ok(PolicyEnforcement::Recommended)
+    } else {
+        Err(format!(
+            "Unknown policy enforcement '{}'",
+            trimmed.to_ascii_lowercase()
+        ))
     }
 }
 
 fn parse_source(raw: &str) -> Result<PolicySource, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "windowsregistryhklm" | "hklm" | "windows_registry_hklm" => {
-            Ok(PolicySource::WindowsRegistryHklm)
-        }
-        "windowsregistryhkcu" | "hkcu" | "windows_registry_hkcu" => {
-            Ok(PolicySource::WindowsRegistryHkcu)
-        }
-        "linuxmanagedjson" | "linux_managed_json" | "managed_json" => {
-            Ok(PolicySource::LinuxManagedJson)
-        }
-        "commandline" | "command_line" | "cli" => Ok(PolicySource::CommandLine),
-        "default" => Ok(PolicySource::Default),
-        other => Err(format!("Unknown policy source '{}'", other)),
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("windowsregistryhklm")
+        || trimmed.eq_ignore_ascii_case("hklm")
+        || trimmed.eq_ignore_ascii_case("windows_registry_hklm")
+    {
+        Ok(PolicySource::WindowsRegistryHklm)
+    } else if trimmed.eq_ignore_ascii_case("windowsregistryhkcu")
+        || trimmed.eq_ignore_ascii_case("hkcu")
+        || trimmed.eq_ignore_ascii_case("windows_registry_hkcu")
+    {
+        Ok(PolicySource::WindowsRegistryHkcu)
+    } else if trimmed.eq_ignore_ascii_case("linuxmanagedjson")
+        || trimmed.eq_ignore_ascii_case("linux_managed_json")
+        || trimmed.eq_ignore_ascii_case("managed_json")
+    {
+        Ok(PolicySource::LinuxManagedJson)
+    } else if trimmed.eq_ignore_ascii_case("commandline")
+        || trimmed.eq_ignore_ascii_case("command_line")
+        || trimmed.eq_ignore_ascii_case("cli")
+    {
+        Ok(PolicySource::CommandLine)
+    } else if trimmed.eq_ignore_ascii_case("default") {
+        Ok(PolicySource::Default)
+    } else {
+        Err(format!(
+            "Unknown policy source '{}'",
+            trimmed.to_ascii_lowercase()
+        ))
     }
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
 /// Clamps a JSON-derived [`ManagedPolicyEntry`] so untrusted or lower-privilege JSON inputs
@@ -185,11 +287,14 @@ impl PolicyEngine {
     }
 
     /// Loads system policies from `/etc/singularity/policies/managed/*.json` (Mandatory)
-    /// and `/etc/singularity/policies/recommended/*.json` (Recommended), ignoring missing dirs.
+    /// and `/etc/singularity/policies/recommended/*.json` (Recommended), ignoring missing dirs
+    /// and refusing symlinked directories.
     pub fn load_default_linux_policies() -> Self {
         let mut engine = Self::new();
         let managed = Path::new(Self::DEFAULT_LINUX_MANAGED_DIR);
-        if managed.is_dir() {
+        if fs::symlink_metadata(managed)
+            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        {
             let _ = engine.load_from_dir(
                 managed,
                 PolicySource::LinuxManagedJson,
@@ -198,7 +303,9 @@ impl PolicyEngine {
             );
         }
         let recommended = Path::new(Self::DEFAULT_LINUX_RECOMMENDED_DIR);
-        if recommended.is_dir() {
+        if fs::symlink_metadata(recommended)
+            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        {
             let _ = engine.load_from_dir(
                 recommended,
                 PolicySource::LinuxManagedJson,
@@ -209,7 +316,8 @@ impl PolicyEngine {
         engine
     }
 
-    /// Loads all `*.json` files from `dir` in deterministic alphabetical filename order.
+    /// Loads all regular `*.json` files from `dir` in deterministic alphabetical filename order,
+    /// refusing symlinked directories/files and capping total file count at [`MAX_POLICY_DIR_FILES`].
     pub fn load_from_dir(
         &mut self,
         dir: impl AsRef<Path>,
@@ -218,6 +326,20 @@ impl PolicyEngine {
         default_scope: &str,
     ) -> Result<usize, String> {
         let dir_path = dir.as_ref();
+        let dir_meta = fs::symlink_metadata(dir_path).map_err(|e| {
+            format!(
+                "Failed to stat policy directory '{}': {}",
+                dir_path.display(),
+                e
+            )
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(format!(
+                "Refused symlinked or non-directory policy path '{}'",
+                dir_path.display()
+            ));
+        }
+
         let read_dir = fs::read_dir(dir_path).map_err(|e| {
             format!(
                 "Failed to read policy directory '{}': {}",
@@ -229,13 +351,25 @@ impl PolicyEngine {
         let mut json_files = Vec::new();
         for entry_res in read_dir {
             let entry = entry_res.map_err(|e| format!("Directory entry error: {}", e))?;
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("Directory entry type error: {}", e))?;
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
             {
+                if json_files.len() >= MAX_POLICY_DIR_FILES {
+                    return Err(format!(
+                        "Policy directory '{}' exceeds maximum allowed file count ({})",
+                        dir_path.display(),
+                        MAX_POLICY_DIR_FILES
+                    ));
+                }
                 json_files.push(path);
             }
         }
@@ -249,7 +383,8 @@ impl PolicyEngine {
         Ok(total_loaded)
     }
 
-    /// Loads a single managed JSON policy file from disk.
+    /// Loads a single regular managed JSON policy file from disk using a single bounded descriptor
+    /// read (refusing symlinks, FIFOs, devices, and files exceeding [`MAX_POLICY_FILE_BYTES`]).
     pub fn load_from_file(
         &mut self,
         path: impl AsRef<Path>,
@@ -258,18 +393,7 @@ impl PolicyEngine {
         default_scope: &str,
     ) -> Result<usize, String> {
         let path_ref = path.as_ref();
-        let meta = fs::metadata(path_ref)
-            .map_err(|e| format!("Failed to stat policy file '{}': {}", path_ref.display(), e))?;
-        if meta.len() > MAX_POLICY_FILE_BYTES {
-            return Err(format!(
-                "Policy file '{}' exceeds maximum allowed size ({} bytes)",
-                path_ref.display(),
-                MAX_POLICY_FILE_BYTES
-            ));
-        }
-
-        let raw = fs::read_to_string(path_ref)
-            .map_err(|e| format!("Failed to read policy file '{}': {}", path_ref.display(), e))?;
+        let raw = read_regular_policy_file_bounded(path_ref)?;
         let count = self.load_json_str(&raw, source, default_enforcement, default_scope)?;
         self.loaded_sources.push(path_ref.display().to_string());
         Ok(count)
@@ -289,30 +413,38 @@ impl PolicyEngine {
         default_enforcement: PolicyEnforcement,
         default_scope: &str,
     ) -> Result<usize, String> {
+        if (json.len() as u64) > MAX_POLICY_FILE_BYTES {
+            return Err(format!(
+                "Policy JSON exceeds maximum allowed size ({} bytes)",
+                MAX_POLICY_FILE_BYTES
+            ));
+        }
         let parsed: JsonValue =
             serde_json::from_str(json).map_err(|e| format!("Invalid policy JSON: {}", e))?;
 
         let mut loaded = 0usize;
 
-        if let Some(arr) = parsed.as_array() {
-            for item in arr {
-                let entry: ManagedPolicyEntry = serde_json::from_value(item.clone())
-                    .map_err(|e| format!("Invalid ManagedPolicyEntry in array: {}", e))?;
-                let clamped = clamp_policy_entry_privileges(entry, source, default_enforcement);
-                if self.insert_policy(clamped) {
-                    loaded += 1;
+        let mut obj = match parsed {
+            JsonValue::Array(arr) => {
+                for item in arr {
+                    let entry: ManagedPolicyEntry = serde_json::from_value(item)
+                        .map_err(|e| format!("Invalid ManagedPolicyEntry in array: {}", e))?;
+                    let clamped =
+                        clamp_policy_entry_privileges(entry, source, default_enforcement);
+                    if self.insert_policy(clamped) {
+                        loaded += 1;
+                    }
                 }
+                return Ok(loaded);
             }
-            return Ok(loaded);
-        }
-
-        let Some(obj) = parsed.as_object() else {
-            return Err("Policy JSON root must be a JSON object or array".to_string());
+            JsonValue::Object(obj) => obj,
+            _ => return Err("Policy JSON root must be a JSON object or array".to_string()),
         };
 
         // Structured snapshot format produced by `export_json()`.
-        if let Some(policies_val) = obj.get("policies").filter(|v| v.is_array()) {
-            let entries: Vec<ManagedPolicyEntry> = serde_json::from_value(policies_val.clone())
+        if obj.get("policies").is_some_and(JsonValue::is_array) {
+            let policies_val = obj.remove("policies").unwrap();
+            let entries: Vec<ManagedPolicyEntry> = serde_json::from_value(policies_val)
                 .map_err(|e| format!("Invalid 'policies' array in snapshot: {}", e))?;
             for entry in entries {
                 let clamped = clamp_policy_entry_privileges(entry, source, default_enforcement);
@@ -329,10 +461,13 @@ impl PolicyEngine {
             }
 
             let entry = if let Some(sub) = val.as_object() {
-                if sub.contains_key("type") && sub.contains_key("value") && !sub.contains_key("enforcement") {
-                    let typed_val = json_value_to_setting_value(val)?;
+                if sub.contains_key("type")
+                    && sub.contains_key("value")
+                    && !sub.contains_key("enforcement")
+                {
+                    let typed_val = json_value_to_setting_value(&val)?;
                     ManagedPolicyEntry {
-                        key: key.clone(),
+                        key,
                         value: typed_val,
                         source,
                         enforcement: default_enforcement,
@@ -355,7 +490,7 @@ impl PolicyEngine {
                         .to_string();
                     clamp_policy_entry_privileges(
                         ManagedPolicyEntry {
-                            key: key.clone(),
+                            key,
                             value: typed_val,
                             source: entry_source,
                             enforcement,
@@ -371,9 +506,9 @@ impl PolicyEngine {
                     ));
                 }
             } else {
-                let typed_val = json_value_to_setting_value(val)?;
+                let typed_val = json_value_to_setting_value(&val)?;
                 ManagedPolicyEntry {
-                    key: key.clone(),
+                    key,
                     value: typed_val,
                     source,
                     enforcement: default_enforcement,
@@ -448,6 +583,11 @@ impl PolicyEngine {
         self.entries.values().collect()
     }
 
+    /// Zero-allocation iterator over all active policies in deterministic alphabetical key order.
+    pub(crate) fn iter_policies(&self) -> impl Iterator<Item = &ManagedPolicyEntry> {
+        self.entries.values()
+    }
+
     /// Lists all keys locked under `Mandatory` enforcement.
     pub fn mandatory_keys(&self) -> Vec<String> {
         self.entries
@@ -468,17 +608,174 @@ impl PolicyEngine {
         registry.apply_policy_engine(self)
     }
 
+    #[inline]
+    fn is_flag_indirectly_locked(&self, flag_id: &str) -> bool {
+        match flag_id {
+            "strict-origin-isolation" => {
+                self.is_mandatory_locked("security.site_isolation.strict_origin_keyed_processes")
+                    || self.is_mandatory_locked("security.site_isolation.isolate_sandboxed_iframes")
+                    || self.is_mandatory_locked("security.sandbox.level")
+            }
+            "block-insecure-private-network-requests" => {
+                self.is_mandatory_locked("security.sandbox.level")
+                    || self.is_mandatory_locked("security.site_isolation.strict_origin_keyed_processes")
+            }
+            "extension-manifest-v2" => {
+                self.is_mandatory_locked("extensions.runtime.manifest_v2_support")
+            }
+            "singularity-remote-debugging-pipe-mux" => {
+                self.is_mandatory_locked("devtools.cdp.remote_debugging_enabled")
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `flag_id` is locked by a `Mandatory` enterprise policy, either directly
+    /// via `flags.<flag_id>` or indirectly through a governed security setting (e.g., preventing
+    /// `StrictOriginIsolation` or `BlockInsecurePrivateNetworkRequests` from being disabled when
+    /// mandatory sandbox/site-isolation policies are active).
+    pub fn is_flag_locked(&self, flag_id: &str) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let mut direct_key = String::with_capacity(6 + flag_id.len());
+        direct_key.push_str("flags.");
+        direct_key.push_str(flag_id);
+        if self.is_mandatory_locked(&direct_key) {
+            return true;
+        }
+        self.is_flag_indirectly_locked(flag_id)
+    }
+
+    /// Checks whether mutating `flag_id` to `option_index` is permitted by active `Mandatory`
+    /// enterprise policies.
+    pub fn can_modify_flag(
+        &self,
+        flag_id: &str,
+        option_index: usize,
+        flags: &FlagsStore,
+    ) -> Result<(), String> {
+        let Some(flag) = flags.get(flag_id) else {
+            return Err(format!("Unknown experiment flag: '{}'", flag_id));
+        };
+        if option_index >= flag.options.len() {
+            return Err(format!(
+                "Option index {} out of range for flag '{}' (options: {})",
+                option_index,
+                flag_id,
+                flag.options.len()
+            ));
+        }
+        if self.is_flag_locked(flag_id) {
+            return Err(format!(
+                "Experiment flag '{}' is locked by a mandatory enterprise policy",
+                flag_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforces `Mandatory` enterprise policies onto a [`FlagsStore`], resetting or pinning any
+    /// policy-governed Chromium/Singularity security flag so `flags.toml` or `/api/flags/set`
+    /// cannot weaken mandatory security invariants (e.g., disabling `StrictOriginIsolation` or
+    /// `BlockInsecurePrivateNetworkRequests`). Returns the number of flags corrected.
+    pub fn enforce_on_flags_store(&self, flags: &mut FlagsStore) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut updates: Vec<(usize, usize)> = Vec::new();
+        let mut direct_key = String::with_capacity(64);
+
+        for (idx, flag) in flags.all_flags().iter().enumerate() {
+            direct_key.clear();
+            direct_key.push_str("flags.");
+            direct_key.push_str(&flag.id);
+            let direct_mandatory = self
+                .get(&direct_key)
+                .filter(|e| e.enforcement == PolicyEnforcement::Mandatory);
+            if direct_mandatory.is_none() && !self.is_flag_indirectly_locked(&flag.id) {
+                continue;
+            }
+
+            let options = &flag.options;
+            let default_idx = flag.default_index;
+            let current_idx = flag.current_index;
+            let target_idx = if let Some(entry) = direct_mandatory {
+                match &entry.value {
+                    SettingValue::Int(i) if *i >= 0 && (*i as usize) < options.len() => {
+                        *i as usize
+                    }
+                    SettingValue::Bool(true) => options
+                        .iter()
+                        .position(|o| o.eq_ignore_ascii_case("enabled"))
+                        .unwrap_or(default_idx),
+                    SettingValue::Bool(false) => options
+                        .iter()
+                        .position(|o| o.eq_ignore_ascii_case("disabled"))
+                        .unwrap_or(default_idx),
+                    _ => default_idx,
+                }
+            } else {
+                // Security-hardening flags protected by mandatory security policies must never stay Disabled
+                let is_security_hardening_flag = matches!(
+                    flag.id.as_str(),
+                    "strict-origin-isolation" | "block-insecure-private-network-requests"
+                );
+                if is_security_hardening_flag {
+                    let forced_enable = flag.id == "strict-origin-isolation"
+                        && self
+                            .get("security.site_isolation.strict_origin_keyed_processes")
+                            .filter(|e| e.enforcement == PolicyEnforcement::Mandatory)
+                            .and_then(|e| e.value.as_bool())
+                            .unwrap_or(false);
+                    if forced_enable {
+                        options
+                            .iter()
+                            .position(|o| o.eq_ignore_ascii_case("enabled"))
+                            .unwrap_or(default_idx)
+                    } else {
+                        let cur_is_disabled = options
+                            .get(current_idx)
+                            .is_some_and(|o| starts_with_ignore_ascii_case(o, "disabled"));
+                        if cur_is_disabled {
+                            default_idx
+                        } else {
+                            current_idx
+                        }
+                    }
+                } else {
+                    default_idx
+                }
+            };
+
+            if current_idx != target_idx {
+                updates.push((idx, target_idx));
+            }
+        }
+
+        let mut enforced = 0usize;
+        for (idx, target_idx) in updates {
+            if flags.set_flag_by_index(idx, target_idx) {
+                enforced += 1;
+            }
+        }
+        enforced
+    }
+
     /// Exports all active policies as a pretty-printed JSON snapshot suitable for `browser://policy`.
     pub fn export_json(&self) -> Result<String, String> {
-        let policies: Vec<ManagedPolicyEntry> = self.entries.values().cloned().collect();
-        let mandatory_count = policies
-            .iter()
-            .filter(|p| p.enforcement == PolicyEnforcement::Mandatory)
-            .count();
+        let mut policies: Vec<&ManagedPolicyEntry> = Vec::with_capacity(self.entries.len());
+        let mut mandatory_count = 0usize;
+        for entry in self.entries.values() {
+            if entry.enforcement == PolicyEnforcement::Mandatory {
+                mandatory_count += 1;
+            }
+            policies.push(entry);
+        }
         let recommended_count = policies.len().saturating_sub(mandatory_count);
 
-        let snapshot = PolicyExportSnapshot {
-            version: "1.0.0".to_string(),
+        let snapshot = PolicyExportSnapshotRef {
+            version: "1.0.0",
             total_policies: policies.len(),
             mandatory_count,
             recommended_count,
@@ -682,5 +979,81 @@ mod tests {
             assert_eq!(pol.enforcement, PolicyEnforcement::Recommended);
             assert_eq!(pol.source, PolicySource::Default);
         }
+    }
+
+    #[test]
+    fn test_policy_bounds_and_mandatory_flags_store_enforcement() {
+        let mut engine = PolicyEngine::new();
+
+        // Oversized JSON string is rejected before parsing
+        let oversized = " ".repeat((MAX_POLICY_FILE_BYTES as usize) + 64);
+        assert!(engine
+            .load_json_str(
+                &oversized,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .is_err());
+
+        // Oversized policy file on disk is rejected
+        let dir = unique_temp_policy_dir("oversized_file");
+        let big_file = dir.join("big.json");
+        fs::write(&big_file, vec![b' '; (MAX_POLICY_FILE_BYTES as usize) + 64]).unwrap();
+        assert!(engine
+            .load_from_file(
+                &big_file,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Mandatory security policy propagates locks onto FlagsStore
+        engine
+            .load_json_str(
+                r#"{
+                    "security.sandbox.level": 4,
+                    "security.site_isolation.strict_origin_keyed_processes": true
+                }"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("load mandatory security policies");
+
+        assert!(engine.is_flag_locked("strict-origin-isolation"));
+        assert!(engine.is_flag_locked("block-insecure-private-network-requests"));
+        assert!(!engine.is_flag_locked("smooth-scrolling"));
+
+        let mut flags = FlagsStore::new();
+        // Simulate attacker/flags.toml disabling security flags before policy enforcement
+        flags.set_flag("strict-origin-isolation", 2).unwrap(); // Disabled
+        flags
+            .set_flag("block-insecure-private-network-requests", 2)
+            .unwrap(); // Disabled
+
+        assert!(engine
+            .can_modify_flag("strict-origin-isolation", 2, &flags)
+            .is_err());
+        assert!(engine
+            .can_modify_flag("block-insecure-private-network-requests", 2, &flags)
+            .is_err());
+        assert!(engine.can_modify_flag("smooth-scrolling", 1, &flags).is_ok());
+
+        let enforced = engine.enforce_on_flags_store(&mut flags);
+        assert_eq!(enforced, 2);
+        assert_eq!(
+            flags.get("strict-origin-isolation").unwrap().current_option(),
+            "Enabled"
+        );
+        assert_eq!(
+            flags
+                .get("block-insecure-private-network-requests")
+                .unwrap()
+                .current_option(),
+            "Default"
+        );
     }
 }

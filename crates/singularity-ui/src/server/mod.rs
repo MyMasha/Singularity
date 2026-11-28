@@ -79,6 +79,8 @@ use local_media::*;
 pub use proxy::{escape_html_str, find_ascii_case_insensitive};
 use proxy::*;
 use routes::dispatch_http_request;
+#[cfg(test)]
+pub(crate) use routes::{handle_bookmarks_add, handle_bookmarks_delete};
 #[cfg(target_os = "windows")]
 use windows_loop::run_windows_frameless_browser;
 
@@ -178,7 +180,8 @@ struct WindowTabSession {
 
 #[derive(Clone)]
 pub(crate) struct ServerConfig {
-    bind_port: u16,
+    allowed_hosts: Arc<[String; 2]>,
+    allowed_origins: Arc<[String; 2]>,
     ipc_token: Arc<String>,
     session_cookie: Arc<String>,
     transfer_token: Arc<String>,
@@ -212,8 +215,17 @@ impl ServerConfig {
         let bootstrap_nonce = hex::encode(boot_raw);
         let rendered_html_template =
             SINGULARITY_UI_HTML.replace("__SINGULARITY_IPC_TOKEN__", &token);
+        let allowed_hosts = Arc::new([
+            format!("127.0.0.1:{}", bind_port),
+            format!("localhost:{}", bind_port),
+        ]);
+        let allowed_origins = Arc::new([
+            format!("http://127.0.0.1:{}", bind_port),
+            format!("http://localhost:{}", bind_port),
+        ]);
         Self {
-            bind_port,
+            allowed_hosts,
+            allowed_origins,
             ipc_token: Arc::new(token),
             session_cookie: Arc::new(session_cookie),
             transfer_token: Arc::new(transfer_token),
@@ -239,10 +251,13 @@ impl ServerConfig {
     }
 
     fn cleanup_bootstrap_file(&self) {
-        if let Ok(mut guard) = self.bootstrap_file_path.lock() {
-            if let Some(p) = guard.take() {
-                let _ = std::fs::remove_file(p);
-            }
+        let path = self
+            .bootstrap_file_path
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
         }
     }
 
@@ -250,6 +265,13 @@ impl ServerConfig {
         if let Ok(mut guard) = self.vault_session_cache.lock() {
             *guard = None;
         }
+    }
+
+    pub(crate) fn cached_vault_master(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.vault_session_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())))
     }
 
     fn render_index_html_with_nonce(&self, csp_nonce: &str) -> Vec<u8> {
@@ -322,29 +344,37 @@ impl ServerConfig {
             }
             return ok;
         }
-        if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
+        let matched_extra = if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
             if let Some(found) = guard
                 .iter()
                 .find(|n| n.len() == actual.len() && bool::from(n.as_bytes().ct_eq(actual)))
                 .cloned()
             {
                 guard.remove(&found);
-                self.cleanup_bootstrap_file();
-                return true;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if matched_extra {
+            self.cleanup_bootstrap_file();
+            return true;
         }
         false
     }
 
     fn is_valid_host(&self, host_header: &str) -> bool {
-        let h = host_header.trim().to_ascii_lowercase();
-        h == format!("127.0.0.1:{}", self.bind_port) || h == format!("localhost:{}", self.bind_port)
+        let h = host_header.trim();
+        h.eq_ignore_ascii_case(&self.allowed_hosts[0])
+            || h.eq_ignore_ascii_case(&self.allowed_hosts[1])
     }
 
     fn is_valid_origin(&self, origin_header: &str) -> bool {
-        let o = origin_header.trim().to_ascii_lowercase();
-        o == format!("http://127.0.0.1:{}", self.bind_port)
-            || o == format!("http://localhost:{}", self.bind_port)
+        let o = origin_header.trim();
+        o.eq_ignore_ascii_case(&self.allowed_origins[0])
+            || o.eq_ignore_ascii_case(&self.allowed_origins[1])
     }
 
     fn verify_token(&self, provided: Option<&str>) -> bool {
@@ -481,12 +511,20 @@ pub fn run_interactive_browser_app_with_smoke(
 
 
 /// Returns `true` if the filename stem (before the first `.`) matches a reserved Windows DOS device name.
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 fn is_windows_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim();
-    let upper = stem.to_ascii_uppercase();
+    let b = stem.as_bytes();
+    if b.len() < 3 || b.len() > 4 || !stem.is_ascii() {
+        return false;
+    }
+    let mut upper_buf = [0u8; 4];
+    for (dst, &src) in upper_buf.iter_mut().zip(b.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let upper = std::str::from_utf8(&upper_buf[..b.len()]).unwrap_or("");
     matches!(
-        upper.as_str(),
+        upper,
         "CON"
             | "PRN"
             | "AUX"
@@ -580,9 +618,10 @@ pub(crate) fn resolve_downloads_dir() -> PathBuf {
 }
 
 /// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, rejecting UNC shares,
-/// Windows device namespaces (`\\.\`, `\\?\`), parent directory traversal (`..`),
-/// control characters, reserved DOS device names, and symlink targets.
-#[allow(dead_code)]
+/// Windows device namespaces (`\\.\`, `\\?\`), relative paths, parent directory traversal (`..`),
+/// Alternate Data Streams (`:`), non-PDF extensions, control characters, reserved DOS device names,
+/// missing or symlink/reparse-point parent directories, and symlink targets.
+#[cfg(any(target_os = "windows", test))]
 fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -605,6 +644,9 @@ fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
     for comp in path.components() {
         match comp {
             std::path::Component::ParentDir => return None,
@@ -613,14 +655,50 @@ fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
                     return None;
                 }
             }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
     let file_name = path.file_name()?.to_str()?;
-    if file_name.is_empty() || is_windows_reserved_device_name(file_name) {
+    let is_pdf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if file_name.is_empty() || !is_pdf || is_windows_reserved_device_name(file_name) {
         return None;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        let ameta = std::fs::symlink_metadata(anc).ok()?;
+        if ameta.file_type().is_symlink() || !ameta.is_dir() {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (ameta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+        }
+    }
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    if canon_parent
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("\\\\?\\UNC\\")
+    {
+        return None;
+    }
+    let final_path = canon_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() || meta.is_dir() {
             return None;
         }
@@ -633,27 +711,11 @@ fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return None;
-            }
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            if canon_parent
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-            {
-                return None;
-            }
-        }
-    }
-    Some(path.to_path_buf())
+    Some(final_path)
 }
 
 /// Fail-closed check for global Mullvad Kill-Switch / Emergency Lockdown state.
-#[allow(dead_code)]
+#[cfg(target_os = "windows")]
 fn check_killswitch_global_block(
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> Option<String> {
@@ -727,7 +789,7 @@ fn extract_validated_window_id(req: &ParsedHttpRequest) -> Result<Option<String>
     Ok(Some(trimmed.to_string()))
 }
 
-fn extract_vault_kdf_config(shell: &SingularityBrowserShell) -> Argon2idConfig {
+pub(crate) fn extract_vault_kdf_config(shell: &SingularityBrowserShell) -> Argon2idConfig {
     if let Some(mem) = shell
         .core
         .settings
@@ -775,29 +837,39 @@ pub(crate) fn enforce_vault_auto_lock_and_sync(
 /// Replaces `__CSP_NONCE__` placeholders and automatically injects `nonce="<csp_nonce>"` into
 /// top-level `<script>` (and `<style>`) opening tags without altering text inside `<script>` bodies.
 pub(crate) fn inject_csp_nonce(html: &str, csp_nonce: &str) -> String {
-    let replaced = html.replace("__CSP_NONCE__", csp_nonce);
+    let replaced: std::borrow::Cow<'_, str> = if html.contains("__CSP_NONCE__") {
+        std::borrow::Cow::Owned(html.replace("__CSP_NONCE__", csp_nonce))
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    };
     let bytes = replaced.as_bytes();
     let mut out = String::with_capacity(replaced.len() + 64);
     let mut i = 0usize;
     let mut in_script = false;
 
     while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            out.push_str(&replaced[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.push_str(&replaced[i..i + rel]);
+            i += rel;
+        }
+
         if in_script {
-            if bytes[i] == b'<'
-                && i + 9 <= bytes.len()
+            if i + 9 <= bytes.len()
                 && bytes[i..i + 8].eq_ignore_ascii_case(b"</script")
                 && (bytes[i + 8] == b'>' || bytes[i + 8].is_ascii_whitespace())
             {
                 in_script = false;
             }
-            let ch = replaced[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            out.push('<');
+            i += 1;
             continue;
         }
 
-        if bytes[i] == b'<'
-            && i + 7 < bytes.len()
+        if i + 7 < bytes.len()
             && bytes[i..i + 7].eq_ignore_ascii_case(b"<script")
             && matches!(bytes[i + 7], b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
         {
@@ -820,9 +892,8 @@ pub(crate) fn inject_csp_nonce(html: &str, csp_nonce: &str) -> String {
             }
         }
 
-        let ch = replaced[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push('<');
+        i += 1;
     }
     out
 }

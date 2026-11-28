@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Singularity Browser v1.0.0
+title Singularity Browser v3.0.7
 
 if exist ".\singularity.exe" (
     start "" ".\singularity.exe"

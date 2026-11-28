@@ -4,10 +4,11 @@
 //! uBlock Dynamic Filtering Matrix, Per-Site Shields Policies, and Bounded Live Logger.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard cap on buffered real-time shield log events to bound memory footprint.
@@ -24,6 +25,22 @@ pub enum NetworkResourceType {
     SubFrame,
     WebSocket,
     PingBeacon,
+}
+
+impl NetworkResourceType {
+    #[inline]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::MainFrameDocument => 1 << 0,
+            Self::Script => 1 << 1,
+            Self::Stylesheet => 1 << 2,
+            Self::Image => 1 << 3,
+            Self::XmlHttpRequestFetch => 1 << 4,
+            Self::SubFrame => 1 << 5,
+            Self::WebSocket => 1 << 6,
+            Self::PingBeacon => 1 << 7,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,9 +159,10 @@ pub enum DynamicResourceKind {
 }
 
 /// uBlock Origin-compatible dynamic filtering matrix (`(source_site, dest_domain, kind) -> action`).
+/// Internally indexed as nested `source -> dest -> kind` maps for zero-allocation `&str` lookups.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicRuleMatrix {
-    rules: HashMap<(String, String, DynamicResourceKind), DynamicRuleAction>,
+    rules: HashMap<String, HashMap<String, HashMap<DynamicResourceKind, DynamicRuleAction>>>,
 }
 
 impl DynamicRuleMatrix {
@@ -168,7 +186,12 @@ impl DynamicRuleMatrix {
     ) {
         let src = normalize_matrix_scope(source_site);
         let dst = normalize_matrix_scope(dest_domain);
-        self.rules.insert((src, dst, kind), action);
+        self.rules
+            .entry(src)
+            .or_default()
+            .entry(dst)
+            .or_default()
+            .insert(kind, action);
     }
 
     pub fn remove_rule(
@@ -177,9 +200,25 @@ impl DynamicRuleMatrix {
         dest_domain: &str,
         kind: DynamicResourceKind,
     ) -> bool {
-        let src = normalize_matrix_scope(source_site);
-        let dst = normalize_matrix_scope(dest_domain);
-        self.rules.remove(&(src, dst, kind)).is_some()
+        let src = normalize_matrix_scope_cow(source_site);
+        let dst = normalize_matrix_scope_cow(dest_domain);
+        let mut removed = false;
+        let mut remove_src = false;
+        if let Some(dst_map) = self.rules.get_mut(src.as_ref()) {
+            let mut remove_dst = false;
+            if let Some(kind_map) = dst_map.get_mut(dst.as_ref()) {
+                removed = kind_map.remove(&kind).is_some();
+                remove_dst = kind_map.is_empty();
+            }
+            if remove_dst {
+                dst_map.remove(dst.as_ref());
+            }
+            remove_src = dst_map.is_empty();
+        }
+        if remove_src {
+            self.rules.remove(src.as_ref());
+        }
+        removed
     }
 
     pub fn clear(&mut self) {
@@ -187,7 +226,11 @@ impl DynamicRuleMatrix {
     }
 
     pub fn len(&self) -> usize {
-        self.rules.len()
+        self.rules
+            .values()
+            .flat_map(|dst_map| dst_map.values())
+            .map(HashMap::len)
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,11 +238,14 @@ impl DynamicRuleMatrix {
     }
 
     pub fn rules(&self) -> Vec<(String, String, DynamicResourceKind, DynamicRuleAction)> {
-        let mut out: Vec<_> = self
-            .rules
-            .iter()
-            .map(|((s, d, k), &a)| (s.clone(), d.clone(), *k, a))
-            .collect();
+        let mut out = Vec::with_capacity(self.len());
+        for (src, dst_map) in &self.rules {
+            for (dst, kind_map) in dst_map {
+                for (&kind, &action) in kind_map {
+                    out.push((src.clone(), dst.clone(), kind, action));
+                }
+            }
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         out
     }
@@ -216,51 +262,68 @@ impl DynamicRuleMatrix {
         if self.rules.is_empty() {
             return None;
         }
-        let src_norm = normalize_host(source_site);
-        let dst_norm = normalize_host(dest_domain);
+        let src_norm = normalize_host_cow(source_site);
+        let dst_norm = normalize_host_cow(dest_domain);
+        let src_hierarchy = DomainHierarchy::from_host(&src_norm);
+        let dst_hierarchy = DomainHierarchy::from_host(&dst_norm);
+        self.evaluate_hierarchies(
+            src_hierarchy.as_slice(),
+            dst_hierarchy.as_slice(),
+            is_third_party,
+            resource_type,
+        )
+    }
 
-        let mut src_candidates: Vec<&str> = if src_norm.is_empty() {
-            Vec::new()
-        } else {
-            domain_hierarchy(&src_norm)
-        };
-        src_candidates.push("*");
-
-        let mut dst_candidates: Vec<&str> = if dst_norm.is_empty() {
-            Vec::new()
-        } else {
-            domain_hierarchy(&dst_norm)
-        };
-        dst_candidates.push("*");
-
-        let mut kinds = Vec::with_capacity(3);
+    fn evaluate_hierarchies(
+        &self,
+        src_hierarchy: &[&str],
+        dst_hierarchy: &[&str],
+        is_third_party: bool,
+        resource_type: NetworkResourceType,
+    ) -> Option<DynamicRuleAction> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let mut kinds = [DynamicResourceKind::All; 3];
+        let mut kinds_len = 0usize;
         if is_third_party {
             match resource_type {
                 NetworkResourceType::Script => {
-                    kinds.push(DynamicResourceKind::ThirdPartyScript);
-                    kinds.push(DynamicResourceKind::ThirdParty);
+                    kinds[kinds_len] = DynamicResourceKind::ThirdPartyScript;
+                    kinds_len += 1;
+                    kinds[kinds_len] = DynamicResourceKind::ThirdParty;
+                    kinds_len += 1;
                 }
                 NetworkResourceType::SubFrame => {
-                    kinds.push(DynamicResourceKind::ThirdPartyFrame);
-                    kinds.push(DynamicResourceKind::ThirdParty);
+                    kinds[kinds_len] = DynamicResourceKind::ThirdPartyFrame;
+                    kinds_len += 1;
+                    kinds[kinds_len] = DynamicResourceKind::ThirdParty;
+                    kinds_len += 1;
                 }
                 _ => {
-                    kinds.push(DynamicResourceKind::ThirdParty);
+                    kinds[kinds_len] = DynamicResourceKind::ThirdParty;
+                    kinds_len += 1;
                 }
             }
         } else if resource_type == NetworkResourceType::Script {
-            kinds.push(DynamicResourceKind::FirstPartyScript);
+            kinds[kinds_len] = DynamicResourceKind::FirstPartyScript;
+            kinds_len += 1;
         }
-        kinds.push(DynamicResourceKind::All);
+        kinds[kinds_len] = DynamicResourceKind::All;
+        kinds_len += 1;
+        let kinds_slice = &kinds[..kinds_len];
 
         // Local site rules beat global (`*`) rules; more specific destination domains beat wildcard `*`.
-        for src in &src_candidates {
-            for dst in &dst_candidates {
-                for &kind in &kinds {
-                    if let Some(&action) =
-                        self.rules
-                            .get(&((*src).to_string(), (*dst).to_string(), kind))
-                    {
+        for src in src_hierarchy.iter().copied().chain(std::iter::once("*")) {
+            let Some(dst_map) = self.rules.get(src) else {
+                continue;
+            };
+            for dst in dst_hierarchy.iter().copied().chain(std::iter::once("*")) {
+                let Some(kind_map) = dst_map.get(dst) else {
+                    continue;
+                };
+                for kind in kinds_slice {
+                    if let Some(&action) = kind_map.get(kind) {
                         return Some(action);
                     }
                 }
@@ -270,13 +333,22 @@ impl DynamicRuleMatrix {
     }
 }
 
-fn normalize_matrix_scope(scope: &str) -> String {
+fn normalize_matrix_scope_cow(scope: &str) -> Cow<'_, str> {
     let trimmed = scope.trim();
     if trimmed == "*" || trimmed.is_empty() {
-        "*".to_string()
+        Cow::Borrowed("*")
     } else {
-        normalize_host(trimmed)
+        let norm = normalize_host_cow(trimmed);
+        if norm.is_empty() {
+            Cow::Borrowed("")
+        } else {
+            norm
+        }
     }
+}
+
+fn normalize_matrix_scope(scope: &str) -> String {
+    normalize_matrix_scope_cow(scope).into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,8 +573,8 @@ struct RuleOptions {
     first_party_only: bool,
     important: bool,
     badfilter: bool,
-    resource_types: Vec<NetworkResourceType>,
-    excluded_resource_types: Vec<NetworkResourceType>,
+    resource_type_mask: u8,
+    excluded_resource_type_mask: u8,
     include_domains: Vec<String>,
     exclude_domains: Vec<String>,
     csp: Option<String>,
@@ -524,13 +596,17 @@ impl RuleOptions {
             }
             if let Some(dom_list) = strip_ascii_prefix_ci(trimmed, "domain=") {
                 for dom in dom_list.split('|') {
-                    let d = dom.trim().to_ascii_lowercase();
+                    let d = to_ascii_lowercase_cow(dom.trim());
                     if let Some(exc) = d.strip_prefix('~') {
-                        if !exc.is_empty() {
-                            opts.exclude_domains.push(exc.trim_end_matches('.').to_string());
+                        let clean = exc.trim_end_matches('.');
+                        if !clean.is_empty() {
+                            opts.exclude_domains.push(clean.to_string());
                         }
-                    } else if !d.is_empty() {
-                        opts.include_domains.push(d.trim_end_matches('.').to_string());
+                    } else {
+                        let clean = d.trim_end_matches('.');
+                        if !clean.is_empty() {
+                            opts.include_domains.push(clean.to_string());
+                        }
                     }
                 }
                 continue;
@@ -556,46 +632,48 @@ impl RuleOptions {
                 continue;
             }
 
-            let lower = trimmed.to_ascii_lowercase();
-            match lower.as_str() {
+            let lower = to_ascii_lowercase_cow(trimmed);
+            match lower.as_ref() {
                 "third-party" | "3p" => opts.third_party_only = true,
                 "~third-party" | "first-party" | "1p" => opts.first_party_only = true,
                 "important" => opts.important = true,
                 "badfilter" => opts.badfilter = true,
                 "removeparam" => opts.removeparam = Some("*".to_string()),
-                "script" => opts.resource_types.push(NetworkResourceType::Script),
-                "~script" => opts.excluded_resource_types.push(NetworkResourceType::Script),
-                "stylesheet" | "css" => opts.resource_types.push(NetworkResourceType::Stylesheet),
-                "~stylesheet" | "~css" => {
-                    opts.excluded_resource_types
-                        .push(NetworkResourceType::Stylesheet)
+                "script" => opts.resource_type_mask |= NetworkResourceType::Script.bit(),
+                "~script" => opts.excluded_resource_type_mask |= NetworkResourceType::Script.bit(),
+                "stylesheet" | "css" => {
+                    opts.resource_type_mask |= NetworkResourceType::Stylesheet.bit()
                 }
-                "image" => opts.resource_types.push(NetworkResourceType::Image),
-                "~image" => opts.excluded_resource_types.push(NetworkResourceType::Image),
+                "~stylesheet" | "~css" => {
+                    opts.excluded_resource_type_mask |= NetworkResourceType::Stylesheet.bit()
+                }
+                "image" => opts.resource_type_mask |= NetworkResourceType::Image.bit(),
+                "~image" => opts.excluded_resource_type_mask |= NetworkResourceType::Image.bit(),
                 "xmlhttprequest" | "xhr" => {
-                    opts.resource_types.push(NetworkResourceType::XmlHttpRequestFetch)
+                    opts.resource_type_mask |= NetworkResourceType::XmlHttpRequestFetch.bit()
                 }
                 "~xmlhttprequest" | "~xhr" => {
-                    opts.excluded_resource_types
-                        .push(NetworkResourceType::XmlHttpRequestFetch)
+                    opts.excluded_resource_type_mask |=
+                        NetworkResourceType::XmlHttpRequestFetch.bit()
                 }
-                "subdocument" | "frame" => opts.resource_types.push(NetworkResourceType::SubFrame),
+                "subdocument" | "frame" => {
+                    opts.resource_type_mask |= NetworkResourceType::SubFrame.bit()
+                }
                 "~subdocument" | "~frame" => {
-                    opts.excluded_resource_types.push(NetworkResourceType::SubFrame)
+                    opts.excluded_resource_type_mask |= NetworkResourceType::SubFrame.bit()
                 }
-                "websocket" => opts.resource_types.push(NetworkResourceType::WebSocket),
+                "websocket" => opts.resource_type_mask |= NetworkResourceType::WebSocket.bit(),
                 "~websocket" => {
-                    opts.excluded_resource_types
-                        .push(NetworkResourceType::WebSocket)
+                    opts.excluded_resource_type_mask |= NetworkResourceType::WebSocket.bit()
                 }
-                "ping" | "beacon" => opts.resource_types.push(NetworkResourceType::PingBeacon),
+                "ping" | "beacon" => {
+                    opts.resource_type_mask |= NetworkResourceType::PingBeacon.bit()
+                }
                 "~ping" | "~beacon" => {
-                    opts.excluded_resource_types
-                        .push(NetworkResourceType::PingBeacon)
+                    opts.excluded_resource_type_mask |= NetworkResourceType::PingBeacon.bit()
                 }
                 "document" | "doc" => {
-                    opts.resource_types
-                        .push(NetworkResourceType::MainFrameDocument)
+                    opts.resource_type_mask |= NetworkResourceType::MainFrameDocument.bit()
                 }
                 _ => {}
             }
@@ -603,11 +681,12 @@ impl RuleOptions {
         opts
     }
 
+    #[inline]
     fn matches(
         &self,
         is_third_party: bool,
         resource_type: NetworkResourceType,
-        first_party_host: &str,
+        fp_hierarchy: &[&str],
     ) -> bool {
         if self.third_party_only && !is_third_party {
             return false;
@@ -615,17 +694,17 @@ impl RuleOptions {
         if self.first_party_only && is_third_party {
             return false;
         }
-        if !self.resource_types.is_empty() && !self.resource_types.contains(&resource_type) {
+        let rt_bit = resource_type.bit();
+        if self.resource_type_mask != 0 && (self.resource_type_mask & rt_bit) == 0 {
             return false;
         }
-        if self.excluded_resource_types.contains(&resource_type) {
+        if (self.excluded_resource_type_mask & rt_bit) != 0 {
             return false;
         }
         if !self.include_domains.is_empty() || !self.exclude_domains.is_empty() {
-            if first_party_host.is_empty() {
+            if fp_hierarchy.is_empty() {
                 return self.include_domains.is_empty();
             }
-            let fp_hierarchy = domain_hierarchy(first_party_host);
             if self
                 .exclude_domains
                 .iter()
@@ -753,12 +832,18 @@ pub struct UBlockNetworkEngine {
     exception_domains: HashMap<String, Vec<RuleOptions>>,
     exception_domain_paths: HashMap<String, Vec<DomainPathRule>>,
     url_substrings: Vec<(String, RuleOptions)>,
+    important_url_substring_indices: Vec<usize>,
     exception_substrings: Vec<(String, RuleOptions)>,
     badfilter_keys: HashSet<String>,
+    has_important_rules: bool,
     csp_rules: Vec<CspRule>,
     removeparam_rules: Vec<RemoveParamRule>,
     cosmetic_rules: Vec<CosmeticEntry>,
+    cosmetic_by_domain: HashMap<String, Vec<usize>>,
+    generic_cosmetic_indices: Vec<usize>,
     cosmetic_exceptions: Vec<CosmeticEntry>,
+    cosmetic_exc_by_domain: HashMap<String, Vec<usize>>,
+    generic_cosmetic_exc_indices: Vec<usize>,
     procedural_rules: Vec<ProceduralCosmeticEntry>,
     scriptlet_rules: Vec<ScriptletEntry>,
     subscriptions: Vec<FilterListSubscription>,
@@ -828,12 +913,18 @@ impl UBlockNetworkEngine {
             exception_domains: HashMap::new(),
             exception_domain_paths: HashMap::new(),
             url_substrings: Vec::new(),
+            important_url_substring_indices: Vec::new(),
             exception_substrings: Vec::new(),
             badfilter_keys: HashSet::new(),
+            has_important_rules: false,
             csp_rules: Vec::new(),
             removeparam_rules: Vec::new(),
             cosmetic_rules: Vec::new(),
+            cosmetic_by_domain: HashMap::new(),
+            generic_cosmetic_indices: Vec::new(),
             cosmetic_exceptions: Vec::new(),
+            cosmetic_exc_by_domain: HashMap::new(),
+            generic_cosmetic_exc_indices: Vec::new(),
             procedural_rules: Vec::new(),
             scriptlet_rules: Vec::new(),
             subscriptions: Self::default_subscriptions(),
@@ -1047,6 +1138,17 @@ impl UBlockNetworkEngine {
                 let sel = selector.trim();
                 if !sel.is_empty() {
                     let (inc, exc) = parse_cosmetic_domains(dom_part);
+                    let idx = self.cosmetic_exceptions.len();
+                    if inc.is_empty() {
+                        self.generic_cosmetic_exc_indices.push(idx);
+                    } else {
+                        for dom in &inc {
+                            self.cosmetic_exc_by_domain
+                                .entry(dom.clone())
+                                .or_default()
+                                .push(idx);
+                        }
+                    }
                     self.cosmetic_exceptions.push(CosmeticEntry {
                         include_domains: inc,
                         exclude_domains: exc,
@@ -1062,14 +1164,22 @@ impl UBlockNetworkEngine {
             if let Some((dom_part, selector)) = rule.split_once("#?#") {
                 let sel = selector.trim();
                 if let Some(parsed) = parse_procedural_selector(sel) {
-                    let (inc, exc) = parse_cosmetic_domains(dom_part);
-                    self.procedural_rules.push(ProceduralCosmeticEntry {
-                        include_domains: inc,
-                        exclude_domains: exc,
-                        rule: parsed,
+                    let base_ok = parsed.base_selector.is_empty()
+                        || Self::validate_custom_cosmetic_selector(&parsed.base_selector).is_ok();
+                    let styles_ok = parsed.operators.iter().all(|op| match op {
+                        ProceduralOperator::Style(decl) => is_safe_style_declaration(decl),
+                        _ => true,
                     });
-                    stats.procedural_rules_added += 1;
-                    stats.total_added += 1;
+                    if base_ok && styles_ok {
+                        let (inc, exc) = parse_cosmetic_domains(dom_part);
+                        self.procedural_rules.push(ProceduralCosmeticEntry {
+                            include_domains: inc,
+                            exclude_domains: exc,
+                            rule: parsed,
+                        });
+                        stats.procedural_rules_added += 1;
+                        stats.total_added += 1;
+                    }
                 }
                 continue;
             }
@@ -1098,23 +1208,45 @@ impl UBlockNetworkEngine {
                 }
                 if contains_procedural_operator(sel) {
                     if let Some(parsed) = parse_procedural_selector(sel) {
-                        self.procedural_rules.push(ProceduralCosmeticEntry {
-                            include_domains: inc,
-                            exclude_domains: exc,
-                            rule: parsed,
+                        let base_ok = parsed.base_selector.is_empty()
+                            || Self::validate_custom_cosmetic_selector(&parsed.base_selector)
+                                .is_ok();
+                        let styles_ok = parsed.operators.iter().all(|op| match op {
+                            ProceduralOperator::Style(decl) => is_safe_style_declaration(decl),
+                            _ => true,
                         });
-                        stats.procedural_rules_added += 1;
-                        stats.total_added += 1;
+                        if base_ok && styles_ok {
+                            self.procedural_rules.push(ProceduralCosmeticEntry {
+                                include_domains: inc,
+                                exclude_domains: exc,
+                                rule: parsed,
+                            });
+                            stats.procedural_rules_added += 1;
+                            stats.total_added += 1;
+                        }
                     }
                     continue;
                 }
-                self.cosmetic_rules.push(CosmeticEntry {
-                    include_domains: inc,
-                    exclude_domains: exc,
-                    selector: sel.to_string(),
-                });
-                stats.cosmetic_rules_added += 1;
-                stats.total_added += 1;
+                if Self::validate_custom_cosmetic_selector(sel).is_ok() {
+                    let idx = self.cosmetic_rules.len();
+                    if inc.is_empty() {
+                        self.generic_cosmetic_indices.push(idx);
+                    } else {
+                        for dom in &inc {
+                            self.cosmetic_by_domain
+                                .entry(dom.clone())
+                                .or_default()
+                                .push(idx);
+                        }
+                    }
+                    self.cosmetic_rules.push(CosmeticEntry {
+                        include_domains: inc,
+                        exclude_domains: exc,
+                        selector: sel.to_string(),
+                    });
+                    stats.cosmetic_rules_added += 1;
+                    stats.total_added += 1;
+                }
                 continue;
             }
 
@@ -1142,14 +1274,14 @@ impl UBlockNetworkEngine {
             };
 
             if options.badfilter {
-                self.badfilter_keys.insert(options.canonical_key.clone());
+                self.badfilter_keys.insert(options.canonical_key);
                 stats.badfilter_rules_added += 1;
                 stats.total_added += 1;
                 continue;
             }
 
             // Handle `$csp=...` directives (document header injection, does not block request itself)
-            if let Some(ref directive) = options.csp {
+            if let Some(directive) = options.csp.clone() {
                 let is_exception = rule_body.starts_with("@@");
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
                 let (domain_anchor, url_pattern) = if let Some(dom_part) =
@@ -1170,8 +1302,8 @@ impl UBlockNetworkEngine {
                 self.csp_rules.push(CspRule {
                     domain_anchor,
                     url_pattern,
-                    directive: directive.clone(),
-                    options: options.clone(),
+                    directive,
+                    options,
                     is_exception,
                 });
                 stats.csp_rules_added += 1;
@@ -1180,7 +1312,7 @@ impl UBlockNetworkEngine {
             }
 
             // Handle `$removeparam=...` URL query parameter stripping rules
-            if let Some(ref param_spec) = options.removeparam {
+            if let Some(param_spec) = options.removeparam.clone() {
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
                 let (domain_anchor, url_pattern) = if let Some(dom_part) =
                     cleaned_body.strip_prefix("||")
@@ -1200,8 +1332,8 @@ impl UBlockNetworkEngine {
                 self.removeparam_rules.push(RemoveParamRule {
                     domain_anchor,
                     url_pattern,
-                    param_spec: param_spec.clone(),
-                    options: options.clone(),
+                    param_spec,
+                    options,
                 });
                 stats.removeparam_rules_added += 1;
                 stats.total_added += 1;
@@ -1209,22 +1341,22 @@ impl UBlockNetworkEngine {
             }
 
             let has_redirect = options.redirect.is_some();
+            let is_important = options.important;
 
             if let Some(exc) = rule_body.strip_prefix("@@||") {
-                let opts_clone = options.clone();
-                if let Some((domain, path_rule_opt)) = parse_domain_anchored_rule(exc, options) {
-                    match path_rule_opt {
-                        Some(path_rule) => {
+                if let Some(parsed) = parse_domain_anchored_rule(exc, options) {
+                    match parsed {
+                        ParsedDomainRule::DomainPath(domain, path_rule) => {
                             self.exception_domain_paths
                                 .entry(domain)
                                 .or_default()
                                 .push(path_rule);
                         }
-                        None => {
+                        ParsedDomainRule::DomainOnly(domain, opts) => {
                             self.exception_domains
                                 .entry(domain)
                                 .or_default()
-                                .push(opts_clone);
+                                .push(opts);
                         }
                     }
                     stats.exception_rules_added += 1;
@@ -1238,21 +1370,22 @@ impl UBlockNetworkEngine {
                     stats.total_added += 1;
                 }
             } else if let Some(dom_rule) = rule_body.strip_prefix("||") {
-                let opts_clone = options.clone();
-                if let Some((domain, path_rule_opt)) = parse_domain_anchored_rule(dom_rule, options)
-                {
-                    match path_rule_opt {
-                        Some(path_rule) => {
+                if let Some(parsed) = parse_domain_anchored_rule(dom_rule, options) {
+                    if is_important {
+                        self.has_important_rules = true;
+                    }
+                    match parsed {
+                        ParsedDomainRule::DomainPath(domain, path_rule) => {
                             self.blocked_domain_paths
                                 .entry(domain)
                                 .or_default()
                                 .push(path_rule);
                         }
-                        None => {
+                        ParsedDomainRule::DomainOnly(domain, opts) => {
                             self.blocked_domains
                                 .entry(domain)
                                 .or_default()
-                                .push(opts_clone);
+                                .push(opts);
                         }
                     }
                     stats.network_rules_added += 1;
@@ -1264,6 +1397,11 @@ impl UBlockNetworkEngine {
             } else {
                 let pattern = rule_body.to_ascii_lowercase();
                 if !pattern.is_empty() {
+                    let idx = self.url_substrings.len();
+                    if is_important {
+                        self.has_important_rules = true;
+                        self.important_url_substring_indices.push(idx);
+                    }
                     self.url_substrings.push((pattern, options));
                     stats.network_rules_added += 1;
                     if has_redirect {
@@ -1297,27 +1435,33 @@ impl UBlockNetworkEngine {
         first_party_host: &str,
         resource_type: NetworkResourceType,
     ) -> FilterEvaluationResult {
-        let host_lower = normalize_host(request_host);
-        let fp_lower = normalize_host(first_party_host);
+        let host_lower = normalize_host_cow(request_host);
+        let fp_lower = normalize_host_cow(first_party_host);
         let is_third_party = !fp_lower.is_empty() && !same_site(&host_lower, &fp_lower);
+        let host_hierarchy = DomainHierarchy::from_host(&host_lower);
+        let fp_hierarchy = DomainHierarchy::from_host(&fp_lower);
+        let hierarchy = host_hierarchy.as_slice();
+        let fp_slice = fp_hierarchy.as_slice();
+        let url_lower = to_ascii_lowercase_cow(request_url);
 
         let csp_directives = self.csp_directives_for_request(
-            request_url,
-            &host_lower,
-            &fp_lower,
+            &url_lower,
+            hierarchy,
+            fp_slice,
             is_third_party,
             resource_type,
         );
         let rewritten_url = self.apply_removeparam_rules(
             request_url,
-            &host_lower,
-            &fp_lower,
+            &url_lower,
+            hierarchy,
+            fp_slice,
             is_third_party,
             resource_type,
         );
 
         // 1. Check Per-Site Shields Policy
-        let site_policy = self.lookup_site_policy(&fp_lower);
+        let site_policy = self.lookup_site_policy(fp_slice);
         if let Some(policy) = site_policy {
             if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
                 let decision = FilterDecision::Allow;
@@ -1368,44 +1512,47 @@ impl UBlockNetworkEngine {
             }
         }
 
-        let url_lower = request_url.to_ascii_lowercase();
         let req_path_lower = extract_url_path_lower(&url_lower);
-        let hierarchy = domain_hierarchy(&host_lower);
 
         // 2. `$important` blocking rules take precedence even over `@@` exceptions and dynamic rules
-        if let Some((decision, redir)) = self.match_static_block_rules(
-            &hierarchy,
-            &url_lower,
-            req_path_lower,
-            is_third_party,
-            resource_type,
-            &fp_lower,
-            true,
-        ) {
-            self.blocked_count.fetch_add(1, Ordering::Relaxed);
-            let redirect_resource = redir.as_deref().and_then(lookup_surrogate_resource);
-            self.record_log_if_enabled(
-                &fp_lower,
-                &host_lower,
-                request_url,
+        if self.has_important_rules {
+            if let Some((decision, redir)) = self.match_static_block_rules(
+                hierarchy,
+                &url_lower,
+                req_path_lower.as_ref(),
+                is_third_party,
                 resource_type,
-                &decision,
-                redirect_resource.as_ref().map(|r| r.name.clone()),
-                false,
-            );
-            return FilterEvaluationResult {
-                decision,
-                redirect_resource,
-                csp_directives,
-                dynamic_action: None,
-                rewritten_url,
-            };
+                fp_slice,
+                true,
+            ) {
+                self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                let redirect_resource = redir.as_deref().and_then(lookup_surrogate_resource);
+                self.record_log_if_enabled(
+                    &fp_lower,
+                    &host_lower,
+                    request_url,
+                    resource_type,
+                    &decision,
+                    redirect_resource.as_ref().map(|r| r.name.clone()),
+                    false,
+                );
+                return FilterEvaluationResult {
+                    decision,
+                    redirect_resource,
+                    csp_directives,
+                    dynamic_action: None,
+                    rewritten_url,
+                };
+            }
         }
 
         // 3. Dynamic Filtering Matrix (uBlock Medium Mode: Allow / Noop / Block)
-        let dynamic_action =
-            self.dynamic_matrix
-                .evaluate(&fp_lower, &host_lower, is_third_party, resource_type);
+        let dynamic_action = self.dynamic_matrix.evaluate_hierarchies(
+            fp_slice,
+            hierarchy,
+            is_third_party,
+            resource_type,
+        );
         match dynamic_action {
             Some(DynamicRuleAction::Allow) => {
                 let decision =
@@ -1477,44 +1624,17 @@ impl UBlockNetworkEngine {
             }
         }
 
+        let has_badfilter = !self.badfilter_keys.is_empty();
+
         // 5. Static exception rules (`@@||domain^`, `@@||domain/path`, `@@pattern`)
-        for &candidate in &hierarchy {
-            if let Some(opts_list) = self.exception_domains.get(candidate) {
-                if opts_list.iter().any(|opts| {
-                    !self.badfilter_keys.contains(&opts.canonical_key)
-                        && opts.matches(is_third_party, resource_type, &fp_lower)
-                }) {
-                    let decision = FilterDecision::AllowByExceptionRule(candidate.to_string());
-                    self.record_log_if_enabled(
-                        &fp_lower,
-                        &host_lower,
-                        request_url,
-                        resource_type,
-                        &decision,
-                        None,
-                        false,
-                    );
-                    return FilterEvaluationResult {
-                        decision,
-                        redirect_resource: None,
-                        csp_directives,
-                        dynamic_action,
-                        rewritten_url,
-                    };
-                }
-            }
-            if let Some(path_rules) = self.exception_domain_paths.get(candidate) {
-                for rule in path_rules {
-                    if !self.badfilter_keys.contains(&rule.options.canonical_key)
-                        && rule
-                            .options
-                            .matches(is_third_party, resource_type, &fp_lower)
-                        && rule.matches_path(req_path_lower)
-                    {
-                        let decision = FilterDecision::AllowByExceptionRule(format!(
-                            "{}{}",
-                            candidate, rule.path_prefix
-                        ));
+        if !self.exception_domains.is_empty() || !self.exception_domain_paths.is_empty() {
+            for &candidate in hierarchy {
+                if let Some(opts_list) = self.exception_domains.get(candidate) {
+                    if opts_list.iter().any(|opts| {
+                        (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                            && opts.matches(is_third_party, resource_type, fp_slice)
+                    }) {
+                        let decision = FilterDecision::AllowByExceptionRule(candidate.to_string());
                         self.record_log_if_enabled(
                             &fp_lower,
                             &host_lower,
@@ -1533,12 +1653,44 @@ impl UBlockNetworkEngine {
                         };
                     }
                 }
+                if let Some(path_rules) = self.exception_domain_paths.get(candidate) {
+                    for rule in path_rules {
+                        if (!has_badfilter
+                            || !self.badfilter_keys.contains(&rule.options.canonical_key))
+                            && rule
+                                .options
+                                .matches(is_third_party, resource_type, fp_slice)
+                            && rule.matches_path(req_path_lower.as_ref())
+                        {
+                            let decision = FilterDecision::AllowByExceptionRule(format!(
+                                "{}{}",
+                                candidate, rule.path_prefix
+                            ));
+                            self.record_log_if_enabled(
+                                &fp_lower,
+                                &host_lower,
+                                request_url,
+                                resource_type,
+                                &decision,
+                                None,
+                                false,
+                            );
+                            return FilterEvaluationResult {
+                                decision,
+                                redirect_resource: None,
+                                csp_directives,
+                                dynamic_action,
+                                rewritten_url,
+                            };
+                        }
+                    }
+                }
             }
         }
         for (pat, opts) in &self.exception_substrings {
-            if !self.badfilter_keys.contains(&opts.canonical_key)
-                && opts.matches(is_third_party, resource_type, &fp_lower)
-                && url_lower.contains(pat)
+            if (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                && opts.matches(is_third_party, resource_type, fp_slice)
+                && url_lower.contains(pat.as_str())
             {
                 let decision = FilterDecision::AllowByExceptionRule(pat.clone());
                 self.record_log_if_enabled(
@@ -1562,12 +1714,12 @@ impl UBlockNetworkEngine {
 
         // 6. Standard static blocking rules (skipping `$badfilter` disabled rules)
         if let Some((decision, redir)) = self.match_static_block_rules(
-            &hierarchy,
+            hierarchy,
             &url_lower,
-            req_path_lower,
+            req_path_lower.as_ref(),
             is_third_party,
             resource_type,
-            &fp_lower,
+            fp_slice,
             false,
         ) {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
@@ -1617,66 +1769,90 @@ impl UBlockNetworkEngine {
         req_path_lower: &str,
         is_third_party: bool,
         resource_type: NetworkResourceType,
-        fp_lower: &str,
+        fp_hierarchy: &[&str],
         only_important: bool,
     ) -> Option<(FilterDecision, Option<String>)> {
-        for &candidate in hierarchy {
-            if let Some(opts_list) = self.blocked_domains.get(candidate) {
-                for opts in opts_list {
-                    if only_important && !opts.important {
-                        continue;
-                    }
-                    if self.badfilter_keys.contains(&opts.canonical_key) {
-                        continue;
-                    }
-                    if opts.matches(is_third_party, resource_type, fp_lower) {
-                        return Some((
-                            FilterDecision::BlockedByDomainRule(candidate.to_string()),
-                            opts.redirect.clone(),
-                        ));
+        let has_badfilter = !self.badfilter_keys.is_empty();
+
+        if !self.blocked_domains.is_empty() {
+            for &candidate in hierarchy {
+                if let Some(opts_list) = self.blocked_domains.get(candidate) {
+                    for opts in opts_list {
+                        if only_important && !opts.important {
+                            continue;
+                        }
+                        if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
+                            continue;
+                        }
+                        if opts.matches(is_third_party, resource_type, fp_hierarchy) {
+                            return Some((
+                                FilterDecision::BlockedByDomainRule(candidate.to_string()),
+                                opts.redirect.clone(),
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        for &candidate in hierarchy {
-            if let Some(path_rules) = self.blocked_domain_paths.get(candidate) {
-                for rule in path_rules {
-                    if only_important && !rule.options.important {
-                        continue;
-                    }
-                    if self.badfilter_keys.contains(&rule.options.canonical_key) {
-                        continue;
-                    }
-                    if rule
-                        .options
-                        .matches(is_third_party, resource_type, fp_lower)
-                        && rule.matches_path(req_path_lower)
-                    {
-                        return Some((
-                            FilterDecision::BlockedByPatternRule(format!(
-                                "||{}{}",
-                                candidate, rule.path_prefix
-                            )),
-                            rule.options.redirect.clone(),
-                        ));
+        if !self.blocked_domain_paths.is_empty() {
+            for &candidate in hierarchy {
+                if let Some(path_rules) = self.blocked_domain_paths.get(candidate) {
+                    for rule in path_rules {
+                        if only_important && !rule.options.important {
+                            continue;
+                        }
+                        if has_badfilter
+                            && self.badfilter_keys.contains(&rule.options.canonical_key)
+                        {
+                            continue;
+                        }
+                        if rule
+                            .options
+                            .matches(is_third_party, resource_type, fp_hierarchy)
+                            && rule.matches_path(req_path_lower)
+                        {
+                            return Some((
+                                FilterDecision::BlockedByPatternRule(format!(
+                                    "||{}{}",
+                                    candidate, rule.path_prefix
+                                )),
+                                rule.options.redirect.clone(),
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        for (pat, opts) in &self.url_substrings {
-            if only_important && !opts.important {
-                continue;
+        if only_important {
+            for &idx in &self.important_url_substring_indices {
+                let (pat, opts) = &self.url_substrings[idx];
+                if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
+                    continue;
+                }
+                if opts.matches(is_third_party, resource_type, fp_hierarchy)
+                    && url_lower.contains(pat.as_str())
+                {
+                    return Some((
+                        FilterDecision::BlockedByPatternRule(pat.clone()),
+                        opts.redirect.clone(),
+                    ));
+                }
             }
-            if self.badfilter_keys.contains(&opts.canonical_key) {
-                continue;
-            }
-            if opts.matches(is_third_party, resource_type, fp_lower) && url_lower.contains(pat) {
-                return Some((
-                    FilterDecision::BlockedByPatternRule(pat.clone()),
-                    opts.redirect.clone(),
-                ));
+        } else {
+            for (pat, opts) in &self.url_substrings {
+                if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
+                    continue;
+                }
+                if opts.matches(is_third_party, resource_type, fp_hierarchy)
+                    && url_lower.contains(pat.as_str())
+                {
+                    return Some((
+                        FilterDecision::BlockedByPatternRule(pat.clone()),
+                        opts.redirect.clone(),
+                    ));
+                }
             }
         }
 
@@ -1685,37 +1861,36 @@ impl UBlockNetworkEngine {
 
     fn csp_directives_for_request(
         &self,
-        request_url: &str,
-        host_lower: &str,
-        fp_lower: &str,
+        url_lower: &str,
+        hierarchy: &[&str],
+        fp_hierarchy: &[&str],
         is_third_party: bool,
         resource_type: NetworkResourceType,
     ) -> Vec<String> {
         if self.csp_rules.is_empty() {
             return Vec::new();
         }
-        let url_lower = request_url.to_ascii_lowercase();
-        let hierarchy = domain_hierarchy(host_lower);
+        let has_badfilter = !self.badfilter_keys.is_empty();
 
-        let mut excluded_directives: HashSet<String> = HashSet::new();
+        let mut excluded_directives: HashSet<&str> = HashSet::new();
         for rule in &self.csp_rules {
             if !rule.is_exception {
                 continue;
             }
-            if self.badfilter_keys.contains(&rule.options.canonical_key) {
+            if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
             }
             if csp_or_rp_matches(
                 &rule.domain_anchor,
                 &rule.url_pattern,
                 &rule.options,
-                &hierarchy,
-                &url_lower,
+                hierarchy,
+                url_lower,
                 is_third_party,
                 resource_type,
-                fp_lower,
+                fp_hierarchy,
             ) {
-                excluded_directives.insert(rule.directive.clone());
+                excluded_directives.insert(rule.directive.as_str());
             }
         }
 
@@ -1724,22 +1899,22 @@ impl UBlockNetworkEngine {
             if rule.is_exception {
                 continue;
             }
-            if self.badfilter_keys.contains(&rule.options.canonical_key) {
+            if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
             }
-            if excluded_directives.contains(&rule.directive) {
+            if excluded_directives.contains(rule.directive.as_str()) {
                 continue;
             }
             if csp_or_rp_matches(
                 &rule.domain_anchor,
                 &rule.url_pattern,
                 &rule.options,
-                &hierarchy,
-                &url_lower,
+                hierarchy,
+                url_lower,
                 is_third_party,
                 resource_type,
-                fp_lower,
-            ) && !directives.contains(&rule.directive)
+                fp_hierarchy,
+            ) && !directives.iter().any(|d| d == &rule.directive)
             {
                 directives.push(rule.directive.clone());
             }
@@ -1747,33 +1922,34 @@ impl UBlockNetworkEngine {
         directives
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_removeparam_rules(
         &self,
         request_url: &str,
-        host_lower: &str,
-        fp_lower: &str,
+        url_lower: &str,
+        hierarchy: &[&str],
+        fp_hierarchy: &[&str],
         is_third_party: bool,
         resource_type: NetworkResourceType,
     ) -> Option<String> {
         if self.removeparam_rules.is_empty() || !request_url.contains('?') {
             return None;
         }
-        let url_lower = request_url.to_ascii_lowercase();
-        let hierarchy = domain_hierarchy(host_lower);
+        let has_badfilter = !self.badfilter_keys.is_empty();
         let mut specs_to_remove: Vec<&str> = Vec::new();
         for rule in &self.removeparam_rules {
-            if self.badfilter_keys.contains(&rule.options.canonical_key) {
+            if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
             }
             if csp_or_rp_matches(
                 &rule.domain_anchor,
                 &rule.url_pattern,
                 &rule.options,
-                &hierarchy,
-                &url_lower,
+                hierarchy,
+                url_lower,
                 is_third_party,
                 resource_type,
-                fp_lower,
+                fp_hierarchy,
             ) {
                 specs_to_remove.push(&rule.param_spec);
             }
@@ -1787,39 +1963,42 @@ impl UBlockNetworkEngine {
             None => (query_and_frag, None),
         };
         let mut changed = false;
-        let kept: Vec<&str> = query
-            .split('&')
-            .filter(|pair| {
-                if pair.is_empty() {
-                    return false;
-                }
-                let key = pair.split('=').next().unwrap_or("");
-                let should_drop = specs_to_remove.iter().any(|spec| {
-                    if *spec == "*" {
-                        true
-                    } else if let Some(neg) = spec.strip_prefix('~') {
-                        !key.eq_ignore_ascii_case(neg)
-                    } else if let Some(prefix) = spec.strip_suffix('*') {
-                        key.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())
-                    } else {
-                        key.eq_ignore_ascii_case(spec)
-                    }
-                });
-                if should_drop {
-                    changed = true;
-                    false
-                } else {
+        let mut kept: Vec<&str> = Vec::new();
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let key = pair.split('=').next().unwrap_or("");
+            let should_drop = specs_to_remove.iter().any(|spec| {
+                if *spec == "*" {
                     true
+                } else if let Some(neg) = spec.strip_prefix('~') {
+                    !key.eq_ignore_ascii_case(neg)
+                } else if let Some(prefix) = spec.strip_suffix('*') {
+                    strip_ascii_prefix_ci(key, prefix).is_some()
+                } else {
+                    key.eq_ignore_ascii_case(spec)
                 }
-            })
-            .collect();
+            });
+            if should_drop {
+                changed = true;
+            } else {
+                kept.push(pair);
+            }
+        }
         if !changed {
             return None;
         }
-        let mut out = base.to_string();
+        let mut out = String::with_capacity(request_url.len());
+        out.push_str(base);
         if !kept.is_empty() {
             out.push('?');
-            out.push_str(&kept.join("&"));
+            for (idx, pair) in kept.iter().enumerate() {
+                if idx > 0 {
+                    out.push('&');
+                }
+                out.push_str(pair);
+            }
         }
         if let Some(frag) = frag_opt {
             out.push('#');
@@ -1830,39 +2009,68 @@ impl UBlockNetworkEngine {
 
     /// Computes CSS hiding selectors, procedural cosmetic rules, and scriptlet injections for `host`.
     pub fn cosmetic_resources_for_host(&self, host: &str) -> CosmeticResources {
-        let host_lower = normalize_host(host);
+        let host_lower = normalize_host_cow(host);
         if host_lower.is_empty() {
             return CosmeticResources::default();
         }
-        if let Some(policy) = self.lookup_site_policy(&host_lower) {
+        let host_hierarchy = DomainHierarchy::from_host(&host_lower);
+        let hierarchy = host_hierarchy.as_slice();
+        if let Some(policy) = self.lookup_site_policy(hierarchy) {
             if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
                 return CosmeticResources::default();
             }
         }
 
-        let hierarchy = domain_hierarchy(&host_lower);
-
         let mut excluded_selectors: HashSet<&str> = HashSet::new();
-        for exc in &self.cosmetic_exceptions {
-            if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, &hierarchy) {
+        for &idx in &self.generic_cosmetic_exc_indices {
+            let exc = &self.cosmetic_exceptions[idx];
+            if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy) {
                 excluded_selectors.insert(exc.selector.as_str());
+            }
+        }
+        for &candidate in hierarchy {
+            if let Some(indices) = self.cosmetic_exc_by_domain.get(candidate) {
+                for &idx in indices {
+                    let exc = &self.cosmetic_exceptions[idx];
+                    if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy)
+                    {
+                        excluded_selectors.insert(exc.selector.as_str());
+                    }
+                }
             }
         }
 
         let mut css_selectors = Vec::new();
         let mut seen_css = HashSet::new();
-        for entry in &self.cosmetic_rules {
-            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, &hierarchy)
+        for &idx in &self.generic_cosmetic_indices {
+            let entry = &self.cosmetic_rules[idx];
+            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
                 && !excluded_selectors.contains(entry.selector.as_str())
                 && seen_css.insert(entry.selector.as_str())
             {
                 css_selectors.push(entry.selector.clone());
             }
         }
+        for &candidate in hierarchy {
+            if let Some(indices) = self.cosmetic_by_domain.get(candidate) {
+                for &idx in indices {
+                    let entry = &self.cosmetic_rules[idx];
+                    if cosmetic_domains_match(
+                        &entry.include_domains,
+                        &entry.exclude_domains,
+                        hierarchy,
+                    ) && !excluded_selectors.contains(entry.selector.as_str())
+                        && seen_css.insert(entry.selector.as_str())
+                    {
+                        css_selectors.push(entry.selector.clone());
+                    }
+                }
+            }
+        }
 
         let mut procedural_rules = Vec::new();
         for entry in &self.procedural_rules {
-            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, &hierarchy)
+            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
                 && !excluded_selectors.contains(entry.rule.raw_selector.as_str())
             {
                 procedural_rules.push(entry.rule.clone());
@@ -1871,7 +2079,7 @@ impl UBlockNetworkEngine {
 
         let mut scriptlets = Vec::new();
         for entry in &self.scriptlet_rules {
-            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, &hierarchy) {
+            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy) {
                 let resolved_source = render_scriptlet(&entry.name, &entry.args);
                 scriptlets.push(ScriptletInjection {
                     name: entry.name.clone(),
@@ -1901,6 +2109,11 @@ impl UBlockNetworkEngine {
             return Err("Cosmetic selector contains disallowed control characters".into());
         }
         let lower = trimmed.to_ascii_lowercase();
+        if trimmed.contains('\\') || trimmed.contains("/*") || lower.contains("image-set(") {
+            return Err(
+                "Cosmetic selector contains disallowed CSS escape, comment, or image-set()".into(),
+            );
+        }
         for forbidden in [
             "</style",
             "<script",
@@ -2001,24 +2214,27 @@ impl UBlockNetworkEngine {
     }
 
     pub fn get_site_policy(&self, site: &str) -> SiteShieldsPolicy {
-        let key = normalize_host(site);
-        self.lookup_site_policy(&key).cloned().unwrap_or_default()
+        let key = normalize_host_cow(site);
+        let hierarchy = DomainHierarchy::from_host(&key);
+        self.lookup_site_policy(hierarchy.as_slice())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn remove_site_policy(&mut self, site: &str) -> Option<SiteShieldsPolicy> {
-        let key = normalize_host(site);
-        self.site_policies.remove(&key)
+        let key = normalize_host_cow(site);
+        self.site_policies.remove(key.as_ref())
     }
 
     pub fn site_policies(&self) -> &HashMap<String, SiteShieldsPolicy> {
         &self.site_policies
     }
 
-    fn lookup_site_policy(&self, host_lower: &str) -> Option<&SiteShieldsPolicy> {
-        if host_lower.is_empty() || self.site_policies.is_empty() {
+    fn lookup_site_policy(&self, host_hierarchy: &[&str]) -> Option<&SiteShieldsPolicy> {
+        if host_hierarchy.is_empty() || self.site_policies.is_empty() {
             return None;
         }
-        for candidate in domain_hierarchy(host_lower) {
+        for &candidate in host_hierarchy {
             if let Some(p) = self.site_policies.get(candidate) {
                 return Some(p);
             }
@@ -2108,49 +2324,62 @@ impl UBlockNetworkEngine {
             None => (query_and_frag, None),
         };
 
-        let host_lower = extract_url_host_lower(base);
+        let host_lower = normalize_host_cow(base);
         // Never alter or strip query parameters on Google/YouTube authentication endpoints
         // (`accounts.google.com`, `accounts.youtube.com`): OAuth/login flows integrity-check
         // query parameters and mutating them can trigger `CookieMismatch`.
-        if host_lower == "accounts.google.com"
-            || host_lower.ends_with(".accounts.google.com")
-            || host_lower == "accounts.youtube.com"
-            || host_lower.ends_with(".accounts.youtube.com")
+        if host_is_or_subdomain(&host_lower, "accounts.google.com")
+            || host_is_or_subdomain(&host_lower, "accounts.youtube.com")
         {
             return raw_url.to_string();
         }
-        let etld = registrable_suffix(&host_lower);
 
-        let domain_params: Vec<&str> = DOMAIN_SCOPED_TRACKING_PARAMS
-            .iter()
-            .filter(|(dom, _)| host_lower == *dom || etld == *dom || host_lower.ends_with(&format!(".{}", dom)))
-            .flat_map(|(_, params)| params.iter().copied())
-            .collect();
-
-        let retained_pairs: Vec<&str> = query
-            .split('&')
-            .filter(|pair| {
-                let key = pair.split('=').next().unwrap_or("");
-                if key.is_empty() {
-                    return !pair.is_empty();
+        let host_hierarchy = DomainHierarchy::from_host(&host_lower);
+        let domain_map = domain_scoped_tracking_map();
+        let mut matched_domain_lists: [&'static [&'static str]; 4] = [&[]; 4];
+        let mut matched_domain_len = 0usize;
+        for &candidate in host_hierarchy.as_slice() {
+            if let Some(&params) = domain_map.get(candidate) {
+                if matched_domain_len < matched_domain_lists.len() {
+                    matched_domain_lists[matched_domain_len] = params;
+                    matched_domain_len += 1;
                 }
-                let is_global_trk = GLOBAL_TRACKING_QUERY_PARAMS
-                    .iter()
-                    .any(|&trk| trk.eq_ignore_ascii_case(key));
-                if is_global_trk {
-                    return false;
-                }
-                let is_domain_trk = domain_params
-                    .iter()
-                    .any(|&trk| trk.eq_ignore_ascii_case(key));
-                !is_domain_trk
-            })
-            .collect();
+            }
+        }
+        let active_domain_lists = &matched_domain_lists[..matched_domain_len];
 
-        let mut cleaned = base.to_string();
-        if !retained_pairs.is_empty() {
-            cleaned.push('?');
-            cleaned.push_str(&retained_pairs.join("&"));
+        let should_drop_pair = |pair: &str| -> bool {
+            let key = pair.split('=').next().unwrap_or("");
+            if key.is_empty() {
+                return pair.is_empty();
+            }
+            if is_global_tracking_param(key) {
+                return true;
+            }
+            active_domain_lists
+                .iter()
+                .any(|list| list.iter().any(|&trk| trk.eq_ignore_ascii_case(key)))
+        };
+
+        // Fast path: if no query parameter is stripped, return original URL without rebuilding.
+        if !query.split('&').any(should_drop_pair) {
+            return raw_url.to_string();
+        }
+
+        let mut cleaned = String::with_capacity(raw_url.len());
+        cleaned.push_str(base);
+        let mut wrote_any = false;
+        for pair in query.split('&') {
+            if should_drop_pair(pair) {
+                continue;
+            }
+            if !wrote_any {
+                cleaned.push('?');
+                wrote_any = true;
+            } else {
+                cleaned.push('&');
+            }
+            cleaned.push_str(pair);
         }
         if let Some(frag) = fragment_opt {
             cleaned.push('#');
@@ -2362,6 +2591,42 @@ pub fn lookup_surrogate_resource(name: &str) -> Option<SurrogateResource> {
     }
 }
 
+fn is_safe_style_declaration(decl: &str) -> bool {
+    let trimmed = decl.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if trimmed.contains(['{', '}', '\\']) || trimmed.contains("/*") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ![
+        "</style",
+        "<script",
+        "javascript:",
+        "expression(",
+        "@import",
+        "behavior:",
+        "-moz-binding",
+        "url(",
+        "image-set(",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
+fn is_safe_js_property_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path.split('.').all(|seg| {
+            !seg.is_empty()
+                && !matches!(seg, "__proto__" | "prototype" | "constructor")
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
+}
+
 /// Renders an executable JS scriptlet body from the embedded Singularity scriptlet catalogue.
 pub fn render_scriptlet(name: &str, args: &[String]) -> Option<String> {
     let norm = name
@@ -2370,13 +2635,21 @@ pub fn render_scriptlet(name: &str, args: &[String]) -> Option<String> {
         .to_ascii_lowercase();
     match norm.as_str() {
         "abort-on-property-read" | "aopr" => {
-            let prop = js_escape_string(args.first().map(String::as_str).unwrap_or(""));
+            let raw_prop = args.first().map(String::as_str).unwrap_or("");
+            if !raw_prop.is_empty() && !is_safe_js_property_path(raw_prop) {
+                return None;
+            }
+            let prop = js_escape_string(raw_prop);
             Some(format!(
                 "(function(){{var p='{prop}';if(!p)return;var m='SingularityAbort_'+Math.random().toString(36).slice(2);var parts=p.split('.');var cur=window;for(var i=0;i<parts.length-1;i++){{cur=cur[parts[i]];if(!cur)return;}}Object.defineProperty(cur,parts[parts.length-1],{{get:function(){{throw new ReferenceError(m);}},set:function(){{}}}});}})();"
             ))
         }
         "set-constant" | "set" => {
-            let prop = js_escape_string(args.first().map(String::as_str).unwrap_or(""));
+            let raw_prop = args.first().map(String::as_str).unwrap_or("");
+            if !raw_prop.is_empty() && !is_safe_js_property_path(raw_prop) {
+                return None;
+            }
+            let prop = js_escape_string(raw_prop);
             let raw_val = args.get(1).map(String::as_str).unwrap_or("undefined");
             let js_val = match raw_val {
                 "true" => "true".to_string(),
@@ -2389,7 +2662,7 @@ pub fn render_scriptlet(name: &str, args: &[String]) -> Option<String> {
                 "emptyArr" => "[]".to_string(),
                 "emptyObj" => "{}".to_string(),
                 "''" | "" => "''".to_string(),
-                other if other.parse::<f64>().is_ok() => other.to_string(),
+                other if other.parse::<f64>().is_ok_and(|v| v.is_finite()) => other.to_string(),
                 other => format!("'{}'", js_escape_string(other)),
             };
             Some(format!(
@@ -2397,7 +2670,11 @@ pub fn render_scriptlet(name: &str, args: &[String]) -> Option<String> {
             ))
         }
         "json-prune" => {
-            let props = js_escape_string(args.first().map(String::as_str).unwrap_or(""));
+            let raw_props = args.first().map(String::as_str).unwrap_or("");
+            if !raw_props.is_empty() && !raw_props.split_whitespace().all(is_safe_js_property_path) {
+                return None;
+            }
+            let props = js_escape_string(raw_props);
             Some(format!(
                 "(function(){{var keys='{props}'.split(/\\s+/).filter(Boolean);if(!keys.length)return;var orig=JSON.parse;JSON.parse=function(){{var obj=orig.apply(this,arguments);if(obj&&typeof obj==='object'){{for(var i=0;i<keys.length;i++){{var segs=keys[i].split('.');var c=obj;for(var j=0;j<segs.length-1&&c;j++)c=c[segs[j]];if(c&&segs.length)delete c[segs[segs.length-1]];}}}}return obj;}};}})();"
             ))
@@ -2419,8 +2696,15 @@ fn js_escape_string(s: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\u0000"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '/' => out.push_str("\\/"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             _ => out.push(ch),
         }
     }
@@ -2606,9 +2890,9 @@ fn csp_or_rp_matches(
     url_lower: &str,
     is_third_party: bool,
     resource_type: NetworkResourceType,
-    fp_lower: &str,
+    fp_hierarchy: &[&str],
 ) -> bool {
-    if !options.matches(is_third_party, resource_type, fp_lower) {
+    if !options.matches(is_third_party, resource_type, fp_hierarchy) {
         return false;
     }
     if let Some(ref anchor) = domain_anchor {
@@ -2624,13 +2908,14 @@ fn csp_or_rp_matches(
     true
 }
 
-/// Parses the body after `||` or `@@||` into `(domain, Option<DomainPathRule>)`.
-/// Pure domain rules like `example.com^` return `(domain, None)`;
-/// domain+path rules like `example.com/ads/tracker.js` keep the path prefix intact.
-fn parse_domain_anchored_rule(
-    raw: &str,
-    options: RuleOptions,
-) -> Option<(String, Option<DomainPathRule>)> {
+enum ParsedDomainRule {
+    DomainOnly(String, RuleOptions),
+    DomainPath(String, DomainPathRule),
+}
+
+/// Parses the body after `||` or `@@||` into a pure domain rule or a domain+path rule
+/// without cloning `RuleOptions`.
+fn parse_domain_anchored_rule(raw: &str, options: RuleOptions) -> Option<ParsedDomainRule> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2643,7 +2928,7 @@ fn parse_domain_anchored_rule(
             if domain.is_empty() {
                 None
             } else {
-                Some((domain, None))
+                Some(ParsedDomainRule::DomainOnly(domain, options))
             }
         }
         Some(idx) => {
@@ -2654,7 +2939,7 @@ fn parse_domain_anchored_rule(
             let tail = &trimmed[idx..];
             let path_part = if let Some(after_caret) = tail.strip_prefix('^') {
                 if after_caret.is_empty() {
-                    return Some((domain, None));
+                    return Some(ParsedDomainRule::DomainOnly(domain, options));
                 }
                 after_caret
             } else {
@@ -2665,41 +2950,88 @@ fn parse_domain_anchored_rule(
                 let require_separator_end = path_part.ends_with('^');
                 let cleaned_path = path_part.trim_end_matches('^').to_ascii_lowercase();
                 if cleaned_path == "/" && !require_separator_end {
-                    return Some((domain, None));
+                    return Some(ParsedDomainRule::DomainOnly(domain, options));
                 }
-                Some((
+                Some(ParsedDomainRule::DomainPath(
                     domain,
-                    Some(DomainPathRule {
+                    DomainPathRule {
                         path_prefix: cleaned_path,
                         require_separator_end,
                         options,
-                    }),
+                    },
                 ))
             } else {
-                Some((domain, None))
+                Some(ParsedDomainRule::DomainOnly(domain, options))
             }
         }
     }
 }
 
-pub(crate) fn normalize_host(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('.');
-    // Strip scheme if a caller accidentally passed a URL
-    let without_scheme = trimmed
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    let host_only = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .unwrap_or(authority)
-            .trim_start_matches('[')
+#[inline]
+pub(crate) fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
     } else {
-        authority.split(':').next().unwrap_or(authority)
+        Cow::Borrowed(s)
+    }
+}
+
+#[inline]
+pub(crate) fn host_is_or_subdomain(host_lower: &str, domain_lower: &str) -> bool {
+    host_lower == domain_lower
+        || (host_lower.len() > domain_lower.len()
+            && host_lower.as_bytes()[host_lower.len() - domain_lower.len() - 1] == b'.'
+            && host_lower.ends_with(domain_lower))
+}
+
+fn strip_url_scheme(input: &str) -> &str {
+    if let Some((scheme, rest)) = input.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if valid_scheme {
+            return rest;
+        }
+    }
+    input.strip_prefix("//").unwrap_or(input)
+}
+
+pub(crate) fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let after_scheme = strip_url_scheme(trimmed);
+    let authority = match after_scheme.find(['/', '\\', '?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
     };
-    host_only.trim_end_matches('.').to_ascii_lowercase()
+    // Strip RFC 3986 userinfo (`user:pass@host`) using the last `@`
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+
+    let host_only = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => return Cow::Borrowed(""),
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+
+    let cleaned = host_only.trim().trim_end_matches('.');
+    if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Cow::Borrowed("");
+    }
+    to_ascii_lowercase_cow(cleaned)
+}
+
+pub(crate) fn normalize_host(raw: &str) -> String {
+    normalize_host_cow(raw).into_owned()
 }
 
 pub(crate) fn extract_url_host_lower(url: &str) -> String {
@@ -2707,34 +3039,69 @@ pub(crate) fn extract_url_host_lower(url: &str) -> String {
 }
 
 fn host_matches_domain(host_lower: &str, rule_domain: &str) -> bool {
-    let norm = normalize_host(rule_domain);
+    let norm = normalize_host_cow(rule_domain);
     if norm.is_empty() {
         return false;
     }
-    host_lower == norm || host_lower.ends_with(&format!(".{}", norm))
+    host_is_or_subdomain(host_lower, &norm)
 }
 
-fn extract_url_path_lower(url_lower: &str) -> &str {
-    let after_scheme = if let Some((_, rest)) = url_lower.split_once("://") {
-        rest
-    } else if let Some(rest) = url_lower.strip_prefix("//") {
-        rest
-    } else {
-        url_lower
-    };
-    match after_scheme.find('/') {
-        Some(idx) => &after_scheme[idx..],
-        None => "/",
+fn extract_url_path_lower(url_lower: &str) -> std::borrow::Cow<'_, str> {
+    let after_scheme = strip_url_scheme(url_lower);
+    match after_scheme.find(['/', '\\', '?', '#']) {
+        Some(idx) => {
+            let slice = &after_scheme[idx..];
+            if slice.contains('\\') {
+                std::borrow::Cow::Owned(slice.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Borrowed(slice)
+            }
+        }
+        None => std::borrow::Cow::Borrowed("/"),
     }
 }
 
+fn public_suffix_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| MULTI_LABEL_PUBLIC_SUFFIXES.iter().copied().collect())
+}
+
+fn global_tracking_params_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| GLOBAL_TRACKING_QUERY_PARAMS.iter().copied().collect())
+}
+
+fn domain_scoped_tracking_map() -> &'static HashMap<&'static str, &'static [&'static str]> {
+    static MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
+    MAP.get_or_init(|| DOMAIN_SCOPED_TRACKING_PARAMS.iter().copied().collect())
+}
+
+#[inline]
+fn is_global_tracking_param(key: &str) -> bool {
+    if !key.is_ascii() || key.len() > 64 {
+        return false;
+    }
+    let set = global_tracking_params_set();
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return set.contains(key);
+    }
+    let mut buf = [0u8; 64];
+    for (dst, &b) in buf.iter_mut().zip(key.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..key.len()])
+        .ok()
+        .is_some_and(|lower| set.contains(lower))
+}
+
+#[inline]
 fn is_multi_label_public_suffix(candidate: &str) -> bool {
-    MULTI_LABEL_PUBLIC_SUFFIXES.contains(&candidate)
+    candidate.as_bytes().contains(&b'.') && public_suffix_set().contains(candidate)
 }
 
 /// Public helper checking whether two hostnames share the same registrable site (eTLD+1).
 pub fn same_site_hosts(a: &str, b: &str) -> bool {
-    same_site(&normalize_host(a), &normalize_host(b))
+    same_site(&normalize_host_cow(a), &normalize_host_cow(b))
 }
 
 fn same_site(a: &str, b: &str) -> bool {
@@ -2753,7 +3120,7 @@ fn same_site(a: &str, b: &str) -> bool {
 
 /// Extracts the normalized registrable domain (eTLD+1) from a hostname or URL.
 pub fn extract_etld_plus_one(host_or_url: &str) -> String {
-    let host = normalize_host(host_or_url);
+    let host = normalize_host_cow(host_or_url);
     registrable_suffix(&host).to_string()
 }
 
@@ -2769,8 +3136,9 @@ pub(crate) fn registrable_suffix(host: &str) -> &str {
         return h;
     }
 
-    for (dot_idx, ch) in h.char_indices() {
-        if ch == '.' && dot_idx + 1 < h.len() {
+    let bytes = h.as_bytes();
+    for (dot_idx, &b) in bytes.iter().enumerate() {
+        if b == b'.' && dot_idx + 1 < bytes.len() {
             let suffix = &h[dot_idx + 1..];
             if is_multi_label_public_suffix(suffix) {
                 let prefix = &h[..dot_idx];
@@ -2790,10 +3158,65 @@ pub(crate) fn registrable_suffix(host: &str) -> &str {
     }
 }
 
+const INLINE_HIERARCHY_CAP: usize = 8;
+
+/// Stack-backed domain suffix hierarchy (zero heap allocation for hostnames with <= 8 labels).
+pub(crate) struct DomainHierarchy<'a> {
+    inline: [&'a str; INLINE_HIERARCHY_CAP],
+    len: usize,
+    overflow: Option<Vec<&'a str>>,
+}
+
+impl<'a> DomainHierarchy<'a> {
+    pub(crate) fn from_host(host: &'a str) -> Self {
+        let mut h = Self {
+            inline: [""; INLINE_HIERARCHY_CAP],
+            len: 0,
+            overflow: None,
+        };
+        if host.is_empty() {
+            return h;
+        }
+        h.push(host);
+        let bytes = host.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'.' && idx + 1 < bytes.len() {
+                h.push(&host[idx + 1..]);
+            }
+        }
+        h
+    }
+
+    #[inline]
+    fn push(&mut self, slice: &'a str) {
+        if let Some(ref mut vec) = self.overflow {
+            vec.push(slice);
+        } else if self.len < INLINE_HIERARCHY_CAP {
+            self.inline[self.len] = slice;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_HIERARCHY_CAP * 2);
+            vec.extend_from_slice(&self.inline);
+            vec.push(slice);
+            self.overflow = Some(vec);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a str] {
+        match self.overflow {
+            Some(ref vec) => vec.as_slice(),
+            None => &self.inline[..self.len],
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn domain_hierarchy(host: &str) -> Vec<&str> {
     let mut slices = vec![host];
-    for (idx, ch) in host.char_indices() {
-        if ch == '.' && idx + 1 < host.len() {
+    let bytes = host.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'.' && idx + 1 < bytes.len() {
             slices.push(&host[idx + 1..]);
         }
     }
@@ -3217,5 +3640,68 @@ mod tests {
             UBlockNetworkEngine::scrub_tracking_query_params(google_search),
             "https://www.google.com/search?q=singularity"
         );
+    }
+
+    #[test]
+    fn test_normalize_host_authority_confusion_and_cosmetic_scriptlet_hardening() {
+        assert_eq!(
+            normalize_host("https://google.com:x@malware.testing.google.test/drop.exe"),
+            "malware.testing.google.test"
+        );
+        assert_eq!(
+            normalize_host("https://sub.malware.testing.google.test?a=1"),
+            "sub.malware.testing.google.test"
+        );
+        assert_eq!(
+            normalize_host("https://malware.testing.google.test\\drop.exe"),
+            "malware.testing.google.test"
+        );
+        assert_eq!(
+            normalize_host("evil.test/go?next=https://safe.com"),
+            "evil.test"
+        );
+        assert_eq!(normalize_host("https://user@[::1]:8443/path"), "::1");
+
+        // Backslash path obfuscation must still match domain+path blocking rules
+        let mut engine = UBlockNetworkEngine::new();
+        engine.load_filter_list_text("||example.org/ads/banner.js");
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://example.org\\ads\\banner.js",
+                "https://safe.com@example.org\\ads\\banner.js",
+                "news.test",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByPatternRule(_)
+        ));
+
+        // Filter list parser rejects unsafe CSS selectors, CSS escapes, comments, and :style() injections
+        let stats = engine.load_filter_list_text(
+            r#"
+            example.com##.legit-ad
+            example.com##div { background: url(https://evil.test/x) }
+            example.com##div\75rl(https://evil.test/x)
+            example.com##div/*comment*/
+            example.com##div:style(background: url(https://evil.test/exfil))
+            example.com#?#div:style(background: image-set(https://evil.test/exfil))
+            "#,
+        );
+        assert_eq!(stats.cosmetic_rules_added, 1);
+        assert_eq!(stats.procedural_rules_added, 0);
+
+        // render_scriptlet rejects prototype traversal, quotes non-finite floats, and escapes </script>
+        assert!(render_scriptlet("set-constant", &["__proto__.polluted".into(), "true".into()]).is_none());
+        assert!(render_scriptlet("abort-on-property-read", &["constructor.prototype".into()]).is_none());
+        assert!(render_scriptlet("json-prune", &["a.__proto__.b".into()]).is_none());
+
+        let inf_js = render_scriptlet("set-constant", &["adsFlag".into(), "inf".into()]).unwrap();
+        assert!(inf_js.contains("value:'inf'"));
+        let nan_js = render_scriptlet("set-constant", &["adsFlag".into(), "NaN".into()]).unwrap();
+        assert!(nan_js.contains("value:'NaN'"));
+
+        let xss_js = render_scriptlet("no-fetch-if", &["</script><img src=\"x\">\u{2028}".into()]).unwrap();
+        assert!(!xss_js.contains("</script>"));
+        assert!(xss_js.contains("\\u003c\\/script\\u003e"));
+        assert!(xss_js.contains("\\u2028"));
     }
 }

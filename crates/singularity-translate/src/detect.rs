@@ -235,7 +235,19 @@ fn detect_cyrillic(sample: &str, cyrillic_count: u32, total_letters: u32) -> Det
 }
 
 fn detect_latin(sample: &str, has_turkish_dotted_cap_i: bool) -> DetectionResult {
+    if sample.is_ascii() && sample.len() <= 512 {
+        let mut ascii_buf = [0u8; 512];
+        for (dst, &src) in ascii_buf.iter_mut().zip(sample.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&ascii_buf[..sample.len()]).unwrap_or("");
+        return detect_latin_lower(lower, has_turkish_dotted_cap_i);
+    }
     let lower = sample.to_lowercase();
+    detect_latin_lower(&lower, has_turkish_dotted_cap_i)
+}
+
+fn detect_latin_lower(lower: &str, has_turkish_dotted_cap_i: bool) -> DetectionResult {
     let mut scores = [0.0f32; 12];
 
     if has_turkish_dotted_cap_i {
@@ -396,12 +408,12 @@ fn detect_latin(sample: &str, has_turkish_dotted_cap_i: bool) -> DetectionResult
     let strength = (top_score / (top_score + 6.0)).clamp(0.0, 1.0);
     let confidence = (0.35 * dominance + 0.40 * margin + 0.25 * strength).clamp(0.05, 0.99);
 
-    let candidates = ranked
-        .iter()
-        .take(3)
-        .filter(|(_, s)| *s > 0.0)
-        .map(|&(code, s)| (code.to_string(), (s / total_top3).clamp(0.0, 1.0)))
-        .collect();
+    let mut candidates = Vec::with_capacity(3);
+    for &(code, s) in ranked.iter().take(3) {
+        if s > 0.0 {
+            candidates.push((code.to_string(), (s / total_top3).clamp(0.0, 1.0)));
+        }
+    }
 
     DetectionResult {
         language: ranked[0].0.to_string(),

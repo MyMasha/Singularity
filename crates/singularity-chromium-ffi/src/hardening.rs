@@ -65,12 +65,11 @@ fn derive_origin_base_key(domain_sep: &[u8], first_party_origin: &str, session_m
     hasher.finalize().into()
 }
 
-/// Derives an independent aperiodic 32-byte keystream block for `(base_key, block_counter)`
+/// Derives an independent aperiodic 32-byte keystream block for `(base_hasher, block_counter)`
 /// via SHA-256 in counter mode, eliminating any periodic modulo-32 noise artifacts.
 #[inline]
-fn derive_ctr_keystream_block(base_key: &[u8; 32], block_counter: u64) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(base_key);
+fn derive_ctr_keystream_block(base_hasher: &Sha256, block_counter: u64) -> [u8; 32] {
+    let mut hasher = base_hasher.clone();
     hasher.update(block_counter.to_le_bytes());
     hasher.finalize().into()
 }
@@ -84,7 +83,7 @@ pub fn apply_deterministic_canvas_noise(
     first_party_origin: &str,
     session_master_seed: &str,
 ) {
-    if rgba_pixels.is_empty() {
+    if rgba_pixels.len() < 4 {
         return;
     }
 
@@ -93,18 +92,19 @@ pub fn apply_deterministic_canvas_noise(
         first_party_origin,
         session_master_seed,
     );
+    let mut base_hasher = Sha256::new();
+    base_hasher.update(base_key);
 
-    let mut block = [0u8; 32];
-    for (idx, chunk) in rgba_pixels.chunks_exact_mut(4).enumerate() {
-        let lane = idx & 31;
-        if lane == 0 {
-            block = derive_ctr_keystream_block(&base_key, (idx / 32) as u64);
-        }
-        let mask = block[lane];
-        // Perturb ~25% of pixels by +/- 1 LSB in a deterministic RGB channel (alpha untouched)
-        if (mask & 0b0000_0011) == 0b0000_0001 {
-            let channel = ((mask >> 2) & 0x03) as usize % 3;
-            chunk[channel] ^= 0x01;
+    for (block_idx, pixel_block) in rgba_pixels.chunks_mut(128).enumerate() {
+        let block = derive_ctr_keystream_block(&base_hasher, block_idx as u64);
+        for (lane, chunk) in pixel_block.chunks_exact_mut(4).enumerate() {
+            let mask = block[lane];
+            // Perturb ~25% of pixels by +/- 1 LSB in a deterministic RGB channel (alpha untouched)
+            if (mask & 0b0000_0011) == 0b0000_0001 {
+                let c = (mask >> 2) & 0x03;
+                let channel = if c == 3 { 0 } else { c as usize };
+                chunk[channel] ^= 0x01;
+            }
         }
     }
 }
@@ -125,6 +125,8 @@ pub fn apply_audiocontext_frequency_noise(
         first_party_origin,
         session_master_seed,
     );
+    let mut base_hasher = Sha256::new();
+    base_hasher.update(base_key);
 
     let safe_floor = if noise_floor_db.is_finite() {
         noise_floor_db.clamp(-120.0, -40.0)
@@ -133,16 +135,14 @@ pub fn apply_audiocontext_frequency_noise(
     };
     let scale = 10.0_f32.powf(safe_floor / 20.0);
 
-    let mut block = [0u8; 32];
-    for (i, sample) in freq_bins_db.iter_mut().enumerate() {
-        let pair_idx = i & 15; // 16 x u16 values per 32-byte SHA-256 block
-        if pair_idx == 0 {
-            block = derive_ctr_keystream_block(&base_key, (i / 16) as u64);
-        }
-        if sample.is_finite() {
-            let word = u16::from_le_bytes([block[pair_idx * 2], block[pair_idx * 2 + 1]]);
-            let unit = (word as f32 / 65535.0) - 0.5;
-            *sample += unit * scale;
+    for (block_idx, sample_block) in freq_bins_db.chunks_mut(16).enumerate() {
+        let block = derive_ctr_keystream_block(&base_hasher, block_idx as u64);
+        for (pair_idx, sample) in sample_block.iter_mut().enumerate() {
+            if sample.is_finite() {
+                let word = u16::from_le_bytes([block[pair_idx * 2], block[pair_idx * 2 + 1]]);
+                let unit = (word as f32 / 65535.0) - 0.5;
+                *sample += unit * scale;
+            }
         }
     }
 }

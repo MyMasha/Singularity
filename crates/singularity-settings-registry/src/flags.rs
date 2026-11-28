@@ -68,6 +68,52 @@ struct FlagsTomlSnapshot {
     overrides: BTreeMap<String, usize>,
 }
 
+#[derive(Serialize)]
+struct FlagsTomlSnapshotRef<'a> {
+    version: &'static str,
+    overrides: BTreeMap<&'a str, usize>,
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+fn contains_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nlen = nb.len();
+    if nlen > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    if first.is_ascii_uppercase() {
+        return false;
+    }
+    let first_upper = first.to_ascii_uppercase();
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first || b == first_upper)
+            && hb[i + 1..i + nlen]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_safe_flag_token(token: &str) -> bool {
     !token.is_empty()
         && !token.starts_with('-')
@@ -118,7 +164,7 @@ fn push_unique(target: &mut Vec<String>, value: String) {
 pub struct FlagsStore {
     flags: Vec<ExperimentFlag>,
     id_to_index: HashMap<String, usize>,
-    boot_indices: HashMap<String, usize>,
+    boot_indices: Vec<usize>,
 }
 
 impl Default for FlagsStore {
@@ -132,10 +178,10 @@ impl FlagsStore {
     pub fn new() -> Self {
         let flags = build_default_flags_catalog();
         let mut id_to_index = HashMap::with_capacity(flags.len());
-        let mut boot_indices = HashMap::with_capacity(flags.len());
+        let mut boot_indices = Vec::with_capacity(flags.len());
         for (idx, flag) in flags.iter().enumerate() {
             id_to_index.insert(flag.id.clone(), idx);
-            boot_indices.insert(flag.id.clone(), flag.current_index);
+            boot_indices.push(flag.current_index);
         }
         Self {
             flags,
@@ -173,52 +219,46 @@ impl FlagsStore {
     /// Filters flags by optional multi-token search query and `modified_only`,
     /// always pinning modified flags at the top of the result list.
     pub fn list_filtered(&self, query: &str, modified_only: bool) -> Vec<&ExperimentFlag> {
-        let q = query.trim().to_ascii_lowercase();
-        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let trimmed = query.trim();
+        let mut results: Vec<&ExperimentFlag> =
+            Vec::with_capacity(if modified_only { 8 } else { self.flags.len() });
 
-        let mut results: Vec<&ExperimentFlag> = self
-            .flags
-            .iter()
-            .filter(|flag| {
+        if trimmed.is_empty() {
+            for flag in &self.flags {
+                if !modified_only || flag.is_modified() {
+                    results.push(flag);
+                }
+            }
+        } else {
+            let q = trimmed.to_ascii_lowercase();
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            for flag in &self.flags {
                 if modified_only && !flag.is_modified() {
-                    return false;
+                    continue;
                 }
-                if tokens.is_empty() {
-                    return true;
-                }
-                let id_l = flag.id.to_ascii_lowercase();
-                let title_l = flag.title.to_ascii_lowercase();
-                let desc_l = flag.description.to_ascii_lowercase();
-                let origin_l = flag.origin.label().to_ascii_lowercase();
-                let platforms_l = flag.platforms.join(" ").to_ascii_lowercase();
-                let feat_en = flag
-                    .chromium_enable_feature
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let feat_dis = flag
-                    .chromium_disable_feature
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let switch_l = flag
-                    .chromium_switch
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let origin_label = flag.origin.label();
+                let feat_en = flag.chromium_enable_feature.as_deref().unwrap_or("");
+                let feat_dis = flag.chromium_disable_feature.as_deref().unwrap_or("");
+                let switch_s = flag.chromium_switch.as_deref().unwrap_or("");
 
-                tokens.iter().all(|tok| {
-                    id_l.contains(tok)
-                        || title_l.contains(tok)
-                        || desc_l.contains(tok)
-                        || origin_l.contains(tok)
-                        || platforms_l.contains(tok)
-                        || feat_en.contains(tok)
-                        || feat_dis.contains(tok)
-                        || switch_l.contains(tok)
-                })
-            })
-            .collect();
+                let all_match = tokens.iter().all(|&tok| {
+                    contains_ascii_lower(&flag.id, tok)
+                        || contains_ascii_lower(&flag.title, tok)
+                        || contains_ascii_lower(&flag.description, tok)
+                        || contains_ascii_lower(origin_label, tok)
+                        || flag
+                            .platforms
+                            .iter()
+                            .any(|p| contains_ascii_lower(p, tok))
+                        || contains_ascii_lower(feat_en, tok)
+                        || contains_ascii_lower(feat_dis, tok)
+                        || contains_ascii_lower(switch_s, tok)
+                });
+                if all_match {
+                    results.push(flag);
+                }
+            }
+        }
 
         // Stable partition: modified flags pinned first, preserving catalog order within each group.
         results.sort_by_key(|flag| !flag.is_modified());
@@ -242,6 +282,18 @@ impl FlagsStore {
         }
         flag.current_index = option_index;
         Ok(())
+    }
+
+    /// Direct index-based setter used internally by `PolicyEngine::enforce_on_flags_store`.
+    pub(crate) fn set_flag_by_index(&mut self, idx: usize, option_index: usize) -> bool {
+        let Some(flag) = self.flags.get_mut(idx) else {
+            return false;
+        };
+        if option_index >= flag.options.len() {
+            return false;
+        }
+        flag.current_index = option_index;
+        true
     }
 
     /// Resets a single flag back to its default option index.
@@ -269,19 +321,16 @@ impl FlagsStore {
 
     /// Returns `true` if any flag differs from the state active at browser boot/last restart.
     pub fn has_pending_restart(&self) -> bool {
-        self.flags.iter().any(|flag| {
-            self.boot_indices
-                .get(&flag.id)
-                .copied()
-                .unwrap_or(flag.default_index)
-                != flag.current_index
-        })
+        self.flags
+            .iter()
+            .zip(self.boot_indices.iter())
+            .any(|(flag, &boot_idx)| boot_idx != flag.current_index)
     }
 
     /// Marks the current flag configuration as applied after a browser restart.
     pub fn clear_pending_restart(&mut self) {
-        for flag in &self.flags {
-            self.boot_indices.insert(flag.id.clone(), flag.current_index);
+        for (flag, boot_idx) in self.flags.iter().zip(self.boot_indices.iter_mut()) {
+            *boot_idx = flag.current_index;
         }
     }
 
@@ -290,11 +339,11 @@ impl FlagsStore {
         let mut overrides = BTreeMap::new();
         for flag in &self.flags {
             if flag.is_modified() {
-                overrides.insert(flag.id.clone(), flag.current_index);
+                overrides.insert(flag.id.as_str(), flag.current_index);
             }
         }
-        let snapshot = FlagsTomlSnapshot {
-            version: "1.0.0".to_string(),
+        let snapshot = FlagsTomlSnapshotRef {
+            version: "1.0.0",
             overrides,
         };
         toml::to_string_pretty(&snapshot)
@@ -329,9 +378,8 @@ impl FlagsStore {
             }
 
             let opt_raw = flag.current_option();
-            let opt_lower = opt_raw.to_ascii_lowercase();
-            let is_enabled = opt_lower.starts_with("enabled");
-            let is_disabled = opt_lower.starts_with("disabled");
+            let is_enabled = starts_with_ignore_ascii_case(opt_raw, "enabled");
+            let is_disabled = !is_enabled && starts_with_ignore_ascii_case(opt_raw, "disabled");
 
             if is_enabled {
                 if let Some(ref feat) = flag.chromium_enable_feature {
@@ -376,547 +424,533 @@ impl FlagsStore {
     }
 }
 
-fn all_desktop_platforms() -> Vec<String> {
-    vec!["Windows".into(), "Linux".into(), "macOS".into()]
-}
+const ALL_DESKTOP: &[&str] = &["Windows", "Linux", "macOS"];
+const LINUX_WINDOWS: &[&str] = &["Linux", "Windows"];
+const LINUX_ONLY: &[&str] = &["Linux"];
+const TRI_STATE: &[&str] = &["Default", "Enabled", "Disabled"];
 
-fn tri_state_options() -> Vec<String> {
-    vec!["Default".into(), "Enabled".into(), "Disabled".into()]
-}
+#[derive(Clone, Copy)]
+struct StaticFlagSpec(
+    &'static str,
+    &'static str,
+    &'static str,
+    FlagOrigin,
+    &'static [&'static str],
+    &'static [&'static str],
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+);
 
-#[allow(clippy::too_many_arguments)]
-fn make_flag(
-    id: &str,
-    title: &str,
-    description: &str,
-    origin: FlagOrigin,
-    platforms: Vec<String>,
-    options: Vec<String>,
-    chromium_enable_feature: Option<&str>,
-    chromium_disable_feature: Option<&str>,
-    chromium_switch: Option<&str>,
-) -> ExperimentFlag {
-    ExperimentFlag {
-        id: id.to_string(),
-        title: title.to_string(),
-        description: description.to_string(),
-        origin,
-        platforms,
-        options,
-        default_index: 0,
-        current_index: 0,
-        chromium_enable_feature: chromium_enable_feature.map(str::to_string),
-        chromium_disable_feature: chromium_disable_feature.map(str::to_string),
-        chromium_switch: chromium_switch.map(str::to_string),
-    }
-}
+static DEFAULT_FLAGS_SPECS: &[StaticFlagSpec] = &[
+    // --- Chromium Graphics, Rendering & Hardware Acceleration ---
+    StaticFlagSpec(
+        "enable-unsafe-webgpu",
+        "WebGPU Experimental Compute & Rendering API",
+        "Exposes the WebGPU API backed by Dawn/Vulkan/DX12/Metal for GPU compute shaders and next-gen 3D pipelines.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("WebGPU"),
+        None,
+        Some("enable-unsafe-webgpu"),
+    ),
+    StaticFlagSpec(
+        "enable-skia-graphite",
+        "Skia Graphite Dawn Compositor",
+        "Switches 2D canvas and browser UI rasterization from legacy Skia Ganesh to the modern Dawn-backed Skia Graphite backend.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("SkiaGraphite"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-vulkan",
+        "Vulkan Graphics Backend",
+        "Uses Vulkan as the primary low-overhead GPU command queue for compositing and OOP rasterization.",
+        FlagOrigin::Chromium,
+        LINUX_WINDOWS,
+        TRI_STATE,
+        Some("Vulkan"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-accelerated-video-decode",
+        "Hardware-Accelerated Video Decode",
+        "Offloads AV1, HEVC, VP9, and H.264 video bitstream decoding to NVDEC/VA-API/DXVA/VideoToolbox silicon.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("VaapiVideoDecodeLinuxGL"),
+        None,
+        Some("enable-accelerated-video-decode"),
+    ),
+    StaticFlagSpec(
+        "smooth-scrolling",
+        "Smooth Scrolling Physics",
+        "Animates wheel and keyboard scrolling smoothly at native 120Hz-240Hz display refresh intervals.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("SmoothScrolling"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-zero-copy",
+        "Zero-Copy GPU Texture Rasterizer",
+        "Writes rasterized tile bitmaps directly into GPU DMA-BUF / shared textures without CPU staging copies.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("enable-zero-copy"),
+    ),
+    StaticFlagSpec(
+        "enable-gpu-rasterization",
+        "GPU Tile Rasterization",
+        "Uses GPU shaders to rasterize web content tiles instead of CPU software Skia threads.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("GpuRasterization"),
+        None,
+        Some("enable-gpu-rasterization"),
+    ),
+    StaticFlagSpec(
+        "enable-force-dark",
+        "Auto Dark Mode for Web Contents (WebContentsForceDark)",
+        "Automatically inverts light websites into OLED-friendly dark themes using selectable perceptual color algorithms.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        &[
+            "Default",
+            "Enabled",
+            "Enabled (Simple HSL)",
+            "Enabled (CIELAB Selective)",
+            "Disabled",
+        ],
+        Some("WebContentsForceDark"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "ozone-wayland-explicit-sync",
+        "Wayland Explicit DMA-BUF Sync & Per-Surface Scale",
+        "Enables explicit GPU fence synchronization and fractional per-monitor scaling under Wayland Ozone.",
+        FlagOrigin::Chromium,
+        LINUX_ONLY,
+        TRI_STATE,
+        Some("WaylandPerSurfaceScale"),
+        None,
+        None,
+    ),
+    // --- Chromium Networking, Navigation & Downloads ---
+    StaticFlagSpec(
+        "enable-parallel-downloading",
+        "Parallel Multi-Segment Downloading",
+        "Splits large file downloads into concurrent HTTP range-request segments to saturate high-bandwidth links.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("ParallelDownloading"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "partitioned-cookies",
+        "Partitioned Cookies (CHIPS)",
+        "Partitions third-party cookies by top-level site origin to eliminate cross-site tracking while keeping embedded logins functional.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("PartitionedCookies"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "back-forward-cache",
+        "Back-Forward Cache (BackForwardCache)",
+        "Keeps recently navigated pages frozen in memory for instant 0ms back/forward history restoration.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        &[
+            "Default",
+            "Enabled",
+            "Enabled (Ignore Cache-Control)",
+            "Disabled",
+        ],
+        Some("BackForwardCache"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "prerender2",
+        "Speculative Prerender2 Navigation Engine",
+        "Prerenders high-confidence omnibox and Speculation Rules links in isolated hidden WebContents.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("Prerender2"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "encrypted-client-hello",
+        "TLS 1.3 Encrypted Client Hello (ECH)",
+        "Encrypts the TLS SNI hostname inside the ClientHello handshake using DNS HTTPS records.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("EncryptedClientHello"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-zstd-content-encoding",
+        "Zstandard (zstd) HTTP Content-Encoding",
+        "Advertises `zstd` in Accept-Encoding for faster, tighter HTTP response decompression than Brotli/Gzip.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("ZstdContentEncoding"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-quic",
+        "Experimental QUIC / HTTP/3 Transport",
+        "Enables UDP-based HTTP/3 QUIC transport with 0-RTT connection resumption and loss recovery.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("QuicTransport"),
+        None,
+        Some("enable-quic"),
+    ),
+    StaticFlagSpec(
+        "tls13-post-quantum-mlkem",
+        "TLS 1.3 Post-Quantum Key Agreement (X25519MLKEM768)",
+        "Protects TLS 1.3 handshakes against harvest-now-decrypt-later quantum attacks via hybrid ML-KEM768.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("UseMLKEM"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "dns-httpssvc-alpn",
+        "DNS HTTPS/SVCB Record Resolution",
+        "Queries DNS HTTPS resource records to discover HTTP/3 ALPN endpoints and ECH configs in one round-trip.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("UseDnsHttpsSvcb"),
+        None,
+        None,
+    ),
+    // --- Chromium Security, Privacy, Extensions & Platform ---
+    StaticFlagSpec(
+        "extension-manifest-v2",
+        "Extension Manifest V2 Compatibility (ExtensionManifestV2)",
+        "Preserves full Manifest V2 extension support including blocking webRequest APIs alongside Manifest V3.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("AllowLegacyMV2Extensions"),
+        Some("ExtensionManifestV2Unsupported"),
+        None,
+    ),
+    StaticFlagSpec(
+        "strict-origin-isolation",
+        "Strict Origin Isolation",
+        "Enforces process-per-origin (scheme + host + port) isolation rather than site-level eTLD+1 grouping.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("StrictOriginIsolation"),
+        None,
+        Some("strict-origin-isolation"),
+    ),
+    StaticFlagSpec(
+        "block-insecure-private-network-requests",
+        "Block Insecure Private Network Requests",
+        "Prevents public websites from making unauthenticated CSRF requests to localhost or RFC1918 LAN devices.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("BlockInsecurePrivateNetworkRequests"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "pwa-window-controls-overlay",
+        "PWA Window Controls Overlay (PwaWindowControlsOverlay)",
+        "Allows installed Progressive Web Apps to render custom titlebar UI into the native window caption region.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("WebAppWindowControlsOverlay"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "pwa-tabbed-application-mode",
+        "PWA Tabbed Desktop Window Mode",
+        "Permits installed PWAs with `display_override: [\"tabbed\"]` to host multiple document tabs inside one app window.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("DesktopPWAsTabStrip"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "pdf-ocr-local-extraction",
+        "Built-In PDF Local OCR Text Extraction",
+        "Runs on-device OCR on scanned PDF images to make text selectable and screen-reader accessible.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("PdfOcr"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "tab-groups-save-v2",
+        "Persistent Tab Groups & Workspace Snapshots V2",
+        "Persists named tab groups and workspace layouts across restarts and zero-knowledge sync.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("TabGroupsSaveV2"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-hardware-media-key-handling",
+        "OS Hardware Media Keys & MPRIS Integration",
+        "Routes keyboard Play/Pause/Next/Previous keys and OS media session overlays to active browser playback.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("HardwareMediaKeyHandling"),
+        None,
+        None,
+    ),
+    StaticFlagSpec(
+        "enable-experimental-web-platform-features",
+        "Experimental Web Platform Features",
+        "Enables upcoming W3C/WHATWG CSS, WebAssembly, and DOM APIs currently in Chromium origin trials.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("enable-experimental-web-platform-features"),
+    ),
+    StaticFlagSpec(
+        "web-bluetooth-new-permissions",
+        "Web Bluetooth Persistent Permissions Backend",
+        "Uses the hardened per-origin device permission store when Web Bluetooth is explicitly allowed.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        TRI_STATE,
+        Some("WebBluetoothNewPermissionsBackend"),
+        None,
+        None,
+    ),
+    // --- Singularity Native Rust Engine Flags ---
+    StaticFlagSpec(
+        "singularity-wgpu-shaders-200hz",
+        "Singularity WGPU 200Hz+ Black-Hole & Cursor Shaders (WgpuShaders200Hz)",
+        "Drives the Singularity OLED UI effects, accretion disk NTP, and custom cursor trails via a dedicated 200Hz+ wgpu pass.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        &["Default", "Enabled", "Enabled (240Hz VRR)", "Disabled"],
+        None,
+        None,
+        Some("singularity-wgpu-shaders-200hz"),
+    ),
+    StaticFlagSpec(
+        "singularity-hover-preconnect-0rtt",
+        "Hover Preconnect & 0-RTT Speculative Dialer (HoverPreconnect0Rtt)",
+        "Triggers Rust QUIC 0-RTT handshakes and DoQ DNS resolution after 65ms of intentional cursor hover on links.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-hover-preconnect-0rtt"),
+    ),
+    StaticFlagSpec(
+        "singularity-aggressive-tab-freezer",
+        "Aggressive Zstd Tab Freezer & Memory Discarder (AggressiveTabFreezer)",
+        "Suspends idle background renderers and compresses DOM/scroll checkpoints with Zstd to cut RAM usage by 70%+.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        &["Default", "Enabled", "Enabled (Ultra-Low RAM)", "Disabled"],
+        None,
+        None,
+        Some("singularity-aggressive-tab-freezer"),
+    ),
+    StaticFlagSpec(
+        "singularity-cname-unmasking-strict",
+        "Strict Rust DNS CNAME Cloaking Unmasking (CnameUnmaskingStrict)",
+        "Inspects live DNS CNAME chains inside the Rust resolver to block disguised first-party analytics subdomains.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-cname-unmasking-strict"),
+    ),
+    StaticFlagSpec(
+        "singularity-daita-experimental",
+        "Mullvad DAITA Experimental Traffic-Analysis Defense (DaitaExperimental)",
+        "Enables adaptive Maybenot state-machine packet padding and decoy frames over the embedded WireGuard tunnel.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        &["Default", "Enabled", "Enabled (Constant-Rate)", "Disabled"],
+        None,
+        None,
+        Some("singularity-daita-experimental"),
+    ),
+    StaticFlagSpec(
+        "singularity-local-translate-offline",
+        "Offline On-Device Neural Page Translation (LocalTranslateOffline)",
+        "Translates web pages locally with quantized Bergamot/Wasm models with zero external cloud telemetry.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-local-translate-offline"),
+    ),
+    StaticFlagSpec(
+        "singularity-zero-knowledge-sync",
+        "Zero-Knowledge E2EE Sync Chain (ZeroKnowledgeSync)",
+        "Synchronizes bookmarks, tabs, vault records, and settings across devices using BIP-39 derived XChaCha20-Poly1305 keys.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-zero-knowledge-sync"),
+    ),
+    StaticFlagSpec(
+        "singularity-native-userscripts",
+        "Native Rust Userscripts Runtime (NativeUserscripts)",
+        "Executes Tampermonkey/Violentmonkey-compatible `GM_*` userscripts natively in isolated Blink worlds.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-native-userscripts"),
+    ),
+    StaticFlagSpec(
+        "singularity-remote-debugging-pipe-mux",
+        "CDP Remote Debugging Pipe Multiplexer (RemoteDebuggingPipeMux)",
+        "Multiplexes DevTools Protocol clients over a hardened loopback pipe with per-target capability filtering.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-cdp-pipe-mux"),
+    ),
+    StaticFlagSpec(
+        "singularity-split-view-tiling",
+        "Native Multi-Pane Split View Tiling",
+        "Displays 2 to 4 live Chromium WebContents side-by-side inside a single Singularity tab with synchronized scroll.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-split-view-tiling"),
+    ),
+    StaticFlagSpec(
+        "singularity-command-chains-macro",
+        "Command Chains & Macro Automation Engine",
+        "Allows chaining multiple browser actions, URL opens, and tiling layouts into a single shortcut or palette item.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-command-chains-macro"),
+    ),
+    StaticFlagSpec(
+        "singularity-mouse-gestures-wgpu",
+        "Hardware-Accelerated Mouse Gestures Overlay",
+        "Renders low-latency stroke trails and executes directional mouse & rocker gestures natively.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-mouse-gestures-wgpu"),
+    ),
+    StaticFlagSpec(
+        "singularity-boosts-injector",
+        "Per-Site Boosts CSS/JS & Element Zapper",
+        "Applies persistent per-domain typography, OLED color overrides, and element zap rules on navigation.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-boosts-injector"),
+    ),
+    StaticFlagSpec(
+        "singularity-forgetful-browsing",
+        "Forgetful Browsing Automatic Storage Purge",
+        "Automatically wipes cookies, LocalStorage, and IndexedDB for tagged origins shortly after closing their last tab.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-forgetful-browsing"),
+    ),
+    StaticFlagSpec(
+        "singularity-live-captions-offline",
+        "Offline On-Device Live Captions ASR",
+        "Transcribes browser audio streams locally in real time for accessibility without sending audio to cloud APIs.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        Some("singularity-live-captions-offline"),
+    ),
+];
 
 fn build_default_flags_catalog() -> Vec<ExperimentFlag> {
-    vec![
-        // --- Chromium Graphics, Rendering & Hardware Acceleration ---
-        make_flag(
-            "enable-unsafe-webgpu",
-            "WebGPU Experimental Compute & Rendering API",
-            "Exposes the WebGPU API backed by Dawn/Vulkan/DX12/Metal for GPU compute shaders and next-gen 3D pipelines.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("WebGPU"),
-            None,
-            Some("enable-unsafe-webgpu"),
-        ),
-        make_flag(
-            "enable-skia-graphite",
-            "Skia Graphite Dawn Compositor",
-            "Switches 2D canvas and browser UI rasterization from legacy Skia Ganesh to the modern Dawn-backed Skia Graphite backend.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("SkiaGraphite"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-vulkan",
-            "Vulkan Graphics Backend",
-            "Uses Vulkan as the primary low-overhead GPU command queue for compositing and OOP rasterization.",
-            FlagOrigin::Chromium,
-            vec!["Linux".into(), "Windows".into()],
-            tri_state_options(),
-            Some("Vulkan"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-accelerated-video-decode",
-            "Hardware-Accelerated Video Decode",
-            "Offloads AV1, HEVC, VP9, and H.264 video bitstream decoding to NVDEC/VA-API/DXVA/VideoToolbox silicon.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("VaapiVideoDecodeLinuxGL"),
-            None,
-            Some("enable-accelerated-video-decode"),
-        ),
-        make_flag(
-            "smooth-scrolling",
-            "Smooth Scrolling Physics",
-            "Animates wheel and keyboard scrolling smoothly at native 120Hz-240Hz display refresh intervals.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("SmoothScrolling"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-zero-copy",
-            "Zero-Copy GPU Texture Rasterizer",
-            "Writes rasterized tile bitmaps directly into GPU DMA-BUF / shared textures without CPU staging copies.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("enable-zero-copy"),
-        ),
-        make_flag(
-            "enable-gpu-rasterization",
-            "GPU Tile Rasterization",
-            "Uses GPU shaders to rasterize web content tiles instead of CPU software Skia threads.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("GpuRasterization"),
-            None,
-            Some("enable-gpu-rasterization"),
-        ),
-        make_flag(
-            "enable-force-dark",
-            "Auto Dark Mode for Web Contents (WebContentsForceDark)",
-            "Automatically inverts light websites into OLED-friendly dark themes using selectable perceptual color algorithms.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            vec![
-                "Default".into(),
-                "Enabled".into(),
-                "Enabled (Simple HSL)".into(),
-                "Enabled (CIELAB Selective)".into(),
-                "Disabled".into(),
-            ],
-            Some("WebContentsForceDark"),
-            None,
-            None,
-        ),
-        make_flag(
-            "ozone-wayland-explicit-sync",
-            "Wayland Explicit DMA-BUF Sync & Per-Surface Scale",
-            "Enables explicit GPU fence synchronization and fractional per-monitor scaling under Wayland Ozone.",
-            FlagOrigin::Chromium,
-            vec!["Linux".into()],
-            tri_state_options(),
-            Some("WaylandPerSurfaceScale"),
-            None,
-            None,
-        ),
-        // --- Chromium Networking, Navigation & Downloads ---
-        make_flag(
-            "enable-parallel-downloading",
-            "Parallel Multi-Segment Downloading",
-            "Splits large file downloads into concurrent HTTP range-request segments to saturate high-bandwidth links.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("ParallelDownloading"),
-            None,
-            None,
-        ),
-        make_flag(
-            "partitioned-cookies",
-            "Partitioned Cookies (CHIPS)",
-            "Partitions third-party cookies by top-level site origin to eliminate cross-site tracking while keeping embedded logins functional.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("PartitionedCookies"),
-            None,
-            None,
-        ),
-        make_flag(
-            "back-forward-cache",
-            "Back-Forward Cache (BackForwardCache)",
-            "Keeps recently navigated pages frozen in memory for instant 0ms back/forward history restoration.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            vec![
-                "Default".into(),
-                "Enabled".into(),
-                "Enabled (Ignore Cache-Control)".into(),
-                "Disabled".into(),
-            ],
-            Some("BackForwardCache"),
-            None,
-            None,
-        ),
-        make_flag(
-            "prerender2",
-            "Speculative Prerender2 Navigation Engine",
-            "Prerenders high-confidence omnibox and Speculation Rules links in isolated hidden WebContents.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("Prerender2"),
-            None,
-            None,
-        ),
-        make_flag(
-            "encrypted-client-hello",
-            "TLS 1.3 Encrypted Client Hello (ECH)",
-            "Encrypts the TLS SNI hostname inside the ClientHello handshake using DNS HTTPS records.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("EncryptedClientHello"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-zstd-content-encoding",
-            "Zstandard (zstd) HTTP Content-Encoding",
-            "Advertises `zstd` in Accept-Encoding for faster, tighter HTTP response decompression than Brotli/Gzip.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("ZstdContentEncoding"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-quic",
-            "Experimental QUIC / HTTP/3 Transport",
-            "Enables UDP-based HTTP/3 QUIC transport with 0-RTT connection resumption and loss recovery.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("QuicTransport"),
-            None,
-            Some("enable-quic"),
-        ),
-        make_flag(
-            "tls13-post-quantum-mlkem",
-            "TLS 1.3 Post-Quantum Key Agreement (X25519MLKEM768)",
-            "Protects TLS 1.3 handshakes against harvest-now-decrypt-later quantum attacks via hybrid ML-KEM768.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("UseMLKEM"),
-            None,
-            None,
-        ),
-        make_flag(
-            "dns-httpssvc-alpn",
-            "DNS HTTPS/SVCB Record Resolution",
-            "Queries DNS HTTPS resource records to discover HTTP/3 ALPN endpoints and ECH configs in one round-trip.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("UseDnsHttpsSvcb"),
-            None,
-            None,
-        ),
-        // --- Chromium Security, Privacy, Extensions & Platform ---
-        make_flag(
-            "extension-manifest-v2",
-            "Extension Manifest V2 Compatibility (ExtensionManifestV2)",
-            "Preserves full Manifest V2 extension support including blocking webRequest APIs alongside Manifest V3.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("AllowLegacyMV2Extensions"),
-            Some("ExtensionManifestV2Unsupported"),
-            None,
-        ),
-        make_flag(
-            "strict-origin-isolation",
-            "Strict Origin Isolation",
-            "Enforces process-per-origin (scheme + host + port) isolation rather than site-level eTLD+1 grouping.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("StrictOriginIsolation"),
-            None,
-            Some("strict-origin-isolation"),
-        ),
-        make_flag(
-            "block-insecure-private-network-requests",
-            "Block Insecure Private Network Requests",
-            "Prevents public websites from making unauthenticated CSRF requests to localhost or RFC1918 LAN devices.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("BlockInsecurePrivateNetworkRequests"),
-            None,
-            None,
-        ),
-        make_flag(
-            "pwa-window-controls-overlay",
-            "PWA Window Controls Overlay (PwaWindowControlsOverlay)",
-            "Allows installed Progressive Web Apps to render custom titlebar UI into the native window caption region.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("WebAppWindowControlsOverlay"),
-            None,
-            None,
-        ),
-        make_flag(
-            "pwa-tabbed-application-mode",
-            "PWA Tabbed Desktop Window Mode",
-            "Permits installed PWAs with `display_override: [\"tabbed\"]` to host multiple document tabs inside one app window.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("DesktopPWAsTabStrip"),
-            None,
-            None,
-        ),
-        make_flag(
-            "pdf-ocr-local-extraction",
-            "Built-In PDF Local OCR Text Extraction",
-            "Runs on-device OCR on scanned PDF images to make text selectable and screen-reader accessible.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("PdfOcr"),
-            None,
-            None,
-        ),
-        make_flag(
-            "tab-groups-save-v2",
-            "Persistent Tab Groups & Workspace Snapshots V2",
-            "Persists named tab groups and workspace layouts across restarts and zero-knowledge sync.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("TabGroupsSaveV2"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-hardware-media-key-handling",
-            "OS Hardware Media Keys & MPRIS Integration",
-            "Routes keyboard Play/Pause/Next/Previous keys and OS media session overlays to active browser playback.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("HardwareMediaKeyHandling"),
-            None,
-            None,
-        ),
-        make_flag(
-            "enable-experimental-web-platform-features",
-            "Experimental Web Platform Features",
-            "Enables upcoming W3C/WHATWG CSS, WebAssembly, and DOM APIs currently in Chromium origin trials.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("enable-experimental-web-platform-features"),
-        ),
-        make_flag(
-            "web-bluetooth-new-permissions",
-            "Web Bluetooth Persistent Permissions Backend",
-            "Uses the hardened per-origin device permission store when Web Bluetooth is explicitly allowed.",
-            FlagOrigin::Chromium,
-            all_desktop_platforms(),
-            tri_state_options(),
-            Some("WebBluetoothNewPermissionsBackend"),
-            None,
-            None,
-        ),
-        // --- Singularity Native Rust Engine Flags ---
-        make_flag(
-            "singularity-wgpu-shaders-200hz",
-            "Singularity WGPU 200Hz+ Black-Hole & Cursor Shaders (WgpuShaders200Hz)",
-            "Drives the Singularity OLED UI effects, accretion disk NTP, and custom cursor trails via a dedicated 200Hz+ wgpu pass.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            vec![
-                "Default".into(),
-                "Enabled".into(),
-                "Enabled (240Hz VRR)".into(),
-                "Disabled".into(),
-            ],
-            None,
-            None,
-            Some("singularity-wgpu-shaders-200hz"),
-        ),
-        make_flag(
-            "singularity-hover-preconnect-0rtt",
-            "Hover Preconnect & 0-RTT Speculative Dialer (HoverPreconnect0Rtt)",
-            "Triggers Rust QUIC 0-RTT handshakes and DoQ DNS resolution after 65ms of intentional cursor hover on links.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-hover-preconnect-0rtt"),
-        ),
-        make_flag(
-            "singularity-aggressive-tab-freezer",
-            "Aggressive Zstd Tab Freezer & Memory Discarder (AggressiveTabFreezer)",
-            "Suspends idle background renderers and compresses DOM/scroll checkpoints with Zstd to cut RAM usage by 70%+.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            vec![
-                "Default".into(),
-                "Enabled".into(),
-                "Enabled (Ultra-Low RAM)".into(),
-                "Disabled".into(),
-            ],
-            None,
-            None,
-            Some("singularity-aggressive-tab-freezer"),
-        ),
-        make_flag(
-            "singularity-cname-unmasking-strict",
-            "Strict Rust DNS CNAME Cloaking Unmasking (CnameUnmaskingStrict)",
-            "Inspects live DNS CNAME chains inside the Rust resolver to block disguised first-party analytics subdomains.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-cname-unmasking-strict"),
-        ),
-        make_flag(
-            "singularity-daita-experimental",
-            "Mullvad DAITA Experimental Traffic-Analysis Defense (DaitaExperimental)",
-            "Enables adaptive Maybenot state-machine packet padding and decoy frames over the embedded WireGuard tunnel.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            vec![
-                "Default".into(),
-                "Enabled".into(),
-                "Enabled (Constant-Rate)".into(),
-                "Disabled".into(),
-            ],
-            None,
-            None,
-            Some("singularity-daita-experimental"),
-        ),
-        make_flag(
-            "singularity-local-translate-offline",
-            "Offline On-Device Neural Page Translation (LocalTranslateOffline)",
-            "Translates web pages locally with quantized Bergamot/Wasm models with zero external cloud telemetry.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-local-translate-offline"),
-        ),
-        make_flag(
-            "singularity-zero-knowledge-sync",
-            "Zero-Knowledge E2EE Sync Chain (ZeroKnowledgeSync)",
-            "Synchronizes bookmarks, tabs, vault records, and settings across devices using BIP-39 derived XChaCha20-Poly1305 keys.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-zero-knowledge-sync"),
-        ),
-        make_flag(
-            "singularity-native-userscripts",
-            "Native Rust Userscripts Runtime (NativeUserscripts)",
-            "Executes Tampermonkey/Violentmonkey-compatible `GM_*` userscripts natively in isolated Blink worlds.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-native-userscripts"),
-        ),
-        make_flag(
-            "singularity-remote-debugging-pipe-mux",
-            "CDP Remote Debugging Pipe Multiplexer (RemoteDebuggingPipeMux)",
-            "Multiplexes DevTools Protocol clients over a hardened loopback pipe with per-target capability filtering.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-cdp-pipe-mux"),
-        ),
-        make_flag(
-            "singularity-split-view-tiling",
-            "Native Multi-Pane Split View Tiling",
-            "Displays 2 to 4 live Chromium WebContents side-by-side inside a single Singularity tab with synchronized scroll.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-split-view-tiling"),
-        ),
-        make_flag(
-            "singularity-command-chains-macro",
-            "Command Chains & Macro Automation Engine",
-            "Allows chaining multiple browser actions, URL opens, and tiling layouts into a single shortcut or palette item.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-command-chains-macro"),
-        ),
-        make_flag(
-            "singularity-mouse-gestures-wgpu",
-            "Hardware-Accelerated Mouse Gestures Overlay",
-            "Renders low-latency stroke trails and executes directional mouse & rocker gestures natively.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-mouse-gestures-wgpu"),
-        ),
-        make_flag(
-            "singularity-boosts-injector",
-            "Per-Site Boosts CSS/JS & Element Zapper",
-            "Applies persistent per-domain typography, OLED color overrides, and element zap rules on navigation.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-boosts-injector"),
-        ),
-        make_flag(
-            "singularity-forgetful-browsing",
-            "Forgetful Browsing Automatic Storage Purge",
-            "Automatically wipes cookies, LocalStorage, and IndexedDB for tagged origins shortly after closing their last tab.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-forgetful-browsing"),
-        ),
-        make_flag(
-            "singularity-live-captions-offline",
-            "Offline On-Device Live Captions ASR",
-            "Transcribes browser audio streams locally in real time for accessibility without sending audio to cloud APIs.",
-            FlagOrigin::SingularityRust,
-            all_desktop_platforms(),
-            tri_state_options(),
-            None,
-            None,
-            Some("singularity-live-captions-offline"),
-        ),
-    ]
+    let mut out = Vec::with_capacity(DEFAULT_FLAGS_SPECS.len());
+    for spec in DEFAULT_FLAGS_SPECS {
+        out.push(ExperimentFlag {
+            id: spec.0.to_string(),
+            title: spec.1.to_string(),
+            description: spec.2.to_string(),
+            origin: spec.3,
+            platforms: spec.4.iter().map(|&s| s.to_string()).collect(),
+            options: spec.5.iter().map(|&s| s.to_string()).collect(),
+            default_index: 0,
+            current_index: 0,
+            chromium_enable_feature: spec.6.map(str::to_string),
+            chromium_disable_feature: spec.7.map(str::to_string),
+            chromium_switch: spec.8.map(str::to_string),
+        });
+    }
+    out
 }
 
 #[cfg(test)]

@@ -25,7 +25,8 @@ pub use crypto::{
     seal_attachment_chunks, unseal_attachment_chunks, Argon2idConfig, DataEncryptionKey,
     DekSlotKind, DerivedVaultKey, RecoveryKey256, SealedAttachment, SendPayloadType,
     SendProtection, SendX25519Keypair, SingularitySendEnvelope, VaultCryptoError, WrappedDekSlot,
-    ATTACHMENT_CHUNK_SIZE, DEFAULT_PIN_MAX_ATTEMPTS,
+    ATTACHMENT_CHUNK_SIZE, DEFAULT_PIN_MAX_ATTEMPTS, MIN_PIN_ARGON2_ITERATIONS,
+    MIN_PIN_ARGON2_MEMORY_KIB, MIN_PIN_LENGTH_BYTES,
 };
 pub use cxf::{
     deserialize_cxf_json, export_vault_to_cxf, import_cxf_to_vault_parts, serialize_cxf_json,
@@ -54,9 +55,9 @@ pub use importers::{
 };
 pub use matcher::{
     assess_phishing_risk, decode_punycode_label, extract_etld_plus_one, fuzzy_search_items,
-    levenshtein_distance, match_items_for_uri, matches_uri_rule, parse_uri_components,
-    FuzzySearchHit, ParsedUri, PhishingAssessment, PhishingRiskKind, UriMatchResult, UriMatchRule,
-    VaultUriEntry,
+    is_public_suffix, levenshtein_distance, match_items_for_uri, matches_uri_rule,
+    parse_uri_components, FuzzySearchHit, ParsedUri, PhishingAssessment, PhishingRiskKind,
+    UriMatchResult, UriMatchRule, VaultUriEntry,
 };
 pub use passkey::{
     build_authenticator_data, encode_cbor_attestation_object, encode_cose_ed25519_public_key,
@@ -97,7 +98,16 @@ pub struct SingularityVault {
 fn generate_random_hex_id(prefix: &str) -> String {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
-    format!("{}-{}", prefix, hex::encode(bytes))
+    let mut hex_buf = [0u8; 16];
+    let _ = hex::encode_to_slice(bytes, &mut hex_buf);
+    let mut out = String::with_capacity(prefix.len() + 1 + 16);
+    out.push_str(prefix);
+    out.push('-');
+    // SAFETY/infallible: hex::encode_to_slice only writes ASCII hex digits
+    if let Ok(hex_str) = std::str::from_utf8(&hex_buf) {
+        out.push_str(hex_str);
+    }
+    out
 }
 
 impl Default for SingularityVault {
@@ -191,22 +201,21 @@ impl SingularityVault {
 
         let v2_item = VaultItem::from_v1_credential(&entry, v2.updated_at_unix);
         if let Some(existing) = v2.items.iter_mut().find(|it| it.id == entry.id) {
-            // Preserve password history on overwrite
-            if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref new_l)) =
-                (&mut existing.kind, &v2_item.kind)
+            // Preserve password history on overwrite without cloning secret payloads
+            let mut incoming = v2_item;
+            if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
+                (&mut existing.kind, &mut incoming.kind)
             {
-                let mut updated = new_l.clone();
-                updated.password_history = ex_l.password_history.clone();
-                let old_pw = ex_l.password.clone();
-                let new_pw = new_l.password.clone();
-                updated.password = old_pw;
-                updated.update_password(new_pw, v2.updated_at_unix);
-                existing.kind = VaultItemKind::Login(updated);
-                existing.name = v2_item.name;
+                let new_pw = std::mem::take(&mut new_l.password);
+                new_l.password_history = std::mem::take(&mut ex_l.password_history);
+                new_l.password = std::mem::take(&mut ex_l.password);
+                new_l.update_password(new_pw, v2.updated_at_unix);
+                existing.kind = incoming.kind;
+                existing.name = incoming.name;
                 existing.trashed_at = None;
                 existing.revision = existing.revision.saturating_add(1);
             } else {
-                *existing = v2_item;
+                *existing = incoming;
             }
         } else {
             v2.items.push(v2_item);
@@ -328,10 +337,12 @@ impl SingularityVault {
         self.setup_master_password_slot(new_master_password, now_unix)
     }
 
-    /// Adds or replaces the PIN unlock slot (default 5 max attempts with auto-destruction on exhaustion).
-    pub fn setup_pin_slot(
+    /// Adds or replaces the PIN unlock slot bound to a 32-byte OS keychain/hardware `device_pepper`
+    /// with hardened Argon2id parameters (>= 64 MiB, >= 3 iterations) and automatic destruction on exhaustion.
+    pub fn setup_pin_slot_with_pepper(
         &mut self,
         pin: &[u8],
+        device_pepper: &[u8; 32],
         max_attempts: u8,
         now_unix: u64,
     ) -> Result<(), VaultCryptoError> {
@@ -339,11 +350,17 @@ impl SingularityVault {
             .active_dek
             .as_ref()
             .ok_or(VaultCryptoError::EncryptionFailed)?;
-        let slot = WrappedDekSlot::wrap_pin_code(
+        let hardened_kdf = Argon2idConfig {
+            memory_kib: self.kdf_config.memory_kib.max(MIN_PIN_ARGON2_MEMORY_KIB),
+            iterations: self.kdf_config.iterations.max(MIN_PIN_ARGON2_ITERATIONS),
+            parallelism: self.kdf_config.parallelism,
+        };
+        let slot = WrappedDekSlot::wrap_pin_code_with_pepper(
             "pin-primary",
             dek,
             pin,
-            self.kdf_config,
+            device_pepper,
+            hardened_kdf,
             max_attempts,
             now_unix,
         )?;
@@ -351,6 +368,23 @@ impl SingularityVault {
             .retain(|s| !matches!(s.kind, DekSlotKind::PinCode { .. }));
         self.dek_slots.push(slot);
         Ok(())
+    }
+
+    /// Deprecated unpeppered PIN slot setup — fails closed to prevent offline brute-force.
+    /// Use [`Self::setup_pin_slot_with_pepper`] with a 32-byte OS keychain `device_pepper`.
+    #[deprecated(
+        note = "Unpeppered PIN slots are vulnerable to offline brute-force; use setup_pin_slot_with_pepper"
+    )]
+    pub fn setup_pin_slot(
+        &mut self,
+        _pin: &[u8],
+        _max_attempts: u8,
+        _now_unix: u64,
+    ) -> Result<(), VaultCryptoError> {
+        Err(VaultCryptoError::InvalidKey(
+            "PIN slot requires a 32-byte OS keychain device_pepper; use setup_pin_slot_with_pepper"
+                .into(),
+        ))
     }
 
     /// Adds or replaces an OS Biometric Keychain unlock slot.
@@ -422,17 +456,30 @@ impl SingularityVault {
         )
     }
 
-    /// Ensures a `MasterPassword` slot is bound (if none exists yet) and exports a serialized V2 envelope JSON.
+    /// Verifies `master_password` against an existing active `MasterPassword` slot (or creates one
+    /// if none exists yet) and exports a serialized V2 envelope JSON.
     pub fn export_encrypted_vault_v2(
         &mut self,
         master_password: &[u8],
         now_unix: u64,
     ) -> Result<String, VaultCryptoError> {
-        if !self
+        if self.active_dek.is_none() {
+            return Err(VaultCryptoError::EncryptionFailed);
+        }
+        if let Some(existing_slot) = self
             .dek_slots
             .iter()
-            .any(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
+            .find(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
         {
+            let active_dek = self
+                .active_dek
+                .as_ref()
+                .ok_or(VaultCryptoError::EncryptionFailed)?;
+            let unwrapped = existing_slot.unwrap_master_password(master_password)?;
+            if !constant_time_eq(unwrapped.as_bytes(), active_dek.as_bytes()) {
+                return Err(VaultCryptoError::DecryptionFailed);
+            }
+        } else {
             self.setup_master_password_slot(master_password, now_unix)?;
         }
         self.seal_v2_envelope(now_unix)?.to_json_pretty()
@@ -463,13 +510,34 @@ impl SingularityVault {
         Ok(self.install_unlocked_v2(env, payload, dek))
     }
 
-    pub fn unlock_v2_envelope_with_pin(
+    pub fn unlock_v2_envelope_with_pin_with_pepper(
         &mut self,
         env: &mut EncryptedSingularityVaultEnvelopeV2,
         pin: &[u8],
+        device_pepper: &[u8; 32],
     ) -> Result<usize, VaultCryptoError> {
-        let (payload, dek) = env.unseal_with_pin(pin)?;
+        let slot_idx = env
+            .slots
+            .iter()
+            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
+        let dek = env.slots[slot_idx].unwrap_pin_code_with_pepper(pin, device_pepper)?;
+        let payload = env.unseal_with_dek(&dek)?;
         Ok(self.install_unlocked_v2(env, payload, dek))
+    }
+
+    #[deprecated(
+        note = "Unpeppered PIN unlock is vulnerable to offline brute-force; use unlock_v2_envelope_with_pin_with_pepper"
+    )]
+    pub fn unlock_v2_envelope_with_pin(
+        &mut self,
+        _env: &mut EncryptedSingularityVaultEnvelopeV2,
+        _pin: &[u8],
+    ) -> Result<usize, VaultCryptoError> {
+        Err(VaultCryptoError::InvalidKey(
+            "PIN slot requires a 32-byte OS keychain device_pepper; use unlock_v2_envelope_with_pin_with_pepper"
+                .into(),
+        ))
     }
 
     pub fn unlock_v2_envelope_with_biometric(
@@ -534,13 +602,13 @@ impl SingularityVault {
         if let Some(existing) = v2.items.iter_mut().find(|i| i.id == item.id) {
             item.revision = existing.revision.saturating_add(1);
             item.updated_at_unix = now_unix;
-            if let (VaultItemKind::Login(ref ex_l), VaultItemKind::Login(ref mut new_l)) =
-                (&existing.kind, &mut item.kind)
+            if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
+                (&mut existing.kind, &mut item.kind)
             {
                 if ex_l.password != new_l.password && !ex_l.password.is_empty() {
-                    let new_pw = new_l.password.clone();
-                    new_l.password_history = ex_l.password_history.clone();
-                    new_l.password = ex_l.password.clone();
+                    let new_pw = std::mem::take(&mut new_l.password);
+                    new_l.password_history = std::mem::take(&mut ex_l.password_history);
+                    new_l.password = std::mem::take(&mut ex_l.password);
                     new_l.update_password(new_pw, now_unix);
                     item.password_updated_at_unix = Some(now_unix);
                 }
@@ -684,23 +752,22 @@ impl SingularityVault {
 
     pub fn assess_uri_phishing(&self, candidate_uri: &str) -> Result<PhishingAssessment, String> {
         let v2 = self.v2_payload()?;
-        let mut known_domains = Vec::new();
-        for item in &v2.items {
-            if item.is_trashed() {
-                continue;
-            }
+        let login_uris = v2.items.iter().filter(|item| !item.is_trashed()).flat_map(|item| {
             if let VaultItemKind::Login(ref l) = item.kind {
-                for u in &l.uris {
-                    known_domains.push(u.uri.clone());
-                }
+                l.uris.as_slice()
+            } else {
+                &[]
             }
-        }
-        for pk in &v2.passkeys {
-            if !pk.is_trashed() {
-                known_domains.push(format!("https://{}", pk.rp_id));
-            }
-        }
-        Ok(assess_phishing_risk(candidate_uri, &known_domains))
+        }).map(|u| u.uri.as_str());
+        let passkey_rps = v2
+            .passkeys
+            .iter()
+            .filter(|pk| !pk.is_trashed())
+            .map(|pk| pk.rp_id.as_str());
+        Ok(matcher::assess_phishing_risk_refs(
+            candidate_uri,
+            login_uris.chain(passkey_rps),
+        ))
     }
 
     pub fn search_items(
@@ -1159,11 +1226,14 @@ mod tests {
         let now = 1_750_000_000u64;
         let mut vault = SingularityVault::new(fast_kdf());
 
-        // Setup all 4 DEK slots: MasterPassword, PIN (5 attempts), BiometricOs, RecoveryKey256
+        // Setup all 4 DEK slots: MasterPassword, PIN (5 attempts + device pepper), BiometricOs, RecoveryKey256
         vault
             .setup_master_password_slot(b"InitialMaster!2026", now)
             .unwrap();
-        vault.setup_pin_slot(b"8426", 5, now).unwrap();
+        let pin_device_pepper = [0xC3u8; 32];
+        vault
+            .setup_pin_slot_with_pepper(b"842691", &pin_device_pepper, 5, now)
+            .unwrap();
         let os_bio = [0x99u8; 32];
         vault
             .setup_biometric_slot("windows-hello", &os_bio, now)
@@ -1319,23 +1389,32 @@ mod tests {
             3
         );
 
-        // 4) Unlock via PIN slot, then verify 5 wrong attempts auto-destroy the PIN slot
+        // 4) Unlock via PIN slot (with device pepper), then verify 5 wrong attempts auto-destroy the PIN slot
         vault.lock();
-        assert_eq!(vault.unlock_v2_envelope_with_pin(&mut env, b"8426").unwrap(), 3);
+        assert_eq!(
+            vault
+                .unlock_v2_envelope_with_pin_with_pepper(&mut env, b"842691", &pin_device_pepper)
+                .unwrap(),
+            3
+        );
         vault.lock();
         for _ in 0..4 {
             assert!(matches!(
-                vault.unlock_v2_envelope_with_pin(&mut env, b"0000"),
+                vault.unlock_v2_envelope_with_pin_with_pepper(
+                    &mut env,
+                    b"000000",
+                    &pin_device_pepper
+                ),
                 Err(VaultCryptoError::DecryptionFailed)
             ));
         }
         assert!(matches!(
-            vault.unlock_v2_envelope_with_pin(&mut env, b"0000"),
+            vault.unlock_v2_envelope_with_pin_with_pepper(&mut env, b"000000", &pin_device_pepper),
             Err(VaultCryptoError::PinSlotDestroyed)
         ));
         // Real PIN no longer works, but Recovery Key STILL unlocks!
         assert!(matches!(
-            vault.unlock_v2_envelope_with_pin(&mut env, b"8426"),
+            vault.unlock_v2_envelope_with_pin_with_pepper(&mut env, b"842691", &pin_device_pepper),
             Err(VaultCryptoError::PinSlotDestroyed)
         ));
         assert_eq!(
@@ -1367,5 +1446,29 @@ mod tests {
             .import_cxf(&cxf_doc, ConflictResolution::Overwrite, now + 200)
             .unwrap();
         assert_eq!(imp_res.added, 1);
+    }
+
+    #[test]
+    fn test_export_encrypted_vault_v2_verifies_existing_master_password() {
+        let now = 1_750_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+        vault
+            .setup_master_password_slot(b"CorrectMaster!2026", now)
+            .unwrap();
+
+        // Wrong password MUST be rejected instead of silently exporting under the old slot
+        assert!(matches!(
+            vault.export_encrypted_vault_v2(b"WrongMaster!2026", now + 1),
+            Err(VaultCryptoError::DecryptionFailed)
+        ));
+
+        // Matching password succeeds and produces a decryptable V2 envelope
+        let exported = vault
+            .export_encrypted_vault_v2(b"CorrectMaster!2026", now + 2)
+            .expect("export with matching master password");
+        let mut restored = SingularityVault::new_locked(fast_kdf());
+        assert!(restored
+            .import_and_unlock_vault(&exported, b"CorrectMaster!2026")
+            .is_ok());
     }
 }

@@ -270,13 +270,21 @@ impl ParsedOriginUrl {
         })
     }
 
-    fn origin_string(&self) -> String {
+    fn write_origin(&self, out: &mut String) {
         let default_port = if self.scheme == "https" { 443 } else { 80 };
-        if self.port == default_port {
-            format!("{}://{}", self.scheme, self.host)
-        } else {
-            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        out.push_str(&self.scheme);
+        out.push_str("://");
+        out.push_str(&self.host);
+        if self.port != default_port {
+            use std::fmt::Write as _;
+            let _ = write!(out, ":{}", self.port);
         }
+    }
+
+    fn origin_string(&self) -> String {
+        let mut out = String::with_capacity(self.scheme.len() + 3 + self.host.len() + 6);
+        self.write_origin(&mut out);
+        out
     }
 
     fn same_origin(&self, other: &Self) -> bool {
@@ -284,10 +292,16 @@ impl ParsedOriginUrl {
     }
 
     fn to_canonical_url(&self) -> String {
-        match &self.query {
-            Some(q) => format!("{}{}?{}", self.origin_string(), self.path, q),
-            None => format!("{}{}", self.origin_string(), self.path),
+        let q_len = self.query.as_ref().map_or(0, |q| q.len() + 1);
+        let mut out =
+            String::with_capacity(self.scheme.len() + 3 + self.host.len() + 6 + self.path.len() + q_len);
+        self.write_origin(&mut out);
+        out.push_str(&self.path);
+        if let Some(ref q) = self.query {
+            out.push('?');
+            out.push_str(q);
         }
+        out
     }
 
     fn parent_dir_url(&self) -> String {
@@ -295,7 +309,11 @@ impl ParsedOriginUrl {
             Some(idx) => &self.path[..=idx],
             None => "/",
         };
-        format!("{}{}", self.origin_string(), dir)
+        let mut out =
+            String::with_capacity(self.scheme.len() + 3 + self.host.len() + 6 + dir.len());
+        self.write_origin(&mut out);
+        out.push_str(dir);
+        out
     }
 
     fn is_secure_context(&self) -> bool {
@@ -306,7 +324,10 @@ impl ParsedOriginUrl {
     }
 }
 
-fn decode_pct_dots(input: &str) -> String {
+fn decode_pct_dots(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('%') {
+        return std::borrow::Cow::Borrowed(input);
+    }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -324,16 +345,20 @@ fn decode_pct_dots(input: &str) -> String {
             i += ch.len_utf8();
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn normalize_dot_segments(raw_path: &str) -> String {
-    let slash_norm = raw_path.replace('\\', "/");
+    let slash_norm: std::borrow::Cow<'_, str> = if raw_path.contains('\\') {
+        std::borrow::Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw_path)
+    };
     let trailing_slash = slash_norm.ends_with('/') && slash_norm.len() > 1;
-    let mut segs: Vec<String> = Vec::new();
+    let mut segs: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
     for raw_seg in slash_norm.split('/') {
         let seg = decode_pct_dots(raw_seg);
-        match seg.as_str() {
+        match seg.as_ref() {
             "" | "." => {}
             ".." => {
                 segs.pop();
@@ -342,12 +367,17 @@ fn normalize_dot_segments(raw_path: &str) -> String {
         }
     }
     if segs.is_empty() {
-        "/".into()
-    } else if trailing_slash {
-        format!("/{}/", segs.join("/"))
-    } else {
-        format!("/{}", segs.join("/"))
+        return "/".into();
     }
+    let mut out = String::with_capacity(slash_norm.len() + 2);
+    for seg in &segs {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
 }
 
 fn has_valid_rfc3986_scheme_prefix(s: &str) -> bool {
@@ -421,7 +451,7 @@ pub fn is_url_within_scope(url: &str, scope: &str) -> bool {
             || u.path == s.path.trim_end_matches('/')
     } else {
         u.path == s.path
-            || u.path.starts_with(&format!("{}/", s.path))
+            || (u.path.starts_with(&s.path) && u.path.as_bytes().get(s.path.len()) == Some(&b'/'))
     }
 }
 

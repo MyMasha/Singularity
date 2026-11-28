@@ -6,14 +6,14 @@ use crate::killswitch::{parse_any_ip_representation, AtomicSocketKillSwitch};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fmt;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -22,6 +22,10 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const WORKER_STACK_SIZE: usize = 256 * 1024;
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IDLE_WORKERS: usize = 32;
+const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 fn default_true() -> bool {
     true
@@ -157,12 +161,47 @@ impl ProxyProfileConfig {
             .any(|rule| host_matches_pattern(host, rule))
     }
 
-    /// Serializes this proxy configuration into Chromium/CEF `proxy` preference JSON
-    /// (`CefRequestContext::SetPreference("proxy", ...)`). Never embeds password material or vault refs.
-    pub fn to_cef_proxy_pref_json(&self) -> String {
+    /// Strictly validates `host`, `port`, `bypass_list` entries, and PAC URL scheme so
+    /// CEF/Chromium proxy preferences and upstream proxy dials cannot be injected or downgraded.
+    pub fn validate(&self) -> Result<(), String> {
+        for entry in &self.bypass_list {
+            if !is_valid_bypass_entry(entry) {
+                return Err(format!("Invalid proxy bypass_list entry '{}'", entry));
+            }
+        }
         match &self.mode {
-            ProxyMode::Direct => r#"{"mode":"direct"}"#.to_string(),
-            ProxyMode::System => r#"{"mode":"system"}"#.to_string(),
+            ProxyMode::Direct | ProxyMode::System => Ok(()),
+            ProxyMode::PacScript { url, .. } => {
+                if url.chars().any(|c| c.is_control()) {
+                    return Err("PAC URL contains control characters".into());
+                }
+                let trimmed = url.trim();
+                if !trimmed.is_empty() && !is_valid_pac_url(trimmed) {
+                    return Err(format!(
+                        "PAC URL '{}' must use https:// with a valid host and no userinfo/whitespace",
+                        trimmed
+                    ));
+                }
+                Ok(())
+            }
+            ProxyMode::Manual { host, port, .. } => {
+                if !is_valid_proxy_host(host) {
+                    return Err(format!("Invalid manual proxy host '{}'", host));
+                }
+                if *port == 0 {
+                    return Err("Manual proxy port must be non-zero".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Fallible CEF `proxy` preference JSON exporter enforcing strict host, bypass_list, and PAC URL validation.
+    pub fn try_to_cef_proxy_pref_json(&self) -> Result<String, String> {
+        self.validate()?;
+        match &self.mode {
+            ProxyMode::Direct => Ok(r#"{"mode":"direct"}"#.to_string()),
+            ProxyMode::System => Ok(r#"{"mode":"system"}"#.to_string()),
             ProxyMode::PacScript { url, cached_script } => {
                 let effective_url = if !url.trim().is_empty() {
                     url.trim().to_string()
@@ -175,11 +214,11 @@ impl ProxyProfileConfig {
                     String::new()
                 };
                 let mandatory = !effective_url.is_empty();
-                format!(
+                Ok(format!(
                     r#"{{"mode":"pac_script","pac_url":"{}","pac_mandatory":{}}}"#,
                     escape_json_str(&effective_url),
                     mandatory
-                )
+                ))
             }
             ProxyMode::Manual {
                 scheme,
@@ -192,16 +231,102 @@ impl ProxyProfileConfig {
                 let server = format!("{}://{}:{}", scheme.cef_server_scheme(), formatted_host, port);
                 let bypass = self.bypass_list.join(";");
                 let effective_remote_dns = *remote_dns || *scheme == ProxyScheme::Socks5h;
-                format!(
+                Ok(format!(
                     r#"{{"mode":"fixed_servers","server":"{}","bypass_list":"{}","scheme":"{}","remote_dns":{}}}"#,
                     escape_json_str(&server),
                     escape_json_str(&bypass),
                     scheme.as_scheme_str(),
                     effective_remote_dns
-                )
+                ))
             }
         }
     }
+
+    /// Serializes this proxy configuration into Chromium/CEF `proxy` preference JSON
+    /// (`CefRequestContext::SetPreference("proxy", ...)`). Never embeds password material or vault refs.
+    /// Fails closed (mandatory empty PAC script) if validation fails so malformed rules cannot be injected.
+    pub fn to_cef_proxy_pref_json(&self) -> String {
+        match self.try_to_cef_proxy_pref_json() {
+            Ok(json) => json,
+            Err(_) => {
+                r#"{"mode":"pac_script","pac_url":"","pac_mandatory":true,"error":"invalid_proxy_config"}"#
+                    .to_string()
+            }
+        }
+    }
+}
+
+fn is_valid_proxy_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ';' | ',' | '=' | '@' | '/' | '\\' | '?' | '#' | '"' | '\'')
+    }) {
+        return false;
+    }
+    if host.contains(':') || host.contains('[') || host.contains(']') {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    true
+}
+
+fn is_valid_bypass_entry(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > 255 {
+        return false;
+    }
+    if entry.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ';' | ',' | '=' | '@' | '\\' | '?' | '#' | '"' | '\'')
+    }) {
+        return false;
+    }
+    if entry.contains('/') {
+        let Some((net_str, prefix_str)) = entry.split_once('/') else {
+            return false;
+        };
+        if prefix_str.contains('/') {
+            return false;
+        }
+        let Ok(prefix_len) = prefix_str.parse::<u32>() else {
+            return false;
+        };
+        return match net_str.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => prefix_len <= 32,
+            Ok(IpAddr::V6(_)) => prefix_len <= 128,
+            Err(_) => false,
+        };
+    }
+    true
+}
+
+fn is_valid_pac_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = split_host_and_port(authority);
+    if port == Some(0) {
+        return false;
+    }
+    is_valid_proxy_host(host)
 }
 
 fn default_local_bypass_list() -> Vec<String> {
@@ -287,8 +412,9 @@ impl TorOnionProxyConfig {
 /// Returns `true` if `host` is a `.onion` hidden-service hostname (RFC 7686).
 pub fn is_onion_host(host: &str) -> bool {
     let (clean_host, _) = split_host_and_port(host);
-    let normalized = clean_host.trim_end_matches('.').to_ascii_lowercase();
-    normalized.len() > ".onion".len() && normalized.ends_with(".onion")
+    let trimmed = clean_host.trim_end_matches('.');
+    let bytes = trimmed.as_bytes();
+    bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".onion")
 }
 
 /// Target routing action for split-tunneling rules (domain, container, or tab).
@@ -451,18 +577,20 @@ pub fn resolve_route_for_request(
     default_relay_hostname: Option<&str>,
     tor_onion_config: Option<&TorOnionProxyConfig>,
 ) -> RouteDecision {
-    // 1. Strict `.onion` hidden-service isolation
+    // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default even when None)
     if is_onion_host(host) {
-        if let Some(tor_cfg) = tor_onion_config {
-            if tor_cfg.enabled {
+        match tor_onion_config {
+            Some(tor_cfg) if tor_cfg.enabled => {
                 return RouteDecision::TorOnionSocks5h {
                     socks5h_host: tor_cfg.socks5h_host.clone(),
                     socks5h_port: tor_cfg.socks5h_port,
                     stream_isolation_key: tor_cfg.stream_isolation_key(tab_id, container_id),
                 };
-            } else if tor_cfg.block_onion_when_disabled {
+            }
+            Some(tor_cfg) if !tor_cfg.block_onion_when_disabled => {}
+            _ => {
                 return RouteDecision::Blocked {
-                    reason: "Tor .onion routing is disabled (fail-closed to prevent clearnet DNS leak)".into(),
+                    reason: "Tor .onion routing is disabled or unconfigured (fail-closed to prevent clearnet DNS leak)".into(),
                 };
             }
         }
@@ -471,11 +599,9 @@ pub fn resolve_route_for_request(
     // 2. Domain-level split-tunnel rules (first matching enabled rule wins)
     for rule in domain_rules {
         if rule.matches_host(host) {
-            return target_to_decision(
-                &rule.target,
-                RouteSource::DomainRule,
-                format!("Matched domain rule '{}'", rule.pattern),
-            );
+            return target_to_decision(&rule.target, RouteSource::DomainRule, || {
+                format!("Matched domain rule '{}'", rule.pattern)
+            });
         }
     }
 
@@ -492,11 +618,9 @@ pub fn resolve_route_for_request(
     // 4. Per-container split-tunnel target
     if let Some(cid) = container_id {
         if let Some(target) = container_rules.get(cid) {
-            return target_to_decision(
-                target,
-                RouteSource::ContainerRule,
-                format!("Matched container '{}' rule", cid),
-            );
+            return target_to_decision(target, RouteSource::ContainerRule, || {
+                format!("Matched container '{}' rule", cid)
+            });
         }
     }
 
@@ -516,10 +640,10 @@ pub fn resolve_route_for_request(
 fn target_to_decision(
     target: &SplitTunnelTarget,
     source: RouteSource,
-    reason: String,
+    reason: impl FnOnce() -> String,
 ) -> RouteDecision {
     match target {
-        SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect { reason },
+        SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect { reason: reason() },
         SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
             relay_hostname: relay.clone(),
             source,
@@ -528,7 +652,7 @@ fn target_to_decision(
             profile_name: profile.clone(),
             source,
         },
-        SplitTunnelTarget::Block => RouteDecision::Blocked { reason },
+        SplitTunnelTarget::Block => RouteDecision::Blocked { reason: reason() },
     }
 }
 
@@ -584,11 +708,68 @@ impl fmt::Debug for SessionToken {
     }
 }
 
+struct WorkerPool {
+    queue: VecDeque<(TcpStream, ActiveConnGuard)>,
+    idle_workers: usize,
+}
+
+struct WorkerBuffers {
+    c2u: Box<[u8]>,
+    u2c: Box<[u8]>,
+    http_hdr: Vec<u8>,
+}
+
+impl WorkerBuffers {
+    fn new() -> Self {
+        Self {
+            c2u: vec![0u8; RELAY_BUF_SIZE].into_boxed_slice(),
+            u2c: vec![0u8; RELAY_BUF_SIZE].into_boxed_slice(),
+            http_hdr: Vec::with_capacity(1024),
+        }
+    }
+}
+
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 struct BridgeSharedState {
     kill_switch: Arc<AtomicSocketKillSwitch>,
     policy: RwLock<SplitTunnelPolicy>,
     proxy_profiles: RwLock<HashMap<String, ProxyProfileConfig>>,
     upstream_vpn_socks5: RwLock<Option<SocketAddr>>,
+    worker_pool: Mutex<WorkerPool>,
+    worker_cv: Condvar,
     session_username: String,
     session_token: SessionToken,
     require_auth: bool,
@@ -652,6 +833,11 @@ impl LoopbackProxyBridge {
             policy: RwLock::new(policy),
             proxy_profiles: RwLock::new(proxy_profiles),
             upstream_vpn_socks5: RwLock::new(None),
+            worker_pool: Mutex::new(WorkerPool {
+                queue: VecDeque::new(),
+                idle_workers: 0,
+            }),
+            worker_cv: Condvar::new(),
             session_username: session_username.into(),
             session_token: SessionToken::generate(),
             require_auth,
@@ -701,6 +887,15 @@ impl LoopbackProxyBridge {
     pub fn stop(&mut self) {
         let was_running = self.state.running.swap(false, Ordering::SeqCst);
         let port = self.state.bound_port.swap(0, Ordering::SeqCst);
+        {
+            let mut pool = self
+                .state
+                .worker_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pool.queue.clear();
+        }
+        self.state.worker_cv.notify_all();
         if was_running && port != 0 {
             let wake_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
@@ -743,12 +938,17 @@ impl LoopbackProxyBridge {
         tab_id: Option<u64>,
         container_id: Option<&str>,
     ) -> String {
-        let mut out = self.state.session_username.clone();
+        let cid_opt = container_id.map(str::trim).filter(|s| !s.is_empty());
+        let extra_cap = (if tab_id.is_some() { 24 } else { 0 })
+            + cid_opt.map_or(0, |c| c.len() + 3);
+        let mut out = String::with_capacity(self.state.session_username.len() + extra_cap);
+        out.push_str(&self.state.session_username);
         if let Some(tid) = tab_id {
-            out.push_str(&format!(":t={}", tid));
+            let _ = write!(out, ":t={}", tid);
         }
-        if let Some(cid) = container_id.map(str::trim).filter(|s| !s.is_empty()) {
-            out.push_str(&format!(":c={}", cid));
+        if let Some(cid) = cid_opt {
+            out.push_str(":c=");
+            out.push_str(cid);
         }
         out
     }
@@ -889,15 +1089,35 @@ fn accept_loop(listener: TcpListener, state: Arc<BridgeSharedState>) {
                     continue;
                 }
                 state.total_connections.fetch_add(1, Ordering::Relaxed);
-                let client_state = Arc::clone(&state);
-                let _ = thread::Builder::new()
-                    .name("singularity-proxy-conn".into())
-                    .spawn(move || {
-                        let _guard = ActiveConnGuard {
-                            counter: Arc::clone(&client_state),
-                        };
-                        handle_client_connection(stream, &client_state);
-                    });
+                // Create ActiveConnGuard before dispatch so that if thread creation fails (`Err`)
+                // or the queue is cleared on stop, dropping the guard automatically decrements
+                // `active_connections` and prevents permanent slot leaks.
+                let guard = ActiveConnGuard {
+                    counter: Arc::clone(&state),
+                };
+                let mut direct_job: Option<(TcpStream, ActiveConnGuard)> = None;
+                {
+                    let mut pool = state.worker_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.idle_workers > pool.queue.len() {
+                        pool.queue.push_back((stream, guard));
+                        state.worker_cv.notify_one();
+                    } else {
+                        direct_job = Some((stream, guard));
+                    }
+                }
+                if let Some((first_stream, first_guard)) = direct_job {
+                    let worker_state = Arc::clone(&state);
+                    if thread::Builder::new()
+                        .name("singularity-proxy-worker".into())
+                        .stack_size(WORKER_STACK_SIZE)
+                        .spawn(move || {
+                            proxy_worker_loop(first_stream, first_guard, worker_state);
+                        })
+                        .is_err()
+                    {
+                        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             Err(_) => {
                 if !state.running.load(Ordering::SeqCst) {
@@ -909,7 +1129,71 @@ fn accept_loop(listener: TcpListener, state: Arc<BridgeSharedState>) {
     }
 }
 
-fn handle_client_connection(mut stream: TcpStream, state: &Arc<BridgeSharedState>) {
+fn proxy_worker_loop(
+    first_stream: TcpStream,
+    first_guard: ActiveConnGuard,
+    state: Arc<BridgeSharedState>,
+) {
+    let mut bufs = WorkerBuffers::new();
+    {
+        let _guard = first_guard;
+        handle_client_connection(first_stream, &state, &mut bufs);
+    }
+    loop {
+        if !state.running.load(Ordering::Acquire) {
+            break;
+        }
+        let next_job = {
+            let mut pool = state.worker_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = pool.queue.pop_front() {
+                Some(job)
+            } else if pool.idle_workers >= MAX_IDLE_WORKERS {
+                None
+            } else {
+                pool.idle_workers += 1;
+                let mut job = None;
+                let deadline = Instant::now() + WORKER_IDLE_TIMEOUT;
+                while state.running.load(Ordering::Acquire) {
+                    if let Some(item) = pool.queue.pop_front() {
+                        job = Some(item);
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (g, wait_res) = state
+                        .worker_cv
+                        .wait_timeout(pool, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    pool = g;
+                    if let Some(item) = pool.queue.pop_front() {
+                        job = Some(item);
+                        break;
+                    }
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+                pool.idle_workers = pool.idle_workers.saturating_sub(1);
+                job
+            }
+        };
+        match next_job {
+            Some((stream, guard)) => {
+                let _guard = guard;
+                handle_client_connection(stream, &state, &mut bufs);
+            }
+            None => break,
+        }
+    }
+}
+
+fn handle_client_connection(
+    mut stream: TcpStream,
+    state: &Arc<BridgeSharedState>,
+    bufs: &mut WorkerBuffers,
+) {
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -921,10 +1205,10 @@ fn handle_client_connection(mut stream: TcpStream, state: &Arc<BridgeSharedState
 
     match first[0] {
         0x05 => {
-            let _ = handle_socks5(&mut stream, state);
+            let _ = handle_socks5(&mut stream, state, bufs);
         }
         b'A'..=b'Z' => {
-            let _ = handle_http_connect(&mut stream, first[0], state);
+            let _ = handle_http_connect(&mut stream, first[0], state, bufs);
         }
         _ => {}
     }
@@ -967,7 +1251,11 @@ fn verify_session_credentials(
     Some(ctx)
 }
 
-fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::Result<()> {
+fn handle_socks5(
+    stream: &mut TcpStream,
+    state: &Arc<BridgeSharedState>,
+    bufs: &mut WorkerBuffers,
+) -> io::Result<()> {
     // RFC 1928 method greeting (VER=0x05 already consumed)
     let mut nmethods_buf = [0u8; 1];
     stream.read_exact(&mut nmethods_buf)?;
@@ -976,8 +1264,9 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
         stream.write_all(&[0x05, 0xFF])?;
         return Ok(());
     }
-    let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods)?;
+    let mut methods_buf = [0u8; 255];
+    let methods = &mut methods_buf[..nmethods];
+    stream.read_exact(methods)?;
 
     let mut ctx = RequestRoutingContext::default();
 
@@ -1023,11 +1312,12 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
         return Ok(());
     }
 
-    let dest_host = match req_hdr[3] {
+    let mut dest_host_buf = StackBuf::<255>::new();
+    match req_hdr[3] {
         0x01 => {
             let mut ip4 = [0u8; 4];
             stream.read_exact(&mut ip4)?;
-            Ipv4Addr::from(ip4).to_string()
+            let _ = write!(dest_host_buf, "{}", Ipv4Addr::from(ip4));
         }
         0x03 => {
             let mut len_buf = [0u8; 1];
@@ -1037,10 +1327,11 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
                 send_socks5_reply(stream, 0x01, None)?;
                 return Ok(());
             }
-            let mut domain_bytes = vec![0u8; len];
-            stream.read_exact(&mut domain_bytes)?;
-            match String::from_utf8(domain_bytes) {
-                Ok(d) if is_valid_dest_host(&d) => d,
+            stream.read_exact(&mut dest_host_buf.buf[..len])?;
+            match std::str::from_utf8(&dest_host_buf.buf[..len]) {
+                Ok(d) if is_valid_dest_host(d) => {
+                    dest_host_buf.len = len;
+                }
                 _ => {
                     send_socks5_reply(stream, 0x01, None)?;
                     return Ok(());
@@ -1050,13 +1341,14 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
         0x04 => {
             let mut ip6 = [0u8; 16];
             stream.read_exact(&mut ip6)?;
-            Ipv6Addr::from(ip6).to_string()
+            let _ = write!(dest_host_buf, "{}", Ipv6Addr::from(ip6));
         }
         _ => {
             send_socks5_reply(stream, 0x08, None)?;
             return Ok(());
         }
-    };
+    }
+    let dest_host = dest_host_buf.as_str();
 
     let mut port_buf = [0u8; 2];
     stream.read_exact(&mut port_buf)?;
@@ -1071,7 +1363,7 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
         state,
         ctx.tab_id,
         ctx.container_id.as_deref(),
-        &dest_host,
+        dest_host,
     ) {
         Ok(d) => d,
         Err(_) => {
@@ -1081,7 +1373,7 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
         }
     };
 
-    let upstream = match dial_upstream(state, &decision, &dest_host, dest_port) {
+    let upstream = match dial_upstream(state, &decision, dest_host, dest_port) {
         Ok(u) => u,
         Err(e) => {
             let rep = match e.kind() {
@@ -1097,7 +1389,7 @@ fn handle_socks5(stream: &mut TcpStream, state: &Arc<BridgeSharedState>) -> io::
 
     let bound_addr = upstream.local_addr().ok();
     send_socks5_reply(stream, 0x00, bound_addr)?;
-    relay_bidirectional(stream, upstream, state)
+    relay_bidirectional(stream, upstream, state, bufs)
 }
 
 fn perform_rfc1929_server_auth(
@@ -1113,24 +1405,24 @@ fn perform_rfc1929_server_auth(
     }
 
     let ulen = ver_ulen[1] as usize;
-    let mut uname_bytes = vec![0u8; ulen];
-    stream.read_exact(&mut uname_bytes)?;
+    let mut uname_buf = [0u8; 255];
+    stream.read_exact(&mut uname_buf[..ulen])?;
 
     let mut plen_buf = [0u8; 1];
     stream.read_exact(&mut plen_buf)?;
     let plen = plen_buf[0] as usize;
-    let mut pass_bytes = vec![0u8; plen];
-    stream.read_exact(&mut pass_bytes)?;
+    let mut pass_buf = [0u8; 255];
+    stream.read_exact(&mut pass_buf[..plen])?;
 
-    let verified = std::str::from_utf8(&uname_bytes).ok().and_then(|uname| {
+    let verified = std::str::from_utf8(&uname_buf[..ulen]).ok().and_then(|uname| {
         verify_session_credentials(
             uname,
-            &pass_bytes,
+            &pass_buf[..plen],
             &state.session_username,
             state.session_token.as_bytes(),
         )
     });
-    pass_bytes.zeroize();
+    pass_buf[..plen].zeroize();
 
     match verified {
         Some(ctx) => {
@@ -1152,170 +1444,267 @@ fn send_socks5_reply(
     reply_code: u8,
     bind_addr: Option<SocketAddr>,
 ) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(22);
-    buf.extend_from_slice(&[0x05, reply_code, 0x00]);
-    match bind_addr {
+    let mut buf = [0u8; 22];
+    buf[0] = 0x05;
+    buf[1] = reply_code;
+    buf[2] = 0x00;
+    let len = match bind_addr {
         Some(SocketAddr::V4(v4)) => {
-            buf.push(0x01);
-            buf.extend_from_slice(&v4.ip().octets());
-            buf.extend_from_slice(&v4.port().to_be_bytes());
+            buf[3] = 0x01;
+            buf[4..8].copy_from_slice(&v4.ip().octets());
+            buf[8..10].copy_from_slice(&v4.port().to_be_bytes());
+            10
         }
         Some(SocketAddr::V6(v6)) => {
-            buf.push(0x04);
-            buf.extend_from_slice(&v6.ip().octets());
-            buf.extend_from_slice(&v6.port().to_be_bytes());
+            buf[3] = 0x04;
+            buf[4..20].copy_from_slice(&v6.ip().octets());
+            buf[20..22].copy_from_slice(&v6.port().to_be_bytes());
+            22
         }
         None => {
-            buf.push(0x01);
-            buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            buf[3] = 0x01;
+            10
+        }
+    };
+    stream.write_all(&buf[..len])?;
+    stream.flush()
+}
+
+/// Reads an HTTP header block terminated by `\r\n\r\n` into `raw` using buffered `peek` +
+/// `read_exact` under a strict global `deadline` (preventing Slowloris attacks and preserving any
+/// pipelined payload bytes immediately following the header terminator).
+fn read_http_headers_with_deadline_into(
+    stream: &mut TcpStream,
+    initial_byte: Option<u8>,
+    max_bytes: usize,
+    deadline: Instant,
+    raw: &mut Vec<u8>,
+) -> io::Result<()> {
+    raw.clear();
+    if let Some(b) = initial_byte {
+        raw.push(b);
+    }
+    // First 3 bytes hold the overlap tail from `raw` so `\r\n\r\n` detection is 100% zero-alloc.
+    let mut peek_buf = [0u8; 3 + 1024];
+    loop {
+        if raw.ends_with(b"\r\n\r\n") {
+            let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+            return Ok(());
+        }
+        if raw.len() >= max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP header exceeds maximum size",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP header handshake exceeded global deadline",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+
+        let prev_len = raw.len();
+        let tail_start = prev_len.saturating_sub(3);
+        let prev_tail_len = prev_len - tail_start;
+        peek_buf[..prev_tail_len].copy_from_slice(&raw[tail_start..]);
+
+        let max_to_read = (max_bytes - prev_len).min(1024);
+        let n = match stream.peek(&mut peek_buf[prev_tail_len..prev_tail_len + max_to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF while reading HTTP headers",
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+
+        let window = &peek_buf[..prev_tail_len + n];
+        let found_end = window.windows(4).position(|w| w == b"\r\n\r\n");
+        let consume = match found_end {
+            Some(pos) => (pos + 4).saturating_sub(prev_tail_len),
+            None => n,
+        };
+
+        if consume > 0 {
+            raw.resize(prev_len + consume, 0);
+            stream.read_exact(&mut raw[prev_len..])?;
+        }
+        if found_end.is_some() {
+            let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+            return Ok(());
         }
     }
-    stream.write_all(&buf)?;
-    stream.flush()
+}
+
+fn read_http_headers_with_deadline(
+    stream: &mut TcpStream,
+    initial_byte: Option<u8>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(512);
+    read_http_headers_with_deadline_into(stream, initial_byte, max_bytes, deadline, &mut raw)?;
+    Ok(raw)
 }
 
 fn handle_http_connect(
     stream: &mut TcpStream,
     first_byte: u8,
     state: &Arc<BridgeSharedState>,
+    bufs: &mut WorkerBuffers,
 ) -> io::Result<()> {
-    let mut raw = Vec::with_capacity(512);
-    raw.push(first_byte);
-    let mut byte = [0u8; 1];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if raw.len() >= MAX_HTTP_HEADER_BYTES {
-            stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    if let Err(e) = read_http_headers_with_deadline_into(
+        stream,
+        Some(first_byte),
+        MAX_HTTP_HEADER_BYTES,
+        deadline,
+        &mut bufs.http_hdr,
+    ) {
+        if e.kind() == io::ErrorKind::InvalidData {
+            stream.write_all(
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+            )?;
             return Ok(());
         }
-        stream.read_exact(&mut byte)?;
-        raw.push(byte[0]);
+        return Err(e);
     }
 
-    let header_text = match std::str::from_utf8(&raw) {
-        Ok(s) => s,
-        Err(_) => {
-            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
-            return Ok(());
-        }
-    };
-
-    let mut lines = header_text.split("\r\n");
-    let request_line = match lines.next() {
-        Some(l) => l,
-        None => {
-            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
-            return Ok(());
-        }
-    };
-
-    let mut req_parts = request_line.split_whitespace();
-    let method = req_parts.next().unwrap_or("");
-    let authority = req_parts.next().unwrap_or("");
-    let version = req_parts.next().unwrap_or("");
-
-    if method != "CONNECT" {
-        stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
-    }
-    if !version.starts_with("HTTP/1.") {
-        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
-    }
-
-    let (dest_host, dest_port) = match parse_connect_authority(authority) {
-        Some((h, p)) => (h.to_string(), p),
-        None => {
-            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
-            return Ok(());
-        }
-    };
-
-    let mut proxy_auth_header: Option<String> = None;
-    let mut header_tab_id: Option<u64> = None;
-    let mut header_container_id: Option<String> = None;
-
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name_l = name.trim().to_ascii_lowercase();
-            let val = value.trim();
-            match name_l.as_str() {
-                "proxy-authorization" => proxy_auth_header = Some(val.to_string()),
-                "x-singularity-tab-id" => header_tab_id = val.parse::<u64>().ok(),
-                "x-singularity-container-id" if !val.is_empty() => {
-                    header_container_id = Some(val.to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut ctx = RequestRoutingContext::default();
-    if state.require_auth {
-        let verified = proxy_auth_header
-            .as_deref()
-            .and_then(|hdr| verify_http_proxy_basic_auth(hdr, state));
-        match verified {
-            Some(c) => ctx = c,
-            None => {
-                state.auth_failures.fetch_add(1, Ordering::Relaxed);
-                stream.write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                      Proxy-Authenticate: Basic realm=\"Singularity Loopback Bridge\"\r\n\
-                      Connection: close\r\n\r\n",
-                )?;
+    let maybe_upstream: Option<TcpStream> = {
+        let header_text = match std::str::from_utf8(&bufs.http_hdr) {
+            Ok(s) => s,
+            Err(_) => {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
                 return Ok(());
             }
-        }
-    }
+        };
 
-    if ctx.tab_id.is_none() {
-        ctx.tab_id = header_tab_id;
-    }
-    if ctx.container_id.is_none() {
-        ctx.container_id = header_container_id;
-    }
+        let mut lines = header_text.split("\r\n");
+        let request_line = match lines.next() {
+            Some(l) => l,
+            None => {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+        };
 
-    // Strictly enforce Split-Tunnel Policy + AtomicSocketKillSwitch
-    let decision = match authorize_and_route(
-        state,
-        ctx.tab_id,
-        ctx.container_id.as_deref(),
-        &dest_host,
-    ) {
-        Ok(d) => d,
-        Err(reason) => {
-            let safe_reason: String = reason
-                .chars()
-                .filter(|&c| c != '\r' && c != '\n')
-                .take(180)
-                .collect();
-            let resp = format!(
-                "HTTP/1.1 403 Forbidden\r\nX-Singularity-Block-Reason: {}\r\nConnection: close\r\n\r\n",
-                safe_reason
-            );
-            stream.write_all(resp.as_bytes())?;
+        let mut req_parts = request_line.split_whitespace();
+        let method = req_parts.next().unwrap_or("");
+        let authority = req_parts.next().unwrap_or("");
+        let version = req_parts.next().unwrap_or("");
+
+        if method != "CONNECT" {
+            stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")?;
             return Ok(());
+        }
+        if !version.starts_with("HTTP/1.") {
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+            return Ok(());
+        }
+
+        let (dest_host, dest_port) = match parse_connect_authority(authority) {
+            Some((h, p)) => (h, p),
+            None => {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+        };
+
+        let mut proxy_auth_header: Option<&str> = None;
+        let mut header_tab_id: Option<u64> = None;
+        let mut header_container_id: Option<&str> = None;
+
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name_t = name.trim();
+                let val = value.trim();
+                if name_t.eq_ignore_ascii_case("proxy-authorization") {
+                    proxy_auth_header = Some(val);
+                } else if name_t.eq_ignore_ascii_case("x-singularity-tab-id") {
+                    header_tab_id = val.parse::<u64>().ok();
+                } else if name_t.eq_ignore_ascii_case("x-singularity-container-id")
+                    && !val.is_empty()
+                {
+                    header_container_id = Some(val);
+                }
+            }
+        }
+
+        let mut ctx = RequestRoutingContext::default();
+        if state.require_auth {
+            let verified = proxy_auth_header
+                .and_then(|hdr| verify_http_proxy_basic_auth(hdr, state));
+            match verified {
+                Some(c) => ctx = c,
+                None => {
+                    state.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    stream.write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                          Proxy-Authenticate: Basic realm=\"Singularity Loopback Bridge\"\r\n\
+                          Connection: close\r\n\r\n",
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+
+        let effective_tab_id = ctx.tab_id.or(header_tab_id);
+        let effective_container_id = ctx.container_id.as_deref().or(header_container_id);
+
+        // Strictly enforce Split-Tunnel Policy + AtomicSocketKillSwitch
+        let decision = match authorize_and_route(
+            state,
+            effective_tab_id,
+            effective_container_id,
+            dest_host,
+        ) {
+            Ok(d) => d,
+            Err(reason) => {
+                let mut resp = StackBuf::<800>::new();
+                let _ = resp.write_str("HTTP/1.1 403 Forbidden\r\nX-Singularity-Block-Reason: ");
+                for c in reason.chars().filter(|&c| c != '\r' && c != '\n').take(180) {
+                    let _ = resp.write_char(c);
+                }
+                let _ = resp.write_str("\r\nConnection: close\r\n\r\n");
+                stream.write_all(resp.as_bytes())?;
+                return Ok(());
+            }
+        };
+
+        match dial_upstream(state, &decision, dest_host, dest_port) {
+            Ok(u) => Some(u),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
+                None
+            }
+            Err(_) => {
+                stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
+                None
+            }
         }
     };
 
-    let upstream = match dial_upstream(state, &decision, &dest_host, dest_port) {
-        Ok(u) => u,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
-            return Ok(());
-        }
-        Err(_) => {
-            stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
-            return Ok(());
-        }
+    if bufs.http_hdr.capacity() > 4096 {
+        bufs.http_hdr = Vec::with_capacity(1024);
+    }
+
+    let Some(upstream) = maybe_upstream else {
+        return Ok(());
     };
 
     stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     stream.flush()?;
-    relay_bidirectional(stream, upstream, state)
+    relay_bidirectional(stream, upstream, state, bufs)
 }
 
 fn verify_http_proxy_basic_auth(
@@ -1328,6 +1717,21 @@ fn verify_http_proxy_basic_auth(
         return None;
     }
     let b64 = parts.next()?.trim();
+    if b64.len() <= 384 {
+        let mut stack_buf = [0u8; 320];
+        let written = BASE64.decode_slice(b64, &mut stack_buf).ok()?;
+        let result = std::str::from_utf8(&stack_buf[..written]).ok().and_then(|cred| {
+            let (user, pass) = cred.split_once(':')?;
+            verify_session_credentials(
+                user,
+                pass.as_bytes(),
+                &state.session_username,
+                state.session_token.as_bytes(),
+            )
+        });
+        stack_buf[..written].zeroize();
+        return result;
+    }
     let mut decoded = BASE64.decode(b64).ok()?;
     let result = std::str::from_utf8(&decoded).ok().and_then(|cred| {
         let (user, pass) = cred.split_once(':')?;
@@ -1403,8 +1807,15 @@ fn dial_upstream(
             }
 
             match profile.mode {
-                ProxyMode::Direct | ProxyMode::System => {
+                ProxyMode::Direct => {
                     dial_direct_checked(&state.kill_switch, dest_host, dest_port)
+                }
+                ProxyMode::System => {
+                    state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "OS System proxy resolution requires Chromium/CEF proxy stack (fail-closed; refusing direct fallback)",
+                    ))
                 }
                 ProxyMode::Manual {
                     scheme,
@@ -1412,28 +1823,37 @@ fn dial_upstream(
                     port,
                     username,
                     ..
-                } => match scheme {
-                    ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
-                        let auth = username.as_deref().map(|u| (u, ""));
-                        dial_via_upstream_socks5h(&host, port, auth, dest_host, dest_port)
+                } => {
+                    if !is_valid_proxy_host(&host) || port == 0 {
+                        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Invalid upstream manual proxy host or port (fail-closed)",
+                        ));
                     }
-                    ProxyScheme::Socks4 => {
-                        dial_via_upstream_socks4a(
-                            &host,
-                            port,
-                            username.as_deref().unwrap_or(""),
-                            dest_host,
-                            dest_port,
-                        )
+                    match scheme {
+                        ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+                            let auth = username.as_deref().map(|u| (u, ""));
+                            dial_via_upstream_socks5h(&host, port, auth, dest_host, dest_port)
+                        }
+                        ProxyScheme::Socks4 => {
+                            dial_via_upstream_socks4a(
+                                &host,
+                                port,
+                                username.as_deref().unwrap_or(""),
+                                dest_host,
+                                dest_port,
+                            )
+                        }
+                        ProxyScheme::Http => {
+                            dial_via_upstream_http_connect(&host, port, dest_host, dest_port)
+                        }
+                        ProxyScheme::Https => Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Upstream HTTPS TLS proxy requires Chromium/CEF BoringSSL stack (export via to_cef_proxy_pref_json)",
+                        )),
                     }
-                    ProxyScheme::Http => {
-                        dial_via_upstream_http_connect(&host, port, dest_host, dest_port)
-                    }
-                    ProxyScheme::Https => Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Upstream HTTPS TLS proxy requires Chromium/CEF BoringSSL stack (export via to_cef_proxy_pref_json)",
-                    )),
-                },
+                }
                 ProxyMode::PacScript { .. } => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "PAC JavaScript evaluation requires Chromium/CEF proxy resolver (export via to_cef_proxy_pref_json)",
@@ -1446,13 +1866,7 @@ fn dial_upstream(
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(socks_addr) = upstream_socks {
-                dial_via_upstream_socks5h(
-                    &socks_addr.ip().to_string(),
-                    socks_addr.port(),
-                    None,
-                    dest_host,
-                    dest_port,
-                )
+                dial_via_upstream_socks5h_addr(socks_addr, None, dest_host, dest_port)
             } else {
                 state.blocked_requests.fetch_add(1, Ordering::Relaxed);
                 Err(io::Error::new(
@@ -1547,14 +1961,30 @@ fn dial_via_upstream_socks5h(
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "Upstream proxy unresolvable"))?;
+    dial_via_upstream_socks5h_addr(addr, credentials, dest_host, dest_port)
+}
+
+fn dial_via_upstream_socks5h_addr(
+    addr: SocketAddr,
+    credentials: Option<(&str, &str)>,
+    dest_host: &str,
+    dest_port: u16,
+) -> io::Result<TcpStream> {
+    if !is_valid_dest_host(dest_host) || dest_port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid destination host or port for upstream SOCKS5h",
+        ));
+    }
     let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    // Greeting
+    // Greeting: when credentials are provided (e.g. Tor IsolateSOCKSAuth), ONLY offer
+    // RFC 1929 Username/Password (0x02) so the upstream cannot downgrade to 0x00 NO AUTH.
     if credentials.is_some() {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+        stream.write_all(&[0x05, 0x01, 0x02])?;
     } else {
         stream.write_all(&[0x05, 0x01, 0x00])?;
     }
@@ -1563,11 +1993,14 @@ fn dial_via_upstream_socks5h(
     let mut method_resp = [0u8; 2];
     stream.read_exact(&mut method_resp)?;
     if method_resp[0] != 0x05 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid upstream SOCKS5 version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid upstream SOCKS5 version",
+        ));
     }
 
     match method_resp[1] {
-        0x00 => {}
+        0x00 if credentials.is_none() => {}
         0x02 => {
             let (user, pass) = credentials.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "Upstream SOCKS5 requires auth")
@@ -1577,13 +2010,17 @@ fn dial_via_upstream_socks5h(
             if u_bytes.len() > 255 || p_bytes.len() > 255 {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "RFC 1929 credential too long"));
             }
-            let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
-            auth_req.push(0x01);
-            auth_req.push(u_bytes.len() as u8);
-            auth_req.extend_from_slice(u_bytes);
-            auth_req.push(p_bytes.len() as u8);
-            auth_req.extend_from_slice(p_bytes);
-            stream.write_all(&auth_req)?;
+            let mut auth_req = [0u8; 3 + 255 + 255];
+            auth_req[0] = 0x01;
+            auth_req[1] = u_bytes.len() as u8;
+            auth_req[2..2 + u_bytes.len()].copy_from_slice(u_bytes);
+            let p_off = 2 + u_bytes.len();
+            auth_req[p_off] = p_bytes.len() as u8;
+            auth_req[p_off + 1..p_off + 1 + p_bytes.len()].copy_from_slice(p_bytes);
+            let auth_len = p_off + 1 + p_bytes.len();
+            let write_res = stream.write_all(&auth_req[..auth_len]);
+            auth_req[..auth_len].zeroize();
+            write_res?;
             stream.flush()?;
 
             let mut auth_resp = [0u8; 2];
@@ -1604,25 +2041,40 @@ fn dial_via_upstream_socks5h(
     }
 
     // CONNECT request using ATYP=0x03 (remote DNS) for hostnames, or IPv4/IPv6 if literal IP
-    let mut req = Vec::with_capacity(7 + dest_host.len());
-    req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    if let Ok(IpAddr::V4(v4)) = dest_host.parse::<IpAddr>() {
-        req.push(0x01);
-        req.extend_from_slice(&v4.octets());
-    } else if let Ok(IpAddr::V6(v6)) = dest_host.parse::<IpAddr>() {
-        req.push(0x04);
-        req.extend_from_slice(&v6.octets());
-    } else {
-        let host_bytes = dest_host.as_bytes();
-        if host_bytes.is_empty() || host_bytes.len() > 255 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid SOCKS5h hostname length"));
+    let mut req = [0u8; 7 + 255];
+    req[0] = 0x05;
+    req[1] = 0x01;
+    req[2] = 0x00;
+    let mut pos = 3usize;
+    match dest_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req[pos] = 0x01;
+            pos += 1;
+            req[pos..pos + 4].copy_from_slice(&v4.octets());
+            pos += 4;
         }
-        req.push(0x03);
-        req.push(host_bytes.len() as u8);
-        req.extend_from_slice(host_bytes);
+        Ok(IpAddr::V6(v6)) => {
+            req[pos] = 0x04;
+            pos += 1;
+            req[pos..pos + 16].copy_from_slice(&v6.octets());
+            pos += 16;
+        }
+        Err(_) => {
+            let host_bytes = dest_host.as_bytes();
+            if host_bytes.is_empty() || host_bytes.len() > 255 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid SOCKS5h hostname length"));
+            }
+            req[pos] = 0x03;
+            pos += 1;
+            req[pos] = host_bytes.len() as u8;
+            pos += 1;
+            req[pos..pos + host_bytes.len()].copy_from_slice(host_bytes);
+            pos += host_bytes.len();
+        }
     }
-    req.extend_from_slice(&dest_port.to_be_bytes());
-    stream.write_all(&req)?;
+    req[pos..pos + 2].copy_from_slice(&dest_port.to_be_bytes());
+    pos += 2;
+    stream.write_all(&req[..pos])?;
     stream.flush()?;
 
     let mut reply_hdr = [0u8; 4];
@@ -1634,7 +2086,7 @@ fn dial_via_upstream_socks5h(
         ));
     }
 
-    // Drain BND.ADDR + BND.PORT
+    // Drain BND.ADDR + BND.PORT without heap allocation
     match reply_hdr[3] {
         0x01 => {
             let mut skip = [0u8; 6];
@@ -1643,8 +2095,8 @@ fn dial_via_upstream_socks5h(
         0x03 => {
             let mut l = [0u8; 1];
             stream.read_exact(&mut l)?;
-            let mut skip = vec![0u8; l[0] as usize + 2];
-            stream.read_exact(&mut skip)?;
+            let mut skip = [0u8; 257];
+            stream.read_exact(&mut skip[..l[0] as usize + 2])?;
         }
         0x04 => {
             let mut skip = [0u8; 18];
@@ -1679,23 +2131,32 @@ fn dial_via_upstream_http_connect(
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    let authority = format!("{}:{}", format_host_for_uri(dest_host), dest_port);
-    let req = format!(
-        "CONNECT {} HTTP/1.1\r\nHost: {}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
-        authority, authority
-    );
+    let trimmed = dest_host.trim();
+    let needs_brackets = trimmed.contains(':') && !trimmed.starts_with('[') && !trimmed.ends_with(']');
+    let mut req = StackBuf::<640>::new();
+    let _ = req.write_str("CONNECT ");
+    if needs_brackets {
+        let _ = write!(req, "[{}]:{}", trimmed, dest_port);
+    } else {
+        let _ = write!(req, "{}:{}", trimmed, dest_port);
+    }
+    let _ = req.write_str(" HTTP/1.1\r\nHost: ");
+    if needs_brackets {
+        let _ = write!(req, "[{}]:{}", trimmed, dest_port);
+    } else {
+        let _ = write!(req, "{}:{}", trimmed, dest_port);
+    }
+    let _ = req.write_str("\r\nProxy-Connection: Keep-Alive\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let mut resp = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while !resp.ends_with(b"\r\n\r\n") {
-        if resp.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Upstream HTTP response too large"));
-        }
-        stream.read_exact(&mut byte)?;
-        resp.push(byte[0]);
-    }
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let resp = read_http_headers_with_deadline(
+        &mut stream,
+        None,
+        MAX_HTTP_HEADER_BYTES,
+        deadline,
+    )?;
     let status_line = std::str::from_utf8(&resp)
         .ok()
         .and_then(|s| s.lines().next())
@@ -1744,23 +2205,52 @@ fn dial_via_upstream_socks4a(
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    let mut req = Vec::with_capacity(16 + user_id.len() + dest_host.len());
-    req.push(0x04); // VN = 4
-    req.push(0x01); // CD = CONNECT
-    req.extend_from_slice(&dest_port.to_be_bytes());
-    if let Ok(v4) = dest_host.parse::<Ipv4Addr>() {
-        req.extend_from_slice(&v4.octets());
-        req.extend_from_slice(user_id.as_bytes());
-        req.push(0x00);
+    let max_len = 10 + user_id.len() + dest_host.len();
+    if max_len <= 512 {
+        let mut req = [0u8; 512];
+        req[0] = 0x04; // VN = 4
+        req[1] = 0x01; // CD = CONNECT
+        req[2..4].copy_from_slice(&dest_port.to_be_bytes());
+        let mut pos = 4usize;
+        if let Ok(v4) = dest_host.parse::<Ipv4Addr>() {
+            req[pos..pos + 4].copy_from_slice(&v4.octets());
+            pos += 4;
+            req[pos..pos + user_id.len()].copy_from_slice(user_id.as_bytes());
+            pos += user_id.len();
+            req[pos] = 0x00;
+            pos += 1;
+        } else {
+            // SOCKS4a sentinel IP 0.0.0.1 -> append NUL-terminated domain name
+            req[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
+            pos += 4;
+            req[pos..pos + user_id.len()].copy_from_slice(user_id.as_bytes());
+            pos += user_id.len();
+            req[pos] = 0x00;
+            pos += 1;
+            req[pos..pos + dest_host.len()].copy_from_slice(dest_host.as_bytes());
+            pos += dest_host.len();
+            req[pos] = 0x00;
+            pos += 1;
+        }
+        stream.write_all(&req[..pos])?;
     } else {
-        // SOCKS4a sentinel IP 0.0.0.1 -> append NUL-terminated domain name
-        req.extend_from_slice(&[0, 0, 0, 1]);
-        req.extend_from_slice(user_id.as_bytes());
-        req.push(0x00);
-        req.extend_from_slice(dest_host.as_bytes());
-        req.push(0x00);
+        let mut req = Vec::with_capacity(max_len);
+        req.push(0x04);
+        req.push(0x01);
+        req.extend_from_slice(&dest_port.to_be_bytes());
+        if let Ok(v4) = dest_host.parse::<Ipv4Addr>() {
+            req.extend_from_slice(&v4.octets());
+            req.extend_from_slice(user_id.as_bytes());
+            req.push(0x00);
+        } else {
+            req.extend_from_slice(&[0, 0, 0, 1]);
+            req.extend_from_slice(user_id.as_bytes());
+            req.push(0x00);
+            req.extend_from_slice(dest_host.as_bytes());
+            req.push(0x00);
+        }
+        stream.write_all(&req)?;
     }
-    stream.write_all(&req)?;
     stream.flush()?;
 
     let mut resp = [0u8; 8];
@@ -1774,10 +2264,422 @@ fn dial_via_upstream_socks4a(
     Ok(stream)
 }
 
+#[cfg(windows)]
+mod sys_poll {
+    use std::io;
+    use std::net::TcpStream;
+    use std::os::windows::io::{AsRawSocket, RawSocket};
+
+    pub const POLL_READ: i16 = 0x0100; // POLLRDNORM
+    pub const POLL_WRITE: i16 = 0x0010; // POLLWRNORM
+    pub const POLL_ERR_HUP: i16 = 0x0001 | 0x0002 | 0x0004; // POLLERR | POLLHUP | POLLNVAL
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct PollFd {
+        pub fd: RawSocket,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    pub const EMPTY_FD: PollFd = PollFd {
+        fd: 0,
+        events: 0,
+        revents: 0,
+    };
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fd_array: *mut PollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    #[inline]
+    pub fn make_fd(stream: &TcpStream, events: i16) -> PollFd {
+        PollFd {
+            fd: stream.as_raw_socket(),
+            events,
+            revents: 0,
+        }
+    }
+
+    #[inline]
+    pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+        let rc = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+}
+
+#[cfg(unix)]
+mod sys_poll {
+    use std::io;
+    use std::net::TcpStream;
+    use std::os::unix::io::{AsRawFd, RawFd};
+
+    pub const POLL_READ: i16 = 0x0001; // POLLIN
+    pub const POLL_WRITE: i16 = 0x0004; // POLLOUT
+    pub const POLL_ERR_HUP: i16 = 0x0008 | 0x0010 | 0x0020; // POLLERR | POLLHUP | POLLNVAL
+
+    #[cfg(target_os = "macos")]
+    type NfdsT = u32;
+    #[cfg(not(target_os = "macos"))]
+    type NfdsT = usize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct PollFd {
+        pub fd: RawFd,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    pub const EMPTY_FD: PollFd = PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    };
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+    }
+
+    #[inline]
+    pub fn make_fd(stream: &TcpStream, events: i16) -> PollFd {
+        PollFd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        }
+    }
+
+    #[inline]
+    pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as NfdsT, timeout_ms) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+}
+
+/// Single-thread non-blocking bidirectional TCP relay multiplexed via `WSAPoll` / `poll`.
+/// Eliminates the second OS thread, `TcpStream::try_clone`, and per-connection heap allocations
+/// while strictly enforcing `AtomicSocketKillSwitch` teardown within `RELAY_POLL_TIMEOUT`.
+#[cfg(any(windows, unix))]
+fn relay_bidirectional(
+    client: &mut TcpStream,
+    mut upstream: TcpStream,
+    state: &Arc<BridgeSharedState>,
+    bufs: &mut WorkerBuffers,
+) -> io::Result<()> {
+    client.set_nonblocking(true)?;
+    upstream.set_nonblocking(true)?;
+
+    let c2u = &mut bufs.c2u[..];
+    let u2c = &mut bufs.u2c[..];
+    let mut c2u_pos = 0usize;
+    let mut c2u_len = 0usize;
+    let mut u2c_pos = 0usize;
+    let mut u2c_len = 0usize;
+
+    let mut client_eof = false;
+    let mut upstream_eof = false;
+    let mut upstream_shut_wr = false;
+    let mut client_shut_wr = false;
+    let mut killed = false;
+
+    let mut c2u_blocked_since: Option<Instant> = None;
+    let mut u2c_blocked_since: Option<Instant> = None;
+    let poll_timeout_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
+
+    loop {
+        if !is_relay_permitted(state) {
+            killed = true;
+            break;
+        }
+
+        if client_eof && c2u_pos == c2u_len && !upstream_shut_wr {
+            let _ = upstream.shutdown(Shutdown::Write);
+            upstream_shut_wr = true;
+        }
+        if upstream_eof && u2c_pos == u2c_len && !client_shut_wr {
+            let _ = client.shutdown(Shutdown::Write);
+            client_shut_wr = true;
+        }
+        if upstream_shut_wr && client_shut_wr {
+            break;
+        }
+
+        let mut client_events: i16 = 0;
+        if !client_eof && c2u_pos == c2u_len {
+            client_events |= sys_poll::POLL_READ;
+        }
+        if u2c_pos < u2c_len {
+            client_events |= sys_poll::POLL_WRITE;
+        }
+
+        let mut upstream_events: i16 = 0;
+        if !upstream_eof && u2c_pos == u2c_len {
+            upstream_events |= sys_poll::POLL_READ;
+        }
+        if c2u_pos < c2u_len {
+            upstream_events |= sys_poll::POLL_WRITE;
+        }
+
+        let mut fds = [sys_poll::EMPTY_FD; 2];
+        let mut nfds = 0usize;
+        let mut client_idx = None;
+        let mut upstream_idx = None;
+        if client_events != 0 {
+            fds[nfds] = sys_poll::make_fd(client, client_events);
+            client_idx = Some(nfds);
+            nfds += 1;
+        }
+        if upstream_events != 0 {
+            fds[nfds] = sys_poll::make_fd(&upstream, upstream_events);
+            upstream_idx = Some(nfds);
+            nfds += 1;
+        }
+        if nfds == 0 {
+            break;
+        }
+
+        match sys_poll::poll_fds(&mut fds[..nfds], poll_timeout_ms) {
+            Ok(0) => {
+                let now = Instant::now();
+                if c2u_blocked_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= HANDSHAKE_TIMEOUT)
+                    || u2c_blocked_since
+                        .is_some_and(|t| now.saturating_duration_since(t) >= HANDSHAKE_TIMEOUT)
+                {
+                    break;
+                }
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+
+        if !is_relay_permitted(state) {
+            killed = true;
+            break;
+        }
+
+        let client_revents = client_idx.map(|i| fds[i].revents).unwrap_or(0);
+        let upstream_revents = upstream_idx.map(|i| fds[i].revents).unwrap_or(0);
+
+        // 1. Drain pending client -> upstream buffer
+        if c2u_pos < c2u_len
+            && (upstream_revents & (sys_poll::POLL_WRITE | sys_poll::POLL_ERR_HUP)) != 0
+        {
+            loop {
+                match upstream.write(&c2u[c2u_pos..c2u_len]) {
+                    Ok(0) => {
+                        client_eof = true;
+                        c2u_pos = 0;
+                        c2u_len = 0;
+                        upstream_shut_wr = true;
+                        c2u_blocked_since = None;
+                        break;
+                    }
+                    Ok(w) => {
+                        c2u_pos += w;
+                        state.bytes_sent.fetch_add(w as u64, Ordering::Relaxed);
+                        c2u_blocked_since = None;
+                        if c2u_pos == c2u_len {
+                            c2u_pos = 0;
+                            c2u_len = 0;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        c2u_blocked_since.get_or_insert_with(Instant::now);
+                        break;
+                    }
+                    Err(_) => {
+                        client_eof = true;
+                        c2u_pos = 0;
+                        c2u_len = 0;
+                        upstream_shut_wr = true;
+                        c2u_blocked_since = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Drain pending upstream -> client buffer
+        if u2c_pos < u2c_len
+            && (client_revents & (sys_poll::POLL_WRITE | sys_poll::POLL_ERR_HUP)) != 0
+        {
+            loop {
+                match client.write(&u2c[u2c_pos..u2c_len]) {
+                    Ok(0) => {
+                        upstream_eof = true;
+                        u2c_pos = 0;
+                        u2c_len = 0;
+                        client_shut_wr = true;
+                        u2c_blocked_since = None;
+                        break;
+                    }
+                    Ok(w) => {
+                        u2c_pos += w;
+                        state.bytes_received.fetch_add(w as u64, Ordering::Relaxed);
+                        u2c_blocked_since = None;
+                        if u2c_pos == u2c_len {
+                            u2c_pos = 0;
+                            u2c_len = 0;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        u2c_blocked_since.get_or_insert_with(Instant::now);
+                        break;
+                    }
+                    Err(_) => {
+                        upstream_eof = true;
+                        u2c_pos = 0;
+                        u2c_len = 0;
+                        client_shut_wr = true;
+                        u2c_blocked_since = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Read from client and opportunistically forward immediately to upstream
+        if !client_eof
+            && c2u_pos == c2u_len
+            && (client_revents & (sys_poll::POLL_READ | sys_poll::POLL_ERR_HUP)) != 0
+        {
+            match client.read(c2u) {
+                Ok(0) => {
+                    client_eof = true;
+                }
+                Ok(n) => {
+                    if !is_relay_permitted(state) {
+                        killed = true;
+                        break;
+                    }
+                    let mut written = 0usize;
+                    while written < n {
+                        match upstream.write(&c2u[written..n]) {
+                            Ok(0) => {
+                                client_eof = true;
+                                upstream_shut_wr = true;
+                                break;
+                            }
+                            Ok(w) => {
+                                written += w;
+                                state.bytes_sent.fetch_add(w as u64, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                c2u_pos = written;
+                                c2u_len = n;
+                                c2u_blocked_since = Some(Instant::now());
+                                break;
+                            }
+                            Err(_) => {
+                                client_eof = true;
+                                upstream_shut_wr = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => {
+                    client_eof = true;
+                }
+            }
+        }
+
+        // 4. Read from upstream and opportunistically forward immediately to client
+        if !upstream_eof
+            && u2c_pos == u2c_len
+            && (upstream_revents & (sys_poll::POLL_READ | sys_poll::POLL_ERR_HUP)) != 0
+        {
+            match upstream.read(u2c) {
+                Ok(0) => {
+                    upstream_eof = true;
+                }
+                Ok(n) => {
+                    if !is_relay_permitted(state) {
+                        killed = true;
+                        break;
+                    }
+                    let mut written = 0usize;
+                    while written < n {
+                        match client.write(&u2c[written..n]) {
+                            Ok(0) => {
+                                upstream_eof = true;
+                                client_shut_wr = true;
+                                break;
+                            }
+                            Ok(w) => {
+                                written += w;
+                                state.bytes_received.fetch_add(w as u64, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                u2c_pos = written;
+                                u2c_len = n;
+                                u2c_blocked_since = Some(Instant::now());
+                                break;
+                            }
+                            Err(_) => {
+                                upstream_eof = true;
+                                client_shut_wr = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => {
+                    upstream_eof = true;
+                }
+            }
+        }
+    }
+
+    if killed {
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = upstream.shutdown(Shutdown::Both);
+    } else {
+        if !upstream_shut_wr {
+            let _ = upstream.shutdown(Shutdown::Write);
+        }
+        if !client_shut_wr {
+            let _ = client.shutdown(Shutdown::Write);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn relay_bidirectional(
     client: &mut TcpStream,
     upstream: TcpStream,
     state: &Arc<BridgeSharedState>,
+    bufs: &mut WorkerBuffers,
 ) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(RELAY_POLL_TIMEOUT));
     let _ = client.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -1790,7 +2692,7 @@ fn relay_bidirectional(
 
     let rx_state = Arc::clone(state);
     let down_handle = thread::spawn(move || {
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = [0u8; RELAY_BUF_SIZE];
         let mut killed = false;
         loop {
             if !is_relay_permitted(&rx_state) {
@@ -1832,14 +2734,14 @@ fn relay_bidirectional(
         }
     });
 
-    let mut buf = [0u8; 16 * 1024];
+    let buf = &mut bufs.c2u[..];
     let mut killed = false;
     loop {
         if !is_relay_permitted(state) {
             killed = true;
             break;
         }
-        match client.read(&mut buf) {
+        match client.read(buf) {
             Ok(0) => break,
             Ok(n) => {
                 if !is_relay_permitted(state) {
@@ -1874,8 +2776,18 @@ fn relay_bidirectional(
     Ok(())
 }
 
+#[inline]
+fn ends_with_subdomain_ascii_ci(host: &str, suffix: &str) -> bool {
+    let hb = host.as_bytes();
+    let sb = suffix.as_bytes();
+    hb.len() > sb.len() + 1
+        && hb[hb.len() - sb.len() - 1] == b'.'
+        && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
 /// Evaluates whether `host` (domain, `host:port`, IPv4, IPv6, `[ipv6]:port`) matches a bypass/split-tunnel
-/// pattern (domain, `*.wildcard`, `.suffix`, `localhost`, `<local>`, exact IP, IPv4/IPv6 CIDR, or glob `*`).
+/// pattern (domain, `*.wildcard`, `.suffix`, `localhost`, `<local>`, exact IP, IPv4/IPv6 CIDR, or glob `*`)
+/// without heap allocation.
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     let raw_rule = pattern.trim();
     if raw_rule.is_empty() {
@@ -1883,7 +2795,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 
     let (raw_host, host_port) = split_host_and_port(host);
-    let clean_host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let clean_host = raw_host.trim_end_matches('.');
     if clean_host.is_empty() {
         return false;
     }
@@ -1893,7 +2805,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 
     if raw_rule.eq_ignore_ascii_case("<local>") {
-        if let Some(ip) = parse_host_ip(&clean_host) {
+        if let Some(ip) = parse_host_ip(clean_host) {
             return ip.is_loopback();
         }
         return !clean_host.contains('.');
@@ -1901,7 +2813,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 
     // CIDR check (e.g. `192.168.0.0/16`, `10.0.0.0/8`, `fe80::/10`)
     if raw_rule.contains('/') {
-        return match parse_host_ip(&clean_host) {
+        return match parse_host_ip(clean_host) {
             Some(ip) => ip_matches_cidr(ip, raw_rule),
             None => false,
         };
@@ -1914,50 +2826,45 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
         }
     }
 
-    let clean_rule = raw_rule_host.trim_end_matches('.').to_ascii_lowercase();
+    let clean_rule = raw_rule_host.trim_end_matches('.');
     if clean_rule.is_empty() {
         return false;
     }
 
     // Explicit `localhost` rule matches `localhost` and `*.localhost`
-    if clean_rule == "localhost" {
-        return clean_host == "localhost" || clean_host.ends_with(".localhost");
+    if clean_rule.eq_ignore_ascii_case("localhost") {
+        return clean_host.eq_ignore_ascii_case("localhost")
+            || ends_with_subdomain_ascii_ci(clean_host, "localhost");
     }
 
     // Exact IP literal comparison (including IPv4-mapped IPv6 normalization)
-    if let (Some(h_ip), Some(r_ip)) = (parse_host_ip(&clean_host), parse_host_ip(&clean_rule)) {
+    if let (Some(h_ip), Some(r_ip)) = (parse_host_ip(clean_host), parse_host_ip(clean_rule)) {
         return normalize_ip(h_ip) == normalize_ip(r_ip);
     }
 
     // Leading wildcard subdomain: `*.local` or `*.example.com`
     if let Some(suffix) = clean_rule.strip_prefix("*.") {
         if !suffix.contains('*') {
-            return clean_host.len() > suffix.len() + 1
-                && clean_host.ends_with(suffix)
-                && clean_host.as_bytes()[clean_host.len() - suffix.len() - 1] == b'.';
+            return ends_with_subdomain_ascii_ci(clean_host, suffix);
         }
     }
 
     // Leading dot suffix: `.example.com` matches `example.com` and `sub.example.com`
     if let Some(suffix) = clean_rule.strip_prefix('.') {
         if !suffix.contains('*') {
-            return clean_host == suffix
-                || (clean_host.len() > suffix.len() + 1
-                    && clean_host.ends_with(suffix)
-                    && clean_host.as_bytes()[clean_host.len() - suffix.len() - 1] == b'.');
+            return clean_host.eq_ignore_ascii_case(suffix)
+                || ends_with_subdomain_ascii_ci(clean_host, suffix);
         }
     }
 
     // General wildcard glob (e.g. `192.168.*`, `api-*.internal`)
     if clean_rule.contains('*') {
-        return glob_match(&clean_rule, &clean_host);
+        return glob_match(clean_rule, clean_host);
     }
 
     // Standard domain/suffix match (`example.com` matches `example.com` and `sub.example.com`)
-    clean_host == clean_rule
-        || (clean_host.len() > clean_rule.len() + 1
-            && clean_host.ends_with(&clean_rule)
-            && clean_host.as_bytes()[clean_host.len() - clean_rule.len() - 1] == b'.')
+    clean_host.eq_ignore_ascii_case(clean_rule)
+        || ends_with_subdomain_ascii_ci(clean_host, clean_rule)
 }
 
 fn parse_host_ip(host: &str) -> Option<IpAddr> {
@@ -2066,7 +2973,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut star_idx, mut match_idx) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
+        if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -2109,7 +3016,7 @@ fn escape_json_str(input: &str) -> String {
             '\r' => out.push_str(r#"\r"#),
             '\t' => out.push_str(r#"\t"#),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!(r#"\u{:04x}"#, c as u32));
+                let _ = write!(out, r#"\u{:04x}"#, c as u32);
             }
             c => out.push(c),
         }
@@ -2803,5 +3710,149 @@ mod tests {
 
         bridge2.stop();
         let _ = echo_handle.join();
+    }
+
+    #[test]
+    fn test_security_system_proxy_fail_closed_socks5_no_downgrade_onion_default_and_cef_validation() {
+        // 1. `.onion` MUST fail-closed even when `tor_onion_config` is `None` (SplitTunnelPolicy::default)
+        let default_policy = SplitTunnelPolicy::default();
+        assert!(matches!(
+            default_policy.resolve_route_for_request(None, None, "examplehiddenservice.onion"),
+            RouteDecision::Blocked { .. }
+        ));
+
+        // 2. ProxyProfileConfig validation rejects CEF rule injection, bad bypass_list, and unsafe PAC URLs
+        let injected_host = ProxyProfileConfig::manual(
+            ProxyScheme::Http,
+            "proxy.local;http=attacker.example:80",
+            8080,
+            true,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!(injected_host.validate().is_err());
+        assert!(injected_host.try_to_cef_proxy_pref_json().is_err());
+        let fail_closed_json = injected_host.to_cef_proxy_pref_json();
+        assert!(!fail_closed_json.contains("attacker.example"));
+        assert!(fail_closed_json.contains(r#""pac_mandatory":true"#));
+
+        let injected_bypass = ProxyProfileConfig::manual(
+            ProxyScheme::Socks5h,
+            "127.0.0.1",
+            1080,
+            true,
+            None,
+            None,
+            vec!["localhost;*".into()],
+        );
+        assert!(injected_bypass.validate().is_err());
+
+        for bad_pac in [
+            "http://insecure.example/proxy.pac",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:application/x-ns-proxy-autoconfig;base64,QQ==",
+            "https://user@proxy.example/wpad.dat",
+        ] {
+            let pac = ProxyProfileConfig::pac(bad_pac, None);
+            assert!(
+                pac.validate().is_err(),
+                "Expected PAC URL '{}' to be rejected",
+                bad_pac
+            );
+            let json = pac.to_cef_proxy_pref_json();
+            assert!(!json.contains(bad_pac));
+            assert!(json.contains(r#""pac_mandatory":true"#));
+        }
+
+        // 3. ProxyMode::System MUST fail-closed (Unsupported), never falling back to direct dial
+        let ks = Arc::new(AtomicSocketKillSwitch::new(true, false));
+        ks.set_tunnel_established(true);
+        let sys_policy = SplitTunnelPolicy {
+            container_rules: HashMap::from([(
+                "sys-container".into(),
+                SplitTunnelTarget::UseProxyProfile("sys".into()),
+            )]),
+            ..Default::default()
+        };
+        let sys_profiles = HashMap::from([("sys".into(), ProxyProfileConfig::system())]);
+        let mut sys_bridge = LoopbackProxyBridge::new(Arc::clone(&ks), sys_policy, sys_profiles);
+        let sys_port = sys_bridge.start().expect("start sys bridge");
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, sys_port)).unwrap();
+            client.write_all(&[0x05, 0x01, 0x02]).unwrap();
+            let mut m = [0u8; 2];
+            client.read_exact(&mut m).unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+
+            let scoped = sys_bridge.format_scoped_username(None, Some("sys-container"));
+            let mut auth = vec![0x01, scoped.len() as u8];
+            auth.extend_from_slice(scoped.as_bytes());
+            auth.push(sys_bridge.session_token().len() as u8);
+            auth.extend_from_slice(sys_bridge.session_token().as_bytes());
+            client.write_all(&auth).unwrap();
+            let mut aresp = [0u8; 2];
+            client.read_exact(&mut aresp).unwrap();
+            assert_eq!(aresp, [0x01, 0x00]);
+
+            let dom = b"example.com";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, dom.len() as u8];
+            req.extend_from_slice(dom);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            client.write_all(&req).unwrap();
+            let mut rep = [0u8; 10];
+            client.read_exact(&mut rep).unwrap();
+            assert_ne!(rep[1], 0x00, "ProxyMode::System must fail-closed, never direct fallback");
+        }
+        assert!(sys_bridge.blocked_requests() >= 1);
+        sys_bridge.stop();
+
+        // 4. Upstream SOCKS5h with credentials MUST offer ONLY 0x02 and reject 0x00 downgrade
+        let mock_downgrade = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind mock socks5");
+        let mock_port = mock_downgrade.local_addr().unwrap().port();
+        let downgrade_handle = thread::spawn(move || {
+            let (mut s, _) = mock_downgrade.accept().unwrap();
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr, [0x05, 0x01]);
+            let mut method = [0u8; 1];
+            s.read_exact(&mut method).unwrap();
+            assert_eq!(method, [0x02], "Client with credentials must ONLY offer 0x02");
+            // Attempt malicious downgrade to 0x00 NO AUTH
+            let _ = s.write_all(&[0x05, 0x00]);
+        });
+        let err = dial_via_upstream_socks5h(
+            "127.0.0.1",
+            mock_port,
+            Some(("iso-user", "iso-pass")),
+            "example.onion",
+            80,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        downgrade_handle.join().unwrap();
+
+        // 5. Global deadline aborts Slowloris HTTP header drip cleanly
+        let slow_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind slowloris");
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let slow_client = thread::spawn(move || {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, slow_port)).unwrap();
+            let _ = s.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n");
+            thread::sleep(Duration::from_millis(300));
+        });
+        let (mut server_stream, _) = slow_listener.accept().unwrap();
+        let err = read_http_headers_with_deadline(
+            &mut server_stream,
+            None,
+            MAX_HTTP_HEADER_BYTES,
+            Instant::now() + Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        slow_client.join().unwrap();
     }
 }

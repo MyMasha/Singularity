@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -147,16 +148,30 @@ impl Default for HistoryRetentionPolicy {
     }
 }
 
+#[inline]
+fn domain_matches_ascii_ci(domain: &str, target: &str) -> bool {
+    if domain.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let prefix_len = match domain.len().checked_sub(target.len() + 1) {
+        Some(v) => v,
+        None => return false,
+    };
+    domain.as_bytes()[prefix_len] == b'.'
+        && domain.is_char_boundary(prefix_len + 1)
+        && domain[prefix_len + 1..].eq_ignore_ascii_case(target)
+}
+
 impl HistoryRetentionPolicy {
     /// Returns `true` if `domain` matches any entry in `excluded_domains` (exact or subdomain).
     pub fn is_domain_excluded(&self, domain: &str) -> bool {
-        let d = domain.trim().to_ascii_lowercase();
+        let d = domain.trim();
         if d.is_empty() {
             return false;
         }
         self.excluded_domains.iter().any(|excl| {
-            let e = excl.trim().trim_start_matches('.').to_ascii_lowercase();
-            !e.is_empty() && (d == e || d.ends_with(&format!(".{}", e)))
+            let e = excl.trim().trim_start_matches('.');
+            !e.is_empty() && domain_matches_ascii_ci(d, e)
         })
     }
 }
@@ -272,6 +287,17 @@ struct HistoryStoreDiskFormat {
     visits: Vec<HistoryVisitRecord>,
 }
 
+#[derive(Serialize)]
+struct HistoryStoreDiskFormatRef<'a> {
+    schema_version: u32,
+    max_visits: usize,
+    next_url_id: u64,
+    next_visit_id: u64,
+    retention: &'a HistoryRetentionPolicy,
+    urls: Vec<&'a HistoryUrlRecord>,
+    visits: &'a [HistoryVisitRecord],
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
     pub max_visits: usize,
@@ -363,17 +389,17 @@ impl HistoryStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut urls_sorted: Vec<HistoryUrlRecord> = self.urls.values().cloned().collect();
+        let mut urls_sorted: Vec<&HistoryUrlRecord> = self.urls.values().collect();
         urls_sorted.sort_by_key(|u| u.id);
 
-        let disk = HistoryStoreDiskFormat {
+        let disk = HistoryStoreDiskFormatRef {
             schema_version: HISTORY_SCHEMA_VERSION,
             max_visits: self.max_visits,
             next_url_id: self.next_url_id,
             next_visit_id: self.next_visit_id,
-            retention: self.retention.clone(),
+            retention: &self.retention,
             urls: urls_sorted,
-            visits: self.visits.clone(),
+            visits: &self.visits,
         };
         let bytes = serde_json::to_vec(&disk)?;
         atomic_write_with_backup(path, &bytes)?;
@@ -545,8 +571,20 @@ impl HistoryStore {
 
         let limit = if params.limit == 0 { 50 } else { params.limit.min(500) };
 
-        let mut matched: Vec<HistoryQueryItem> = Vec::new();
-        let mut seen_urls: HashSet<u64> = HashSet::new();
+        let prepared_terms: Vec<PreparedHistoryTerm> = parsed
+            .terms
+            .iter()
+            .map(|t| PreparedHistoryTerm::new(t))
+            .collect();
+
+        // Collect lightweight references first and only clone Strings for the paginated slice
+        let mut matched: Vec<(&HistoryVisitRecord, &HistoryUrlRecord, i64)> =
+            Vec::with_capacity(self.visits.len().min(256));
+        let mut seen_urls: HashSet<u64> = if params.deduplicate_urls {
+            HashSet::with_capacity(self.urls.len().min(256))
+        } else {
+            HashSet::new()
+        };
 
         // Iterate newest first
         for visit in self.visits.iter().rev() {
@@ -571,22 +609,21 @@ impl HistoryStore {
             };
 
             if let Some(ref site) = effective_site {
-                let dl = url_rec.domain.to_ascii_lowercase();
-                if dl != *site && !dl.ends_with(&format!(".{}", site)) {
+                if !domain_matches_ascii_ci(&url_rec.domain, site) {
                     continue;
                 }
             }
 
             let mut total_score = 0i64;
-            if !parsed.terms.is_empty() {
+            if !prepared_terms.is_empty() {
                 let mut all_ok = true;
-                for term in &parsed.terms {
-                    let s_title = simple_fuzzy_score(term, &url_rec.title);
-                    let s_url = simple_fuzzy_score(term, &url_rec.url);
+                for term in &prepared_terms {
+                    let s_title = term.score(&url_rec.title);
+                    let s_url = term.score(&url_rec.url);
                     let s_sq = visit
                         .search_query
                         .as_deref()
-                        .and_then(|sq| simple_fuzzy_score(term, sq));
+                        .and_then(|sq| term.score(sq));
                     let best = [s_title.map(|s| s + 25), s_url, s_sq.map(|s| s + 20)]
                         .into_iter()
                         .flatten()
@@ -608,7 +645,30 @@ impl HistoryStore {
                 continue;
             }
 
-            matched.push(HistoryQueryItem {
+            matched.push((visit, url_rec, total_score));
+        }
+
+        // Sort: when query terms are provided, blend relevance and recency; otherwise strictly newest first
+        if !prepared_terms.is_empty() {
+            matched.sort_by(|a, b| {
+                b.2.cmp(&a.2)
+                    .then_with(|| b.0.visit_time_unix.cmp(&a.0.visit_time_unix))
+                    .then_with(|| b.0.id.cmp(&a.0.id))
+            });
+        } else {
+            matched.sort_by(|a, b| {
+                b.0.visit_time_unix
+                    .cmp(&a.0.visit_time_unix)
+                    .then_with(|| b.0.id.cmp(&a.0.id))
+            });
+        }
+
+        let total_matches = matched.len();
+        let start = params.offset.min(total_matches);
+        let end = (start + limit).min(total_matches);
+        let page_items: Vec<HistoryQueryItem> = matched[start..end]
+            .iter()
+            .map(|&(visit, url_rec, total_score)| HistoryQueryItem {
                 visit_id: visit.id,
                 url_id: url_rec.id,
                 url: url_rec.url.clone(),
@@ -623,29 +683,8 @@ impl HistoryStore {
                 typed_count: url_rec.typed_count,
                 favicon_url: url_rec.favicon_url.clone(),
                 match_score: total_score,
-            });
-        }
-
-        // Sort: when query terms are provided, blend relevance and recency; otherwise strictly newest first
-        if !parsed.terms.is_empty() {
-            matched.sort_by(|a, b| {
-                b.match_score
-                    .cmp(&a.match_score)
-                    .then_with(|| b.visit_time_unix.cmp(&a.visit_time_unix))
-                    .then_with(|| b.visit_id.cmp(&a.visit_id))
-            });
-        } else {
-            matched.sort_by(|a, b| {
-                b.visit_time_unix
-                    .cmp(&a.visit_time_unix)
-                    .then_with(|| b.visit_id.cmp(&a.visit_id))
-            });
-        }
-
-        let total_matches = matched.len();
-        let start = params.offset.min(total_matches);
-        let end = (start + limit).min(total_matches);
-        let page_items = matched[start..end].to_vec();
+            })
+            .collect();
 
         HistoryQueryPage {
             items: page_items,
@@ -676,19 +715,19 @@ impl HistoryStore {
         let n = sorted_visits.len();
         let mut id_to_idx: HashMap<u64, usize> = HashMap::with_capacity(n);
         let mut kw_sets: Vec<HashSet<String>> = Vec::with_capacity(n);
-        let mut domains: Vec<String> = Vec::with_capacity(n);
+        let mut domains: Vec<&str> = Vec::with_capacity(n);
 
         for (i, v) in sorted_visits.iter().enumerate() {
             id_to_idx.insert(v.id, i);
             if let Some(u) = self.urls.get(&v.url_id) {
-                domains.push(u.domain.clone());
+                domains.push(u.domain.as_str());
                 let mut kws = extract_keywords(&u.title);
                 if let Some(ref sq) = v.search_query {
                     kws.extend(extract_keywords(sq));
                 }
                 kw_sets.push(kws);
             } else {
-                domains.push(String::new());
+                domains.push("");
                 kw_sets.push(HashSet::new());
             }
         }
@@ -751,7 +790,7 @@ impl HistoryStore {
             clusters.entry(root).or_default().push(i);
         }
 
-        let mut journeys = Vec::new();
+        let mut journeys = Vec::with_capacity(clusters.len());
         for (_, indices) in clusters {
             if indices.is_empty() {
                 continue;
@@ -760,9 +799,9 @@ impl HistoryStore {
             let mut start_unix = u64::MAX;
             let mut end_unix = 0u64;
             let mut total_dwell_ms = 0u64;
-            let mut kw_freq: HashMap<String, usize> = HashMap::new();
-            let mut dom_freq: HashMap<String, usize> = HashMap::new();
-            let mut latest_search_query: Option<(u64, String)> = None;
+            let mut kw_freq: HashMap<&str, usize> = HashMap::new();
+            let mut dom_freq: HashMap<&str, usize> = HashMap::new();
+            let mut latest_search_query: Option<(u64, &str)> = None;
 
             for &idx in &indices {
                 let v = sorted_visits[idx];
@@ -774,18 +813,19 @@ impl HistoryStore {
                 total_dwell_ms = total_dwell_ms.saturating_add(v.dwell_time_ms);
 
                 if !u.domain.is_empty() {
-                    *dom_freq.entry(u.domain.clone()).or_insert(0) += 1;
+                    *dom_freq.entry(u.domain.as_str()).or_insert(0) += 1;
                 }
                 for kw in &kw_sets[idx] {
-                    *kw_freq.entry(kw.clone()).or_insert(0) += 1;
+                    *kw_freq.entry(kw.as_str()).or_insert(0) += 1;
                 }
                 if let Some(ref sq) = v.search_query {
-                    if !sq.trim().is_empty()
+                    let sq_trim = sq.trim();
+                    if !sq_trim.is_empty()
                         && latest_search_query
                             .as_ref()
                             .map_or(true, |(t, _)| v.visit_time_unix >= *t)
                     {
-                        latest_search_query = Some((v.visit_time_unix, sq.trim().to_string()));
+                        latest_search_query = Some((v.visit_time_unix, sq_trim));
                     }
                 }
 
@@ -817,20 +857,31 @@ impl HistoryStore {
                     .then_with(|| b.visit_id.cmp(&a.visit_id))
             });
 
-            let mut top_kws: Vec<(String, usize)> = kw_freq.into_iter().collect();
-            top_kws.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let keywords: Vec<String> = top_kws.into_iter().take(5).map(|(k, _)| k).collect();
+            let mut top_kws: Vec<(&str, usize)> = kw_freq.into_iter().collect();
+            top_kws.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let keywords: Vec<String> = top_kws
+                .into_iter()
+                .take(5)
+                .map(|(k, _)| k.to_string())
+                .collect();
 
             let primary_domain = dom_freq
                 .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(d, _)| d)
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(d, _)| d.to_string())
                 .unwrap_or_default();
 
             let title = if let Some((_, sq)) = latest_search_query {
-                sq
+                sq.to_string()
             } else if !keywords.is_empty() {
-                capitalize_words(&keywords.iter().take(3).cloned().collect::<Vec<_>>().join(" "))
+                let mut joined = String::new();
+                for (i, kw) in keywords.iter().take(3).enumerate() {
+                    if i > 0 {
+                        joined.push(' ');
+                    }
+                    joined.push_str(kw);
+                }
+                capitalize_words(&joined)
             } else if !primary_domain.is_empty() {
                 primary_domain.clone()
             } else {
@@ -884,18 +935,14 @@ impl HistoryStore {
 
     /// Deletes all visits and URL records belonging to `domain` (exact or subdomain match).
     pub fn delete_domain(&mut self, domain: &str) -> usize {
-        let target = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let target = domain.trim().trim_start_matches('.');
         if target.is_empty() {
             return 0;
         }
-        let suffix = format!(".{}", target);
         let matching_url_ids: HashSet<u64> = self
             .urls
             .values()
-            .filter(|u| {
-                let d = u.domain.to_ascii_lowercase();
-                d == target || d.ends_with(&suffix)
-            })
+            .filter(|u| domain_matches_ascii_ci(&u.domain, target))
             .map(|u| u.id)
             .collect();
 
@@ -966,7 +1013,7 @@ impl HistoryStore {
 
     fn reconcile_url_aggregates(&mut self) {
         // Recompute visit_count, typed_count, last_visit_unix, total_dwell_ms from live visits
-        let mut agg: HashMap<u64, (u32, u32, u64, u64)> = HashMap::new();
+        let mut agg: HashMap<u64, (u32, u32, u64, u64)> = HashMap::with_capacity(self.urls.len());
         for v in &self.visits {
             let is_typed = matches!(
                 v.transition_type,
@@ -1014,11 +1061,11 @@ impl HistoryStore {
         let since_unix = now_unix.saturating_sub((days as u64) * 86_400);
 
         let mut total_visits = 0usize;
-        let mut unique_urls: HashSet<u64> = HashSet::new();
+        let mut unique_urls: HashSet<u64> = HashSet::with_capacity(self.urls.len().min(1024));
         let mut total_dwell_ms = 0u64;
         let mut hourly_distribution = [0usize; 24];
-        let mut domain_agg: HashMap<String, (usize, HashSet<u64>, u64)> = HashMap::new();
-        let mut daily_agg: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut domain_agg: HashMap<&str, (usize, HashSet<u64>, u64)> = HashMap::new();
+        let mut daily_agg: BTreeMap<(i64, u32, u32), (usize, u64)> = BTreeMap::new();
 
         for v in &self.visits {
             if v.visit_time_unix < since_unix || v.visit_time_unix > now_unix + 86_400 {
@@ -1034,14 +1081,13 @@ impl HistoryStore {
             let (year, month, day, hour, _, _) = unix_to_utc_parts(v.visit_time_unix as i64);
             hourly_distribution[(hour as usize).min(23)] += 1;
 
-            let date_key = format!("{:04}-{:02}-{:02}", year, month, day);
-            let day_entry = daily_agg.entry(date_key).or_insert((0, 0));
+            let day_entry = daily_agg.entry((year, month, day)).or_insert((0, 0));
             day_entry.0 += 1;
             day_entry.1 = day_entry.1.saturating_add(v.dwell_time_ms);
 
             if !u.domain.is_empty() {
                 let dom_entry = domain_agg
-                    .entry(u.domain.clone())
+                    .entry(u.domain.as_str())
                     .or_insert_with(|| (0, HashSet::new(), 0));
                 dom_entry.0 += 1;
                 dom_entry.1.insert(u.id);
@@ -1053,7 +1099,7 @@ impl HistoryStore {
         let mut top_domains: Vec<DomainVisitStat> = domain_agg
             .into_iter()
             .map(|(domain, (vc, u_set, dwell))| DomainVisitStat {
-                domain,
+                domain: domain.to_string(),
                 visit_count: vc,
                 unique_urls: u_set.len(),
                 total_dwell_ms: dwell,
@@ -1069,8 +1115,8 @@ impl HistoryStore {
 
         let daily_volume: Vec<DailyVisitStat> = daily_agg
             .into_iter()
-            .map(|(date, (vc, dwell))| DailyVisitStat {
-                date,
+            .map(|((year, month, day), (vc, dwell))| DailyVisitStat {
+                date: format!("{:04}-{:02}-{:02}", year, month, day),
                 visit_count: vc,
                 total_dwell_ms: dwell,
             })
@@ -1093,12 +1139,10 @@ impl HistoryStore {
     // ------------------------------------------------------------------------
 
     pub fn export_json(&self) -> Result<String, HistoryStoreError> {
-        let mut joined: Vec<HistoryQueryItem> = self
-            .visits
-            .iter()
-            .filter_map(|v| {
-                let u = self.urls.get(&v.url_id)?;
-                Some(HistoryQueryItem {
+        let mut joined: Vec<HistoryQueryItem> = Vec::with_capacity(self.visits.len());
+        for v in &self.visits {
+            if let Some(u) = self.urls.get(&v.url_id) {
+                joined.push(HistoryQueryItem {
                     visit_id: v.id,
                     url_id: u.id,
                     url: u.url.clone(),
@@ -1113,15 +1157,16 @@ impl HistoryStore {
                     typed_count: u.typed_count,
                     favicon_url: u.favicon_url.clone(),
                     match_score: 0,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         joined.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
         Ok(serde_json::to_string_pretty(&joined)?)
     }
 
     pub fn export_csv(&self) -> String {
-        let mut out = String::from(
+        let mut out = String::with_capacity(self.visits.len() * 160 + 128);
+        out.push_str(
             "visit_id,url_id,visit_time_unix,visit_time_iso,url,title,domain,transition_type,dwell_time_ms,search_query\n",
         );
         let mut visits_sorted: Vec<&HistoryVisitRecord> = self.visits.iter().collect();
@@ -1132,20 +1177,19 @@ impl HistoryStore {
                 continue;
             };
             let (y, m, d, hh, mm, ss) = unix_to_utc_parts(v.visit_time_unix as i64);
-            let iso = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss);
-            out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{}\n",
-                v.id,
-                u.id,
-                v.visit_time_unix,
-                iso,
-                csv_escape(&u.url),
-                csv_escape(&u.title),
-                csv_escape(&u.domain),
-                v.transition_type.as_str(),
-                v.dwell_time_ms,
-                csv_escape(v.search_query.as_deref().unwrap_or("")),
-            ));
+            let _ = write!(
+                out,
+                "{},{},{},{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z,",
+                v.id, u.id, v.visit_time_unix, y, m, d, hh, mm, ss
+            );
+            csv_escape_into(&mut out, &u.url);
+            out.push(',');
+            csv_escape_into(&mut out, &u.title);
+            out.push(',');
+            csv_escape_into(&mut out, &u.domain);
+            let _ = write!(out, ",{},{},", v.transition_type.as_str(), v.dwell_time_ms);
+            csv_escape_into(&mut out, v.search_query.as_deref().unwrap_or(""));
+            out.push('\n');
         }
         out
     }
@@ -1198,22 +1242,25 @@ fn parse_date_or_unix(raw: &str, end_of_day: bool) -> Option<u64> {
     if let Ok(ts) = t.parse::<u64>() {
         return Some(ts);
     }
-    let parts: Vec<&str> = t.split('-').collect();
-    if parts.len() == 3 {
-        let y: i64 = parts[0].parse().ok()?;
-        let m: u32 = parts[1].parse().ok()?;
-        let d: u32 = parts[2].parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-            return None;
-        }
-        let days = days_from_civil(y, m, d);
-        if days < 0 {
-            return None;
-        }
-        let base = (days as u64) * 86_400;
-        return Some(if end_of_day { base + 86_399 } else { base });
+    let mut parts = t.split('-');
+    let y_s = parts.next()?;
+    let m_s = parts.next()?;
+    let d_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
-    None
+    let y: i64 = y_s.parse().ok()?;
+    let m: u32 = m_s.parse().ok()?;
+    let d: u32 = d_s.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    if days < 0 {
+        return None;
+    }
+    let base = (days as u64) * 86_400;
+    Some(if end_of_day { base + 86_399 } else { base })
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -1310,48 +1357,124 @@ fn percent_decode_plus(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn simple_fuzzy_score(pattern: &str, text: &str) -> Option<i64> {
-    let pat: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
-    if pat.is_empty() {
-        return Some(0);
-    }
-    let hay: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
-    if pat.len() > hay.len() {
-        return None;
-    }
+struct PreparedHistoryTerm {
+    lower: String,
+    chars: Vec<char>,
+    is_ascii: bool,
+}
 
-    // Fast exact substring boost
-    let pat_str: String = pat.iter().collect();
-    let hay_str: String = hay.iter().collect();
-    if let Some(pos) = hay_str.find(&pat_str) {
-        let bonus = if pos == 0 { 120 } else { 85 };
-        return Some(bonus + (pat.len() as i64) * 15);
-    }
-
-    // Ordered fuzzy subsequence match
-    let mut pi = 0usize;
-    let mut score = 0i64;
-    let mut prev_match: Option<usize> = None;
-    for (hi, &ch) in hay.iter().enumerate() {
-        if ch == pat[pi] {
-            score += 12;
-            if let Some(pm) = prev_match {
-                if hi == pm + 1 {
-                    score += 16;
-                } else {
-                    score -= ((hi - pm - 1) as i64).min(12);
-                }
-            } else if hi == 0 {
-                score += 24;
-            }
-            prev_match = Some(hi);
-            pi += 1;
-            if pi == pat.len() {
-                return Some(score);
-            }
+impl PreparedHistoryTerm {
+    fn new(pattern: &str) -> Self {
+        let lower = pattern.to_lowercase();
+        let is_ascii = lower.is_ascii();
+        let chars = if is_ascii {
+            Vec::new()
+        } else {
+            lower.chars().collect()
+        };
+        Self {
+            lower,
+            chars,
+            is_ascii,
         }
     }
-    None
+
+    fn score(&self, text: &str) -> Option<i64> {
+        if self.lower.is_empty() {
+            return Some(0);
+        }
+
+        // Zero-allocation ASCII fast path (covers nearly all URLs and ASCII titles)
+        if self.is_ascii && text.is_ascii() {
+            let pat = self.lower.as_bytes();
+            let hay = text.as_bytes();
+            if pat.len() > hay.len() {
+                return None;
+            }
+            // Fast case-insensitive substring check
+            let first = pat[0];
+            let limit = hay.len() - pat.len();
+            for pos in 0..=limit {
+                if hay[pos].to_ascii_lowercase() == first {
+                    let mut eq = true;
+                    for k in 1..pat.len() {
+                        if hay[pos + k].to_ascii_lowercase() != pat[k] {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if eq {
+                        let bonus = if pos == 0 { 120 } else { 85 };
+                        return Some(bonus + (pat.len() as i64) * 15);
+                    }
+                }
+            }
+            // Ordered fuzzy subsequence match with zero heap allocations
+            let mut pi = 0usize;
+            let mut score = 0i64;
+            let mut prev_match: Option<usize> = None;
+            for (hi, &b) in hay.iter().enumerate() {
+                if b.to_ascii_lowercase() == pat[pi] {
+                    score += 12;
+                    if let Some(pm) = prev_match {
+                        if hi == pm + 1 {
+                            score += 16;
+                        } else {
+                            score -= ((hi - pm - 1) as i64).min(12);
+                        }
+                    } else if hi == 0 {
+                        score += 24;
+                    }
+                    prev_match = Some(hi);
+                    pi += 1;
+                    if pi == pat.len() {
+                        return Some(score);
+                    }
+                }
+            }
+            return None;
+        }
+
+        let hay_str = text.to_lowercase();
+        let pat_len = if self.is_ascii {
+            self.lower.len()
+        } else {
+            self.chars.len()
+        };
+        if let Some(pos) = hay_str.find(&self.lower) {
+            let bonus = if pos == 0 { 120 } else { 85 };
+            return Some(bonus + (pat_len as i64) * 15);
+        }
+
+        let pat_chars: Vec<char> = if self.is_ascii {
+            self.lower.chars().collect()
+        } else {
+            self.chars.clone()
+        };
+        let mut pi = 0usize;
+        let mut score = 0i64;
+        let mut prev_match: Option<usize> = None;
+        for (hi, ch) in hay_str.chars().enumerate() {
+            if ch == pat_chars[pi] {
+                score += 12;
+                if let Some(pm) = prev_match {
+                    if hi == pm + 1 {
+                        score += 16;
+                    } else {
+                        score -= ((hi - pm - 1) as i64).min(12);
+                    }
+                } else if hi == 0 {
+                    score += 24;
+                }
+                prev_match = Some(hi);
+                pi += 1;
+                if pi == pat_chars.len() {
+                    return Some(score);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn extract_keywords(text: &str) -> HashSet<String> {
@@ -1363,6 +1486,9 @@ fn extract_keywords(text: &str) -> HashSet<String> {
     ];
     let mut out = HashSet::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() < 3 {
+            continue;
+        }
         let lower = word.to_lowercase();
         if lower.chars().count() >= 3 && !STOP_WORDS.contains(&lower.as_str()) {
             out.insert(lower);
@@ -1372,23 +1498,35 @@ fn extract_keywords(text: &str) -> HashSet<String> {
 }
 
 fn capitalize_words(s: &str) -> String {
-    s.split_whitespace()
-        .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
+    let mut out = String::with_capacity(s.len());
+    for (idx, w) in s.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = w.chars();
+        if let Some(first) = chars.next() {
+            for uc in first.to_uppercase() {
+                out.push(uc);
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            out.push_str(chars.as_str());
+        }
+    }
+    out
 }
 
-fn csv_escape(field: &str) -> String {
+fn csv_escape_into(out: &mut String, field: &str) {
     if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }
 

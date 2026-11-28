@@ -708,7 +708,15 @@ try {
 
     $sumsText = [System.Text.Encoding]::UTF8.GetString($sumsBytes)
     $signedHeader = Get-SignedReleaseHeaderVersion -SumsText $sumsText
-    $signedHeaderCutoff = Parse-StrictSemVer -VerText "3.0.3"
+    $minAllowedVersion = Parse-StrictSemVer -VerText "3.0.4"
+    if (-not [string]::IsNullOrWhiteSpace($EffectivePubKeyHex)) {
+        if ($null -eq $signedHeader) {
+            throw "Signed SHA256SUMS.txt is missing mandatory '# Singularity-Release:' version header for release $tag (possible rollback attack). Update aborted."
+        }
+        if ((Compare-SemVer $signedHeader.SemVer $minAllowedVersion) -lt 0) {
+            throw "Refusing rollback to legacy signed release '$($signedHeader.Raw)' older than minimum floor $($minAllowedVersion.Normalized). Update aborted."
+        }
+    }
     if ($null -ne $signedHeader) {
         if ((Compare-SemVer $signedHeader.SemVer $tagSem) -ne 0 -or $signedHeader.SemVer.Normalized -ne $tagSem.Normalized) {
             throw "Signed SHA256SUMS.txt release version '$($signedHeader.Raw)' does not match advertised GitHub release tag '$tag' (possible rollback attack). Update aborted."
@@ -717,8 +725,6 @@ try {
             throw "Refusing downgrade from installed version $installedVerStr to signed release $($signedHeader.Raw)."
         }
         Write-Host "      Signed release version verified: $($signedHeader.Raw)" -ForegroundColor Green
-    } elseif (-not [string]::IsNullOrWhiteSpace($EffectivePubKeyHex) -and (Compare-SemVer $tagSem $signedHeaderCutoff) -gt 0) {
-        throw "Signed SHA256SUMS.txt is missing mandatory '# Singularity-Release:' version header for release $tag (possible rollback attack). Update aborted."
     }
 
     Write-Host "[4/5] Verifying SHA-256 cryptographic integrity..." -ForegroundColor Gray

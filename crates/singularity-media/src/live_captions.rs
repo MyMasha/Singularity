@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 
 /// Standard sample rate (Hz) expected by local Whisper/ASR speech recognition models.
 pub const VAD_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -264,37 +265,74 @@ impl VoiceActivityDetector {
     }
 }
 
+const MIN_SRC_SAMPLE_RATE_HZ: u32 = 8_000;
+const MAX_SRC_SAMPLE_RATE_HZ: u32 = 384_000;
+const MAX_DOWNSAMPLED_MONO_FRAMES: usize = (VAD_SAMPLE_RATE_HZ as usize) * 600; // 10 min cap (~38 MiB)
+
+#[inline]
+fn stereo_frame_to_mono(frame: [f32; 2]) -> f32 {
+    let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+    let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+    0.5 * (l + r)
+}
+
 /// Mixes interleaved stereo PCM at `src_sample_rate_hz` down to 16 kHz mono float32 PCM
 /// using linear interpolation suitable for feeding [`VoiceActivityDetector`] / local ASR.
 pub fn downsample_interleaved_stereo_to_16khz_mono(
     pcm_stereo: &[f32],
     src_sample_rate_hz: u32,
 ) -> Vec<f32> {
-    let stereo_frames = pcm_stereo.len() / 2;
-    if stereo_frames == 0 || src_sample_rate_hz == 0 {
+    let chunks = pcm_stereo.as_chunks::<2>().0;
+    let stereo_frames = chunks.len();
+    if stereo_frames == 0
+        || !(MIN_SRC_SAMPLE_RATE_HZ..=MAX_SRC_SAMPLE_RATE_HZ).contains(&src_sample_rate_hz)
+    {
         return Vec::new();
     }
 
-    let mut mono = Vec::with_capacity(stereo_frames);
-    for frame in pcm_stereo.as_chunks::<2>().0 {
-        let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
-        let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-        mono.push(0.5 * (l + r));
-    }
-
     if src_sample_rate_hz == VAD_SAMPLE_RATE_HZ {
-        return mono;
+        let out_len = stereo_frames.min(MAX_DOWNSAMPLED_MONO_FRAMES);
+        let mut out = Vec::with_capacity(out_len);
+        for &frame in &chunks[..out_len] {
+            out.push(stereo_frame_to_mono(frame));
+        }
+        return out;
     }
 
+    // Exact integer downsampling fast path (e.g., 48 kHz -> 16 kHz = 3:1, 32 kHz -> 16 kHz = 2:1)
+    if src_sample_rate_hz % VAD_SAMPLE_RATE_HZ == 0 {
+        let step = (src_sample_rate_hz / VAD_SAMPLE_RATE_HZ) as usize;
+        let out_len = (stereo_frames / step).min(MAX_DOWNSAMPLED_MONO_FRAMES);
+        let mut out = Vec::with_capacity(out_len);
+        let mut src_idx = 0usize;
+        for _ in 0..out_len {
+            out.push(stereo_frame_to_mono(chunks[src_idx]));
+            src_idx += step;
+        }
+        return out;
+    }
+
+    // General rational resampling directly from interleaved stereo without an intermediate mono Vec
     let ratio = (src_sample_rate_hz as f64) / (VAD_SAMPLE_RATE_HZ as f64);
-    let out_len = ((stereo_frames as f64) / ratio).floor() as usize;
+    let raw_out_len = ((stereo_frames as f64) / ratio).floor();
+    if !raw_out_len.is_finite() || raw_out_len <= 0.0 {
+        return Vec::new();
+    }
+    let out_len = (raw_out_len as usize).min(MAX_DOWNSAMPLED_MONO_FRAMES);
+    let last_idx = stereo_frames - 1;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let src_pos = (i as f64) * ratio;
-        let idx = src_pos.floor() as usize;
+        let idx = src_pos as usize;
         let frac = (src_pos - idx as f64) as f32;
-        let s0 = mono[idx.min(stereo_frames - 1)];
-        let s1 = mono[(idx + 1).min(stereo_frames - 1)];
+        let idx0 = idx.min(last_idx);
+        let idx1 = (idx + 1).min(last_idx);
+        let s0 = stereo_frame_to_mono(chunks[idx0]);
+        let s1 = if idx1 == idx0 {
+            s0
+        } else {
+            stereo_frame_to_mono(chunks[idx1])
+        };
         out.push(s0 + (s1 - s0) * frac);
     }
     out
@@ -344,14 +382,29 @@ impl LiveCaptionsEngine {
         if self.segments.len() >= self.max_segments {
             self.segments.pop_front();
         }
+        let mut text_owned = text.into();
+        let trimmed_text = text_owned.trim();
+        if trimmed_text.len() != text_owned.len() {
+            text_owned = trimmed_text.to_string();
+        }
+        let translated_clean = translated_text.and_then(|mut s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == s.len() {
+                Some(s)
+            } else {
+                s = trimmed.to_string();
+                Some(s)
+            }
+        });
+
         self.segments.push_back(CaptionSegment {
             index,
             start_ms,
             end_ms: end_ms.max(start_ms),
-            text: text.into().trim().to_string(),
-            translated_text: translated_text
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            text: text_owned,
+            translated_text: translated_clean,
         });
         self.segments.back().expect("just pushed")
     }
@@ -398,7 +451,7 @@ impl LiveCaptionsEngine {
 
     /// Exports all buffered caption segments as a timestamped `[HH:MM:SS] ...` `.txt` transcript.
     pub fn export_timestamped_txt(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.segments.len().saturating_mul(48));
         for seg in &self.segments {
             let text = seg.display_text().trim();
             if text.is_empty() {
@@ -407,18 +460,18 @@ impl LiveCaptionsEngine {
             let h = seg.start_ms / 3_600_000;
             let m = (seg.start_ms % 3_600_000) / 60_000;
             let s = (seg.start_ms % 60_000) / 1_000;
-            out.push_str(&format!("[{:02}:{:02}:{:02}] {}\n", h, m, s, text));
+            let _ = writeln!(out, "[{:02}:{:02}:{:02}] {}", h, m, s, text);
         }
         out
     }
 }
 
-fn format_srt_timestamp(ms: u64) -> String {
+fn write_srt_timestamp(out: &mut String, ms: u64) {
     let hours = ms / 3_600_000;
     let minutes = (ms % 3_600_000) / 60_000;
     let seconds = (ms % 60_000) / 1_000;
     let millis = ms % 1_000;
-    format!("{:02}:{:02}:{:02},{:03}", hours, minutes, seconds, millis)
+    let _ = write!(out, "{:02}:{:02}:{:02},{:03}", hours, minutes, seconds, millis);
 }
 
 /// Formats an iterator of [`CaptionSegment`] references into a spec-compliant `.srt` document.
@@ -426,20 +479,22 @@ pub fn format_captions_as_srt<'a, I>(segments: I) -> String
 where
     I: IntoIterator<Item = &'a CaptionSegment>,
 {
-    let mut out = String::new();
+    let iter = segments.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = String::with_capacity(lower.saturating_mul(64));
     let mut cue_num: u64 = 1;
-    for seg in segments {
+    for seg in iter {
         let body = seg.display_text().trim();
         if body.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            cue_num,
-            format_srt_timestamp(seg.start_ms),
-            format_srt_timestamp(seg.end_ms),
-            body
-        ));
+        let _ = writeln!(out, "{}", cue_num);
+        write_srt_timestamp(&mut out, seg.start_ms);
+        out.push_str(" --> ");
+        write_srt_timestamp(&mut out, seg.end_ms);
+        out.push('\n');
+        out.push_str(body);
+        out.push_str("\n\n");
         cue_num += 1;
     }
     out
@@ -450,14 +505,19 @@ pub fn format_captions_as_txt<'a, I>(segments: I) -> String
 where
     I: IntoIterator<Item = &'a CaptionSegment>,
 {
-    let mut lines = Vec::new();
-    for seg in segments {
+    let iter = segments.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = String::with_capacity(lower.saturating_mul(40));
+    for seg in iter {
         let body = seg.display_text().trim();
         if !body.is_empty() {
-            lines.push(body);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(body);
         }
     }
-    lines.join("\n")
+    out
 }
 
 #[cfg(test)]
@@ -529,5 +589,20 @@ mod tests {
         let mono_16k = downsample_interleaved_stereo_to_16khz_mono(&stereo, 48_000);
         assert_eq!(mono_16k.len(), 160);
         assert!((mono_16k[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_downsample_rejects_out_of_range_sample_rates() {
+        let stereo = vec![0.25f32; 64 * 2];
+        assert!(downsample_interleaved_stereo_to_16khz_mono(&stereo, 0).is_empty());
+        assert!(downsample_interleaved_stereo_to_16khz_mono(&stereo, 1).is_empty());
+        assert!(downsample_interleaved_stereo_to_16khz_mono(&stereo, 7_999).is_empty());
+        assert!(downsample_interleaved_stereo_to_16khz_mono(&stereo, 384_001).is_empty());
+
+        // Valid boundaries (8 kHz upsample and 16 kHz passthrough)
+        let up = downsample_interleaved_stereo_to_16khz_mono(&stereo, 8_000);
+        assert_eq!(up.len(), 128);
+        let pass = downsample_interleaved_stereo_to_16khz_mono(&stereo, 16_000);
+        assert_eq!(pass.len(), 64);
     }
 }

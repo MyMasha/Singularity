@@ -44,14 +44,6 @@ pub fn init_chromium_from_registry(registry: &SettingsRegistry) -> Result<Chromi
             .and_then(|e| e.current_value.as_int())
             .unwrap_or(def)
     };
-    let str_or = |key: &str, def: &str| -> String {
-        registry
-            .get(key)
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or(def)
-            .to_string()
-    };
-
     let params = CChromiumInitParams {
         sandbox_level: int_or("security.sandbox.level", 4).clamp(1, 4) as u32,
         strict_site_isolation: bool_or("security.site_isolation.strict_origin_keyed_processes", true),
@@ -65,11 +57,14 @@ pub fn init_chromium_from_registry(registry: &SettingsRegistry) -> Result<Chromi
     };
 
     let cli_switches = registry.compile_chromium_command_line_switches();
-    let configured_seed = str_or("privacy.canvas.session_master_seed", "");
+    let configured_seed = registry
+        .get("privacy.canvas.session_master_seed")
+        .and_then(|e| e.current_value.as_str())
+        .unwrap_or("");
     let seed = if KNOWN_INSECURE_PLACEHOLDER_SEEDS.contains(&configured_seed.trim()) {
         generate_ephemeral_session_seed()
     } else {
-        configured_seed
+        configured_seed.to_string()
     };
 
     ChromiumEngineBridge::initialize(params, cli_switches, seed)

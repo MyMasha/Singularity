@@ -1,10 +1,8 @@
 use super::*;
 
 pub(super) struct LocalMediaEntry {
-    pub(super) bytes: Vec<u8>,
+    pub(super) bytes: Arc<[u8]>,
     pub(super) mime: &'static str,
-    #[allow(dead_code)]
-    pub(super) name: String,
 }
 
 /// Bounded in-memory LRU store for OS-verified local/data images served over `GET /api/local_media`.
@@ -16,7 +14,7 @@ pub(super) struct LocalMediaStore {
 }
 
 impl LocalMediaStore {
-    pub(super) fn insert(&mut self, bytes: Vec<u8>, mime: &'static str, name: String) -> Option<String> {
+    pub(super) fn insert(&mut self, bytes: Vec<u8>, mime: &'static str, _name: String) -> Option<String> {
         let len = bytes.len();
         if len == 0 || len > MAX_LOCAL_IMAGE_BYTES {
             return None;
@@ -32,21 +30,22 @@ impl LocalMediaStore {
         let mut raw = [0u8; 16];
         OsRng.fill_bytes(&mut raw);
         let id = hex::encode(raw);
+        let shared: Arc<[u8]> = Arc::from(bytes);
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.entries
-            .push_back((id.clone(), LocalMediaEntry { bytes, mime, name }));
+            .push_back((id.clone(), LocalMediaEntry { bytes: shared, mime }));
         Some(id)
     }
 
-    pub(super) fn get(&mut self, id: &str) -> Option<(Vec<u8>, &'static str)> {
+    pub(super) fn get(&mut self, id: &str) -> Option<(Arc<[u8]>, &'static str)> {
         let pos = self.entries.iter().position(|(k, _)| k == id)?;
         let (k, entry) = self.entries.remove(pos)?;
-        let out = (entry.bytes.clone(), entry.mime);
+        let out = (Arc::clone(&entry.bytes), entry.mime);
         self.entries.push_back((k, entry));
         Some(out)
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(target_os = "windows", test))]
     pub(super) fn remove(&mut self, id: &str) -> bool {
         let Some(pos) = self.entries.iter().position(|(k, _)| k == id) else {
             return false;
@@ -104,7 +103,7 @@ pub(super) fn detect_image_magic_mime(bytes: &[u8]) -> Option<&'static str> {
 
 /// Validates dropped local image bytes via magic bytes (PNG/JPEG/WEBP/GIF/ICO/BMP/AVIF)
 /// or active-content-free SVG inspection (`is_safe_svg`). Rejects spoofed HTML/PE/ZIP files.
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn validate_local_image_bytes(bytes: &[u8]) -> Option<&'static str> {
     if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
         return None;
@@ -122,22 +121,28 @@ pub(super) fn validate_local_image_bytes(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn is_allowed_local_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" | "svg"
-            )
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("bmp")
+                || ext.eq_ignore_ascii_case("ico")
+                || ext.eq_ignore_ascii_case("avif")
+                || ext.eq_ignore_ascii_case("svg")
         })
 }
 
 /// Safely reads and validates an OS-dropped local image file into the bounded in-memory
-/// `LocalMediaStore`. Rejects UNC shares, relative/`..` traversal, Windows reserved device names,
-/// symlinks/reparse points, oversized files, and non-image or unsafe SVG payloads.
-#[allow(dead_code)]
+/// `LocalMediaStore`. Rejects UNC shares, relative/`..` traversal, Alternate Data Streams (`:`),
+/// Windows reserved device names, symlink/reparse-point ancestors and targets, oversized files,
+/// and non-image or unsafe SVG payloads.
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn ingest_dropped_local_image(
     path: &Path,
     store: &Arc<Mutex<LocalMediaStore>>,
@@ -162,6 +167,11 @@ pub(super) fn ingest_dropped_local_image(
                     return Err("Only local drive paths are supported".to_string());
                 }
             }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err("Alternate data streams are not permitted".to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -175,28 +185,42 @@ pub(super) fn ingest_dropped_local_image(
     if is_windows_reserved_device_name(&filename) || !is_allowed_local_image_extension(path) {
         return Err("Unsupported image file type".to_string());
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| "Unable to read dropped image metadata".to_string())?;
-    if meta.file_type().is_symlink() {
-        return Err("Symbolic links are not permitted".to_string());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err("Reparse points are not permitted".to_string());
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        let ameta = std::fs::symlink_metadata(anc)
+            .map_err(|_| "Unable to read dropped image metadata".to_string())?;
+        if ameta.file_type().is_symlink() {
+            return Err("Symbolic links are not permitted".to_string());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (ameta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err("Reparse points are not permitted".to_string());
+            }
         }
     }
-    if !meta.is_file() {
-        return Err("Dropped item is not a regular file".to_string());
-    }
-    if meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
-        return Err("Image file is empty or exceeds the 50 MB limit".to_string());
+    let canon = std::fs::canonicalize(path)
+        .map_err(|_| "Unable to resolve dropped image path".to_string())?;
+    if canon
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("\\\\?\\UNC\\")
+    {
+        return Err("UNC network paths are not permitted".to_string());
     }
     let file =
-        std::fs::File::open(path).map_err(|_| "Unable to open dropped image file".to_string())?;
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+        std::fs::File::open(&canon).map_err(|_| "Unable to open dropped image file".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Unable to inspect dropped image file".to_string())?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return Err("Image file is invalid or exceeds the 50 MB limit".to_string());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take((MAX_LOCAL_IMAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "Failed to read dropped image file".to_string())?;
@@ -209,42 +233,59 @@ pub(super) fn ingest_dropped_local_image(
     let id = store
         .lock()
         .map_err(|_| "Media store unavailable".to_string())?
-        .insert(bytes, mime, filename.clone())
+        .insert(bytes, mime, String::new())
         .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
     Ok((id, filename, mime, size))
 }
 
 /// Decodes and validates a raster `data:image/...;base64,...` payload dropped onto a web tab
 /// (strictly rejects SVG data URLs and spoofed non-image bytes).
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn ingest_dropped_data_image(
     data_url: &str,
     store: &Arc<Mutex<LocalMediaStore>>,
 ) -> Result<(String, String, &'static str, usize), String> {
     let trimmed = data_url.trim();
-    if trimmed.len() < 22 || !trimmed[..11].eq_ignore_ascii_case("data:image/") {
+    if trimmed.len() < 22 || !trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/") {
         return Err("Unsupported data URL".to_string());
     }
     let Some((header, b64_raw)) = trimmed.split_once(',') else {
         return Err("Malformed data URL".to_string());
     };
-    let header_lower = header.to_ascii_lowercase();
-    if !header_lower.ends_with(";base64") || header_lower.contains("svg") {
+    let hb = header.as_bytes();
+    if hb.len() < 7
+        || !hb[hb.len() - 7..].eq_ignore_ascii_case(b";base64")
+        || find_ascii_case_insensitive(header, "svg").is_some()
+    {
         return Err("Only base64 raster images are allowed".to_string());
     }
-    let clean_b64: String = b64_raw
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .map(|b| b as char)
-        .collect();
     // Upper bound on base64 length for 50 MB raw image
-    if clean_b64.is_empty() || clean_b64.len() > ((MAX_LOCAL_IMAGE_BYTES / 3 + 2) * 4) {
-        return Err("Image data exceeds the 50 MB limit".to_string());
-    }
+    const MAX_B64_LEN: usize = (MAX_LOCAL_IMAGE_BYTES / 3 + 2) * 4;
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(clean_b64.as_bytes())
-        .map_err(|_| "Invalid base64 image payload".to_string())?;
+    let bytes = if !b64_raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if b64_raw.is_empty() || b64_raw.len() > MAX_B64_LEN {
+            return Err("Image data exceeds the 50 MB limit".to_string());
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(b64_raw.as_bytes())
+            .map_err(|_| "Invalid base64 image payload".to_string())?
+    } else {
+        let mut clean_b64 = Vec::with_capacity(b64_raw.len().min(MAX_B64_LEN));
+        for b in b64_raw.bytes() {
+            if !b.is_ascii_whitespace() {
+                if clean_b64.len() >= MAX_B64_LEN {
+                    return Err("Image data exceeds the 50 MB limit".to_string());
+                }
+                clean_b64.push(b);
+            }
+        }
+        if clean_b64.is_empty() {
+            return Err("Image data exceeds the 50 MB limit".to_string());
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&clean_b64)
+            .map_err(|_| "Invalid base64 image payload".to_string())?
+    };
     if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err("Image data exceeds the 50 MB limit".to_string());
     }
@@ -266,13 +307,16 @@ pub(super) fn ingest_dropped_data_image(
     let id = store
         .lock()
         .map_err(|_| "Media store unavailable".to_string())?
-        .insert(bytes, mime, name.clone())
+        .insert(bytes, mime, String::new())
         .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
     Ok((id, name, mime, size))
 }
 
-pub(super) fn decode_html_entities_for_scan(input: &str) -> String {
+pub(super) fn decode_html_entities_for_scan(input: &str) -> std::borrow::Cow<'_, str> {
     let bytes = input.as_bytes();
+    if !bytes.contains(&b'&') {
+        return std::borrow::Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -345,7 +389,7 @@ pub(super) fn decode_html_entities_for_scan(input: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 pub(super) fn compact_ascii_lower(s: &str) -> String {
@@ -404,27 +448,33 @@ pub(super) fn contains_forbidden_svg_uri(raw_val: &str, is_xmlns_attr: bool) -> 
 }
 
 pub(super) fn is_safe_svg_css(raw_css: &str) -> bool {
-    let decoded = decode_html_entities_for_scan(&decode_html_entities_for_scan(raw_css));
+    let decoded_once = decode_html_entities_for_scan(raw_css);
+    let decoded = decode_html_entities_for_scan(&decoded_once);
     // Reject CSS backslash escapes used to obfuscate `@import`, `expression(`, or `javascript:`
     if decoded.contains('\\') || decoded.contains('<') {
         return false;
     }
     // Strip CSS `/* ... */` comments; reject unclosed comments
-    let mut no_comments = String::with_capacity(decoded.len());
-    let bytes = decoded.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            if let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"*/") {
-                i = i + 2 + end_rel + 2;
-                continue;
+    let no_comments: std::borrow::Cow<'_, str> = if decoded.contains("/*") {
+        let mut buf = String::with_capacity(decoded.len());
+        let bytes = decoded.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"*/") {
+                    i = i + 2 + end_rel + 2;
+                    continue;
+                }
+                return false;
             }
-            return false;
+            let ch = decoded[i..].chars().next().unwrap();
+            buf.push(ch);
+            i += ch.len_utf8();
         }
-        let ch = decoded[i..].chars().next().unwrap();
-        no_comments.push(ch);
-        i += ch.len_utf8();
-    }
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(decoded.as_ref())
+    };
 
     let compact = compact_ascii_lower(&no_comments);
     if compact.contains("@import")
@@ -479,8 +529,17 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
     }
 
     let is_forbidden_tag = |local: &str| -> bool {
+        let b = local.as_bytes();
+        if b.is_empty() || b.len() > 16 || !local.is_ascii() {
+            return false;
+        }
+        let mut lower_buf = [0u8; 16];
+        for (dst, &src) in lower_buf.iter_mut().zip(b.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lowered = std::str::from_utf8(&lower_buf[..b.len()]).unwrap_or("");
         matches!(
-            local,
+            lowered,
             "script"
                 | "foreignobject"
                 | "iframe"
@@ -567,9 +626,8 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
             let local = close_name
                 .rsplit_once(':')
                 .map(|(_, l)| l)
-                .unwrap_or(close_name)
-                .to_ascii_lowercase();
-            if is_forbidden_tag(&local) {
+                .unwrap_or(close_name);
+            if is_forbidden_tag(local) {
                 return false;
             }
             i = i + 2 + gt_rel + 1;
@@ -593,12 +651,11 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
         let local_tag = raw_tag
             .rsplit_once(':')
             .map(|(_, l)| l)
-            .unwrap_or(raw_tag)
-            .to_ascii_lowercase();
-        if is_forbidden_tag(&local_tag) {
+            .unwrap_or(raw_tag);
+        if is_forbidden_tag(local_tag) {
             return false;
         }
-        if local_tag == "svg" {
+        if local_tag.eq_ignore_ascii_case("svg") {
             saw_svg_root = true;
         }
 
@@ -634,16 +691,16 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             }
             let attr_raw = &trimmed[attr_start..p];
-            let attr_lower = attr_raw.to_ascii_lowercase();
-            let local_attr = attr_lower
+            let local_attr = attr_raw
                 .rsplit_once(':')
                 .map(|(_, l)| l)
-                .unwrap_or(&attr_lower);
+                .unwrap_or(attr_raw);
 
             // Reject all `on*` event handlers (including namespaced `ev:onload`) and active attrs
-            if local_attr.starts_with("on")
-                || attr_lower.starts_with("on")
-                || matches!(local_attr, "srcdoc" | "formaction")
+            if (local_attr.len() >= 2 && local_attr.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
+                || (attr_raw.len() >= 2 && attr_raw.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
+                || local_attr.eq_ignore_ascii_case("srcdoc")
+                || local_attr.eq_ignore_ascii_case("formaction")
             {
                 return false;
             }
@@ -686,18 +743,20 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 ""
             };
 
-            let is_xmlns = attr_lower == "xmlns" || attr_lower.starts_with("xmlns:");
+            let is_xmlns = attr_raw.eq_ignore_ascii_case("xmlns")
+                || (attr_raw.len() >= 6
+                    && attr_raw.as_bytes()[..6].eq_ignore_ascii_case(b"xmlns:"));
             if contains_forbidden_svg_uri(attr_val, is_xmlns) {
                 return false;
             }
-            if local_attr == "style" && !is_safe_svg_css(attr_val) {
+            if local_attr.eq_ignore_ascii_case("style") && !is_safe_svg_css(attr_val) {
                 return false;
             }
         }
 
         i = p;
 
-        if local_tag == "style" && !self_closing {
+        if local_tag.eq_ignore_ascii_case("style") && !self_closing {
             let Some(close_rel) = find_ascii_case_insensitive(&trimmed[i..], "</") else {
                 return false;
             };

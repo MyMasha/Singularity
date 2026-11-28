@@ -69,14 +69,15 @@ fn planned_restart_flag_path(roaming_root: &Path) -> PathBuf {
 
 impl CrashReport {
     pub fn format_copyable_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::with_capacity(1024);
         out.push_str("=== SINGULARITY BROWSER CRASH REPORT ===\n");
-        out.push_str(&format!("Report ID : {}\n", self.id));
-        out.push_str(&format!("Version   : v{}\n", self.version));
-        out.push_str(&format!("Platform  : {}\n", self.os_arch));
-        out.push_str(&format!("Timestamp : {}\n", self.timestamp_unix));
-        out.push_str(&format!("Type      : {}\n", self.kind));
-        out.push_str(&format!("Summary   : {}\n", self.summary));
+        let _ = writeln!(out, "Report ID : {}", self.id);
+        let _ = writeln!(out, "Version   : v{}", self.version);
+        let _ = writeln!(out, "Platform  : {}", self.os_arch);
+        let _ = writeln!(out, "Timestamp : {}", self.timestamp_unix);
+        let _ = writeln!(out, "Type      : {}", self.kind);
+        let _ = writeln!(out, "Summary   : {}", self.summary);
         out.push_str("\n--- Details ---\n");
         out.push_str(self.details.trim());
         out.push('\n');
@@ -94,6 +95,9 @@ impl CrashReport {
 /// using `SeekFrom::End` so large log files are never loaded entirely into RAM.
 pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
+    if max_lines == 0 {
+        return String::new();
+    }
     let max_bytes: usize = 64 * 1024;
     let path = roaming_root.join("cef.log");
     let Ok(mut file) = std::fs::File::open(&path) else {
@@ -113,9 +117,12 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
         return String::new();
     }
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    let mut tail: Vec<&str> = Vec::with_capacity(max_lines);
+    for line in text.lines().rev().take(max_lines) {
+        tail.push(line);
+    }
+    tail.reverse();
+    tail.join("\n")
 }
 
 fn save_crash_report_to_disk(roaming_root: &Path, report: &CrashReport) {
@@ -201,7 +208,7 @@ pub fn anonymize_crash_text(raw: &str) -> String {
     let mut out = raw.to_string();
     for env_key in ["USERPROFILE", "HOME", "USERNAME", "USER"] {
         if let Ok(val) = std::env::var(env_key) {
-            if val.len() >= 3 {
+            if val.len() >= 3 && out.contains(&val) {
                 out = out.replace(&val, "<REDACTED>");
             }
         }

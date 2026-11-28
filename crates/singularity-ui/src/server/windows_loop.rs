@@ -2,6 +2,193 @@ use super::win32_native::*;
 use super::windows_state::*;
 use super::windows_tabs::*;
 use super::*;
+use tao::platform::windows::WindowExtWindows;
+
+fn sanitize_url_for_crash_or_log(url: &str, is_private: bool) -> String {
+    if is_private {
+        return "<private-tab>".to_string();
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return "<none>".to_string();
+    }
+    let without_query_or_frag = trimmed.split(['?', '#']).next().unwrap_or("");
+    let stripped = if let Some((scheme, rest)) = without_query_or_frag.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            format!("{scheme}://{host_port}{path}")
+        } else {
+            without_query_or_frag.to_string()
+        }
+    } else {
+        without_query_or_frag.to_string()
+    };
+    crate::crash_guard::anonymize_crash_text(&stripped)
+}
+
+const ACTIVE_CEF_PUMP_MS: u64 = 16;
+const POPUP_CEF_PUMP_MS: u64 = 50;
+const IDLE_CEF_PUMP_MS: u64 = 600;
+const MINIMIZED_CEF_PUMP_MS: u64 = 1000;
+const ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(350);
+
+fn compute_cef_pump_ceiling_ms(
+    all_minimized: bool,
+    has_auto_popup: bool,
+    last_activity_elapsed: Duration,
+    smoke_active: bool,
+) -> u64 {
+    if smoke_active {
+        ACTIVE_CEF_PUMP_MS
+    } else if all_minimized {
+        MINIMIZED_CEF_PUMP_MS
+    } else if has_auto_popup {
+        POPUP_CEF_PUMP_MS
+    } else if last_activity_elapsed < ACTIVITY_BURST_WINDOW {
+        ACTIVE_CEF_PUMP_MS
+    } else {
+        IDLE_CEF_PUMP_MS
+    }
+}
+
+/// Applies in-memory media timestamps and scroll offsets to `saved_tabs` in O(M + N) time
+/// (with zero allocations when no tab has active media/scroll progress).
+fn apply_live_media_and_scroll_to_saved_tabs(
+    st: &BrowserWindowState,
+    saved_tabs: &mut [SavedTabEntry],
+) {
+    if saved_tabs.is_empty()
+        || (st.tab_media_times.is_empty() && st.tab_scroll_ys.is_empty())
+    {
+        return;
+    }
+    let mut progress_by_url: HashMap<String, (u64, u32)> = HashMap::new();
+    for (&tid, u) in &st.tab_last_urls {
+        let t = st.tab_media_times.get(&tid).copied().unwrap_or(0);
+        let sy = st.tab_scroll_ys.get(&tid).copied().unwrap_or(0);
+        if t >= 2 || sy > 0 {
+            progress_by_url.insert(normalize_url_without_media_time(u), (t, sy));
+        }
+    }
+    if progress_by_url.is_empty() {
+        return;
+    }
+    for entry in saved_tabs {
+        let norm_u = normalize_url_without_media_time(&entry.url);
+        if let Some(&(t, sy)) = progress_by_url.get(&norm_u) {
+            if t >= 2 {
+                entry.media_time_sec = Some(t);
+            }
+            if sy > 0 {
+                entry.scroll_y = Some(sy);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_xbutton_navigation(
+    windows: &mut HashMap<tao::window::WindowId, BrowserWindowState>,
+    prev_xbtn1_down: &mut bool,
+    prev_xbtn2_down: &mut bool,
+    bind_port: u16,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) -> bool {
+    // Edge-triggered mouse side-button (XBUTTON1 = Back, XBUTTON2 = Forward) fallback when
+    // Singularity is foreground so mouse shortcuts also work over PDFs, loading pages, and
+    // sandboxed cross-origin iframes (invoked strictly on OS input wakeups, never idle ticks).
+    const VK_XBUTTON1: i32 = 0x05;
+    const VK_XBUTTON2: i32 = 0x06;
+    let x1_down = unsafe { ((GetAsyncKeyState(VK_XBUTTON1) as u16) & 0x8000) != 0 };
+    let x2_down = unsafe { ((GetAsyncKeyState(VK_XBUTTON2) as u16) & 0x8000) != 0 };
+    let x1_edge = x1_down && !*prev_xbtn1_down;
+    let x2_edge = x2_down && !*prev_xbtn2_down;
+    *prev_xbtn1_down = x1_down;
+    *prev_xbtn2_down = x2_down;
+    if !(x1_edge || x2_edge) {
+        return false;
+    }
+    let fg = get_win32_foreground_hwnd();
+    if fg.is_null() {
+        return false;
+    }
+    let fg_wid = windows
+        .iter()
+        .find(|(_, w)| {
+            let wh = w.window.hwnd() as *mut core::ffi::c_void;
+            wh == fg || is_win32_focus_inside_popup(wh)
+        })
+        .map(|(id, _)| *id);
+    if let Some(target_wid) = fg_wid {
+        if let Some(st) = windows.get_mut(&target_wid) {
+            if !st.overlay_open {
+                let is_private = shared_shell
+                    .lock()
+                    .map(|s| s.private_browsing_active)
+                    .unwrap_or(false);
+                if x1_edge {
+                    perform_tab_go_back(
+                        target_wid,
+                        st,
+                        bind_port,
+                        is_private,
+                        enable_widevine_drm,
+                        root_dir,
+                        incognito_ctx,
+                        drm_web_context,
+                        proxy,
+                        shared_shell,
+                        download_resolver,
+                    );
+                } else if x2_edge {
+                    perform_tab_go_forward(
+                        target_wid,
+                        st,
+                        bind_port,
+                        is_private,
+                        enable_widevine_drm,
+                        root_dir,
+                        incognito_ctx,
+                        drm_web_context,
+                        proxy,
+                        shared_shell,
+                        download_resolver,
+                    );
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flush_dirty_stores(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    history_dirty: &mut bool,
+    bookmarks_dirty: &mut bool,
+) {
+    if *history_dirty || *bookmarks_dirty {
+        let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        if *history_dirty {
+            let _ = shell.roaming.save_profile();
+            let _ = shell.save_history_store();
+            *history_dirty = false;
+        }
+        if *bookmarks_dirty {
+            let _ = shell.save_bookmarks_store();
+            *bookmarks_dirty = false;
+        }
+    }
+}
 
 pub(super) fn run_windows_frameless_browser(
     bind_port: u16,
@@ -89,7 +276,9 @@ pub(super) fn run_windows_frameless_browser(
     // Capture previous session's `cef.log` tail BEFORE `CefRuntimeGuard::initialize()` opens and
     // truncates `cef.log`, so any real crash report preserves the dead session's actual error lines!
     let prev_cef_log_tail = if smoke_opt.is_none() {
-        crate::crash_guard::read_cef_log_tail(&root_dir, 40)
+        crate::crash_guard::anonymize_crash_text(&crate::crash_guard::read_cef_log_tail(
+            &root_dir, 40,
+        ))
     } else {
         String::new()
     };
@@ -114,6 +303,8 @@ pub(super) fn run_windows_frameless_browser(
         }
     };
 
+    let cef_pump_immediate_queued = Arc::new(AtomicBool::new(false));
+    let pump_queued_cb = Arc::clone(&cef_pump_immediate_queued);
     let pump_proxy = proxy.clone();
     let relaunch_proxy = proxy.clone();
     let cef_guard_res = CefRuntimeGuard::initialize(
@@ -123,7 +314,13 @@ pub(super) fn run_windows_frameless_browser(
         cef_verbose,
         enable_widevine_drm,
         Arc::new(move |delay_ms| {
-            let _ = pump_proxy.send_event(WinEvent::CefPump(delay_ms));
+            if delay_ms <= 0 {
+                if !pump_queued_cb.swap(true, Ordering::AcqRel) {
+                    let _ = pump_proxy.send_event(WinEvent::CefPump(0));
+                }
+            } else {
+                let _ = pump_proxy.send_event(WinEvent::CefPump(delay_ms));
+            }
         }),
         Arc::new(move || {
             let _ = relaunch_proxy.send_event(WinEvent::OpenNewWindowInProcess);
@@ -196,10 +393,14 @@ pub(super) fn run_windows_frameless_browser(
         ));
     }
 
-    // Synchronously warm Chromium's persistent SQLite CookieStore AND hydrate any missing encrypted
-    // Roaming auth cookies BEFORE initial restored tabs navigate — preventing the "appeared logged
-    // out until manual F5 refresh" startup race!
+    // Synchronously repair any corrupted/duplicate Google auth cookies left over from earlier
+    // versions (eliminating `accounts.google.com/CookieMismatch`), then warm Chromium's SQLite
+    // CookieStore AND hydrate any missing encrypted Roaming auth cookies BEFORE restored tabs
+    // navigate — preventing the "appeared logged out until manual F5 refresh" startup race!
     if smoke_opt.is_none() {
+        let _repaired = cef_runtime::repair_corrupted_google_cookies_cef_sync(
+            Duration::from_millis(1500),
+        );
         let _hydrated = cef_runtime::hydrate_cookies_from_roaming_cef_sync(
             &shared_shell,
             Duration::from_millis(1500),
@@ -311,6 +512,8 @@ pub(super) fn run_windows_frameless_browser(
     let mut history_dirty = false;
     let mut bookmarks_dirty = false;
     let mut last_cookie_hygiene_at: Option<std::time::Instant> = None;
+    let mut last_google_cookie_mismatch_repair_at: Option<std::time::Instant> = None;
+    let mut google_cookie_mismatch_repair_count: u32 = 0;
     let mut last_shortcut_at = std::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
@@ -331,23 +534,7 @@ pub(super) fn run_windows_frameless_browser(
         }
         if let Some(mut sess) = sess_opt {
             // Apply latest in-memory media timestamps & scroll offsets before writing close snapshot
-            for (&tid, u) in &st.tab_last_urls {
-                let t = st.tab_media_times.get(&tid).copied().unwrap_or(0);
-                let sy = st.tab_scroll_ys.get(&tid).copied().unwrap_or(0);
-                if t >= 2 || sy > 0 {
-                    let norm_u = normalize_url_without_media_time(u);
-                    for entry in &mut sess.saved_tabs {
-                        if normalize_url_without_media_time(&entry.url) == norm_u {
-                            if t >= 2 {
-                                entry.media_time_sec = Some(t);
-                            }
-                            if sy > 0 {
-                                entry.scroll_y = Some(sy);
-                            }
-                        }
-                    }
-                }
-            }
+            apply_live_media_and_scroll_to_saved_tabs(st, &mut sess.saved_tabs);
             if sess.saved_tabs.is_empty() {
                 shell.roaming.delete_window_session_for(&st.session_id);
             } else {
@@ -380,23 +567,7 @@ pub(super) fn run_windows_frameless_browser(
         if let Ok(mut map) = cfg.window_sessions.lock() {
             for st in wins.values() {
                 if let Some(sess) = map.get_mut(&st.session_id) {
-                    for (&tid, u) in &st.tab_last_urls {
-                        let t = st.tab_media_times.get(&tid).copied().unwrap_or(0);
-                        let sy = st.tab_scroll_ys.get(&tid).copied().unwrap_or(0);
-                        if t >= 2 || sy > 0 {
-                            let norm_u = normalize_url_without_media_time(u);
-                            for entry in &mut sess.saved_tabs {
-                                if normalize_url_without_media_time(&entry.url) == norm_u {
-                                    if t >= 2 {
-                                        entry.media_time_sec = Some(t);
-                                    }
-                                    if sy > 0 {
-                                        entry.scroll_y = Some(sy);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    apply_live_media_and_scroll_to_saved_tabs(st, &mut sess.saved_tabs);
                     if !sess.saved_tabs.is_empty() {
                         live_files.push(crate::roaming_store::WindowSessionFile {
                             window_id: st.session_id.clone(),
@@ -426,21 +597,84 @@ pub(super) fn run_windows_frameless_browser(
     }
 
 
+    let try_auto_repair_google_cookie_mismatch =
+        |st: &mut BrowserWindowState,
+         tab_id: u64,
+         url: &str,
+         shared: &Arc<Mutex<SingularityBrowserShell>>,
+         last_global_at: &mut Option<std::time::Instant>,
+         global_repair_count: &mut u32|
+         -> bool {
+            if !cef_runtime::is_google_cookie_mismatch_url(url) {
+                return false;
+            }
+            let is_private = shared
+                .lock()
+                .map(|s| s.private_browsing_active)
+                .unwrap_or(false);
+            if is_private {
+                return false;
+            }
+            const COOLDOWN: Duration = Duration::from_secs(60);
+            if last_global_at.is_some_and(|t| t.elapsed() < COOLDOWN)
+                || st
+                    .tab_cookie_mismatch_repaired_at
+                    .get(&tab_id)
+                    .is_some_and(|t| t.elapsed() < COOLDOWN)
+            {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            *last_global_at = Some(now);
+            st.tab_cookie_mismatch_repaired_at.insert(tab_id, now);
+            let escalate = *global_repair_count > 0;
+            *global_repair_count = global_repair_count.saturating_add(1);
+
+            let prev_url = st.tab_last_urls.get(&tab_id).map(String::as_str);
+            let hist_entries: &[String] = st
+                .tab_nav_history
+                .get(&tab_id)
+                .map(|h| h.entries.as_slice())
+                .unwrap_or(&[]);
+            let recovery_url =
+                cef_runtime::select_google_cookie_mismatch_recovery_url(prev_url, hist_entries);
+
+            let repaired = cef_runtime::recover_google_cookie_mismatch_cef_sync(
+                Duration::from_millis(1200),
+                escalate,
+            );
+            eprintln!(
+                "[singularity-cef] Detected accounts.google.com/CookieMismatch on tab {} (escalate={}) -> repaired/purged {} cookie(s), reloading recovery URL.",
+                tab_id, escalate, repaired
+            );
+            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                b.load_url(&recovery_url);
+            }
+            true
+        };
+
     let mut cef_private_mode_applied = shared_shell
         .lock()
         .map(|s| s.private_browsing_active)
         .unwrap_or(false);
     let mut prev_xbtn1_down = false;
     let mut prev_xbtn2_down = false;
+    let mut last_activity_at = std::time::Instant::now();
+    let mut woke_for_os_event = false;
 
     event_loop.run(move |event, elwt, control_flow| {
-        let fallback_pump_ms: u64 = if windows.values().all(|st| st.was_minimized) {
-            100
-        } else {
-            16
-        };
         let now_tick = std::time::Instant::now();
-        let max_deadline = now_tick + Duration::from_millis(fallback_pump_ms);
+        let all_minimized = windows.values().all(|st| st.was_minimized);
+        let has_auto_popup = windows
+            .values()
+            .any(|st| st.ext_popup.as_ref().is_some_and(|p| p.auto_dismiss));
+        let pump_ceiling_ms = compute_cef_pump_ceiling_ms(
+            all_minimized,
+            has_auto_popup,
+            now_tick.saturating_duration_since(last_activity_at),
+            smoke_tracker.is_some(),
+        );
+        let max_deadline = now_tick + Duration::from_millis(pump_ceiling_ms);
         if next_cef_pump > max_deadline {
             next_cef_pump = max_deadline;
         }
@@ -452,78 +686,42 @@ pub(super) fn run_windows_frameless_browser(
 
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                cef_pump_immediate_queued.store(false, Ordering::Release);
                 cef_runtime::pump_cef_message_loop();
-                next_cef_pump = std::time::Instant::now() + Duration::from_millis(fallback_pump_ms);
+                next_cef_pump =
+                    std::time::Instant::now() + Duration::from_millis(pump_ceiling_ms);
+            }
+            Event::NewEvents(StartCause::WaitCancelled { .. }) => {
+                woke_for_os_event = true;
             }
             Event::MainEventsCleared => {
                 let now = std::time::Instant::now();
+                let check_xbtn = woke_for_os_event
+                    || (!all_minimized
+                        && now.saturating_duration_since(last_activity_at) < ACTIVITY_BURST_WINDOW);
+                woke_for_os_event = false;
+                if check_xbtn
+                    && poll_xbutton_navigation(
+                        &mut windows,
+                        &mut prev_xbtn1_down,
+                        &mut prev_xbtn2_down,
+                        bind_port,
+                        enable_widevine_drm,
+                        &root_dir,
+                        &mut incognito_ctx,
+                        &mut drm_web_context,
+                        &proxy,
+                        &shared_shell,
+                        &download_resolver,
+                    )
+                {
+                    last_activity_at = now;
+                }
                 if now >= next_cef_pump {
+                    cef_pump_immediate_queued.store(false, Ordering::Release);
                     cef_runtime::pump_cef_message_loop();
                     next_cef_pump =
-                        std::time::Instant::now() + Duration::from_millis(fallback_pump_ms);
-
-                    // Edge-triggered mouse side-button (XBUTTON1 = Back, XBUTTON2 = Forward)
-                    // fallback when Singularity is foreground so mouse shortcuts also work over
-                    // PDFs, loading pages, and sandboxed cross-origin iframes (debounced with DOM).
-                    const VK_XBUTTON1: i32 = 0x05;
-                    const VK_XBUTTON2: i32 = 0x06;
-                    let x1_down = unsafe { ((GetAsyncKeyState(VK_XBUTTON1) as u16) & 0x8000) != 0 };
-                    let x2_down = unsafe { ((GetAsyncKeyState(VK_XBUTTON2) as u16) & 0x8000) != 0 };
-                    let x1_edge = x1_down && !prev_xbtn1_down;
-                    let x2_edge = x2_down && !prev_xbtn2_down;
-                    prev_xbtn1_down = x1_down;
-                    prev_xbtn2_down = x2_down;
-                    if x1_edge || x2_edge {
-                        let fg = get_win32_foreground_hwnd();
-                        if !fg.is_null() {
-                            let fg_wid = windows
-                                .iter()
-                                .find(|(_, w)| {
-                                    let wh = w.window.hwnd() as *mut core::ffi::c_void;
-                                    wh == fg || is_win32_focus_inside_popup(wh)
-                                })
-                                .map(|(id, _)| *id);
-                            if let Some(target_wid) = fg_wid {
-                                if let Some(st) = windows.get_mut(&target_wid) {
-                                    if !st.overlay_open {
-                                        let is_private = shared_shell
-                                            .lock()
-                                            .map(|s| s.private_browsing_active)
-                                            .unwrap_or(false);
-                                        if x1_edge {
-                                            perform_tab_go_back(
-                                                target_wid,
-                                                st,
-                                                bind_port,
-                                                is_private,
-                                                enable_widevine_drm,
-                                                &root_dir,
-                                                &mut incognito_ctx,
-                                                &mut drm_web_context,
-                                                &proxy,
-                                                &shared_shell,
-                                                &download_resolver,
-                                            );
-                                        } else if x2_edge {
-                                            perform_tab_go_forward(
-                                                target_wid,
-                                                st,
-                                                bind_port,
-                                                is_private,
-                                                enable_widevine_drm,
-                                                &root_dir,
-                                                &mut incognito_ctx,
-                                                &mut drm_web_context,
-                                                &proxy,
-                                                &shared_shell,
-                                                &download_resolver,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        std::time::Instant::now() + Duration::from_millis(pump_ceiling_ms);
                 }
                 *control_flow = if cef_guard.is_some() {
                     ControlFlow::WaitUntil(next_cef_pump)
@@ -541,6 +739,7 @@ pub(super) fn run_windows_frameless_browser(
                     },
                 ..
             } => {
+                last_activity_at = std::time::Instant::now();
                 if let Some(st) = windows.get_mut(&window_id) {
                     if !st.overlay_open && (xbtn == 1 || xbtn == 2) {
                         let is_private = shared_shell
@@ -599,18 +798,7 @@ pub(super) fn run_windows_frameless_browser(
                     persist_window_on_close(&st, others_alive, &cfg_clone, &shared_shell);
                     st.close_cleanly();
                     if windows.is_empty() {
-                        if history_dirty || bookmarks_dirty {
-                            let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
-                            if history_dirty {
-                                let _ = shell.roaming.save_profile();
-                                let _ = shell.save_history_store();
-                                history_dirty = false;
-                            }
-                            if bookmarks_dirty {
-                                let _ = shell.save_bookmarks_store();
-                                bookmarks_dirty = false;
-                            }
-                        }
+                        flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
                         cef_runtime::run_cookie_hygiene_cef(&shared_shell, true, true, None);
                         for _ in 0..8 {
                             cef_runtime::pump_cef_message_loop();
@@ -652,6 +840,7 @@ pub(super) fn run_windows_frameless_browser(
                 event: WindowEvent::Focused(true),
                 ..
             } => {
+                last_activity_at = std::time::Instant::now();
                 if let Some(st) = windows.get_mut(&window_id) {
                     if let Some(ref p) = st.ext_popup {
                         let inside_popup =
@@ -704,6 +893,7 @@ pub(super) fn run_windows_frameless_browser(
                 event: WindowEvent::Resized(new_size),
                 ..
             } => {
+                last_activity_at = std::time::Instant::now();
                 if let Some(st) = windows.get_mut(&window_id) {
                     if new_size.width == 0 || new_size.height == 0 {
                         st.was_minimized = true;
@@ -758,6 +948,7 @@ pub(super) fn run_windows_frameless_browser(
                 event: WindowEvent::Moved(_),
                 ..
             } => {
+                last_activity_at = std::time::Instant::now();
                 if let Some(st) = windows.get_mut(&window_id) {
                     let should_close = st
                         .ext_popup
@@ -776,22 +967,23 @@ pub(super) fn run_windows_frameless_browser(
             Event::UserEvent(win_evt) => match win_evt {
                 WinEvent::CefPump(delay_ms) => {
                     if delay_ms <= 0 {
+                        cef_pump_immediate_queued.store(false, Ordering::Release);
                         cef_runtime::pump_cef_message_loop();
                         next_cef_pump =
-                            std::time::Instant::now() + Duration::from_millis(fallback_pump_ms);
+                            std::time::Instant::now() + Duration::from_millis(pump_ceiling_ms);
                         // Auto-dismiss an open extension popup cleanly if the user clicked directly
                         // back onto a main Singularity web tab (where child HWND activation may not
                         // resend WM_SETFOCUS to the top-level parent window).
-                        let has_auto_popup = windows.values().any(|w| {
-                            w.ext_popup
-                                .as_ref()
-                                .map(|p| {
-                                    p.auto_dismiss
-                                        && p.opened_at.elapsed() >= Duration::from_millis(500)
-                                })
-                                .unwrap_or(false)
-                        });
-                        if has_auto_popup {
+                        let has_auto_popup_ready = has_auto_popup
+                            && windows.values().any(|w| {
+                                w.ext_popup
+                                    .as_ref()
+                                    .is_some_and(|p| {
+                                        p.auto_dismiss
+                                            && p.opened_at.elapsed() >= Duration::from_millis(500)
+                                    })
+                            });
+                        if has_auto_popup_ready {
                             let fg = get_win32_foreground_hwnd();
                             let fg_is_main_win = !fg.is_null()
                                 && windows
@@ -819,7 +1011,7 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     } else {
                         let target = std::time::Instant::now()
-                            + Duration::from_millis((delay_ms as u64).min(fallback_pump_ms));
+                            + Duration::from_millis((delay_ms as u64).min(pump_ceiling_ms));
                         if target < next_cef_pump {
                             next_cef_pump = target;
                         }
@@ -1320,14 +1512,21 @@ pub(super) fn run_windows_frameless_browser(
                         error_text,
                         failed_url,
                     } => {
+                        let is_private = !is_ui
+                            && shared_shell
+                                .lock()
+                                .map(|s| s.private_browsing_active)
+                                .unwrap_or(false);
+                        let safe_url = sanitize_url_for_crash_or_log(&failed_url, is_private);
+                        let safe_err_text = crate::crash_guard::anonymize_crash_text(&error_text);
                         eprintln!(
                             "Singularity CEF LoadError (is_ui={}, tab={}, code={}, text={}, url={})",
-                            is_ui, tab_id, error_code, error_text, failed_url
+                            is_ui, tab_id, error_code, safe_err_text, safe_url
                         );
                         if let Some(ref mut sm) = smoke_tracker {
                             let msg = format!(
                                 "LoadError(is_ui={}, code={}, text={}, url={})",
-                                is_ui, error_code, error_text, failed_url
+                                is_ui, error_code, safe_err_text, safe_url
                             );
                             sm.log(&msg);
                             if is_ui && sm.fatal_error.is_none() {
@@ -1357,9 +1556,14 @@ pub(super) fn run_windows_frameless_browser(
                         error_code,
                         error_string,
                     } => {
+                        let safe_err_string = if error_string.is_empty() {
+                            "<none>".to_string()
+                        } else {
+                            crate::crash_guard::anonymize_crash_text(&error_string)
+                        };
                         eprintln!(
                             "Singularity CEF RenderProcessTerminated (is_ui={}, tab={}, status={}, code={}, err={})",
-                            is_ui, tab_id, status, error_code, error_string
+                            is_ui, tab_id, status, error_code, safe_err_string
                         );
                         // Ignore late teardown notifications for web tabs that were already closed.
                         let live_tab = is_ui
@@ -1372,35 +1576,42 @@ pub(super) fn run_windows_frameless_browser(
                         if let Some(ref mut sm) = smoke_tracker {
                             let msg = format!(
                                 "RenderProcessTerminated(is_ui={}, status={}, code={}, err={})",
-                                is_ui, status, error_code, error_string
+                                is_ui, status, error_code, safe_err_string
                             );
                             sm.log(&msg);
                             if is_ui && sm.fatal_error.is_none() {
                                 sm.fatal_error = Some(msg);
                             }
                         } else {
+                            let is_private = !is_ui
+                                && shared_shell
+                                    .lock()
+                                    .map(|s| s.private_browsing_active)
+                                    .unwrap_or(false);
                             let tab_url = windows
                                 .get(&wid)
                                 .and_then(|st| st.tab_last_urls.get(&tab_id).cloned())
                                 .unwrap_or_default();
+                            let safe_tab_url =
+                                sanitize_url_for_crash_or_log(&tab_url, is_private);
                             let kind = if is_ui {
                                 "cef_ui_renderer_crash"
                             } else {
                                 "cef_tab_renderer_crash"
                             };
-                            let summary = format!(
+                            let summary = crate::crash_guard::anonymize_crash_text(&format!(
                                 "Chromium renderer terminated (is_ui={}, tab={}, status={}, code={})",
                                 is_ui, tab_id, status, error_code
-                            );
-                            let details = format!(
+                            ));
+                            let details = crate::crash_guard::anonymize_crash_text(&format!(
                                 "Component  : {}\nTab ID     : {}\nURL        : {}\nStatus     : {}\nError Code : {}\nError Text : {}",
                                 if is_ui { "Browser UI Shell" } else { "Web Tab Renderer" },
                                 tab_id,
-                                if tab_url.is_empty() { "<none>" } else { &tab_url },
+                                safe_tab_url,
                                 status,
                                 error_code,
-                                if error_string.is_empty() { "<none>" } else { &error_string }
-                            );
+                                safe_err_string
+                            ));
                             let rep = crate::crash_guard::record_runtime_error_report(
                                 &root_dir, kind, &summary, &details,
                             );
@@ -1556,10 +1767,10 @@ pub(super) fn run_windows_frameless_browser(
                                         b.set_audio_muted(next_muted);
                                         emit_ui_sync(
                                             &st.ui_browser,
-                                            &serde_json::json!({
-                                                "tab_id": st.active_tab_id,
-                                                "audio_muted": next_muted
-                                            }),
+                                            &UiAudioMutedSync {
+                                                tab_id: st.active_tab_id,
+                                                audio_muted: next_muted,
+                                            },
                                         );
                                     }
                                 }
@@ -1582,10 +1793,10 @@ pub(super) fn run_windows_frameless_browser(
                                                         .unwrap_or(0);
                                                     emit_ui_sync(
                                                         &st.ui_browser,
-                                                        &serde_json::json!({
-                                                            "shortcut": act,
-                                                            "shortcut_index": idx
-                                                        }),
+                                                        &UiShortcutSync {
+                                                            shortcut: act,
+                                                            shortcut_index: idx,
+                                                        },
                                                     );
                                                 }
                                             } else if val.is_object() {
@@ -1603,10 +1814,10 @@ pub(super) fn run_windows_frameless_browser(
                             if tab_id == st.active_tab_id {
                                 emit_ui_sync(
                                     &st.ui_browser,
-                                    &serde_json::json!({
-                                        "tab_id": tab_id,
-                                        "status_message": value
-                                    }),
+                                    &UiStatusMessageSync {
+                                        tab_id,
+                                        status_message: &value,
+                                    },
                                 );
                             }
                         }
@@ -1616,10 +1827,10 @@ pub(super) fn run_windows_frameless_browser(
                             if tab_id == st.active_tab_id {
                                 emit_ui_sync(
                                     &st.ui_browser,
-                                    &serde_json::json!({
-                                        "tab_id": tab_id,
-                                        "loading_progress": progress
-                                    }),
+                                    &UiLoadingProgressSync {
+                                        tab_id,
+                                        loading_progress: progress,
+                                    },
                                 );
                             }
                         }
@@ -1634,7 +1845,7 @@ pub(super) fn run_windows_frameless_browser(
                             {
                                 eprintln!(
                                     "[singularity-ui] Self-healing ui_browser: unexpected main-frame navigation '{}' -> reloading local UI shell",
-                                    url
+                                    sanitize_url_for_crash_or_log(&url, false)
                                 );
                                 if let Some(st) = windows.get_mut(&wid) {
                                     let fresh_nonce = cfg_clone.mint_bootstrap_nonce();
@@ -1650,6 +1861,16 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         }
                         if let Some(st) = windows.get_mut(&wid) {
+                            if try_auto_repair_google_cookie_mismatch(
+                                st,
+                                tab_id,
+                                &url,
+                                &shared_shell,
+                                &mut last_google_cookie_mismatch_repair_at,
+                                &mut google_cookie_mismatch_repair_count,
+                            ) {
+                                return;
+                            }
                             if st
                                 .tab_last_urls
                                 .get(&tab_id)
@@ -1667,19 +1888,24 @@ pub(super) fn run_windows_frameless_browser(
                                 .entry(tab_id)
                                 .or_insert_with(TabNavHistory::new_with_home)
                                 .record_url(&url);
-                            let mut payload = serde_json::json!({ "tab_id": tab_id, "url": url });
-                            if st
+                            let drm_service = if st
                                 .tab_browsers
                                 .get(&tab_id)
                                 .map(|b| b.is_drm())
                                 .unwrap_or(false)
                             {
-                                if let Some(svc) = crate::drm_webview::drm_service_label(&url) {
-                                    payload["drm_service"] =
-                                        serde_json::Value::String(svc.to_string());
-                                }
-                            }
-                            emit_ui_sync(&st.ui_browser, &payload);
+                                crate::drm_webview::drm_service_label(&url)
+                            } else {
+                                None
+                            };
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &UiTabUrlSync {
+                                    tab_id,
+                                    url: &url,
+                                    drm_service,
+                                },
+                            );
                             if tab_id == st.active_tab_id {
                                 emit_tab_nav_state(st, tab_id);
                             }
@@ -1702,6 +1928,16 @@ pub(super) fn run_windows_frameless_browser(
                     CefCallbackEvent::AddressChanged { tab_id, url } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             if tab_id == 0 {
+                                return;
+                            }
+                            if try_auto_repair_google_cookie_mismatch(
+                                st,
+                                tab_id,
+                                &url,
+                                &shared_shell,
+                                &mut last_google_cookie_mismatch_repair_at,
+                                &mut google_cookie_mismatch_repair_count,
+                            ) {
                                 return;
                             }
                             let changed = st
@@ -1727,20 +1963,24 @@ pub(super) fn run_windows_frameless_browser(
                                     .entry(tab_id)
                                     .or_insert_with(TabNavHistory::new_with_home)
                                     .record_url(&url);
-                                let mut payload =
-                                    serde_json::json!({ "tab_id": tab_id, "url": url });
-                                if st
+                                let drm_service = if st
                                     .tab_browsers
                                     .get(&tab_id)
                                     .map(|b| b.is_drm())
                                     .unwrap_or(false)
                                 {
-                                    if let Some(svc) = crate::drm_webview::drm_service_label(&url) {
-                                        payload["drm_service"] =
-                                            serde_json::Value::String(svc.to_string());
-                                    }
-                                }
-                                emit_ui_sync(&st.ui_browser, &payload);
+                                    crate::drm_webview::drm_service_label(&url)
+                                } else {
+                                    None
+                                };
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &UiTabUrlSync {
+                                        tab_id,
+                                        url: &url,
+                                        drm_service,
+                                    },
+                                );
                                 if tab_id == st.active_tab_id {
                                     emit_tab_nav_state(st, tab_id);
                                 }
@@ -1782,6 +2022,16 @@ pub(super) fn run_windows_frameless_browser(
                                 .get(&tab_id)
                                 .and_then(read_live_http_url)
                                 .unwrap_or(url);
+                            if try_auto_repair_google_cookie_mismatch(
+                                st,
+                                tab_id,
+                                &final_url,
+                                &shared_shell,
+                                &mut last_google_cookie_mismatch_repair_at,
+                                &mut google_cookie_mismatch_repair_count,
+                            ) {
+                                return;
+                            }
                             st.tab_last_urls.insert(tab_id, final_url.clone());
                             if (200..400).contains(&http_status) {
                                 st.tab_crash_recoveries.remove(&tab_id);
@@ -1843,10 +2093,11 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             emit_ui_sync(
                                 &st.ui_browser,
-                                &serde_json::json!({
-                                    "tab_id": tab_id,
-                                    "url": final_url
-                                }),
+                                &UiTabUrlSync {
+                                    tab_id,
+                                    url: &final_url,
+                                    drm_service: None,
+                                },
                             );
                         }
                     }
@@ -1861,7 +2112,9 @@ pub(super) fn run_windows_frameless_browser(
                                 .and_then(read_live_http_url)
                                 .or_else(|| st.tab_last_urls.get(&tab_id).cloned());
                             if let Some(ref u) = live_url {
-                                st.tab_last_urls.insert(tab_id, u.clone());
+                                if st.tab_last_urls.get(&tab_id).map(String::as_str) != Some(u.as_str()) {
+                                    st.tab_last_urls.insert(tab_id, u.clone());
+                                }
                                 let mut shell =
                                     shared_shell.lock().unwrap_or_else(|e| e.into_inner());
                                 if !shell.private_browsing_active {
@@ -1895,14 +2148,14 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                 }
                             }
-                            let mut payload = serde_json::json!({
-                                "tab_id": tab_id,
-                                "title": title
-                            });
-                            if let Some(u) = live_url {
-                                payload["url"] = serde_json::Value::String(u);
-                            }
-                            emit_ui_sync(&st.ui_browser, &payload);
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &UiTabTitleSync {
+                                    tab_id,
+                                    title: &title,
+                                    url: live_url.as_deref(),
+                                },
+                            );
                         }
                     }
                     CefCallbackEvent::FaviconChanged {
@@ -1922,10 +2175,10 @@ pub(super) fn run_windows_frameless_browser(
                             st.last_favicon_at.insert(tab_id, now);
                             emit_ui_sync(
                                 &st.ui_browser,
-                                &serde_json::json!({
-                                    "tab_id": tab_id,
-                                    "favicon_url": favicon_url
-                                }),
+                                &UiFaviconSync {
+                                    tab_id,
+                                    favicon_url: &favicon_url,
+                                },
                             );
                         }
                     }
@@ -2135,11 +2388,11 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                                 emit_ui_sync(
                                     &st.ui_browser,
-                                    &serde_json::json!({
-                                        "tab_id": tab_id,
-                                        "media_time_sec": time_sec,
-                                        "scroll_y": scroll_y
-                                    }),
+                                    &UiMediaStateSync {
+                                        tab_id,
+                                        media_time_sec: time_sec,
+                                        scroll_y,
+                                    },
                                 );
                                 let mut should_flush_checkpoint = false;
                                 if last_media_disk_flush.elapsed() >= Duration::from_secs(6) {
@@ -2156,8 +2409,6 @@ pub(super) fn run_windows_frameless_browser(
                                         )
                                     {
                                         shell.roaming.schedule_save_profile();
-                                        history_dirty = false;
-                                        last_history_disk_flush = std::time::Instant::now();
                                     }
                                     last_media_disk_flush = std::time::Instant::now();
                                 }
@@ -2200,6 +2451,7 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                     CefCallbackEvent::UiIpc(raw) => {
+                        last_activity_at = std::time::Instant::now();
                         let Ok(cmd) = serde_json::from_str::<UiIpcCmd>(&raw) else {
                             return;
                         };
@@ -2212,7 +2464,9 @@ pub(super) fn run_windows_frameless_browser(
                                     st.sync_maximized(true);
                                     emit_ui_sync(
                                         &st.ui_browser,
-                                        &serde_json::json!({ "ram_active_count": st.tab_browsers.len() }),
+                                        &UiRamCountSync {
+                                            ram_active_count: st.tab_browsers.len(),
+                                        },
                                     );
                                     if smoke_tracker.is_none() {
                                         if let Some(rep) = pending_crash_report.take() {
@@ -2422,13 +2676,11 @@ pub(super) fn run_windows_frameless_browser(
                                     );
                                     st.close_cleanly();
                                     if windows.is_empty() {
-                                        if history_dirty {
-                                            let shell = shared_shell
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            let _ = shell.roaming.save_profile();
-                                            history_dirty = false;
-                                        }
+                                        flush_dirty_stores(
+                                            &shared_shell,
+                                            &mut history_dirty,
+                                            &mut bookmarks_dirty,
+                                        );
                                         cef_runtime::run_cookie_hygiene_cef(
                                             &shared_shell,
                                             true,
@@ -2598,11 +2850,11 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     emit_ui_sync(
                                         &st.ui_browser,
-                                        &serde_json::json!({
-                                            "tab_id": tid,
-                                            "unloaded": false,
-                                            "ram_active_count": st.tab_browsers.len()
-                                        }),
+                                        &UiTabActiveCountSync {
+                                            tab_id: tid,
+                                            unloaded: false,
+                                            ram_active_count: st.tab_browsers.len(),
+                                        },
                                     );
                                     emit_tab_nav_state(st, tid);
                                 }
@@ -2816,11 +3068,14 @@ pub(super) fn run_windows_frameless_browser(
                                     st.tab_bg_intents.remove(&tab_id);
                                     st.last_favicon_at.remove(&tab_id);
                                     st.tab_crash_recoveries.remove(&tab_id);
+                                    st.tab_cookie_mismatch_repaired_at.remove(&tab_id);
                                     st.tab_drm_pinned.remove(&tab_id);
                                     st.tab_drm_opted_out.remove(&tab_id);
                                     emit_ui_sync(
                                         &st.ui_browser,
-                                        &serde_json::json!({ "ram_active_count": st.tab_browsers.len() }),
+                                        &UiRamCountSync {
+                                            ram_active_count: st.tab_browsers.len(),
+                                        },
                                     );
                                 }
                             }
@@ -3041,6 +3296,11 @@ pub(super) fn run_windows_frameless_browser(
                                     );
                                     cef_runtime::flush_cookie_store_cef_sync(
                                         Duration::from_millis(500),
+                                    );
+                                    flush_dirty_stores(
+                                        &shared_shell,
+                                        &mut history_dirty,
+                                        &mut bookmarks_dirty,
                                     );
                                     if let Ok(shell) = shared_shell.lock() {
                                         let _ = shell.roaming.save_profile();
@@ -3704,6 +3964,11 @@ pub(super) fn run_windows_frameless_browser(
                                             st.close_cleanly();
                                         }
                                         if windows.is_empty() {
+                                            flush_dirty_stores(
+                                                &shared_shell,
+                                                &mut history_dirty,
+                                                &mut bookmarks_dirty,
+                                            );
                                             cef_runtime::flush_cookie_store_cef_sync(
                                                 Duration::from_millis(800),
                                             );
@@ -3732,6 +3997,7 @@ pub(super) fn run_windows_frameless_browser(
                                         st.tab_bg_intents.remove(&tab_id);
                                         st.last_favicon_at.remove(&tab_id);
                                         st.tab_crash_recoveries.remove(&tab_id);
+                                        st.tab_cookie_mismatch_repaired_at.remove(&tab_id);
                                         st.tab_drm_pinned.remove(&tab_id);
                                         st.tab_drm_opted_out.remove(&tab_id);
                                         emit_ui_sync(
@@ -3994,24 +4260,15 @@ pub(super) fn run_windows_frameless_browser(
                         persist_window_on_close(&st, false, &cfg_clone, &shared_shell);
                         st.close_cleanly();
                     }
-                    if history_dirty || bookmarks_dirty {
-                        let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
-                        if history_dirty {
-                            let _ = shell.roaming.save_profile();
-                            let _ = shell.save_history_store();
-                            history_dirty = false;
-                        }
-                        if bookmarks_dirty {
-                            let _ = shell.save_bookmarks_store();
-                            bookmarks_dirty = false;
-                        }
-                    }
+                    flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
                     cef_runtime::flush_cookie_store_cef_sync(Duration::from_millis(350));
                     {
                         let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
                         shell.roaming.flush_async_persistence();
                         shell.roaming.unregister_live_window();
                     }
+                } else {
+                    flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
                 }
                 drop(shutdown_sentinel.take());
                 drop(drm_web_context.take());
@@ -4019,4 +4276,73 @@ pub(super) fn run_windows_frameless_browser(
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compute_cef_pump_ceiling_ms, sanitize_url_for_crash_or_log, ACTIVE_CEF_PUMP_MS,
+        ACTIVITY_BURST_WINDOW, IDLE_CEF_PUMP_MS, MINIMIZED_CEF_PUMP_MS, POPUP_CEF_PUMP_MS,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn test_adaptive_cef_pump_ceiling_is_sub_2hz_when_idle() {
+        // Active burst & smoke test stay responsive at 60 Hz (16 ms)
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(false, false, Duration::from_millis(50), false),
+            ACTIVE_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(true, false, Duration::from_secs(60), true),
+            ACTIVE_CEF_PUMP_MS
+        );
+        // Open auto-dismiss extension popup keeps crisp responsiveness
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(false, true, Duration::from_secs(10), false),
+            POPUP_CEF_PUMP_MS
+        );
+        // Idle visible window drops strictly below 2 Hz (>= 500 ms)
+        let idle_ms = compute_cef_pump_ceiling_ms(false, false, ACTIVITY_BURST_WINDOW, false);
+        assert_eq!(idle_ms, IDLE_CEF_PUMP_MS);
+        assert!(idle_ms >= 500, "idle ceiling must be < 2 Hz (>= 500 ms)");
+        // Minimized windows drop to 1 Hz
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(true, false, Duration::from_secs(10), false),
+            MINIMIZED_CEF_PUMP_MS
+        );
+    }
+
+    #[test]
+    fn test_sanitize_url_for_crash_or_log_redacts_private_and_sensitive_parts() {
+        assert_eq!(
+            sanitize_url_for_crash_or_log(
+                "https://secret.example.com/private?token=abc#frag",
+                true
+            ),
+            "<private-tab>"
+        );
+        assert_eq!(sanitize_url_for_crash_or_log("", false), "<none>");
+        assert_eq!(
+            sanitize_url_for_crash_or_log(
+                "https://oauth.example.com/callback?code=secret_oauth&state=123#access_token=xyz",
+                false
+            ),
+            "https://oauth.example.com/callback"
+        );
+        assert_eq!(
+            sanitize_url_for_crash_or_log(
+                "https://alice:hunter2@app.example.com/dashboard?session=1",
+                false
+            ),
+            "https://app.example.com/dashboard"
+        );
+        assert_eq!(
+            sanitize_url_for_crash_or_log(
+                "http://127.0.0.1:54321/?boot=secret_nonce&win=w1",
+                false
+            ),
+            "http://127.0.0.1:54321/"
+        );
+    }
 }

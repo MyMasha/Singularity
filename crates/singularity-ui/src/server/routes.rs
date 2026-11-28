@@ -1,5 +1,298 @@
 use super::*;
 
+fn validate_safe_local_extension_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return Err("Invalid or disallowed extension path.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://")
+        && (!lower.starts_with("file:///")
+            || lower.starts_with("file:////")
+            || trimmed.as_bytes().get(8) == Some(&b'\\'))
+    {
+        return Err("Remote file:// hosts are not permitted.");
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute()
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err("Extension path must be a canonical local path without traversal.");
+    }
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::ParentDir => return Err("Path traversal is not permitted."),
+            std::path::Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Only local drive paths are permitted.");
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err("Alternate data streams are not permitted.");
+                }
+            }
+            _ => {}
+        }
+    }
+    for anc in candidate.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(anc).map_err(|_| "Extension path not found.")?;
+        if meta.file_type().is_symlink() {
+            return Err("Symbolic links are not permitted.");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err("Reparse points are not permitted.");
+            }
+        }
+    }
+    let canon =
+        std::fs::canonicalize(&candidate).map_err(|_| "Unable to resolve extension path.")?;
+    if canon
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("\\\\?\\UNC\\")
+    {
+        return Err("UNC network paths are not permitted.");
+    }
+    Ok(canon)
+}
+
+pub(crate) fn handle_bookmarks_add(
+    req: &ParsedHttpRequest,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse::json(
+            "405 Method Not Allowed",
+            &serde_json::json!({ "error": "POST method required." }),
+        );
+    }
+    let body = parse_json_body(req);
+    let kind = match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
+        "folder" => crate::bookmarks_store::BookmarkNodeKind::Folder,
+        "separator" => crate::bookmarks_store::BookmarkNodeKind::Separator,
+        _ => crate::bookmarks_store::BookmarkNodeKind::Url,
+    };
+    let has_v3_fields = body.get("parent_id").is_some()
+        || body.get("folder_id").is_some()
+        || body.get("tags").is_some()
+        || body.get("kind").is_some()
+        || body.get("nickname").is_some()
+        || body.get("description").is_some()
+        || body.get("position").is_some();
+    let parent_id = body
+        .get("parent_id")
+        .or_else(|| body.get("folder_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(crate::bookmarks_store::ROOT_BOOKMARK_BAR)
+        .to_string();
+    let raw_title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let mut url = body
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+        && !url.is_empty()
+        && !(url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+        && !(url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+    {
+        url = format!("https://{}", url);
+    }
+    if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+        && parse_http_url_authority(&url).is_err()
+    {
+        if has_v3_fields {
+            return HttpResponse::json(
+                "400 Bad Request",
+                &serde_json::json!({ "ok": false, "error": "Invalid bookmark URL" }),
+            );
+        }
+        let bookmarks = {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shell.roaming.profile.bookmarks.clone()
+        };
+        #[derive(Serialize)]
+        struct ErrBookmarksResp {
+            ok: bool,
+            bookmarks: Vec<BookmarkEntry>,
+        }
+        return HttpResponse::json_serialize(
+            "200 OK",
+            &ErrBookmarksResp {
+                ok: false,
+                bookmarks,
+            },
+        );
+    }
+    let display_title = if raw_title.trim().is_empty() && !url.is_empty() {
+        url.clone()
+    } else {
+        raw_title.trim().to_string()
+    };
+    let input = crate::bookmarks_store::NewBookmarkNode {
+        parent_id,
+        position: body
+            .get("position")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
+        kind,
+        title: display_title.clone(),
+        url: if kind == crate::bookmarks_store::BookmarkNodeKind::Url {
+            Some(url.clone())
+        } else {
+            None
+        },
+        nickname: body
+            .get("nickname")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        description: body
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        tags: body
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        icon_only: body
+            .get("icon_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        custom_icon: body
+            .get("custom_icon")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    };
+    let res = {
+        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        match shell.bookmarks_store.add_node(input, unix_now()) {
+            Ok(node_id) => {
+                let _ = shell.save_bookmarks_store();
+                if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+                    && !shell.roaming.profile.bookmarks.iter().any(|b| b.url == url)
+                {
+                    shell.roaming.profile.bookmarks.push(BookmarkEntry {
+                        id: node_id.clone(),
+                        title: display_title,
+                        url,
+                    });
+                    let _ = shell.roaming.save_profile();
+                }
+                Ok((node_id, shell.roaming.profile.bookmarks.clone()))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    match res {
+        Ok((node_id, bookmarks)) => {
+            #[derive(Serialize)]
+            struct AddBookmarkResp {
+                ok: bool,
+                id: String,
+                bookmarks: Vec<BookmarkEntry>,
+            }
+            HttpResponse::json_serialize(
+                "200 OK",
+                &AddBookmarkResp {
+                    ok: true,
+                    id: node_id,
+                    bookmarks,
+                },
+            )
+        }
+        Err(e) => HttpResponse::json(
+            "400 Bad Request",
+            &serde_json::json!({ "ok": false, "error": e }),
+        ),
+    }
+}
+
+pub(crate) fn handle_bookmarks_delete(
+    req: &ParsedHttpRequest,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse::json(
+            "405 Method Not Allowed",
+            &serde_json::json!({ "error": "POST method required." }),
+        );
+    }
+    let body = parse_json_body(req);
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let bookmarks = {
+        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let store_url = shell
+            .bookmarks_store
+            .get_node(id)
+            .and_then(|n| n.url.clone());
+        let prof_url = shell
+            .roaming
+            .profile
+            .bookmarks
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.url.clone());
+        let now = unix_now();
+        if shell.bookmarks_store.soft_delete(id, now).is_ok() {
+            let _ = shell.save_bookmarks_store();
+        } else if let Some(ref u) = prof_url {
+            let matching_ids: Vec<String> = shell
+                .bookmarks_store
+                .search(u)
+                .into_iter()
+                .filter(|n| n.url.as_deref() == Some(u.as_str()))
+                .map(|n| n.id.clone())
+                .collect();
+            if !matching_ids.is_empty() {
+                for nid in matching_ids {
+                    let _ = shell.bookmarks_store.soft_delete(&nid, now);
+                }
+                let _ = shell.save_bookmarks_store();
+            }
+        }
+        shell.roaming.profile.bookmarks.retain(|b| {
+            b.id != id && store_url.as_deref() != Some(b.url.as_str())
+        });
+        let _ = shell.roaming.save_profile();
+        shell.roaming.profile.bookmarks.clone()
+    };
+    #[derive(Serialize)]
+    struct DeleteBookmarkResp {
+        ok: bool,
+        bookmarks: Vec<BookmarkEntry>,
+    }
+    HttpResponse::json_serialize(
+        "200 OK",
+        &DeleteBookmarkResp {
+            ok: true,
+            bookmarks,
+        },
+    )
+}
+
 pub(super) fn dispatch_http_request(
     req: &ParsedHttpRequest,
     cfg: &ServerConfig,
@@ -80,7 +373,7 @@ pub(super) fn dispatch_http_request(
             if req.method != "GET" {
                 return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
             }
-            return HttpResponse::new("200 OK", "image/png", BRAND_LOGO_128_PNG.to_vec())
+            return HttpResponse::static_bytes("200 OK", "image/png", BRAND_LOGO_128_PNG)
                 .with_header("Cache-Control", "private, max-age=86400");
         }
         "/api/favicon" => {
@@ -136,7 +429,7 @@ pub(super) fn dispatch_http_request(
                 .ok()
                 .and_then(|mut store| store.get(media_id));
             if let Some((bytes, mime)) = entry {
-                return HttpResponse::new("200 OK", mime, bytes)
+                return HttpResponse::shared("200 OK", mime, bytes)
                     .with_header("Cache-Control", "private, no-store")
                     .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
                     .with_header("X-Content-Type-Options", "nosniff");
@@ -266,152 +559,272 @@ pub(super) fn dispatch_http_request(
                 Ok(w) => w,
                 Err(resp) => return resp,
             };
-            {
+            let client_rev = params.get("rev").and_then(|s| s.parse::<u64>().ok());
+            let fast_rev = STATE_REVISION.load(Ordering::Acquire);
+            let pre_win_sess = if client_rev != Some(fast_rev) {
+                validated_wid.as_deref().and_then(|wid| {
+                    cfg.window_sessions
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(wid).cloned())
+                })
+            } else {
+                None
+            };
+
+            #[derive(Serialize)]
+            struct StateResponseDto<E: Serialize, R: Serialize> {
+                rev: u64,
+                version: &'static str,
+                roaming_dir: String,
+                onboarding_completed: bool,
+                tutorial_v1_completed: bool,
+                language: String,
+                theme_id: String,
+                default_search_engine: String,
+                restore_session: bool,
+                tab_unload_mode: String,
+                tab_unload_custom_minutes: u64,
+                tab_unload_effective_seconds: u64,
+                extensions: E,
+                saved_tabs: Vec<SavedTabEntry>,
+                saved_tab_groups: Vec<SavedTabGroup>,
+                merged_windows_count: usize,
+                restored_windows_count: usize,
+                is_secondary_live_window: bool,
+                is_detached_handoff: bool,
+                active_tab_index: usize,
+                private_browsing: bool,
+                bookmarks: Vec<BookmarkEntry>,
+                mullvad_authenticated: bool,
+                mullvad_connected: bool,
+                mullvad_real_tunnel: bool,
+                mullvad_route: R,
+                strict_killswitch: bool,
+                killswitch_blocked: bool,
+                blocked_requests: u64,
+                dropped_packets: u64,
+                encrypted_tokens_count: usize,
+                encrypted_providers: HashMap<String, usize>,
+                vault_has_file: bool,
+                vault_locked: bool,
+            }
+
+            let snap = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
-            }
-            let cur_rev = STATE_REVISION.load(Ordering::Acquire);
-            if let Some(client_rev) = params.get("rev").and_then(|s| s.parse::<u64>().ok()) {
-                if client_rev == cur_rev {
-                    return HttpResponse::json(
+                let cur_rev = STATE_REVISION.load(Ordering::Acquire);
+                if client_rev == Some(cur_rev) {
+                    drop(shell);
+                    #[derive(Serialize)]
+                    struct UnchangedStateResp {
+                        unchanged: bool,
+                        rev: u64,
+                    }
+                    return HttpResponse::json_serialize(
                         "200 OK",
-                        &serde_json::json!({ "unchanged": true, "rev": cur_rev }),
+                        &UnchangedStateResp {
+                            unchanged: true,
+                            rev: cur_rev,
+                        },
                     );
                 }
-            }
-            let (ext_root, ext_pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
+
+                let ext_root = shell.roaming.root_dir().to_path_buf();
+                let ext_pinned = shell.roaming.profile.pinned_extensions.clone();
+                let vault_path = shell.roaming.vault_file_path();
+
+                let ks = shell.core.mullvad_vpn.kill_switch();
+                let mv_connected = shell.core.mullvad_vpn.is_tunnel_connected();
+                let mv_real_tunnel = shell.core.mullvad_vpn.is_real_os_tunnel_active();
+                let strict_killswitch = ks.is_strict_enabled();
+                let ks_blocked = ks.is_emergency_lockdown()
+                    || (strict_killswitch && !ks.is_tunnel_established());
+                let dropped_packets = ks.dropped_packets() as u64;
+
+                let mut provider_counts: HashMap<String, usize> =
+                    HashMap::with_capacity(shell.roaming.tokens.sessions.len().min(16));
+                for s in &shell.roaming.tokens.sessions {
+                    *provider_counts.entry(s.provider.clone()).or_insert(0) += 1;
+                }
+
+                let (
+                    saved_tabs,
+                    saved_tab_groups,
+                    active_tab_index,
+                    restored_windows_count,
+                    is_secondary_live_window,
+                    is_detached_handoff,
+                    used_pre_sess,
+                ) = if let Some(sess) = pre_win_sess {
+                    (
+                        sess.saved_tabs,
+                        sess.saved_tab_groups,
+                        sess.active_tab_index,
+                        sess.restored_windows_count,
+                        sess.is_secondary_live_window,
+                        sess.is_detached_handoff,
+                        true,
+                    )
+                } else {
+                    (
+                        shell.roaming.profile.saved_tabs.clone(),
+                        shell.roaming.profile.saved_tab_groups.clone(),
+                        shell.roaming.profile.active_tab_index,
+                        shell.roaming.restored_windows_count,
+                        shell.roaming.is_secondary_live_window,
+                        shell.roaming.startup_handoff.is_some(),
+                        false,
+                    )
+                };
+
+                let dto_partial = StateResponseDto {
+                    rev: cur_rev,
+                    version: env!("CARGO_PKG_VERSION"),
+                    roaming_dir: ext_root.to_string_lossy().into_owned(),
+                    onboarding_completed: shell.roaming.profile.onboarding_completed,
+                    tutorial_v1_completed: shell.roaming.profile.tutorial_v1_completed,
+                    language: shell.roaming.profile.language.clone(),
+                    theme_id: shell.roaming.profile.theme_id.clone(),
+                    default_search_engine: shell.roaming.profile.default_search_engine.clone(),
+                    restore_session: shell.roaming.profile.restore_session,
+                    tab_unload_mode: shell.roaming.profile.tab_unload_mode.clone(),
+                    tab_unload_custom_minutes: shell.roaming.profile.tab_unload_custom_minutes,
+                    tab_unload_effective_seconds: shell.roaming.effective_tab_unload_seconds(),
+                    extensions: (),
+                    saved_tabs,
+                    saved_tab_groups,
+                    merged_windows_count: shell.roaming.merged_windows_count,
+                    restored_windows_count,
+                    is_secondary_live_window,
+                    is_detached_handoff,
+                    active_tab_index,
+                    private_browsing: shell.private_browsing_active,
+                    bookmarks: shell.roaming.profile.bookmarks.clone(),
+                    mullvad_authenticated: shell.core.mullvad_vpn.is_authenticated(),
+                    mullvad_connected: mv_connected,
+                    mullvad_real_tunnel: mv_real_tunnel,
+                    mullvad_route: shell.core.mullvad_vpn.active_route().toolbar_badge_label(),
+                    strict_killswitch,
+                    killswitch_blocked: ks_blocked,
+                    blocked_requests: shell.core.adblocker.total_blocked_requests() as u64,
+                    dropped_packets,
+                    encrypted_tokens_count: shell.roaming.tokens.sessions.len(),
+                    encrypted_providers: provider_counts,
+                    vault_has_file: false,
+                    vault_locked: shell.vault.is_locked(),
+                };
+                (ext_root, ext_pinned, vault_path, used_pre_sess, dto_partial)
             };
+
+            let (ext_root, ext_pinned, vault_path, used_pre_sess, mut partial) = snap;
+            if !used_pre_sess {
+                if let Some(sess) = validated_wid.as_deref().and_then(|wid| {
+                    cfg.window_sessions
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(wid).cloned())
+                }) {
+                    partial.saved_tabs = sess.saved_tabs;
+                    partial.saved_tab_groups = sess.saved_tab_groups;
+                    partial.active_tab_index = sess.active_tab_index;
+                    partial.restored_windows_count = sess.restored_windows_count;
+                    partial.is_secondary_live_window = sess.is_secondary_live_window;
+                    partial.is_detached_handoff = sess.is_detached_handoff;
+                }
+            }
             let installed_exts = extensions::list_extensions_cached(&ext_root, &ext_pinned);
-
-            let win_sess = validated_wid.as_deref().and_then(|wid| {
-                cfg.window_sessions
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(wid).cloned())
-            });
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
-            let ks = shell.core.mullvad_vpn.kill_switch();
-            let mv_connected = shell.core.mullvad_vpn.is_tunnel_connected();
-            let mv_real_tunnel = shell.core.mullvad_vpn.is_real_os_tunnel_active();
-            let ks_blocked = ks.is_emergency_lockdown()
-                || (ks.is_strict_enabled() && !ks.is_tunnel_established());
-
-            let mut provider_counts: HashMap<String, usize> = HashMap::new();
-            for s in &shell.roaming.tokens.sessions {
-                *provider_counts.entry(s.provider.clone()).or_insert(0) += 1;
-            }
-            let (
-                saved_tabs,
-                saved_tab_groups,
-                active_tab_index,
-                restored_windows_count,
-                is_secondary_live_window,
-                is_detached_handoff,
-            ) = if let Some(sess) = win_sess {
-                (
-                    sess.saved_tabs,
-                    sess.saved_tab_groups,
-                    sess.active_tab_index,
-                    sess.restored_windows_count,
-                    sess.is_secondary_live_window,
-                    sess.is_detached_handoff,
-                )
-            } else {
-                (
-                    shell.roaming.profile.saved_tabs.clone(),
-                    shell.roaming.profile.saved_tab_groups.clone(),
-                    shell.roaming.profile.active_tab_index,
-                    shell.roaming.restored_windows_count,
-                    shell.roaming.is_secondary_live_window,
-                    shell.roaming.startup_handoff.is_some(),
-                )
+            let dto = StateResponseDto {
+                rev: partial.rev,
+                version: partial.version,
+                roaming_dir: partial.roaming_dir,
+                onboarding_completed: partial.onboarding_completed,
+                tutorial_v1_completed: partial.tutorial_v1_completed,
+                language: partial.language,
+                theme_id: partial.theme_id,
+                default_search_engine: partial.default_search_engine,
+                restore_session: partial.restore_session,
+                tab_unload_mode: partial.tab_unload_mode,
+                tab_unload_custom_minutes: partial.tab_unload_custom_minutes,
+                tab_unload_effective_seconds: partial.tab_unload_effective_seconds,
+                extensions: installed_exts,
+                saved_tabs: partial.saved_tabs,
+                saved_tab_groups: partial.saved_tab_groups,
+                merged_windows_count: partial.merged_windows_count,
+                restored_windows_count: partial.restored_windows_count,
+                is_secondary_live_window: partial.is_secondary_live_window,
+                is_detached_handoff: partial.is_detached_handoff,
+                active_tab_index: partial.active_tab_index,
+                private_browsing: partial.private_browsing,
+                bookmarks: partial.bookmarks,
+                mullvad_authenticated: partial.mullvad_authenticated,
+                mullvad_connected: partial.mullvad_connected,
+                mullvad_real_tunnel: partial.mullvad_real_tunnel,
+                mullvad_route: partial.mullvad_route,
+                strict_killswitch: partial.strict_killswitch,
+                killswitch_blocked: partial.killswitch_blocked,
+                blocked_requests: partial.blocked_requests,
+                dropped_packets: partial.dropped_packets,
+                encrypted_tokens_count: partial.encrypted_tokens_count,
+                encrypted_providers: partial.encrypted_providers,
+                vault_has_file: vault_path.is_file(),
+                vault_locked: partial.vault_locked,
             };
-
-            let dto = serde_json::json!({
-                "rev": cur_rev,
-                "version": env!("CARGO_PKG_VERSION"),
-                "roaming_dir": shell.roaming.root_dir().to_string_lossy(),
-                "onboarding_completed": shell.roaming.profile.onboarding_completed,
-                "tutorial_v1_completed": shell.roaming.profile.tutorial_v1_completed,
-                "language": shell.roaming.profile.language,
-                "theme_id": shell.roaming.profile.theme_id,
-                "default_search_engine": shell.roaming.profile.default_search_engine,
-                "restore_session": shell.roaming.profile.restore_session,
-                "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
-                "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
-                "tab_unload_effective_seconds": shell.roaming.effective_tab_unload_seconds(),
-                "extensions": installed_exts,
-                "saved_tabs": saved_tabs,
-                "saved_tab_groups": saved_tab_groups,
-                "merged_windows_count": shell.roaming.merged_windows_count,
-                "restored_windows_count": restored_windows_count,
-                "is_secondary_live_window": is_secondary_live_window,
-                "is_detached_handoff": is_detached_handoff,
-                "active_tab_index": active_tab_index,
-                "private_browsing": shell.private_browsing_active,
-                "bookmarks": shell.roaming.profile.bookmarks,
-                "mullvad_authenticated": shell.core.mullvad_vpn.is_authenticated(),
-                "mullvad_connected": mv_connected,
-                "mullvad_real_tunnel": mv_real_tunnel,
-                "mullvad_route": shell.core.mullvad_vpn.active_route().toolbar_badge_label(),
-                "strict_killswitch": ks.is_strict_enabled(),
-                "killswitch_blocked": ks_blocked,
-                "blocked_requests": shell.core.adblocker.total_blocked_requests(),
-                "dropped_packets": ks.dropped_packets(),
-                "encrypted_tokens_count": shell.roaming.tokens.sessions.len(),
-                "encrypted_providers": provider_counts,
-                "vault_has_file": shell.roaming.has_encrypted_vault_on_disk(),
-                "vault_locked": shell.vault.is_locked(),
-            });
-            HttpResponse::json("200 OK", &dto)
+            HttpResponse::json_serialize("200 OK", &dto)
         }
         "/api/profile/complete_onboarding" => {
             let body = match require_post() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
-                if is_valid_language(lang) {
-                    shell.roaming.profile.language = lang.to_string();
+            let (language, theme_id) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
+                    if is_valid_language(lang) {
+                        shell.roaming.profile.language = lang.to_string();
+                    }
                 }
-            }
-            if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
-                if !eng.trim().is_empty() {
-                    shell.roaming.profile.default_search_engine = eng.trim().to_string();
+                if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
+                    if !eng.trim().is_empty() {
+                        shell.roaming.profile.default_search_engine = eng.trim().to_string();
+                    }
                 }
-            }
-            if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
-                if is_valid_theme_id(theme) {
-                    shell.roaming.profile.theme_id = theme.to_string();
+                if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
+                    if is_valid_theme_id(theme) {
+                        shell.roaming.profile.theme_id = theme.to_string();
+                    }
                 }
-            }
-            if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
-                if matches!(mode, "low" | "medium" | "hard" | "custom") {
-                    shell.roaming.profile.tab_unload_mode = mode.to_string();
+                if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
+                    if matches!(mode, "low" | "medium" | "hard" | "custom") {
+                        shell.roaming.profile.tab_unload_mode = mode.to_string();
+                    }
                 }
+                if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
+                    shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
+                }
+                let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                shell.roaming.profile.onboarding_completed = true;
+                shell.roaming.profile.tutorial_v1_completed = true;
+                let _ = shell.roaming.save_profile();
+                (
+                    shell.roaming.profile.language.clone(),
+                    shell.roaming.profile.theme_id.clone(),
+                )
+            };
+            #[derive(Serialize)]
+            struct CompleteOnboardingResp {
+                ok: bool,
+                language: String,
+                theme_id: String,
             }
-            if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
-                shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
-            }
-            let eff_sec = shell.roaming.effective_tab_unload_seconds();
-            shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-            shell.roaming.profile.onboarding_completed = true;
-            shell.roaming.profile.tutorial_v1_completed = true;
-            let _ = shell.roaming.save_profile();
-            HttpResponse::json(
+            HttpResponse::json_serialize(
                 "200 OK",
-                &serde_json::json!({
-                    "ok": true,
-                    "language": shell.roaming.profile.language,
-                    "theme_id": shell.roaming.profile.theme_id
-                }),
+                &CompleteOnboardingResp {
+                    ok: true,
+                    language,
+                    theme_id,
+                },
             )
         }
         "/api/profile/update_prefs" => {
@@ -597,14 +1010,27 @@ pub(super) fn dispatch_http_request(
             }
 
             let _ = shell.roaming.save_profile();
-            let out = serde_json::json!({
-                "ok": true,
-                "imported_tabs": imported_tabs_out,
-                "imported_tabs_count": imported_tabs_out.len(),
-                "imported_bookmarks_count": imported_bm_count,
-                "bookmarks": shell.roaming.profile.bookmarks
-            });
-            HttpResponse::json("200 OK", &out)
+            let bookmarks = shell.roaming.profile.bookmarks.clone();
+            drop(shell);
+            #[derive(Serialize)]
+            struct ImportExecuteResp {
+                ok: bool,
+                imported_tabs: Vec<SavedTabEntry>,
+                imported_tabs_count: usize,
+                imported_bookmarks_count: usize,
+                bookmarks: Vec<BookmarkEntry>,
+            }
+            let imported_tabs_count = imported_tabs_out.len();
+            HttpResponse::json_serialize(
+                "200 OK",
+                &ImportExecuteResp {
+                    ok: true,
+                    imported_tabs: imported_tabs_out,
+                    imported_tabs_count,
+                    imported_bookmarks_count: imported_bm_count,
+                    bookmarks,
+                },
+            )
         }
         "/api/extensions/list" => {
             let (root, pinned) = {
@@ -729,7 +1155,17 @@ pub(super) fn dispatch_http_request(
                     }
                 }
             }
-            match extensions::install_from_local_path(&root, path_str, explicit_id, &pinned) {
+            let safe_path = match validate_safe_local_extension_path(path_str) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({ "ok": false, "error": msg }),
+                    );
+                }
+            };
+            let safe_path_str = safe_path.to_string_lossy();
+            match extensions::install_from_local_path(&root, &safe_path_str, explicit_id, &pinned) {
                 Ok(mut info) => {
                     #[cfg(target_os = "windows")]
                     let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
@@ -1237,178 +1673,17 @@ pub(super) fn dispatch_http_request(
                     let _ = shell.save_bookmarks_store();
                 }
             }
-            let out = serde_json::json!({
-                "added": added,
-                "bookmarks": shell.roaming.profile.bookmarks
-            });
-            HttpResponse::json("200 OK", &out)
+            let bookmarks = shell.roaming.profile.bookmarks.clone();
+            drop(shell);
+            #[derive(Serialize)]
+            struct ToggleBookmarkResp {
+                added: bool,
+                bookmarks: Vec<BookmarkEntry>,
+            }
+            HttpResponse::json_serialize("200 OK", &ToggleBookmarkResp { added, bookmarks })
         }
-        "/api/bookmarks/add" => {
-            let body = match require_post() {
-                Ok(b) => b,
-                Err(r) => return r,
-            };
-            let kind = match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
-                "folder" => crate::bookmarks_store::BookmarkNodeKind::Folder,
-                "separator" => crate::bookmarks_store::BookmarkNodeKind::Separator,
-                _ => crate::bookmarks_store::BookmarkNodeKind::Url,
-            };
-            let has_v3_fields = body.get("parent_id").is_some()
-                || body.get("folder_id").is_some()
-                || body.get("tags").is_some()
-                || body.get("kind").is_some()
-                || body.get("nickname").is_some()
-                || body.get("description").is_some()
-                || body.get("position").is_some();
-            let parent_id = body
-                .get("parent_id")
-                .or_else(|| body.get("folder_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(crate::bookmarks_store::ROOT_BOOKMARK_BAR)
-                .to_string();
-            let raw_title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let mut url = body
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if kind == crate::bookmarks_store::BookmarkNodeKind::Url
-                && !url.is_empty()
-                && !(url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
-                && !(url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
-            {
-                url = format!("https://{}", url);
-            }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            if kind == crate::bookmarks_store::BookmarkNodeKind::Url
-                && parse_http_url_authority(&url).is_err()
-            {
-                if has_v3_fields {
-                    return HttpResponse::json(
-                        "400 Bad Request",
-                        &serde_json::json!({ "ok": false, "error": "Invalid bookmark URL" }),
-                    );
-                }
-                let out = serde_json::json!({ "ok": false, "bookmarks": shell.roaming.profile.bookmarks });
-                return HttpResponse::json("200 OK", &out);
-            }
-            let display_title = if raw_title.trim().is_empty() && !url.is_empty() {
-                url.clone()
-            } else {
-                raw_title.trim().to_string()
-            };
-            let input = crate::bookmarks_store::NewBookmarkNode {
-                parent_id,
-                position: body
-                    .get("position")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize),
-                kind,
-                title: display_title.clone(),
-                url: if kind == crate::bookmarks_store::BookmarkNodeKind::Url {
-                    Some(url.clone())
-                } else {
-                    None
-                },
-                nickname: body
-                    .get("nickname")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                description: body
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                tags: body
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                icon_only: body
-                    .get("icon_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                custom_icon: body
-                    .get("custom_icon")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            };
-            match shell.bookmarks_store.add_node(input, unix_now()) {
-                Ok(node_id) => {
-                    let _ = shell.save_bookmarks_store();
-                    if kind == crate::bookmarks_store::BookmarkNodeKind::Url
-                        && !shell.roaming.profile.bookmarks.iter().any(|b| b.url == url)
-                    {
-                        shell.roaming.profile.bookmarks.push(BookmarkEntry {
-                            id: node_id.clone(),
-                            title: display_title,
-                            url,
-                        });
-                        let _ = shell.roaming.save_profile();
-                    }
-                    let out = serde_json::json!({
-                        "ok": true,
-                        "id": node_id,
-                        "bookmarks": shell.roaming.profile.bookmarks
-                    });
-                    HttpResponse::json("200 OK", &out)
-                }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
-                ),
-            }
-        }
-        "/api/bookmarks/delete" => {
-            let body = match require_post() {
-                Ok(b) => b,
-                Err(r) => return r,
-            };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let store_url = shell
-                .bookmarks_store
-                .get_node(id)
-                .and_then(|n| n.url.clone());
-            let prof_url = shell
-                .roaming
-                .profile
-                .bookmarks
-                .iter()
-                .find(|b| b.id == id)
-                .map(|b| b.url.clone());
-            let now = unix_now();
-            if shell.bookmarks_store.soft_delete(id, now).is_ok() {
-                let _ = shell.save_bookmarks_store();
-            } else if let Some(ref u) = prof_url {
-                let matching_ids: Vec<String> = shell
-                    .bookmarks_store
-                    .search(u)
-                    .into_iter()
-                    .filter(|n| n.url.as_deref() == Some(u.as_str()))
-                    .map(|n| n.id.clone())
-                    .collect();
-                if !matching_ids.is_empty() {
-                    for nid in matching_ids {
-                        let _ = shell.bookmarks_store.soft_delete(&nid, now);
-                    }
-                    let _ = shell.save_bookmarks_store();
-                }
-            }
-            shell.roaming.profile.bookmarks.retain(|b| {
-                b.id != id && store_url.as_deref() != Some(b.url.as_str())
-            });
-            let _ = shell.roaming.save_profile();
-            let out = serde_json::json!({
-                "ok": true,
-                "bookmarks": shell.roaming.profile.bookmarks
-            });
-            HttpResponse::json("200 OK", &out)
-        }
+        "/api/bookmarks/add" => handle_bookmarks_add(req, shell_mutex),
+        "/api/bookmarks/delete" => handle_bookmarks_delete(req, shell_mutex),
         "/api/bookmarks/import-file" => {
             let body = match require_post() {
                 Ok(b) => b,
@@ -1491,14 +1766,27 @@ pub(super) fn dispatch_http_request(
                 let _ = shell.save_bookmarks_store();
             }
             let _ = shell.roaming.save_profile();
-            let out = serde_json::json!({
-                "ok": true,
-                "imported_count": imported_count,
-                "skipped_duplicates": skipped_duplicates,
-                "total_count": shell.roaming.profile.bookmarks.len(),
-                "bookmarks": shell.roaming.profile.bookmarks
-            });
-            HttpResponse::json("200 OK", &out)
+            let total_count = shell.roaming.profile.bookmarks.len();
+            let bookmarks = shell.roaming.profile.bookmarks.clone();
+            drop(shell);
+            #[derive(Serialize)]
+            struct ImportBookmarksFileResp {
+                ok: bool,
+                imported_count: usize,
+                skipped_duplicates: usize,
+                total_count: usize,
+                bookmarks: Vec<BookmarkEntry>,
+            }
+            HttpResponse::json_serialize(
+                "200 OK",
+                &ImportBookmarksFileResp {
+                    ok: true,
+                    imported_count,
+                    skipped_duplicates,
+                    total_count,
+                    bookmarks,
+                },
+            )
         }
         "/api/bookmarks/export-html" => {
             if req.method != "GET" {
@@ -1538,7 +1826,6 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/tokens/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             #[derive(Serialize)]
             struct TokenSummaryDto {
                 id: String,
@@ -1551,40 +1838,52 @@ pub(super) fn dispatch_http_request(
                 updated_unix: u64,
                 kind: String,
             }
-            let items: Vec<TokenSummaryDto> = shell
-                .roaming
-                .tokens
-                .sessions
-                .iter()
-                .map(|t| TokenSummaryDto {
-                    id: t.id.clone(),
-                    provider: t.provider.clone(),
-                    domain: t.domain.clone(),
-                    token_name: t.token_name.clone(),
-                    masked_preview: t.masked_preview(),
-                    http_only: t.http_only,
-                    secure: t.secure,
-                    updated_unix: t.updated_unix,
-                    kind: t.kind.clone(),
-                })
-                .collect();
-            let out = serde_json::json!({
-                "roaming_tokens_file": shell.roaming.tokens_file_path().to_string_lossy(),
-                "cipher": if cfg!(target_os = "windows") {
-                    "XChaCha20-Poly1305 AEAD + Windows DPAPI (CryptProtectData)"
-                } else {
-                    "XChaCha20-Poly1305 AEAD (OS Keyring / User-Bound Master Key)"
+            #[derive(Serialize)]
+            struct TokensListResp {
+                roaming_tokens_file: String,
+                cipher: &'static str,
+                items: Vec<TokenSummaryDto>,
+            }
+            let (roaming_tokens_file, items) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let sessions = &shell.roaming.tokens.sessions;
+                let mut items = Vec::with_capacity(sessions.len());
+                for t in sessions {
+                    items.push(TokenSummaryDto {
+                        id: t.id.clone(),
+                        provider: t.provider.clone(),
+                        domain: t.domain.clone(),
+                        token_name: t.token_name.clone(),
+                        masked_preview: t.masked_preview(),
+                        http_only: t.http_only,
+                        secure: t.secure,
+                        updated_unix: t.updated_unix,
+                        kind: t.kind.clone(),
+                    });
+                }
+                (
+                    shell.roaming.tokens_file_path().to_string_lossy().into_owned(),
+                    items,
+                )
+            };
+            HttpResponse::json_serialize(
+                "200 OK",
+                &TokensListResp {
+                    roaming_tokens_file,
+                    cipher: if cfg!(target_os = "windows") {
+                        "XChaCha20-Poly1305 AEAD + Windows DPAPI (CryptProtectData)"
+                    } else {
+                        "XChaCha20-Poly1305 AEAD (OS Keyring / User-Bound Master Key)"
+                    },
+                    items,
                 },
-                "items": items
-            });
-            HttpResponse::json("200 OK", &out)
+            )
         }
         "/api/tokens/add_manual" => {
             let body = match require_post() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let provider = body
                 .get("provider")
                 .and_then(|v| v.as_str())
@@ -1639,7 +1938,11 @@ pub(super) fn dispatch_http_request(
                 updated_unix: unix_now(),
                 kind: "oauth_token".to_string(),
             };
-            match shell.roaming.upsert_token(rec) {
+            let res = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.upsert_token(rec)
+            };
+            match res {
                 Ok(_) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
                 Err(e) => HttpResponse::json("500 Internal Server Error", &serde_json::json!({ "error": e })),
             }
@@ -1675,29 +1978,29 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/settings/categories" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             #[derive(Serialize)]
             struct CatDto {
-                slug: String,
-                name: String,
+                slug: &'static str,
+                name: &'static str,
                 count: usize,
             }
-            let cats: Vec<CatDto> = shell
-                .core
-                .settings
-                .category_counts()
-                .into_iter()
-                .map(|(c, count)| CatDto {
-                    slug: c.slug().to_string(),
-                    name: c.display_name().to_string(),
-                    count,
-                })
-                .collect();
-            let body = serde_json::to_vec(&cats).unwrap_or_default();
-            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+            let cats: Vec<CatDto> = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .core
+                    .settings
+                    .category_counts()
+                    .into_iter()
+                    .map(|(c, count)| CatDto {
+                        slug: c.slug(),
+                        name: c.display_name(),
+                        count,
+                    })
+                    .collect()
+            };
+            HttpResponse::json_serialize("200 OK", &cats)
         }
         "/api/settings/query" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let cat_slug = params.get("cat").map(|s| s.as_str()).unwrap_or("");
             let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
             let scroll: usize = params
@@ -1717,18 +2020,13 @@ pub(super) fn dispatch_http_request(
                 .into_iter()
                 .find(|c| c.slug() == cat_slug);
 
-            let vp = shell
-                .core
-                .settings
-                .query_virtualized(cat_filter, q, scroll, height, row_h);
-
             #[derive(Serialize)]
             struct RowDto {
                 id: usize,
                 key: String,
                 title: String,
                 description: String,
-                val_type: String,
+                val_type: &'static str,
                 val_raw: String,
                 is_modified: bool,
             }
@@ -1740,10 +2038,15 @@ pub(super) fn dispatch_http_request(
                 rows: Vec<RowDto>,
             }
 
-            let rows = vp
-                .visible_slice
-                .into_iter()
-                .map(|e| {
+            let out = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let vp = shell
+                    .core
+                    .settings
+                    .query_virtualized(cat_filter, q, scroll, height, row_h);
+
+                let mut rows = Vec::with_capacity(vp.visible_slice.len());
+                for e in vp.visible_slice {
                     let (vt, vr) = match &e.current_value {
                         SettingValue::Bool(b) => ("Bool", b.to_string()),
                         SettingValue::Int(i) => ("Int", i.to_string()),
@@ -1751,33 +2054,31 @@ pub(super) fn dispatch_http_request(
                         SettingValue::Text(s) => ("Text", s.clone()),
                         SettingValue::ColorHex(c) => ("ColorHex", c.clone()),
                     };
-                    RowDto {
+                    rows.push(RowDto {
                         id: e.id,
                         key: e.key.clone(),
                         title: e.title.clone(),
                         description: e.description.clone(),
-                        val_type: vt.into(),
+                        val_type: vt,
                         val_raw: vr,
                         is_modified: e.is_modified(),
-                    }
-                })
-                .collect();
+                    });
+                }
 
-            let out = VpDto {
-                total_matching: vp.total_matching_items,
-                top_spacer_px: vp.top_spacer_height_px,
-                bottom_spacer_px: vp.bottom_spacer_height_px,
-                rows,
+                VpDto {
+                    total_matching: vp.total_matching_items,
+                    top_spacer_px: vp.top_spacer_height_px,
+                    bottom_spacer_px: vp.bottom_spacer_height_px,
+                    rows,
+                }
             };
-            let body = serde_json::to_vec(&out).unwrap_or_default();
-            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+            HttpResponse::json_serialize("200 OK", &out)
         }
         "/api/settings/set" => {
             let body = match require_post() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let vtype = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let val = body
@@ -1807,17 +2108,24 @@ pub(super) fn dispatch_http_request(
                     &serde_json::json!({ "ok": false, "error": "Invalid setting value." }),
                 );
             };
-            match shell.core.settings.set(key, sv) {
-                Ok(_) => {
-                    shell.sync_runtime_from_settings();
-                    if let Ok(toml_str) = shell.core.settings.export_toml(true) {
-                        let _ = shell.roaming.save_settings_toml(&toml_str);
+            let set_res = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                match shell.core.settings.set(key, sv) {
+                    Ok(_) => {
+                        shell.sync_runtime_from_settings();
+                        if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+                            let _ = shell.roaming.save_settings_toml(&toml_str);
+                        }
+                        Ok(())
                     }
-                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                    Err(e) => Err(e.to_string()),
                 }
+            };
+            match set_res {
+                Ok(()) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
                 Err(e) => HttpResponse::json(
                     "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
+                    &serde_json::json!({ "ok": false, "error": e }),
                 ),
             }
         }
@@ -1825,59 +2133,66 @@ pub(super) fn dispatch_http_request(
             if let Err(r) = require_post() {
                 return r;
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let count = shell.core.settings.reset_all_to_defaults();
-            shell.sync_runtime_from_settings();
-            if let Ok(toml_str) = shell.core.settings.export_toml(true) {
-                let _ = shell.roaming.save_settings_toml(&toml_str);
-            }
+            let count = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let count = shell.core.settings.reset_all_to_defaults();
+                shell.sync_runtime_from_settings();
+                if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+                    let _ = shell.roaming.save_settings_toml(&toml_str);
+                }
+                count
+            };
             HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({ "ok": true, "reset_count": count }),
             )
         }
         "/api/settings/export_toml" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let toml_str = shell
-                .core
-                .settings
-                .export_toml(false)
-                .unwrap_or_else(|e| e.to_string());
-            HttpResponse::text("200 OK", &toml_str)
+            let toml_str = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .core
+                    .settings
+                    .export_toml(false)
+                    .unwrap_or_else(|e| e.to_string())
+            };
+            HttpResponse::new("200 OK", "text/plain; charset=utf-8", toml_str.into_bytes())
         }
         "/api/mullvad/status" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let route = shell.core.mullvad_vpn.active_route();
-            let entry_label = format!(
-                "{} ({})",
-                route.entry_relay.country_code.to_uppercase(),
-                route.entry_relay.hostname
-            );
-            let exit_label = format!(
-                "{} ({})",
-                route.exit_relay.country_code.to_uppercase(),
-                route.exit_relay.hostname
-            );
-            let ks = shell.core.mullvad_vpn.kill_switch();
-            let assign = shell.core.mullvad_vpn.device_assignment();
-            let body = serde_json::json!({
-                "authenticated": shell.core.mullvad_vpn.is_authenticated(),
-                "connected": shell.core.mullvad_vpn.is_tunnel_connected(),
-                "real_tunnel": shell.core.mullvad_vpn.is_real_os_tunnel_active(),
-                "masked_account": shell.core.mullvad_vpn.masked_account().unwrap_or_else(|| "Not configured".into()),
-                "pubkey": shell.core.mullvad_vpn.local_public_key_base64(),
-                "ipv4": assign.map(|a| a.ipv4_address.as_str()).unwrap_or("Direct (Singularity Shield)"),
-                "dns": assign.map(|a| a.in_tunnel_dns_v4.as_str()).unwrap_or("DoH / Local Anti-Tracking"),
-                "route_badge": route.toolbar_badge_label(),
-                "entry_hostname": route.entry_relay.hostname,
-                "exit_hostname": route.exit_relay.hostname,
-                "multihop": route.multihop_enabled,
-                "entry_label": entry_label,
-                "exit_label": exit_label,
-                "strict_killswitch": ks.is_strict_enabled(),
-                "emergency_lockdown": ks.is_emergency_lockdown(),
-                "relays": shell.core.mullvad_vpn.available_relays(),
-            });
+            let body = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let route = shell.core.mullvad_vpn.active_route();
+                let entry_label = format!(
+                    "{} ({})",
+                    route.entry_relay.country_code.to_uppercase(),
+                    route.entry_relay.hostname
+                );
+                let exit_label = format!(
+                    "{} ({})",
+                    route.exit_relay.country_code.to_uppercase(),
+                    route.exit_relay.hostname
+                );
+                let ks = shell.core.mullvad_vpn.kill_switch();
+                let assign = shell.core.mullvad_vpn.device_assignment();
+                serde_json::json!({
+                    "authenticated": shell.core.mullvad_vpn.is_authenticated(),
+                    "connected": shell.core.mullvad_vpn.is_tunnel_connected(),
+                    "real_tunnel": shell.core.mullvad_vpn.is_real_os_tunnel_active(),
+                    "masked_account": shell.core.mullvad_vpn.masked_account().unwrap_or_else(|| "Not configured".into()),
+                    "pubkey": shell.core.mullvad_vpn.local_public_key_base64(),
+                    "ipv4": assign.map(|a| a.ipv4_address.as_str()).unwrap_or("Direct (Singularity Shield)"),
+                    "dns": assign.map(|a| a.in_tunnel_dns_v4.as_str()).unwrap_or("DoH / Local Anti-Tracking"),
+                    "route_badge": route.toolbar_badge_label(),
+                    "entry_hostname": route.entry_relay.hostname,
+                    "exit_hostname": route.exit_relay.hostname,
+                    "multihop": route.multihop_enabled,
+                    "entry_label": entry_label,
+                    "exit_label": exit_label,
+                    "strict_killswitch": ks.is_strict_enabled(),
+                    "emergency_lockdown": ks.is_emergency_lockdown(),
+                    "relays": shell.core.mullvad_vpn.available_relays(),
+                })
+            };
             HttpResponse::json("200 OK", &body)
         }
         "/api/mullvad/auth" => {
@@ -1999,28 +2314,36 @@ pub(super) fn dispatch_http_request(
             if let Err(r) = require_post() {
                 return r;
             }
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let ks = shell.core.mullvad_vpn.kill_switch();
-            let next = !ks.is_emergency_lockdown();
-            ks.set_emergency_lockdown(next);
+            let next = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let ks = shell.core.mullvad_vpn.kill_switch();
+                let next = !ks.is_emergency_lockdown();
+                ks.set_emergency_lockdown(next);
+                next
+            };
             HttpResponse::json("200 OK", &serde_json::json!({ "lockdown": next }))
         }
         "/api/mullvad/test_packet" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let sample_http3 =
                 b"GET / HTTP/3\r\nHost: am.i.mullvad.net\r\nUser-Agent: Singularity/1.0\r\n\r\n";
-            match shell
-                .core
-                .mullvad_vpn
-                .transmit_browser_packet("am.i.mullvad.net", sample_http3)
-            {
+            let tx_res = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .core
+                    .mullvad_vpn
+                    .transmit_browser_packet("am.i.mullvad.net", sample_http3)
+            };
+            match tx_res {
                 Ok(wg_pkt) => {
-                    let hex_preview: String = wg_pkt
-                        .iter()
-                        .take(96)
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    use std::fmt::Write as _;
+                    let preview_len = wg_pkt.len().min(96);
+                    let mut hex_preview = String::with_capacity(preview_len * 3);
+                    for (idx, b) in wg_pkt[..preview_len].iter().enumerate() {
+                        if idx > 0 {
+                            hex_preview.push(' ');
+                        }
+                        let _ = write!(hex_preview, "{:02x}", b);
+                    }
                     let msg = format!(
                         "WireGuard Type-4 frame encrypted in Rust (local cryptographic simulation — no OS TUN tunnel active)\n\
                          • HTTP/3 payload     : {} bytes\n\
@@ -2031,22 +2354,38 @@ pub(super) fn dispatch_http_request(
                         wg_pkt.len(),
                         hex_preview
                     );
-                    HttpResponse::text("200 OK", &msg)
+                    HttpResponse::new("200 OK", "text/plain; charset=utf-8", msg.into_bytes())
                 }
                 Err(e) => HttpResponse::text("200 OK", &e),
             }
         }
         "/api/vault/status" => {
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
-            let count = shell.vault.credentials().map(|c| c.len()).unwrap_or(0);
-            let out = serde_json::json!({
-                "has_file": shell.roaming.has_encrypted_vault_on_disk(),
-                "vault_path": shell.roaming.vault_file_path().to_string_lossy(),
-                "locked": shell.vault.is_locked(),
-                "count": count
-            });
-            HttpResponse::json("200 OK", &out)
+            let (vault_path, locked, count) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                let count = shell.vault.credentials().map(|c| c.len()).unwrap_or(0);
+                (
+                    shell.roaming.vault_file_path(),
+                    shell.vault.is_locked(),
+                    count,
+                )
+            };
+            #[derive(Serialize)]
+            struct VaultStatusResp {
+                has_file: bool,
+                vault_path: String,
+                locked: bool,
+                count: usize,
+            }
+            HttpResponse::json_serialize(
+                "200 OK",
+                &VaultStatusResp {
+                    has_file: vault_path.is_file(),
+                    vault_path: vault_path.to_string_lossy().into_owned(),
+                    locked,
+                    count,
+                },
+            )
         }
         "/api/vault/unlock" => {
             let body = match require_post() {
@@ -2115,27 +2454,9 @@ pub(super) fn dispatch_http_request(
                     }
                 };
 
-                match EncryptedSingularityVaultEnvelope::unseal(&env_str, master.as_bytes()) {
-                    Ok(payload) => {
-                        let count = payload.credentials.len() + payload.passkeys.len();
-                        let mut candidate = SingularityVault::new_locked(kdf_cfg);
-                        if payload.passkeys.is_empty() {
-                            candidate.reset_unlocked_empty();
-                            for cred in payload.credentials {
-                                let _ = candidate.add_credential(cred);
-                            }
-                        } else if candidate
-                            .import_and_unlock_vault(&env_str, master.as_bytes())
-                            .is_err()
-                        {
-                            return HttpResponse::json(
-                                "500 Internal Server Error",
-                                &serde_json::json!({
-                                    "error": "Failed to load unlocked vault payload."
-                                }),
-                            );
-                        }
-
+                let mut candidate = SingularityVault::new_locked(kdf_cfg);
+                match candidate.import_and_unlock_vault(&env_str, master.as_bytes()) {
+                    Ok(count) => {
                         cfg.vault_rate_limiter
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2261,64 +2582,76 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/vault/list" => {
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+            #[derive(Serialize)]
+            struct VaultListItemDto {
+                id: String,
+                origin: String,
+                username: String,
+                totp_code: Option<String>,
+                totp_rem: u64,
+            }
             let now_sec = unix_now();
-
-            let Ok(creds) = shell.vault.credentials() else {
+            let items: Option<Vec<VaultListItemDto>> = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                shell.vault.credentials().ok().map(|creds| {
+                    let mut out = Vec::with_capacity(creds.len());
+                    for c in creds {
+                        let totp_res = c
+                            .totp_secret_base32
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|sec| {
+                                generate_totp_code(
+                                    sec,
+                                    now_sec,
+                                    c.totp_period_sec,
+                                    c.totp_digits,
+                                    c.totp_algorithm,
+                                )
+                                .ok()
+                            });
+                        let (totp_code, totp_rem) = match totp_res {
+                            Some((code, rem)) => (Some(code), rem),
+                            None => (None, c.totp_period_sec.max(1)),
+                        };
+                        out.push(VaultListItemDto {
+                            id: c.id.clone(),
+                            origin: c.origin_url.clone(),
+                            username: c.username.clone(),
+                            totp_code,
+                            totp_rem,
+                        });
+                    }
+                    out
+                })
+            };
+            let Some(items) = items else {
                 return HttpResponse::json_bytes("200 OK", b"[]");
             };
-
-            let items: Vec<serde_json::Value> = creds
-                .iter()
-                .map(|c| {
-                    let totp_res = c
-                        .totp_secret_base32
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .and_then(|sec| {
-                            generate_totp_code(
-                                sec,
-                                now_sec,
-                                c.totp_period_sec,
-                                c.totp_digits,
-                                c.totp_algorithm,
-                            )
-                            .ok()
-                        });
-                    let (totp_code, totp_rem) = match totp_res {
-                        Some((code, rem)) => (Some(code), rem),
-                        None => (None, c.totp_period_sec.max(1)),
-                    };
-                    serde_json::json!({
-                        "id": c.id,
-                        "origin": c.origin_url,
-                        "username": c.username,
-                        "totp_code": totp_code,
-                        "totp_rem": totp_rem,
-                    })
-                })
-                .collect();
-
-            let body = serde_json::to_vec(&items).unwrap_or_else(|_| b"[]".to_vec());
-            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+            HttpResponse::json_serialize("200 OK", &items)
         }
         "/api/vault/secret" => {
             let body = match require_post() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_vault_auto_lock_and_sync(&mut shell, cfg);
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let found_secret = shell.vault.credentials().ok().and_then(|creds| {
-                creds
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map(|c| Zeroizing::new(c.password_secret.clone()))
-            });
+            let found_secret = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                let found = shell.vault.credentials().ok().and_then(|creds| {
+                    creds
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(|c| Zeroizing::new(c.password_secret.clone()))
+                });
+                if found.is_some() {
+                    shell.touch_vault_activity();
+                }
+                found
+            };
             if let Some(secret) = found_secret {
-                shell.touch_vault_activity();
                 #[derive(Serialize)]
                 struct VaultSecretResp<'a> {
                     ok: bool,
@@ -2373,7 +2706,7 @@ pub(super) fn dispatch_http_request(
             }
 
             let id = generate_unique_cred_id();
-            let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+            let (v2_sealed, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
@@ -2399,6 +2732,15 @@ pub(super) fn dispatch_http_request(
                     );
                 }
                 shell.touch_vault_activity();
+                let v2_env = if !shell.vault.dek_slots().is_empty() {
+                    shell
+                        .vault
+                        .seal_v2_envelope(unix_now())
+                        .and_then(|e| e.to_json_pretty())
+                        .ok()
+                } else {
+                    None
+                };
                 let creds = shell
                     .vault
                     .credentials()
@@ -2410,17 +2752,23 @@ pub(super) fn dispatch_http_request(
                     .map(|p| p.to_vec())
                     .unwrap_or_default();
                 let kdf = extract_vault_kdf_config(&shell);
-                (creds, passkeys, kdf)
+                (v2_env, creds, passkeys, kdf)
             };
 
             // Run Argon2id sealing outside `shell_mutex` whenever cached session key is available.
-            let cached_master = cfg
-                .vault_session_cache
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
+            let cached_master = cfg.cached_vault_master();
 
-            let persist_res: Result<(), String> = if let Some(master) = cached_master {
+            let persist_res: Result<(), String> = if let Some(sealed) = v2_sealed {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if shell.vault.is_locked() {
+                    Err("Vault was locked before save completed.".to_string())
+                } else {
+                    shell
+                        .roaming
+                        .write_vault_envelope_to_disk(&sealed)
+                        .map(|()| shell.touch_vault_activity())
+                }
+            } else if let Some(master) = cached_master {
                 let payload = VaultPlaintextPayload {
                     credentials: creds_snapshot,
                     passkeys: passkeys_snapshot,
@@ -2467,7 +2815,7 @@ pub(super) fn dispatch_http_request(
                 .unwrap_or("")
                 .to_string();
 
-            let (removed_entry, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+            let (removed_entry, v2_sealed, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
@@ -2483,6 +2831,15 @@ pub(super) fn dispatch_http_request(
                     .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
                 let _ = shell.vault.remove_credential(&id);
                 shell.touch_vault_activity();
+                let v2_env = if !shell.vault.dek_slots().is_empty() {
+                    shell
+                        .vault
+                        .seal_v2_envelope(unix_now())
+                        .and_then(|e| e.to_json_pretty())
+                        .ok()
+                } else {
+                    None
+                };
                 let creds = shell
                     .vault
                     .credentials()
@@ -2494,17 +2851,23 @@ pub(super) fn dispatch_http_request(
                     .map(|p| p.to_vec())
                     .unwrap_or_default();
                 let kdf = extract_vault_kdf_config(&shell);
-                (removed, creds, passkeys, kdf)
+                (removed, v2_env, creds, passkeys, kdf)
             };
 
             // Seal outside `shell_mutex` and restore the deleted entry in memory on any error.
-            let cached_master = cfg
-                .vault_session_cache
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
+            let cached_master = cfg.cached_vault_master();
 
-            let persist_res: Result<(), String> = if let Some(master) = cached_master {
+            let persist_res: Result<(), String> = if let Some(sealed) = v2_sealed {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if shell.vault.is_locked() {
+                    Err("Vault was locked before save completed.".to_string())
+                } else {
+                    shell
+                        .roaming
+                        .write_vault_envelope_to_disk(&sealed)
+                        .map(|()| shell.touch_vault_activity())
+                }
+            } else if let Some(master) = cached_master {
                 let payload = VaultPlaintextPayload {
                     credentials: creds_snapshot,
                     passkeys: passkeys_snapshot,
@@ -2546,14 +2909,16 @@ pub(super) fn dispatch_http_request(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let pw = Zeroizing::new(
                 body.get("pw")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
             );
-            let (breached, entropy) = shell.vault.audit_password_security(&pw);
+            let (breached, entropy) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.vault.audit_password_security(&pw)
+            };
             HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({ "breached": breached, "entropy": entropy }),
@@ -2672,9 +3037,8 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/navigate_check" => {
-            let raw_url = params.get("url").cloned().unwrap_or_default();
-            let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(&raw_url);
-            match check_navigation_policy(&raw_url, shell_mutex) {
+            let raw_url = params.get("url").map(String::as_str).unwrap_or("");
+            match check_navigation_policy(raw_url, shell_mutex) {
                 Ok(allowed_url) => HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({
@@ -2682,14 +3046,17 @@ pub(super) fn dispatch_http_request(
                         "scrubbed_url": allowed_url,
                     }),
                 ),
-                Err(reason) => HttpResponse::json(
-                    "200 OK",
-                    &serde_json::json!({
-                        "allowed": false,
-                        "reason": reason,
-                        "scrubbed_url": scrubbed_url,
-                    }),
-                ),
+                Err(reason) => {
+                    let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "allowed": false,
+                            "reason": reason,
+                            "scrubbed_url": scrubbed_url,
+                        }),
+                    )
+                }
             }
         }
         "/api/updater/check" => match crate::updater::check_for_updates() {
@@ -2722,6 +3089,131 @@ pub(super) fn dispatch_http_request(
         }
         _ => crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
             .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found")),
+    }
+}
+
+#[cfg(test)]
+mod u1_server_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_install_local_and_pdf_path_validation_hardening() {
+        for bad in [
+            r"\\attacker\share\ext",
+            "//attacker/share/ext",
+            r"\\?\C:\ext",
+            r"\\.\PhysicalDrive0",
+            "file://attacker/share/ext",
+            "file:////attacker/share/ext",
+            "relative/ext",
+            r"C:\Users\test\..\ext",
+            r"C:\Users\test\manifest.json:stream",
+        ] {
+            assert!(
+                validate_safe_local_extension_path(bad).is_err(),
+                "expected install_local path rejection for {}",
+                bad
+            );
+        }
+
+        // PDF path requires absolute path, .pdf extension, existing parent, and no ADS
+        assert!(validate_safe_pdf_output_path("out.pdf").is_none());
+        let tmp = std::env::temp_dir();
+        assert!(validate_safe_pdf_output_path(&tmp.join("out.txt").to_string_lossy()).is_none());
+        assert!(
+            validate_safe_pdf_output_path(
+                &tmp.join("nonexistent_parent_u1_dir")
+                    .join("out.pdf")
+                    .to_string_lossy()
+            )
+            .is_none()
+        );
+        assert!(
+            validate_safe_pdf_output_path(&format!("{}:ads", tmp.join("out.pdf").to_string_lossy()))
+                .is_none()
+        );
+        assert!(
+            validate_safe_pdf_output_path(&tmp.join("u1_valid_output.pdf").to_string_lossy())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_local_media_utf8_data_url_no_panic_and_ads_rejected() {
+        let store = Arc::new(Mutex::new(LocalMediaStore::default()));
+        // 12 two-byte UTF-8 chars (24 bytes): byte index 11 falls inside a character!
+        let multibyte = "éééééééééééé";
+        assert!(multibyte.len() >= 22);
+        assert!(ingest_dropped_data_image(multibyte, &store).is_err());
+
+        let ads_path = std::env::temp_dir().join("pic.png:hidden");
+        assert!(ingest_dropped_local_image(&ads_path, &store).is_err());
+    }
+
+    #[test]
+    fn test_http_rejects_duplicate_security_headers_and_invalid_version() {
+        let cfg = ServerConfig::new(54399);
+        let cases = [
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:54399\r\nHost: evil.com:54399\r\n\r\n",
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:54399\r\nOrigin: http://127.0.0.1:54399\r\nOrigin: https://evil.com\r\n\r\n",
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:54399\r\nX-Singularity-Token: a\r\nX-Singularity-Token: b\r\n\r\n",
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:54399\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            "GET /api/state HTTP/9.9\r\nHost: 127.0.0.1:54399\r\n\r\n",
+        ];
+        for raw_req in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let payload = raw_req.as_bytes().to_vec();
+            let handle = std::thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).expect("connect");
+                client.write_all(&payload).expect("write");
+            });
+            let (mut server_stream, _) = listener.accept().expect("accept");
+            let mut residual = Zeroizing::new(Vec::new());
+            let res = read_http_request(&mut server_stream, Duration::from_secs(2), &cfg, &mut residual);
+            let _ = handle.join();
+            match res {
+                Err(resp) => assert_eq!(resp.status, "400 Bad Request"),
+                Ok(_) => panic!("expected 400 Bad Request for malformed/duplicate HTTP request"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_favicon_disk_cache_ignores_tampered_mime_file() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-u1-fav-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let fav_dir = shell.lock().unwrap().roaming.favicons_dir();
+        std::fs::create_dir_all(&fav_dir).expect("mkdir favicons");
+
+        let target_host = format!("u1test-{}.example", hex::encode(&rnd[..4]));
+        let url = format!("https://{}/favicon.ico", target_host);
+        let key = favicon_cache_key(&url);
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01";
+        std::fs::write(fav_dir.join(format!("{key}.bin")), png_bytes).expect("write bin");
+        // Tamper companion `.mime` file with a different MIME type
+        std::fs::write(fav_dir.join(format!("{key}.mime")), "image/svg+xml").expect("write mime");
+
+        let req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/favicon".to_string(),
+            query: format!("host={}", target_host),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp = handle_favicon_request(&req, &shell);
+        assert_eq!(resp.status, "200 OK");
+        assert_eq!(resp.content_type, "image/png");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

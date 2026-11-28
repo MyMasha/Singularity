@@ -119,7 +119,8 @@ impl MullvadVpnController {
 
     /// Initializes the local userspace WireGuard cryptographic engine using the selected relay's
     /// decoded Curve25519 public key and a CSPRNG ephemeral PQ-PSK.
-    /// Does NOT claim a live OS/TUN VPN tunnel is routing WebView2 traffic (`real_os_tunnel_active` stays `false`).
+    /// Does NOT claim a live OS/TUN VPN tunnel is routing WebView2 traffic (`real_os_tunnel_active` stays `false`)
+    /// and keeps the atomic kill-switch fail-closed until `set_real_os_tunnel_active(true)` is called.
     pub fn connect_tunnel(&mut self, enable_pq_psk: bool, enable_daita: bool) -> Result<(), String> {
         if self.account.is_none() {
             return Err("Cannot establish Mullvad tunnel without valid 16-digit account number".into());
@@ -140,7 +141,7 @@ impl MullvadVpnController {
             None
         };
 
-        let tunnel = UserspaceWireGuardTunnel::new(
+        let tunnel_res = UserspaceWireGuardTunnel::try_new(
             &self.local_keypair,
             &peer_pub,
             pq_psk.as_ref(),
@@ -150,11 +151,21 @@ impl MullvadVpnController {
         if let Some(ref mut psk) = pq_psk {
             psk.zeroize();
         }
+        let tunnel = tunnel_res?;
 
         self.tunnel = Some(tunnel);
         self.real_os_tunnel_active = false;
-        self.kill_switch.set_tunnel_established(true);
+        // Fail-closed: NEVER disarm the AtomicSocketKillSwitch until a real OS/TUN
+        // or verified upstream VPN transport is actually established.
+        self.kill_switch.set_tunnel_established(false);
         Ok(())
+    }
+
+    /// Marks the OS/TUN or upstream VPN transport as live and updates the kill-switch accordingly.
+    pub fn set_real_os_tunnel_active(&mut self, active: bool) {
+        let established = active && self.tunnel.is_some();
+        self.real_os_tunnel_active = established;
+        self.kill_switch.set_tunnel_established(established);
     }
 
     /// Drops the WireGuard tunnel and immediately engages the atomic socket kill-switch.
@@ -339,7 +350,12 @@ impl MullvadVpnController {
     /// Builds a snapshot [`SplitTunnelPolicy`] reflecting this controller's active route,
     /// domain rules, container overrides, per-tab overrides, and Tor `.onion` config.
     pub fn split_tunnel_policy(&self) -> SplitTunnelPolicy {
-        let mut container_rules = self.container_split_targets.clone();
+        let mut container_rules = HashMap::with_capacity(
+            self.container_split_targets.len() + self.container_relay_overrides.len(),
+        );
+        for (cid, target) in &self.container_split_targets {
+            container_rules.insert(cid.clone(), target.clone());
+        }
         for (cid, relay) in &self.container_relay_overrides {
             container_rules.insert(cid.clone(), SplitTunnelTarget::ForceRelay(relay.clone()));
         }
@@ -354,6 +370,7 @@ impl MullvadVpnController {
 
     /// Resolves the effective route for a request originating from `(tab_id, container_id)` to `host`.
     /// Immediately returns [`RouteDecision::Blocked`] if the emergency kill-switch lockdown is engaged.
+    /// Fast-path: evaluates directly against controller state without cloning policy tables.
     pub fn resolve_effective_route(
         &self,
         tab_id: Option<u64>,
@@ -365,8 +382,89 @@ impl MullvadVpnController {
                 reason: KillSwitchBlockReason::EmergencyLockdown.to_string(),
             };
         }
-        self.split_tunnel_policy()
-            .resolve_route_for_request(tab_id, container_id, host)
+
+        // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default)
+        if is_onion_host(host) {
+            if self.tor_onion_config.enabled {
+                return RouteDecision::TorOnionSocks5h {
+                    socks5h_host: self.tor_onion_config.socks5h_host.clone(),
+                    socks5h_port: self.tor_onion_config.socks5h_port,
+                    stream_isolation_key: self
+                        .tor_onion_config
+                        .stream_isolation_key(tab_id, container_id),
+                };
+            } else if self.tor_onion_config.block_onion_when_disabled {
+                return RouteDecision::Blocked {
+                    reason: "Tor .onion routing is disabled or unconfigured (fail-closed to prevent clearnet DNS leak)".into(),
+                };
+            }
+        }
+
+        // 2. Domain-level split-tunnel rules (first matching enabled rule wins)
+        for rule in &self.split_tunnel_domain_rules {
+            if rule.matches_host(host) {
+                return match &rule.target {
+                    SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect {
+                        reason: format!("Matched domain rule '{}'", rule.pattern),
+                    },
+                    SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
+                        relay_hostname: relay.clone(),
+                        source: RouteSource::DomainRule,
+                    },
+                    SplitTunnelTarget::UseProxyProfile(profile) => RouteDecision::ProxyProfile {
+                        profile_name: profile.clone(),
+                        source: RouteSource::DomainRule,
+                    },
+                    SplitTunnelTarget::Block => RouteDecision::Blocked {
+                        reason: format!("Matched domain rule '{}'", rule.pattern),
+                    },
+                };
+            }
+        }
+
+        // 3. Per-tab relay override
+        if let Some(tid) = tab_id {
+            if let Some(relay_hostname) = self.per_tab_relay_overrides.get(&tid) {
+                return RouteDecision::MullvadRelay {
+                    relay_hostname: relay_hostname.clone(),
+                    source: RouteSource::TabOverride,
+                };
+            }
+        }
+
+        // 4. Per-container split-tunnel target (`container_relay_overrides` takes precedence over `container_split_targets`)
+        if let Some(cid) = container_id {
+            if let Some(relay) = self.container_relay_overrides.get(cid) {
+                return RouteDecision::MullvadRelay {
+                    relay_hostname: relay.clone(),
+                    source: RouteSource::ContainerRule,
+                };
+            }
+            if let Some(target) = self.container_split_targets.get(cid) {
+                return match target {
+                    SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect {
+                        reason: format!("Matched container '{}' rule", cid),
+                    },
+                    SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
+                        relay_hostname: relay.clone(),
+                        source: RouteSource::ContainerRule,
+                    },
+                    SplitTunnelTarget::UseProxyProfile(profile) => RouteDecision::ProxyProfile {
+                        profile_name: profile.clone(),
+                        source: RouteSource::ContainerRule,
+                    },
+                    SplitTunnelTarget::Block => RouteDecision::Blocked {
+                        reason: format!("Matched container '{}' rule", cid),
+                    },
+                };
+            }
+        }
+
+        // 5. Default active Mullvad relay
+        RouteDecision::MullvadRelay {
+            relay_hostname: self.active_route.exit_relay.hostname.clone(),
+            source: RouteSource::DefaultTunnel,
+        }
     }
 
     /// Creates a [`LoopbackProxyBridge`] pre-wired with this controller's atomic kill-switch,
@@ -511,6 +609,11 @@ mod tests {
             .connect_tunnel(true, true)
             .expect("Connect WireGuard tunnel");
         assert!(!controller.is_real_os_tunnel_active());
+        assert!(!controller.is_tunnel_connected());
+        // Fail-closed: kill-switch MUST stay engaged until a live OS/TUN transport is confirmed
+        assert!(controller
+            .transmit_browser_packet("mullvad.net", b"GET / HTTP/3")
+            .is_err());
 
         // Switch multihop route: Sweden (se-got-wg-001) -> Iceland (is-rek-wg-001)
         controller
@@ -520,6 +623,11 @@ mod tests {
             .active_route()
             .toolbar_badge_label()
             .contains("SE (se-got-wg-001) ➔ IS (is-rek-wg-001)"));
+
+        // Confirm live OS/TUN transport -> disarms kill-switch safely
+        controller.set_real_os_tunnel_active(true);
+        assert!(controller.is_real_os_tunnel_active());
+        assert!(controller.is_tunnel_connected());
 
         // Transmit packet: DAITA pads to constant 1360 bytes + 16B WG header + 16B Poly1305 tag = 1392 bytes
         let encrypted_wg = controller
@@ -668,7 +776,8 @@ mod tests {
             assert_eq!(hdr[0], 0x05);
             let mut methods = vec![0u8; hdr[1] as usize];
             s.read_exact(&mut methods).unwrap();
-            assert!(methods.contains(&0x02));
+            // Must ONLY offer RFC 1929 (0x02) — never 0x00 NO AUTH — to preserve IsolateSOCKSAuth
+            assert_eq!(methods, vec![0x02]);
             s.write_all(&[0x05, 0x02]).unwrap();
 
             // RFC 1929 auth (Tor IsolateSOCKSAuth)
@@ -716,6 +825,9 @@ mod tests {
             .authenticate_16_digit_account("1111 2222 3333 4444")
             .unwrap();
         controller.connect_tunnel(true, true).unwrap();
+        assert!(!controller.is_tunnel_connected());
+        controller.set_real_os_tunnel_active(true);
+        assert!(controller.is_tunnel_connected());
         controller.set_tor_onion_config(TorOnionProxyConfig::enabled_local(mock_tor_port));
 
         let mut bridge = controller.create_loopback_proxy_bridge();

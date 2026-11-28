@@ -156,24 +156,37 @@ pub struct RelayFilterCriteria {
     pub obfuscation_mode: Option<ObfuscationMode>,
 }
 
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 impl RelayFilterCriteria {
-    /// Evaluates whether `relay` satisfies all configured filter predicates.
+    /// Evaluates whether `relay` satisfies all configured filter predicates without heap allocations.
     pub fn matches(&self, relay: &MullvadWireGuardRelay) -> bool {
         if let Some(ref country) = self.country_code {
-            let needle = country.trim().to_ascii_lowercase();
+            let needle = country.trim();
             if !needle.is_empty()
-                && relay.country_code.to_ascii_lowercase() != needle
-                && relay.country_name.to_ascii_lowercase() != needle
+                && !relay.country_code.eq_ignore_ascii_case(needle)
+                && !relay.country_name.eq_ignore_ascii_case(needle)
             {
                 return false;
             }
         }
 
         if let Some(ref city) = self.city {
-            let needle = city.trim().to_ascii_lowercase();
+            let needle = city.trim();
             if !needle.is_empty()
-                && relay.city_code.to_ascii_lowercase() != needle
-                && !relay.city_name.to_ascii_lowercase().contains(&needle)
+                && !relay.city_code.eq_ignore_ascii_case(needle)
+                && !contains_ignore_ascii_case(&relay.city_name, needle)
             {
                 return false;
             }
@@ -202,21 +215,13 @@ impl RelayFilterCriteria {
         if let Some(ref query) = self.search_query {
             let trimmed = query.trim();
             if !trimmed.is_empty() {
-                let hostname_l = relay.hostname.to_ascii_lowercase();
-                let cc_l = relay.country_code.to_ascii_lowercase();
-                let country_l = relay.country_name.to_ascii_lowercase();
-                let city_code_l = relay.city_code.to_ascii_lowercase();
-                let city_l = relay.city_name.to_ascii_lowercase();
-                let ipv4_l = relay.ipv4_addr_in.to_ascii_lowercase();
-
                 for token in trimmed.split_whitespace() {
-                    let t = token.to_ascii_lowercase();
-                    let matched = hostname_l.contains(&t)
-                        || cc_l.contains(&t)
-                        || country_l.contains(&t)
-                        || city_code_l.contains(&t)
-                        || city_l.contains(&t)
-                        || ipv4_l.contains(&t);
+                    let matched = contains_ignore_ascii_case(&relay.hostname, token)
+                        || contains_ignore_ascii_case(&relay.country_code, token)
+                        || contains_ignore_ascii_case(&relay.country_name, token)
+                        || contains_ignore_ascii_case(&relay.city_code, token)
+                        || contains_ignore_ascii_case(&relay.city_name, token)
+                        || contains_ignore_ascii_case(&relay.ipv4_addr_in, token);
                     if !matched {
                         return false;
                     }

@@ -1,3 +1,6 @@
+(function () {
+  "use strict";
+
   /* ============================================================================
    * AUTHENTICATED LOOPBACK IPC CLIENT (PER-SESSION 256-BIT TOKEN + POST JSON)
    * ============================================================================ */
@@ -149,27 +152,45 @@
     btn_back: "Précédent",
     settings_brand: "Paramètres",
     settings_nav_aria: "Sections des paramètres",
-    stab_general: "Général & Démarrage",
-    stab_appearance: "Apparence & Thèmes",
-    stab_extensions: "Extensions Chrome",
+    stab_general: "Premiers pas",
+    stab_appearance: "Apparence",
+    stab_extensions: "Extensions",
     stab_tokens: "Comptes & .singularity",
     stab_bookmarks: "Favoris & Historique",
     stab_vault: "Coffre-fort & 2FA",
-    stab_mullvad: "Bouclier & WireGuard",
-    stab_engine: "Moteur (2 165+ réglages)",
+    stab_mullvad: "Boucliers & WireGuard",
+    stab_engine: "Avancé (2 580+)",
+    stab_profiles: "Profils & Conteneurs",
+    stab_performance: "Système & Performances",
+    stab_ecosystem: "Médias, Traduction & PWA",
+    stab_sync: "Synchronisation",
+    stab_internals: "Diagnostics & Raccourcis",
     about_singularity: "À propos de Singularity",
-    settings_search_ph: "Rechercher dans les 2 165+ paramètres...",
+    settings_search_ph: "Rechercher dans les paramètres",
+    sg_open_engine_search: "Voir tous les 2 580+ réglages avancés",
+    gen_on_startup_title: "Au démarrage",
+    gen_startup_ntp: "Ouvrir la page Nouvel onglet",
+    gen_startup_restore: "Reprendre là où vous vous êtes arrêté",
+    gen_restore_desc: "Conserve chaque onglet ouvert et la seconde exacte de lecture vidéo après un redémarrage.",
+    gen_lazy_restore_title: "Charger les onglets restaurés à la demande",
+    gen_lazy_restore_desc: "Seul l'onglet actif se charge au démarrage ; les autres s'activent au clic pour économiser la RAM.",
     gen_active_profile: "Profil chiffré actif :",
     btn_check_updates: "Vérifier les mises à jour",
     btn_update_now: "Mettre à jour",
-    gen_startup_card: "Langue, Démarrage & Import Navigateur",
+    gen_startup_card: "Langue, Recherche & Import Navigateur",
     gen_lang_row: "Langue d'affichage",
+    gen_lang_desc: "S'applique instantanément à toute l'interface du navigateur.",
     gen_engine_row: "Moteur de recherche par défaut",
+    gen_engine_desc: "Utilisé dans la barre d'adresse et sur la page Nouvel onglet.",
     gen_restore_row: "Restaurer les onglets et le moment exact des vidéos après redémarrage ou coupure PC",
-    gen_import_row: "Importer vos onglets ouverts et favoris depuis un autre navigateur installé",
-    btn_import_tabs: "Importer des onglets...",
-    btn_reopen_wizard: "Relancer l'assistant",
-    ram_card_title: "Gestionnaire de RAM & Déchargement automatique des onglets",
+    gen_import_row: "Importer les favoris et les onglets ouverts",
+    gen_import_desc: "Récupérez vos onglets et favoris depuis Chrome, Brave, Edge, Firefox, Vivaldi ou Opera.",
+    btn_import_tabs: "Importer...",
+    btn_reopen_wizard: "Assistant",
+    btn_configure_shields: "Configurer les boucliers",
+    gen_cleanup_title: "Nettoyage des données de navigation",
+    gen_cleanup_desc: "Supprime les traqueurs sans vous déconnecter, ou réinitialise complètement toutes les sessions.",
+    ram_card_title: "Mémoire & Déchargement automatique des onglets",
     ram_card_desc: "Chaque onglet conserve son URL exacte, le moment de la vidéo et sa session. Les onglets inactifs sont libérés de la RAM après le délai choisi et reprennent exactement où vous étiez.",
     ram_low_title: "Faible (2h)",
     ram_low_desc: "Garde plus d'onglets en RAM (décharge après 2h).",
@@ -187,29 +208,57 @@
     shield_card_title: "Bouclier Anti-Pistage & Cookies Sélectifs",
     shield_blocked_lbl: "Requêtes publicitaires et traqueurs bloqués cette session :",
     shield_card_desc: "Nettoyage chirurgical actif : seuls les traqueurs, cookies publicitaires et cookies malveillants sont supprimés automatiquement. Vos tokens et sessions Google/YouTube/Discord/GitHub restent intacts.",
-    btn_purge_trackers: "Nettoyer trackers, pubs & cookies malveillants (garder mes sessions)",
-    btn_full_reset: "Réinitialisation complète (déconnecter tous les comptes)",
-    app_themes_title: "Thèmes Cosmiques & Arrière-Plan WebGL2 3D",
+    btn_purge_trackers: "Nettoyer les traqueurs (garder mes sessions)",
+    btn_full_reset: "Réinitialisation complète",
+    app_themes_title: "Thèmes Cosmiques & Nouvel onglet 3D",
     app_themes_desc: "Chaque thème transforme instantanément la palette du navigateur et l'astre 3D du Nouvel onglet (Trou Noir, Soleil ardent, Éclipse sanguine, Pulsar Cyan, Nébuleuse Violette, Aurore Émeraude).",
-    btn_preview_ntp: "Voir sur Nouvel onglet",
-    app_bar_title: "Barre d'adresse adaptative & Onglets",
-    app_bar_desc: "Avec peu d'onglets, la barre d'URL reste centrée. Dès 4 onglets ouverts, elle glisse avec une animation fluide vers la droite pour afficher un maximum d'onglets.",
-    ext_install_title: "Installer une Extension Chrome (Chrome Web Store)",
+    btn_preview_ntp: "Aperçu Nouvel onglet",
+    app_webgl_title: "Scène WebGL2 3D en temps réel sur Nouvel onglet",
+    app_webgl_desc: "Affiche le shader gravitationnel interactif sur Nouvel onglet (se met en veille automatiquement en navigation web).",
+    app_ntp_recent_title: "Afficher les sites récemment visités sur Nouvel onglet",
+    app_ntp_recent_desc: "Affiche vos raccourcis rapides sous la barre de recherche du Nouvel onglet.",
+    app_toolbar_title: "Barre d'outils & Onglets",
+    app_vertical_tabs_title: "Utiliser les onglets verticaux",
+    app_vertical_tabs_desc: "Déplace vos onglets ouverts dans un rail latéral dédié sur le côté gauche.",
+    app_bm_bar_title: "Afficher la barre de favoris",
+    app_bm_bar_desc: "Choisissez quand la barre d'accès rapide aux favoris est visible.",
+    opt_bm_ntp_only: "Uniquement sur Nouvel onglet",
+    opt_bm_always: "Toujours",
+    opt_bm_never: "Jamais",
+    app_bm_compact_title: "Barre de favoris compacte (icônes seules)",
+    app_bm_compact_desc: "Masque les titres des favoris pour afficher davantage d'icônes épinglées.",
+    app_full_url_title: "Toujours afficher les URL complètes",
+    app_full_url_desc: "Conserve les préfixes https:// et www. dans la barre d'adresse contre le phishing.",
+    app_bar_title: "Barre d'adresse adaptative",
+    app_bar_desc: "Avec peu d'onglets, la barre d'URL reste centrée. Dès 4 onglets ouverts, elle s'ajuste automatiquement pour laisser un maximum d'espace aux onglets.",
+    app_omnibox_title: "Barre d'adresse & Autocomplétion",
+    app_omni_suggest_title: "Afficher les suggestions dans la barre d'adresse",
+    app_omni_suggest_desc: "Propose des complétions instantanées et résultats locaux pendant la saisie.",
+    omni_sub_history: "Historique de navigation",
+    omni_sub_bookmarks: "Favoris",
+    omni_sub_tabs: "Onglets ouverts (Basculer vers l'onglet)",
+    omni_sub_calc: "Calculatrice et convertisseur hors-ligne",
+    omni_sub_bangs: "Raccourcis !bang instantanés (!w, !gh, !ddg)",
+    omni_sub_search: "Suggestions en direct du moteur de recherche",
+    app_omni_latency_title: "Afficher le badge de télémétrie de chargement",
+    app_omni_latency_desc: "Affiche les temps de cache et préconnexion dans la barre d'adresse.",
+    ext_install_title: "Installer une Extension Chrome",
     ext_install_desc: "Collez une URL du Chrome Web Store ou un ID à 32 lettres : Singularity télécharge le paquet .crx officiel, le vérifie et le charge nativement dans Chromium pur",
     ext_store_ph: "URL Chrome Web Store ou ID à 32 lettres (ex: ddkjiahejlhfcafbddmgiahcphecmpfh)",
     btn_install: "Installer",
     ext_local_ph: "Ou chemin vers manifest.json, un dossier décompressé, .crx ou .zip",
     btn_load_local: "Charger en local",
-    btn_pick_ext_file: "Choisir manifest.json / .crx / .zip",
+    btn_pick_ext_file: "Choisir un fichier",
     btn_pick_ext_folder: "Choisir un dossier",
     ext_restart_banner_text: "Extensions modifiées — redémarrez Singularity pour les activer dans Chromium (vos onglets et vidéos seront restaurés automatiquement).",
-    btn_restart_now: "Redémarrer Singularity pour activer",
-    ext_installed_title: "Extensions Installées & Épinglées dans la Barre",
+    btn_restart_now: "Redémarrer pour activer",
+    ext_installed_title: "Extensions Installées & Épinglées",
     ext_catalog_title: "Installation Rapide — Extensions Chrome Populaires",
     ext_detected_title: "Importer en 1 Clic depuis Chrome / Brave / Edge",
     tok_vault_title: "Coffre de Sessions Chiffré (.singularity)",
     tok_vault_desc: "Vos tokens de connexion (Google, Microsoft, GitHub, Discord, Twitch, etc.) sont automatiquement sauvegardés chiffrés dans :",
-    btn_sync_now: "Synchroniser maintenant",
+    tok_quick_connect: "Connexion rapide par fournisseur",
+    btn_sync_now: "Synchroniser",
     tok_saved_title: "Tokens & Sessions Chiffrés Enregistrés",
     tok_manual_title: "Ajouter un Token OAuth / Clé Manuellement",
     tok_dom_ph: "Domaine (ex: google.com)",
@@ -219,18 +268,23 @@
     bm_bar_aria: "Barre de favoris",
     bm_bar_import: "Importer",
     bm_bar_add_title: "Ajouter ou gérer les favoris",
-    bm_import_card_title: "Importer & Exporter des Favoris (Navigateurs ou Fichier)",
-    bm_import_card_desc: "Importez vos favoris depuis un autre navigateur installé (Chrome, Edge, Brave, Opera, Firefox, Vivaldi, Arc...) ou depuis un fichier exporté (.html / .json). La barre de favoris s'affiche uniquement dans les nouveaux onglets, juste en dessous des onglets ouverts.",
-    bm_btn_import_file: "Importer un fichier (.html / .json)",
+    bm_import_card_title: "Importer & Exporter des Favoris",
+    bm_file_ops_title: "Fichier de favoris & détection des navigateurs",
+    bm_import_card_desc: "Importez vos favoris depuis un autre navigateur installé (Chrome, Edge, Brave, Opera, Firefox, Vivaldi, Arc...) ou depuis un fichier exporté (.html / .json).",
+    bm_btn_import_file: "Importer un fichier",
     bm_btn_export_html: "Exporter (.html)",
-    bm_btn_rescan_browsers: "Actualiser les navigateurs",
+    bm_btn_rescan_browsers: "Actualiser",
     bm_filter_ph: "Filtrer vos favoris...",
-    bm_add_title: "Ajouter un Favori Rapide",
+    bm_add_title: "Vos Favoris",
     bm_title_ph: "Nom (ex: ProtonMail)",
     bm_url_ph: "URL (ex: https://mail.proton.me)",
     btn_add: "Ajouter",
+    bm_open_newtab_title: "Ouvrir les favoris cliqués dans un nouvel onglet",
+    bm_open_newtab_desc: "Conserve votre page actuelle ouverte lorsque vous lancez un favori.",
     hist_title: "Historique de Navigation Récent",
     btn_clear_hist: "Effacer l'historique",
+    hist_clear_exit_title: "Effacer l'historique à la fermeture",
+    hist_clear_exit_desc: "Supprime automatiquement l'historique local de visites en quittant Singularity.",
     vault_title: "Coffre-fort Zero-Knowledge (Argon2id + XChaCha20-Poly1305)",
     vault_master_ph: "Mot de passe maître du coffre-fort...",
     btn_lock: "Verrouiller",
@@ -244,6 +298,28 @@
     vault_audit_title: "Audit d'entropie & filtre de fuites hors-ligne",
     vault_audit_ph: "Vérifier la robustesse d'un mot de passe hors-ligne...",
     btn_analyze: "Analyser",
+    shields_section_title: "Boucliers de Confidentialité Singularity",
+    sh_global_title: "Activer les boucliers Singularity globalement",
+    sh_global_desc: "Protection globale contre les traqueurs, publicités intrusives, empreintes numériques et HTTP non chiffré.",
+    sh_trackers_title: "Blocage des traqueurs et publicités",
+    sh_trackers_desc: "Le mode Agressif bloque également les traqueurs déguisés par CNAME.",
+    sh_cookies_title: "Blocage des cookies",
+    sh_cookies_desc: "Bloque les cookies de pistage intersites tout en conservant vos connexions.",
+    sh_fp_title: "Protection contre l'empreinte numérique",
+    sh_fp_desc: "Randomise les empreintes Canvas, WebGL, AudioContext et les polices système.",
+    sh_https_title: "Passer les connexions en HTTPS",
+    sh_https_desc: "Met automatiquement à niveau la navigation HTTP vers HTTPS chiffré.",
+    sh_consent_title: "Bloquer les bannières de consentement aux cookies",
+    sh_consent_desc: "Masque les fenêtres RGPD intrusives et refuse automatiquement le pistage non essentiel.",
+    sh_bounce_title: "Purger automatiquement les traqueurs de rebond",
+    sh_bounce_desc: "Nettoie le stockage laissé par les domaines de redirection publicitaire.",
+    opt_aggressive: "Agressif",
+    opt_standard: "Standard",
+    opt_strict: "Strict",
+    opt_disabled: "Désactivé",
+    opt_cookies_3p: "Bloquer les cookies tiers",
+    opt_cookies_all: "Bloquer tous les cookies",
+    opt_cookies_allow: "Autoriser tous les cookies",
     mv_title: "Moteur Mullvad WireGuard + DAITA (Simulation Cryptographique Locale)",
     mv_notice: "Singularity protège votre navigation via son bouclier anti-traqueurs et son kill-switch applicatif. Note : le moteur WireGuard embarqué fonctionne actuellement en simulation cryptographique locale (aucune interface TUN système ne redirige le trafic Chromium CEF). Pour un routage VPN système complet, utilisez l'application officielle Mullvad VPN.",
     mv_btn_connect: "Activer la session WireGuard",
@@ -254,8 +330,60 @@
     mv_exit: "Sortie :",
     mv_apply_route: "Appliquer la route",
     mv_sec_title: "Sécurité Socket & Inspection",
+    mv_strict_ks_title: "Kill-Switch Strict",
+    mv_strict_ks_desc: "Bloque les requêtes sortantes si la session WireGuard se coupe.",
+    mv_diag_title: "Verrouillage d'urgence & Diagnostics DAITA",
+    mv_diag_desc: "Coupe immédiatement tout trafic réseau ou inspecte une trame DAITA de 1360 octets.",
     mv_emergency: "Verrouillage d'urgence",
-    mv_inspect: "Inspecter trame DAITA (1360B)",
+    mv_inspect: "Inspecter trame DAITA",
+    prof_section_title: "Multi-Profils & Conteneurs",
+    prof_active_title: "Profils actifs",
+    prof_new_ph: "Nom du nouveau profil (Travail, Gaming...)",
+    btn_create: "Créer",
+    prof_containers_title: "Onglets Conteneurs (Cookies isolés)",
+    prof_ws_shred_title: "Espaces de travail & Broyeur de site",
+    prof_ws_label: "Espaces de travail actifs",
+    prof_shred_label: "Supprimer toutes les données d'un domaine",
+    prof_shred_ph: "Domaine à broyer (ex: tracker.example.com)",
+    btn_shred_site: "Broyer le site",
+    perf_profiles_title: "Profils de Performance & Limiteurs de Ressources",
+    perf_ultra: "Ultra 200Hz",
+    perf_balanced: "Équilibré",
+    perf_gaming: "Gaming Basse Latence",
+    perf_eco: "Éco / Batterie",
+    perf_saver_title: "Économiseur de Mémoire & Énergie",
+    perf_memsaver_title: "Économiseur de mémoire automatique",
+    perf_memsaver_desc: "Gèle et libère les onglets inactifs en arrière-plan pour maintenir une RAM légère.",
+    perf_exc_audio_title: "Ne jamais geler les onglets audio ou en appel",
+    perf_exc_audio_desc: "Protège les onglets avec musique, vidéo, micro ou flux WebRTC actifs.",
+    perf_exc_pinned_title: "Ne jamais geler les onglets épinglés",
+    perf_exc_pinned_desc: "Conserve vos tableaux de bord et messageries épinglés toujours réactifs.",
+    perf_bfcache_title: "Cache Précédent / Suivant (BFCache)",
+    perf_bfcache_desc: "Navigation instantanée sans latence dans l'historique de l'onglet.",
+    perf_battery_shader_title: "Ralentir les shaders 3D sur batterie",
+    perf_battery_shader_desc: "Réduit la fréquence du shader Nouvel onglet sur batterie pour prolonger l'autonomie.",
+    perf_dns_title: "DNS Chiffré (DoH / DoT / DoQ) & Organiseur d'onglets",
+    btn_dns_clear: "Vider le cache DNS",
+    btn_tab_organize: "Suggérer des groupes & doublons",
+    eco_us_title: "Moteur Userscripts natif (Sandbox GM_* isolée)",
+    btn_install_us: "Installer le Userscript",
+    eco_pwa_title: "Applications Web Progressives (PWA)",
+    eco_pwa_name_ph: "Nom de l'application",
+    btn_install_pwa: "Installer en application",
+    eco_tr_title: "Traduction 100 % Hors-Ligne",
+    eco_tr_ph: "Tester la traduction hors-ligne (EN/FR/ES/DE)...",
+    btn_tr_run: "Détecter & Traduire hors-ligne",
+    sync_section_title: "Synchronisation P2P Zero-Knowledge",
+    sync_status_title: "État de la chaîne Sync (24+1 mots · XChaCha20-Poly1305)",
+    btn_sync_create: "Créer une chaîne Sync",
+    btn_sync_leave: "Quitter la chaîne",
+    sync_join_title: "Rejoindre une chaîne existante",
+    sync_phrase_ph: "Saisissez la phrase de récupération de 24 ou 25 mots...",
+    btn_sync_join: "Rejoindre",
+    int_kb_title: "Profils de Raccourcis Clavier",
+    int_flags_title: "Drapeaux Expérimentaux (browser://flags)",
+    btn_flags_reset: "Réinitialiser les flags",
+    int_pages_title: "Pages de Diagnostic Internes (browser://) & DevTools",
     btn_export_toml: "Exporter settings.toml",
     btn_reset_all: "Réinitialiser tout",
     grp_edit_aria: "Modifier le groupe d'onglets",
@@ -396,9 +524,16 @@
     winAction("toggle_maximize");
   }
 
+  let activeTitlebarDragCleanup = null;
+
   appleBar.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
     if (e.target.closest(TITLEBAR_INTERACTIVE_SELECTOR)) return;
+
+    if (activeTitlebarDragCleanup) {
+      activeTitlebarDragCleanup();
+      activeTitlebarDragCleanup = null;
+    }
 
     const now = performance.now();
     const isDoubleClick =
@@ -433,8 +568,10 @@
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", cleanup);
       window.removeEventListener("blur", cleanup);
+      if (activeTitlebarDragCleanup === cleanup) activeTitlebarDragCleanup = null;
     };
-    window.addEventListener("mousemove", onMove);
+    activeTitlebarDragCleanup = cleanup;
+    window.addEventListener("mousemove", onMove, { passive: true });
     window.addEventListener("mouseup", cleanup);
     window.addEventListener("blur", cleanup);
   });
@@ -819,6 +956,12 @@
     let panStartY = 0;
     let baseTx = 0;
     let baseTy = 0;
+    let panRafId = 0;
+    const flushPanTransform = () => {
+      panRafId = 0;
+      if (!panning) return;
+      img.style.transform = `translate3d(${imageViewerState.tx}px, ${imageViewerState.ty}px, 0) scale(${imageViewerState.scale}) rotate(${imageViewerState.rotation}deg)`;
+    };
     wrap.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || imageViewerState.fitMode) return;
       panning = true;
@@ -827,17 +970,24 @@
       baseTx = imageViewerState.tx;
       baseTy = imageViewerState.ty;
       wrap.classList.add("panning");
+      img.classList.add("no-anim");
       try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
     });
     wrap.addEventListener("pointermove", (e) => {
       if (!panning) return;
       imageViewerState.tx = baseTx + (e.clientX - panStartX);
       imageViewerState.ty = baseTy + (e.clientY - panStartY);
-      applyImageViewerTransform(true);
+      if (!panRafId) {
+        panRafId = requestAnimationFrame(flushPanTransform);
+      }
     });
     const endPan = () => {
       if (!panning) return;
       panning = false;
+      if (panRafId) {
+        cancelAnimationFrame(panRafId);
+        panRafId = 0;
+      }
       wrap.classList.remove("panning");
       applyImageViewerTransform(false);
     };
@@ -1734,17 +1884,10 @@
       sendNativeIpc({ cmd: "open_new_window" });
       return;
     }
-    try {
-      const cleanUrl = new URL(window.location.href);
-      cleanUrl.searchParams.delete("boot");
-      cleanUrl.searchParams.delete("win");
-      window.open(cleanUrl.toString(), "_blank", "noopener");
-    } catch (_) {
-      showToast(L(
-        "Multiple windows are available in native Chromium CEF mode",
-        "Les fenêtres multiples sont disponibles en mode natif Chromium CEF"
-      ));
-    }
+    showToast(L(
+      "Multiple windows are available in native Chromium CEF mode",
+      "Les fenêtres multiples sont disponibles en mode natif Chromium CEF"
+    ));
   }
 
   function executeTabContextAction(action, tabId, groupId, targetGroupId, targetWindowId) {
@@ -1973,19 +2116,111 @@
     });
 
     // Chrome-grade Pointer-Capture Tab Drag Engine:
-    // - Drag horizontally along the tab strip => smooth live reorder
+    // - Drag horizontally along the tab strip => smooth live reorder (zero forced reflow in pointermove!)
     // - Drag vertically out of the tab bar (or outside the window) => release on another Singularity
     //   window to move the tab there, OR release on the desktop to tear off into a brand-new window!
     let dragState = null;
+    let dragRafId = 0;
+    let activeDropPill = null;
+    let activeDropClass = "";
+    let stripResizeRafId = 0;
 
     function clearDropMarkers() {
-      const marked = strip.querySelectorAll(".drop-before, .drop-after");
-      for (let i = 0; i < marked.length; i++) {
-        marked[i].classList.remove("drop-before", "drop-after");
+      if (activeDropPill && activeDropClass) {
+        activeDropPill.classList.remove(activeDropClass);
+      }
+      activeDropPill = null;
+      activeDropClass = "";
+    }
+
+    function setDropMarker(pill, cls) {
+      if (activeDropPill === pill && activeDropClass === cls) return;
+      clearDropMarkers();
+      if (pill && cls) {
+        pill.classList.add(cls);
+        activeDropPill = pill;
+        activeDropClass = cls;
+      }
+    }
+
+    function captureDragGeometry(st) {
+      const r = barWrap.getBoundingClientRect();
+      st.barTop = r.top;
+      st.barBottom = r.bottom;
+      st.winWidth = window.innerWidth;
+      const pills = strip.querySelectorAll(".tab-pill");
+      const cached = [];
+      for (let i = 0; i < pills.length; i++) {
+        const p = pills[i];
+        const pid = Number(p.dataset.tabId || 0);
+        if (!pid || pid === st.tabId) continue;
+        const pr = p.getBoundingClientRect();
+        cached.push({ pill: p, tabId: pid, mid: (pr.left + pr.right) * 0.5 });
+      }
+      st.cachedPills = cached;
+      st.geometryDirty = false;
+    }
+
+    function flushTabDragFrame() {
+      dragRafId = 0;
+      const st = dragState;
+      if (!st || !st.started) return;
+      if (st.geometryDirty) {
+        captureDragGeometry(st);
+      }
+
+      const clientX = st.lastX;
+      const clientY = st.lastY;
+      const dy = clientY - st.startY;
+      const outVert = clientY > st.barBottom + 26 || clientY < st.barTop - 22 || Math.abs(dy) >= 34;
+      const outHoriz = clientX < -20 || clientX > st.winWidth + 20;
+      const wantDetach = outVert || outHoriz;
+
+      if (wantDetach !== st.detaching) {
+        st.detaching = wantDetach;
+        st.pill.classList.toggle("detaching", wantDetach);
+        if (wantDetach) {
+          clearDropMarkers();
+          st.targetTabId = null;
+          showToast(
+            L("Release to move tab to another window or open a new window", "Relâchez pour déplacer vers une autre fenêtre ou en créer une nouvelle"),
+            null,
+            1800
+          );
+        }
+      }
+
+      if (st.detaching) return;
+
+      // Compute horizontal insertion marker using cached pill midpoints (0 layout reflow!)
+      let bestItem = null;
+      let bestDist = Infinity;
+      let after = false;
+      const items = st.cachedPills;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const dist = Math.abs(clientX - item.mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestItem = item;
+          after = clientX >= item.mid;
+        }
+      }
+      if (bestItem) {
+        st.targetTabId = bestItem.tabId;
+        st.insertAfter = after;
+        setDropMarker(bestItem.pill, after ? "drop-after" : "drop-before");
+      } else {
+        st.targetTabId = null;
+        clearDropMarkers();
       }
     }
 
     function finishTabDrag(cancelled) {
+      if (dragRafId) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = 0;
+      }
       if (!dragState) return;
       const st = dragState;
       dragState = null;
@@ -2039,10 +2274,17 @@
         pointerId: ev.pointerId,
         startX: ev.clientX,
         startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
         started: false,
         detaching: false,
         targetTabId: null,
-        insertAfter: false
+        insertAfter: false,
+        barTop: 0,
+        barBottom: 0,
+        winWidth: window.innerWidth,
+        cachedPills: [],
+        geometryDirty: true
       };
     });
 
@@ -2053,60 +2295,21 @@
         finishTabDrag(true);
         return;
       }
+      dragState.lastX = ev.clientX;
+      dragState.lastY = ev.clientY;
       const dx = ev.clientX - dragState.startX;
       const dy = ev.clientY - dragState.startY;
       if (!dragState.started) {
         if (dx * dx + dy * dy < 81) return; // 9px deadzone keeps normal clicks rock-steady
         dragState.started = true;
+        // Cache layout geometry once when drag begins (zero reflow during subsequent pointermove)
+        captureDragGeometry(dragState);
         dragState.pill.classList.add("dragging");
         try { strip.setPointerCapture(ev.pointerId); } catch (_) {}
       }
 
-      const barRect = barWrap.getBoundingClientRect();
-      const outVert = ev.clientY > barRect.bottom + 26 || ev.clientY < barRect.top - 22 || Math.abs(dy) >= 34;
-      const outHoriz = ev.clientX < -20 || ev.clientX > window.innerWidth + 20;
-      const wantDetach = outVert || outHoriz;
-
-      if (wantDetach !== dragState.detaching) {
-        dragState.detaching = wantDetach;
-        dragState.pill.classList.toggle("detaching", wantDetach);
-        if (wantDetach) {
-          clearDropMarkers();
-          dragState.targetTabId = null;
-          showToast(
-            L("Release to move tab to another window or open a new window", "Relâchez pour déplacer vers une autre fenêtre ou en créer une nouvelle"),
-            null,
-            1800
-          );
-        }
-      }
-
-      if (dragState.detaching) return;
-
-      // Compute horizontal insertion marker across visible tab pills
-      clearDropMarkers();
-      dragState.targetTabId = null;
-      const pills = strip.querySelectorAll(".tab-pill");
-      let bestPill = null;
-      let bestDist = Infinity;
-      let after = false;
-      for (let i = 0; i < pills.length; i++) {
-        const p = pills[i];
-        const pid = Number(p.dataset.tabId || 0);
-        if (pid === dragState.tabId) continue;
-        const r = p.getBoundingClientRect();
-        const mid = (r.left + r.right) * 0.5;
-        const dist = Math.abs(ev.clientX - mid);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestPill = p;
-          after = ev.clientX >= mid;
-        }
-      }
-      if (bestPill) {
-        dragState.targetTabId = Number(bestPill.dataset.tabId || 0) || null;
-        dragState.insertAfter = after;
-        bestPill.classList.add(after ? "drop-after" : "drop-before");
+      if (!dragRafId) {
+        dragRafId = requestAnimationFrame(flushTabDragFrame);
       }
     });
 
@@ -2173,14 +2376,23 @@
         updateTabsScrollArrows();
       }
     }, { passive: false });
-    strip.addEventListener("scroll", updateTabsScrollArrows, { passive: true });
-    window.addEventListener("resize", () => {
-      syncOmnibarLayout(false);
-      syncTabDensityClasses();
+    strip.addEventListener("scroll", () => {
+      if (dragState) dragState.geometryDirty = true;
       updateTabsScrollArrows();
-    });
+    }, { passive: true });
+    window.addEventListener("resize", () => {
+      if (dragState) dragState.geometryDirty = true;
+      if (stripResizeRafId) return;
+      stripResizeRafId = requestAnimationFrame(() => {
+        stripResizeRafId = 0;
+        syncOmnibarLayout(false);
+        syncTabDensityClasses();
+        updateTabsScrollArrows();
+      });
+    }, { passive: true });
   })();
 
+  let lastTabDensityBucket = -1;
   function syncTabDensityClasses(visibleTabCount) {
     const strip = document.getElementById("tabs-strip");
     const wrap = strip && strip.parentElement;
@@ -2190,9 +2402,12 @@
       : strip.querySelectorAll(".tab-pill").length;
     const availW = Math.max(200, (wrap.clientWidth || window.innerWidth) - 36);
     const perTab = count > 0 ? availW / count : 220;
-    strip.classList.toggle("compact-tabs", perTab < 145);
-    strip.classList.toggle("very-compact", perTab < 96);
-    strip.classList.toggle("ultra-compact", perTab < 58);
+    const bucket = perTab < 58 ? 3 : (perTab < 96 ? 2 : (perTab < 145 ? 1 : 0));
+    if (bucket === lastTabDensityBucket) return;
+    lastTabDensityBucket = bucket;
+    strip.classList.toggle("compact-tabs", bucket >= 1);
+    strip.classList.toggle("very-compact", bucket >= 2);
+    strip.classList.toggle("ultra-compact", bucket >= 3);
   }
 
   const TAB_CLOSE_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 2l6 6M8 2L2 8"/></svg>`;
@@ -2505,6 +2720,7 @@
 
     if (isInternalImageUrl(tab.url)) {
       settingsPageEl.classList.remove("open");
+      if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
       stopVaultTotpTicker();
       document.body.classList.remove("bar-only");
       document.getElementById("ntp-view").style.display = "none";
@@ -2542,6 +2758,7 @@
     } else if (!tab.url) {
       if (imgStageEl) imgStageEl.classList.remove("open");
       settingsPageEl.classList.remove("open");
+      if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
       stopVaultTotpTicker();
       document.body.classList.remove("bar-only");
       document.getElementById("ntp-view").style.display = "flex";
@@ -3224,11 +3441,21 @@
     await apiPost("/api/profile/update_prefs", { engine: eng });
   }
 
-  async function toggleRestoreSession() {
-    restoreSessionEnabled = !restoreSessionEnabled;
+  function syncStartupModeUI() {
     const btn = document.getElementById("btn-restore-session");
-    btn.classList.toggle("on", restoreSessionEnabled);
-    btn.textContent = restoreSessionEnabled ? "ON" : "OFF";
+    if (btn) {
+      btn.classList.toggle("on", !!restoreSessionEnabled);
+      btn.textContent = restoreSessionEnabled ? "ON" : "OFF";
+    }
+    const rNtp = document.getElementById("sg-startup-ntp");
+    const rRes = document.getElementById("sg-startup-restore");
+    if (rNtp) rNtp.checked = !restoreSessionEnabled;
+    if (rRes) rRes.checked = !!restoreSessionEnabled;
+  }
+
+  async function setRestoreSessionEnabled(nextVal) {
+    restoreSessionEnabled = !!nextVal;
+    syncStartupModeUI();
     await apiPost("/api/profile/update_prefs", { restore_session: restoreSessionEnabled });
     if (restoreSessionEnabled) {
       persistOpenTabsIfEnabled(false);
@@ -3238,8 +3465,12 @@
         clearTimeout(persistTabsTimer);
         persistTabsTimer = null;
       }
-      showToast(L("Automatic session restore disabled", "Restauration automatique des onglets désactivée"));
+      showToast(L("Startup set to New Tab page", "Démarrage défini sur la page Nouvel onglet"));
     }
+  }
+
+  async function toggleRestoreSession() {
+    await setRestoreSessionEnabled(!restoreSessionEnabled);
   }
 
   /* --- 4-MODE RAM TAB UNLOADER (LOW / MEDIUM 24H / HARD 1H30 / CUSTOM) --- */
@@ -4266,6 +4497,7 @@
     }
 
     if (msg.nav_to_home) {
+      releaseLocalImageForTab(targetTab);
       targetTab.url = "";
       targetTab.title = L("New Tab", "Nouvel onglet");
       targetTab.mediaTimeSec = 0;
@@ -4275,7 +4507,10 @@
       targetTab.drmEngine = false;
       targetTab.drmService = null;
       if (targetTab.id === activeTabId) {
+        document.getElementById("image-viewer-stage")?.classList.remove("open");
+        imageViewerState.activeId = "";
         document.getElementById("settings-modal").classList.remove("open");
+        if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
         stopVaultTotpTicker();
         document.body.classList.remove("bar-only");
         document.getElementById("ntp-view").style.display = "flex";
@@ -4295,12 +4530,16 @@
     }
 
     if (msg.nav_restore_web && msg.url && /^https?:\/\//i.test(msg.url)) {
+      releaseLocalImageForTab(targetTab);
       targetTab.url = msg.url;
       targetTab.title = deriveTitleFromUrl(msg.url);
       targetTab.unloaded = false;
       if (targetTab.id === activeTabId) {
         const tutorialOpen = anyModalOpen();
+        document.getElementById("image-viewer-stage")?.classList.remove("open");
+        imageViewerState.activeId = "";
         document.getElementById("settings-modal").classList.remove("open");
+        if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
         stopVaultTotpTicker();
         document.getElementById("ntp-view").style.display = "none";
         document.body.classList.toggle("bar-only", !tutorialOpen);
@@ -4401,7 +4640,13 @@
 
   window.addEventListener("keydown", (e) => {
     if (tutorialMandatoryLock && anyModalOpen()) {
-      if (e.key === "Escape") {
+      const kLock = String(e.key || "").toLowerCase();
+      if (
+        e.key === "Escape"
+        || e.key === "F4"
+        || e.key === "F9"
+        || ((e.ctrlKey || e.metaKey) && !e.altKey && (kLock === "k" || kLock === "a" || kLock === "f" || kLock === "j"))
+      ) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -4493,12 +4738,14 @@
       const ctxMenu = document.getElementById("tab-context-menu");
       if (ctxMenu && ctxMenu.classList.contains("open")) {
         e.preventDefault();
+        e.stopPropagation();
         closeHtmlTabContextMenu();
         return;
       }
       const grpBar = document.getElementById("group-editor-bar");
       if (grpBar && grpBar.classList.contains("open")) {
         e.preventDefault();
+        e.stopPropagation();
         closeGroupEditor();
         persistOpenTabsIfEnabled(false);
         return;
@@ -4506,12 +4753,35 @@
       const crashModal = document.getElementById("crash-report-modal");
       if (crashModal && crashModal.classList.contains("open")) {
         e.preventDefault();
+        e.stopPropagation();
         closeCrashReportModal();
         return;
       }
       const onboardOverlay = document.getElementById("onboarding-overlay");
       if (onboardOverlay && onboardOverlay.classList.contains("open")) {
         e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      const internalModal = document.getElementById("v3-internal-frame-modal");
+      if (internalModal && internalModal.classList.contains("open")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (window.__v3 && window.__v3.closeInternalPage) window.__v3.closeInternalPage();
+        return;
+      }
+      const v3PopupIds = ["omnibox-dropdown", "ntp-omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel"];
+      if (v3PopupIds.some((id) => document.getElementById(id)?.classList.contains("open"))) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+        return;
+      }
+      const findBar = document.getElementById("find-in-page-bar");
+      if (findBar && findBar.classList.contains("open")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (window.__v3 && window.__v3.closeFindBar) window.__v3.closeFindBar(false);
         return;
       }
       const ae = document.activeElement;
@@ -4598,6 +4868,9 @@
     }
   }
 
+  let lastExtToolbarSig = "";
+  let extToolbarDelegated = false;
+
   function renderExtensionsToolbar(list) {
     installedExtensions = Array.isArray(list) ? list : [];
     const strip = document.getElementById("ext-toolbar-strip");
@@ -4612,8 +4885,46 @@
       }
     }
     if (!strip) return;
-    strip.replaceChildren();
-    for (const ext of activeExts.filter(e => e.pinned)) {
+
+    if (!extToolbarDelegated) {
+      extToolbarDelegated = true;
+      strip.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".ext-pin-btn") : null;
+        if (!btn) return;
+        e.stopPropagation();
+        const ext = installedExtensions.find(x => x.id === btn.dataset.extId);
+        if (ext) openExtensionPopupUI(ext, btn, false);
+      });
+      strip.addEventListener("contextmenu", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".ext-pin-btn") : null;
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const ext = installedExtensions.find(x => x.id === btn.dataset.extId);
+        if (!ext) return;
+        if (hasNativeIpc()) {
+          sendNativeIpc({
+            cmd: "show_extension_context_menu",
+            ext_id: ext.id,
+            has_popup: !!ext.popup_path,
+            has_options: !!ext.options_path,
+            lang: currentLang
+          });
+        } else {
+          openSheet("extensions");
+        }
+      });
+    }
+
+    const pinnedActive = activeExts.filter(e => e.pinned);
+    const sig = currentLang + "|" + pinnedActive
+      .map(e => `${e.id}:${e.name}:${e.version}:${e.has_icon ? 1 : 0}:${e.popup_path ? 1 : 0}:${e.options_path ? 1 : 0}`)
+      .join(",");
+    if (sig === lastExtToolbarSig) return;
+    lastExtToolbarSig = sig;
+
+    const frag = document.createDocumentFragment();
+    for (const ext of pinnedActive) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "ext-pin-btn";
@@ -4639,27 +4950,9 @@
         fb.textContent = (ext.name || "E").slice(0, 1).toUpperCase();
         btn.appendChild(fb);
       }
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openExtensionPopupUI(ext, btn, false);
-      });
-      btn.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (hasNativeIpc()) {
-          sendNativeIpc({
-            cmd: "show_extension_context_menu",
-            ext_id: ext.id,
-            has_popup: !!ext.popup_path,
-            has_options: !!ext.options_path,
-            lang: currentLang
-          });
-        } else {
-          openSheet("extensions");
-        }
-      });
-      strip.appendChild(btn);
+      frag.appendChild(btn);
     }
+    strip.replaceChildren(frag);
   }
 
   let dynamicExtensionsSupported = false;
@@ -4774,7 +5067,7 @@
 
           const pinBtn = document.createElement("button");
           pinBtn.type = "button";
-          pinBtn.className = "toggle-pill" + (ext.pinned ? " on" : "");
+          pinBtn.className = "toggle-pill sg-pill-text" + (ext.pinned ? " on" : "");
           pinBtn.textContent = ext.pinned ? L("Pinned", "Épinglée") : L("Pin", "Épingler");
           pinBtn.addEventListener("click", () => toggleExtensionPinnedUI(ext.id, !ext.pinned));
           acts.appendChild(pinBtn);
@@ -5161,6 +5454,7 @@
     if (document.getElementById("onboarding-overlay").classList.contains("open")) {
       return;
     }
+    if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
     const tab = getActiveTab();
     if (tab && isInternalSettingsUrl(tab.url)) {
       closeTab(tab.id);
@@ -5168,36 +5462,303 @@
   }
 
   let currentSettingsSection = "general";
+  const visualRegistryState = {};
+  let visualRegistryHydrated = false;
+  let settingsSearchSeq = 0;
+
+  window.__sgOmniPrefs = {
+    inline_enabled: true,
+    include_history: true,
+    include_bookmarks: true,
+    include_open_tabs: true,
+    calculator: true,
+    bangs: true,
+    search_autocomplete: false
+  };
+
   function getSettingsSectionHeading(sec) {
     const map = {
-      general: L("General & Startup", "Général & Démarrage"),
-      appearance: L("Appearance & 3D Cosmic Themes", "Apparence & Thèmes Cosmiques 3D"),
-      extensions: L("Chrome Extensions", "Extensions Chrome"),
-      tokens: L("Accounts & .singularity Store", "Comptes & Coffre .singularity"),
+      general: L("Get started", "Premiers pas"),
+      appearance: L("Appearance", "Apparence"),
+      extensions: L("Extensions", "Extensions"),
+      tokens: L("Accounts & .singularity", "Comptes & .singularity"),
       bookmarks: L("Bookmarks & History", "Favoris & Historique"),
-      vault: L("Zero-Knowledge Vault & 2FA", "Coffre-fort Zero-Knowledge & 2FA"),
-      mullvad: L("Network Shield & WireGuard", "Bouclier Réseau & WireGuard"),
-      settings: L("Singularity Engine (2,500+ settings)", "Moteur Singularity (2 500+ réglages)"),
-      profiles: L("Profiles, Containers & Workspaces", "Profils, Conteneurs & Espaces de travail"),
-      performance: L("Performance, Limiters, Energy & DNS", "Performance, Limiteurs, Énergie & DNS"),
-      ecosystem: L("Userscripts, PWAs & Offline Translate", "Userscripts, PWAs & Traduction Hors-ligne"),
-      sync: L("Zero-Knowledge P2P Sync", "Synchronisation P2P Zero-Knowledge"),
-      internals: L("Experimental Flags, Keybinds & browser://", "Flags Expérimentaux, Raccourcis & browser://")
+      vault: L("Passwords & Vault", "Coffre-fort & 2FA"),
+      mullvad: L("Shields & WireGuard", "Boucliers & WireGuard"),
+      settings: L("Advanced Settings (2,580+)", "Réglages Avancés (2 580+)"),
+      profiles: L("Profiles & Containers", "Profils & Conteneurs"),
+      performance: L("System & Performance", "Système & Performances"),
+      ecosystem: L("Media, Translate & PWA", "Médias, Traduction & PWA"),
+      sync: L("Sync", "Synchronisation"),
+      internals: L("Diagnostics & Keybinds", "Diagnostics & Raccourcis")
     };
     return map[sec] || L("Settings", "Paramètres");
   }
 
-  async function onSettingsGlobalSearch(q) {
-    if (q && q.trim() && currentSettingsSection !== "settings") {
-      await switchSheetTab("settings", false);
+  function normalizeSearchText(str) {
+    return String(str || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function applyLiveVisualSettingEffect(key, val) {
+    visualRegistryState[key] = val;
+    if (key === "bookmarks.bar.visibility_mode") {
+      const bmBar = document.getElementById("ntp-bookmarks-bar");
+      if (bmBar) bmBar.style.display = val === "never" ? "none" : "";
+    } else if (key === "bookmarks.bar.show_favicons_only") {
+      document.body.classList.toggle("bm-favicons-only", val === "true" || val === true);
+    } else if (key === "ui.ntp.black_hole_gravitational_lensing_shader") {
+      const enabled = val === "true" || val === true;
+      const cvs = document.getElementById("singularity-canvas");
+      if (cvs) cvs.style.opacity = enabled ? "" : "0";
+      if (typeof setBlackHoleSuspended === "function") {
+        if (!enabled) setBlackHoleSuspended(true);
+        else {
+          const active = typeof getActiveTab === "function" ? getActiveTab() : null;
+          if (active && !active.url) setBlackHoleSuspended(false);
+        }
+      }
+    } else if (key === "omnibox.autocomplete.inline_enabled") {
+      const on = val === "true" || val === true;
+      window.__sgOmniPrefs.inline_enabled = on;
+      const sub = document.getElementById("sg-omni-sub-checks");
+      if (sub) sub.classList.toggle("dimmed", !on);
+    } else if (key === "omnibox.suggestions.include_history") {
+      window.__sgOmniPrefs.include_history = val === "true" || val === true;
+    } else if (key === "omnibox.suggestions.include_bookmarks") {
+      window.__sgOmniPrefs.include_bookmarks = val === "true" || val === true;
+    } else if (key === "omnibox.suggestions.include_open_tabs") {
+      window.__sgOmniPrefs.include_open_tabs = val === "true" || val === true;
+    } else if (key === "omnibox.tools.inline_calculator_converter") {
+      window.__sgOmniPrefs.calculator = val === "true" || val === true;
+    } else if (key === "omnibox.bangs.shortcuts_enabled") {
+      window.__sgOmniPrefs.bangs = val === "true" || val === true;
+    } else if (key === "omnibox.suggestions.search_autocomplete_enabled") {
+      window.__sgOmniPrefs.search_autocomplete = val === "true" || val === true;
     }
-    await querySettings(true);
+  }
+
+  function applyRegistryValueToControl(el, rawVal) {
+    const strVal = String(rawVal);
+    if (el.tagName === "SELECT") {
+      el.value = strVal;
+    } else if (el.type === "checkbox") {
+      el.checked = strVal === "true";
+    } else if (el.classList.contains("toggle-pill")) {
+      const isOn = strVal === "true";
+      el.classList.toggle("on", isOn);
+      el.textContent = isOn ? "ON" : "OFF";
+      el.setAttribute("aria-pressed", isOn ? "true" : "false");
+    }
+  }
+
+  async function hydrateVisualRegistrySettings(force) {
+    if (visualRegistryHydrated && !force) return;
+    const controls = Array.from(document.querySelectorAll("#settings-modal [data-setting-key]"));
+    if (!controls.length) return;
+    visualRegistryHydrated = true;
+    const keysWanted = new Set(controls.map(el => el.dataset.settingKey).filter(Boolean));
+    const prefixes = ["shields.", "omnibox.", "bookmarks.", "performance.", "ui.", "history."];
+    try {
+      const results = await Promise.all(
+        prefixes.map(p => apiFetch(`/api/settings/query?cat=&q=${encodeURIComponent(p)}&scroll=0&height=6000&row_h=40`).then(r => r.json()).catch(() => null))
+      );
+      for (const vp of results) {
+        if (!vp || !Array.isArray(vp.rows)) continue;
+        for (const row of vp.rows) {
+          if (!keysWanted.has(row.key)) continue;
+          visualRegistryState[row.key] = row.val_raw;
+          applyLiveVisualSettingEffect(row.key, row.val_raw);
+        }
+      }
+      for (const el of controls) {
+        const k = el.dataset.settingKey;
+        if (k && Object.prototype.hasOwnProperty.call(visualRegistryState, k)) {
+          applyRegistryValueToControl(el, visualRegistryState[k]);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function syncAppearanceLiveToggles() {
+    const vtBtn = document.getElementById("sg-toggle-vertical-tabs");
+    if (vtBtn) {
+      const on = !!(window.__v3 && window.__v3.isVerticalTabsEnabled && window.__v3.isVerticalTabsEnabled())
+        || document.body.classList.contains("vertical-tabs");
+      vtBtn.classList.toggle("on", on);
+      vtBtn.textContent = on ? "ON" : "OFF";
+    }
+    const recBtn = document.getElementById("sg-toggle-ntp-recent");
+    if (recBtn) {
+      let showRec = true;
+      try { showRec = localStorage.getItem("sg_show_ntp_recent") !== "0"; } catch (_) {}
+      recBtn.classList.toggle("on", showRec);
+      recBtn.textContent = showRec ? "ON" : "OFF";
+      const recSec = document.getElementById("ntp-recent-section");
+      if (recSec && !showRec) recSec.style.display = "none";
+    }
+  }
+
+  function clearSettingsSearchOverlay() {
+    const resPane = document.getElementById("sg-search-results-pane");
+    if (resPane) resPane.style.display = "none";
+    const activePane = document.getElementById("pane-" + currentSettingsSection);
+    if (activePane) activePane.style.display = "flex";
+    const headingEl = document.getElementById("settings-page-heading");
+    if (headingEl) headingEl.textContent = getSettingsSectionHeading(currentSettingsSection);
+  }
+
+  async function onSettingsGlobalSearch(q) {
+    const raw = String(q || "");
+    const trimmed = raw.trim();
+    const clearBtn = document.getElementById("btn-settings-search-clear");
+    if (clearBtn) clearBtn.style.display = trimmed ? "inline-flex" : "none";
+
+    if (currentSettingsSection === "settings") {
+      const resPane = document.getElementById("sg-search-results-pane");
+      if (resPane) resPane.style.display = "none";
+      await querySettings(true);
+      return;
+    }
+
+    if (!trimmed) {
+      clearSettingsSearchOverlay();
+      return;
+    }
+
+    const normQ = normalizeSearchText(trimmed);
+    const terms = normQ.split(/\s+/).filter(Boolean);
+    const visualTabs = ["general", "appearance", "bookmarks", "extensions", "profiles", "mullvad", "vault", "tokens", "sync", "performance", "ecosystem", "internals"];
+    const hits = [];
+
+    for (const tabKey of visualTabs) {
+      const pane = document.getElementById("pane-" + tabKey);
+      if (!pane) continue;
+      const sectionLabel = getSettingsSectionHeading(tabKey);
+      const groups = pane.querySelectorAll(".sg-group");
+      groups.forEach((grp) => {
+        const grpTitle = (grp.querySelector(".sg-section-title")?.textContent || "").trim();
+        const kw = grp.getAttribute("data-search-keywords") || "";
+        const rows = grp.querySelectorAll(".sg-row");
+        let matchedRowInGroup = false;
+        rows.forEach((row) => {
+          const titleText = (row.querySelector(".sg-row-title")?.textContent || "").trim();
+          const descText = (row.querySelector(".sg-row-desc")?.textContent || "").trim();
+          const haystack = normalizeSearchText(`${sectionLabel} ${grpTitle} ${titleText} ${descText} ${kw}`);
+          if (titleText && terms.every(t => haystack.includes(t))) {
+            matchedRowInGroup = true;
+            hits.push({ tabKey, sectionLabel, title: titleText, desc: descText || grpTitle, targetEl: row });
+          }
+        });
+        if (!matchedRowInGroup) {
+          const grpHay = normalizeSearchText(`${sectionLabel} ${grpTitle} ${grp.textContent} ${kw}`);
+          if (grpTitle && terms.every(t => grpHay.includes(t))) {
+            hits.push({ tabKey, sectionLabel, title: grpTitle, desc: sectionLabel, targetEl: grp });
+          }
+        }
+      });
+    }
+
+    // Hide active pane and show live search results pane
+    const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals"];
+    allTabs.forEach(k => {
+      const p = document.getElementById("pane-" + k);
+      if (p) p.style.display = "none";
+    });
+    const resPane = document.getElementById("sg-search-results-pane");
+    const resList = document.getElementById("sg-search-results-list");
+    const sumEl = document.getElementById("sg-search-summary");
+    const engBtn = document.getElementById("btn-sg-search-engine");
+    const headingEl = document.getElementById("settings-page-heading");
+
+    if (headingEl) {
+      headingEl.textContent = L(`Search results for "${trimmed}"`, `Résultats pour « ${trimmed} »`);
+    }
+    if (resPane) resPane.style.display = "flex";
+    if (sumEl) {
+      sumEl.textContent = hits.length
+        ? L(`${hits.length} matching setting${hits.length > 1 ? "s" : ""}`, `${hits.length} réglage${hits.length > 1 ? "s" : ""} trouvé${hits.length > 1 ? "s" : ""}`)
+        : L("No direct matches in quick panels", "Aucun résultat direct dans les panneaux rapides");
+    }
+
+    if (resList) {
+      resList.replaceChildren();
+      if (hits.length) {
+        const card = document.createElement("div");
+        card.className = "sg-card";
+        for (const h of hits.slice(0, 24)) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "sg-search-hit";
+          const left = document.createElement("div");
+          left.className = "sg-row-text";
+          const tEl = document.createElement("div");
+          tEl.className = "sg-row-title";
+          tEl.textContent = h.title;
+          left.appendChild(tEl);
+          if (h.desc) {
+            const dEl = document.createElement("div");
+            dEl.className = "sg-row-desc";
+            dEl.textContent = h.desc;
+            left.appendChild(dEl);
+          }
+          const badge = document.createElement("span");
+          badge.className = "sg-search-hit-badge";
+          badge.textContent = h.sectionLabel;
+          btn.appendChild(left);
+          btn.appendChild(badge);
+          btn.addEventListener("click", async () => {
+            const inp = document.getElementById("settings-search");
+            if (inp) inp.value = "";
+            if (clearBtn) clearBtn.style.display = "none";
+            await switchSheetTab(h.tabKey, false);
+            if (h.targetEl) {
+              setTimeout(() => {
+                h.targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                h.targetEl.classList.add("sg-jump-highlight");
+                setTimeout(() => h.targetEl.classList.remove("sg-jump-highlight"), 1400);
+              }, 60);
+            }
+          });
+          card.appendChild(btn);
+        }
+        resList.appendChild(card);
+      }
+    }
+
+    // Also query the 2,580+ Engine Registry count asynchronously
+    const mySeq = ++settingsSearchSeq;
+    try {
+      const r = await apiFetch(`/api/settings/query?cat=&q=${encodeURIComponent(trimmed)}&scroll=0&height=120&row_h=62`);
+      const vp = await r.json();
+      if (mySeq !== settingsSearchSeq) return;
+      const engCount = Number(vp && vp.total_matching || 0);
+      if (engBtn) {
+        engBtn.textContent = engCount > 0
+          ? L(`View ${engCount} match${engCount > 1 ? "es" : ""} in Advanced (2,580+) →`, `Voir ${engCount} résultat${engCount > 1 ? "s" : ""} dans Avancé (2 580+) →`)
+          : L("Browse all 2,580+ advanced settings", "Parcourir les 2 580+ réglages avancés");
+      }
+    } catch (_) {}
   }
 
   async function switchSheetTab(tab, fromSync) {
     const sec = tab || "general";
     currentSettingsSection = sec;
     stopVaultTotpTicker();
+    if (sec !== "sync" && window.__v3 && window.__v3.clearSyncRecoveryDom) {
+      window.__v3.clearSyncRecoveryDom();
+    }
+
+    const resPane = document.getElementById("sg-search-results-pane");
+    if (resPane) resPane.style.display = "none";
+    const searchInp = document.getElementById("settings-search");
+    if (sec !== "settings" && searchInp && searchInp.value) {
+      searchInp.value = "";
+      const clearBtn = document.getElementById("btn-settings-search-clear");
+      if (clearBtn) clearBtn.style.display = "none";
+    }
 
     const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals"];
     allTabs.forEach(k => {
@@ -5235,16 +5796,31 @@
 
     if (sec === "general") {
       await refreshHeaderState();
+      syncStartupModeUI();
       syncUpdateProgressOnce();
+      hydrateVisualRegistrySettings(false);
     }
-    else if (sec === "appearance") renderThemeGalleries();
+    else if (sec === "appearance") {
+      renderThemeGalleries();
+      syncAppearanceLiveToggles();
+      hydrateVisualRegistrySettings(false);
+    }
     else if (sec === "extensions") await loadExtensionsPanel();
     else if (sec === "tokens") await loadTokensPanel();
-    else if (sec === "bookmarks") await loadBookmarksAndHistoryPanel();
+    else if (sec === "bookmarks") {
+      await loadBookmarksAndHistoryPanel();
+      hydrateVisualRegistrySettings(false);
+    }
     else if (sec === "vault") await loadVaultPanel();
-    else if (sec === "mullvad") await loadMullvadPanel();
+    else if (sec === "mullvad") {
+      await loadMullvadPanel();
+      hydrateVisualRegistrySettings(false);
+    }
     else if (sec === "settings") { await loadCategories(); await querySettings(true); }
-    else if (window.__v3 && window.__v3.loadSettingsPane) { await window.__v3.loadSettingsPane(sec); }
+    else if (window.__v3 && window.__v3.loadSettingsPane) {
+      await window.__v3.loadSettingsPane(sec);
+      if (sec === "performance") hydrateVisualRegistrySettings(false);
+    }
   }
 
   /* --- TAB 1: GENERAL & UPDATES (REAL-TIME DOWNLOAD PROGRESS BAR) --- */
@@ -5402,9 +5978,12 @@
     } catch (_) {}
   }
 
+  let updateProgressInFlight = false;
   function startUpdateProgressPolling() {
     if (updateProgressTimer) return;
     updateProgressTimer = setInterval(async () => {
+      if (document.hidden || updateProgressInFlight) return;
+      updateProgressInFlight = true;
       try {
         const res = await apiFetch("/api/updater/progress");
         const snap = await res.json();
@@ -5417,7 +5996,10 @@
             showToast(snap.message, null, 4500);
           }
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        updateProgressInFlight = false;
+      }
     }, 250);
   }
 
@@ -5982,7 +6564,11 @@
   }
 
   function tickVaultTotpCountdowns() {
-    const badges = document.querySelectorAll("[data-totp-rem]");
+    if (document.hidden) return;
+    const vaultPane = document.getElementById("pane-vault");
+    if (!vaultPane || vaultPane.style.display !== "flex") return;
+    const badges = vaultPane.querySelectorAll("[data-totp-rem]");
+    if (!badges.length) return;
     let needsRefresh = false;
     badges.forEach(el => {
       const cur = parseInt(el.dataset.totpRem || "0", 10);
@@ -5994,23 +6580,46 @@
         el.textContent = ` (${next}s)`;
       }
     });
-    if (needsRefresh && document.getElementById("pane-vault").style.display === "flex") {
+    if (needsRefresh) {
       refreshVaultEntries();
     }
   }
 
   async function unlockOrCreateVault() {
     const inp = document.getElementById("vault-master-input");
-    const pw = inp.value;
-    if (!pw || pw.length < 4) { showToast(L("Minimum 4 characters required", "4 caractères minimum requis")); return; }
-    const res = await apiPost("/api/vault/unlock", { master: pw });
-    const d = await res.json();
-    inp.value = "";
-    if (d.error) { showToast(d.error); return; }
-    await loadVaultPanel();
-    showToast(d.created
-      ? L("Encrypted vault created!", "Coffre-fort chiffré créé !")
-      : L("Vault unlocked", "Coffre-fort déverrouillé"));
+    const pw = inp ? inp.value : "";
+    if (!pw || pw.length < 4) {
+      if (inp) inp.value = "";
+      showToast(L("Minimum 4 characters required", "4 caractères minimum requis"));
+      return;
+    }
+    try {
+      if (inp) inp.value = "";
+      const res = await apiPost("/api/vault/unlock", { master: pw });
+      const rawText = await res.text();
+      let d = null;
+      try {
+        d = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {
+        d = null;
+      }
+      if (!res.ok || !d || typeof d !== "object") {
+        const msg = (d && typeof d === "object" && d.error)
+          ? String(d.error)
+          : (rawText ? rawText.slice(0, 240) : L(`Vault unlock failed (HTTP ${res.status})`, `Échec du déverrouillage (HTTP ${res.status})`));
+        showToast(msg);
+        return;
+      }
+      if (d.error) { showToast(d.error); return; }
+      await loadVaultPanel();
+      showToast(d.created
+        ? L("Encrypted vault created!", "Coffre-fort chiffré créé !")
+        : L("Vault unlocked", "Coffre-fort déverrouillé"));
+    } catch (_) {
+      showToast(L("Vault unlock request failed", "Échec de la requête de déverrouillage"));
+    } finally {
+      if (inp) inp.value = "";
+    }
   }
 
   async function lockVaultUI(fromAutoLock) {
@@ -6263,11 +6872,14 @@
       const total = cats.reduce((sum, c) => sum + (c.count || 0), 0);
       const formattedTotal = total.toLocaleString(currentLang === "fr" ? "fr-FR" : "en-US");
       const stabLbl = document.getElementById("stab-settings-label");
-      if (stabLbl) stabLbl.textContent = L(`Engine (${formattedTotal})`, `Moteur (${formattedTotal})`);
-      document.getElementById("settings-search").placeholder = L(
-        `Filter ${formattedTotal} browser settings...`,
-        `Filtrer les ${formattedTotal} réglages...`
-      );
+      if (stabLbl) stabLbl.textContent = L(`Advanced (${formattedTotal})`, `Avancé (${formattedTotal})`);
+      const searchEl = document.getElementById("settings-search");
+      if (searchEl && currentSettingsSection === "settings") {
+        searchEl.placeholder = L(
+          `Search ${formattedTotal} browser settings`,
+          `Rechercher dans les ${formattedTotal} réglages`
+        );
+      }
       const resetBtn = document.getElementById("btn-reset-all-settings");
       if (resetBtn) resetBtn.textContent = L(`Reset all (${formattedTotal})`, `Réinitialiser (${formattedTotal})`);
 
@@ -6311,25 +6923,54 @@
     querySettings(true);
   }
 
+  let lastSettingsQueryKey = "";
   const settingsRowsPane = document.getElementById("modal-rows-list");
   if (settingsRowsPane) {
     settingsRowsPane.addEventListener("scroll", () => {
       if (settingsScrollRaf) return;
       settingsScrollRaf = requestAnimationFrame(() => {
         settingsScrollRaf = 0;
+        const scrollPx = Math.max(0, Math.floor(settingsRowsPane.scrollTop || 0));
+        const viewH = Math.max(500, Math.floor(settingsRowsPane.clientHeight || 560));
+        const q = (document.getElementById("settings-search")?.value) || "";
+        const rowBucket = Math.floor(scrollPx / SETTINGS_ROW_H);
+        const viewRows = Math.ceil(viewH / SETTINGS_ROW_H);
+        const nextKey = `${activeSettingsCat}|${q}|${rowBucket}|${viewRows}`;
+        if (nextKey === lastSettingsQueryKey) return;
         querySettings(false);
       });
     }, { passive: true });
+
+    // Delegated row interactions (avoids re-attaching per-row closures on every virtualized slice)
+    settingsRowsPane.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("button.toggle-pill[data-vsetting-key]") : null;
+      if (!btn) return;
+      const key = btn.dataset.vsettingKey;
+      const nextVal = btn.dataset.vsettingOn === "1" ? "false" : "true";
+      if (key) updateSetting(key, "Bool", nextVal);
+    });
+    settingsRowsPane.addEventListener("change", (ev) => {
+      const inp = ev.target && ev.target.closest ? ev.target.closest("input[data-vsetting-key]") : null;
+      if (!inp) return;
+      const key = inp.dataset.vsettingKey;
+      const vtype = inp.dataset.vsettingType || "Text";
+      if (key) updateSetting(key, vtype, inp.value);
+    });
   }
 
-  async function querySettings(resetScroll) {
+  async function querySettings(resetScroll, forceRefresh) {
     const q = document.getElementById("settings-search").value || "";
     const list = document.getElementById("modal-rows-list");
     if (resetScroll) {
       list.scrollTop = 0;
+      lastSettingsQueryKey = "";
     }
     const scrollPx = Math.max(0, Math.floor(list.scrollTop || 0));
     const viewH = Math.max(500, Math.floor(list.clientHeight || 560));
+    const rowBucket = Math.floor(scrollPx / SETTINGS_ROW_H);
+    const viewRows = Math.ceil(viewH / SETTINGS_ROW_H);
+    const queryKey = `${activeSettingsCat}|${q}|${rowBucket}|${viewRows}`;
+    if (!resetScroll && !forceRefresh && queryKey === lastSettingsQueryKey) return;
     const seq = ++settingsQuerySeq;
 
     try {
@@ -6338,6 +6979,7 @@
       );
       const vp = await res.json();
       if (seq !== settingsQuerySeq) return;
+      lastSettingsQueryKey = queryKey;
 
       const frag = document.createDocumentFragment();
       if (vp.top_spacer_px > 0) {
@@ -6374,7 +7016,8 @@
           btn.type = "button";
           btn.className = "toggle-pill" + (isOn ? " on" : "");
           btn.textContent = isOn ? "ON" : "OFF";
-          btn.addEventListener("click", () => updateSetting(r.key, "Bool", String(!isOn)));
+          btn.dataset.vsettingKey = r.key;
+          btn.dataset.vsettingOn = isOn ? "1" : "0";
           item.appendChild(btn);
         } else if (r.val_type === "Int" || r.val_type === "Float") {
           const inp = document.createElement("input");
@@ -6383,14 +7026,16 @@
           inp.className = "text-field";
           inp.style.cssText = "width:110px;text-align:right;font-family:var(--font-mono);";
           inp.value = r.val_raw;
-          inp.addEventListener("change", () => updateSetting(r.key, r.val_type, inp.value));
+          inp.dataset.vsettingKey = r.key;
+          inp.dataset.vsettingType = r.val_type;
           item.appendChild(inp);
         } else if (r.val_type === "ColorHex") {
           const inp = document.createElement("input");
           inp.type = "color";
           inp.value = (r.val_raw && r.val_raw.startsWith("#") && r.val_raw.length >= 7) ? r.val_raw.slice(0, 7) : "#f0b254";
           inp.style.cssText = "width:42px;height:28px;border:none;background:transparent;cursor:pointer;";
-          inp.addEventListener("change", () => updateSetting(r.key, "ColorHex", inp.value));
+          inp.dataset.vsettingKey = r.key;
+          inp.dataset.vsettingType = "ColorHex";
           item.appendChild(inp);
         } else {
           const inp = document.createElement("input");
@@ -6398,7 +7043,8 @@
           inp.className = "text-field";
           inp.style.cssText = "width:170px;font-family:var(--font-mono);";
           inp.value = r.val_raw || "";
-          inp.addEventListener("change", () => updateSetting(r.key, "Text", inp.value));
+          inp.dataset.vsettingKey = r.key;
+          inp.dataset.vsettingType = "Text";
           item.appendChild(inp);
         }
         frag.appendChild(item);
@@ -6422,7 +7068,7 @@
     });
     const d = await res.json();
     if (d.error) showToast(d.error);
-    else await querySettings(false);
+    else await querySettings(false, true);
   }
 
   async function exportSettingsToml() {
@@ -6448,6 +7094,7 @@
     const res = await apiPost("/api/settings/reset_all", {});
     const d = await res.json();
     await querySettings(true);
+    await hydrateVisualRegistrySettings(true);
     showToast(L(`${d.reset_count || 0} setting(s) reset`, `${d.reset_count || 0} réglage(s) réinitialisé(s)`));
   }
 
@@ -6456,10 +7103,13 @@
    * ============================================================================ */
   let bootInitialized = false;
   let lastStateRev = 0;
+  let stateFetchInFlight = false;
 
   async function refreshHeaderState(forceFull) {
+    if (stateFetchInFlight && !forceFull) return;
+    stateFetchInFlight = true;
     try {
-      const qs = (bootInitialized && !forceFull && lastStateRev > 0 && lastKnownVaultLocked) ? `?rev=${lastStateRev}` : "";
+      const qs = (bootInitialized && !forceFull && lastStateRev > 0) ? `?rev=${lastStateRev}` : "";
       const res = await apiFetch("/api/state" + qs);
       const st = await res.json();
       if (typeof st.rev === "number") lastStateRev = st.rev;
@@ -6548,9 +7198,9 @@
         onboardEngine = eng;
         document.getElementById("search-engine").value = eng;
         document.getElementById("gen-engine-select").value = eng;
-        const rsBtn = document.getElementById("btn-restore-session");
-        rsBtn.classList.toggle("on", restoreSessionEnabled);
-        rsBtn.textContent = restoreSessionEnabled ? "ON" : "OFF";
+        syncStartupModeUI();
+        syncAppearanceLiveToggles();
+        hydrateVisualRegistrySettings(false);
         renderBookmarksStrip();
         if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
 
@@ -6601,12 +7251,13 @@
             restoredCount = restoredTabs.length;
             restoredActiveMedia = 0;
           } else {
+            const activeRestoredTab = restoredTabs[savedActiveIdx] || restoredTabs[0];
             tabs = restoredTabs;
             pruneEmptyGroups();
             normalizeTabGroupContiguity();
-            activeTabId = tabs[savedActiveIdx].id;
+            activeTabId = activeRestoredTab.id;
             restoredCount = tabs.length;
-            restoredActiveMedia = tabs[savedActiveIdx].mediaTimeSec;
+            restoredActiveMedia = activeRestoredTab.mediaTimeSec;
           }
         }
 
@@ -6635,7 +7286,10 @@
           focusSearchForNewTab();
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      stateFetchInFlight = false;
+    }
   }
 
   /* ============================================================================
@@ -6643,13 +7297,19 @@
    * ============================================================================ */
   let mouseTargetX = 0.0, mouseTargetY = 0.0;
   let mouseSmoothX = 0.0, mouseSmoothY = 0.0;
+  let cachedParallaxW = Math.max(1, window.innerWidth || 1);
+  let cachedParallaxH = Math.max(1, window.innerHeight || 1);
+
+  window.addEventListener("resize", () => {
+    cachedParallaxW = Math.max(1, window.innerWidth || 1);
+    cachedParallaxH = Math.max(1, window.innerHeight || 1);
+  }, { passive: true });
 
   window.addEventListener("mousemove", (e) => {
-    const w = Math.max(1, window.innerWidth);
-    const h = Math.max(1, window.innerHeight);
-    mouseTargetX = (e.clientX / w - 0.5) * 2.0;
-    mouseTargetY = (0.5 - e.clientY / h) * 2.0;
-  });
+    if (bhSuspended || document.hidden) return;
+    mouseTargetX = (e.clientX / cachedParallaxW - 0.5) * 2.0;
+    mouseTargetY = (0.5 - e.clientY / cachedParallaxH) * 2.0;
+  }, { passive: true });
 
   function buildTileableNoiseRGBA(size) {
     const data = new Uint8Array(size * size * 4);
@@ -7212,6 +7872,90 @@
       el.addEventListener("click", () => switchSheetTab(el.dataset.sheetTab));
     });
     onId("settings-search", "input", (e) => onSettingsGlobalSearch(e.currentTarget.value));
+    onClick("btn-settings-search-clear", () => {
+      const inp = document.getElementById("settings-search");
+      if (inp) {
+        inp.value = "";
+        inp.focus();
+      }
+      onSettingsGlobalSearch("");
+    });
+    onClick("btn-sg-search-engine", async () => {
+      const inp = document.getElementById("settings-search");
+      const savedQ = inp ? inp.value : "";
+      await switchSheetTab("settings", false);
+      if (inp && savedQ) {
+        inp.value = savedQ;
+        const clearBtn = document.getElementById("btn-settings-search-clear");
+        if (clearBtn) clearBtn.style.display = "inline-flex";
+        await querySettings(true);
+      }
+    });
+    const aboutFooter = document.getElementById("sg-sidebar-about-btn");
+    if (aboutFooter) {
+      const goAbout = async () => {
+        await switchSheetTab("general", false);
+        const target = document.getElementById("btn-check-updates");
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+      aboutFooter.addEventListener("click", goAbout);
+      aboutFooter.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goAbout(); }
+      });
+    }
+    onId("sg-startup-ntp", "change", (e) => { if (e.currentTarget.checked) setRestoreSessionEnabled(false); });
+    onId("sg-startup-restore", "change", (e) => { if (e.currentTarget.checked) setRestoreSessionEnabled(true); });
+
+    onClick("sg-toggle-vertical-tabs", async () => {
+      if (window.__v3 && window.__v3.toggleVerticalTabs) {
+        window.__v3.toggleVerticalTabs();
+      }
+      const on = document.body.classList.contains("vertical-tabs");
+      syncAppearanceLiveToggles();
+      await apiPost("/api/settings/set", {
+        key: "ui.tabs.bar_position",
+        type: "Text",
+        val: on ? "vertical_left_collapsible" : "top_compact"
+      }).catch(() => {});
+    });
+    onClick("sg-toggle-ntp-recent", () => {
+      let cur = true;
+      try { cur = localStorage.getItem("sg_show_ntp_recent") !== "0"; } catch (_) {}
+      const next = !cur;
+      try { localStorage.setItem("sg_show_ntp_recent", next ? "1" : "0"); } catch (_) {}
+      syncAppearanceLiveToggles();
+      const recSec = document.getElementById("ntp-recent-section");
+      if (recSec) {
+        if (!next) recSec.style.display = "none";
+        else if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
+      }
+      showToast(next ? L("Recently visited shortcuts shown", "Sites récemment visités affichés") : L("Recently visited shortcuts hidden", "Sites récemment visités masqués"));
+    });
+
+    document.querySelectorAll("#settings-modal [data-setting-key]").forEach((el) => {
+      const key = el.dataset.settingKey;
+      const vtype = el.dataset.settingType || "Bool";
+      if (!key) return;
+      const commitSetting = async (nextVal) => {
+        applyLiveVisualSettingEffect(key, nextVal);
+        try {
+          const res = await apiPost("/api/settings/set", { key, type: vtype, val: String(nextVal) });
+          const d = await res.json();
+          if (d && d.error) showToast(d.error);
+        } catch (_) {}
+      };
+      if (el.tagName === "SELECT") {
+        el.addEventListener("change", () => commitSetting(el.value));
+      } else if (el.type === "checkbox") {
+        el.addEventListener("change", () => commitSetting(el.checked ? "true" : "false"));
+      } else if (el.classList.contains("toggle-pill")) {
+        el.addEventListener("click", () => {
+          const nextOn = !el.classList.contains("on");
+          applyRegistryValueToControl(el, nextOn ? "true" : "false");
+          commitSetting(nextOn ? "true" : "false");
+        });
+      }
+    });
 
     onClick("btn-check-updates", () => checkUpdatesUI());
     onClick("btn-trigger-update", () => triggerUpdate());
@@ -7328,8 +8072,45 @@
         opts.headers = { "Content-Type": "application/json" };
         opts.body = JSON.stringify(payload);
       }
-      const res = await apiFetch(url, opts);
-      return await res.json();
+      try {
+        const res = await apiFetch(url, opts);
+        const rawText = await res.text();
+        let data = null;
+        let jsonOk = false;
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText);
+            jsonOk = true;
+          } catch (_) {
+            jsonOk = false;
+          }
+        } else {
+          data = {};
+          jsonOk = true;
+        }
+        if (!res.ok) {
+          const errMsg = (jsonOk && data && typeof data === "object" && data.error)
+            ? String(data.error)
+            : (rawText ? rawText.slice(0, 240) : ("HTTP " + res.status));
+          return Object.assign(
+            (jsonOk && data && typeof data === "object" && !Array.isArray(data)) ? data : {},
+            { ok: false, status: res.status, error: errMsg }
+          );
+        }
+        if (!jsonOk) {
+          return { ok: false, status: res.status, error: "Invalid JSON response" };
+        }
+        if (data && typeof data === "object") {
+          return data;
+        }
+        return { ok: true, status: res.status, data };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          error: String(err && err.message ? err.message : err)
+        };
+      }
     }
 
     function syncChromeInsets() {
@@ -7363,6 +8144,7 @@
       closeAllV3Popups(true);
       if (title) title.textContent = "browser://" + clean;
       iframe.removeAttribute("srcdoc");
+      iframe.setAttribute("sandbox", "allow-scripts");
       iframe.src = "/browser/" + encodeURIComponent(clean);
       modal.classList.add("open");
       syncOverlayState(false);
@@ -7370,7 +8152,13 @@
 
     function closeInternalPage() {
       const modal = byId("v3-internal-frame-modal");
+      const iframe = byId("v3-internal-iframe");
       if (modal) modal.classList.remove("open");
+      if (iframe) {
+        iframe.removeAttribute("srcdoc");
+        iframe.setAttribute("sandbox", "");
+        iframe.src = "about:blank";
+      }
       syncOverlayState(false);
     }
 
@@ -7569,6 +8357,12 @@
       const sec = byId("ntp-recent-section");
       const grid = byId("ntp-recent-grid");
       if (!sec || !grid) return;
+      let showRecent = true;
+      try { showRecent = localStorage.getItem("sg_show_ntp_recent") !== "0"; } catch (_) {}
+      if (!showRecent) {
+        sec.style.display = "none";
+        return;
+      }
       grid.replaceChildren();
       if (!Array.isArray(items) || !items.length) {
         sec.style.display = "none";
@@ -7809,7 +8603,23 @@
 
       const renderDropdown = (resp, typedVal) => {
         dropdownEl.replaceChildren();
-        state.items = Array.isArray(resp && resp.items) ? resp.items : [];
+        const omniPrefs = window.__sgOmniPrefs || {};
+        if (omniPrefs.inline_enabled === false) {
+          state.items = [];
+          dropdownEl.classList.remove("open");
+          if (isTopBar) syncOverlayState(false);
+          return;
+        }
+        const rawItems = Array.isArray(resp && resp.items) ? resp.items : [];
+        state.items = rawItems.filter((it) => {
+          const k = String((it && it.kind) || "");
+          if (k === "history" && omniPrefs.include_history === false) return false;
+          if (k === "bookmark" && omniPrefs.include_bookmarks === false) return false;
+          if ((k === "switch_to_tab" || k === "open_tab") && omniPrefs.include_open_tabs === false) return false;
+          if (k === "instant_answer" && omniPrefs.calculator === false) return false;
+          if (k === "bang" && omniPrefs.bangs === false) return false;
+          return true;
+        });
         state.idx = -1;
         if (isTopBar) {
           omniItems = state.items;
@@ -8119,6 +8929,7 @@
       byId("btn-v3-vertical-tabs")?.classList.toggle("active-gold", verticalMode);
       if (verticalMode) renderVerticalRail();
       syncChromeInsets();
+      if (typeof syncAppearanceLiveToggles === "function") syncAppearanceLiveToggles();
       showToast(verticalMode ? L("Vertical Tabs enabled", "Onglets verticaux activés") : L("Horizontal Tabs restored", "Onglets horizontaux restaurés"));
     }
 
@@ -8337,20 +9148,45 @@
 
     async function openReaderPreview() {
       const t = getActiveTab();
-      const title = (t && t.title) || "Singularity Reader Mode";
-      const url = (t && t.url) || "https://singularity.browser";
-      const sampleHtml = "<article><h1>" + escapeHtml(title) + "</h1><p>Distraction-free OLED Pure Black Reader Mode with WCAG AAA contrast, OpenDyslexic support, and Line Focus.</p></article>";
-      const r = await apiJson("/api/reader/extract", "POST", { url, html: sampleHtml, theme: "oled" });
+      if (!t || !isWebHttpUrl(t.url)) {
+        showToast(L("Reader Mode requires an open web page", "Le mode Lecteur nécessite une page web ouverte"));
+        return;
+      }
+      const title = t.title || deriveTitleFromUrl(t.url) || "Singularity Reader Mode";
+      const url = t.url;
+      let pageHtml = "";
+      try {
+        const proxyRes = await apiFetch("/api/web_proxy?url=" + encodeURIComponent(url), { method: "GET" });
+        const ct = String(proxyRes.headers.get("content-type") || "").toLowerCase();
+        if (proxyRes.ok && (!ct || ct.includes("html") || ct.startsWith("text/"))) {
+          const rawHtml = await proxyRes.text();
+          if (rawHtml && rawHtml.trim()) {
+            pageHtml = rawHtml.slice(0, 360000);
+          }
+        }
+      } catch (_) {}
+      if (!pageHtml) {
+        showToast(L(
+          "Unable to extract readable content for this page",
+          "Impossible d'extraire le contenu lisible de cette page"
+        ));
+        return;
+      }
+      const r = await apiJson("/api/reader/extract", "POST", { url, html: pageHtml, theme: "oled" });
       const modal = byId("v3-internal-frame-modal");
       const iframe = byId("v3-internal-iframe");
       const hdr = byId("v3-internal-frame-title");
-      if (modal && iframe && r.html) {
-        closeAllV3Popups(true);
-        if (hdr) hdr.textContent = "Reader Mode · " + title;
-        iframe.srcdoc = r.html;
-        modal.classList.add("open");
-        syncOverlayState(false);
+      if (!modal || !iframe || !r || !r.html) {
+        showToast((r && r.error) || L("Reader Mode extraction failed", "Échec de l'extraction du mode Lecteur"));
+        return;
       }
+      closeAllV3Popups(true);
+      if (hdr) hdr.textContent = "Reader Mode · " + title;
+      iframe.setAttribute("sandbox", "");
+      iframe.removeAttribute("src");
+      iframe.srcdoc = r.html;
+      modal.classList.add("open");
+      syncOverlayState(false);
     }
 
     // --- 7. FIND IN PAGE (Ctrl+F — Docked 42px strip in bar-only mode so live page stays visible!) ---
@@ -8498,37 +9334,76 @@
     byId("tab-search-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("v3-internal-frame-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeInternalPage(); });
 
+    const INTERNAL_IFRAME_API_ALLOWLIST = new Map([
+      ["/api/flags/reset_all", new Set(["POST"])],
+      ["/api/flags/set", new Set(["POST"])],
+      ["/api/process/action", new Set(["POST"])],
+      ["/api/dns/clear_cache", new Set(["POST"])],
+      ["/api/crashes/purge", new Set(["POST"])],
+      ["/api/internal/components", new Set(["GET"])],
+      ["/api/tracing/toggle", new Set(["POST"])],
+      ["/api/tabs/discard", new Set(["POST"])],
+      ["/api/omnibox/suggest", new Set(["GET"])],
+      ["/api/devtools/inspect", new Set(["POST"])],
+      ["/api/shields/logger_toggle", new Set(["POST"])],
+      ["/api/settings/reset_key", new Set(["POST"])],
+      ["/api/pwa/launch", new Set(["POST"])],
+      ["/api/pwa/uninstall", new Set(["POST"])],
+      ["/api/userscripts/toggle", new Set(["POST"])],
+      ["/api/userscripts/delete", new Set(["POST"])],
+      ["/api/security/cert_bypass", new Set(["POST"])],
+      ["/api/security/allow_http_once", new Set(["POST"])],
+    ]);
+
     // Authenticated postMessage relay for sandboxed browser:// pages inside #v3-internal-iframe
     window.addEventListener("message", async (ev) => {
+      const modal = byId("v3-internal-frame-modal");
       const iframe = byId("v3-internal-iframe");
+      if (!modal || !modal.classList.contains("open")) return;
       if (!iframe || !iframe.contentWindow || ev.source !== iframe.contentWindow) return;
-      if (iframe.hasAttribute("srcdoc")) return;
+      if (ev.origin !== "null" || iframe.hasAttribute("srcdoc")) return;
       const msg = ev.data;
       if (!msg || typeof msg !== "object" || msg.type !== "sg-internal-api") return;
-      if (typeof msg.path !== "string" || !msg.path.startsWith("/api/")) return;
-      const reqId = msg.reqId;
+      const reqId = typeof msg.reqId === "string" ? msg.reqId.slice(0, 128) : "";
       const reply = (payload) => {
         try {
-          ev.source.postMessage(Object.assign({ type: "sg-internal-api-reply", reqId }, payload), "*");
+          if (iframe.contentWindow && ev.source === iframe.contentWindow) {
+            ev.source.postMessage(Object.assign({ type: "sg-internal-api-reply", reqId }, payload), "*");
+          }
         } catch (_) {}
       };
+      if (typeof msg.path !== "string" || !msg.path.startsWith("/api/") || msg.path.includes("\\") || /(?:^|\/)\.\.(?:\/|$)|%2e/i.test(msg.path)) {
+        reply({ ok: false, status: 403, data: null, error: "Forbidden API path" });
+        return;
+      }
+      let parsedUrl;
       try {
-        const method = (typeof msg.method === "string" && msg.method.trim())
-          ? msg.method.trim().toUpperCase()
-          : "POST";
+        parsedUrl = new URL(msg.path, window.location.origin);
+      } catch (_) {
+        reply({ ok: false, status: 400, data: null, error: "Invalid API path" });
+        return;
+      }
+      if (parsedUrl.origin !== window.location.origin) {
+        reply({ ok: false, status: 403, data: null, error: "Cross-origin path denied" });
+        return;
+      }
+      const method = (typeof msg.method === "string" && msg.method.trim())
+        ? msg.method.trim().toUpperCase()
+        : "POST";
+      const allowedMethods = INTERNAL_IFRAME_API_ALLOWLIST.get(parsedUrl.pathname);
+      if (!allowedMethods || !allowedMethods.has(method)) {
+        reply({ ok: false, status: 403, data: null, error: "API route not permitted for internal iframe" });
+        return;
+      }
+      const safePath = parsedUrl.pathname + parsedUrl.search;
+      try {
         const bodyData = msg.payload !== undefined ? msg.payload : msg.body;
         let res;
-        if (method === "GET" || method === "HEAD") {
-          res = await apiFetch(msg.path, { method });
-        } else if (method === "POST" && typeof bodyData !== "string") {
-          res = await apiPost(msg.path, bodyData !== undefined ? bodyData : {});
+        if (method === "GET") {
+          res = await apiFetch(safePath, { method: "GET" });
         } else {
-          const opts = { method };
-          if (bodyData !== undefined) {
-            opts.headers = { "Content-Type": "application/json" };
-            opts.body = typeof bodyData === "string" ? bodyData : JSON.stringify(bodyData);
-          }
-          res = await apiFetch(msg.path, opts);
+          const parsedBody = typeof bodyData === "string" ? JSON.parse(bodyData || "{}") : (bodyData !== undefined ? bodyData : {});
+          res = await apiPost(safePath, parsedBody);
         }
         const rawText = await res.text();
         let data = rawText;
@@ -8594,28 +9469,57 @@
       const text = byId("v3-tr-input")?.value || "";
       if (!text.trim()) return;
       const det = await apiJson("/api/translate/detect", "POST", { text });
+      if (!det || !det.language) {
+        showToast((det && det.error) || L("Translation detection failed", "Échec de la détection de langue"));
+        return;
+      }
       const target = det.language === "fr" ? "en" : "fr";
       const tr = await apiJson("/api/translate/batch", "POST", { source_lang: det.language, target_lang: target, segments: [text] });
       const out = byId("v3-tr-out");
       if (out) out.textContent = "[" + det.language + " -> " + target + "] " + ((tr.segments && tr.segments[0]) || "");
     });
+    let syncWordsAutoClearTimer = null;
+    function clearSyncRecoveryDom() {
+      if (syncWordsAutoClearTimer) {
+        clearTimeout(syncWordsAutoClearTimer);
+        syncWordsAutoClearTimer = null;
+      }
+      const out = byId("v3-sync-words-out");
+      if (out) {
+        out.textContent = "";
+        out.style.display = "none";
+      }
+      const inp = byId("v3-sync-phrase");
+      if (inp) inp.value = "";
+    }
     byId("btn-v3-sync-create")?.addEventListener("click", async () => {
       const r = await apiJson("/api/sync/create_chain", "POST", { device_name: "Singularity Desktop" });
       const out = byId("v3-sync-words-out");
       if (out && r.ok) {
+        if (syncWordsAutoClearTimer) clearTimeout(syncWordsAutoClearTimer);
         out.style.display = "block";
         out.textContent = "24-Word Permanent Key:\n" + r.permanent_24_words + "\n\nToday's 25-Word Enrollment Phrase:\n" + r.daily_25_words;
+        syncWordsAutoClearTimer = setTimeout(() => {
+          clearSyncRecoveryDom();
+        }, 60000);
       }
       loadSettingsPane("sync");
     });
     byId("btn-v3-sync-join")?.addEventListener("click", async () => {
-      const phrase = byId("v3-sync-phrase")?.value || "";
-      const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" });
-      showToast(r.ok ? "Joined sync chain!" : (r.error || "Invalid phrase"));
-      loadSettingsPane("sync");
+      const inp = byId("v3-sync-phrase");
+      const phrase = inp ? inp.value : "";
+      try {
+        const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" });
+        showToast(r.ok ? "Joined sync chain!" : (r.error || "Invalid phrase"));
+        loadSettingsPane("sync");
+      } finally {
+        if (inp) inp.value = "";
+      }
     });
     byId("btn-v3-sync-leave")?.addEventListener("click", async () => {
+      clearSyncRecoveryDom();
       await apiJson("/api/sync/leave_chain", "POST", {});
+      clearSyncRecoveryDom();
       loadSettingsPane("sync");
     });
     byId("btn-v3-flags-reset")?.addEventListener("click", async () => {
@@ -8625,6 +9529,9 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (tutorialMandatoryLock && anyModalOpen()) {
+        return;
+      }
       if (e.key === "Escape") {
         closeFindBar(false);
         closeAllV3Popups(false);
@@ -8654,12 +9561,16 @@
       openPalette,
       openTabSearch,
       toggleSidebar,
+      toggleVerticalTabs,
+      isVerticalTabsEnabled: () => !!verticalMode,
       openFindBar,
       closeFindBar,
       stepFind,
       openPopover,
       openReaderPreview,
       openInternalPage,
+      closeInternalPage,
+      clearSyncRecoveryDom,
       loadSettingsPane,
       renderVerticalRail,
       closeAllV3Popups,
@@ -8866,13 +9777,118 @@
       return "";
     }
 
-    function isClientSafeSvgText(rawText) {
-      if (typeof rawText !== "string") return false;
+    const SAFE_SVG_NS = "http://www.w3.org/2000/svg";
+    const ALLOWED_SVG_TAGS = new Set([
+      "svg", "g", "defs", "title", "desc",
+      "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+      "text", "tspan",
+      "linearGradient", "radialGradient", "stop",
+      "clipPath", "mask", "pattern", "marker",
+      "filter", "feGaussianBlur", "feOffset", "feBlend", "feColorMatrix",
+      "feComposite", "feFlood", "feMerge", "feMergeNode", "feDropShadow"
+    ]);
+    const ALLOWED_SVG_TEXT_TAGS = new Set(["text", "tspan", "title", "desc"]);
+    const ALLOWED_SVG_ATTRS = new Set([
+      "viewBox", "width", "height", "x", "y", "x1", "y1", "x2", "y2",
+      "cx", "cy", "r", "rx", "ry", "d", "points", "transform",
+      "preserveAspectRatio", "id",
+      "fill", "fill-opacity", "fill-rule",
+      "stroke", "stroke-width", "stroke-opacity", "stroke-linecap",
+      "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
+      "opacity", "color", "display", "visibility",
+      "clip-rule", "clip-path", "mask", "filter",
+      "offset", "stop-color", "stop-opacity",
+      "gradientUnits", "gradientTransform", "spreadMethod", "fx", "fy", "fr",
+      "font-family", "font-size", "font-weight", "font-style",
+      "text-anchor", "dominant-baseline", "letter-spacing", "dx", "dy", "rotate",
+      "stdDeviation", "in", "in2", "result", "mode", "type", "values", "operator",
+      "flood-color", "flood-opacity", "color-interpolation-filters",
+      "filterUnits", "primitiveUnits", "maskUnits", "clipPathUnits",
+      "patternUnits", "patternTransform", "markerWidth", "markerHeight", "refX", "refY", "orient"
+    ]);
+    const SVG_URL_REF_ATTRS = new Set(["fill", "stroke", "clip-path", "mask", "filter"]);
+
+    function isSafeSvgAttrValue(name, rawVal) {
+      const val = String(rawVal || "").trim();
+      if (val.length > 65536) return false;
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(val)) return false;
+      if (/(?:javascript|vbscript|data|file|https?)\s*:|\/\/|@import\b|expression\s*\(/i.test(val)) {
+        return false;
+      }
+      if (name === "id") {
+        return /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/.test(val);
+      }
+      if (/url\s*\(/i.test(val)) {
+        if (!SVG_URL_REF_ATTRS.has(name)) return false;
+        return /^url\(\s*#[A-Za-z_][A-Za-z0-9_.:-]{0,127}\s*\)$/.test(val);
+      }
+      return true;
+    }
+
+    function sanitizeClientSvgText(rawText) {
+      if (typeof rawText !== "string") return null;
       const txt = rawText.replace(/^\uFEFF/, "").trim();
-      if (!txt || txt.length > MAX_DROPPED_SVG_BYTES) return false;
-      if (!/<svg[\s>]/i.test(txt)) return false;
-      const forbidden = /(<script\b|<foreignobject\b|<iframe\b|<object\b|<embed\b|<applet\b|<meta\b|<!doctype\b|<!entity\b|\bon[a-z]+\s*=|javascript\s*:|vbscript\s*:|@import\b|expression\s*\(|(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|data:|javascript:|file:))/i;
-      return !forbidden.test(txt);
+      if (!txt || txt.length > MAX_DROPPED_SVG_BYTES) return null;
+      if (/<!(?:doctype|entity)\b/i.test(txt)) return null;
+      let parsed;
+      try {
+        parsed = new DOMParser().parseFromString(txt, "image/svg+xml");
+      } catch (_) {
+        return null;
+      }
+      if (!parsed) return null;
+      if (parsed.getElementsByTagName("parsererror").length > 0 || parsed.getElementsByTagNameNS("*", "parsererror").length > 0) {
+        return null;
+      }
+      const srcRoot = parsed.documentElement;
+      if (!srcRoot || srcRoot.localName !== "svg" || srcRoot.namespaceURI !== SAFE_SVG_NS) {
+        return null;
+      }
+      const cleanDoc = document.implementation.createDocument(SAFE_SVG_NS, "svg", null);
+      const dstRoot = cleanDoc.documentElement;
+      let nodeBudget = 10000;
+
+      function copySafeAttrs(srcEl, dstEl) {
+        const attrs = srcEl.attributes;
+        for (let i = 0; i < attrs.length; i++) {
+          const a = attrs[i];
+          if (a.namespaceURI) continue;
+          const attrName = a.localName;
+          if (!ALLOWED_SVG_ATTRS.has(attrName)) continue;
+          if (!isSafeSvgAttrValue(attrName, a.value)) continue;
+          dstEl.setAttribute(attrName, a.value);
+        }
+      }
+
+      function cloneCleanSubtree(srcEl, dstEl, depth) {
+        if (depth > 64 || nodeBudget <= 0) return false;
+        copySafeAttrs(srcEl, dstEl);
+        const allowText = ALLOWED_SVG_TEXT_TAGS.has(srcEl.localName);
+        for (let child = srcEl.firstChild; child; child = child.nextSibling) {
+          if (child.nodeType === 1) {
+            if (child.namespaceURI !== SAFE_SVG_NS) continue;
+            if (!ALLOWED_SVG_TAGS.has(child.localName) || child.localName === "svg") continue;
+            if (--nodeBudget <= 0) return false;
+            const nextEl = cleanDoc.createElementNS(SAFE_SVG_NS, child.localName);
+            if (!cloneCleanSubtree(child, nextEl, depth + 1)) return false;
+            dstEl.appendChild(nextEl);
+          } else if (allowText && (child.nodeType === 3 || child.nodeType === 4)) {
+            if (--nodeBudget <= 0) return false;
+            dstEl.appendChild(cleanDoc.createTextNode(child.nodeValue || ""));
+          }
+        }
+        return true;
+      }
+
+      if (!cloneCleanSubtree(srcRoot, dstRoot, 0)) return null;
+      dstRoot.setAttribute("xmlns", SAFE_SVG_NS);
+      try {
+        const serialized = new XMLSerializer().serializeToString(cleanDoc);
+        if (!serialized || serialized.length > MAX_DROPPED_SVG_BYTES) return null;
+        return serialized;
+      } catch (_) {
+        return null;
+      }
     }
 
     function extractDropPayload(dt) {
@@ -8962,15 +9978,31 @@
       return null;
     }
 
-    function computeStripInsertIndex(clientX) {
+    let cachedDropStripPills = null;
+    function invalidateDropStripGeometry() {
+      cachedDropStripPills = null;
+    }
+    function getDropStripPillGeometry() {
+      if (cachedDropStripPills) return cachedDropStripPills;
       const strip = document.getElementById("tabs-strip");
-      if (!strip) return tabs.length;
-      const pills = Array.from(strip.querySelectorAll(".tab-pill[data-tab-id]"));
+      if (!strip) return [];
+      const pills = strip.querySelectorAll(".tab-pill[data-tab-id]");
+      const out = [];
       for (let i = 0; i < pills.length; i++) {
-        const rect = pills[i].getBoundingClientRect();
-        if (clientX < rect.left + rect.width * 0.5) {
-          const tid = Number(pills[i].dataset.tabId);
-          const idx = tabs.findIndex(t => t.id === tid);
+        const p = pills[i];
+        const rect = p.getBoundingClientRect();
+        const tid = Number(p.dataset.tabId);
+        out.push({ pill: p, tid, left: rect.left, width: rect.width, mid: rect.left + rect.width * 0.5 });
+      }
+      cachedDropStripPills = out;
+      return out;
+    }
+
+    function computeStripInsertIndex(clientX) {
+      const items = getDropStripPillGeometry();
+      for (let i = 0; i < items.length; i++) {
+        if (clientX < items[i].mid) {
+          const idx = tabs.findIndex(t => t.id === items[i].tid);
           return idx >= 0 ? idx : i;
         }
       }
@@ -8992,7 +10024,12 @@
       if (hPill) {
         const tid = Number(hPill.dataset.tabId);
         const idx = tabs.findIndex(t => t.id === tid);
-        const rect = hPill.getBoundingClientRect();
+        const items = getDropStripPillGeometry();
+        let entry = null;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].tid === tid) { entry = items[i]; break; }
+        }
+        const rect = entry || hPill.getBoundingClientRect();
         const rel = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
         if (idx >= 0 && rel < 0.15) {
           return { mode: "new_tab", insertIndex: idx, highlightEl: hPill, highlightClass: "drop-before" };
@@ -9072,17 +10109,22 @@
           const buf = await file.arrayBuffer();
           const u8 = new Uint8Array(buf);
           let detectedMime = detectClientImageMagicMime(u8);
+          let blobPayload = buf;
+          let finalSize = u8.length;
           if (!detectedMime && /\.svg$/i.test(file.name || "") && u8.length <= MAX_DROPPED_SVG_BYTES) {
             const text = new TextDecoder("utf-8", { fatal: false }).decode(u8);
-            if (isClientSafeSvgText(text)) {
+            const sanitizedSvg = sanitizeClientSvgText(text);
+            if (sanitizedSvg) {
               detectedMime = "image/svg+xml";
+              blobPayload = sanitizedSvg;
+              finalSize = new TextEncoder().encode(sanitizedSvg).length;
             }
           }
           if (!detectedMime) {
             rejected++;
             continue;
           }
-          const blob = new Blob([buf], { type: detectedMime });
+          const blob = new Blob([blobPayload], { type: detectedMime });
           const objectUrl = URL.createObjectURL(blob);
           const rec = {
             src: objectUrl,
@@ -9090,7 +10132,7 @@
             serverMediaId: "",
             name: file.name || L("Image", "Image"),
             mime: detectedMime,
-            size: u8.length
+            size: finalSize
           };
           if (opened === 0 && zone.mode === "specific_tab" && zone.tabId) {
             openLocalImageInTab(zone.tabId, rec, { mode: "specific_tab" });
@@ -9188,13 +10230,22 @@
     window.addEventListener("dragleave", (e) => {
       if (!e.relatedTarget) {
         clearDropHighlight();
+        invalidateDropStripGeometry();
       }
     }, true);
-    window.addEventListener("dragend", clearDropHighlight, true);
-    window.addEventListener("blur", clearDropHighlight);
+    window.addEventListener("dragend", () => {
+      clearDropHighlight();
+      invalidateDropStripGeometry();
+    }, true);
+    window.addEventListener("blur", () => {
+      clearDropHighlight();
+      invalidateDropStripGeometry();
+    });
+    window.addEventListener("resize", invalidateDropStripGeometry, { passive: true });
 
     window.addEventListener("drop", (e) => {
       clearDropHighlight();
+      invalidateDropStripGeometry();
       const target = e.target;
       if (isFileInputTarget(target)) return;
       const dt = e.dataTransfer;
@@ -9236,3 +10287,4 @@
   })();
 
   sendNativeIpc({ cmd: "ui_ready" });
+})();

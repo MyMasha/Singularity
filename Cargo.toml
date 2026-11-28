@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.6"
+version = "3.0.7"
 edition = "2021"
 authors = ["Singularity Browser Architecture Team"]
 license = "MPL-2.0"
@@ -38,6 +38,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 base64 = "0.22"
 hex = "0.4"
 thiserror = "2.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3
@@ -45,22 +46,105 @@ lto = "thin"
 codegen-units = 16
 panic = "abort"
 strip = "symbols"
+debug = 0
 overflow-checks = true
 
+# Fast local release profile for CEF smoke tests and quick benchmarks (~2x faster than release)
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 32
+strip = "none"
+
+# Fast dev profile: zero PDB churn on Windows (avoids 146 MB PDB per link), maximal incrementalism
 [profile.dev]
+opt-level = 0
+debug = 0
+incremental = true
+codegen-units = 256
+
+# Never run LLVM -O2 on proc-macros or build-scripts in dev
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+
+# Keep heavy bindings (windows, cef, wry, tao, icu_*) at opt-level = 0 in dev
+[profile.dev.package."*"]
+opt-level = 0
+debug = 0
+
+# Targeted opt-level = 2 ONLY for CPU-bound crypto/compression crates verified in Cargo.lock
+[profile.dev.package.argon2]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+[profile.dev.package.x25519-dalek]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.zip]
+opt-level = 2
+[profile.dev.package.zopfli]
+opt-level = 2
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+# Dedicated debug profile with full debug symbols for Visual Studio / LLDB / samply
+[profile.dev-debug]
+inherits = "dev"
+debug = 2
+
+# Keep line tables in tests for accurate panic/assertion backtraces without full DWARF/PDB overhead
+[profile.test]
 opt-level = 0
 debug = "line-tables-only"
 incremental = true
 codegen-units = 256
 
-[profile.dev.package."*"]
-opt-level = 2
-debug = 0
-
-[profile.test]
+[profile.test.build-override]
 opt-level = 0
-debug = "line-tables-only"
+debug = 0
 
 [profile.test.package."*"]
-opt-level = 2
+opt-level = 0
 debug = 0
+
+[profile.test.package.argon2]
+opt-level = 2
+[profile.test.package.blake2]
+opt-level = 2
+[profile.test.package.chacha20poly1305]
+opt-level = 2
+[profile.test.package.curve25519-dalek]
+opt-level = 2
+[profile.test.package.ed25519-dalek]
+opt-level = 2
+[profile.test.package.x25519-dalek]
+opt-level = 2
+[profile.test.package.sha2]
+opt-level = 2
+[profile.test.package.sha1]
+opt-level = 2
+[profile.test.package.flate2]
+opt-level = 2
+[profile.test.package.miniz_oxide]
+opt-level = 2
+[profile.test.package.zip]
+opt-level = 2
+[profile.test.package.zopfli]
+opt-level = 2
+[profile.test.package.crc32fast]
+opt-level = 2

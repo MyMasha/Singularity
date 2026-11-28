@@ -34,18 +34,24 @@ jobs:
         id: derive
         env:
           SIGNING_KEY_PEM: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
+          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         run: |
           if [ -z "${SIGNING_KEY_PEM}" ]; then
+            if [ "${REQUIRE_SIGNING_KEY}" = "true" ]; then
+              echo "[ERROR] SINGULARITY_RELEASE_SIGNING_KEY secret is required when publishing a release." >&2
+              exit 1
+            fi
             echo "pubkey_hex=" >> "${GITHUB_OUTPUT}"
-            echo "[INFO] SINGULARITY_RELEASE_SIGNING_KEY not configured; building without embedded Ed25519 public key."
+            echo "[INFO] SINGULARITY_RELEASE_SIGNING_KEY not configured (non-publishing dry-run); building without embedded Ed25519 public key."
             exit 0
           fi
           umask 077
-          trap 'rm -f /tmp/ed25519_key.pem' EXIT
-          rm -f /tmp/ed25519_key.pem
-          printf '%s\n' "${SIGNING_KEY_PEM}" > /tmp/ed25519_key.pem
-          PUBKEY_HEX="$(openssl pkey -in /tmp/ed25519_key.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
-          shred -u /tmp/ed25519_key.pem 2>/dev/null || rm -f /tmp/ed25519_key.pem
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/ed25519_key.XXXXXX")"
+          trap 'shred -u "${KEY_FILE}" 2>/dev/null || rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s\n' "${SIGNING_KEY_PEM}" > "${KEY_FILE}"
+          PUBKEY_HEX="$(openssl pkey -in "${KEY_FILE}" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          shred -u "${KEY_FILE}" 2>/dev/null || rm -f "${KEY_FILE}"
           if [[ ! "${PUBKEY_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
             echo "[ERROR] Failed to derive valid 64-hex Ed25519 public key from SINGULARITY_RELEASE_SIGNING_KEY." >&2
             exit 1
@@ -56,6 +62,10 @@ jobs:
   build-linux:
     needs: [prepare-signing-key]
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      cargo_version: ${{ steps.pkg.outputs.cargo_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -66,10 +76,15 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          shared-key: "linux-musl-v1"
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-linux-musl-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-linux-musl-v1-
 
       - name: Install Linux packaging tools (rpm)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
@@ -79,14 +94,32 @@ jobs:
 
       - name: Build static Linux x86_64 release binary
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=/src"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=/src"
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
         run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin singularity
 
       - name: Package Linux distributions (Debian, Ubuntu, Mint, Bazzite)
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           mkdir -p release-artifacts
           VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+          if [ -z "${VER}" ]; then
+            echo "[ERROR] Failed to extract workspace version from Cargo.toml." >&2
+            exit 1
+          fi
+          EXPECTED_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            EXPECTED_TAG="${INPUT_TAG}"
+          fi
+          if [ -n "${EXPECTED_TAG}" ] && [ "v${VER}" != "${EXPECTED_TAG}" ]; then
+            echo "[ERROR] Cargo.toml version 'v${VER}' does not match release tag '${EXPECTED_TAG}'." >&2
+            exit 1
+          fi
+          echo "cargo_version=${VER}" >> "${GITHUB_OUTPUT}"
           cp target/x86_64-unknown-linux-musl/release/singularity release-artifacts/singularity-linux-x86_64
           bash scripts/package-linux.sh target/x86_64-unknown-linux-musl/release/singularity "${VER}" release-artifacts
           ls -lh release-artifacts
@@ -100,18 +133,48 @@ jobs:
   build-windows:
     needs: [prepare-signing-key]
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify Cargo.toml version matches release tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to extract workspace version from Cargo.toml."
+            exit 1
+          }
+          $ver = $Matches[1]
+          $expectedTag = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $expectedTag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $expectedTag = $env:INPUT_TAG.Trim()
+          }
+          if (-not [string]::IsNullOrWhiteSpace($expectedTag) -and ("v$ver" -ne $expectedTag)) {
+            Write-Error "Cargo.toml version 'v$ver' does not match release tag '$expectedTag'."
+            exit 1
+          }
+          Write-Host "[OK] Cargo.toml version v$ver validated."
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          shared-key: "win64-cef150-v1"
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-win64-cef150-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-win64-cef150-v1-
 
       - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -131,12 +194,19 @@ jobs:
           python scripts/prepare-cef-win64.py $cefPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            $vsNinja = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $vsRoots = @(
+              "C:\Program Files\Microsoft Visual Studio",
+              "C:\Program Files (x86)\Microsoft Visual Studio"
+            ) | Where-Object { Test-Path $_ }
+            $vsNinja = $vsRoots | ForEach-Object {
+              Get-ChildItem -Path $_ -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue
+            } | Select-Object -First 1
             if ($vsNinja) {
               $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               Write-Host "Added Visual Studio Ninja to PATH: $($vsNinja.DirectoryName)"
             } else {
-              choco install ninja --no-progress -y
+              Write-Error "ninja.exe not found on PATH or in Visual Studio installation; refusing unpinned Chocolatey download."
+              exit 1
             }
           }
           cmake --version
@@ -147,7 +217,7 @@ jobs:
       - name: Build Pure Chromium (CEF) Windows browser and installer stub
         shell: pwsh
         env:
-          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link --remap-path-prefix=${{ github.workspace }}=/src"
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link --remap-path-prefix=${{ github.workspace }}=/src"
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
         run: |
           cargo build --release --locked --bin singularity --bin Singularity-Setup
@@ -158,41 +228,22 @@ jobs:
 
           Copy-Item target\release\singularity.exe dist\singularity.exe -Force
 
-      - name: Seal and sign SGX1 SFX Windows installer overlay
+      - name: Run real Windows CEF end-to-end and delay-load smoke tests (unsigned build job)
         shell: pwsh
         env:
-          SINGULARITY_RELEASE_SIGNING_KEY: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
-          SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
+          SINGULARITY_ALLOW_SMOKE_TEST_CEF: "1"
         run: |
-          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          python scripts/package-windows-cef.py --attach-sfx target\release\Singularity-Setup.exe dist\singularity-bundle.zip release-artifacts\Singularity-setup.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify SFX integrity and run real Windows CEF end-to-end smoke tests
-        shell: pwsh
-        run: |
-          $pVerify = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList "--verify-only" -Wait -PassThru -NoNewWindow
-          if ($pVerify.ExitCode -ne 0) {
-            Write-Error "Singularity-setup.exe --verify-only failed with exit code $($pVerify.ExitCode)"
-            exit 1
-          }
-
-          # Smoke-test real Windows silent SFX extraction of Pure Chromium CEF runtime
           $smokeDir = Join-Path $env:RUNNER_TEMP "singularity-smoke-install"
           Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
-          $pInstall = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList "--silent", "--dir", $smokeDir -Wait -PassThru
-          if ($pInstall.ExitCode -ne 0) {
-            Write-Error "Smoke install exited with code $($pInstall.ExitCode)"
-            exit 1
-          }
+          Expand-Archive -Path "dist\singularity-bundle.zip" -DestinationPath $smokeDir -Force
           foreach ($f in @("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
             $p = Join-Path $smokeDir $f
             if (-not (Test-Path $p)) {
-              Write-Error "Smoke install missing required file: $p"
+              Write-Error "Bundle smoke extract missing required file: $p"
               exit 1
             }
           }
-          Write-Host "[OK] Silent SFX extraction verified all Pure Chromium CEF runtime files"
+          Write-Host "[OK] Bundle extraction verified all Pure Chromium CEF runtime files"
 
           # End-to-end REAL Pure Chromium (CEF) launch, V8 IPC, H.264/AAC/MSE codecs, DOM/rAF, pixel & clean-shutdown smoke test!
           $smokeLog = Join-Path $env:RUNNER_TEMP "singularity-cef-smoke.log"
@@ -244,31 +295,102 @@ jobs:
           Write-Host "[OK] /DELAYLOAD:libcef.dll verified cleanly without libcef.dll (exit code 0)"
           Remove-Item -Recurse -Force $isoDir -ErrorAction SilentlyContinue
 
-          Copy-Item target\release\singularity.exe release-artifacts\singularity.exe -Force
+          New-Item -ItemType Directory -Force -Path unsigned-artifacts | Out-Null
+          Copy-Item target\release\Singularity-Setup.exe unsigned-artifacts\Singularity-Setup.exe -Force
+          Copy-Item dist\singularity-bundle.zip unsigned-artifacts\singularity-bundle.zip -Force
+          Copy-Item target\release\singularity.exe unsigned-artifacts\singularity.exe -Force
+
+      - name: Upload unsigned Windows build outputs for isolated signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x86_64-unsigned
+          path: unsigned-artifacts/*
+
+  sign-windows-sfx:
+    needs: [prepare-signing-key, build-windows]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout signing script only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download unsigned Windows build outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-x86_64-unsigned
+          path: unsigned
+
+      - name: Seal and sign SGX1 SFX Windows installer overlay (isolated job)
+        shell: pwsh
+        env:
+          SINGULARITY_RELEASE_SIGNING_KEY: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
+          SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
+          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        run: |
+          if ($env:REQUIRE_SIGNING_KEY -eq "true" -and [string]::IsNullOrWhiteSpace($env:SINGULARITY_RELEASE_SIGNING_KEY)) {
+            Write-Error "SINGULARITY_RELEASE_SIGNING_KEY secret is required to sign SGX1 SFX for release publication."
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item unsigned\singularity.exe release-artifacts\singularity.exe -Force
+
+      - name: Verify signed SFX integrity and silent extraction (no signing key in env)
+        shell: pwsh
+        run: |
+          $pVerify = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList "--verify-only" -Wait -PassThru -NoNewWindow
+          if ($pVerify.ExitCode -ne 0) {
+            Write-Error "Singularity-setup.exe --verify-only failed with exit code $($pVerify.ExitCode)"
+            exit 1
+          }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "singularity-sfx-verify"
+          Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
+          $pInstall = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList "--silent", "--dir", $smokeDir -Wait -PassThru
+          if ($pInstall.ExitCode -ne 0) {
+            Write-Error "Signed SFX silent install exited with code $($pInstall.ExitCode)"
+            exit 1
+          }
+          foreach ($f in @("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
+            $p = Join-Path $smokeDir $f
+            if (-not (Test-Path $p)) {
+              Write-Error "Signed SFX silent install missing required file: $p"
+              exit 1
+            }
+          }
+          Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
           Get-ChildItem release-artifacts | Format-Table Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}}
 
-      - name: Upload Windows artifacts
+      - name: Upload signed Windows artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x86_64
           path: release-artifacts/*
 
   publish-release:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, sign-windows-sfx]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download built artifacts
+      - name: Download built Linux artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: linux-x86_64
           path: artifacts
-          merge-multiple: true
 
-      - name: Resolve and validate release tag
+      - name: Download signed Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-x86_64
+          path: artifacts
+
+      - name: Resolve and validate release tag against Cargo.toml version
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          CARGO_VERSION: ${{ needs.build-linux.outputs.cargo_version }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TARGET_TAG="${GITHUB_REF_NAME}"
@@ -282,13 +404,21 @@ jobs:
             echo "[ERROR] Invalid release tag '${TARGET_TAG}' (must match strict SemVer ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$)." >&2
             exit 1
           fi
+          if [ -z "${CARGO_VERSION}" ] || [ "v${CARGO_VERSION}" != "${TARGET_TAG}" ]; then
+            echo "[ERROR] Packaged Cargo.toml version 'v${CARGO_VERSION}' does not match release tag '${TARGET_TAG}'." >&2
+            exit 1
+          fi
           echo "TAG=${TARGET_TAG}" >> "${GITHUB_ENV}"
-          echo "[OK] Resolved release tag: ${TARGET_TAG}"
+          echo "[OK] Resolved release tag: ${TARGET_TAG} (matches Cargo.toml v${CARGO_VERSION})"
 
-      - name: Generate SHA256SUMS.txt (and optional Ed25519 signature)
+      - name: Generate SHA256SUMS.txt and mandatory Ed25519 signature
         env:
           SIGNING_KEY_PEM: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
         run: |
+          if [ -z "${SIGNING_KEY_PEM}" ]; then
+            echo "[ERROR] SINGULARITY_RELEASE_SIGNING_KEY secret is required to sign SHA256SUMS.txt for release publication." >&2
+            exit 1
+          fi
           cd artifacts
           {
             printf '# Singularity-Release: %s\n' "${{ env.TAG }}"
@@ -302,16 +432,18 @@ jobs:
               singularity-linux-x86_64
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if [ -n "${SIGNING_KEY_PEM}" ]; then
-            umask 077
-            trap 'rm -f /tmp/ed25519_key.pem' EXIT
-            rm -f /tmp/ed25519_key.pem
-            printf '%s\n' "${SIGNING_KEY_PEM}" > /tmp/ed25519_key.pem
-            chmod 600 /tmp/ed25519_key.pem
-            openssl pkeyutl -sign -inkey /tmp/ed25519_key.pem -rawin -in SHA256SUMS.txt | base64 -w0 > SHA256SUMS.txt.sig
-            shred -u /tmp/ed25519_key.pem 2>/dev/null || rm -f /tmp/ed25519_key.pem
-            echo "Signed SHA256SUMS.txt with Ed25519."
+          umask 077
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/ed25519_key.XXXXXX")"
+          trap 'shred -u "${KEY_FILE}" 2>/dev/null || rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s\n' "${SIGNING_KEY_PEM}" > "${KEY_FILE}"
+          openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in SHA256SUMS.txt | base64 -w0 > SHA256SUMS.txt.sig
+          shred -u "${KEY_FILE}" 2>/dev/null || rm -f "${KEY_FILE}"
+          if [ ! -s SHA256SUMS.txt.sig ]; then
+            echo "[ERROR] Failed to produce non-empty SHA256SUMS.txt.sig." >&2
+            exit 1
           fi
+          echo "Signed SHA256SUMS.txt with Ed25519."
 
       - name: Upload GitHub Release assets
         env:
@@ -322,6 +454,10 @@ jobs:
           TARGET_TAG="${{ env.TAG }}"
           if [[ ! "${TARGET_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "[ERROR] Invalid release tag '${TARGET_TAG}'." >&2
+            exit 1
+          fi
+          if [ ! -s artifacts/SHA256SUMS.txt.sig ]; then
+            echo "[ERROR] Refusing to publish release without SHA256SUMS.txt.sig." >&2
             exit 1
           fi
 
@@ -341,10 +477,8 @@ jobs:
             "artifacts/singularity.exe"
             "artifacts/singularity-linux-x86_64"
             "artifacts/SHA256SUMS.txt"
+            "artifacts/SHA256SUMS.txt.sig"
           )
-          if [ -f artifacts/SHA256SUMS.txt.sig ]; then
-            ASSETS+=(artifacts/SHA256SUMS.txt.sig)
-          fi
 
           if [ "${RELEASE_EXISTS}" = "true" ] && [ "${ALLOW_CLOBBER}" = "true" ]; then
             gh release upload --repo "${GITHUB_REPOSITORY}" --clobber -- "${TARGET_TAG}" "${ASSETS[@]}"
