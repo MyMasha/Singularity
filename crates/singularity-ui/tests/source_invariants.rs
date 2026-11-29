@@ -6,7 +6,17 @@
 
 use singularity_ui::*;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
+
+/// Integration tests link `singularity_ui` without `cfg(test)`, so `roaming_store`
+/// enforces its fail-closed Unix keyring guard. Opt in once for headless CI runners
+/// (e.g. `ubuntu-latest`) where no Secret Service / D-Bus keyring daemon is running.
+fn enable_headless_test_keyfile() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK", "1");
+    });
+}
 
 fn read_repo_file(manifest_rel: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest_rel);
@@ -161,6 +171,7 @@ fn test_ram_unloader_four_modes_and_v302_ui_features() {
 
 #[test]
 fn test_crash_proof_session_backup_and_video_timestamp_resume() {
+    enable_headless_test_keyfile();
     // 1. YouTube watch / youtu.be / Twitch VOD timestamp injection + stale `t=` replacement
     assert_eq!(
         apply_media_timestamp_to_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", 742),
@@ -330,6 +341,7 @@ fn test_v305_ux_toast_tutorial_themes_settings_tab_and_middle_click() {
 
 #[test]
 fn test_v306_multi_window_merge_favicons_groups_context_menu_and_shortcuts() {
+    enable_headless_test_keyfile();
     // 1. Multi-window separate restoration: 2 previously open Singularity windows with different
     //    tabs, groups, and screen geometry MUST reopen as 2 separate windows (Window #1 loads
     //    win-a's exact tabs & geometry and queues a single-use `--restore-session` handoff for
@@ -737,6 +749,7 @@ fn test_v101_exe_downloads_zero_terminal_winhttp_fast_boot_and_no_white_flash() 
 
 #[test]
 fn test_v102_tab_drag_detach_cross_window_and_rust_performance_optimizations() {
+    enable_headless_test_keyfile();
     // 1. Cross-window tab detach handoff round-trip (one-time consume, isolated single-tab boot, validation)
     let test_dir = std::env::temp_dir().join(format!(
         "singularity_v102_detach_perf_test_{}_{}",
@@ -888,6 +901,7 @@ fn test_v103_borderless_dwm_and_http_pool_headroom() {
 
 #[test]
 fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
+    enable_headless_test_keyfile();
     let test_dir = std::env::temp_dir().join(format!(
         "singularity_v105_test_{}_{}",
         std::process::id(),
@@ -1110,6 +1124,7 @@ fn test_v200_pure_chromium_cef_zero_edge_and_ram_optimizations() {
 
 #[test]
 fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
+    enable_headless_test_keyfile();
     use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 
     // 1. TikTok auth cookies + functional anti-bot cookies are preserved, while 3rd-party pixels stay blocked
@@ -1373,6 +1388,7 @@ fn test_v204_proprietary_codecs_obs_cef_and_tiktok_media() {
 
 #[test]
 fn test_v205_os_shutdown_update_clean_restart_and_prev_cef_log() {
+    enable_headless_test_keyfile();
     let tmp_dir = std::env::temp_dir().join(format!(
         "singularity_v205_restart_test_{}_{}",
         std::process::id(),

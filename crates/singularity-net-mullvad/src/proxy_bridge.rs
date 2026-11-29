@@ -1303,12 +1303,12 @@ fn handle_socks5(
     let mut req_hdr = [0u8; 4];
     stream.read_exact(&mut req_hdr)?;
     if req_hdr[0] != 0x05 || req_hdr[2] != 0x00 {
-        send_socks5_reply(stream, 0x01, None)?;
+        send_socks5_error_and_close(stream, 0x01)?;
         return Ok(());
     }
     if req_hdr[1] != 0x01 {
         // Only CONNECT (0x01) is supported
-        send_socks5_reply(stream, 0x07, None)?;
+        send_socks5_error_and_close(stream, 0x07)?;
         return Ok(());
     }
 
@@ -1324,7 +1324,8 @@ fn handle_socks5(
             stream.read_exact(&mut len_buf)?;
             let len = len_buf[0] as usize;
             if len == 0 {
-                send_socks5_reply(stream, 0x01, None)?;
+                let _ = stream.read_exact(&mut [0u8; 2]);
+                send_socks5_error_and_close(stream, 0x01)?;
                 return Ok(());
             }
             stream.read_exact(&mut dest_host_buf.buf[..len])?;
@@ -1333,7 +1334,9 @@ fn handle_socks5(
                     dest_host_buf.len = len;
                 }
                 _ => {
-                    send_socks5_reply(stream, 0x01, None)?;
+                    // Consume the trailing 2-byte DST.PORT so closing the socket never emits a TCP RST.
+                    let _ = stream.read_exact(&mut [0u8; 2]);
+                    send_socks5_error_and_close(stream, 0x01)?;
                     return Ok(());
                 }
             }
@@ -1344,7 +1347,7 @@ fn handle_socks5(
             let _ = write!(dest_host_buf, "{}", Ipv6Addr::from(ip6));
         }
         _ => {
-            send_socks5_reply(stream, 0x08, None)?;
+            send_socks5_error_and_close(stream, 0x08)?;
             return Ok(());
         }
     }
@@ -1354,7 +1357,7 @@ fn handle_socks5(
     stream.read_exact(&mut port_buf)?;
     let dest_port = u16::from_be_bytes(port_buf);
     if dest_port == 0 {
-        send_socks5_reply(stream, 0x01, None)?;
+        send_socks5_error_and_close(stream, 0x01)?;
         return Ok(());
     }
 
@@ -1368,7 +1371,7 @@ fn handle_socks5(
         Ok(d) => d,
         Err(_) => {
             // 0x02 = Connection not allowed by ruleset
-            send_socks5_reply(stream, 0x02, None)?;
+            send_socks5_error_and_close(stream, 0x02)?;
             return Ok(());
         }
     };
@@ -1468,6 +1471,26 @@ fn send_socks5_reply(
     };
     stream.write_all(&buf[..len])?;
     stream.flush()
+}
+
+/// Sends a SOCKS5 error reply and gracefully half-closes the write side after draining any
+/// already-buffered unread client bytes so the OS TCP stack never emits a TCP RST (RFC 2525 §2.17)
+/// before the client reads the 10-byte SOCKS5 error reply.
+fn send_socks5_error_and_close(stream: &mut TcpStream, reply_code: u8) -> io::Result<()> {
+    if stream.set_nonblocking(true).is_ok() {
+        let mut sink = [0u8; 512];
+        for _ in 0..4 {
+            match stream.read(&mut sink) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = stream.set_nonblocking(false);
+    }
+    send_socks5_reply(stream, reply_code, None)?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 /// Reads an HTTP header block terminated by `\r\n\r\n` into `raw` using buffered `peek` +
@@ -3836,10 +3859,11 @@ mod tests {
         // 5. Global deadline aborts Slowloris HTTP header drip cleanly
         let slow_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind slowloris");
         let slow_port = slow_listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let slow_client = thread::spawn(move || {
             let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, slow_port)).unwrap();
             let _ = s.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n");
-            thread::sleep(Duration::from_millis(300));
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
         });
         let (mut server_stream, _) = slow_listener.accept().unwrap();
         let err = read_http_headers_with_deadline(
@@ -3849,6 +3873,7 @@ mod tests {
             Instant::now() + Duration::from_millis(80),
         )
         .unwrap_err();
+        let _ = done_tx.send(());
         assert!(matches!(
             err.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
