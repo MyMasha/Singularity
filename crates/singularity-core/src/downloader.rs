@@ -1709,9 +1709,14 @@ impl DownloadManager {
             if let Some(clean_dest) = safe_dest_path {
                 rec.destination_path = clean_dest;
             }
+            let effective_dest_for_danger = if !destination_path.trim().is_empty() {
+                destination_path
+            } else {
+                &rec.destination_path
+            };
             let recomputed_danger = classify_download_danger_for_paths(
                 &rec.filename,
-                &rec.destination_path,
+                effective_dest_for_danger,
                 &rec.url,
                 rec.referring_page_url.as_deref(),
                 None,
@@ -1722,8 +1727,8 @@ impl DownloadManager {
             if rec.auto_open
                 && (!rec.danger_level.is_safe()
                     || !is_safe_auto_open_filename(&rec.filename)
-                    || (!rec.destination_path.trim().is_empty()
-                        && !is_safe_auto_open_filename(&rec.destination_path)))
+                    || (!effective_dest_for_danger.trim().is_empty()
+                        && !is_safe_auto_open_filename(effective_dest_for_danger)))
             {
                 rec.auto_open = false;
             }

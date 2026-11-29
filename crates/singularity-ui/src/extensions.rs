@@ -921,11 +921,21 @@ fn read_configured_ui_language(roaming_root: &Path) -> Option<String> {
     let mtime = meta.modified().ok();
     let len = meta.len();
 
+    // Racy-clean guard (same rule as Git index): only trust a `(mtime, len)` stat-cache hit
+    // when the file's mtime is at least 250 ms old, because coarse OS timer ticks (15.6 ms on
+    // Windows CI) can rewrite same-length JSON (`{"language":"en"}` -> `{"language":"fr"}`) with
+    // an identical `(mtime, len)`.
+    let stat_cache_safe = mtime
+        .and_then(|t| t.elapsed().ok())
+        .map(|age| age >= std::time::Duration::from_millis(250))
+        .unwrap_or(false);
     let cache = PROFILE_LANG_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref cached_root, cached_mtime, cached_len, ref cached_lang)) = *guard {
-            if cached_root == roaming_root && cached_mtime == mtime && cached_len == len {
-                return cached_lang.clone();
+    if stat_cache_safe {
+        if let Ok(guard) = cache.read() {
+            if let Some((ref cached_root, cached_mtime, cached_len, ref cached_lang)) = *guard {
+                if cached_root == roaming_root && cached_mtime == mtime && cached_len == len {
+                    return cached_lang.clone();
+                }
             }
         }
     }

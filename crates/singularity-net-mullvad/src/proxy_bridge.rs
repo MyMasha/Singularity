@@ -1385,7 +1385,7 @@ fn handle_socks5(
                 io::ErrorKind::TimedOut => 0x04,
                 _ => 0x01,
             };
-            send_socks5_reply(stream, rep, None)?;
+            send_socks5_error_and_close(stream, rep)?;
             return Ok(());
         }
     };
@@ -3339,8 +3339,13 @@ mod tests {
         }
 
         let _ = echo_handle.join();
-        // Wait briefly for relay thread counters to flush
-        thread::sleep(Duration::from_millis(30));
+        // Wait up to 500ms for relay thread counters to flush under CI VM load
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        while (bridge.bytes_sent() < 47 || bridge.bytes_received() < 47)
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(bridge.bytes_sent() >= 47);
         assert!(bridge.bytes_received() >= 47);
 
@@ -3423,7 +3428,12 @@ mod tests {
         }
 
         let _ = echo_handle.join();
-        thread::sleep(Duration::from_millis(30));
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        while (bridge.bytes_sent() < 25 || bridge.bytes_received() < 25)
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(bridge.bytes_sent() >= 25);
         assert!(bridge.bytes_received() >= 25);
 
