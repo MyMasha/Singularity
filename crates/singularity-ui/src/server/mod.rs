@@ -14,7 +14,8 @@
 use crate::browser_import;
 #[cfg(target_os = "windows")]
 use crate::cef_runtime::{
-    self, CefBrowserHandle, CefCallbackEvent, CefDownloadResolver, CefEventSink, CefRuntimeGuard,
+    self, ActiveTabMeta, CefBrowserHandle, CefCallbackEvent, CefDownloadResolver, CefEventSink,
+    CefRuntimeGuard,
 };
 use crate::extensions;
 #[cfg(target_os = "windows")]
@@ -78,6 +79,7 @@ use http::{
 use local_media::*;
 pub use proxy::{escape_html_str, find_ascii_case_insensitive};
 use proxy::*;
+pub(crate) use routes::normalize_safe_domain;
 use routes::dispatch_http_request;
 #[cfg(test)]
 pub(crate) use routes::{handle_bookmarks_add, handle_bookmarks_delete};

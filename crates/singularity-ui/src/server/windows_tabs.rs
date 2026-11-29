@@ -277,6 +277,7 @@ pub(super) fn perform_tab_go_back(
     }
     st.last_nav_at = Some(now);
     st.close_ext_popup();
+    st.hide_floating_popover();
 
     let tid = st.active_tab_id;
     if let Some(reason) = check_killswitch_global_block(shared_shell) {
@@ -478,6 +479,7 @@ pub(super) fn perform_tab_go_forward(
     }
     st.last_nav_at = Some(now);
     st.close_ext_popup();
+    st.hide_floating_popover();
 
     let tid = st.active_tab_id;
     if let Some(reason) = check_killswitch_global_block(shared_shell) {
@@ -664,6 +666,9 @@ pub(super) fn apply_private_mode_all_windows(
     }
     for (&cur_wid, st) in windows.iter_mut() {
         st.close_ext_popup();
+        st.hide_floating_popover();
+        st.blocked_ads_by_tab.clear();
+        st.split_layout = None;
         let active_url = st.tab_last_urls.get(&st.active_tab_id).cloned();
         let active_sec = st.tab_media_times.get(&st.active_tab_id).copied();
         let active_sy = st.tab_scroll_ys.get(&st.active_tab_id).copied();

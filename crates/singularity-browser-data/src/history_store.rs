@@ -426,8 +426,8 @@ impl HistoryStore {
         &self.visits
     }
 
-    /// Records a new visit. Returns `None` if the URL is empty, internal non-recordable,
-    /// or its domain is in `retention.excluded_domains`.
+    /// Records a new visit. Returns `None` if the URL is empty, a tracking/redirect bounce URL,
+    /// internal non-recordable, or its domain is in `retention.excluded_domains`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_visit(
         &mut self,
@@ -441,6 +441,9 @@ impl HistoryStore {
     ) -> Option<u64> {
         let trimmed_url = url.trim();
         if trimmed_url.is_empty() || trimmed_url.len() > 8192 {
+            return None;
+        }
+        if is_tracking_bounce_url(trimmed_url) {
             return None;
         }
         let domain = extract_domain(trimmed_url);
@@ -971,6 +974,44 @@ impl HistoryStore {
         removed
     }
 
+    /// Deletes all visits with timestamps `>= cutoff_unix` (e.g. last 5 or 15 minutes)
+    /// and reconciles URL counters / removes orphaned URL records.
+    pub fn delete_since(&mut self, cutoff_unix: u64) -> usize {
+        let before = self.visits.len();
+        self.visits.retain(|v| v.visit_time_unix < cutoff_unix);
+        let removed = before - self.visits.len();
+        if removed > 0 {
+            self.reconcile_url_aggregates();
+        }
+        removed
+    }
+
+    /// Deletes all visits and URL records whose exact URL matches any entry in `urls`
+    /// (used for multi-checkbox batch deletion).
+    pub fn delete_by_urls(&mut self, urls: &[String]) -> usize {
+        if urls.is_empty() {
+            return 0;
+        }
+        let mut matching_url_ids: HashSet<u64> = HashSet::with_capacity(urls.len());
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(&uid) = self.url_to_id.get(trimmed) {
+                matching_url_ids.insert(uid);
+            }
+        }
+        if matching_url_ids.is_empty() {
+            return 0;
+        }
+        let before = self.visits.len();
+        self.visits.retain(|v| !matching_url_ids.contains(&v.url_id));
+        let removed = before - self.visits.len();
+        self.reconcile_url_aggregates();
+        removed
+    }
+
     /// Clears all history visits and URL records.
     pub fn clear_all(&mut self) {
         self.visits.clear();
@@ -1293,6 +1334,140 @@ fn unix_to_utc_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = y + if m <= 2 { 1 } else { 0 };
     (year, m, d, hour, minute, second)
+}
+
+fn is_google_search_host(host_no_www: &str) -> bool {
+    let Some(rest) = host_no_www.strip_prefix("google.") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut parts = rest.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(2..=6).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(second), None) => {
+            (2..=4).contains(&second.len()) && second.bytes().all(|b| b.is_ascii_alphabetic())
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `url` is an intermediate search-engine or social-media tracking/redirect
+/// bounce URL that must never pollute the user's browsing history.
+pub fn is_tracking_bounce_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return false;
+            }
+            rest
+        }
+        None => trimmed,
+    };
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let (authority_and_path, query) = match no_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (no_frag, None),
+    };
+    let (authority, raw_path) = match authority_and_path.find('/') {
+        Some(idx) => (&authority_and_path[..idx], &authority_and_path[idx..]),
+        None => (authority_and_path, ""),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host_raw = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|e| &host_port[..=e])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
+    let path = raw_path.to_ascii_lowercase();
+    let has_query = query.is_some();
+
+    // Brave Search intermediate bounce: search.brave.com/gen/...
+    if host_no_www == "search.brave.com" && (path == "/gen" || path.starts_with("/gen/")) {
+        return true;
+    }
+
+    // Google outbound redirector & ad click tracker: google.<tld>/url?... or /aclk?...
+    if is_google_search_host(host_no_www)
+        && (path == "/url" || path == "/url/" || path == "/aclk" || path == "/aclk/")
+        && has_query
+    {
+        return true;
+    }
+    if host_no_www == "googleadservices.com" && path.starts_with("/pagead/aclk") {
+        return true;
+    }
+
+    // Bing click-tracking redirector: bing.com/ck/a?... or /aclk?...
+    if (host_no_www == "bing.com" || host_no_www.ends_with(".bing.com"))
+        && ((path == "/ck/a" || path.starts_with("/ck/a/"))
+            || ((path == "/aclk" || path == "/aclk/") && has_query))
+    {
+        return true;
+    }
+
+    // DuckDuckGo outbound redirector: duckduckgo.com/l/?... or /y.js?...
+    if (host_no_www == "duckduckgo.com" || host_no_www.ends_with(".duckduckgo.com"))
+        && (path == "/l" || path == "/l/" || path == "/y.js")
+        && has_query
+    {
+        return true;
+    }
+
+    // YouTube outbound redirector: youtube.com/redirect?...
+    if (host_no_www == "youtube.com" || host_no_www == "m.youtube.com")
+        && (path == "/redirect" || path == "/redirect/")
+        && has_query
+    {
+        return true;
+    }
+
+    // Reddit outbound bounce tracker: out.reddit.com/...
+    if host_no_www == "out.reddit.com" {
+        return true;
+    }
+
+    // Facebook / Messenger link shim: l.facebook.com/l.php, lm.facebook.com/l.php, l.messenger.com/l.php
+    if matches!(
+        host_no_www,
+        "l.facebook.com" | "lm.facebook.com" | "l.messenger.com"
+    ) && (path == "/l.php" || path.starts_with("/l.php/"))
+    {
+        return true;
+    }
+
+    // Instagram link shim: l.instagram.com/...
+    if host_no_www == "l.instagram.com" {
+        return true;
+    }
+
+    // Yahoo search redirector & Outlook SafeLinks
+    if host_no_www == "r.search.yahoo.com"
+        || host_no_www.ends_with(".safelinks.protection.outlook.com")
+    {
+        return true;
+    }
+
+    false
 }
 
 fn extract_domain(url: &str) -> String {
@@ -1835,5 +2010,186 @@ mod tests {
         store.clear_all();
         assert_eq!(store.visit_count(), 0);
         assert_eq!(store.url_count(), 0);
+    }
+
+    #[test]
+    fn test_is_tracking_bounce_url_and_record_visit_filter() {
+        let bounce_urls = [
+            "https://search.brave.com/gen/1234567890abcdef",
+            "https://search.brave.com/gen/",
+            "https://www.google.com/url?sa=t&rct=j&q=&url=https%3A%2F%2Frust-lang.org",
+            "https://google.fr/url?q=https://example.com",
+            "https://www.google.co.uk/url?sa=t&url=https://example.org",
+            "https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6",
+            "https://bing.com/ck/a?u=123",
+            "https://duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org",
+            "https://www.youtube.com/redirect?event=video_description&q=https%3A%2F%2Fexample.com",
+            "https://m.youtube.com/redirect?q=https://example.com",
+            "https://out.reddit.com/t3_xyz?url=https%3A%2F%2Fexample.com",
+            "https://out.reddit.com/",
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+            "https://lm.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
+            "https://l.instagram.com/?u=https%3A%2F%2Fexample.com",
+            "https://l.instagram.com/",
+            "HTTP://WWW.GOOGLE.COM/URL?q=https://example.com",
+        ];
+        for u in bounce_urls {
+            assert!(
+                is_tracking_bounce_url(u),
+                "Expected bounce URL to be detected: {}",
+                u
+            );
+        }
+
+        let normal_urls = [
+            "https://search.brave.com/search?q=singularity+browser",
+            "https://www.google.com/search?q=rust+lang",
+            "https://www.bing.com/search?q=rust+lang",
+            "https://duckduckgo.com/?q=rust+tokio+runtime",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.reddit.com/r/rust/",
+            "https://www.facebook.com/groups/rust",
+            "https://www.instagram.com/explore/",
+            "https://github.com/MyMasha/Singularity",
+            "browser://history",
+            "",
+        ];
+        for u in normal_urls {
+            assert!(
+                !is_tracking_bounce_url(u),
+                "Expected normal URL not to be flagged as bounce: {}",
+                u
+            );
+        }
+
+        let mut store = HistoryStore::default();
+        let ts = 1_764_438_000u64;
+        for u in bounce_urls {
+            assert!(
+                store
+                    .record_visit(u, "Redirecting...", VisitTransitionType::Redirect, None, None, None, ts)
+                    .is_none(),
+                "record_visit must not store bounce URL: {}",
+                u
+            );
+        }
+        assert_eq!(store.visit_count(), 0);
+        assert_eq!(store.url_count(), 0);
+
+        // Normal URL is still recorded cleanly
+        assert!(store
+            .record_visit(
+                "https://www.rust-lang.org/",
+                "Rust Programming Language",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                ts,
+            )
+            .is_some());
+        assert_eq!(store.visit_count(), 1);
+        assert_eq!(store.url_count(), 1);
+    }
+
+    #[test]
+    fn test_delete_since_last_5_and_15_minutes() {
+        let mut store = HistoryStore::default();
+        let now = 1_764_438_000u64;
+
+        // 20 min ago (preserved)
+        store.record_visit(
+            "https://docs.rs/serde",
+            "serde - Docs.rs",
+            VisitTransitionType::Typed,
+            None,
+            None,
+            None,
+            now - 20 * 60,
+        );
+        // 10 min ago (deleted by 15m purge, preserved by 5m purge)
+        store.record_visit(
+            "https://crates.io/crates/tokio",
+            "tokio - crates.io",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            now - 10 * 60,
+        );
+        // Same URL as 20 min ago, revisited exactly 5 min ago (boundary >= cutoff_unix)
+        store.record_visit(
+            "https://docs.rs/serde",
+            "serde - Docs.rs",
+            VisitTransitionType::Reload,
+            None,
+            None,
+            None,
+            now - 5 * 60,
+        );
+        // 1 min ago (deleted by 5m purge)
+        store.record_visit(
+            "https://news.ycombinator.com/",
+            "Hacker News",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            now - 60,
+        );
+
+        assert_eq!(store.visit_count(), 4);
+        assert_eq!(store.url_count(), 3);
+
+        // Delete last 5 minutes (inclusive boundary at now - 300)
+        let removed_5m = store.delete_since(now - 5 * 60);
+        assert_eq!(removed_5m, 2);
+        assert_eq!(store.visit_count(), 2);
+        assert_eq!(store.url_count(), 2); // news.ycombinator.com orphaned & removed; docs.rs/serde kept with visit_count=1
+
+        let serde_page = store.query(&HistoryQueryParams {
+            query: "docs.rs".into(),
+            ..Default::default()
+        });
+        assert_eq!(serde_page.total_matches, 1);
+        assert_eq!(serde_page.items[0].visit_count, 1);
+        assert_eq!(serde_page.items[0].visit_time_unix, now - 20 * 60);
+
+        // Delete last 15 minutes
+        let removed_15m = store.delete_since(now - 15 * 60);
+        assert_eq!(removed_15m, 1);
+        assert_eq!(store.visit_count(), 1);
+        assert_eq!(store.url_count(), 1);
+    }
+
+    #[test]
+    fn test_delete_by_urls_batch() {
+        let mut store = HistoryStore::default();
+        let t = 1_764_438_000u64;
+
+        store.record_visit("https://alpha.example/one", "Alpha", VisitTransitionType::Typed, None, None, None, t);
+        store.record_visit("https://alpha.example/one", "Alpha", VisitTransitionType::Reload, None, None, None, t + 30);
+        store.record_visit("https://beta.example/two", "Beta", VisitTransitionType::Link, None, None, None, t + 60);
+        store.record_visit("https://gamma.example/three", "Gamma", VisitTransitionType::Link, None, None, None, t + 90);
+
+        assert_eq!(store.visit_count(), 4);
+        assert_eq!(store.url_count(), 3);
+
+        // Empty slice is a no-op
+        assert_eq!(store.delete_by_urls(&[]), 0);
+
+        // Batch delete alpha (2 visits) + beta (1 visit) + unknown URL
+        let removed = store.delete_by_urls(&[
+            "  https://alpha.example/one  ".to_string(),
+            "https://beta.example/two".to_string(),
+            "https://does-not-exist.example/".to_string(),
+        ]);
+        assert_eq!(removed, 3);
+        assert_eq!(store.visit_count(), 1);
+        assert_eq!(store.url_count(), 1);
+
+        let remaining = store.query(&HistoryQueryParams::default());
+        assert_eq!(remaining.total_matches, 1);
+        assert_eq!(remaining.items[0].url, "https://gamma.example/three");
     }
 }

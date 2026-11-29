@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -494,6 +495,15 @@ pub fn default_theme_id() -> String {
     "singularity".to_string()
 }
 
+pub fn default_surface_mode() -> String {
+    "trou_noir".to_string()
+}
+
+/// Validates a persisted surface mode identifier (`"trou_noir"`, `"soleil_dark"`, `"soleil_light"`).
+pub fn is_valid_surface_mode(s: &str) -> bool {
+    matches!(s, "trou_noir" | "soleil_dark" | "soleil_light")
+}
+
 pub fn default_language() -> String {
     "en".to_string()
 }
@@ -503,11 +513,20 @@ pub fn is_valid_language(lang: &str) -> bool {
     matches!(lang, "en" | "fr")
 }
 
-/// Validates a persisted cosmic UI / WebGL2 theme identifier.
+/// Validates a persisted UI / WebGL2 theme identifier (6 cosmic themes + 4 Nature themes).
 pub fn is_valid_theme_id(id: &str) -> bool {
     matches!(
         id,
-        "singularity" | "soleil" | "pulsar" | "nebuleuse" | "eclipse" | "aurore"
+        "singularity"
+            | "soleil"
+            | "pulsar"
+            | "nebuleuse"
+            | "eclipse"
+            | "aurore"
+            | "foret"
+            | "ocean"
+            | "riviere"
+            | "montagnes"
     )
 }
 
@@ -542,6 +561,10 @@ pub struct UserProfile {
     pub language: String,
     #[serde(default = "default_theme_id")]
     pub theme_id: String,
+    #[serde(default = "default_surface_mode")]
+    pub surface_mode: String,
+    #[serde(default)]
+    pub power_saver_mode: bool,
     pub default_search_engine: String,
     #[serde(default)]
     pub private_search_engine: Option<String>,
@@ -591,6 +614,18 @@ pub struct UserProfile {
     pub pinned_extensions: Vec<String>,
     pub strict_mullvad_killswitch: bool,
     pub mullvad_auto_connect: bool,
+    #[serde(default)]
+    pub mullvad_linked: bool,
+    #[serde(default)]
+    pub mullvad_bypass_domains: Vec<String>,
+    #[serde(default)]
+    pub adblock_disabled_domains: Vec<String>,
+    #[serde(default)]
+    pub ignored_update_version: String,
+    #[serde(default)]
+    pub password_never_save_domains: Vec<String>,
+    #[serde(default)]
+    pub password_dismiss_counts: HashMap<String, u32>,
     pub mullvad_entry_relay: String,
     pub mullvad_exit_relay: String,
     pub mullvad_multihop: bool,
@@ -608,6 +643,8 @@ impl Default for UserProfile {
             tutorial_v1_completed: false,
             language: default_language(),
             theme_id: default_theme_id(),
+            surface_mode: default_surface_mode(),
+            power_saver_mode: false,
             default_search_engine: "ddg".to_string(),
             private_search_engine: Some("ddg".to_string()),
             startup_mode: default_startup_mode(),
@@ -634,6 +671,12 @@ impl Default for UserProfile {
             pinned_extensions: Vec::new(),
             strict_mullvad_killswitch: false,
             mullvad_auto_connect: false,
+            mullvad_linked: false,
+            mullvad_bypass_domains: Vec::new(),
+            adblock_disabled_domains: Vec::new(),
+            ignored_update_version: String::new(),
+            password_never_save_domains: Vec::new(),
+            password_dismiss_counts: HashMap::new(),
             mullvad_entry_relay: "se-got-wg-001".to_string(),
             mullvad_exit_relay: "ch-zrh-wg-001".to_string(),
             mullvad_multihop: true,
@@ -1444,6 +1487,18 @@ impl RoamingSingularityStore {
         self.root_dir.join("tokens.enc")
     }
 
+    pub fn tokens_backup_file_path(&self) -> PathBuf {
+        self.root_dir.join("tokens.enc.bak")
+    }
+
+    pub fn tokens_pre_update_backup_file_path(&self) -> PathBuf {
+        self.root_dir.join("tokens.pre-update.enc")
+    }
+
+    pub fn downloads_history_file_path(&self) -> PathBuf {
+        self.root_dir.join("downloads_history.json")
+    }
+
     pub fn vault_file_path(&self) -> PathBuf {
         self.root_dir.join("vault.singularity-vault")
     }
@@ -1716,15 +1771,198 @@ impl RoamingSingularityStore {
 
     fn write_tokens_unlocked(&self) -> Result<(), String> {
         let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
-        atomic_write(&self.tokens_file_path(), &encoded)
+        write_tokens_encoded_with_backup(&self.root_dir, &encoded)
     }
 
     /// Encrypts `self.tokens` with XChaCha20-Poly1305 AEAD OFF-LOCK and writes atomically to
-    /// `tokens.enc` while holding `.tokens.lock` solely for the atomic disk commit.
+    /// `tokens.enc` (plus redundant `tokens.enc.bak`) while holding `.tokens.lock` solely for the
+    /// atomic disk commit.
     pub fn save_tokens(&self) -> Result<(), String> {
         let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        atomic_write(&self.tokens_file_path(), &encoded)
+        write_tokens_encoded_with_backup(&self.root_dir, &encoded)
+    }
+
+    /// Encrypts the current in-memory tokens snapshot with a fresh XNonce and writes it atomically
+    /// to `tokens.pre-update.enc` under `.tokens.lock` before applying a browser update.
+    pub fn save_pre_update_tokens_backup(&self) -> Result<(), String> {
+        let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
+        let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
+        atomic_write(&self.tokens_pre_update_backup_file_path(), &encoded)
+    }
+
+    fn remove_pre_update_backup_unlocked(&self) {
+        let pre_path = self.tokens_pre_update_backup_file_path();
+        if pre_path.exists() {
+            let _ = std::fs::remove_file(pre_path);
+        }
+    }
+
+    /// Regenerates the 256-bit hybrid dynamic master key via `derive_hybrid_dynamic_master_key()`,
+    /// seals it into OS-protected storage (Windows DPAPI `master.dpapi` or Unix OS keyring /
+    /// sealed `master.key`), and re-encrypts `tokens.enc` + `tokens.enc.bak` (as well as
+    /// `tokens.pre-update.enc` if present) without losing active sessions.
+    pub fn rotate_master_key(&mut self) -> Result<(), String> {
+        // Drain queued async writes first so no background task commits stale ciphertext encrypted
+        // under the previous master key after rotation completes.
+        self.flush_async_persistence();
+
+        let _guard = MASTER_KEY_INIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _key_lock = InterProcessFileLock::acquire(&self.root_dir.join(".keyring.lock"))?;
+        let _tokens_lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
+
+        // Refuse master-key rotation if sibling Singularity processes are still running with the
+        // old key in RAM (otherwise they could overwrite `tokens.enc` under the superseded key).
+        if !self.list_other_live_windows().is_empty() {
+            return Err(
+                "Cannot rotate master key while other Singularity windows/processes are active."
+                    .into(),
+            );
+        }
+
+        // Merge any newer tokens written on disk under the current master key before rotating.
+        let _ = self.merge_disk_tokens_unlocked();
+
+        let new_key = derive_hybrid_dynamic_master_key();
+        let encoded_new = encode_tokens_envelope(&self.tokens, &new_key)?;
+        let pre_update_path = self.tokens_pre_update_backup_file_path();
+        let encoded_pre_update = if pre_update_path.is_file() {
+            Some(encode_tokens_envelope(&self.tokens, &new_key)?)
+        } else {
+            None
+        };
+
+        let tokens_path = self.tokens_file_path();
+        let tokens_bak_path = self.tokens_backup_file_path();
+        let old_tokens_bytes = std::fs::read(&tokens_path).ok();
+
+        let commit_reencrypted = || -> Result<(), String> {
+            atomic_write(&tokens_path, &encoded_new)?;
+            if let Err(bak_err) = atomic_write(&tokens_bak_path, &encoded_new) {
+                if let Some(ref old_tok) = old_tokens_bytes {
+                    let _ = atomic_write(&tokens_path, old_tok);
+                }
+                return Err(bak_err);
+            }
+            Ok(())
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            let dpapi_path = self.root_dir.join("master.dpapi");
+            let sealed_new = dpapi_protect(new_key.as_ref())?;
+            let old_dpapi_bytes = std::fs::read(&dpapi_path).ok();
+
+            atomic_write(&dpapi_path, &sealed_new)?;
+            if let Err(err) = commit_reencrypted() {
+                if let Some(old_bytes) = old_dpapi_bytes {
+                    let _ = atomic_write(&dpapi_path, &old_bytes);
+                }
+                return Err(format!(
+                    "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
+                    err
+                ));
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let key_path = self.root_dir.join("master.key");
+            if key_path.exists() {
+                let encoded_key = encode_unix_sealed_master_key(&self.root_dir, &new_key)?;
+                let old_key_bytes = std::fs::read(&key_path).ok();
+                atomic_write(&key_path, &encoded_key)?;
+                if let Err(err) = commit_reencrypted() {
+                    if let Some(old_bytes) = old_key_bytes {
+                        let _ = atomic_write(&key_path, &old_bytes);
+                    }
+                    return Err(format!(
+                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
+                        err
+                    ));
+                }
+                if try_load_unix_keyring_key(&self.root_dir).is_some() {
+                    let _ = try_store_unix_keyring_key(&self.root_dir, &new_key);
+                }
+            } else if try_store_unix_keyring_key(&self.root_dir, &new_key) {
+                if let Err(err) = commit_reencrypted() {
+                    let _ = try_store_unix_keyring_key(&self.root_dir, &self.master_key);
+                    return Err(format!(
+                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
+                        err
+                    ));
+                }
+            } else if std::env::var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK").as_deref()
+                == Ok("1")
+                || cfg!(test)
+            {
+                let encoded_key = encode_unix_sealed_master_key(&self.root_dir, &new_key)?;
+                atomic_write(&key_path, &encoded_key)?;
+                if let Err(err) = commit_reencrypted() {
+                    let _ = std::fs::remove_file(&key_path);
+                    return Err(format!(
+                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
+                        err
+                    ));
+                }
+            } else {
+                return Err(
+                    "OS keyring unavailable during master key rotation; refusing insecure fallback."
+                        .into(),
+                );
+            }
+        }
+
+        if let Some(ref pre_bytes) = encoded_pre_update {
+            if atomic_write(&pre_update_path, pre_bytes).is_err() {
+                let _ = std::fs::remove_file(&pre_update_path);
+            }
+        }
+
+        self.master_key.zeroize();
+        self.master_key.copy_from_slice(&*new_key);
+        Ok(())
+    }
+
+    /// Loads lightweight persisted download history from `%APPDATA%\.singularity\downloads_history.json`
+    /// (with `.bak` fallback). Returns an empty vector if missing or corrupt.
+    pub fn load_downloads_history(&self) -> Vec<singularity_core::DownloadRecord> {
+        for path in [
+            self.downloads_history_file_path(),
+            self.root_dir.join("downloads_history.json.bak"),
+        ] {
+            if let Ok(raw) = std::fs::read(&path) {
+                if let Ok(parsed) = serde_json::from_slice::<Vec<singularity_core::DownloadRecord>>(&raw) {
+                    return parsed;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Persists download history atomically to `downloads_history.json` (capped to the 500 most
+    /// recent entries to keep startup fast and storage lightweight).
+    pub fn save_downloads_history(
+        &self,
+        records: &[singularity_core::DownloadRecord],
+    ) -> Result<(), String> {
+        const MAX_PERSISTED_DOWNLOADS: usize = 500;
+        let slice = if records.len() > MAX_PERSISTED_DOWNLOADS {
+            &records[records.len() - MAX_PERSISTED_DOWNLOADS..]
+        } else {
+            records
+        };
+        let bytes = serde_json::to_vec(slice)
+            .map_err(|e| format!("Failed serializing downloads history: {}", e))?;
+        let path = self.downloads_history_file_path();
+        if file_bytes_equal(&path, &bytes) {
+            return Ok(());
+        }
+        atomic_write(&path, &bytes)?;
+        let _ = atomic_write(&self.root_dir.join("downloads_history.json.bak"), &bytes);
+        Ok(())
     }
 
     fn merge_disk_tokens_unlocked(&mut self) -> bool {
@@ -1806,6 +2044,21 @@ impl RoamingSingularityStore {
     pub fn upsert_token(&mut self, record: EncryptedAuthTokenRecord) -> Result<(), String> {
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let now_u64 = unix_now();
+        let now_unix = now_u64 as i64;
+        if record.kind == "cookie_session"
+            && (record.expires_unix.is_some_and(|exp| exp <= now_unix)
+                || is_transient_google_login_cookie(&record.domain, &record.token_name))
+        {
+            let id = record.id.clone();
+            self.record_deleted_token_id(id.clone(), now_u64.max(record.updated_unix));
+            let before = self.tokens.sessions.len();
+            self.tokens.sessions.retain(|r| r.id != id);
+            if self.tokens.sessions.len() != before || disk_needs_rewrite {
+                self.write_tokens_unlocked()?;
+            }
+            return Ok(());
+        }
         let mut changed = false;
         if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == record.id) {
             if record.updated_unix >= existing.updated_unix {
@@ -2044,6 +2297,9 @@ impl RoamingSingularityStore {
         if removed > 0 {
             self.write_tokens_unlocked()?;
         }
+        // Always purge any pre-update backup snapshot when explicitly removing tokens so deleted
+        // credentials can never be resurrected from `tokens.pre-update.enc`.
+        self.remove_pre_update_backup_unlocked();
         Ok(removed)
     }
 
@@ -2060,7 +2316,9 @@ impl RoamingSingularityStore {
             self.record_deleted_token_id(id, ts);
         }
         self.tokens.sessions.clear();
-        self.write_tokens_unlocked()
+        self.write_tokens_unlocked()?;
+        self.remove_pre_update_backup_unlocked();
+        Ok(())
     }
 
     /// Records a history item in RAM without forcing an immediate disk `fsync`.
@@ -2217,15 +2475,29 @@ pub fn is_google_accounts_domain(domain: &str) -> bool {
 /// Returns `true` for transient, rotating, or login-challenge Google/YouTube cookies that MUST
 /// NEVER be captured into `tokens.enc` or re-injected into Chromium on startup (doing so creates
 /// mismatches against live `.google.com` cookies and triggers `accounts.google.com/CookieMismatch`).
+///
+/// Persistent host-only `accounts.google.com` session cookies (`LSID`, `__Host-1PLSID`,
+/// `__Host-3PLSID`, `ACCOUNT_CHOOSER`) are explicitly allowed ONLY when the normalized domain is
+/// the exact host `"accounts.google.com"` (never `.accounts.google.com` or any other domain) so
+/// encrypted Google sessions survive browser updates cleanly.
 pub fn is_transient_google_login_cookie(domain: &str, cookie_name: &str) -> bool {
-    let d = to_ascii_lowercase_cow(domain.trim().trim_start_matches('.'));
-    if is_google_accounts_domain_norm(&d) {
+    let raw_lower = to_ascii_lowercase_cow(domain.trim());
+    let d = raw_lower.trim_start_matches('.');
+    let n = to_ascii_lowercase_cow(cookie_name.trim());
+    if is_google_accounts_domain_norm(d) {
+        if raw_lower.as_ref() == "accounts.google.com"
+            && matches!(
+                n.as_ref(),
+                "lsid" | "__host-1plsid" | "__host-3plsid" | "account_chooser"
+            )
+        {
+            return false;
+        }
         return true;
     }
-    if !is_google_or_youtube_domain(&d) {
+    if !is_google_or_youtube_domain(d) {
         return false;
     }
-    let n = to_ascii_lowercase_cow(cookie_name.trim());
     matches!(
         n.as_ref(),
         "__host-gaps"
@@ -3388,15 +3660,17 @@ fn file_bytes_equal(path: &Path, expected: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn load_encrypted_tokens_unlocked(
-    root_dir: &Path,
+fn write_tokens_encoded_with_backup(root_dir: &Path, encoded: &[u8]) -> Result<(), String> {
+    atomic_write(&root_dir.join("tokens.enc"), encoded)?;
+    let _ = atomic_write(&root_dir.join("tokens.enc.bak"), encoded);
+    Ok(())
+}
+
+fn load_encrypted_tokens_from_path(
+    path: &Path,
     master_key: &[u8; 32],
 ) -> Result<RoamingTokensPlaintext, String> {
-    let path = root_dir.join("tokens.enc");
-    if !path.is_file() {
-        return Ok(RoamingTokensPlaintext::default());
-    }
-    let raw = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let env: EncryptedTokensEnvelope =
         serde_json::from_slice(&raw).map_err(|_| "Invalid tokens.enc envelope".to_string())?;
     if env.magic != TOKENS_ENVELOPE_MAGIC {
@@ -3438,12 +3712,75 @@ fn load_encrypted_tokens_unlocked(
         .map_err(|_| "Malformed decrypted token payload".to_string())
 }
 
+fn load_encrypted_tokens_unlocked(
+    root_dir: &Path,
+    master_key: &[u8; 32],
+) -> Result<RoamingTokensPlaintext, String> {
+    let candidates = [
+        root_dir.join("tokens.enc"),
+        root_dir.join("tokens.enc.bak"),
+        root_dir.join("tokens.pre-update.enc"),
+    ];
+    let mut saw_any = false;
+    let mut first_err: Option<String> = None;
+    for path in &candidates {
+        if !path.is_file() {
+            continue;
+        }
+        saw_any = true;
+        match load_encrypted_tokens_from_path(path, master_key) {
+            Ok(tokens) => return Ok(tokens),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if !saw_any {
+        return Ok(RoamingTokensPlaintext::default());
+    }
+    Err(first_err.unwrap_or_else(|| "Failed to load encrypted tokens".to_string()))
+}
+
 fn load_encrypted_tokens(
     root_dir: &Path,
     master_key: &[u8; 32],
 ) -> Result<RoamingTokensPlaintext, String> {
     let _lock = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))?;
     load_encrypted_tokens_unlocked(root_dir, master_key)
+}
+
+/// Removes a leftover `tokens.pre-update.enc` recovery snapshot at startup once `tokens.enc`
+/// (or `tokens.enc.bak`) is verified decryptable under the existing master key, preventing
+/// stale pre-update token ciphertexts from lingering on disk indefinitely.
+pub fn purge_stale_pre_update_tokens_backup_at(root_dir: &Path) {
+    let pre_path = root_dir.join("tokens.pre-update.enc");
+    if !pre_path.is_file() {
+        return;
+    }
+    let Ok(_lock) = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock")) else {
+        return;
+    };
+    if !pre_path.is_file() {
+        return;
+    }
+    let Ok(raw_key) = load_or_create_master_key(root_dir) else {
+        return;
+    };
+    let master_key = Zeroizing::new(raw_key);
+    let primary_ok = root_dir.join("tokens.enc").is_file()
+        && load_encrypted_tokens_from_path(&root_dir.join("tokens.enc"), &master_key).is_ok();
+    let backup_ok = !primary_ok
+        && root_dir.join("tokens.enc.bak").is_file()
+        && load_encrypted_tokens_from_path(&root_dir.join("tokens.enc.bak"), &master_key).is_ok();
+    if primary_ok || backup_ok {
+        let _ = std::fs::remove_file(&pre_path);
+    }
+}
+
+pub fn purge_stale_pre_update_tokens_backup() {
+    purge_stale_pre_update_tokens_backup_at(&resolve_roaming_singularity_dir());
 }
 
 #[cfg(target_os = "windows")]
@@ -3951,6 +4288,169 @@ fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[u8; 32], St
     Ok(arr)
 }
 
+#[cfg(target_os = "windows")]
+fn collect_windows_dynamic_entropy(out: &mut Vec<u8>) {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+    }
+
+    let mut qpc: i64 = 0;
+    if unsafe { QueryPerformanceCounter(&mut qpc) } != 0 {
+        out.extend_from_slice(&qpc.to_le_bytes());
+    }
+    qpc.zeroize();
+
+    let mut mem = MemoryStatusEx {
+        dw_length: core::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        out.extend_from_slice(&mem.dw_memory_load.to_le_bytes());
+        out.extend_from_slice(&mem.ull_total_phys.to_le_bytes());
+        out.extend_from_slice(&mem.ull_avail_phys.to_le_bytes());
+        out.extend_from_slice(&mem.ull_total_page_file.to_le_bytes());
+        out.extend_from_slice(&mem.ull_avail_page_file.to_le_bytes());
+        out.extend_from_slice(&mem.ull_total_virtual.to_le_bytes());
+        out.extend_from_slice(&mem.ull_avail_virtual.to_le_bytes());
+    }
+    mem.dw_memory_load.zeroize();
+    mem.ull_total_phys.zeroize();
+    mem.ull_avail_phys.zeroize();
+    mem.ull_total_page_file.zeroize();
+    mem.ull_avail_page_file.zeroize();
+    mem.ull_total_virtual.zeroize();
+    mem.ull_avail_virtual.zeroize();
+    mem.ull_avail_extended_virtual.zeroize();
+}
+
+fn sample_dir_entropy_bounded(
+    dir: &Path,
+    hasher: &mut Sha256,
+    max_entries: usize,
+    deadline: Instant,
+) -> u32 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count: u32 = 0;
+    for ent in entries.take(max_entries) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(entry) = ent {
+            count = count.saturating_add(1);
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            hasher.update((lossy.len() as u32).to_le_bytes());
+            hasher.update(lossy.as_bytes());
+        }
+    }
+    count
+}
+
+/// Derives a fresh 256-bit roaming master key using a hybrid RFC 5869 `HKDF-SHA256` construction
+/// combining:
+/// - **256 bits of `OsRng`** (`BCryptGenRandom` on Windows / OS hardware CSPRNG) as IKM, and
+/// - A dynamic installation-time entropy salt containing a fresh 128-bit `OsRng` nonce, exact
+///   nanosecond `SystemTime::now()`, high-precision `Instant::now()` elapsed nanoseconds + atomic
+///   sequence counter, Windows `QueryPerformanceCounter` & `GlobalMemoryStatusEx` (free/total
+///   physical RAM and pagefile), `std::process::id()`, stack ASLR address, and fast bounded
+///   directory entry sampling of `%LOCALAPPDATA%` / `%TEMP%`.
+///
+/// Never replaces `OsRng` with weak metrics alone; every intermediate buffer is zeroized on drop.
+pub fn derive_hybrid_dynamic_master_key() -> Zeroizing<[u8; 32]> {
+    static START_INSTANT: OnceLock<Instant> = OnceLock::new();
+    static KEY_DERIVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let mut os_ikm = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(os_ikm.as_mut());
+
+    let mut os_salt_nonce = Zeroizing::new([0u8; 16]);
+    OsRng.fill_bytes(os_salt_nonce.as_mut());
+
+    let mut dynamic_entropy = Zeroizing::new(Vec::with_capacity(256));
+    dynamic_entropy.extend_from_slice(os_salt_nonce.as_ref());
+
+    let wall_nanos: u128 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dynamic_entropy.extend_from_slice(&wall_nanos.to_le_bytes());
+
+    let mono_nanos: u128 = START_INSTANT.get_or_init(Instant::now).elapsed().as_nanos();
+    dynamic_entropy.extend_from_slice(&mono_nanos.to_le_bytes());
+
+    let seq: u64 = KEY_DERIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dynamic_entropy.extend_from_slice(&seq.to_le_bytes());
+
+    dynamic_entropy.extend_from_slice(&std::process::id().to_le_bytes());
+
+    let stack_probe: u8 = 0;
+    let stack_addr: u64 = (&stack_probe as *const u8 as usize) as u64;
+    dynamic_entropy.extend_from_slice(&stack_addr.to_le_bytes());
+
+    #[cfg(target_os = "windows")]
+    collect_windows_dynamic_entropy(&mut dynamic_entropy);
+
+    // Bounded non-blocking directory sampling (max 128 entries/dir, 10ms total budget).
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let mut dir_hasher = Sha256::new();
+    #[cfg(target_os = "windows")]
+    let sample_dirs: [Option<PathBuf>; 2] = [
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("TEMP")
+            .or_else(|| std::env::var_os("TMP"))
+            .map(PathBuf::from)
+            .or_else(|| Some(std::env::temp_dir())),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let sample_dirs: [Option<PathBuf>; 2] = [
+        std::env::var_os("XDG_DATA_HOME")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from),
+        Some(std::env::temp_dir()),
+    ];
+    for maybe_dir in sample_dirs.into_iter().flatten() {
+        let count = sample_dir_entropy_bounded(&maybe_dir, &mut dir_hasher, 128, deadline);
+        dynamic_entropy.extend_from_slice(&count.to_le_bytes());
+    }
+    let dir_digest_arr: [u8; 32] = dir_hasher.finalize().into();
+    let dir_digest = Zeroizing::new(dir_digest_arr);
+    dynamic_entropy.extend_from_slice(dir_digest.as_ref());
+
+    let mut derived = Zeroizing::new([0u8; 32]);
+    singularity_vault::hkdf_sha256(
+        dynamic_entropy.as_ref(),
+        os_ikm.as_ref(),
+        b"Singularity-Roaming-Hybrid-MasterKey-v4",
+        derived.as_mut(),
+    )
+    .expect("32-byte HKDF-SHA256 output is always within RFC 5869 bounds");
+    derived
+}
+
 fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
     // Lock-free fast path on Windows: once `master.dpapi` is atomically committed on disk, it is
     // immutable; unseal via DPAPI outside `MASTER_KEY_INIT_LOCK` and `.keyring.lock`.
@@ -3969,7 +4469,9 @@ fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = InterProcessFileLock::acquire(&root_dir.join(".keyring.lock"))?;
-    let tokens_exist = root_dir.join("tokens.enc").exists();
+    let tokens_exist = root_dir.join("tokens.enc").exists()
+        || root_dir.join("tokens.enc.bak").exists()
+        || root_dir.join("tokens.pre-update.enc").exists();
 
     #[cfg(target_os = "windows")]
     {
@@ -3984,8 +4486,7 @@ fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
             );
         }
 
-        let mut fresh_key = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(fresh_key.as_mut());
+        let fresh_key = derive_hybrid_dynamic_master_key();
         let sealed = dpapi_protect(fresh_key.as_ref())?;
         if !atomic_write_create_new(&dpapi_path, &sealed)? {
             return read_dpapi_master_key(&dpapi_path);
@@ -4011,8 +4512,7 @@ fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
             return read_unix_master_key(&key_path, root_dir);
         }
 
-        let mut fresh_key = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(fresh_key.as_mut());
+        let fresh_key = derive_hybrid_dynamic_master_key();
         // Prefer OS keyring (GNOME Keyring / KWallet via verified absolute secret-tool path or
         // macOS Keychain via /usr/bin/security -i stdin); fail closed without keyring unless
         // explicitly opted in for headless environments.
@@ -4414,7 +4914,7 @@ impl ProfilePersistWorker {
                                 if let Ok(_lock) =
                                     InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
                                 {
-                                    let _ = atomic_write(&root_dir.join("tokens.enc"), &encoded);
+                                    let _ = write_tokens_encoded_with_backup(&root_dir, &encoded);
                                 }
                             }
                         }
@@ -5028,10 +5528,16 @@ mod tests {
         for (dom, name) in [
             ("accounts.google.com", "__Host-GAPS"),
             ("accounts.google.com", "GAPS"),
-            ("accounts.google.com", "LSID"),
-            ("accounts.google.com", "__Host-1PLSID"),
-            ("accounts.google.com", "__Host-3PLSID"),
-            ("accounts.google.com", "ACCOUNT_CHOOSER"),
+            ("accounts.google.com", "GALX"),
+            (".accounts.google.com", "LSID"),
+            (".accounts.google.com", "__Host-1PLSID"),
+            (".accounts.google.com", "__Host-3PLSID"),
+            (".accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".google.com", "LSID"),
+            (".google.com", "__Secure-1PSIDTS"),
+            (".google.com", "__Secure-3PSIDTS"),
+            (".google.com", "__Secure-1PSIDCC"),
+            (".google.com", "__Secure-3PSIDCC"),
             (".google.com", "OTZ"),
             (".google.com", "SMSV"),
             (".google.com", "NID"),
@@ -5045,6 +5551,13 @@ mod tests {
         }
         assert!(!is_transient_google_login_cookie(".google.com", "__Secure-1PSID"));
         assert!(!is_transient_google_login_cookie(".google.com", "SID"));
+        // Host-only persistent accounts.google.com session cookies are allowed for encrypted backup
+        for name in ["LSID", "__Host-1PLSID", "__Host-3PLSID", "ACCOUNT_CHOOSER"] {
+            assert!(
+                !is_transient_google_login_cookie("accounts.google.com", name),
+                "Expected host-only (accounts.google.com, {name}) to be allowed for persistence"
+            );
+        }
 
         let now = unix_now();
         let future = Some(now as i64 + 86_400);
@@ -5070,19 +5583,26 @@ mod tests {
 
         let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
 
-        // 2. upsert_tokens_batch must ignore transient Google login cookies and expired cookies
-        //    while saving valid long-lived auth cookies.
+        // 2. upsert_tokens_batch must ignore transient Google login cookies, non-host-only
+        //    accounts.google.com cookies, and expired cookies while saving valid long-lived auth
+        //    cookies (including host-only accounts.google.com LSID).
         let batch = vec![
             mk("Google::.google.com::__Secure-1PSID", ".google.com", "__Secure-1PSID", "live-1", future, now),
             mk("Google::.google.com::SID", ".google.com", "SID", "live-sid", future, now),
             mk("Google::accounts.google.com::__Host-GAPS", "accounts.google.com", "__Host-GAPS", "gaps-1", future, now),
             mk("Google::accounts.google.com::LSID", "accounts.google.com", "LSID", "lsid-1", future, now),
+            mk("Google::.accounts.google.com::LSID", ".accounts.google.com", "LSID", "bad-dot-lsid", future, now),
             mk("Google::.google.com::HSID", ".google.com", "HSID", "expired-hsid", past, now),
         ];
         store.upsert_tokens_batch(batch).unwrap();
-        assert_eq!(store.tokens.sessions.len(), 2);
+        assert_eq!(store.tokens.sessions.len(), 3);
         assert!(store.tokens.sessions.iter().any(|t| t.token_name == "__Secure-1PSID"));
         assert!(store.tokens.sessions.iter().any(|t| t.token_name == "SID"));
+        assert!(store
+            .tokens
+            .sessions
+            .iter()
+            .any(|t| t.domain == "accounts.google.com" && t.token_name == "LSID"));
 
         // 3. Full Chromium snapshot reconciliation prunes cookies that Chromium/Google deleted
         //    so they can never be resurrected on next boot.
@@ -5162,6 +5682,282 @@ mod tests {
         assert!(!test_dir.join("master.dpapi").exists());
         #[cfg(not(target_os = "windows"))]
         assert!(!test_dir.join("master.key").exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_nature_themes_surface_modes_and_profile_backwards_compat() {
+        for id in [
+            "singularity",
+            "soleil",
+            "pulsar",
+            "nebuleuse",
+            "eclipse",
+            "aurore",
+            "foret",
+            "ocean",
+            "riviere",
+            "montagnes",
+        ] {
+            assert!(is_valid_theme_id(id), "expected valid theme id: {id}");
+        }
+        assert!(!is_valid_theme_id("invalid_theme"));
+
+        for mode in ["trou_noir", "soleil_dark", "soleil_light"] {
+            assert!(is_valid_surface_mode(mode), "expected valid surface mode: {mode}");
+        }
+        assert!(!is_valid_surface_mode("invalid_surface"));
+
+        let legacy_json = r#"{
+            "onboarding_completed": true,
+            "default_search_engine": "ddg",
+            "strict_mullvad_killswitch": false,
+            "mullvad_auto_connect": false,
+            "mullvad_entry_relay": "se-got-wg-001",
+            "mullvad_exit_relay": "ch-zrh-wg-001",
+            "mullvad_multihop": true,
+            "bookmarks": [],
+            "history": [],
+            "saved_tabs": []
+        }"#;
+        let parsed: UserProfile = serde_json::from_str(legacy_json).expect("legacy UserProfile JSON must parse");
+        assert_eq!(parsed.surface_mode, "trou_noir");
+        assert!(!parsed.power_saver_mode);
+        assert!(!parsed.mullvad_linked);
+        assert!(parsed.mullvad_bypass_domains.is_empty());
+        assert!(parsed.adblock_disabled_domains.is_empty());
+        assert!(parsed.ignored_update_version.is_empty());
+        assert!(parsed.password_never_save_domains.is_empty());
+        assert!(parsed.password_dismiss_counts.is_empty());
+    }
+
+    #[test]
+    fn test_derive_hybrid_dynamic_master_key_distinct_and_nonzero() {
+        let key_a = derive_hybrid_dynamic_master_key();
+        let key_b = derive_hybrid_dynamic_master_key();
+        assert_ne!(*key_a, [0u8; 32], "derived master key A must be non-zero");
+        assert_ne!(*key_b, [0u8; 32], "derived master key B must be non-zero");
+        assert_ne!(
+            *key_a, *key_b,
+            "two calls to derive_hybrid_dynamic_master_key must produce distinct 256-bit keys"
+        );
+    }
+
+    #[test]
+    fn test_rotate_master_key_reencrypts_tokens_and_backup_without_session_loss() {
+        let test_dir = unique_test_dir("singularity_rotate_master_key");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let old_key = store.master_key;
+        let now = unix_now();
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.google.com::__Secure-1PSID".into(),
+                provider: "Google".into(),
+                domain: ".google.com".into(),
+                path: "/".into(),
+                token_name: "__Secure-1PSID".into(),
+                secret_value: "rotate-session-secret-xyz".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+
+        store.rotate_master_key().expect("rotate_master_key must succeed");
+        assert_ne!(store.master_key, old_key, "rotated master key must differ from previous key");
+        assert_ne!(store.master_key, [0u8; 32]);
+
+        // Re-opening from disk must unseal the rotated master key and decrypt tokens.enc intact
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened.master_key, store.master_key);
+        assert_eq!(reopened.tokens.sessions.len(), 1);
+        assert_eq!(reopened.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        // Corrupt primary tokens.enc -> tokens.enc.bak must also decrypt under the rotated key
+        std::fs::write(store.tokens_file_path(), b"{corrupted").unwrap();
+        let reopened_bak = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened_bak.tokens.sessions.len(), 1);
+        assert_eq!(reopened_bak.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        // Corrupt both tokens.enc and tokens.enc.bak -> tokens.pre-update.enc must also decrypt
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupted").unwrap();
+        let reopened_pre = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened_pre.tokens.sessions.len(), 1);
+        assert_eq!(reopened_pre.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_tokens_redundant_backup_pre_update_and_downloads_history_persistence() {
+        let test_dir = unique_test_dir("singularity_tokens_backup_and_dl_history");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::accounts.google.com::LSID".into(),
+                provider: "Google".into(),
+                domain: "accounts.google.com".into(),
+                path: "/".into(),
+                token_name: "LSID".into(),
+                secret_value: "lsid-secret-v1".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: true,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        assert!(store.tokens_file_path().is_file());
+        assert!(store.tokens_backup_file_path().is_file());
+
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+
+        // Corrupt primary tokens.enc -> must recover from tokens.enc.bak
+        std::fs::write(store.tokens_file_path(), b"{truncated").unwrap();
+        let recovered_from_bak = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(recovered_from_bak.tokens.sessions.len(), 1);
+        assert_eq!(recovered_from_bak.tokens.sessions[0].secret_value, "lsid-secret-v1");
+
+        // Corrupt both tokens.enc and tokens.enc.bak -> must recover from tokens.pre-update.enc
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupt").unwrap();
+        let recovered_from_pre = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(recovered_from_pre.tokens.sessions.len(), 1);
+        assert_eq!(recovered_from_pre.tokens.sessions[0].secret_value, "lsid-secret-v1");
+
+        // Lightweight downloads_history.json round-trip
+        let mut dm = singularity_core::DownloadManager::default();
+        dm.enqueue_download(
+            "https://example.org/file.pdf",
+            "file.pdf",
+            None,
+            Some("application/pdf"),
+            Some(2048),
+            true,
+            None,
+            now,
+        );
+        store.save_downloads_history(dm.records()).unwrap();
+        let loaded_dl = store.load_downloads_history();
+        assert_eq!(loaded_dl.len(), 1);
+        assert_eq!(loaded_dl[0].filename, "file.pdf");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_s1_pre_update_backup_purged_on_delete_clear_startup_and_transient_upsert_filtered() {
+        let test_dir = unique_test_dir("singularity_s1_pre_update_and_upsert");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+
+        // 1. upsert_token must reject transient Google login cookies when kind == "cookie_session"
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.accounts.google.com::__Host-GAPS".into(),
+                provider: "Google".into(),
+                domain: ".accounts.google.com".into(),
+                path: "/".into(),
+                token_name: "__Host-GAPS".into(),
+                secret_value: "transient-challenge-cookie".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 3600),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        assert!(
+            store.tokens.sessions.is_empty(),
+            "upsert_token must filter transient .accounts.google.com login cookies"
+        );
+
+        // 2. remove_tokens_by_provider_or_id must purge tokens.pre-update.enc so deleted tokens cannot resurrect
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.google.com::__Secure-1PSID".into(),
+                provider: "Google".into(),
+                domain: ".google.com".into(),
+                path: "/".into(),
+                token_name: "__Secure-1PSID".into(),
+                secret_value: "secret-a".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+        assert_eq!(store.remove_tokens_by_provider_or_id("Google").unwrap(), 1);
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "remove_tokens_by_provider_or_id must delete tokens.pre-update.enc"
+        );
+
+        // 3. clear_all_tokens must also purge tokens.pre-update.enc
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "GitHub::.github.com::user_session".into(),
+                provider: "GitHub".into(),
+                domain: ".github.com".into(),
+                path: "/".into(),
+                token_name: "user_session".into(),
+                secret_value: "secret-b".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now + 1,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+        store.clear_all_tokens().unwrap();
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "clear_all_tokens must delete tokens.pre-update.enc"
+        );
+
+        // 4. purge_stale_pre_update_tokens_backup_at removes pre-update when tokens.enc is valid,
+        //    but preserves it if both tokens.enc and tokens.enc.bak are corrupted.
+        store.save_pre_update_tokens_backup().unwrap();
+        purge_stale_pre_update_tokens_backup_at(&test_dir);
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "startup maintenance must purge stale tokens.pre-update.enc when tokens.enc is healthy"
+        );
+
+        store.save_pre_update_tokens_backup().unwrap();
+        std::fs::write(store.tokens_file_path(), b"{corrupt").unwrap();
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupt").unwrap();
+        purge_stale_pre_update_tokens_backup_at(&test_dir);
+        assert!(
+            store.tokens_pre_update_backup_file_path().is_file(),
+            "startup maintenance must preserve tokens.pre-update.enc if primary & backup are corrupted"
+        );
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

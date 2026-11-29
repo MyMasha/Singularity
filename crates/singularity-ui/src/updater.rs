@@ -995,6 +995,41 @@ pub fn get_update_progress() -> UpdateProgressSnapshot {
         .clone()
 }
 
+type PreUpdateFlushHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+static PRE_UPDATE_FLUSH_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<PreUpdateFlushHook>>> =
+    std::sync::OnceLock::new();
+
+fn pre_update_flush_hook_lock() -> &'static std::sync::Mutex<Option<PreUpdateFlushHook>> {
+    PRE_UPDATE_FLUSH_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Registers (or replaces) a global pre-update flush callback invoked right before launching the
+/// verified installer / exiting for an update, allowing the UI/CEF runtime to snapshot
+/// `tokens.pre-update.enc`, flush Chromium's SQLite cookie store, and close CEF cleanly.
+pub fn register_pre_update_flush_hook(cb: Box<dyn Fn() + Send + Sync>) {
+    let mut guard = pre_update_flush_hook_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(std::sync::Arc::from(cb));
+}
+
+/// Invokes the registered pre-update flush callback (if any) outside the lock.
+/// Panics inside the callback are caught so a hook failure never aborts a verified update.
+pub fn run_pre_update_flush_hook() {
+    let hook = {
+        let guard = pre_update_flush_hook_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    if let Some(cb) = hook {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            cb();
+        }));
+    }
+}
+
 /// Returns the user-private updates staging directory (`<roaming>/.singularity/updates`),
 /// creating it with `0o700` permissions on Unix, rejecting symlinks, and pruning stale installers.
 pub fn prepare_private_updates_dir() -> Result<PathBuf, String> {
@@ -1110,6 +1145,7 @@ pub fn perform_startup_maintenance() {
     if updates_dir.is_dir() {
         cleanup_stale_update_artifacts(&updates_dir);
     }
+    crate::roaming_store::purge_stale_pre_update_tokens_backup();
     #[cfg(target_os = "windows")]
     {
         let tmp_setup = std::env::temp_dir().join("Singularity-setup-update.exe");
@@ -1873,6 +1909,11 @@ fn download_and_run_verified_setup_installer(
         &crate::roaming_store::resolve_roaming_singularity_dir(),
     );
 
+    // Snapshot `tokens.pre-update.enc`, flush CEF's SQLite cookie store, and close CEF cleanly
+    // BEFORE the final SHA-256 verification and installer launch so zero TOCTOU sleep window
+    // exists between digest verification and `Command::new(&setup_tmp)`.
+    run_pre_update_flush_hook();
+
     // Final immediate SHA-256 re-verification right before spawn inside our user-private
     // `updates/` directory (zero sleep window!).
     if let Err(err) =
@@ -2207,6 +2248,7 @@ pub fn execute_self_update() -> Result<String, String> {
         crate::crash_guard::mark_planned_restart(
             &crate::roaming_store::resolve_roaming_singularity_dir(),
         );
+        run_pre_update_flush_hook();
         let _ = Command::new(&current_exe).stdin(Stdio::null()).spawn();
         std::process::exit(0);
     }
@@ -2848,5 +2890,17 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Singularity-se
             "https://release-assets.githubusercontent.com/asset.bin"
         );
         assert!(parse_curl_status_and_redirect(b"no-trailer").is_err());
+    }
+
+    #[test]
+    fn test_register_and_run_pre_update_flush_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_clone = std::sync::Arc::clone(&hits);
+        register_pre_update_flush_hook(Box::new(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        run_pre_update_flush_hook();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

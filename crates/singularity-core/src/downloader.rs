@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Lifecycle state of a download item in [`DownloadManager`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +162,10 @@ impl DownloadSegmentPlan {
     }
 }
 
+fn default_download_percent() -> i32 {
+    -1
+}
+
 /// Complete record of a managed download item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadRecord {
@@ -181,6 +185,14 @@ pub struct DownloadRecord {
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
     pub retry_count: u32,
+    #[serde(default)]
+    pub cef_download_id: Option<u32>,
+    #[serde(default)]
+    pub speed_bps: u64,
+    #[serde(default = "default_download_percent")]
+    pub percent: i32,
+    #[serde(default)]
+    pub auto_open: bool,
 }
 
 /// Result returned by [`write_mark_of_the_web`].
@@ -203,11 +215,259 @@ const COMPOUND_EXTENSIONS: &[&str] = &[
     ".d.ts",
 ];
 
-const DANGEROUS_EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "msi", "msp", "bat", "cmd", "scr", "pif", "com", "vbs", "vbe", "js", "jse", "wsf",
-    "wsh", "ps1", "psm1", "hta", "lnk", "reg", "dll", "cpl", "jar", "appimage", "sh", "bash",
-    "deb", "rpm", "dmg", "pkg", "apk", "iso", "img",
+/// Comprehensive deny-list of executable, script host, installer, disk image, and Windows
+/// shell / NTLM-leak extensions blocked from direct shell open and auto-open.
+pub const DANGEROUS_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe",
+    "msi",
+    "msp",
+    "bat",
+    "cmd",
+    "scr",
+    "pif",
+    "com",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "hta",
+    "lnk",
+    "reg",
+    "dll",
+    "cpl",
+    "jar",
+    "appimage",
+    "sh",
+    "bash",
+    "deb",
+    "rpm",
+    "dmg",
+    "pkg",
+    "apk",
+    "iso",
+    "img",
+    // Additional Windows executable / script / NTLM-leak shell vectors:
+    "url",
+    "scf",
+    "chm",
+    "msc",
+    "inf",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appinstaller",
+    "vhd",
+    "vhdx",
+    "cab",
+    "library-ms",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "jnlp",
+    "sct",
+    "wsc",
+    "ws",
+    "vb",
+    "py",
+    "pyw",
+    "diagcab",
+    "website",
+    "ps2",
+    "psd1",
+    "ps1xml",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msh1xml",
+    "msh2xml",
+    "gadget",
+    "application",
+    "ade",
+    "adp",
+    "bas",
+    "crt",
+    "der",
+    "hlp",
+    "ins",
+    "isp",
+    "its",
+    "mad",
+    "maf",
+    "mag",
+    "mam",
+    "maq",
+    "mar",
+    "mas",
+    "mat",
+    "mau",
+    "mav",
+    "maw",
+    "mda",
+    "mdb",
+    "mde",
+    "mdt",
+    "mdw",
+    "mdz",
+    "ops",
+    "pcd",
+    "plg",
+    "prf",
+    "prg",
+    "pst",
+    "shb",
+    "shs",
+    "vsmacros",
+    "vsw",
+    "xnk",
+    "contact",
+    "group",
 ];
+
+/// Strict allowlist of passive document, image, audio, and video extensions permitted for
+/// automatic post-download opening (`auto_open` / `auto_open_safe_extensions`).
+pub const SAFE_AUTO_OPEN_EXTENSIONS: &[&str] = &[
+    "pdf", "txt", "md", "csv", "json", "rtf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif",
+    "ico", "mp4", "webm", "mkv", "mov", "avi", "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus",
+];
+
+/// Extracts a normalized lowercase file extension from a filename or path (handling trailing
+/// dots/spaces and hyphenated Windows shell extensions like `library-ms` / `searchConnector-ms`).
+pub fn extract_clean_file_extension(path_or_name: &str) -> Option<String> {
+    let base = path_or_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    if base.is_empty() {
+        return None;
+    }
+    let (stem, ext_raw) = base.rsplit_once('.')?;
+    if stem.trim().is_empty() {
+        return None;
+    }
+    let ext = ext_raw.trim().to_ascii_lowercase();
+    if ext.is_empty()
+        || ext.len() > 24
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(ext)
+}
+
+/// Returns `true` if `ext` (with or without leading `.`) is on the dangerous executable / NTLM-leak deny-list.
+pub fn is_dangerous_download_extension(ext: &str) -> bool {
+    let clean = ext
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    if clean.is_empty() {
+        return true;
+    }
+    DANGEROUS_EXECUTABLE_EXTENSIONS
+        .iter()
+        .any(|&d| clean.eq_ignore_ascii_case(d))
+}
+
+/// Returns `true` ONLY if `ext` is on the strict passive-media/document allowlist for `auto_open`.
+pub fn is_safe_auto_open_extension(ext: &str) -> bool {
+    let clean = ext
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    if clean.is_empty() || clean.len() > 24 || is_dangerous_download_extension(clean) {
+        return false;
+    }
+    SAFE_AUTO_OPEN_EXTENSIONS
+        .iter()
+        .any(|&allowed| clean.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` ONLY if `path_or_name` has no bidi spoofing, passes filename danger checks,
+/// and has an extension strictly inside [`SAFE_AUTO_OPEN_EXTENSIONS`].
+pub fn is_safe_auto_open_filename(path_or_name: &str) -> bool {
+    let base = path_or_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || !classify_filename_danger(base).is_safe() {
+        return false;
+    }
+    extract_clean_file_extension(base).is_some_and(|ext| is_safe_auto_open_extension(&ext))
+}
+
+/// Returns `true` if directly opening `path_or_name` via OS shell (`ShellExecuteW("open", ...)`)
+/// must be blocked (bidi spoofing, missing/invalid extension, or dangerous executable/NTLM extension).
+pub fn is_blocked_open_download_path(path_or_name: &str) -> bool {
+    let base = path_or_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || !classify_filename_danger(base).is_safe() {
+        return true;
+    }
+    match extract_clean_file_extension(base) {
+        Some(ext) => is_dangerous_download_extension(&ext),
+        None => true,
+    }
+}
+
+/// Validates that a tracked download destination path is a safe absolute local drive path with
+/// no UNC/device prefixes, no `..` traversal, no alternate data streams (`:`), and no control bytes.
+pub fn is_safe_download_destination_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x1f || b == 0x7f || b == b'"')
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return false;
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let is_unix_rooted = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    if !path.is_absolute() && !is_unix_rooted {
+        return false;
+    }
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return false,
+            Component::Prefix(pref) => {
+                if !matches!(pref.kind(), Prefix::Disk(_)) {
+                    return false;
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 const BENIGN_DECOY_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "jpg", "jpeg",
@@ -606,6 +866,91 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Classifies filename-only security hazards (Unicode bidi spoofing, double-extension
+/// masquerading, and dangerous executable/script/NTLM-leak extensions) independent of URL.
+pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
+    // 1. Unicode RLO (U+202E) / bidi override spoofing check
+    for ch in filename.chars() {
+        if is_bidi_spoofing_char(ch) {
+            return DownloadDangerLevel::DangerousUnicodeSpoofing {
+                codepoint: format!("U+{:04X}", ch as u32),
+            };
+        }
+    }
+
+    // 2. Double-extension masquerading check (e.g. `report.pdf.exe`, `photo.jpg.vbs`, `evil.exe .`)
+    let trimmed_name = filename
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .trim_start();
+    let mut rev_parts = trimmed_name
+        .rsplit('.')
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let last_ext = rev_parts.next();
+    let second_last = rev_parts.next();
+    let has_third = rev_parts.next().is_some();
+
+    if let (Some(final_ext), Some(prev_ext)) = (last_ext, second_last) {
+        let is_dangerous_exec = DANGEROUS_EXECUTABLE_EXTENSIONS
+            .iter()
+            .any(|&d| final_ext.eq_ignore_ascii_case(d));
+        if has_third
+            && is_dangerous_exec
+            && BENIGN_DECOY_EXTENSIONS
+                .iter()
+                .any(|&b| prev_ext.eq_ignore_ascii_case(b))
+        {
+            return DownloadDangerLevel::DangerousDoubleExtension {
+                filename: filename.to_string(),
+            };
+        }
+        // 3. Potentially dangerous executable / NTLM-leak extension check
+        if is_dangerous_exec {
+            return DownloadDangerLevel::PotentiallyDangerousExecutable {
+                extension: final_ext.to_ascii_lowercase(),
+            };
+        }
+    }
+
+    DownloadDangerLevel::Safe
+}
+
+/// Evaluates download danger across URL (when present), `filename`, AND the actual on-disk
+/// `destination_path` basename so empty-URL updates or filename/path mismatches cannot bypass checks.
+pub fn classify_download_danger_for_paths(
+    filename: &str,
+    destination_path: &str,
+    download_url: &str,
+    referring_page_url: Option<&str>,
+    threat_guard: Option<&ThreatGuard>,
+) -> DownloadDangerLevel {
+    if !download_url.trim().is_empty() {
+        let url_verdict =
+            classify_download_danger(filename, download_url, referring_page_url, threat_guard);
+        if !url_verdict.is_safe() {
+            return url_verdict;
+        }
+    }
+    let name_verdict = classify_filename_danger(filename);
+    if !name_verdict.is_safe() {
+        return name_verdict;
+    }
+    if !destination_path.trim().is_empty() {
+        let dest_base = destination_path
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        if !dest_base.is_empty() {
+            let dest_verdict = classify_filename_danger(dest_base);
+            if !dest_verdict.is_safe() {
+                return dest_verdict;
+            }
+        }
+    }
+    DownloadDangerLevel::Safe
+}
+
 /// Comprehensive download security analyzer detecting:
 /// - Arbitrary-scheme / SSRF download URLs (`file://`, loopback, private/metadata IPs)
 /// - Local [`ThreatGuard`] phishing/malware matches
@@ -654,7 +999,7 @@ pub fn classify_download_danger(
         }
     }
 
-    // 2. Unicode RLO (U+202E) / bidi override spoofing check
+    // 2. Unicode RLO (U+202E) / bidi override spoofing check (before mixed-content so spoofing keeps priority)
     for ch in filename.chars() {
         if is_bidi_spoofing_char(ch) {
             return DownloadDangerLevel::DangerousUnicodeSpoofing {
@@ -675,41 +1020,8 @@ pub fn classify_download_danger(
         }
     }
 
-    // 4. Double-extension masquerading check (e.g. `report.pdf.exe`, `photo.jpg.vbs`, `evil.exe .`)
-    let trimmed_name = filename
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
-        .trim_start();
-    let mut rev_parts = trimmed_name
-        .rsplit('.')
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    let last_ext = rev_parts.next();
-    let second_last = rev_parts.next();
-    let has_third = rev_parts.next().is_some();
-
-    if let (Some(final_ext), Some(prev_ext)) = (last_ext, second_last) {
-        let is_dangerous_exec = DANGEROUS_EXECUTABLE_EXTENSIONS
-            .iter()
-            .any(|&d| final_ext.eq_ignore_ascii_case(d));
-        if has_third
-            && is_dangerous_exec
-            && BENIGN_DECOY_EXTENSIONS
-                .iter()
-                .any(|&b| prev_ext.eq_ignore_ascii_case(b))
-        {
-            return DownloadDangerLevel::DangerousDoubleExtension {
-                filename: filename.to_string(),
-            };
-        }
-        // 5. Potentially dangerous executable extension check
-        if is_dangerous_exec {
-            return DownloadDangerLevel::PotentiallyDangerousExecutable {
-                extension: final_ext.to_ascii_lowercase(),
-            };
-        }
-    }
-
-    DownloadDangerLevel::Safe
+    // 4 & 5. Double-extension masquerading + dangerous executable/NTLM extension check
+    classify_filename_danger(filename)
 }
 
 /// Plans contiguous, non-overlapping HTTP `Range` segments covering `0..total_bytes`
@@ -1183,6 +1495,10 @@ impl DownloadManager {
             created_at_unix: now_unix,
             updated_at_unix: now_unix,
             retry_count: 0,
+            cef_download_id: None,
+            speed_bps: 0,
+            percent: -1,
+            auto_open: false,
         });
         id
     }
@@ -1204,6 +1520,7 @@ impl DownloadManager {
             return false;
         }
         rec.state = DownloadState::Paused;
+        rec.speed_bps = 0;
         rec.updated_at_unix = now_unix;
         self.promote_queued_downloads(now_unix);
         true
@@ -1234,6 +1551,7 @@ impl DownloadManager {
             return false;
         }
         rec.state = DownloadState::Canceled;
+        rec.speed_bps = 0;
         rec.updated_at_unix = now_unix;
         self.promote_queued_downloads(now_unix);
         true
@@ -1274,6 +1592,11 @@ impl DownloadManager {
         if let Some(total) = total_bytes {
             rec.total_bytes = Some(total);
         }
+        if let Some(total) = rec.total_bytes {
+            if total > 0 {
+                rec.percent = (received_bytes.saturating_mul(100) / total).min(100) as i32;
+            }
+        }
         rec.updated_at_unix = now_unix;
         true
     }
@@ -1286,6 +1609,8 @@ impl DownloadManager {
         if let Some(total) = rec.total_bytes {
             rec.received_bytes = total;
         }
+        rec.speed_bps = 0;
+        rec.percent = 100;
         rec.updated_at_unix = now_unix;
         self.promote_queued_downloads(now_unix);
         true
@@ -1298,9 +1623,298 @@ impl DownloadManager {
         rec.state = DownloadState::Failed {
             reason: reason.into(),
         };
+        rec.speed_bps = 0;
         rec.updated_at_unix = now_unix;
         self.promote_queued_downloads(now_unix);
         true
+    }
+
+    /// Creates or updates the record tracked for a native CEF download (`cef_download_id == Some(cef_id)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_cef_download(
+        &mut self,
+        cef_id: u32,
+        url: &str,
+        filename: &str,
+        destination_path: &str,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+        percent: i32,
+        is_paused: bool,
+        is_complete: bool,
+        is_canceled: bool,
+        now_unix: u64,
+    ) -> u64 {
+        let next_state = if is_complete {
+            DownloadState::Completed
+        } else if is_canceled {
+            DownloadState::Canceled
+        } else if is_paused {
+            DownloadState::Paused
+        } else {
+            DownloadState::InProgress
+        };
+        let effective_speed = if matches!(
+            next_state,
+            DownloadState::Completed | DownloadState::Canceled | DownloadState::Paused
+        ) {
+            0
+        } else {
+            speed_bps
+        };
+        let effective_percent = if is_complete {
+            100
+        } else if percent < 0 {
+            -1
+        } else {
+            percent.min(100)
+        };
+
+        let existing_pos = self.records.iter().rposition(|r| {
+            r.cef_download_id == Some(cef_id)
+                && (url.trim().is_empty()
+                    || r.url.is_empty()
+                    || r.url == url
+                    || matches!(r.state, DownloadState::InProgress | DownloadState::Queued))
+        });
+
+        let safe_dest_path = if !destination_path.trim().is_empty()
+            && is_safe_download_destination_path(destination_path)
+        {
+            Some(destination_path.trim().to_string())
+        } else {
+            None
+        };
+
+        if let Some(pos) = existing_pos {
+            let rec = &mut self.records[pos];
+            if !url.trim().is_empty() {
+                rec.url = url.to_string();
+            }
+            if !filename.trim().is_empty() {
+                rec.filename = filename.to_string();
+                rec.category = classify_category(&rec.filename, rec.mime_type.as_deref());
+            } else if rec.filename.is_empty() && !destination_path.trim().is_empty() {
+                if let Some(base) = Path::new(destination_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
+                    if !base.is_empty() {
+                        rec.filename = base.to_string();
+                        rec.category = classify_category(&rec.filename, rec.mime_type.as_deref());
+                    }
+                }
+            }
+            if let Some(clean_dest) = safe_dest_path {
+                rec.destination_path = clean_dest;
+            }
+            let recomputed_danger = classify_download_danger_for_paths(
+                &rec.filename,
+                &rec.destination_path,
+                &rec.url,
+                rec.referring_page_url.as_deref(),
+                None,
+            );
+            if !recomputed_danger.is_safe() || rec.danger_level.is_safe() {
+                rec.danger_level = recomputed_danger;
+            }
+            if rec.auto_open
+                && (!rec.danger_level.is_safe()
+                    || !is_safe_auto_open_filename(&rec.filename)
+                    || (!rec.destination_path.trim().is_empty()
+                        && !is_safe_auto_open_filename(&rec.destination_path)))
+            {
+                rec.auto_open = false;
+            }
+            rec.received_bytes = received_bytes;
+            if let Some(total) = total_bytes {
+                rec.total_bytes = Some(total);
+            } else if is_complete && rec.total_bytes.is_none() && received_bytes > 0 {
+                rec.total_bytes = Some(received_bytes);
+            }
+            rec.speed_bps = effective_speed;
+            rec.percent = effective_percent;
+            rec.state = next_state;
+            rec.updated_at_unix = now_unix;
+            return rec.id;
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+
+        let resolved_filename = if !filename.trim().is_empty() {
+            filename.to_string()
+        } else {
+            Path::new(destination_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("download")
+                .to_string()
+        };
+        let resolved_dest_path = safe_dest_path.unwrap_or_default();
+        let category = classify_category(&resolved_filename, None);
+        let danger_level = classify_download_danger_for_paths(
+            &resolved_filename,
+            if resolved_dest_path.is_empty() {
+                destination_path
+            } else {
+                &resolved_dest_path
+            },
+            url,
+            None,
+            None,
+        );
+        let resolved_total = total_bytes.or_else(|| {
+            if is_complete && received_bytes > 0 {
+                Some(received_bytes)
+            } else {
+                None
+            }
+        });
+
+        self.records.push(DownloadRecord {
+            id,
+            url: url.to_string(),
+            referring_page_url: None,
+            filename: resolved_filename,
+            destination_path: resolved_dest_path,
+            mime_type: None,
+            category,
+            danger_level,
+            state: next_state,
+            total_bytes: resolved_total,
+            received_bytes,
+            expected_sha256: None,
+            segments: Vec::new(),
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+            retry_count: 0,
+            cef_download_id: Some(cef_id),
+            speed_bps: effective_speed,
+            percent: effective_percent,
+            auto_open: false,
+        });
+        id
+    }
+
+    pub fn find_by_cef_id(&self, cef_id: u32) -> Option<&DownloadRecord> {
+        self.records
+            .iter()
+            .rfind(|r| r.cef_download_id == Some(cef_id))
+    }
+
+    /// Removes a download entry from the tracked list without touching the file on disk.
+    pub fn remove_record(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.records.iter().position(|r| r.id == id) {
+            let was_active = self.records[pos].state == DownloadState::InProgress;
+            self.records.remove(pos);
+            if was_active {
+                self.promote_queued_downloads(0);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes all finished/terminal entries (`Completed`, `Canceled`, `Failed`) and returns the count removed.
+    pub fn clear_completed(&mut self) -> usize {
+        let before = self.records.len();
+        self.records.retain(|r| {
+            !matches!(
+                r.state,
+                DownloadState::Completed | DownloadState::Canceled | DownloadState::Failed { .. }
+            )
+        });
+        before - self.records.len()
+    }
+
+    pub fn set_auto_open(&mut self, id: u64, auto_open: bool) -> bool {
+        if let Some(rec) = self.records.iter_mut().find(|r| r.id == id) {
+            if auto_open {
+                let recomputed = classify_download_danger_for_paths(
+                    &rec.filename,
+                    &rec.destination_path,
+                    &rec.url,
+                    rec.referring_page_url.as_deref(),
+                    None,
+                );
+                if !recomputed.is_safe() {
+                    rec.danger_level = recomputed;
+                }
+                let dest_ok = rec.destination_path.trim().is_empty()
+                    || (is_safe_download_destination_path(&rec.destination_path)
+                        && is_safe_auto_open_filename(&rec.destination_path));
+                if !rec.danger_level.is_safe()
+                    || !is_safe_auto_open_filename(&rec.filename)
+                    || !dest_ok
+                {
+                    rec.auto_open = false;
+                    return false;
+                }
+            }
+            rec.auto_open = auto_open;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn export_records(&self) -> Vec<DownloadRecord> {
+        self.records.clone()
+    }
+
+    /// Restores persisted download records, sanitizes unsafe destination paths (UNC/traversal/ADS),
+    /// recalculates danger levels, strips `auto_open` from any dangerous/non-allowlisted record,
+    /// advances `next_id`, and transitions any previously `InProgress` download to `Paused`.
+    pub fn import_records(&mut self, mut records: Vec<DownloadRecord>) {
+        let mut max_id = 0u64;
+        for rec in &mut records {
+            if rec.id > max_id {
+                max_id = rec.id;
+            }
+            if matches!(rec.state, DownloadState::InProgress) {
+                rec.state = DownloadState::Paused;
+                rec.speed_bps = 0;
+            }
+            if !rec.destination_path.trim().is_empty()
+                && !is_safe_download_destination_path(&rec.destination_path)
+            {
+                rec.destination_path.clear();
+            }
+            let recomputed = classify_download_danger_for_paths(
+                &rec.filename,
+                &rec.destination_path,
+                &rec.url,
+                rec.referring_page_url.as_deref(),
+                None,
+            );
+            if !recomputed.is_safe() {
+                rec.danger_level = recomputed;
+            }
+            if rec.auto_open
+                && (!rec.danger_level.is_safe()
+                    || !is_safe_auto_open_filename(&rec.filename)
+                    || (!rec.destination_path.trim().is_empty()
+                        && !is_safe_auto_open_filename(&rec.destination_path)))
+            {
+                rec.auto_open = false;
+            }
+        }
+        self.records = records;
+        self.next_id = self.next_id.max(max_id.saturating_add(1));
+    }
+
+    /// Returns all verified safe non-empty destination paths currently tracked by this manager
+    /// for safe reveal/open authorization checks.
+    pub fn tracked_destination_paths(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|r| is_safe_download_destination_path(&r.destination_path))
+            .map(|r| r.destination_path.clone())
+            .collect()
     }
 
     fn promote_queued_downloads(&mut self, now_unix: u64) {
@@ -1657,5 +2271,361 @@ mod tests {
 
         // MOTW refuses non-regular files (directories)
         assert!(write_mark_of_the_web(&std::env::temp_dir(), "https://example.org/a", None).is_err());
+    }
+
+    #[test]
+    fn test_cef_upsert_find_auto_open_tracked_paths_and_legacy_serde() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl", 4);
+
+        // Initial CEF download creation
+        let id = mgr.upsert_cef_download(
+            42,
+            "https://cdn.example.org/report.pdf",
+            "report.pdf",
+            "/tmp/singularity-dl/report.pdf",
+            256_000,
+            Some(1_024_000),
+            128_000,
+            25,
+            false,
+            false,
+            false,
+            1_700_000_100,
+        );
+        let rec = mgr.find_by_cef_id(42).expect("CEF record exists");
+        assert_eq!(rec.id, id);
+        assert_eq!(rec.cef_download_id, Some(42));
+        assert_eq!(rec.state, DownloadState::InProgress);
+        assert_eq!(rec.received_bytes, 256_000);
+        assert_eq!(rec.total_bytes, Some(1_024_000));
+        assert_eq!(rec.speed_bps, 128_000);
+        assert_eq!(rec.percent, 25);
+        assert!(!rec.auto_open);
+
+        // Toggle auto_open (permitted strictly for safe allowlisted passive types like PDF)
+        assert!(mgr.set_auto_open(id, true));
+        assert!(!mgr.set_auto_open(999_999, true));
+        assert!(mgr.get(id).unwrap().auto_open);
+
+        // Pause update keeps same internal id and zeroes speed
+        let same_id = mgr.upsert_cef_download(
+            42,
+            "https://cdn.example.org/report.pdf",
+            "report.pdf",
+            "/tmp/singularity-dl/report.pdf",
+            512_000,
+            Some(1_024_000),
+            64_000,
+            50,
+            true,
+            false,
+            false,
+            1_700_000_105,
+        );
+        assert_eq!(same_id, id);
+        let paused = mgr.find_by_cef_id(42).unwrap();
+        assert_eq!(paused.state, DownloadState::Paused);
+        assert_eq!(paused.speed_bps, 0);
+        assert_eq!(paused.percent, 50);
+
+        // Complete update sets percent = 100 and state = Completed
+        let same_id_done = mgr.upsert_cef_download(
+            42,
+            "https://cdn.example.org/report.pdf",
+            "report-final.pdf",
+            "/tmp/singularity-dl/report-final.pdf",
+            1_024_000,
+            Some(1_024_000),
+            0,
+            -1,
+            false,
+            true,
+            false,
+            1_700_000_110,
+        );
+        assert_eq!(same_id_done, id);
+        let done = mgr.get(id).unwrap();
+        assert_eq!(done.state, DownloadState::Completed);
+        assert_eq!(done.filename, "report-final.pdf");
+        assert_eq!(done.destination_path, "/tmp/singularity-dl/report-final.pdf");
+        assert_eq!(done.percent, 100);
+        assert_eq!(done.speed_bps, 0);
+
+        // Canceled CEF download
+        let canceled_id = mgr.upsert_cef_download(
+            77,
+            "https://cdn.example.org/video.mp4",
+            "video.mp4",
+            "/tmp/singularity-dl/video.mp4",
+            1024,
+            None,
+            0,
+            -1,
+            false,
+            false,
+            true,
+            1_700_000_115,
+        );
+        assert_eq!(mgr.get(canceled_id).unwrap().state, DownloadState::Canceled);
+        assert_eq!(mgr.get(canceled_id).unwrap().percent, -1);
+
+        let paths = mgr.tracked_destination_paths();
+        assert_eq!(
+            paths,
+            vec![
+                "/tmp/singularity-dl/report-final.pdf".to_string(),
+                "/tmp/singularity-dl/video.mp4".to_string(),
+            ]
+        );
+
+        // Legacy JSON missing new serde(default) fields must deserialize cleanly
+        let legacy_json = r#"{
+            "id": 9,
+            "url": "https://example.org/old.pdf",
+            "referring_page_url": null,
+            "filename": "old.pdf",
+            "destination_path": "/tmp/singularity-dl/old.pdf",
+            "mime_type": "application/pdf",
+            "category": "Documents",
+            "danger_level": "Safe",
+            "state": "Completed",
+            "total_bytes": 4096,
+            "received_bytes": 4096,
+            "expected_sha256": null,
+            "segments": [],
+            "created_at_unix": 1700000000,
+            "updated_at_unix": 1700000001,
+            "retry_count": 0
+        }"#;
+        let parsed: DownloadRecord =
+            serde_json::from_str(legacy_json).expect("legacy DownloadRecord deserialize");
+        assert_eq!(parsed.cef_download_id, None);
+        assert_eq!(parsed.speed_bps, 0);
+        assert_eq!(parsed.percent, -1);
+        assert!(!parsed.auto_open);
+    }
+
+    #[test]
+    fn test_remove_record_clear_completed_and_export_import() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl", 2);
+
+        let d_active = mgr.upsert_cef_download(
+            1,
+            "https://example.org/active.zip",
+            "active.zip",
+            "/tmp/singularity-dl/active.zip",
+            500,
+            Some(1000),
+            250,
+            50,
+            false,
+            false,
+            false,
+            1_700_000_001,
+        );
+        let d_paused = mgr.upsert_cef_download(
+            2,
+            "https://example.org/paused.zip",
+            "paused.zip",
+            "/tmp/singularity-dl/paused.zip",
+            100,
+            Some(1000),
+            0,
+            10,
+            true,
+            false,
+            false,
+            1_700_000_002,
+        );
+        let d_done = mgr.upsert_cef_download(
+            3,
+            "https://example.org/done.pdf",
+            "done.pdf",
+            "/tmp/singularity-dl/done.pdf",
+            2000,
+            Some(2000),
+            0,
+            100,
+            false,
+            true,
+            false,
+            1_700_000_003,
+        );
+        let d_canceled = mgr.upsert_cef_download(
+            4,
+            "https://example.org/canceled.iso",
+            "canceled.iso",
+            "/tmp/singularity-dl/canceled.iso",
+            10,
+            Some(5000),
+            0,
+            0,
+            false,
+            false,
+            true,
+            1_700_000_004,
+        );
+        let d_failed = mgr.enqueue_download(
+            "https://example.org/failed.tar.gz",
+            "failed.tar.gz",
+            None,
+            None,
+            Some(4096),
+            false,
+            None,
+            1_700_000_005,
+        );
+        assert!(mgr.mark_failed(d_failed, "network timeout", 1_700_000_006));
+
+        // Export before clearing and import into a fresh manager
+        let exported = mgr.export_records();
+        assert_eq!(exported.len(), 5);
+
+        let mut restored = DownloadManager::new("/tmp/singularity-dl", 2);
+        restored.import_records(exported);
+        assert_eq!(restored.records().len(), 5);
+        // Previously InProgress download must be marked Paused with 0 speed on restore
+        let restored_active = restored.get(d_active).unwrap();
+        assert_eq!(restored_active.state, DownloadState::Paused);
+        assert_eq!(restored_active.speed_bps, 0);
+        // next_id must advance past max imported id
+        let next_created = restored.enqueue_download(
+            "https://example.org/fresh.txt",
+            "fresh.txt",
+            None,
+            None,
+            Some(128),
+            false,
+            None,
+            1_700_000_020,
+        );
+        assert!(next_created > d_failed);
+
+        // remove_record removes single entry without touching others
+        assert!(mgr.remove_record(d_paused));
+        assert!(!mgr.remove_record(d_paused));
+        assert!(mgr.get(d_paused).is_none());
+        assert_eq!(mgr.records().len(), 4);
+
+        // clear_completed removes Completed, Canceled, and Failed (3 items), keeping active
+        let cleared = mgr.clear_completed();
+        assert_eq!(cleared, 3);
+        assert!(mgr.get(d_done).is_none());
+        assert!(mgr.get(d_canceled).is_none());
+        assert!(mgr.get(d_failed).is_none());
+        assert!(mgr.get(d_active).is_some());
+        assert_eq!(mgr.records().len(), 1);
+    }
+
+    #[test]
+    fn test_s4_download_auto_open_danger_recalc_and_import_sanitization() {
+        let mut mgr = DownloadManager::new(r"C:\Users\alice\Downloads", 2);
+        let now = 1_700_001_000;
+
+        // 1. Extended Windows executable / NTLM-leak extensions must be blocked from auto_open & open
+        for bad_name in [
+            "run.exe",
+            "leak.url",
+            "ntlm.scf",
+            "help.chm",
+            "pkg.msix",
+            "lib.library-ms",
+            "search.searchConnector-ms",
+            "cfg.settingcontent-ms",
+            "script.py",
+            "shortcut.lnk",
+            "page.html",
+            "vector.svg",
+        ] {
+            assert!(
+                !is_safe_auto_open_filename(bad_name),
+                "auto_open allowlist must reject '{}'",
+                bad_name
+            );
+        }
+        assert!(is_blocked_open_download_path(r"C:\Users\alice\Downloads\leak.url"));
+        assert!(is_blocked_open_download_path(r"C:\Users\alice\Downloads\evil.exe"));
+        assert!(is_blocked_open_download_path(r"C:\Users\alice\Downloads\s.searchConnector-ms"));
+        assert!(!is_blocked_open_download_path(r"C:\Users\alice\Downloads\report.pdf"));
+
+        // 2. upsert_cef_download with EMPTY url must still classify .exe / .url as dangerous
+        let empty_url_exe = mgr.upsert_cef_download(
+            101,
+            "",
+            "installer.exe",
+            r"C:\Users\alice\Downloads\installer.exe",
+            512,
+            Some(512),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now,
+        );
+        assert!(!mgr.get(empty_url_exe).unwrap().danger_level.is_safe());
+        assert!(!mgr.set_auto_open(empty_url_exe, true));
+
+        // 3. upsert_cef_download updating destination_path to .exe must recalculate danger & strip auto_open
+        let safe_id = mgr.upsert_cef_download(
+            102,
+            "https://example.org/manual.pdf",
+            "manual.pdf",
+            r"C:\Users\alice\Downloads\manual.pdf",
+            100,
+            Some(1000),
+            50,
+            10,
+            false,
+            false,
+            false,
+            now,
+        );
+        assert!(mgr.get(safe_id).unwrap().danger_level.is_safe());
+        assert!(mgr.set_auto_open(safe_id, true));
+        assert!(mgr.get(safe_id).unwrap().auto_open);
+        // Now destination_path changes to a dangerous .url NTLM vector
+        mgr.upsert_cef_download(
+            102,
+            "https://example.org/manual.pdf",
+            "manual.pdf",
+            r"C:\Users\alice\Downloads\manual.url",
+            1000,
+            Some(1000),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now + 1,
+        );
+        let updated = mgr.get(safe_id).unwrap();
+        assert!(!updated.danger_level.is_safe());
+        assert!(!updated.auto_open, "auto_open must be cleared when destination_path becomes dangerous");
+
+        // 4. import_records must strip auto_open from dangerous entries and clear UNC/traversal/ADS paths
+        let mut tampered = mgr.export_records();
+        tampered[0].auto_open = true;
+        tampered[0].destination_path = r"\\attacker\share\evil.exe".into();
+        let mut traversal_rec = tampered[0].clone();
+        traversal_rec.id = 999;
+        traversal_rec.filename = "report.pdf".into();
+        traversal_rec.destination_path = r"C:\Users\alice\Downloads\..\Windows\cmd.exe".into();
+        let mut ads_rec = tampered[0].clone();
+        ads_rec.id = 1000;
+        ads_rec.filename = "report.pdf".into();
+        ads_rec.destination_path = r"C:\Users\alice\Downloads\report.pdf:stream".into();
+        tampered.push(traversal_rec);
+        tampered.push(ads_rec);
+
+        let mut restored = DownloadManager::new(r"C:\Users\alice\Downloads", 2);
+        restored.import_records(tampered);
+        assert!(!restored.get(empty_url_exe).unwrap().auto_open);
+        assert!(restored.get(empty_url_exe).unwrap().destination_path.is_empty());
+        assert!(restored.get(999).unwrap().destination_path.is_empty());
+        assert!(restored.get(1000).unwrap().destination_path.is_empty());
+        for p in restored.tracked_destination_paths() {
+            assert!(is_safe_download_destination_path(&p));
+        }
     }
 }

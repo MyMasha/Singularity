@@ -40,7 +40,8 @@ use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
 use crate::shell::SingularityBrowserShell;
 use singularity_cast::CastPlaybackCommand;
 use singularity_core::{
-    classify_download_danger, verify_file_sha256, AdblockLevel, CookieBlockingLevel,
+    classify_download_danger, classify_download_danger_for_paths, is_blocked_open_download_path,
+    is_safe_auto_open_filename, verify_file_sha256, AdblockLevel, CookieBlockingLevel,
     DnsProviderPreset, DownloadRoutingRule, EnergySaverActivationPolicy,
     FingerprintProtectionLevel, PerformanceProfilePreset, ResourceLimiterConfig, SiteShieldsPolicy,
     SystemMemorySnapshot, TabLifecycleState, UBlockNetworkEngine,
@@ -64,10 +65,301 @@ use singularity_vault::{
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
+
+type CefDownloadControlHook = Arc<dyn Fn(u32, &str) + Send + Sync>;
+type DownloadFsHook = Arc<dyn Fn(&str, &[String], &[String]) -> Result<(), String> + Send + Sync>;
+
+static CEF_DOWNLOAD_CONTROL_HOOK: OnceLock<CefDownloadControlHook> = OnceLock::new();
+static DOWNLOAD_OPEN_HOOK: OnceLock<DownloadFsHook> = OnceLock::new();
+static DOWNLOAD_REVEAL_HOOK: OnceLock<DownloadFsHook> = OnceLock::new();
+
+/// Registers the live CEF download control callback (`(cef_download_id, action)` where `action`
+/// is `"pause" | "resume" | "cancel"`). Called by `windows_loop.rs` on Windows startup.
+pub fn register_cef_download_control_hook(cb: Arc<dyn Fn(u32, &str) + Send + Sync>) {
+    let _ = CEF_DOWNLOAD_CONTROL_HOOK.set(cb);
+}
+
+/// Registers the native OS open/reveal hooks (backed by `win32_native` on Windows).
+#[cfg(target_os = "windows")]
+pub(crate) fn register_download_fs_hooks(open_fn: DownloadFsHook, reveal_fn: DownloadFsHook) {
+    let _ = DOWNLOAD_OPEN_HOOK.set(open_fn);
+    let _ = DOWNLOAD_REVEAL_HOOK.set(reveal_fn);
+}
+
+const PENDING_PASSWORD_PROMPT_TTL_SECS: u64 = 300;
+#[cfg(any(target_os = "windows", test))]
+const MAX_PENDING_PASSWORD_PROMPTS: usize = 16;
+
+struct PendingPasswordPrompt {
+    domain: String,
+    origin: String,
+    username: String,
+    password: Zeroizing<String>,
+    created_unix: u64,
+}
+
+static PENDING_PASSWORD_PROMPTS: OnceLock<Mutex<HashMap<String, PendingPasswordPrompt>>> =
+    OnceLock::new();
+
+fn pending_password_prompts_store() -> &'static Mutex<HashMap<String, PendingPasswordPrompt>> {
+    PENDING_PASSWORD_PROMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_expired_pending_prompts(map: &mut HashMap<String, PendingPasswordPrompt>, now: u64) {
+    map.retain(|_, entry| now.saturating_sub(entry.created_unix) <= PENDING_PASSWORD_PROMPT_TTL_SECS);
+}
+
+/// Registers a captured password in a short-lived Rust-only `Zeroizing<String>` store and returns
+/// an opaque CSPRNG `prompt_id` so cleartext passwords never travel through UI IPC or floating
+/// popover state (`FloatingPopoverState.pending_open` / `window.__sgPendingPopover`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn register_pending_password_prompt(
+    domain: String,
+    origin: String,
+    username: String,
+    password: Zeroizing<String>,
+) -> String {
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
+    let prompt_id = hex::encode(rnd);
+    let now = unix_now();
+    let mut map = pending_password_prompts_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_expired_pending_prompts(&mut map, now);
+    while map.len() >= MAX_PENDING_PASSWORD_PROMPTS {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, v)| v.created_unix)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest_key {
+            map.remove(&k);
+        } else {
+            break;
+        }
+    }
+    map.insert(
+        prompt_id.clone(),
+        PendingPasswordPrompt {
+            domain,
+            origin,
+            username,
+            password,
+            created_unix: now,
+        },
+    );
+    prompt_id
+}
+
+fn peek_pending_password_prompt(prompt_id: &str) -> Option<(String, String, String, Zeroizing<String>)> {
+    let trimmed = prompt_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let now = unix_now();
+    let mut map = pending_password_prompts_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_expired_pending_prompts(&mut map, now);
+    map.get(trimmed).map(|e| {
+        (
+            e.domain.clone(),
+            e.origin.clone(),
+            e.username.clone(),
+            e.password.clone(),
+        )
+    })
+}
+
+fn take_pending_password_prompt(prompt_id: &str) -> Option<PendingPasswordPrompt> {
+    let trimmed = prompt_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let now = unix_now();
+    let mut map = pending_password_prompts_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_expired_pending_prompts(&mut map, now);
+    map.remove(trimmed)
+}
+
+fn verify_fallback_path_no_symlinks_or_reparse(
+    raw_path: &str,
+    expect_file: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if is_unc_or_device_path(trimmed) || has_parent_dir_component(trimmed) {
+        return Err("Invalid or disallowed download path.".to_string());
+    }
+    let target = Path::new(trimmed);
+    if !target.is_absolute() {
+        return Err("Download path must be absolute.".to_string());
+    }
+    for comp in target.components() {
+        match comp {
+            Component::ParentDir => return Err("Path traversal is not permitted.".to_string()),
+            Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Only local drive paths are permitted.".to_string());
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err("Alternate data streams are not permitted.".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let meta = std::fs::symlink_metadata(target)
+        .map_err(|_| "Downloaded file no longer exists on disk.".to_string())?;
+    let expected_kind_ok = if expect_file {
+        meta.file_type().is_file()
+    } else {
+        meta.file_type().is_dir()
+    };
+    if is_symlink_or_reparse_meta(&meta) || !expected_kind_ok {
+        return Err(if expect_file {
+            "Download target must be an existing regular file.".to_string()
+        } else {
+            "Allowed download root must be an existing directory.".to_string()
+        });
+    }
+    for anc in target.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        let ameta = std::fs::symlink_metadata(anc)
+            .map_err(|_| "Download parent directory not accessible.".to_string())?;
+        if is_symlink_or_reparse_meta(&ameta) {
+            return Err("Symbolic links or reparse points in download path are not permitted.".to_string());
+        }
+    }
+    let canon = std::fs::canonicalize(target)
+        .map_err(|_| "Unable to resolve canonical download path.".to_string())?;
+    if canon
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("\\\\?\\UNC\\")
+    {
+        return Err("UNC network paths are not permitted.".to_string());
+    }
+    Ok(canon)
+}
+
+fn validate_fallback_download_target(
+    raw_path: &str,
+    allowed_dirs: &[String],
+    tracked_paths: &[String],
+    require_tracked_only: bool,
+) -> Result<PathBuf, String> {
+    let canon_target = verify_fallback_path_no_symlinks_or_reparse(raw_path, true)?;
+    for tracked in tracked_paths {
+        if let Ok(ct) = verify_fallback_path_no_symlinks_or_reparse(tracked, true) {
+            if ct == canon_target {
+                return Ok(canon_target);
+            }
+        }
+    }
+    if require_tracked_only {
+        return Err("Only tracked downloaded files may be opened directly.".to_string());
+    }
+    for dir in allowed_dirs {
+        if let Ok(cd) = verify_fallback_path_no_symlinks_or_reparse(dir, false) {
+            if canon_target.starts_with(&cd) {
+                return Ok(canon_target);
+            }
+        }
+    }
+    Err("Target file is outside permitted download locations.".to_string())
+}
+
+fn invoke_open_download_file(
+    path: &str,
+    allowed_dirs: &[String],
+    tracked_paths: &[String],
+) -> Result<(), String> {
+    if is_blocked_open_download_path(path) {
+        return Err(
+            "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
+                .to_string(),
+        );
+    }
+    if let Some(hook) = DOWNLOAD_OPEN_HOOK.get() {
+        return hook(path, allowed_dirs, tracked_paths);
+    }
+    let canon = validate_fallback_download_target(path, allowed_dirs, tracked_paths, true)?;
+    if is_blocked_open_download_path(&canon.to_string_lossy()) {
+        return Err(
+            "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
+                .to_string(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canon)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canon)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = canon;
+        Err("Native download open hook not registered.".to_string())
+    }
+}
+
+fn invoke_reveal_download_file(
+    path: &str,
+    allowed_dirs: &[String],
+    tracked_paths: &[String],
+) -> Result<(), String> {
+    if let Some(hook) = DOWNLOAD_REVEAL_HOOK.get() {
+        return hook(path, allowed_dirs, tracked_paths);
+    }
+    let canon = validate_fallback_download_target(path, allowed_dirs, tracked_paths, false)?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&canon)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = canon.parent().unwrap_or(&canon);
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = canon;
+        Err("Native download reveal hook not registered.".to_string())
+    }
+}
+
+fn is_dangerous_auto_open_filename(filename: &str) -> bool {
+    !is_safe_auto_open_filename(filename)
+}
 
 fn is_unc_or_device_path(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -159,6 +451,99 @@ fn extract_display_host(raw_url: &str) -> String {
     };
     let lower = host.to_ascii_lowercase();
     lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains('*')
+    {
+        return None;
+    }
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        rest
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return None;
+    }
+    let host_part = if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    let mut host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    if let Some(stripped) = host.strip_prefix("www.") {
+        if stripped.contains('.') {
+            host = stripped.to_string();
+        }
+    }
+    if host == "localhost" {
+        return Some(host);
+    }
+    if !host.contains('.') {
+        return None;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(host)
+}
+
+/// Checks whether `domain` (normalized via [`normalize_vault_domain`]) is opted out via
+/// `password_never_save_domains` (matching exact normalized domain, `www.` variants,
+/// trailing-dot FQDNs, and subdomains of an opted-out domain).
+pub(crate) fn vault_domain_matches_never_save(domain: &str, never_list: &[String]) -> bool {
+    let Some(norm_dom) = normalize_vault_domain(domain) else {
+        return false;
+    };
+    never_list.iter().any(|entry| {
+        let Some(entry_norm) = normalize_vault_domain(entry) else {
+            return entry.trim().eq_ignore_ascii_case(&norm_dom);
+        };
+        norm_dom == entry_norm || norm_dom.ends_with(&format!(".{}", entry_norm))
+    })
+}
+
+fn generate_v3_cred_id() -> String {
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
+    format!("cred-{}", hex::encode(rnd))
 }
 
 #[derive(serde::Serialize)]
@@ -1412,6 +1797,88 @@ pub(crate) fn try_handle_v3_route_with_config(
             let _ = shell.save_history_store();
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
+        "/api/history/delete_range" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let Some(minutes) = body.get("minutes").and_then(|v| v.as_u64()) else {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or invalid 'minutes' field (expected positive integer such as 5 or 15).",
+                ));
+            };
+            if minutes == 0 || minutes > 525_600 {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid 'minutes' value (must be between 1 and 525600).",
+                ));
+            }
+            let now = unix_now();
+            let cutoff = now.saturating_sub(minutes.saturating_mul(60));
+            let removed = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = shell.history_store.delete_since(cutoff);
+                let _ = shell.save_history_store();
+                let prof_before = shell.roaming.profile.history.len();
+                shell
+                    .roaming
+                    .profile
+                    .history
+                    .retain(|h| h.visited_unix < cutoff);
+                if shell.roaming.profile.history.len() < prof_before {
+                    let _ = shell.roaming.save_profile();
+                }
+                removed
+            };
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "minutes": minutes,
+                "since_unix": cutoff,
+                "removed": removed
+            }))
+        }
+        "/api/history/delete_batch" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let Some(arr) = body.get("urls").and_then(|v| v.as_array()) else {
+                return Some(err_json("400 Bad Request", "Missing 'urls' array."));
+            };
+            let urls: Vec<String> = arr
+                .iter()
+                .take(5_000)
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty() && s.len() <= 4096)
+                .map(String::from)
+                .collect();
+            let requested = urls.len();
+            let removed = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = shell.history_store.delete_by_urls(&urls);
+                let _ = shell.save_history_store();
+                if !urls.is_empty() {
+                    let url_set: std::collections::HashSet<&str> =
+                        urls.iter().map(String::as_str).collect();
+                    let prof_before = shell.roaming.profile.history.len();
+                    shell
+                        .roaming
+                        .profile
+                        .history
+                        .retain(|h| !url_set.contains(h.url.as_str()));
+                    if shell.roaming.profile.history.len() < prof_before {
+                        let _ = shell.roaming.save_profile();
+                    }
+                }
+                removed
+            };
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "removed": removed,
+                "requested": requested
+            }))
+        }
         "/api/history/export" => {
             let fmt = params.get("format").map(String::as_str).unwrap_or("json");
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2082,6 +2549,322 @@ pub(crate) fn try_handle_v3_route_with_config(
         // ====================================================================
         // DOMAIN 5: VAULT V2, GENERATOR, HEALTH, PASSKEYS, TOTP, IMPORT/EXPORT, CXF, SEND
         // ====================================================================
+        "/api/vault/prompt_reveal" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let prompt_id = body
+                .get("prompt_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let Some((_, _, _, secret_pw)) = peek_pending_password_prompt(prompt_id) else {
+                return Some(err_json(
+                    "404 Not Found",
+                    "Pending password prompt expired or not found.",
+                ));
+            };
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "password": secret_pw.as_str()
+            }))
+        }
+        "/api/vault/save_prompt_decision" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let prompt_id = body
+                .get("prompt_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let pending_entry = if !prompt_id.is_empty() {
+                peek_pending_password_prompt(prompt_id)
+            } else {
+                None
+            };
+            let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let username = {
+                let supplied = body
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !supplied.is_empty() {
+                    supplied.to_string()
+                } else {
+                    pending_entry
+                        .as_ref()
+                        .map(|(_, _, u, _)| u.clone())
+                        .unwrap_or_default()
+                }
+            };
+            let password = {
+                let supplied = body
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !supplied.is_empty() {
+                    Zeroizing::new(supplied.to_string())
+                } else if let Some((_, _, _, ref stored_pw)) = pending_entry {
+                    stored_pw.clone()
+                } else {
+                    Zeroizing::new(String::new())
+                }
+            };
+            let decision = body
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+
+            let norm_domain = if !raw_domain.trim().is_empty() {
+                normalize_vault_domain(raw_domain)
+            } else if !raw_url.trim().is_empty() {
+                normalize_vault_domain(raw_url)
+            } else {
+                pending_entry
+                    .as_ref()
+                    .and_then(|(d, _, _, _)| normalize_vault_domain(d))
+            };
+            let Some(norm_domain) = norm_domain else {
+                if !prompt_id.is_empty() {
+                    let _ = take_pending_password_prompt(prompt_id);
+                }
+                return Some(err_json("400 Bad Request", "Missing or invalid domain."));
+            };
+
+            match decision.as_str() {
+                "never" => {
+                    if !prompt_id.is_empty() {
+                        let _ = take_pending_password_prompt(prompt_id);
+                    }
+                    let (private_browsing, never_domains) = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if shell.private_browsing_active {
+                            (true, Vec::new())
+                        } else {
+                            let already = vault_domain_matches_never_save(
+                                &norm_domain,
+                                &shell.roaming.profile.password_never_save_domains,
+                            );
+                            if !already
+                                && shell.roaming.profile.password_never_save_domains.len() < 512
+                            {
+                                shell
+                                    .roaming
+                                    .profile
+                                    .password_never_save_domains
+                                    .push(norm_domain.clone());
+                            }
+                            shell
+                                .roaming
+                                .profile
+                                .password_dismiss_counts
+                                .remove(&norm_domain);
+                            let _ = shell.roaming.save_profile();
+                            (
+                                false,
+                                shell.roaming.profile.password_never_save_domains.clone(),
+                            )
+                        }
+                    };
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "never": !private_browsing,
+                        "private_browsing": private_browsing,
+                        "domain": norm_domain,
+                        "password_never_save_domains": never_domains
+                    }))
+                }
+                "dismiss" => {
+                    if !prompt_id.is_empty() {
+                        let _ = take_pending_password_prompt(prompt_id);
+                    }
+                    let (private_browsing, dismiss_count, suggest_never) = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if shell.private_browsing_active {
+                            (true, 0u32, false)
+                        } else {
+                            let entry = shell
+                                .roaming
+                                .profile
+                                .password_dismiss_counts
+                                .entry(norm_domain.clone())
+                                .or_insert(0);
+                            *entry = entry.saturating_add(1);
+                            let count = *entry;
+                            let _ = shell.roaming.save_profile();
+                            (false, count, count >= 6)
+                        }
+                    };
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "private_browsing": private_browsing,
+                        "domain": norm_domain,
+                        "dismiss_count": dismiss_count,
+                        "suggest_never": suggest_never
+                    }))
+                }
+                "save" => {
+                    if password.is_empty() {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Password is required to save credentials.",
+                        ));
+                    }
+                    let origin_url = {
+                        let trimmed_url = raw_url.trim();
+                        if !trimmed_url.is_empty()
+                            && crate::server::parse_http_url_authority(trimmed_url).is_ok()
+                        {
+                            trimmed_url.to_string()
+                        } else {
+                            format!("https://{}", norm_domain)
+                        }
+                    };
+                    let now = unix_now();
+                    let _vault_op =
+                        cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                    let (cred_id, existing_entry, was_existing) = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        enforce_v3_vault_auto_lock(&mut shell, cfg);
+                        if shell.vault.is_locked() {
+                            return Some(ok_json(&serde_json::json!({
+                                "ok": false,
+                                "locked": true,
+                                "domain": norm_domain
+                            })));
+                        }
+                        let existing = shell.vault.credentials().ok().and_then(|creds| {
+                            creds
+                                .iter()
+                                .find(|c| {
+                                    extract_display_host(&c.origin_url)
+                                        .eq_ignore_ascii_case(&norm_domain)
+                                        && c.username.eq_ignore_ascii_case(&username)
+                                })
+                                .cloned()
+                        });
+                        let was_existing = existing.is_some();
+                        let cred_id = existing
+                            .as_ref()
+                            .map(|c| c.id.clone())
+                            .unwrap_or_else(generate_v3_cred_id);
+                        let entry = singularity_vault::VaultCredentialEntry {
+                            id: cred_id.clone(),
+                            origin_url,
+                            username: username.clone(),
+                            password_secret: (*password).clone(),
+                            totp_secret_base32: existing
+                                .as_ref()
+                                .and_then(|c| c.totp_secret_base32.clone()),
+                            totp_algorithm: existing
+                                .as_ref()
+                                .map(|c| c.totp_algorithm)
+                                .unwrap_or(singularity_vault::TotpAlgorithm::Sha1),
+                            totp_digits: existing.as_ref().map(|c| c.totp_digits).unwrap_or(6),
+                            totp_period_sec: existing
+                                .as_ref()
+                                .map(|c| c.totp_period_sec)
+                                .unwrap_or(30),
+                            notes: existing
+                                .as_ref()
+                                .map(|c| c.notes.clone())
+                                .unwrap_or_default(),
+                        };
+                        if let Err(e) = shell.vault.add_credential(entry) {
+                            return Some(err_json("400 Bad Request", e));
+                        }
+                        shell.touch_vault_activity();
+                        (cred_id, existing, was_existing)
+                    };
+                    if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev) = existing_entry {
+                            let _ = shell.vault.add_credential(prev);
+                        } else {
+                            let _ = shell.vault.remove_credential(&cred_id);
+                        }
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to persist vault to disk: {}", e),
+                        ));
+                    }
+                    if !prompt_id.is_empty() {
+                        let _ = take_pending_password_prompt(prompt_id);
+                    }
+                    {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        shell
+                            .roaming
+                            .profile
+                            .password_dismiss_counts
+                            .remove(&norm_domain);
+                        shell
+                            .roaming
+                            .profile
+                            .password_never_save_domains
+                            .retain(|d| {
+                                normalize_vault_domain(d).as_deref() != Some(norm_domain.as_str())
+                                    && !d.eq_ignore_ascii_case(&norm_domain)
+                            });
+                        let _ = shell.roaming.save_profile();
+                    }
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "saved": true,
+                        "id": cred_id,
+                        "domain": norm_domain,
+                        "updated": was_existing
+                    }))
+                }
+                _ => err_json(
+                    "400 Bad Request",
+                    "Invalid decision. Expected 'save', 'dismiss', or 'never'.",
+                ),
+            }
+        }
+        "/api/vault/never_save_remove" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+            let norm_domain = normalize_vault_domain(raw_domain).unwrap_or_else(|| {
+                raw_domain
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            });
+            if norm_domain.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing domain."));
+            }
+            let (removed, remaining) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let before = shell.roaming.profile.password_never_save_domains.len();
+                shell
+                    .roaming
+                    .profile
+                    .password_never_save_domains
+                    .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
+                let removed = shell.roaming.profile.password_never_save_domains.len() < before;
+                let _ = shell.roaming.save_profile();
+                (
+                    removed,
+                    shell.roaming.profile.password_never_save_domains.clone(),
+                )
+            };
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "domain": norm_domain,
+                "removed": removed,
+                "password_never_save_domains": remaining
+            }))
+        }
         "/api/vault/items" => {
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2758,13 +3541,54 @@ pub(crate) fn try_handle_v3_route_with_config(
         // DOMAIN 6: DOWNLOADS, GLOBAL MEDIA CONTROLS, DSP EQ 600%, TTS, CAPTIONS, CAST
         // ====================================================================
         "/api/downloads/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let (raw_records, active_count, queued_count, max_concurrent, rules) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.core.download_manager.records().to_vec(),
+                    shell.core.download_manager.active_count(),
+                    shell.core.download_manager.queued_count(),
+                    shell.core.download_manager.max_concurrent(),
+                    shell.core.download_manager.routing_rules().to_vec(),
+                )
+            };
+            let enriched: Vec<serde_json::Value> = raw_records
+                .iter()
+                .map(|r| {
+                    let file_exists = !r.destination_path.trim().is_empty()
+                        && std::path::Path::new(&r.destination_path).is_file();
+                    serde_json::json!({
+                        "id": r.id,
+                        "url": r.url,
+                        "referring_page_url": r.referring_page_url,
+                        "filename": r.filename,
+                        "destination_path": r.destination_path,
+                        "mime_type": r.mime_type,
+                        "category": r.category,
+                        "danger_level": r.danger_level,
+                        "state": r.state,
+                        "total_bytes": r.total_bytes,
+                        "received_bytes": r.received_bytes,
+                        "bytes_downloaded": r.received_bytes,
+                        "expected_sha256": r.expected_sha256,
+                        "segments": r.segments,
+                        "created_at_unix": r.created_at_unix,
+                        "started_at_unix": r.created_at_unix,
+                        "updated_at_unix": r.updated_at_unix,
+                        "retry_count": r.retry_count,
+                        "cef_download_id": r.cef_download_id,
+                        "speed_bps": r.speed_bps,
+                        "percent": r.percent,
+                        "auto_open": r.auto_open,
+                        "file_exists": file_exists,
+                    })
+                })
+                .collect();
             ok_json(&serde_json::json!({
-                "records": shell.core.download_manager.records(),
-                "active_count": shell.core.download_manager.active_count(),
-                "queued_count": shell.core.download_manager.queued_count(),
-                "max_concurrent": shell.core.download_manager.max_concurrent(),
-                "rules": shell.core.download_manager.routing_rules(),
+                "records": enriched,
+                "active_count": active_count,
+                "queued_count": queued_count,
+                "max_concurrent": max_concurrent,
+                "rules": rules,
             }))
         }
         "/api/downloads/enqueue" => {
@@ -2808,16 +3632,168 @@ pub(crate) fn try_handle_v3_route_with_config(
             };
             let id = body.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
             let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let now = unix_now();
-            let ok = match action {
-                "pause" => shell.core.download_manager.pause(id, now),
-                "resume" => shell.core.download_manager.resume(id, now),
-                "cancel" => shell.core.download_manager.cancel(id, now),
-                "retry" => shell.core.download_manager.retry(id, now),
-                _ => false,
-            };
-            ok_json(&serde_json::json!({ "ok": ok }))
+            let explicit_path = body.get("path").and_then(|v| v.as_str()).map(str::to_string);
+
+            match action {
+                "open" | "reveal" => {
+                    let (target_path, allowed_dirs, tracked_paths) = {
+                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let from_rec = if id != 0 {
+                            shell
+                                .core
+                                .download_manager
+                                .get(id)
+                                .map(|r| r.destination_path.clone())
+                        } else {
+                            None
+                        };
+                        if id != 0 && from_rec.is_none() {
+                            return Some(err_json("404 Not Found", "Download record not found."));
+                        }
+                        let resolved = if action == "open" {
+                            // Never allow opening an untracked arbitrary path; if `id` was omitted,
+                            // `explicit_path` is still strictly matched against `tracked_paths` below.
+                            from_rec.or(explicit_path).unwrap_or_default()
+                        } else {
+                            from_rec.or(explicit_path).unwrap_or_default()
+                        };
+                        let mut dirs = Vec::with_capacity(3);
+                        dirs.push(
+                            crate::server::resolve_downloads_dir()
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        dirs.push(
+                            shell
+                                .roaming
+                                .root_dir()
+                                .join("downloads")
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        if let Some(ref custom) = shell.roaming.profile.download_dir {
+                            if !custom.trim().is_empty() {
+                                dirs.push(custom.trim().to_string());
+                            }
+                        }
+                        let tracked = shell.core.download_manager.tracked_destination_paths();
+                        (resolved, dirs, tracked)
+                    };
+                    if target_path.trim().is_empty() {
+                        return Some(err_json("400 Bad Request", "Missing download path or ID."));
+                    }
+                    let res = if action == "open" {
+                        invoke_open_download_file(&target_path, &allowed_dirs, &tracked_paths)
+                    } else {
+                        invoke_reveal_download_file(&target_path, &allowed_dirs, &tracked_paths)
+                    };
+                    match res {
+                        Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
+                        Err(e) => err_json("400 Bad Request", e),
+                    }
+                }
+                "remove" => {
+                    let ok = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let removed = shell.core.download_manager.remove_record(id);
+                        if removed {
+                            let _ = shell
+                                .roaming
+                                .save_downloads_history(shell.core.download_manager.records());
+                        }
+                        removed
+                    };
+                    ok_json(&serde_json::json!({ "ok": ok }))
+                }
+                "clear_completed" => {
+                    let cleared = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let n = shell.core.download_manager.clear_completed();
+                        let _ = shell
+                            .roaming
+                            .save_downloads_history(shell.core.download_manager.records());
+                        n
+                    };
+                    ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
+                }
+                "toggle_auto_open" => {
+                    let desired_opt = body.get("auto_open").and_then(|v| v.as_bool());
+                    let res = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(rec) = shell.core.download_manager.get(id).cloned() else {
+                            return Some(err_json("404 Not Found", "Download record not found."));
+                        };
+                        let next = desired_opt.unwrap_or(!rec.auto_open);
+                        if next {
+                            let danger = classify_download_danger_for_paths(
+                                &rec.filename,
+                                &rec.destination_path,
+                                &rec.url,
+                                rec.referring_page_url.as_deref(),
+                                Some(&shell.core.threat_guard),
+                            );
+                            let dest_unsafe = !rec.destination_path.trim().is_empty()
+                                && is_dangerous_auto_open_filename(&rec.destination_path);
+                            if !rec.danger_level.is_safe()
+                                || !danger.is_safe()
+                                || is_dangerous_auto_open_filename(&rec.filename)
+                                || dest_unsafe
+                            {
+                                return Some(err_json(
+                                    "403 Forbidden",
+                                    "Auto-open is blocked for potentially dangerous or non-allowlisted file extensions.",
+                                ));
+                            }
+                        }
+                        let ok = shell.core.download_manager.set_auto_open(id, next);
+                        if ok {
+                            let _ = shell
+                                .roaming
+                                .save_downloads_history(shell.core.download_manager.records());
+                        }
+                        (ok, next)
+                    };
+                    ok_json(&serde_json::json!({ "ok": res.0, "auto_open": res.1 }))
+                }
+                "pause" | "resume" | "cancel" | "retry" => {
+                    let (ok, cef_id) = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let cef_id = shell
+                            .core
+                            .download_manager
+                            .get(id)
+                            .and_then(|r| r.cef_download_id);
+                        let now = unix_now();
+                        let ok = match action {
+                            "pause" => shell.core.download_manager.pause(id, now),
+                            "resume" => shell.core.download_manager.resume(id, now),
+                            "cancel" => shell.core.download_manager.cancel(id, now),
+                            "retry" => shell.core.download_manager.retry(id, now),
+                            _ => false,
+                        };
+                        if ok {
+                            let _ = shell
+                                .roaming
+                                .save_downloads_history(shell.core.download_manager.records());
+                        }
+                        (ok, cef_id)
+                    };
+                    let mut cef_dispatched = false;
+                    if matches!(action, "pause" | "resume" | "cancel") {
+                        if let (Some(cid), Some(hook)) =
+                            (cef_id, CEF_DOWNLOAD_CONTROL_HOOK.get())
+                        {
+                            hook(cid, action);
+                            cef_dispatched = true;
+                        }
+                    }
+                    ok_json(&serde_json::json!({
+                        "ok": ok,
+                        "cef_dispatched": cef_dispatched
+                    }))
+                }
+                _ => ok_json(&serde_json::json!({ "ok": false })),
+            }
         }
         "/api/downloads/verify_sha256" => {
             let body = match require_post(req) {
@@ -3757,10 +4733,24 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let Ok(rule) = serde_json::from_value::<SplitTunnelRule>(body) else {
+            let Ok(mut rule) = serde_json::from_value::<SplitTunnelRule>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid SplitTunnelRule"));
             };
+            let Some(norm_pattern) = crate::server::normalize_safe_domain(&rule.pattern, true)
+            else {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid split-tunnel pattern (wildcards, IP/CIDR literals, localhost, .onion, and local TLDs are disallowed).",
+                ));
+            };
+            rule.pattern = norm_pattern;
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shell.core.mullvad_vpn.split_tunnel_domain_rules().len() >= 256 {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Maximum of 256 split-tunnel rules reached.",
+                ));
+            }
             shell.core.mullvad_vpn.add_split_tunnel_domain_rule(rule);
             ok_json(&serde_json::json!({ "ok": true }))
         }
@@ -3773,7 +4763,16 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("profile_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("default")
+                .trim()
                 .to_string();
+            if profile_id.is_empty()
+                || profile_id.len() > 64
+                || !profile_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Some(err_json("400 Bad Request", "Invalid proxy profile_id"));
+            }
             let Ok(cfg) = serde_json::from_value::<ProxyProfileConfig>(
                 body.get("config")
                     .cloned()
@@ -3781,7 +4780,21 @@ pub(crate) fn try_handle_v3_route_with_config(
             ) else {
                 return Some(err_json("400 Bad Request", "Invalid ProxyProfileConfig"));
             };
-            let cef_pref = cfg.to_cef_proxy_pref_json();
+            if cfg.bypass_list.len() > 256
+                || cfg.bypass_list.iter().any(|e| e.trim() == "*")
+            {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid proxy bypass_list (max 256 entries; wildcard '*' disallowed).",
+                ));
+            }
+            if let Err(err) = cfg.validate() {
+                return Some(err_json("400 Bad Request", err));
+            }
+            let cef_pref = match cfg.try_to_cef_proxy_pref_json() {
+                Ok(pref) => pref,
+                Err(err) => return Some(err_json("400 Bad Request", err)),
+            };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shell.core.mullvad_vpn.set_proxy_config(profile_id, cfg);
             ok_json(&serde_json::json!({ "ok": true, "cef_proxy_pref": cef_pref }))
@@ -3919,23 +4932,151 @@ pub(crate) fn try_handle_v3_route_with_config(
             ok_json(&serde_json::json!({ "commands": cmds }))
         }
         "/api/keybinds/list" => {
-            let (preset, bindings, conflicts) = {
+            let (preset, bindings, commands, overrides, conflicts) = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let bindings: HashMap<String, String> = shell
-                    .keybinds
-                    .effective_bindings()
-                    .into_iter()
-                    .map(|(k, v)| (k, v.to_canonical_string()))
+                let effective = shell.keybinds.effective_bindings();
+                let mut bindings: HashMap<String, String> = effective
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_canonical_string()))
                     .collect();
+
+                // Extra desktop actions supported by the UI shell alongside CommandRegistry builtins
+                let extra_defs: [(&str, &str, &str, &str, &str, &str, Option<&str>); 6] = [
+                    (
+                        "move_tab_left",
+                        "Move Tab Left",
+                        "Déplacer l'onglet à gauche",
+                        "tabs",
+                        "Tabs",
+                        "Onglets",
+                        Some("Ctrl+Shift+PageUp"),
+                    ),
+                    (
+                        "move_tab_right",
+                        "Move Tab Right",
+                        "Déplacer l'onglet à droite",
+                        "tabs",
+                        "Tabs",
+                        "Onglets",
+                        Some("Ctrl+Shift+PageDown"),
+                    ),
+                    (
+                        "toggle_split_view",
+                        "Toggle Split View",
+                        "Activer / Quitter la vue scindée",
+                        "split_view",
+                        "Split View",
+                        "Vue Scindée",
+                        Some("Ctrl+Alt+V"),
+                    ),
+                    (
+                        "toggle_power_saver",
+                        "Toggle Power Saver Mode",
+                        "Activer / Désactiver l'économiseur d'énergie",
+                        "window",
+                        "Window & Layout",
+                        "Fenêtre & Affichage",
+                        Some("Alt+Shift+E"),
+                    ),
+                    (
+                        "open_downloads",
+                        "Open Downloads",
+                        "Ouvrir les téléchargements",
+                        "sidebar",
+                        "Sidebar",
+                        "Barre latérale",
+                        Some("Ctrl+J"),
+                    ),
+                    (
+                        "open_private_window",
+                        "New Private Window",
+                        "Nouvelle fenêtre privée",
+                        "window",
+                        "Window & Layout",
+                        "Fenêtre & Affichage",
+                        Some("Ctrl+Shift+N"),
+                    ),
+                ];
+
+                let mut seen_ids = std::collections::HashSet::with_capacity(shell.commands.len() + 8);
+                let mut commands = Vec::with_capacity(shell.commands.len() + extra_defs.len());
+
+                for cmd in shell.commands.all() {
+                    seen_ids.insert(cmd.id.clone());
+                    let is_overridden = shell.keybinds.user_overrides.contains_key(&cmd.id);
+                    let current = if let Some(ov) = shell.keybinds.user_overrides.get(&cmd.id) {
+                        ov.as_ref().map(|s| s.to_canonical_string())
+                    } else if let Some(b) = bindings.get(&cmd.id) {
+                        Some(b.clone())
+                    } else {
+                        cmd.default_shortcut.clone()
+                    };
+                    if let Some(ref cur) = current {
+                        bindings.entry(cmd.id.clone()).or_insert_with(|| cur.clone());
+                    }
+                    commands.push(serde_json::json!({
+                        "id": cmd.id,
+                        "title_en": cmd.title_en,
+                        "title_fr": cmd.title_fr,
+                        "category": cmd.category,
+                        "category_en": cmd.category.label_en(),
+                        "category_fr": cmd.category.label_fr(),
+                        "default_shortcut": cmd.default_shortcut,
+                        "shortcut": current,
+                        "is_overridden": is_overridden,
+                        "icon": cmd.icon,
+                    }));
+                }
+
+                for (id, title_en, title_fr, cat_slug, cat_en, cat_fr, def_sc) in extra_defs {
+                    if !seen_ids.insert(id.to_string()) {
+                        continue;
+                    }
+                    let is_overridden = shell.keybinds.user_overrides.contains_key(id);
+                    let current = if let Some(ov) = shell.keybinds.user_overrides.get(id) {
+                        ov.as_ref().map(|s| s.to_canonical_string())
+                    } else if let Some(b) = bindings.get(id) {
+                        Some(b.clone())
+                    } else {
+                        def_sc.map(String::from)
+                    };
+                    if let Some(ref cur) = current {
+                        bindings.entry(id.to_string()).or_insert_with(|| cur.clone());
+                    }
+                    commands.push(serde_json::json!({
+                        "id": id,
+                        "title_en": title_en,
+                        "title_fr": title_fr,
+                        "category": cat_slug,
+                        "category_en": cat_en,
+                        "category_fr": cat_fr,
+                        "default_shortcut": def_sc,
+                        "shortcut": current,
+                        "is_overridden": is_overridden,
+                        "icon": "keyboard",
+                    }));
+                }
+
+                let overrides: HashMap<String, Option<String>> = shell
+                    .keybinds
+                    .user_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_ref().map(|s| s.to_canonical_string())))
+                    .collect();
+
                 (
                     shell.keybinds.preset,
                     bindings,
+                    commands,
+                    overrides,
                     shell.keybinds.find_conflicts(),
                 )
             };
             ok_json(&serde_json::json!({
                 "preset": preset,
                 "bindings": bindings,
+                "commands": commands,
+                "user_overrides": overrides,
                 "conflicts": conflicts,
             }))
         }
@@ -3944,10 +5085,30 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let cmd_id = body.get("command_id").and_then(|v| v.as_str()).unwrap_or("");
-            let seq = body.get("sequence").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd_id = body
+                .get("command_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if cmd_id.is_empty()
+                || cmd_id.len() > 80
+                || !cmd_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Some(err_json("400 Bad Request", "Invalid command_id."));
+            }
+            let reset_flag = body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let seq = body
+                .get("sequence")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let res = if seq.is_empty() {
+            let res = if reset_flag {
+                shell.keybinds.reset_override(cmd_id);
+                Ok(())
+            } else if seq.is_empty() {
                 shell.keybinds.unbind(cmd_id);
                 Ok(())
             } else {
@@ -3956,13 +5117,53 @@ pub(crate) fn try_handle_v3_route_with_config(
             match res {
                 Ok(()) => {
                     let _ = shell.save_keybinds();
+                    let bindings: HashMap<String, String> = shell
+                        .keybinds
+                        .effective_bindings()
+                        .into_iter()
+                        .map(|(k, v)| (k, v.to_canonical_string()))
+                        .collect();
                     ok_json(&serde_json::json!({
                         "ok": true,
+                        "command_id": cmd_id,
+                        "sequence": bindings.get(cmd_id).cloned(),
+                        "bindings": bindings,
                         "conflicts": shell.keybinds.find_conflicts(),
                     }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
+        }
+        "/api/keybinds/reset" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let cmd_id = body
+                .get("command_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reset_all = body.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if reset_all || cmd_id.is_none() {
+                shell.keybinds.reset_all_overrides();
+            } else if let Some(cid) = cmd_id {
+                shell.keybinds.reset_override(cid);
+            }
+            let _ = shell.save_keybinds();
+            let bindings: HashMap<String, String> = shell
+                .keybinds
+                .effective_bindings()
+                .into_iter()
+                .map(|(k, v)| (k, v.to_canonical_string()))
+                .collect();
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "preset": shell.keybinds.preset,
+                "bindings": bindings,
+                "conflicts": shell.keybinds.find_conflicts(),
+            }))
         }
         "/api/keybinds/preset" => {
             let body = match require_post(req) {
@@ -4543,6 +5744,171 @@ mod u1_api_v3_security_tests {
         let resp_rel =
             try_handle_v3_route(&req_rel, &HashMap::new(), &shell).expect("stage routed");
         assert_eq!(resp_rel.status, "400 Bad Request");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_s2_vault_domain_never_save_normalization_private_browsing_and_opaque_prompt_id() {
+        assert!(vault_domain_matches_never_save(
+            "www.github.com",
+            &["github.com".to_string()]
+        ));
+        assert!(vault_domain_matches_never_save(
+            "github.com.",
+            &["github.com".to_string()]
+        ));
+        assert!(vault_domain_matches_never_save(
+            "auth.github.com",
+            &["www.github.com.".to_string()]
+        ));
+        assert!(!vault_domain_matches_never_save(
+            "evil-github.com",
+            &["github.com".to_string()]
+        ));
+
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-s2-vault-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+
+        // 1. Opaque prompt_id reveal & consumption
+        let pid = register_pending_password_prompt(
+            "github.com".into(),
+            "https://www.github.com".into(),
+            "alice@example.com".into(),
+            Zeroizing::new("s3cr3t-pw!".into()),
+        );
+        let rev_req = make_post("/api/vault/prompt_reveal", serde_json::json!({ "prompt_id": pid }));
+        let rev_resp = try_handle_v3_route(&rev_req, &HashMap::new(), &shell).expect("reveal routed");
+        assert_eq!(rev_resp.status, "200 OK");
+        let rev_json: serde_json::Value = serde_json::from_slice(&rev_resp.body).unwrap();
+        assert_eq!(rev_json["password"], "s3cr3t-pw!");
+
+        // 2. Private browsing mode must NOT persist dismiss/never domains to disk
+        shell.lock().unwrap().private_browsing_active = true;
+        let priv_req = make_post(
+            "/api/vault/save_prompt_decision",
+            serde_json::json!({
+                "prompt_id": pid,
+                "domain": "www.secret-bank.example",
+                "decision": "never"
+            }),
+        );
+        let priv_resp = try_handle_v3_route(&priv_req, &HashMap::new(), &shell).expect("decision routed");
+        assert_eq!(priv_resp.status, "200 OK");
+        let priv_json: serde_json::Value = serde_json::from_slice(&priv_resp.body).unwrap();
+        assert_eq!(priv_json["private_browsing"], true);
+        assert!(shell
+            .lock()
+            .unwrap()
+            .roaming
+            .profile
+            .password_never_save_domains
+            .is_empty());
+        // prompt_id must have been consumed & zeroized
+        let rev_after = try_handle_v3_route(&rev_req, &HashMap::new(), &shell).expect("reveal routed");
+        assert_eq!(rev_after.status, "404 Not Found");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_s3_mullvad_split_tunnel_and_proxy_config_strict_validation() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-s3-mullvad-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+
+        for bad_pattern in [
+            "*",
+            "*.example.com",
+            "0x7f.0x0.0x0.0x1",
+            "127.0.0.0x1",
+            "10.0.0.0x1",
+            "192.168.1.0x1",
+            "192.168.0.0/16",
+            "localhost",
+            "ip6-localhost",
+            "secret.onion",
+            "router.local",
+        ] {
+            let req = make_post(
+                "/api/mullvad/split_tunnel",
+                serde_json::json!({
+                    "pattern": bad_pattern,
+                    "target": "BypassDirect",
+                    "enabled": true
+                }),
+            );
+            let resp = try_handle_v3_route(&req, &HashMap::new(), &shell).expect("split routed");
+            assert_eq!(
+                resp.status, "400 Bad Request",
+                "split_tunnel must reject unsafe pattern '{}'",
+                bad_pattern
+            );
+        }
+
+        let good_req = make_post(
+            "/api/mullvad/split_tunnel",
+            serde_json::json!({
+                "pattern": "www.netflix.com",
+                "target": "BypassDirect",
+                "enabled": true
+            }),
+        );
+        let good_resp = try_handle_v3_route(&good_req, &HashMap::new(), &shell).expect("split routed");
+        assert_eq!(good_resp.status, "200 OK");
+
+        // Invalid manual proxy (port 0) and wildcard bypass_list must be rejected
+        let bad_proxy_port = make_post(
+            "/api/mullvad/proxy_config",
+            serde_json::json!({
+                "profile_id": "default",
+                "config": {
+                    "mode": {
+                        "Manual": {
+                            "scheme": "Socks5h",
+                            "host": "10.64.0.1",
+                            "port": 0,
+                            "username": null,
+                            "password": null,
+                            "remote_dns": true
+                        }
+                    },
+                    "bypass_list": []
+                }
+            }),
+        );
+        let resp_bad_port =
+            try_handle_v3_route(&bad_proxy_port, &HashMap::new(), &shell).expect("proxy routed");
+        assert_eq!(resp_bad_port.status, "400 Bad Request");
+
+        let bad_proxy_wildcard = make_post(
+            "/api/mullvad/proxy_config",
+            serde_json::json!({
+                "profile_id": "default",
+                "config": {
+                    "mode": "Direct",
+                    "bypass_list": ["*"]
+                }
+            }),
+        );
+        let resp_bad_wc = try_handle_v3_route(&bad_proxy_wildcard, &HashMap::new(), &shell)
+            .expect("proxy routed");
+        assert_eq!(resp_bad_wc.status, "400 Bad Request");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

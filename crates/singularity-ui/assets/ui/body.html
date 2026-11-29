@@ -124,6 +124,18 @@
             <button type="button" class="omnibar-act-btn" id="btn-qr-share" title="Share QR Code">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
             </button>
+            <button type="button" class="omnibar-act-btn addr-adblock-btn" id="btn-addr-adblock" title="Singularity Adblock Shield" data-i18n-title="addr_adblock_title">
+              <img src="/api/logo.png" class="addr-adblock-logo" alt="Shield" />
+              <span class="addr-adblock-badge" id="addr-adblock-badge"></span>
+            </button>
+            <button type="button" class="omnibar-act-btn addr-vault-key-btn" id="btn-addr-vault-key" style="display:none" title="Save or manage password for this site" data-i18n-title="addr_vault_key_title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="7.5" cy="15.5" r="4.5"/>
+                <path d="M10.7 12.3 19 4"/>
+                <path d="M16 7l3 3"/>
+              </svg>
+              <span class="addr-key-dot" id="addr-vault-key-dot"></span>
+            </button>
             <button type="button" class="omnibar-act-btn" id="btn-bookmark-star" title="Bookmark this page (Ctrl+D)" data-i18n-title="nav_bookmark">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
@@ -132,72 +144,58 @@
           </div>
         </div>
 
-        <!-- Right Column: Pinned Extensions + Workspace Tools + Security & Settings -->
+        <!-- Right Column: Extensions Pill + Downloads + Media + Split + Power Saver + Mullvad + Main Menu -->
         <div class="toolbar-right-wrap">
           <div class="toolbar-right">
-            <div class="ext-toolbar-strip" id="ext-toolbar-strip"></div>
+            <span class="private-window-pill" id="private-window-badge" style="display:none" data-i18n="private_badge_label">Private</span>
 
-            <button type="button" class="icon-btn" id="btn-v3-split-view" title="Split View (Side-by-Side)">
+            <div class="ext-toolbar-pill" id="ext-toolbar-pill">
+              <div class="ext-toolbar-strip" id="ext-toolbar-strip"></div>
+              <button type="button" class="icon-btn ext-puzzle-btn" id="btn-v3-extensions-menu" title="Extensions" data-i18n-title="nav_extensions">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>
+                </svg>
+                <span class="mini-badge" id="ext-count-badge">0</span>
+              </button>
+            </div>
+
+            <button type="button" class="icon-btn dl-toolbar-btn" id="btn-v3-downloads" title="Downloads (Ctrl+J)" data-i18n-title="nav_downloads">
+              <svg class="dl-progress-ring" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+                <circle class="dl-ring-track" cx="13" cy="13" r="11" fill="none" stroke-width="1.8"/>
+                <circle class="dl-ring-fill" id="dl-ring-circle" cx="13" cy="13" r="11" fill="none" stroke-width="1.9" stroke-dasharray="69.115" stroke-dashoffset="69.115"/>
+              </svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span class="mini-badge" id="dl-active-badge">0</span>
+            </button>
+
+            <button type="button" class="icon-btn" id="btn-v3-media" title="Media Hub (Playing Audio &amp; Video)" data-i18n-title="nav_media">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            </button>
+
+            <button type="button" class="icon-btn" id="btn-v3-split-view" title="Split View (Side-by-Side)" data-i18n-title="nav_split_view">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
             </button>
-            <button type="button" class="icon-btn" id="btn-v3-downloads" title="Downloads Manager (Ctrl+J)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            </button>
-            <button type="button" class="icon-btn" id="btn-v3-media" title="Global Media, 10-Band EQ 600%, TTS &amp; Cast (Alt+E)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-            </button>
-            <button type="button" class="icon-btn" id="btn-v3-palette" title="Command Palette (Ctrl+K)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+
+            <button type="button" class="icon-btn" id="btn-v3-power-saver" title="Power Saver Mode (Laptop Battery)" data-i18n-title="nav_power_saver">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="7" width="17" height="10" rx="2"/>
+                <line x1="22" y1="10" x2="22" y2="14"/>
+                <path d="M11 9.5L8.5 12h3l-1 2.5"/>
+              </svg>
             </button>
 
             <span class="toolbar-sep" aria-hidden="true"></span>
 
-            <button type="button" class="icon-btn" id="btn-extensions" title="Chrome Extensions (Web Store & local)" data-i18n-title="nav_extensions" data-open-sheet="extensions">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>
-              </svg>
-              <span class="mini-badge" id="ext-count-badge">0</span>
-            </button>
-
-            <button type="button" class="icon-btn" id="btn-private-mode" title="Private Browsing (ephemeral)" data-i18n-title="nav_private">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/>
-                <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/>
-                <line x1="1" y1="1" x2="23" y2="23"/>
-              </svg>
-            </button>
-
-            <button type="button" class="icon-btn" id="btn-roaming-tokens" title="Encrypted Sessions & Tokens (.singularity)" data-i18n-title="nav_tokens" data-open-sheet="tokens">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-              </svg>
-              <span class="mini-badge" id="tokens-count-badge">0</span>
-            </button>
-
-            <button type="button" class="status-pill" title="Network Shield & WireGuard" data-i18n-title="nav_shield" data-open-sheet="mullvad">
+            <button type="button" class="status-pill" id="btn-v3-vpn-shield" title="Mullvad VPN &amp; Split-Tunnel Exceptions" data-i18n-title="nav_shield">
               <span class="status-dot" id="vpn-dot"></span>
               <span id="vpn-label">Shield</span>
             </button>
 
-            <button type="button" class="icon-btn" title="Argon2id Vault & 2FA" data-i18n-title="nav_vault" data-open-sheet="vault">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="7.5" cy="15.5" r="4.5"/>
-                <path d="M10.7 12.3 19 4"/>
-                <path d="M16 7l3 3"/>
-              </svg>
-            </button>
-
-            <button type="button" class="icon-btn" title="Control Center & Settings (Ctrl+,)" data-i18n-title="nav_settings" data-open-sheet="general">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="4" y1="21" x2="4" y2="14"/>
-                <line x1="4" y1="10" x2="4" y2="3"/>
-                <line x1="12" y1="21" x2="12" y2="12"/>
-                <line x1="12" y1="8" x2="12" y2="3"/>
-                <line x1="20" y1="21" x2="20" y2="16"/>
-                <line x1="20" y1="12" x2="20" y2="3"/>
-                <line x1="2" y1="14" x2="6" y2="14"/>
-                <line x1="10" y1="8" x2="14" y2="8"/>
-                <line x1="18" y1="16" x2="22" y2="16"/>
+            <button type="button" class="icon-btn main-menu-btn" id="btn-main-menu" title="Menu" data-i18n-title="nav_main_menu" aria-haspopup="menu">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <line x1="4" y1="6" x2="20" y2="6"/>
+                <line x1="4" y1="12" x2="20" y2="12"/>
+                <line x1="4" y1="18" x2="20" y2="18"/>
               </svg>
             </button>
           </div>
@@ -208,6 +206,23 @@
       <div id="topbar-update-line"><div id="topbar-update-fill" class="update-progress-fill"></div></div>
     </header>
 
+    <!-- SPLIT VIEW CONTROL BAR (34px, only visible when Split View is active) -->
+    <div id="v3-split-bar" aria-label="Split View controls">
+      <div class="split-pane-ctrl" id="split-left-ctrl" data-split-side="left">
+        <span class="split-side-tag" data-i18n="split_left_tag">Left</span>
+        <select id="split-left-select" class="engine-pill-select split-tab-select" aria-label="Left pane tab"></select>
+      </div>
+      <div class="split-bar-center">
+        <button type="button" class="split-bar-btn" id="btn-split-new-right" title="New tab in right pane">+</button>
+        <button type="button" class="split-bar-btn" id="btn-split-swap" title="Swap left and right panes">⇄</button>
+        <button type="button" class="split-bar-btn danger" id="btn-split-close" title="Close Split View">✕</button>
+      </div>
+      <div class="split-pane-ctrl" id="split-right-ctrl" data-split-side="right">
+        <span class="split-side-tag" data-i18n="split_right_tag">Right</span>
+        <select id="split-right-select" class="engine-pill-select split-tab-select" aria-label="Right pane tab"></select>
+      </div>
+    </div>
+
     <!-- VIEWPORT STAGE -->
     <main id="stage-viewport">
       <!-- NEW TAB PAGE -->
@@ -216,6 +231,7 @@
         <nav id="ntp-bookmarks-bar" aria-label="Bookmarks bar" data-i18n-aria="bm_bar_aria">
           <div class="ntp-bm-scroll" id="ntp-bookmarks-strip"></div>
           <div class="ntp-bm-actions">
+            <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-ntp-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more">»</button>
             <button type="button" class="ntp-bm-action-btn" id="btn-ntp-bm-import" data-open-sheet="bookmarks" data-i18n="bm_bar_import">Import</button>
             <button type="button" class="ntp-bm-action-btn" id="btn-ntp-bm-add" data-open-sheet="bookmarks" title="Add or manage bookmarks" data-i18n-title="bm_bar_add_title">+</button>
           </div>
@@ -227,11 +243,12 @@
               <span class="status-dot" id="ntp-kicker-dot"></span>
               <span id="ntp-kicker-text">Singularity &middot; Encrypted .singularity Vault</span>
             </div>
-            <h1 class="hero-title">SINGULARITY</h1>
+            <h1 class="hero-title" id="ntp-hero-title">SINGULARITY</h1>
+            <p class="private-ntp-banner" id="private-ntp-banner" style="display:none;" data-i18n="private_ntp_desc">Private Window — No browsing history, cookies, or site cache will be saved on this PC once closed.</p>
 
             <div class="ntp-search-wrap">
               <div id="ntp-omnibox-dropdown" class="ntp-ac-dropdown" role="listbox" aria-label="Suggestions"></div>
-              <div class="ntp-search-bar">
+              <div class="ntp-search-bar" id="ntp-search-bar">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);flex-shrink:0;">
                   <circle cx="11" cy="11" r="7.5"/>
                   <line x1="20" y1="20" x2="16.35" y2="16.35"/>
@@ -240,11 +257,16 @@
                        placeholder="Search the web or enter a URL..."
                        data-i18n-placeholder="ntp_placeholder" />
                 <select id="search-engine" class="engine-pill-select" aria-label="Search engine" data-i18n-aria="search_engine_aria">
-                  <option value="ddg">DuckDuckGo</option>
+                  <option value="ecosia">Ecosia</option>
                   <option value="google">Google</option>
                   <option value="brave">Brave</option>
+                  <option value="bing">Bing</option>
+                  <option value="ddg">DuckDuckGo</option>
                   <option value="qwant">Qwant</option>
                   <option value="startpage">Startpage</option>
+                  <option value="kagi">Kagi</option>
+                  <option value="yahoo">Yahoo</option>
+                  <option value="perplexity">Perplexity</option>
                 </select>
               </div>
             </div>
@@ -298,6 +320,28 @@
       <!-- FALLBACK WEB VIEWPORT (NON-NATIVE MODE — STRICT OPAQUE SANDBOX) -->
       <section id="web-view">
         <iframe id="web-frame" src="about:blank" sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation allow-downloads"></iframe>
+      </section>
+
+      <!-- SPLIT VIEW INTERACTIVE RIGHT-PANE PICKER (when right pane has no page yet — zero black screen!) -->
+      <section id="v3-split-right-picker" aria-label="Choose right split pane content">
+        <div class="split-picker-card">
+          <div class="split-picker-head">
+            <h2 class="split-picker-title" data-i18n="split_picker_title">Open in right pane</h2>
+            <p class="split-picker-sub" data-i18n="split_picker_sub">Enter a URL, search the web, or pick an open tab or bookmark.</p>
+          </div>
+          <div class="split-picker-search-row">
+            <input id="split-picker-url" class="text-field" type="text" spellcheck="false" placeholder="Search or enter website address..." data-i18n-placeholder="omnibar_placeholder" />
+            <button type="button" id="btn-split-picker-go" class="btn-gold" data-i18n="btn_open">Open</button>
+          </div>
+          <div class="split-picker-section">
+            <div class="split-picker-label" data-i18n="split_picker_tabs">Open tabs</div>
+            <div id="split-picker-tabs" class="split-picker-list"></div>
+          </div>
+          <div class="split-picker-section">
+            <div class="split-picker-label" data-i18n="split_picker_quick">Quick sites &amp; Bookmarks</div>
+            <div id="split-picker-quick" class="split-picker-chips"></div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -354,7 +398,25 @@
         </div>
 
         <div class="tuto-step-req-row" style="margin-top:2px;">
-          <span class="card-label" data-i18n="tuto0_theme_label">2. Color Theme &amp; 3D Backdrop</span>
+          <span class="card-label" data-i18n="tuto0_surface_label">2. Surface Mode</span>
+        </div>
+        <div class="surface-mode-grid" id="onboard-surface-grid">
+          <button type="button" class="surface-choice-card selected" data-surface="trou_noir">
+            <span class="surface-swatch surface-swatch-tn"></span>
+            <span data-i18n="surface_trou_noir">Black Hole (OLED)</span>
+          </button>
+          <button type="button" class="surface-choice-card" data-surface="soleil_dark">
+            <span class="surface-swatch surface-swatch-sd"></span>
+            <span data-i18n="surface_soleil_dark">Sun Dark (Soft Gray)</span>
+          </button>
+          <button type="button" class="surface-choice-card" data-surface="soleil_light">
+            <span class="surface-swatch surface-swatch-sl"></span>
+            <span data-i18n="surface_soleil_light">Sun Light</span>
+          </button>
+        </div>
+
+        <div class="tuto-step-req-row" style="margin-top:2px;">
+          <span class="card-label" data-i18n="tuto0_theme_label">3. Color Theme &amp; 3D Backdrop</span>
           <span class="tuto-required-badge" id="tuto-req-theme" data-i18n="tuto_required">Required</span>
         </div>
         <div class="theme-gallery-grid" id="tuto-theme-grid"></div>
@@ -400,11 +462,22 @@
         </div>
         <div class="card-label" data-i18n="tuto2_engine_label">Default Search Engine</div>
         <div class="engine-grid" id="onboard-engines">
-          <button type="button" class="eng-choice selected" data-eng="ddg">DuckDuckGo</button>
+          <button type="button" class="eng-choice selected" data-eng="ecosia"><span>Ecosia</span> <span class="eng-rec-tag" data-i18n="eng_recommended">Recommended</span></button>
           <button type="button" class="eng-choice" data-eng="google">Google</button>
           <button type="button" class="eng-choice" data-eng="brave">Brave</button>
-          <button type="button" class="eng-choice" data-eng="qwant">Qwant</button>
-          <button type="button" class="eng-choice" data-eng="startpage">Startpage</button>
+          <button type="button" class="eng-choice" data-eng="bing">Bing (Edge)</button>
+          <button type="button" class="eng-choice eng-more-btn" id="btn-onboard-more-engines" title="More search engines">+</button>
+        </div>
+        <div id="onboard-engines-more" class="eng-more-drawer" style="display:none;">
+          <input id="onboard-engine-search" class="text-field" type="search" placeholder="Search engines (DuckDuckGo, Qwant, Kagi, Perplexity...)" data-i18n-placeholder="tuto2_engine_search_ph" />
+          <div id="onboard-engines-all-list" class="eng-more-list"></div>
+        </div>
+        <div id="onboard-mullvad-pc-card" class="onboard-mullvad-card" style="display:none;">
+          <div class="onboard-mullvad-text">
+            <div class="onboard-mullvad-title" data-i18n="tuto2_mullvad_detected">Mullvad VPN PC detected — Link to Singularity</div>
+            <div class="onboard-mullvad-sub" id="onboard-mullvad-path" data-i18n="tuto2_mullvad_sub">Route Singularity through your installed Mullvad VPN client (SOCKS5 10.64.0.1:1080) with per-site Split-Tunnel exceptions.</div>
+          </div>
+          <button type="button" class="btn-gold" id="btn-onboard-link-mullvad" data-i18n="btn_link_mullvad">Link Mullvad PC</button>
         </div>
         <div class="card-label" style="margin-top:2px;" data-i18n="tuto2_ram_label">Inactive Tab RAM Unloader</div>
         <div class="ram-mode-grid" id="tuto-ram-grid">
@@ -524,7 +597,7 @@
         </nav>
         <div class="settings-sidebar-footer" id="sg-sidebar-about-btn" role="button" tabindex="0">
           <div class="sg-footer-title" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.7</div>
+          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.8</div>
         </div>
       </aside>
 
@@ -618,11 +691,16 @@
                 </div>
                 <div class="sg-row-ctrl">
                   <select id="gen-engine-select" class="engine-pill-select">
-                    <option value="ddg">DuckDuckGo</option>
+                    <option value="ecosia">Ecosia</option>
                     <option value="google">Google</option>
                     <option value="brave">Brave Search</option>
+                    <option value="bing">Bing (Edge)</option>
+                    <option value="ddg">DuckDuckGo</option>
                     <option value="qwant">Qwant</option>
                     <option value="startpage">Startpage</option>
+                    <option value="kagi">Kagi</option>
+                    <option value="yahoo">Yahoo</option>
+                    <option value="perplexity">Perplexity</option>
                   </select>
                 </div>
               </div>
@@ -693,6 +771,41 @@
             </div>
           </section>
 
+          <section class="sg-group" data-search-keywords="downloads folder path save ask auto open files telechargements dossier">
+            <h2 class="sg-section-title" data-i18n="gen_downloads_title">Downloads</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="gen_dl_dir_title">Download location</div>
+                  <div class="sg-row-desc mono-val" id="gen-download-dir-val">—</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <button type="button" id="btn-pick-download-dir" class="btn-subtle" data-i18n="btn_choose_folder">Change folder...</button>
+                  <button type="button" id="btn-open-downloads-page" class="btn-subtle" data-i18n="btn_open_downloads">Open Downloads</button>
+                </div>
+              </div>
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="gen_dl_ask_title">Ask where to save each file before downloading</div>
+                  <div class="sg-row-desc" data-i18n="gen_dl_ask_desc">Shows a folder picker prompt before starting each download.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <button type="button" class="toggle-pill" id="btn-dl-ask-save">OFF</button>
+                </div>
+              </div>
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="gen_dl_auto_open_title">Auto-open safe file types after download</div>
+                  <div class="sg-row-desc" data-i18n="gen_dl_auto_open_desc">Comma-separated safe extensions (e.g. pdf, png, txt — executables are always blocked).</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <input id="gen-dl-auto-open-input" class="text-field sg-mono-input" style="width:190px;" type="text" placeholder="pdf, png, txt" />
+                  <button type="button" id="btn-dl-auto-open-save" class="btn-subtle" data-i18n="btn_save">Save</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="shield trackers cookies purge clear data reset privacy">
             <h2 class="sg-section-title" data-i18n="shield_card_title">Anti-Tracking Shield &amp; Selective Cookies</h2>
             <div class="sg-card">
@@ -754,7 +867,39 @@
 
         <!-- TAB 2: APPEARANCE, TOOLBAR, TABS & ADDRESS BAR SUGGESTIONS -->
         <div class="panel-grid" id="pane-appearance">
-          <section class="sg-group" data-search-keywords="theme cosmic colors oled black hole soleil pulsar eclipse nebula aurora new tab webgl">
+          <section class="sg-group" data-search-keywords="surface trou noir soleil dark light oled gray theme mode">
+            <h2 class="sg-section-title" data-i18n="app_surface_title">Interface Surface (Black Hole vs Sun)</h2>
+            <div class="sg-card">
+              <div class="sg-row-col">
+                <div class="sg-row-desc" data-i18n="app_surface_desc">Switch between pure OLED Black Hole, Brave-style soft gray Sun Dark, or crisp daylight Sun Light.</div>
+                <div class="surface-mode-grid" id="settings-surface-grid">
+                  <button type="button" class="surface-choice-card selected" data-surface="trou_noir">
+                    <span class="surface-swatch surface-swatch-tn"></span>
+                    <div>
+                      <div class="surface-choice-name" data-i18n="surface_trou_noir">Black Hole (OLED)</div>
+                      <div class="surface-choice-desc" data-i18n="surface_trou_noir_desc">True deep black OLED chrome</div>
+                    </div>
+                  </button>
+                  <button type="button" class="surface-choice-card" data-surface="soleil_dark">
+                    <span class="surface-swatch surface-swatch-sd"></span>
+                    <div>
+                      <div class="surface-choice-name" data-i18n="surface_soleil_dark">Sun Dark (Soft Gray)</div>
+                      <div class="surface-choice-desc" data-i18n="surface_soleil_dark_desc">Balanced slate gray chrome</div>
+                    </div>
+                  </button>
+                  <button type="button" class="surface-choice-card" data-surface="soleil_light">
+                    <span class="surface-swatch surface-swatch-sl"></span>
+                    <div>
+                      <div class="surface-choice-name" data-i18n="surface_soleil_light">Sun Light</div>
+                      <div class="surface-choice-desc" data-i18n="surface_soleil_light_desc">Clean soft daylight chrome</div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="sg-group" data-search-keywords="theme cosmic nature foret ocean riviere montagnes colors oled black hole soleil pulsar eclipse nebula aurora new tab webgl">
             <h2 class="sg-section-title" data-i18n="app_themes_title">Cosmic Themes &amp; New Tab 3D</h2>
             <div class="sg-card">
               <div class="sg-row-col">
@@ -1124,6 +1269,16 @@
             </div>
           </section>
 
+          <section class="sg-group" data-search-keywords="vault never save passwords excluded sites jamais coffre">
+            <h2 class="sg-section-title" data-i18n="vault_never_title">Never-Saved Sites</h2>
+            <div class="sg-card">
+              <div class="sg-row-col">
+                <div class="sg-row-desc" data-i18n="vault_never_desc">Singularity will never prompt to save passwords on these domains. Remove a site to re-enable prompts.</div>
+                <div id="vault-never-save-list" class="sg-stack-list"></div>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="vault password strength audit entropy breach offline">
             <h2 class="sg-section-title" data-i18n="vault_audit_title">Offline Entropy Audit &amp; Breach Filter</h2>
             <div class="sg-card">
@@ -1221,6 +1376,30 @@
                 <div class="sg-row-ctrl">
                   <button type="button" class="toggle-pill on" data-setting-key="shields.bounce_tracking.auto_purge_enabled" data-setting-type="Bool">ON</button>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="sg-group" data-search-keywords="mullvad pc client link split tunnel bypass exceptions domain netflix">
+            <h2 class="sg-section-title" data-i18n="mv_pc_split_title">Mullvad PC Link &amp; Split-Tunnel Exceptions</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" id="mv-pc-detect-title" data-i18n="mv_pc_detect_title">Local Mullvad VPN PC Client</div>
+                  <div class="sg-row-desc" id="mv-pc-detect-desc" data-i18n="mv_pc_detect_desc">Link Singularity directly to your installed Mullvad VPN desktop app (SOCKS5h 10.64.0.1:1080).</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <button type="button" class="toggle-pill" id="btn-mv-link-pc">OFF</button>
+                </div>
+              </div>
+              <div class="sg-row-col">
+                <div class="sg-subhead" data-i18n="mv_bypass_title">VPN Split-Tunnel Bypass Domains (Direct Connection)</div>
+                <div class="sg-row-desc" data-i18n="mv_bypass_desc">Websites listed here bypass the Mullvad tunnel directly (e.g. netflix.com, banking sites).</div>
+                <div class="sg-inline-form">
+                  <input id="mv-bypass-input" class="text-field" style="flex:1;min-width:200px;" type="text" placeholder="Domain to exclude from VPN (e.g. netflix.com)" data-i18n-placeholder="mv_bypass_ph" />
+                  <button type="button" id="btn-mv-bypass-add" class="btn-gold" data-i18n="btn_add">Add</button>
+                </div>
+                <div id="mv-bypass-list" class="sg-chip-list"></div>
               </div>
             </div>
           </section>
@@ -1357,16 +1536,16 @@
             </div>
           </section>
 
-          <section class="sg-group" data-search-keywords="memory saver freeze tabs pinned audio bfcache battery shaders">
-            <h2 class="sg-section-title" data-i18n="perf_saver_title">Memory Saver &amp; Energy</h2>
+          <section class="sg-group" data-search-keywords="memory saver freeze tabs pinned audio bfcache battery shaders power saver">
+            <h2 class="sg-section-title" data-i18n="perf_saver_title">Power Saver &amp; Tab Protection Exceptions</h2>
             <div class="sg-card">
               <div class="sg-row">
                 <div class="sg-row-text">
-                  <div class="sg-row-title" data-i18n="perf_memsaver_title">Automatic Tab Memory Saver</div>
-                  <div class="sg-row-desc" data-i18n="perf_memsaver_desc">Freezes and releases idle background tabs to keep RAM usage low.</div>
+                  <div class="sg-row-title" data-i18n="perf_powersaver_title">Laptop Power Saver Mode</div>
+                  <div class="sg-row-desc" data-i18n="perf_powersaver_desc">Reduces background timer wakeups and shader frame rate to extend laptop battery life.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <button type="button" class="toggle-pill on" data-setting-key="performance.tabs.memory_saver_enabled" data-setting-type="Bool">ON</button>
+                  <button type="button" class="toggle-pill" id="btn-perf-power-saver">OFF</button>
                 </div>
               </div>
               <div class="sg-row">
@@ -1495,8 +1674,11 @@
 
         <!-- TAB 13: EXPERIMENTAL FLAGS, KEYBINDS & browser:// INTERNAL PAGES -->
         <div class="panel-grid" id="pane-internals" style="display:none;">
-          <section class="sg-group" data-search-keywords="keybinds shortcuts vim arc vivaldi chrome edge preset">
-            <h2 class="sg-section-title" data-i18n="int_kb_title">Keyboard Presets &amp; Remapping</h2>
+          <section class="sg-group" data-search-keywords="keybinds shortcuts vim arc vivaldi chrome edge preset raccourcis clavier">
+            <h2 class="sg-section-title">
+              <span data-i18n="int_kb_title">Keyboard Shortcuts &amp; Presets</span>
+              <button type="button" id="btn-v3-kb-reset-all" class="btn-subtle sg-btn-sm" data-i18n="btn_kb_reset_all">Reset all shortcuts</button>
+            </h2>
             <div class="sg-card">
               <div class="sg-row-col">
                 <div class="sg-inline-form">
@@ -1506,6 +1688,8 @@
                   <button type="button" class="v3-chip-btn" data-kb-preset="vim">Vim Modal</button>
                 </div>
                 <div id="v3-keybinds-summary" class="sg-row-desc sg-mono-desc"></div>
+                <input id="v3-kb-filter" class="text-field" type="search" placeholder="Filter shortcuts (e.g. tab, split, downloads, private)..." data-i18n-placeholder="kb_filter_ph" />
+                <div id="v3-keybinds-editor" class="sg-kb-editor-list"></div>
               </div>
             </div>
           </section>
@@ -1624,6 +1808,8 @@
     <div id="update-floating-meta" style="font-size:10.5px;color:var(--text-secondary);font-family:var(--font-mono);">—</div>
   </div>
 
-  <div id="toast"></div>
+  <div id="floating-popover-root" role="dialog" aria-label="Singularity Floating Popover"></div>
+
+  <div id="toast" role="status" aria-live="polite"><span class="toast-msg" id="toast-msg"></span><span class="toast-progress-track"><span class="toast-progress-fill" id="toast-progress-fill"></span></span></div>
 
 <script>

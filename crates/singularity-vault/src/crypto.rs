@@ -12,6 +12,9 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -300,13 +303,59 @@ impl DerivedVaultKey {
     }
 }
 
-/// Generates a cryptographically random 256-bit salt and 192-bit XChaCha20 nonce.
+/// Generates a cryptographically strong 256-bit hybrid entropy seed by mixing 256 bits from the
+/// OS CSPRNG (`OsRng`) with dynamic runtime/timing entropy (exact nanosecond wall-clock timestamp,
+/// process ID, high-precision monotonic counter, atomic sequence counter, and stack ASLR address)
+/// through RFC 5869 `HKDF-SHA256`.
+///
+/// Reinforces `OsRng` for vault DEK and salt generation without ever weakening its 256-bit base
+/// entropy; all intermediate buffers are wrapped in `Zeroizing`.
+pub fn generate_hybrid_entropy_seed() -> Zeroizing<[u8; 32]> {
+    static START_INSTANT: OnceLock<Instant> = OnceLock::new();
+    static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let mut os_ikm = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(os_ikm.as_mut());
+
+    let mut os_salt_nonce = Zeroizing::new([0u8; 16]);
+    OsRng.fill_bytes(os_salt_nonce.as_mut());
+
+    let wall_nanos: u128 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mono_nanos: u128 = START_INSTANT.get_or_init(Instant::now).elapsed().as_nanos();
+    let pid: u32 = std::process::id();
+    let seq: u64 = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stack_probe: u8 = 0;
+    let stack_addr: u64 = (&stack_probe as *const u8 as usize) as u64;
+
+    let mut dynamic_salt = Zeroizing::new(Vec::with_capacity(68));
+    dynamic_salt.extend_from_slice(os_salt_nonce.as_ref());
+    dynamic_salt.extend_from_slice(&wall_nanos.to_le_bytes());
+    dynamic_salt.extend_from_slice(&mono_nanos.to_le_bytes());
+    dynamic_salt.extend_from_slice(&pid.to_le_bytes());
+    dynamic_salt.extend_from_slice(&seq.to_le_bytes());
+    dynamic_salt.extend_from_slice(&stack_addr.to_le_bytes());
+
+    let mut out = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(
+        dynamic_salt.as_ref(),
+        os_ikm.as_ref(),
+        b"singularity-vault-hybrid-entropy-v1",
+        out.as_mut(),
+    )
+    .expect("32-byte HKDF-SHA256 output is always within RFC 5869 bounds");
+    out
+}
+
+/// Generates a cryptographically random 256-bit salt (hybrid HKDF-SHA256 over `OsRng` + dynamic
+/// entropy) and 192-bit XChaCha20 nonce.
 pub fn generate_salt_and_xnonce() -> ([u8; 32], [u8; 24]) {
-    let mut salt = [0u8; 32];
+    let salt = generate_hybrid_entropy_seed();
     let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce);
-    (salt, nonce)
+    (*salt, nonce)
 }
 
 /// Random 256-bit Vault Data Encryption Key (DEK) wrapped by one or more KEK slots.
@@ -323,11 +372,10 @@ impl fmt::Debug for DataEncryptionKey {
 }
 
 impl DataEncryptionKey {
-    /// Generates a fresh cryptographically random 256-bit DEK from `OsRng`.
+    /// Generates a fresh cryptographically random 256-bit DEK from `generate_hybrid_entropy_seed()`.
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        Self { bytes }
+        let seed = generate_hybrid_entropy_seed();
+        Self { bytes: *seed }
     }
 
     /// Wraps raw 32-byte key material as a `DataEncryptionKey`.
@@ -519,9 +567,8 @@ pub fn parse_recovery_key_base32(formatted: &str) -> Result<[u8; 32], VaultCrypt
 impl RecoveryKey256 {
     /// Generates a new cryptographically random 256-bit emergency recovery key.
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        Self { bytes }
+        let seed = generate_hybrid_entropy_seed();
+        Self { bytes: *seed }
     }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -1171,9 +1218,8 @@ pub fn seal_attachment_chunks_with_chunk_size(
         ));
     }
 
-    let mut salt = [0u8; 32];
+    let salt = *generate_hybrid_entropy_seed();
     let mut nonce_prefix = [0u8; 15];
-    OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce_prefix);
 
     let info = format!("singularity-vault-v2-attachment:{}", attachment_id);
@@ -1953,5 +1999,14 @@ mod tests {
             b"x25519-encrypted-secret"
         );
         assert!(send_x.is_expired_or_exhausted(2_031));
+    }
+
+    #[test]
+    fn test_generate_hybrid_entropy_seed_distinct_and_nonzero() {
+        let s1 = generate_hybrid_entropy_seed();
+        let s2 = generate_hybrid_entropy_seed();
+        assert_ne!(*s1, [0u8; 32]);
+        assert_ne!(*s2, [0u8; 32]);
+        assert_ne!(*s1, *s2);
     }
 }

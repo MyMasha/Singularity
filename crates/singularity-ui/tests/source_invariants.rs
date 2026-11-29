@@ -311,10 +311,10 @@ fn test_v305_ux_toast_tutorial_themes_settings_tab_and_middle_click() {
     }
     assert!(!is_valid_theme_id("invalid_theme"));
 
-    // 2. Non-clipped bar-only toast pill (fits strictly inside 46px bar: top 7px, height 32px)
+    // 2. Bottom-right toast card & native Win32 toast IPC (`show_toast` + bottom-right DOM fallback)
     assert!(SINGULARITY_UI_HTML.contains("body.bar-only #toast"));
-    assert!(SINGULARITY_UI_HTML.contains("top: 7px;"));
-    assert!(SINGULARITY_UI_HTML.contains("height: 32px;"));
+    assert!(SINGULARITY_UI_HTML.contains("bottom: 18px;"));
+    assert!(SINGULARITY_UI_HTML.contains("show_toast"));
 
     // 3. Delegated capture-phase middle-click tab close + no-drag on tab strip
     assert!(SINGULARITY_UI_HTML.contains("wireTabsStripInteractions"));
@@ -633,11 +633,11 @@ fn test_v100_public_release_english_i18n_mandatory_onboarding_ed25519_and_zero_p
     assert!(roaming_store::is_valid_language("en"));
     assert!(roaming_store::is_valid_language("fr"));
     assert!(!roaming_store::is_valid_language("xx"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.7");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.8");
 
     // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
     assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.7"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.8"));
     assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -1032,7 +1032,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
     assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
     assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
     assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.7"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.8"));
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1292,7 +1292,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     let txt = rep.format_copyable_text();
     assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
     assert!(txt.contains("simulated crash line"));
-    assert!(txt.contains("v3.0.7"));
+    assert!(txt.contains("v3.0.8"));
 
     // Clean shutdown clears running.lock sentinel
     crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1326,7 +1326,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
     assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
     assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.7"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.8"));
 }
 
 #[test]
@@ -1800,8 +1800,8 @@ fn test_v207_manifest_json_local_extension_loading_and_restart() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.7");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.7"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.8");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.8"));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1910,8 +1910,8 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(prog_json.get("speed_bps").is_some());
 
     // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.7");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.7"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.8");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.8"));
     assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
     assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
     assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));

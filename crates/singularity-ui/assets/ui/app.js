@@ -5,6 +5,13 @@
    * AUTHENTICATED LOOPBACK IPC CLIENT (PER-SESSION 256-BIT TOKEN + POST JSON)
    * ============================================================================ */
   const SINGULARITY_IPC_TOKEN = "__SINGULARITY_IPC_TOKEN__";
+  const IS_POPOVER_MODE = (() => {
+    try {
+      return new URLSearchParams(window.location.search || "").get("popover") === "1";
+    } catch (_) {
+      return false;
+    }
+  })();
   const WINDOW_SESSION_ID = (() => {
     try {
       return new URLSearchParams(window.location.search || "").get("win") || "";
@@ -12,9 +19,12 @@
       return "";
     }
   })();
+  if (IS_POPOVER_MODE && document.body) {
+    document.body.classList.add("popover-mode");
+  }
   try {
     const qs = String((window.location && window.location.search) || "");
-    if (qs.includes("boot=") || qs.includes("win=")) {
+    if (!IS_POPOVER_MODE && (qs.includes("boot=") || qs.includes("win="))) {
       window.history.replaceState(null, "", "/");
     }
   } catch (_) {}
@@ -54,13 +64,66 @@
     return false;
   }
 
-  function showToast(msg, onClick, durationMs) {
+  let activeSurfaceMode = "trou_noir";
+  let toastClickActionCb = null;
+  let toastAnimRaf = 0;
+
+  function showToast(msg, onClickOrDur, durationOrOpts) {
+    const text = String(msg == null ? "" : msg);
+    if (!text) return;
+    let onClick = null;
+    let durationMs = 3000;
+    let opts = {};
+    if (typeof onClickOrDur === "function") {
+      onClick = onClickOrDur;
+      if (typeof durationOrOpts === "number" && durationOrOpts > 0) durationMs = durationOrOpts;
+      else if (durationOrOpts && typeof durationOrOpts === "object") {
+        opts = durationOrOpts;
+        if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
+      }
+    } else if (typeof onClickOrDur === "number" && onClickOrDur > 0) {
+      durationMs = onClickOrDur;
+      if (durationOrOpts && typeof durationOrOpts === "object") {
+        opts = durationOrOpts;
+        if (typeof opts.onClick === "function") onClick = opts.onClick;
+      }
+    } else if (onClickOrDur && typeof onClickOrDur === "object") {
+      opts = onClickOrDur;
+      if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
+      if (typeof opts.onClick === "function") onClick = opts.onClick;
+    }
+
+    toastClickActionCb = typeof onClick === "function" ? onClick : null;
+
+    if (hasNativeIpc() && !IS_POPOVER_MODE) {
+      const ipcPayload = {
+        cmd: "show_toast",
+        msg: text,
+        duration_ms: Math.max(800, Math.round(durationMs)),
+        surface_mode: activeSurfaceMode
+      };
+      if (opts.actionKind) {
+        ipcPayload.action_kind = String(opts.actionKind);
+        ipcPayload.action_arg = String(opts.actionArg || "");
+      } else if (toastClickActionCb) {
+        ipcPayload.action_kind = "custom_cb";
+        ipcPayload.action_arg = "";
+      }
+      sendNativeIpc(ipcPayload);
+      return;
+    }
+
     const el = document.getElementById("toast");
-    el.textContent = msg;
+    if (!el) return;
+    const msgEl = document.getElementById("toast-msg");
+    const fillEl = document.getElementById("toast-progress-fill");
+    if (msgEl) msgEl.textContent = text;
+    else el.textContent = text;
+
     if (typeof onClick === "function") {
       el.classList.add("clickable");
       el.onclick = () => {
-        el.classList.remove("show", "clickable");
+        el.classList.remove("show", "clickable", "hiding");
         el.onclick = null;
         try { onClick(); } catch (_) {}
       };
@@ -68,12 +131,39 @@
       el.classList.remove("clickable");
       el.onclick = null;
     }
+
+    el.classList.remove("hiding");
     el.classList.add("show");
     clearTimeout(window.__toastTimer);
-    window.__toastTimer = setTimeout(() => {
-      el.classList.remove("show", "clickable");
-      el.onclick = null;
-    }, typeof durationMs === "number" && durationMs > 0 ? durationMs : 2600);
+    if (toastAnimRaf) cancelAnimationFrame(toastAnimRaf);
+
+    let elapsed = 0;
+    let lastTs = performance.now();
+    let paused = false;
+    el.onmouseenter = () => { paused = true; };
+    el.onmouseleave = () => { paused = false; lastTs = performance.now(); };
+
+    const step = (now) => {
+      if (!el.classList.contains("show")) return;
+      if (!paused) {
+        elapsed += Math.max(0, now - lastTs);
+      }
+      lastTs = now;
+      const pct = Math.min(100, (elapsed / durationMs) * 100);
+      if (fillEl) fillEl.style.width = pct.toFixed(1) + "%";
+      if (elapsed >= durationMs) {
+        el.classList.add("hiding");
+        window.__toastTimer = setTimeout(() => {
+          el.classList.remove("show", "clickable", "hiding");
+          el.onclick = null;
+          if (fillEl) fillEl.style.width = "0%";
+        }, 230);
+        return;
+      }
+      toastAnimRaf = requestAnimationFrame(step);
+    };
+    if (fillEl) fillEl.style.width = "0%";
+    toastAnimRaf = requestAnimationFrame(step);
   }
 
   /* ============================================================================
@@ -388,7 +478,58 @@
     btn_reset_all: "Réinitialiser tout",
     grp_edit_aria: "Modifier le groupe d'onglets",
     grp_name_ph: "Nom du groupe...",
-    btn_ungroup: "Dissocier"
+    btn_ungroup: "Dissocier",
+    addr_adblock_title: "Bouclier Anti-Pub Singularity",
+    addr_vault_key_title: "Enregistrer ou gérer le mot de passe pour ce site",
+    nav_downloads: "Téléchargements (Ctrl+J)",
+    nav_media: "Hub Média (Audio & Vidéo actifs)",
+    nav_split_view: "Vue séparée (Côte à côte)",
+    nav_power_saver: "Mode Économie d'énergie (Batterie PC portable)",
+    nav_main_menu: "Menu principal",
+    private_badge_label: "Privé",
+    private_ntp_desc: "Fenêtre de navigation privée — Aucun historique, aucun cookie ni cache ne sera conservé sur ce PC après fermeture.",
+    bm_bar_more: "Autres favoris",
+    split_left_tag: "Gauche",
+    split_right_tag: "Droite",
+    split_picker_title: "Ouvrir dans le panneau droit",
+    split_picker_sub: "Saisissez une adresse, lancez une recherche ou choisissez un onglet / favori.",
+    btn_open: "Ouvrir",
+    split_picker_tabs: "Onglets ouverts",
+    split_picker_quick: "Sites rapides & Favoris",
+    tuto0_surface_label: "2. Mode d'interface (Trou noir vs Soleil)",
+    surface_trou_noir: "Trou noir (OLED)",
+    surface_trou_noir_desc: "Noir profond OLED authentique",
+    surface_soleil_dark: "Soleil Sombre (Gris doux)",
+    surface_soleil_dark_desc: "Gris ardoise équilibré façon Brave",
+    surface_soleil_light: "Soleil Clair",
+    surface_soleil_light_desc: "Interface claire douce de jour",
+    eng_recommended: "Recommandé",
+    tuto2_engine_search_ph: "Rechercher un moteur (DuckDuckGo, Qwant, Kagi, Perplexity...)",
+    tuto2_mullvad_detected: "Mullvad VPN PC détecté — Lier à Singularity",
+    tuto2_mullvad_sub: "Routez Singularity via votre client Mullvad VPN installé (SOCKS5 10.64.0.1:1080) avec exceptions Split-Tunnel par site.",
+    btn_link_mullvad: "Lier Mullvad PC",
+    gen_downloads_title: "Téléchargements",
+    gen_dl_dir_title: "Dossier de téléchargement",
+    btn_choose_folder: "Choisir un dossier...",
+    btn_open_downloads: "Ouvrir les téléchargements",
+    gen_dl_ask_title: "Demander où enregistrer chaque fichier avant le téléchargement",
+    gen_dl_ask_desc: "Affiche une boîte de dialogue avant de démarrer chaque téléchargement.",
+    gen_dl_auto_open_title: "Ouvrir automatiquement les types de fichiers sûrs",
+    gen_dl_auto_open_desc: "Extensions sûres séparées par des virgules (ex. pdf, png, txt — exécutables toujours bloqués).",
+    app_surface_title: "Surface de l'interface (Trou noir vs Soleil)",
+    app_surface_desc: "Basculez entre Trou noir OLED pur, Soleil Sombre gris doux façon Brave, ou Soleil Clair.",
+    vault_never_title: "Sites en « Jamais » (mots de passe)",
+    vault_never_desc: "Singularity ne proposera plus d'enregistrer vos mots de passe sur ces domaines. Retirez un site pour réactiver la demande.",
+    mv_pc_split_title: "Lien Mullvad PC & Exceptions Split-Tunnel",
+    mv_pc_detect_title: "Client Mullvad VPN PC local",
+    mv_pc_detect_desc: "Liez Singularity directement à votre application Mullvad VPN installée (SOCKS5h 10.64.0.1:1080).",
+    mv_bypass_title: "Exceptions VPN par domaine (Connexion directe)",
+    mv_bypass_desc: "Les sites listés ici contournent le tunnel Mullvad (ex. netflix.com, banques).",
+    mv_bypass_ph: "Domaine à exclure du VPN (ex. netflix.com)",
+    perf_powersaver_title: "Mode Économie d'énergie (PC portable)",
+    perf_powersaver_desc: "Réduit les réveils en arrière-plan et la cadence des shaders pour prolonger l'autonomie.",
+    btn_kb_reset_all: "Tout réinitialiser",
+    kb_filter_ph: "Filtrer les raccourcis (ex. onglet, split, téléchargements, privé)..."
   };
 
   const I18N_EN_CACHE = {};
@@ -1263,20 +1404,83 @@
     }
   }
 
+  let bookmarksBarTree = [];
+  let bookmarksBarOverflowItems = [];
+  let bookmarksBarResizeObs = null;
+
+  function createFolderSvgNode() {
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.85");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const p = document.createElementNS(NS, "path");
+    p.setAttribute("d", "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z");
+    svg.appendChild(p);
+    return svg;
+  }
+
+  function updateBookmarksBarOverflow() {
+    const strip = document.getElementById("ntp-bookmarks-strip");
+    const overflowBtn = document.getElementById("btn-ntp-bm-overflow");
+    if (!strip || !overflowBtn) return;
+    const children = Array.from(strip.children).filter(el => el.classList.contains("ntp-bm-item"));
+    for (const ch of children) ch.style.display = "";
+    bookmarksBarOverflowItems = [];
+    if (!children.length) {
+      overflowBtn.style.display = "none";
+      return;
+    }
+    const maxW = strip.clientWidth;
+    if (maxW <= 40) {
+      overflowBtn.style.display = "none";
+      return;
+    }
+    let usedW = 0;
+    const gap = 3;
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      const w = ch.offsetWidth + (i > 0 ? gap : 0);
+      if (usedW + w <= maxW - 4) {
+        usedW += w;
+      } else {
+        ch.style.display = "none";
+        if (ch.__bmNode) bookmarksBarOverflowItems.push(ch.__bmNode);
+      }
+    }
+    overflowBtn.style.display = bookmarksBarOverflowItems.length > 0 ? "inline-flex" : "none";
+    if (bookmarksBarOverflowItems.length > 0) {
+      overflowBtn.title = L(
+        `More bookmarks (${bookmarksBarOverflowItems.length})`,
+        `Autres favoris (${bookmarksBarOverflowItems.length})`
+      );
+    }
+  }
+
   function renderBookmarksStrip() {
     const strip = document.getElementById("ntp-bookmarks-strip");
     if (!strip) return;
-    if (!strip.dataset.wheelWired) {
-      strip.dataset.wheelWired = "1";
-      strip.addEventListener("wheel", (e) => {
-        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-          e.preventDefault();
-          strip.scrollLeft += e.deltaY;
-        }
-      }, { passive: false });
+    if (!bookmarksBarResizeObs && typeof ResizeObserver === "function") {
+      bookmarksBarResizeObs = new ResizeObserver(() => {
+        requestAnimationFrame(updateBookmarksBarOverflow);
+      });
+      bookmarksBarResizeObs.observe(strip);
     }
     strip.replaceChildren();
-    if (!currentBookmarks || currentBookmarks.length === 0) {
+
+    // Prefer structured bookmarks_bar_tree (folders first on left, then root bookmarks)
+    const nodes = (Array.isArray(bookmarksBarTree) && bookmarksBarTree.length > 0)
+      ? bookmarksBarTree
+      : (Array.isArray(currentBookmarks)
+        ? currentBookmarks.map(b => ({ id: b.id, kind: "url", title: b.title, url: b.url, children: [] }))
+        : []);
+
+    if (nodes.length === 0) {
       const hint = document.createElement("span");
       hint.className = "ntp-bm-empty-hint";
       hint.textContent = L(
@@ -1284,42 +1488,73 @@
         "Aucun favori — importez depuis Chrome, Firefox, Edge ou un fichier .html exporté"
       );
       strip.appendChild(hint);
+      const ov = document.getElementById("btn-ntp-bm-overflow");
+      if (ov) ov.style.display = "none";
+      bookmarksBarOverflowItems = [];
       updateBookmarkStarState();
       return;
     }
-    for (const b of currentBookmarks) {
+
+    const folders = nodes.filter(n => n && n.kind === "folder");
+    const links = nodes.filter(n => n && n.kind !== "folder" && n.kind !== "separator" && n.url);
+    const ordered = folders.concat(links);
+
+    for (const node of ordered) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "ntp-bm-item";
-      btn.title = b.title ? `${b.title}\n${b.url}` : b.url;
-      btn.appendChild(createBookmarkIconNode(b.url));
-      const sp = document.createElement("span");
-      sp.className = "ntp-bm-label";
-      sp.textContent = b.title || b.url;
-      btn.appendChild(sp);
-      btn.addEventListener("click", (e) => {
-        if (window.__v3 && window.__v3.recordUrlUsage) {
-          window.__v3.recordUrlUsage(b.url, b.title, { typed: true, source: "bookmark" });
-        }
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          openBackgroundLazyTab(b.url, b.title);
-          return;
-        }
-        openUrlInActiveTab(b.url, b.title);
-      });
-      btn.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
-      btn.addEventListener("auxclick", (e) => {
-        if (e.button === 1) {
-          e.preventDefault();
-          if (window.__v3 && window.__v3.recordUrlUsage) {
-            window.__v3.recordUrlUsage(b.url, b.title, { typed: true, source: "bookmark" });
+      btn.__bmNode = node;
+      if (node.kind === "folder") {
+        btn.className = "ntp-bm-item ntp-bm-folder";
+        const count = Array.isArray(node.children) ? node.children.length : 0;
+        btn.title = `${node.title || L("Folder", "Dossier")} (${count})`;
+        btn.appendChild(createFolderSvgNode());
+        const sp = document.createElement("span");
+        sp.className = "ntp-bm-label";
+        sp.textContent = node.title || L("Folder", "Dossier");
+        btn.appendChild(sp);
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (typeof window.__sgOpenFloatingPopover === "function") {
+            window.__sgOpenFloatingPopover(btn, "bookmark_folder", 280, Math.min(380, Math.max(120, 62 + count * 34)), {
+              folder_id: node.id,
+              title: node.title || L("Folder", "Dossier"),
+              children: node.children || []
+            });
           }
-          openBackgroundLazyTab(b.url, b.title);
-        }
-      });
+        });
+      } else {
+        btn.className = "ntp-bm-item";
+        btn.title = node.title ? `${node.title}\n${node.url}` : node.url;
+        btn.appendChild(createBookmarkIconNode(node.url));
+        const sp = document.createElement("span");
+        sp.className = "ntp-bm-label";
+        sp.textContent = node.title || node.url;
+        btn.appendChild(sp);
+        btn.addEventListener("click", (e) => {
+          if (window.__v3 && window.__v3.recordUrlUsage) {
+            window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
+          }
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            openBackgroundLazyTab(node.url, node.title);
+            return;
+          }
+          openUrlInActiveTab(node.url, node.title);
+        });
+        btn.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+        btn.addEventListener("auxclick", (e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            if (window.__v3 && window.__v3.recordUrlUsage) {
+              window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
+            }
+            openBackgroundLazyTab(node.url, node.title);
+          }
+        });
+      }
       strip.appendChild(btn);
     }
+    requestAnimationFrame(updateBookmarksBarOverflow);
     updateBookmarkStarState();
   }
 
@@ -2574,17 +2809,61 @@
       if (t.id === activeTabId) activePill = pill;
     }
 
+    // Snapshot left positions for smooth FLIP tab-slide animation when tabs close or reorder
+    const prevLefts = new Map();
+    if (bootInitialized) {
+      for (const [tid, el] of existingPills.entries()) {
+        if (el && el.isConnected) {
+          prevLefts.set(tid, el.getBoundingClientRect().left);
+        }
+      }
+    }
+
     // Minimal DOM reconciliation: only move/insert/remove nodes that actually changed order!
     const desiredSet = new Set(desiredNodes);
+    let removedAny = false;
     for (let i = strip.children.length - 1; i >= 0; i--) {
       if (!desiredSet.has(strip.children[i])) {
         strip.children[i].remove();
+        removedAny = true;
       }
     }
+    let movedAny = false;
     for (let i = 0; i < desiredNodes.length; i++) {
       const node = desiredNodes[i];
       if (strip.children[i] !== node) {
         strip.insertBefore(node, strip.children[i] || null);
+        movedAny = true;
+      }
+    }
+
+    if (bootInitialized && (removedAny || movedAny) && prevLefts.size > 0) {
+      const animated = [];
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const node = desiredNodes[i];
+        if (!node.dataset || !node.dataset.tabId) continue;
+        const tid = Number(node.dataset.tabId);
+        const oldLeft = prevLefts.get(tid);
+        if (typeof oldLeft !== "number") continue;
+        const newLeft = node.getBoundingClientRect().left;
+        const dx = oldLeft - newLeft;
+        if (Math.abs(dx) > 1.5 && Math.abs(dx) < 640) {
+          node.style.transition = "none";
+          node.style.transform = `translateX(${dx.toFixed(1)}px)`;
+          animated.push(node);
+        }
+      }
+      if (animated.length > 0) {
+        void strip.offsetWidth;
+        requestAnimationFrame(() => {
+          for (const node of animated) {
+            node.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
+            node.style.transform = "";
+            setTimeout(() => {
+              if (node.style) node.style.transition = "";
+            }, 220);
+          }
+        });
       }
     }
 
@@ -2593,14 +2872,17 @@
       const sRect = strip.getBoundingClientRect();
       const pRect = activePill.getBoundingClientRect();
       if (pRect.left < sRect.left - 1) {
-        strip.scrollLeft = Math.max(0, strip.scrollLeft - (sRect.left - pRect.left) - 4);
+        strip.scrollTo({ left: Math.max(0, strip.scrollLeft - (sRect.left - pRect.left) - 6), behavior: "smooth" });
       } else if (pRect.right > sRect.right + 1) {
-        strip.scrollLeft = strip.scrollLeft + (pRect.right - sRect.right) + 4;
+        strip.scrollTo({ left: strip.scrollLeft + (pRect.right - sRect.right) + 6, behavior: "smooth" });
       }
     }
     requestAnimationFrame(updateTabsScrollArrows);
     if (window.__v3 && window.__v3.renderVerticalRail && document.body.classList.contains("vertical-tabs")) {
       window.__v3.renderVerticalRail();
+    }
+    if (window.__v3 && window.__v3.syncSplitBarTabs) {
+      window.__v3.syncSplitBarTabs();
     }
     updateRamStatusUI();
   }
@@ -2910,13 +3192,11 @@
   }
 
   function focusSearchForNewTab() {
-    if (anyModalOpen()) return;
+    if (anyModalOpen() || IS_POPOVER_MODE) return;
     const focusNow = () => {
-      const ntpInput = document.getElementById("ntp-search-input");
       const omni = document.getElementById("omnibar-input");
-      const target = (ntpInput && document.getElementById("ntp-view").style.display !== "none")
-        ? ntpInput
-        : omni;
+      const ntpInput = document.getElementById("ntp-search-input");
+      const target = omni || ntpInput;
       if (target) {
         target.value = "";
         const ntpDd = document.getElementById("ntp-omnibox-dropdown");
@@ -3113,13 +3393,44 @@
         toggleActiveBookmark();
         break;
       case "open_history":
-        openSheet("bookmarks");
+        if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("history");
+        else openSheet("bookmarks");
         break;
       case "open_settings":
         openSheet("general");
         break;
       case "toggle_private":
         togglePrivateMode();
+        break;
+      case "open_private_window":
+        if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window" });
+        else togglePrivateMode();
+        break;
+      case "move_tab_left": {
+        const idx = tabs.findIndex(t => t.id === activeTabId);
+        if (idx > 0) {
+          const [m] = tabs.splice(idx, 1);
+          tabs.splice(idx - 1, 0, m);
+          renderTabs(true);
+          persistOpenTabsIfEnabled(false);
+        }
+        break;
+      }
+      case "move_tab_right": {
+        const idx = tabs.findIndex(t => t.id === activeTabId);
+        if (idx >= 0 && idx < tabs.length - 1) {
+          const [m] = tabs.splice(idx, 1);
+          tabs.splice(idx + 1, 0, m);
+          renderTabs(true);
+          persistOpenTabsIfEnabled(false);
+        }
+        break;
+      }
+      case "toggle_split_view":
+        if (window.__v3 && window.__v3.toggleSplitView) window.__v3.toggleSplitView();
+        break;
+      case "toggle_power_saver":
+        if (typeof window.__sgTogglePowerSaver === "function") window.__sgTogglePowerSaver();
         break;
       case "toggle_fullscreen":
         toggleNativeFullscreen();
@@ -3149,7 +3460,8 @@
         if (window.__v3) window.__v3.stepFind(false);
         break;
       case "open_downloads":
-        if (window.__v3) window.__v3.openPopover("downloads");
+        if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+        else if (window.__v3) window.__v3.openPopover("downloads");
         break;
       case "open_audio_equalizer":
         if (window.__v3) window.__v3.openPopover("media");
@@ -3171,7 +3483,8 @@
         sendNativeIpc({ cmd: "hard_reload" });
         break;
       case "new_private_window":
-        togglePrivateMode();
+        if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window" });
+        else togglePrivateMode();
         break;
       case "devtools_toggle":
         sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
@@ -3209,8 +3522,11 @@
     sendNativeIpc({ cmd: "close_tab", tab_id: id });
     tabs.splice(idx, 1);
     pruneEmptyGroups();
+    if (window.__v3 && window.__v3.onTabClosedInSplit) {
+      window.__v3.onTabClosedInSplit(id);
+    }
     if (activeTabId === id) {
-      const next = tabs[Math.max(0, idx - 1)];
+      const next = tabs[Math.min(idx, tabs.length - 1)];
       activeTabId = next.id;
       const g = findTabGroup(next.groupId);
       if (g) g.collapsed = false;
@@ -3293,12 +3609,25 @@
     return openUrlInTab(targetTabId, rawUrl, explicitTitle, { background: false });
   }
 
+  const SEARCH_ENGINES_CATALOG = [
+    { id: "ecosia", name: "Ecosia", recommended: true, url: "https://www.ecosia.org/search?q=" },
+    { id: "google", name: "Google", url: "https://www.google.com/search?q=" },
+    { id: "brave", name: "Brave Search", url: "https://search.brave.com/search?q=" },
+    { id: "bing", name: "Bing (Edge)", url: "https://www.bing.com/search?q=" },
+    { id: "ddg", name: "DuckDuckGo", url: "https://duckduckgo.com/?q=" },
+    { id: "qwant", name: "Qwant", url: "https://www.qwant.com/?q=" },
+    { id: "startpage", name: "Startpage", url: "https://www.startpage.com/sp/search?query=" },
+    { id: "kagi", name: "Kagi", url: "https://kagi.com/search?q=" },
+    { id: "yahoo", name: "Yahoo", url: "https://search.yahoo.com/search?p=" },
+    { id: "perplexity", name: "Perplexity", url: "https://www.perplexity.ai/search?q=" }
+  ];
+
   function searchUrlForEngine(query, eng) {
     const q = encodeURIComponent(query);
-    if (eng === "google") return "https://www.google.com/search?q=" + q;
-    if (eng === "brave") return "https://search.brave.com/search?q=" + q;
-    if (eng === "qwant") return "https://www.qwant.com/?q=" + q;
-    if (eng === "startpage") return "https://www.startpage.com/sp/search?query=" + q;
+    const clean = String(eng || "ddg").toLowerCase();
+    if (clean === "duckduckgo") return "https://duckduckgo.com/?q=" + q;
+    const found = SEARCH_ENGINES_CATALOG.find(e => e.id === clean);
+    if (found) return found.url + q;
     return "https://duckduckgo.com/?q=" + q;
   }
 
@@ -3410,6 +3739,40 @@
       if (!tab || !tab.url) openSheet("bookmarks");
       return;
     }
+    const starBtn = document.getElementById("btn-bookmark-star");
+    const existing = (currentBookmarks || []).find(b => b && b.url === tab.url);
+    if (typeof window.__sgOpenFloatingPopover === "function" && starBtn) {
+      let bmEntry = existing;
+      if (!bmEntry) {
+        try {
+          const res = await apiPost("/api/bookmarks/add", {
+            url: tab.url,
+            title: tab.title || tab.url,
+            parent_id: "bookmark_bar"
+          });
+          const d = await res.json();
+          if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+          bmEntry = (currentBookmarks || []).find(b => b && b.url === tab.url) || {
+            id: (d.node && d.node.id) || "",
+            title: tab.title || tab.url,
+            url: tab.url
+          };
+          await refreshHeaderState(true);
+        } catch (_) {}
+      }
+      const folders = (bookmarksBarTree || []).filter(n => n && n.kind === "folder").map(f => ({
+        id: f.id,
+        title: f.title
+      }));
+      window.__sgOpenFloatingPopover(starBtn, "bookmark_editor", 340, 290, {
+        id: bmEntry ? bmEntry.id : "",
+        title: (bmEntry && bmEntry.title) || tab.title || tab.url,
+        url: tab.url,
+        folders,
+        is_new: !existing
+      });
+      return;
+    }
     try {
       const res = await apiPost("/api/bookmarks/toggle", {
         url: tab.url,
@@ -3423,10 +3786,26 @@
     } catch (_) {}
   }
 
+  function applyPrivateWindowChrome(isPriv) {
+    document.body.classList.toggle("private-window", !!isPriv);
+    const privBadge = document.getElementById("private-window-badge");
+    if (privBadge) privBadge.style.display = isPriv ? "inline-flex" : "none";
+    const privBanner = document.getElementById("private-ntp-banner");
+    if (privBanner) privBanner.style.display = isPriv ? "block" : "none";
+    const heroTitle = document.getElementById("ntp-hero-title");
+    if (heroTitle) {
+      heroTitle.textContent = isPriv
+        ? L("PRIVATE WINDOW", "NAVIGATION PRIVÉE")
+        : "SINGULARITY";
+    }
+    const oldBtn = document.getElementById("btn-private-mode");
+    if (oldBtn) oldBtn.classList.toggle("active-gold", !!isPriv);
+  }
+
   async function togglePrivateMode() {
     privateMode = !privateMode;
     closedTabsStack = closedTabsStack.filter(it => it && !it.isPrivate);
-    document.getElementById("btn-private-mode").classList.toggle("active-gold", privateMode);
+    applyPrivateWindowChrome(privateMode);
     await apiPost("/api/profile/update_prefs", { private_browsing: privateMode });
     sendNativeIpc({ cmd: "set_private_mode", enabled: privateMode });
     showToast(privateMode
@@ -3436,9 +3815,12 @@
   }
 
   async function saveDefaultEngine(eng) {
-    document.getElementById("search-engine").value = eng;
-    document.getElementById("gen-engine-select").value = eng;
-    await apiPost("/api/profile/update_prefs", { engine: eng });
+    const clean = String(eng || "ddg").toLowerCase();
+    const s1 = document.getElementById("search-engine");
+    const s2 = document.getElementById("gen-engine-select");
+    if (s1) { s1.value = clean; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s1); }
+    if (s2) { s2.value = clean; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s2); }
+    await apiPost("/api/profile/update_prefs", { engine: clean });
   }
 
   function syncStartupModeUI() {
@@ -3709,6 +4091,7 @@
     },
     {
       id: "aurore",
+      category: "space",
       nameEn: "Emerald Aurora",
       nameFr: "Aurore",
       descEn: "Boreal emerald-jade ring & polar shimmer.",
@@ -3720,6 +4103,66 @@
       colOuter: [0.04, 0.38, 0.34],
       colGlow: [0.36, 1.18, 0.84],
       bgTint: [0.005, 0.032, 0.022]
+    },
+    {
+      id: "foret",
+      category: "nature",
+      nameEn: "Emerald Forest",
+      nameFr: "Forêt",
+      descEn: "Misty twilight pines, golden sunbeams & fireflies.",
+      descFr: "Pins brumeux, rayons de soleil & lucioles dorées.",
+      preview: "linear-gradient(160deg, #062112 0%, #14532d 42%, #4ade80 76%, #05160c 100%)",
+      shaderMode: 3,
+      colHot: [0.88, 1.24, 0.72],
+      colMid: [0.16, 0.54, 0.28],
+      colOuter: [0.03, 0.16, 0.08],
+      colGlow: [0.64, 1.05, 0.56],
+      bgTint: [0.02, 0.08, 0.04]
+    },
+    {
+      id: "ocean",
+      category: "nature",
+      nameEn: "Deep Ocean",
+      nameFr: "Océan",
+      descEn: "Rolling twilight waves & shimmering horizon.",
+      descFr: "Houle nocturne apaisante & reflets argentés à l'horizon.",
+      preview: "linear-gradient(165deg, #061b33 0%, #0369a1 45%, #7dd3fc 74%, #020c1a 100%)",
+      shaderMode: 4,
+      colHot: [0.85, 1.15, 1.40],
+      colMid: [0.10, 0.44, 0.72],
+      colOuter: [0.02, 0.10, 0.24],
+      colGlow: [0.42, 0.82, 1.15],
+      bgTint: [0.015, 0.05, 0.11]
+    },
+    {
+      id: "riviere",
+      category: "nature",
+      nameEn: "Crystal River",
+      nameFr: "Rivière",
+      descEn: "Flowing turquoise valley stream & water caustics.",
+      descFr: "Rivière turquoise cristalline & reflets fluides.",
+      preview: "linear-gradient(160deg, #052627 0%, #0f766e 44%, #5eead4 76%, #031516 100%)",
+      shaderMode: 5,
+      colHot: [0.76, 1.32, 1.24],
+      colMid: [0.12, 0.62, 0.58],
+      colOuter: [0.02, 0.18, 0.20],
+      colGlow: [0.36, 0.96, 0.88],
+      bgTint: [0.015, 0.075, 0.08]
+    },
+    {
+      id: "montagnes",
+      category: "nature",
+      nameEn: "Alpine Mountains",
+      nameFr: "Montagnes",
+      descEn: "Layered alpine ridges, mist & alpenglow sky.",
+      descFr: "Crêtes alpines brumeuses, neige & lueur crépusculaire.",
+      preview: "linear-gradient(160deg, #171b33 0%, #4338ca 44%, #c7d2fe 76%, #0a0c18 100%)",
+      shaderMode: 6,
+      colHot: [1.18, 1.02, 1.34],
+      colMid: [0.32, 0.36, 0.68],
+      colOuter: [0.07, 0.09, 0.20],
+      colGlow: [0.72, 0.78, 1.18],
+      bgTint: [0.04, 0.045, 0.11]
     }
   ];
 
@@ -3732,6 +4175,40 @@
   }
   function themeDisplayDesc(t) {
     return currentLang === "fr" ? t.descFr : t.descEn;
+  }
+
+  function applySurfaceMode(mode) {
+    const valid = (mode === "soleil_dark" || mode === "soleil_light" || mode === "trou_noir") ? mode : "trou_noir";
+    activeSurfaceMode = valid;
+    if (valid === "trou_noir") {
+      document.documentElement.removeAttribute("data-surface");
+    } else {
+      document.documentElement.setAttribute("data-surface", valid);
+    }
+    document.querySelectorAll(".surface-choice-card[data-surface]").forEach(btn => {
+      btn.classList.toggle("selected", btn.dataset.surface === valid);
+    });
+    try {
+      const iframe = document.getElementById("v3-internal-iframe");
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage({
+          type: "sg-theme",
+          theme: valid === "trou_noir" ? activeThemeId : "soleil",
+          surface_mode: valid
+        }, "*");
+      }
+    } catch (_) {}
+  }
+
+  async function selectSurfaceMode(mode, silent) {
+    applySurfaceMode(mode);
+    await apiPost("/api/profile/update_prefs", { surface_mode: activeSurfaceMode }).catch(() => {});
+    if (!silent) {
+      const lbl = activeSurfaceMode === "soleil_light"
+        ? L("Sun Light", "Soleil Clair")
+        : (activeSurfaceMode === "soleil_dark" ? L("Sun Dark", "Soleil Sombre") : L("Black Hole (OLED)", "Trou noir (OLED)"));
+      showToast(L(`Surface mode: ${lbl}`, `Mode d'interface : ${lbl}`));
+    }
   }
 
   function applyCosmicTheme(themeId) {
@@ -3761,44 +4238,57 @@
   }
 
   function renderThemeGalleries() {
+    const spaceThemes = COSMIC_THEMES.filter(t => t.category !== "nature");
+    const natureThemes = COSMIC_THEMES.filter(t => t.category === "nature");
     ["settings-theme-grid", "tuto-theme-grid"].forEach(gridId => {
       const grid = document.getElementById(gridId);
       if (!grid) return;
       const isTutoGrid = gridId === "tuto-theme-grid";
       const hidePreselection = isTutoGrid && tutorialMandatoryLock && !onboardThemePicked;
       grid.replaceChildren();
-      for (const t of COSMIC_THEMES) {
-        const isSelected = !hidePreselection && t.id === activeThemeId;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "theme-card" + (isSelected ? " selected" : "");
-        btn.dataset.themeId = t.id;
-        btn.addEventListener("click", () => selectCosmicTheme(t.id, isTutoGrid));
 
-        const orb = document.createElement("div");
-        orb.className = "theme-preview-orb";
-        orb.style.background = t.preview;
-        btn.appendChild(orb);
+      const appendGroup = (titleText, list) => {
+        const hdr = document.createElement("div");
+        hdr.className = "theme-cat-header";
+        hdr.textContent = titleText;
+        grid.appendChild(hdr);
 
-        const nm = document.createElement("div");
-        nm.className = "theme-card-name";
-        const sp = document.createElement("span");
-        sp.textContent = themeDisplayName(t);
-        nm.appendChild(sp);
-        if (isSelected) {
-          const tag = document.createElement("span");
-          tag.style.cssText = "font-size:10px;color:var(--gold-bright);font-family:var(--font-mono);";
-          tag.textContent = L("ACTIVE", "ACTIF");
-          nm.appendChild(tag);
+        for (const t of list) {
+          const isSelected = !hidePreselection && t.id === activeThemeId;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "theme-card" + (isSelected ? " selected" : "");
+          btn.dataset.themeId = t.id;
+          btn.addEventListener("click", () => selectCosmicTheme(t.id, isTutoGrid));
+
+          const orb = document.createElement("div");
+          orb.className = "theme-preview-orb";
+          orb.style.background = t.preview;
+          btn.appendChild(orb);
+
+          const nm = document.createElement("div");
+          nm.className = "theme-card-name";
+          const sp = document.createElement("span");
+          sp.textContent = themeDisplayName(t);
+          nm.appendChild(sp);
+          if (isSelected) {
+            const tag = document.createElement("span");
+            tag.style.cssText = "font-size:10px;color:var(--gold-bright);font-family:var(--font-mono);";
+            tag.textContent = L("ACTIVE", "ACTIF");
+            nm.appendChild(tag);
+          }
+          btn.appendChild(nm);
+
+          const ds = document.createElement("div");
+          ds.className = "theme-card-desc";
+          ds.textContent = themeDisplayDesc(t);
+          btn.appendChild(ds);
+          grid.appendChild(btn);
         }
-        btn.appendChild(nm);
+      };
 
-        const ds = document.createElement("div");
-        ds.className = "theme-card-desc";
-        ds.textContent = themeDisplayDesc(t);
-        btn.appendChild(ds);
-        grid.appendChild(btn);
-      }
+      appendGroup(L("Space", "Espace"), spaceThemes);
+      appendGroup(L("Nature", "Nature"), natureThemes);
     });
   }
 
@@ -3829,11 +4319,42 @@
   }
 
   function pickOnboardEngine(eng, btn) {
-    onboardEngine = eng;
-    document.querySelectorAll("#onboard-engines .eng-choice").forEach(b => {
-      b.classList.toggle("selected", b.dataset.eng === eng);
+    onboardEngine = eng || "ecosia";
+    document.querySelectorAll("#onboard-engines .eng-choice[data-eng], #onboard-engines-all-list .eng-choice[data-eng]").forEach(b => {
+      b.classList.toggle("selected", b.dataset.eng === onboardEngine);
     });
     updateOnboardingSummaryText();
+  }
+
+  function renderOnboardMoreEngines(filterQuery) {
+    const box = document.getElementById("onboard-engines-all-list");
+    if (!box) return;
+    const q = String(filterQuery || "").trim().toLowerCase();
+    box.replaceChildren();
+    for (const eng of SEARCH_ENGINES_CATALOG) {
+      if (q && !eng.name.toLowerCase().includes(q) && !eng.id.toLowerCase().includes(q)) continue;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "eng-choice" + (eng.id === onboardEngine ? " selected" : "");
+      b.dataset.eng = eng.id;
+      b.textContent = eng.name + (eng.recommended ? " ★" : "");
+      b.addEventListener("click", () => pickOnboardEngine(eng.id, b));
+      box.appendChild(b);
+    }
+  }
+
+  function suggestEngineFromDetectedBrowsers(browsers) {
+    if (!Array.isArray(browsers) || !browsers.length) return;
+    const ids = browsers.map(b => String(b.id || b.name || "").toLowerCase());
+    if (ids.some(s => s.includes("edge"))) {
+      if (!onboardEngine || onboardEngine === "ddg") pickOnboardEngine("bing");
+    } else if (ids.some(s => s.includes("brave"))) {
+      if (!onboardEngine || onboardEngine === "ddg") pickOnboardEngine("brave");
+    } else if (ids.some(s => s.includes("chrome"))) {
+      if (!onboardEngine || onboardEngine === "ddg") pickOnboardEngine("google");
+    } else if (!onboardEngine || onboardEngine === "ddg") {
+      pickOnboardEngine("ecosia");
+    }
   }
 
   async function pickOnboardLanguage(lang) {
@@ -4012,6 +4533,7 @@
       selectedImportBrowserIds = new Set();
       const firstWithTabs = detectedImportBrowsers.find(b => b.open_tabs_count > 0);
       if (firstWithTabs) selectedImportBrowserIds.add(firstWithTabs.id);
+      suggestEngineFromDetectedBrowsers(detectedImportBrowsers);
       renderTutorialBrowsersList();
     } catch (_) {
       listEl.replaceChildren();
@@ -4195,13 +4717,16 @@
       language: currentLang,
       engine: onboardEngine,
       theme_id: activeThemeId,
+      surface_mode: activeSurfaceMode,
       tab_unload_mode: tabUnloadMode,
       tab_unload_custom_minutes: tabUnloadCustomMinutes
     });
     tutorialMandatoryLock = false;
     document.getElementById("onboarding-overlay").classList.remove("open");
-    document.getElementById("search-engine").value = onboardEngine;
-    document.getElementById("gen-engine-select").value = onboardEngine;
+    const se = document.getElementById("search-engine");
+    const ge = document.getElementById("gen-engine-select");
+    if (se) { se.value = onboardEngine; if (window.__sgRefreshSelect) window.__sgRefreshSelect(se); }
+    if (ge) { ge.value = onboardEngine; if (window.__sgRefreshSelect) window.__sgRefreshSelect(ge); }
     sendNativeIpc({ cmd: "set_overlay", open: false });
     syncViewportToActiveTab("activate");
     showToast(L("Welcome to Singularity! Preferences saved", "Bienvenue sur Singularity ! Configuration enregistrée"));
@@ -4394,6 +4919,67 @@
         showToast(L("Full reset completed", "Réinitialisation complète effectuée"));
       }
     }
+    if (msg.popover_action && typeof window.__sgHandlePopoverAction === "function") {
+      window.__sgHandlePopoverAction(msg.popover_action.action, msg.popover_action.payload || {});
+      return;
+    }
+    if (msg.open_downloads_page) {
+      if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+      return;
+    }
+    if (msg.toast_action) {
+      const tk = String(msg.toast_action.kind || "");
+      const ta = String(msg.toast_action.arg || "");
+      if (tk === "reveal_download" && ta) {
+        sendNativeIpc({ cmd: "reveal_download", path: ta });
+      } else if (tk === "open_downloads") {
+        if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+      } else if (tk === "open_settings") {
+        openSheet(ta || "general");
+      } else if (tk === "custom_cb" && typeof toastClickActionCb === "function") {
+        const cb = toastClickActionCb;
+        toastClickActionCb = null;
+        try { cb(); } catch (_) {}
+      }
+      return;
+    }
+    if (typeof msg.media_focus_tab === "number" && msg.media_focus_tab > 0) {
+      activateTab(Number(msg.media_focus_tab));
+      return;
+    }
+    if (typeof msg.media_close_tab === "number" && msg.media_close_tab > 0) {
+      closeTab(Number(msg.media_close_tab));
+      return;
+    }
+    if (msg.download_dir_picked || typeof msg.effective_download_dir === "string") {
+      const dirVal = String(msg.effective_download_dir || msg.download_dir || "");
+      const el = document.getElementById("gen-download-dir-val");
+      if (el && dirVal) el.textContent = dirVal;
+      if (msg.download_dir_picked && dirVal) {
+        showToast(L(`Download folder updated: ${dirVal}`, `Dossier de téléchargement mis à jour : ${dirVal}`));
+      }
+      if (msg.download_dir_picked) return;
+    }
+    if (msg.downloads_changed || msg.download_update) {
+      if (typeof window.__sgOnDownloadUpdate === "function") {
+        window.__sgOnDownloadUpdate(msg.download_update || null);
+      }
+      if (IS_POPOVER_MODE) return;
+    }
+    if (msg.adblock_tab_stats) {
+      if (typeof window.__sgOnAdblockTabStats === "function") {
+        window.__sgOnAdblockTabStats(msg.adblock_tab_stats);
+      }
+      if (IS_POPOVER_MODE) return;
+    }
+    if (msg.password_save_prompt) {
+      if (typeof window.__sgOnPasswordSavePrompt === "function") {
+        window.__sgOnPasswordSavePrompt(msg.password_save_prompt);
+      }
+      return;
+    }
+    if (IS_POPOVER_MODE) return;
+
     if (msg.download_started && msg.download_started.filename) {
       const fn = String(msg.download_started.filename);
       showToast(L(`Downloading ${fn}...`, `Téléchargement de ${fn}...`), null, 3400);
@@ -4406,7 +4992,7 @@
         showToast(
           L(`Downloaded ${fn} — click to open folder`, `${fn} téléchargé — cliquer pour ouvrir le dossier`),
           dlPath ? () => sendNativeIpc({ cmd: "reveal_download", path: dlPath }) : null,
-          6500
+          { durationMs: 6500, actionKind: dlPath ? "reveal_download" : "open_downloads", actionArg: dlPath }
         );
       } else {
         showToast(L(`Download failed: ${fn}`, `Échec du téléchargement : ${fn}`), null, 4500);
@@ -7127,11 +7713,13 @@
       document.getElementById("gen-blocked-count").textContent = st.blocked_requests || 0;
 
       const tokBadge = document.getElementById("tokens-count-badge");
-      if (st.encrypted_tokens_count > 0) {
-        tokBadge.style.display = "inline-flex";
-        tokBadge.textContent = st.encrypted_tokens_count;
-      } else {
-        tokBadge.style.display = "none";
+      if (tokBadge) {
+        if (st.encrypted_tokens_count > 0) {
+          tokBadge.style.display = "inline-flex";
+          tokBadge.textContent = st.encrypted_tokens_count;
+        } else {
+          tokBadge.style.display = "none";
+        }
       }
 
       const dot = document.getElementById("vpn-dot");
@@ -7139,26 +7727,40 @@
       const lbl = document.getElementById("vpn-label");
       const ktext = document.getElementById("ntp-kicker-text");
 
-      if (st.killswitch_blocked) {
-        dot.classList.add("locked");
-        kdot.classList.add("locked");
-        lbl.textContent = "Kill-Switch";
-        ktext.textContent = L(`Singularity ${ver} · Kill-Switch Active`, `Singularity ${ver} · Kill-Switch Actif`);
-      } else if (st.mullvad_connected) {
-        dot.classList.remove("locked");
-        kdot.classList.remove("locked");
-        lbl.textContent = st.mullvad_real_tunnel ? "WireGuard" : "WG (Sim)";
-        ktext.textContent = st.mullvad_real_tunnel
-          ? `Singularity ${ver} · WireGuard (${st.mullvad_route})`
-          : `Singularity ${ver} · WireGuard Simulation (${st.mullvad_route})`;
-      } else {
-        dot.classList.remove("locked");
-        kdot.classList.remove("locked");
-        lbl.textContent = L("Shield", "Bouclier");
-        ktext.textContent = L(
-          `Singularity ${ver} · .singularity Vault (${st.encrypted_tokens_count} session${st.encrypted_tokens_count === 1 ? "" : "s"})`,
-          `Singularity ${ver} · Coffre .singularity (${st.encrypted_tokens_count} session${st.encrypted_tokens_count > 1 ? "s" : ""})`
-        );
+      if (dot && kdot && lbl && ktext) {
+        if (st.killswitch_blocked) {
+          dot.classList.add("locked");
+          kdot.classList.add("locked");
+          lbl.textContent = "Kill-Switch";
+          ktext.textContent = L(`Singularity ${ver} · Kill-Switch Active`, `Singularity ${ver} · Kill-Switch Actif`);
+        } else if (st.mullvad_connected || st.mullvad_linked) {
+          dot.classList.remove("locked");
+          kdot.classList.remove("locked");
+          lbl.textContent = st.mullvad_linked ? "Mullvad PC" : (st.mullvad_real_tunnel ? "WireGuard" : "WG (Sim)");
+          ktext.textContent = st.mullvad_linked
+            ? `Singularity ${ver} · Mullvad PC (10.64.0.1:1080)`
+            : (st.mullvad_real_tunnel
+              ? `Singularity ${ver} · WireGuard (${st.mullvad_route})`
+              : `Singularity ${ver} · WireGuard Simulation (${st.mullvad_route})`);
+        } else {
+          dot.classList.remove("locked");
+          kdot.classList.remove("locked");
+          lbl.textContent = L("Shield", "Bouclier");
+          ktext.textContent = L(
+            `Singularity ${ver} · .singularity Vault (${st.encrypted_tokens_count} session${st.encrypted_tokens_count === 1 ? "" : "s"})`,
+            `Singularity ${ver} · Coffre .singularity (${st.encrypted_tokens_count} session${st.encrypted_tokens_count > 1 ? "s" : ""})`
+          );
+        }
+      }
+
+      if (Array.isArray(st.bookmarks_bar_tree)) {
+        bookmarksBarTree = st.bookmarks_bar_tree;
+      }
+      if (Array.isArray(st.bookmarks)) {
+        currentBookmarks = st.bookmarks;
+      }
+      if (typeof window.__sgSyncExtendedState === "function") {
+        window.__sgSyncExtendedState(st);
       }
 
       if (Array.isArray(st.extensions)) {
@@ -7189,20 +7791,27 @@
       if (!bootInitialized) {
         bootInitialized = true;
         currentBookmarks = st.bookmarks || [];
+        if (Array.isArray(st.bookmarks_bar_tree)) bookmarksBarTree = st.bookmarks_bar_tree;
         restoreSessionEnabled = !!st.restore_session;
         privateMode = !!st.private_browsing;
         applyLanguage(st.language || "en");
+        applySurfaceMode(st.surface_mode || "trou_noir");
         applyCosmicTheme(st.theme_id || "singularity");
-        document.getElementById("btn-private-mode").classList.toggle("active-gold", privateMode);
-        const eng = st.default_search_engine || "ddg";
+        applyPrivateWindowChrome(privateMode);
+        const eng = st.default_search_engine || "ecosia";
         onboardEngine = eng;
-        document.getElementById("search-engine").value = eng;
-        document.getElementById("gen-engine-select").value = eng;
+        const se = document.getElementById("search-engine");
+        const ge = document.getElementById("gen-engine-select");
+        if (se) { se.value = eng; if (window.__sgRefreshSelect) window.__sgRefreshSelect(se); }
+        if (ge) { ge.value = eng; if (window.__sgRefreshSelect) window.__sgRefreshSelect(ge); }
         syncStartupModeUI();
         syncAppearanceLiveToggles();
         hydrateVisualRegistrySettings(false);
         renderBookmarksStrip();
         if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
+        if (!IS_POPOVER_MODE && typeof window.__sgScheduleStartupUpdateCheck === "function") {
+          window.__sgScheduleStartupUpdateCheck();
+        }
 
         let restoredCount = 0;
         let restoredActiveMedia = 0;
@@ -7535,6 +8144,111 @@
         return result;
       }
 
+      vec3 renderNatureScene(vec2 uv, float mode) {
+        vec3 result = vec3(0.0);
+        float t = u_time;
+        vec2 p = uv + vec2(u_mouse.x * 0.04, u_mouse.y * 0.025);
+
+        if (mode < 3.5) {
+          // Mode 3: Emerald Forest (layered pines, mist, sunlit god rays, fireflies)
+          float skyGrad = clamp(p.y * 0.9 + 0.55, 0.0, 1.0);
+          vec3 col = mix(u_colOuter * 1.4, u_colMid * 0.55, skyGrad);
+          float rayAngle = p.x * 1.6 - p.y * 0.65 + 0.25;
+          float nRay = texture2D(u_noise, vec2(rayAngle * 0.35 + t * 0.008, 0.2)).r;
+          float beams = pow(max(0.0, 1.0 - abs(rayAngle) * 0.72), 2.0) * (0.45 + 0.85 * nRay) * smoothstep(-0.25, 0.55, p.y);
+          col += u_colHot * beams * 0.42;
+
+          for (int l = 0; l < 4; l++) {
+            float fl = float(l);
+            float scale = 2.6 + fl * 1.9;
+            float baseH = 0.04 - fl * 0.13;
+            float sway = sin(t * (0.35 + fl * 0.08) + p.x * scale) * 0.006;
+            vec3 tn = texture2D(u_noise, vec2((p.x + sway) * (0.18 + fl * 0.09) + fl * 0.23, 0.4 + fl * 0.11)).rgb;
+            float ridge = baseH + (tn.r * 0.14 + tn.g * 0.08) + sin(p.x * scale * 5.0 + fl * 2.1) * 0.024;
+            float mask = smoothstep(ridge + 0.012, ridge - 0.008, p.y);
+            float mist = exp(-max(p.y - (baseH - 0.06), 0.0) * 7.0) * (0.28 - fl * 0.04);
+            col += u_colGlow * mist * 0.18;
+            vec3 layerCol = mix(u_colOuter * (1.2 - fl * 0.22), u_colMid * 0.42, (3.0 - fl) * 0.25);
+            col = mix(col, layerCol, mask);
+          }
+
+          vec2 fUv = p * 9.0 + vec2(t * 0.06, -t * 0.08);
+          vec3 fn = texture2D(u_noise, fUv * 0.09).rgb;
+          float firefly = smoothstep(0.84, 0.98, fn.r * fn.g) * (0.5 + 0.5 * sin(t * 2.4 + fn.b * 12.0));
+          col += u_colHot * firefly * 0.95;
+          result = col;
+        } else if (mode < 4.5) {
+          // Mode 4: Deep Ocean (horizon, animated swells, moonlight/sunlight shimmer path)
+          float horizon = 0.06;
+          if (p.y >= horizon) {
+            float sy = clamp((p.y - horizon) * 1.6, 0.0, 1.0);
+            vec3 sky = mix(u_colMid * 0.65, u_colOuter * 1.1, pow(sy, 0.65));
+            float moonDist = length(p - vec2(0.18, 0.28));
+            sky += u_colHot * exp(-moonDist * 8.5) * 1.15 + u_colGlow * exp(-moonDist * 2.4) * 0.35;
+            vec3 cl = texture2D(u_noise, vec2(p.x * 0.25 + t * 0.008, p.y * 0.45)).rgb;
+            sky += u_colGlow * smoothstep(0.45, 0.85, cl.r) * (1.0 - sy) * 0.16;
+            result = sky;
+          } else {
+            float depth = max(horizon - p.y, 0.004);
+            vec2 wp = vec2(p.x / (depth * 1.85), 0.35 / depth);
+            vec3 w1 = texture2D(u_noise, wp * vec2(0.22, 0.16) + vec2(t * 0.025, -t * 0.065)).rgb;
+            vec3 w2 = texture2D(u_noise, wp * vec2(0.48, 0.34) + vec2(-t * 0.032, -t * 0.095)).rgb;
+            float wave = w1.r * 0.6 + w2.g * 0.4;
+            vec3 water = mix(u_colOuter * 1.1, u_colMid * 0.82, clamp(wave * 1.15, 0.0, 1.0));
+            float reflSpread = 0.06 + depth * 0.55;
+            float reflMask = exp(-pow((p.x - 0.18 + (wave - 0.5) * 0.14) / reflSpread, 2.0));
+            float sparkle = pow(clamp(wave, 0.0, 1.0), 3.0) * reflMask;
+            water += u_colHot * sparkle * 1.45 + u_colGlow * exp(-depth * 7.5) * 0.36;
+            result = water;
+          }
+        } else if (mode < 5.5) {
+          // Mode 5: Crystal River (winding stream valley with flowing turquoise caustics)
+          float curve = sin(p.y * 3.4 + 0.5) * 0.18 + cos(p.y * 1.8) * 0.08;
+          float riverHalfW = mix(0.08, 0.34, clamp(0.55 - p.y, 0.0, 1.0));
+          float distR = abs(p.x - curve);
+          float inRiver = smoothstep(riverHalfW + 0.05, riverHalfW - 0.03, distR);
+
+          vec2 flowUv1 = vec2((p.x - curve) * 1.4, p.y * 1.6 + t * 0.18);
+          vec2 flowUv2 = vec2((p.x - curve) * 2.6 + 0.3, p.y * 2.8 + t * 0.27);
+          vec3 c1 = texture2D(u_noise, flowUv1 * 0.28).rgb;
+          vec3 c2 = texture2D(u_noise, flowUv2 * 0.28).rgb;
+          float caustics = pow(clamp(c1.r * 0.55 + c2.g * 0.55, 0.0, 1.0), 2.4);
+
+          vec3 riverCol = mix(u_colOuter * 1.4, u_colMid * 0.95, 0.45 + 0.55 * c1.b);
+          riverCol += u_colHot * caustics * 0.95 + u_colGlow * smoothstep(riverHalfW - 0.06, riverHalfW, distR) * 0.22;
+
+          vec3 bankN = texture2D(u_noise, vec2(p.x * 0.32, p.y * 0.32 + 0.15)).rgb;
+          vec3 bankCol = mix(u_colOuter * 0.85, u_colMid * 0.35, bankN.r * 0.7);
+          float mist = exp(-max(p.y + 0.15, 0.0) * 2.2) * 0.16;
+          vec3 col = mix(bankCol, riverCol, inRiver) + u_colGlow * mist;
+          float skyMask = smoothstep(0.18, 0.46, p.y);
+          vec3 skyCol = mix(u_colMid * 0.55, u_colOuter * 1.1, clamp(p.y, 0.0, 1.0));
+          result = mix(col, skyCol, skyMask);
+        } else {
+          // Mode 6: Alpine Mountains (layered ridges, snow peaks, drifting clouds & alpenglow)
+          float sy = clamp(p.y * 0.85 + 0.48, 0.0, 1.0);
+          vec3 col = mix(u_colHot * 0.48, u_colOuter * 1.15, pow(sy, 0.78));
+          vec3 cl1 = texture2D(u_noise, vec2(p.x * 0.22 + t * 0.010, p.y * 0.35)).rgb;
+          col += u_colGlow * smoothstep(0.46, 0.88, cl1.r) * smoothstep(0.02, 0.48, p.y) * 0.22;
+
+          for (int m = 0; m < 4; m++) {
+            float fm = float(m);
+            vec3 mn1 = texture2D(u_noise, vec2(p.x * (0.14 + fm * 0.07) + fm * 0.31, 0.25 + fm * 0.17)).rgb;
+            vec3 mn2 = texture2D(u_noise, vec2(p.x * (0.34 + fm * 0.12) + fm * 0.19, 0.65)).rgb;
+            float ridgeH = (0.14 - fm * 0.12) + abs(mn1.r - 0.45) * (0.36 - fm * 0.05) + mn2.g * 0.07;
+            float mask = smoothstep(ridgeH + 0.008, ridgeH - 0.006, p.y);
+            float snow = smoothstep(ridgeH - 0.055, ridgeH - 0.010, p.y) * smoothstep(0.02, 0.18, ridgeH);
+            vec3 mCol = mix(u_colMid * (0.62 - fm * 0.12), u_colOuter * (1.2 - fm * 0.16), fm * 0.3);
+            mCol = mix(mCol, u_colHot * 0.92, snow * (0.65 - fm * 0.12));
+            float fog = exp(-max(p.y - (ridgeH - 0.18), 0.0) * 6.5) * 0.16;
+            col += u_colGlow * fog;
+            col = mix(col, mCol, mask);
+          }
+          result = col;
+        }
+        return result;
+      }
+
       void main() {
         vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / max(min(u_res.x, u_res.y), 1.0);
         float p = clamp(u_plunge, 0.0, 1.0);
@@ -7566,7 +8280,9 @@
 
         vec3 accumColor = vec3(0.0);
 
-        if (u_themeMode >= 0.5) {
+        if (u_themeMode >= 2.5) {
+          accumColor = renderNatureScene(uv, u_themeMode);
+        } else if (u_themeMode >= 0.5) {
           accumColor = renderSolarOrEclipse(ro, rd, uv, u_themeMode >= 1.5);
         } else {
           vec3 pos = ro;
@@ -7853,6 +8569,60 @@
     onEnter("ntp-search-input", (el) => executeNtpSearch(el.value));
     onId("search-engine", "change", (e) => saveDefaultEngine(e.currentTarget.value));
 
+    // Redirect clicks / focus / typing on NTP search bar cleanly to top-center #omnibar-input
+    const redirectNtpToOmnibar = (seedChar) => {
+      const omni = document.getElementById("omnibar-input");
+      if (!omni) return;
+      if (typeof seedChar === "string" && seedChar) {
+        omni.value = (omni.value || "") + seedChar;
+        omni.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      omni.focus();
+      try { omni.setSelectionRange(omni.value.length, omni.value.length); } catch (_) {}
+    };
+    const ntpBar = document.getElementById("ntp-search-bar");
+    if (ntpBar) {
+      ntpBar.addEventListener("mousedown", (e) => {
+        if (e.target && e.target.closest && e.target.closest("select, .sg-select")) return;
+        e.preventDefault();
+        redirectNtpToOmnibar("");
+      });
+    }
+    const ntpInp = document.getElementById("ntp-search-input");
+    if (ntpInp) {
+      ntpInp.addEventListener("focus", () => {
+        if (!anyModalOpen()) redirectNtpToOmnibar("");
+      });
+      ntpInp.addEventListener("input", () => {
+        const val = ntpInp.value;
+        if (val) {
+          ntpInp.value = "";
+          redirectNtpToOmnibar(val);
+        }
+      });
+    }
+
+    // Surface mode buttons (Appearance Settings + Onboarding Step 1)
+    document.querySelectorAll(".surface-choice-card[data-surface]").forEach(el => {
+      el.addEventListener("click", () => {
+        const inOnboard = !!el.closest("#onboarding-overlay");
+        selectSurfaceMode(el.dataset.surface, inOnboard);
+      });
+    });
+
+    // Onboarding "+" more engines button + search filter
+    onClick("btn-onboard-more-engines", () => {
+      const drawer = document.getElementById("onboard-engines-more");
+      if (!drawer) return;
+      const open = drawer.style.display === "none" || !drawer.style.display;
+      drawer.style.display = open ? "flex" : "none";
+      if (open) {
+        renderOnboardMoreEngines("");
+        document.getElementById("onboard-engine-search")?.focus();
+      }
+    });
+    onId("onboard-engine-search", "input", (e) => renderOnboardMoreEngines(e.currentTarget.value));
+
     onClick("btn-tuto-skip", () => skipTutorial());
     document.querySelectorAll("#onboard-lang-grid .lang-choice-card[data-lang]").forEach(el => {
       el.addEventListener("click", () => pickOnboardLanguage(el.dataset.lang));
@@ -8029,21 +8799,31 @@
   renderThemeGalleries();
   renderTabs(false);
   updateDrmBadge(getActiveTab());
-  initBlackHoleRenderer();
-  refreshHeaderState();
-  setInterval(() => {
-    if (!document.hidden) refreshHeaderState(false);
-  }, 10000);
-  // Keep exact SPA URLs (YouTube watch?v=..., Twitch, Discord) synced with minimal IPC overhead
-  setInterval(() => {
-    if (document.hidden) return;
-    const t = getActiveTab();
-    if (t && t.url && !isInternalUiUrl(t.url) && !anyModalOpen()) {
-      sendNativeIpc({ cmd: "sync_tab_url", tab_id: t.id });
-    }
-  }, 8000);
-  // Periodically unload inactive tabs from RAM according to the active 4-mode RAM policy
-  setInterval(sweepInactiveTabsForRam, 30000);
+  if (!IS_POPOVER_MODE) {
+    initBlackHoleRenderer();
+    refreshHeaderState();
+    setInterval(() => {
+      if (!document.hidden) refreshHeaderState(false);
+    }, 10000);
+    // Keep exact SPA URLs (YouTube watch?v=..., Twitch, Discord) synced with minimal IPC overhead
+    setInterval(() => {
+      if (document.hidden) return;
+      const t = getActiveTab();
+      if (t && t.url && !isInternalUiUrl(t.url) && !anyModalOpen()) {
+        sendNativeIpc({ cmd: "sync_tab_url", tab_id: t.id });
+      }
+    }, 8000);
+    // Periodically unload inactive tabs from RAM according to the active 4-mode RAM policy
+    setInterval(sweepInactiveTabsForRam, 30000);
+  } else {
+    // Lightweight state hydration for ?popover=1 (theme, language, surface mode)
+    apiFetch("/api/state").then(r => r.json()).then(st => {
+      if (st && st.language) applyLanguage(st.language);
+      if (st && st.surface_mode) applySurfaceMode(st.surface_mode);
+      if (st && st.theme_id) applyCosmicTheme(st.theme_id);
+      if (st && st.private_browsing) applyPrivateWindowChrome(true);
+    }).catch(() => {});
+  }
   /* ============================================================================
    * SINGULARITY v3.0 PARITY CONTROLLER (ALL 10 DOMAINS LIVE API WIRING)
    * ============================================================================ */
@@ -8115,7 +8895,9 @@
 
     function syncChromeInsets() {
       const leftPx = (sbOpen ? 340 : 0) + (verticalMode && !sbOpen ? 230 : 0);
-      const topExtraPx = (findBarOpen && document.body.classList.contains("bar-only")) ? 42 : 0;
+      const splitExtra = splitActive ? 34 : 0;
+      const findExtra = (findBarOpen && document.body.classList.contains("bar-only")) ? 42 : 0;
+      const topExtraPx = splitExtra + findExtra;
       sendNativeIpc({
         cmd: "set_chrome_layout",
         top_bar_extra_px: topExtraPx,
@@ -8933,25 +9715,261 @@
       showToast(verticalMode ? L("Vertical Tabs enabled", "Onglets verticaux activés") : L("Horizontal Tabs restored", "Onglets horizontaux restaurés"));
     }
 
-    function toggleSplitView() {
-      splitActive = !splitActive;
-      if (splitActive && tabs.length >= 2) {
-        const second = tabs.find((t) => t.id !== activeTabId);
-        sendNativeIpc({
-          cmd: "set_split_layout",
-          tab_ids: [activeTabId, second.id],
-          orientation: "horizontal",
-          ratio: 0.5
+    let splitLeftTabId = null;
+    let splitRightTabId = null;
+    let splitActiveSide = "left";
+
+    function renderSplitRightPicker() {
+      const picker = byId("v3-split-right-picker");
+      if (!picker) return;
+      const rightTab = tabs.find(t => t.id === splitRightTabId) || null;
+      const showPicker = !!(splitActive && (!rightTab || !rightTab.url || isInternalUiUrl(rightTab.url)));
+      picker.classList.toggle("open", showPicker);
+      if (!showPicker) return;
+
+      const tabsBox = byId("split-picker-tabs");
+      if (tabsBox) {
+        tabsBox.replaceChildren();
+        const others = tabs.filter(t => t.id !== splitLeftTabId && t.url && !isInternalUiUrl(t.url));
+        if (!others.length) {
+          tabsBox.appendChild(mk("div", "sg-pop-sub", L("No other web tabs open — enter a URL above or pick a site below.", "Aucun autre onglet web ouvert — saisissez une URL ci-dessus ou choisissez un site.")));
+        } else {
+          others.slice(0, 8).forEach(t => {
+            const btn = mk("button", "split-picker-row");
+            btn.type = "button";
+            btn.appendChild(createBookmarkIconNode(t.url));
+            const sp = mk("span", "sg-pop-item-label", t.title || t.url);
+            btn.appendChild(sp);
+            btn.addEventListener("click", () => {
+              splitRightTabId = t.id;
+              splitActiveSide = "right";
+              applySplitLayoutNow();
+            });
+            tabsBox.appendChild(btn);
+          });
+        }
+      }
+
+      const quickBox = byId("split-picker-quick");
+      if (quickBox) {
+        quickBox.replaceChildren();
+        const defaults = [
+          { title: "YouTube", url: "https://www.youtube.com" },
+          { title: "GitHub", url: "https://github.com" },
+          { title: "Wikipedia", url: "https://www.wikipedia.org" },
+          { title: "Ecosia", url: "https://www.ecosia.org" }
+        ];
+        const items = (currentBookmarks || []).slice(0, 6).concat(defaults);
+        const seen = new Set();
+        items.forEach(item => {
+          if (!item || !item.url || seen.has(item.url)) return;
+          seen.add(item.url);
+          const chip = mk("button", "v3-chip-btn", item.title || item.url);
+          chip.type = "button";
+          chip.addEventListener("click", () => openUrlInSplitRight(item.url, item.title));
+          quickBox.appendChild(chip);
         });
-        byId("btn-v3-split-view")?.classList.add("active-gold");
-        showToast(L("Split View active (50/50)", "Vue scindée active (50/50)"));
-      } else {
-        splitActive = false;
-        byId("btn-v3-split-view")?.classList.remove("active-gold");
-        sendNativeIpc({ cmd: "set_split_layout", tab_ids: [], orientation: "horizontal", ratio: 0.5 });
-        showToast(L("Split View closed", "Vue scindée fermée"));
       }
     }
+
+    function openUrlInSplitRight(rawInput, titleHint) {
+      let url = String(rawInput || "").trim();
+      if (!url) return;
+      if (!/^https?:\/\//i.test(url)) {
+        if (url.includes(".") && !url.includes(" ")) url = "https://" + url;
+        else url = searchUrlForEngine(url, document.getElementById("search-engine")?.value || "ecosia");
+      }
+      let rightTab = tabs.find(t => t.id === splitRightTabId && t.id !== splitLeftTabId) || null;
+      if (!rightTab) {
+        const id = nextTabId++;
+        rightTab = {
+          id,
+          title: titleHint || deriveTitleFromUrl(url),
+          url,
+          mediaTimeSec: 0,
+          scrollY: 0,
+          groupId: null,
+          faviconUrl: "",
+          lastActiveAt: Date.now(),
+          unloaded: false,
+          isPrivate: !!privateMode,
+          drmEngine: false,
+          drmService: null
+        };
+        tabs.push(rightTab);
+        splitRightTabId = id;
+      } else {
+        rightTab.url = url;
+        rightTab.title = titleHint || deriveTitleFromUrl(url);
+        rightTab.unloaded = false;
+      }
+      splitActiveSide = "right";
+      activeTabId = rightTab.id;
+      renderTabs(true);
+      applySplitLayoutNow();
+    }
+
+    function syncSplitBarTabs() {
+      const leftSel = byId("split-left-select");
+      const rightSel = byId("split-right-select");
+      const leftCtrl = byId("split-left-ctrl");
+      const rightCtrl = byId("split-right-ctrl");
+      if (leftCtrl) leftCtrl.classList.toggle("active-side", splitActiveSide === "left");
+      if (rightCtrl) rightCtrl.classList.toggle("active-side", splitActiveSide === "right");
+      if (!leftSel || !rightSel) return;
+
+      const fillSel = (sel, selectedId, allowEmpty) => {
+        sel.replaceChildren();
+        if (allowEmpty) {
+          const opt0 = document.createElement("option");
+          opt0.value = "";
+          opt0.textContent = L("— Choose a tab or site —", "— Choisir un onglet ou un site —");
+          sel.appendChild(opt0);
+        }
+        tabs.forEach(t => {
+          const opt = document.createElement("option");
+          opt.value = String(t.id);
+          opt.textContent = (t.title || deriveTitleFromUrl(t.url) || L("New Tab", "Nouvel onglet")).slice(0, 44);
+          if (t.id === selectedId) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.value = selectedId ? String(selectedId) : "";
+        if (window.__sgRefreshSelect) window.__sgRefreshSelect(sel);
+      };
+      fillSel(leftSel, splitLeftTabId, false);
+      fillSel(rightSel, splitRightTabId, true);
+    }
+
+    function applySplitLayoutNow() {
+      document.body.classList.toggle("split-view-active", splitActive);
+      byId("btn-v3-split-view")?.classList.toggle("active-gold", splitActive);
+      syncChromeInsets();
+      if (!splitActive) {
+        const picker = byId("v3-split-right-picker");
+        if (picker) picker.classList.remove("open");
+        sendNativeIpc({ cmd: "set_split_layout", tab_ids: [], pane_urls: [], orientation: "horizontal", ratio: 0.5 });
+        return;
+      }
+      const leftTab = tabs.find(t => t.id === splitLeftTabId) || getActiveTab();
+      if (leftTab) splitLeftTabId = leftTab.id;
+      const rightTab = tabs.find(t => t.id === splitRightTabId && t.id !== splitLeftTabId) || null;
+      if (!rightTab) splitRightTabId = null;
+
+      const ids = [];
+      const urls = [];
+      if (leftTab) {
+        ids.push(leftTab.id);
+        urls.push(leftTab.url && isWebHttpUrl(leftTab.url) ? leftTab.url : "");
+      }
+      if (rightTab && rightTab.url && isWebHttpUrl(rightTab.url)) {
+        ids.push(rightTab.id);
+        urls.push(rightTab.url);
+      } else {
+        ids.push(0);
+        urls.push("");
+      }
+
+      sendNativeIpc({
+        cmd: "set_split_layout",
+        tab_ids: ids,
+        pane_urls: urls,
+        orientation: "horizontal",
+        ratio: 0.5
+      });
+      syncSplitBarTabs();
+      renderSplitRightPicker();
+    }
+
+    function toggleSplitView() {
+      splitActive = !splitActive;
+      if (splitActive) {
+        splitLeftTabId = activeTabId;
+        const second = tabs.find((t) => t.id !== activeTabId && t.url && isWebHttpUrl(t.url)) || null;
+        splitRightTabId = second ? second.id : null;
+        splitActiveSide = second ? "left" : "right";
+        applySplitLayoutNow();
+        showToast(L("Split View active (50/50)", "Vue séparée active (50/50)"));
+      } else {
+        splitLeftTabId = null;
+        splitRightTabId = null;
+        applySplitLayoutNow();
+        showToast(L("Split View closed", "Vue séparée fermée"));
+      }
+    }
+
+    function onTabClosedInSplit(closedId) {
+      if (!splitActive) return;
+      if (closedId === splitLeftTabId) {
+        const nextLeft = tabs.find(t => t.id !== splitRightTabId) || tabs[0] || null;
+        splitLeftTabId = nextLeft ? nextLeft.id : null;
+      }
+      if (closedId === splitRightTabId) {
+        splitRightTabId = null;
+      }
+      applySplitLayoutNow();
+    }
+
+    byId("split-left-ctrl")?.addEventListener("click", () => {
+      splitActiveSide = "left";
+      if (splitLeftTabId) activeTabId = splitLeftTabId;
+      syncSplitBarTabs();
+      const t = getActiveTab();
+      const omni = byId("omnibar-input");
+      if (omni && t) omni.value = t.url || "";
+    });
+    byId("split-right-ctrl")?.addEventListener("click", () => {
+      splitActiveSide = "right";
+      if (splitRightTabId) activeTabId = splitRightTabId;
+      syncSplitBarTabs();
+      const t = tabs.find(x => x.id === splitRightTabId);
+      const omni = byId("omnibar-input");
+      if (omni) omni.value = (t && t.url) || "";
+    });
+    byId("split-left-select")?.addEventListener("change", (e) => {
+      const id = Number(e.currentTarget.value);
+      if (id > 0) {
+        splitLeftTabId = id;
+        if (splitRightTabId === id) splitRightTabId = null;
+        splitActiveSide = "left";
+        activeTabId = id;
+        applySplitLayoutNow();
+      }
+    });
+    byId("split-right-select")?.addEventListener("change", (e) => {
+      const id = Number(e.currentTarget.value);
+      splitRightTabId = id > 0 && id !== splitLeftTabId ? id : null;
+      splitActiveSide = "right";
+      if (splitRightTabId) activeTabId = splitRightTabId;
+      applySplitLayoutNow();
+    });
+    byId("btn-split-new-right")?.addEventListener("click", () => {
+      splitRightTabId = null;
+      splitActiveSide = "right";
+      applySplitLayoutNow();
+      byId("split-picker-url")?.focus();
+    });
+    byId("btn-split-swap")?.addEventListener("click", () => {
+      const tmp = splitLeftTabId;
+      splitLeftTabId = splitRightTabId || splitLeftTabId;
+      splitRightTabId = tmp === splitLeftTabId ? null : tmp;
+      applySplitLayoutNow();
+    });
+    byId("btn-split-close")?.addEventListener("click", () => {
+      if (splitActive) toggleSplitView();
+    });
+    byId("btn-split-picker-go")?.addEventListener("click", () => {
+      const inp = byId("split-picker-url");
+      if (inp && inp.value.trim()) {
+        openUrlInSplitRight(inp.value.trim());
+        inp.value = "";
+      }
+    });
+    byId("split-picker-url")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        byId("btn-split-picker-go")?.click();
+      }
+    });
 
     // --- 5. DOCKABLE SIDEBAR (6 NATIVE PANELS) ---
     async function renderSidebarPanel(kind) {
@@ -9303,7 +10321,20 @@
           });
         }
         const kbEl = byId("v3-keybinds-summary");
-        if (kbEl) kbEl.textContent = "Active preset: " + kb.preset + " · Bound commands: " + Object.keys(kb.bindings || {}).length + " · Conflicts: " + (kb.conflicts || []).length;
+        const conflictsCount = (kb.conflicts || []).length;
+        if (kbEl) {
+          kbEl.textContent = L(
+            `Active preset: ${kb.preset || "chrome_edge"} · Bound commands: ${Object.keys(kb.bindings || {}).length} · Conflicts: ${conflictsCount}`,
+            `Profil actif : ${kb.preset || "chrome_edge"} · Commandes liées : ${Object.keys(kb.bindings || {}).length} · Conflits : ${conflictsCount}`
+          );
+        }
+        window.__sgKeybindData = kb;
+        if (typeof window.__sgRenderKeybindsEditor === "function") {
+          window.__sgRenderKeybindsEditor(kb);
+        }
+        if (typeof window.__sgUpgradeSelects === "function") {
+          window.__sgUpgradeSelects(byId("pane-internals"));
+        }
       }
     }
 
@@ -9314,10 +10345,38 @@
     byId("btn-v3-sb-close")?.addEventListener("click", toggleSidebar);
     byId("btn-v3-vertical-tabs")?.addEventListener("click", toggleVerticalTabs);
     byId("btn-v3-split-view")?.addEventListener("click", toggleSplitView);
-    byId("btn-v3-downloads")?.addEventListener("click", () => openPopover("downloads"));
-    byId("btn-v3-media")?.addEventListener("click", () => openPopover("media"));
+    byId("btn-v3-downloads")?.addEventListener("click", (e) => {
+      if (typeof window.__sgOpenFloatingPopover === "function") {
+        window.__sgOpenFloatingPopover(e.currentTarget, "downloads", 380, 440, {});
+      } else {
+        openPopover("downloads");
+      }
+    });
+    byId("btn-v3-media")?.addEventListener("click", (e) => {
+      if (typeof window.__sgOpenFloatingPopover === "function") {
+        const mediaHints = tabs.filter(t => t && t.url && !t.unloaded && (
+          t.mediaTimeSec > 0
+          || /\b(youtube\.com|youtu\.be|twitch\.tv|spotify\.com|soundcloud\.com|music\.youtube\.com|netflix\.com|vimeo\.com|deezer\.com|dailymotion\.com|kick\.com|tiktok\.com)\b/i.test(t.url)
+        )).map(t => ({
+          id: t.id,
+          title: t.title || deriveTitleFromUrl(t.url),
+          url: t.url,
+          host: extractCleanHost(t.url)
+        }));
+        window.__sgOpenFloatingPopover(e.currentTarget, "media", 360, 400, { media_tabs: mediaHints });
+      } else {
+        openPopover("media");
+      }
+    });
     byId("btn-v3-palette")?.addEventListener("click", openPalette);
-    byId("btn-qr-share")?.addEventListener("click", () => openPopover("qr"));
+    byId("btn-qr-share")?.addEventListener("click", (e) => {
+      if (typeof window.__sgOpenFloatingPopover === "function") {
+        const t = getActiveTab();
+        window.__sgOpenFloatingPopover(e.currentTarget, "qr", 290, 320, { url: (t && t.url) || "https://singularity.browser" });
+      } else {
+        openPopover("qr");
+      }
+    });
     byId("btn-reader-mode")?.addEventListener("click", openReaderPreview);
     byId("btn-v3-internal-close")?.addEventListener("click", closeInternalPage);
     byId("btn-find-prev")?.addEventListener("click", () => stepFind(false));
@@ -9353,6 +10412,13 @@
       ["/api/userscripts/delete", new Set(["POST"])],
       ["/api/security/cert_bypass", new Set(["POST"])],
       ["/api/security/allow_http_once", new Set(["POST"])],
+      ["/api/downloads/list", new Set(["GET"])],
+      ["/api/downloads/action", new Set(["POST"])],
+      ["/api/history/query", new Set(["GET"])],
+      ["/api/history/delete_batch", new Set(["POST"])],
+      ["/api/history/delete", new Set(["POST"])],
+      ["/api/history/delete_range", new Set(["POST"])],
+      ["/api/history/clear", new Set(["POST"])],
     ]);
 
     // Authenticated postMessage relay for sandboxed browser:// pages inside #v3-internal-iframe
@@ -9562,6 +10628,11 @@
       openTabSearch,
       toggleSidebar,
       toggleVerticalTabs,
+      toggleSplitView,
+      syncSplitBarTabs,
+      onTabClosedInSplit,
+      openUrlInSplitRight,
+      isSplitActive: () => !!splitActive,
       isVerticalTabsEnabled: () => !!verticalMode,
       openFindBar,
       closeFindBar,
@@ -9588,7 +10659,7 @@
       }
     };
 
-    refreshNtpRecentLinks(false);
+    if (!IS_POPOVER_MODE) refreshNtpRecentLinks(false);
   })();
 
   /* ============================================================================
@@ -10284,6 +11355,1903 @@
         handleDroppedLocalFiles(payload.files, zone);
       }
     }, true);
+  })();
+
+  /* ============================================================================
+   * PHASE 3 UNIFIED FRONTEND CONTROLLER:
+   * FLOATING POPOVERS (?popover=1), OMNIBAR SHIELDS/KEY, EXTENSIONS/DOWNLOADS/
+   * MEDIA/MULLVAD/MAIN-MENU/UPDATE POPOVERS, SETTINGS SECTIONS, KEYBIND EDITOR,
+   * AND CUSTOM ANIMATED <select> COMPONENTS
+   * ============================================================================ */
+  (function initSingularityPhase3Controller() {
+    const byId = (id) => document.getElementById(id);
+    const el = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined && text !== null) n.textContent = String(text);
+      return n;
+    };
+
+    // Extended reactive state from /api/state & live CEF sync
+    let powerSaverMode = false;
+    let mullvadLinked = false;
+    let mullvadPcDetected = false;
+    let mullvadPcPath = "";
+    let mullvadBypassDomains = [];
+    let adblockDisabledDomains = [];
+    let passwordNeverSaveDomains = [];
+    let ignoredUpdateVersion = "";
+    let askWhereToSave = false;
+    let autoOpenSafeExtensions = [];
+    let effectiveDownloadDir = "";
+    let currentZoomPct = 100;
+    let sidebarMode = "auto";
+
+    // Per-tab live telemetry
+    const adblockStatsByTab = new Map(); // tabId -> { count, recent: [] }
+    const passwordPromptByTab = new Map(); // tabId -> promptObj
+    const activeDownloadsMap = new Map(); // id/cefId -> rec
+    let currentPopoverKind = "";
+    let currentPopoverPayload = null;
+    let activeKeybindCapture = null;
+    let userKeybindMap = new Map(); // normalized combo -> command_id
+
+    function activeTabHost() {
+      const t = getActiveTab();
+      if (!t || !t.url || !isWebHttpUrl(t.url)) return "";
+      try {
+        return new URL(t.url).hostname.toLowerCase().replace(/^www\./, "");
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function formatBytesShort(bytes) {
+      const b = Number(bytes || 0);
+      if (!isFinite(b) || b <= 0) return "0 B";
+      if (b < 1024) return b + " B";
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+      return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    }
+
+    function isDomainInList(domain, list) {
+      if (!domain || !Array.isArray(list)) return false;
+      const d = domain.toLowerCase().replace(/^www\./, "");
+      return list.some(x => {
+        const clean = String(x || "").toLowerCase().replace(/^www\./, "");
+        return clean && (d === clean || d.endsWith("." + clean));
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. OMNIBAR ADBLOCK SHIELD & VAULT KEY LIVE INDICATORS
+    // ------------------------------------------------------------------------
+    function syncOmnibarRightIndicators() {
+      const tab = getActiveTab();
+      const host = activeTabHost();
+      const adBtn = byId("btn-addr-adblock");
+      const adBadge = byId("addr-adblock-badge");
+      if (adBtn && adBadge) {
+        const disabled = host ? isDomainInList(host, adblockDisabledDomains) : false;
+        adBtn.classList.toggle("disabled-site", disabled);
+        const st = tab ? adblockStatsByTab.get(tab.id) : null;
+        const cnt = (st && typeof st.count === "number") ? st.count : 0;
+        if (!disabled && cnt > 0) {
+          adBadge.textContent = cnt > 99 ? "99+" : String(cnt);
+          adBadge.classList.add("visible");
+        } else {
+          adBadge.textContent = "";
+          adBadge.classList.remove("visible");
+        }
+        adBtn.title = disabled
+          ? L(`Singularity Shield OFF on ${host}`, `Bouclier Singularity désactivé sur ${host}`)
+          : (host
+            ? L(`Singularity Shield ON on ${host} (${cnt} blocked)`, `Bouclier Singularity actif sur ${host} (${cnt} bloquées)`)
+            : L("Singularity Adblock Shield", "Bouclier Anti-Pub Singularity"));
+      }
+
+      const keyBtn = byId("btn-addr-vault-key");
+      if (keyBtn) {
+        const prompt = tab ? passwordPromptByTab.get(tab.id) : null;
+        const normHost = host ? String(host).toLowerCase().replace(/\.$/, "").replace(/^www\./, "") : "";
+        const normPromptDom = prompt && prompt.domain ? String(prompt.domain).toLowerCase().replace(/\.$/, "").replace(/^www\./, "") : "";
+        const showKey = !!(prompt && normPromptDom && (!normHost || normPromptDom === normHost));
+        keyBtn.style.display = showKey ? "inline-flex" : "none";
+        keyBtn.classList.toggle("has-prompt", showKey);
+      }
+    }
+
+    window.__sgOnAdblockTabStats = (stats) => {
+      if (!stats || typeof stats.tab_id !== "number") return;
+      adblockStatsByTab.set(stats.tab_id, {
+        count: Number(stats.count || 0),
+        recent: Array.isArray(stats.recent) ? stats.recent : []
+      });
+      if (!IS_POPOVER_MODE) {
+        syncOmnibarRightIndicators();
+      } else if (currentPopoverKind === "adblock" && currentPopoverPayload && currentPopoverPayload.tab_id === stats.tab_id) {
+        currentPopoverPayload.count = Number(stats.count || 0);
+        currentPopoverPayload.recent = Array.isArray(stats.recent) ? stats.recent : [];
+        window.__sgOpenPopover("adblock", currentPopoverPayload);
+      }
+    };
+
+    window.__sgOnPasswordSavePrompt = (prompt) => {
+      if (!prompt || !prompt.domain) return;
+      const tid = Number(prompt.tab_id || activeTabId);
+      passwordPromptByTab.set(tid, prompt);
+      syncOmnibarRightIndicators();
+      const keyBtn = byId("btn-addr-vault-key") || byId("btn-bookmark-star");
+      if (keyBtn) {
+        openFloatingPopover(keyBtn, "password_save", 352, prompt.suggest_never ? 316 : 264, prompt, { autoDismiss: false });
+      }
+    };
+
+    // ------------------------------------------------------------------------
+    // 2. DOWNLOADS TOOLBAR RING & LIVE UPDATES
+    // ------------------------------------------------------------------------
+    function syncDownloadsRing() {
+      const btn = byId("btn-v3-downloads");
+      const circle = byId("dl-ring-circle");
+      const badge = byId("dl-active-badge");
+      if (!btn || !circle) return;
+      let activeCount = 0;
+      let sumReceived = 0;
+      let sumTotal = 0;
+      let fallbackPct = 0;
+      for (const rec of activeDownloadsMap.values()) {
+        if (rec && !rec.is_complete && !rec.is_canceled && String(rec.state || "").toLowerCase() !== "completed" && String(rec.state || "").toLowerCase() !== "canceled") {
+          activeCount++;
+          sumReceived += Number(rec.received_bytes || 0);
+          if (rec.total_bytes && rec.total_bytes > 0) sumTotal += Number(rec.total_bytes);
+          if (typeof rec.percent === "number" && rec.percent >= 0) fallbackPct = Math.max(fallbackPct, rec.percent);
+        }
+      }
+      btn.classList.toggle("downloading", activeCount > 0);
+      if (badge) {
+        badge.style.display = activeCount > 0 ? "inline-flex" : "none";
+        badge.textContent = String(activeCount);
+      }
+      const circ = 69.115;
+      const pct = sumTotal > 0 ? Math.min(100, (sumReceived / sumTotal) * 100) : Math.min(100, fallbackPct);
+      circle.style.strokeDashoffset = (circ * (1 - pct / 100)).toFixed(2);
+    }
+
+    window.__sgOnDownloadUpdate = (upd) => {
+      if (upd) {
+        const key = String(upd.id || upd.cef_download_id || upd.filename || "dl");
+        activeDownloadsMap.set(key, upd);
+        syncDownloadsRing();
+      }
+      if (IS_POPOVER_MODE && currentPopoverKind === "downloads") {
+        renderPopoverContent(byId("floating-popover-root"), "downloads", currentPopoverPayload || {});
+      } else if (!hasNativeIpc()) {
+        const pop = byId("v3-popover-panel");
+        if (pop && pop.classList.contains("open") && pop.dataset.kind === "downloads") {
+          renderPopoverContent(pop, "downloads", currentPopoverPayload || {});
+        }
+      }
+    };
+
+    // ------------------------------------------------------------------------
+    // 3. POWER SAVER TOGGLE
+    // ------------------------------------------------------------------------
+    function syncPowerSaverUI() {
+      const tb = byId("btn-v3-power-saver");
+      if (tb) tb.classList.toggle("active-eco", !!powerSaverMode);
+      const sb = byId("btn-perf-power-saver");
+      if (sb) {
+        sb.classList.toggle("on", !!powerSaverMode);
+        sb.textContent = powerSaverMode ? "ON" : "OFF";
+      }
+    }
+
+    async function togglePowerSaverMode() {
+      powerSaverMode = !powerSaverMode;
+      syncPowerSaverUI();
+      sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
+      await apiPost("/api/profile/update_prefs", { power_saver_mode: powerSaverMode }).catch(() => {});
+      showToast(powerSaverMode
+        ? L("Power Saver enabled (battery optimization active)", "Mode Économie d'énergie activé")
+        : L("Power Saver disabled (full performance)", "Mode Économie d'énergie désactivé"));
+    }
+    window.__sgTogglePowerSaver = togglePowerSaverMode;
+
+    // ------------------------------------------------------------------------
+    // 4. FLOATING POPOVER ENGINE (NATIVE WS_POPUP + DOM INLINE FALLBACK)
+    // ------------------------------------------------------------------------
+    function sendPopoverAction(action, payload, close) {
+      const p = payload || {};
+      if (IS_POPOVER_MODE && hasNativeIpc()) {
+        sendNativeIpc({
+          cmd: "popover_action",
+          action,
+          payload: p,
+          close: close === undefined ? true : !!close
+        });
+      } else {
+        handlePopoverActionInMain(action, p);
+        if (close !== false) {
+          if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+        }
+      }
+    }
+
+    function openFloatingPopover(anchorEl, kind, width, height, payload, opts) {
+      const w = Math.max(220, Math.round(Number(width || 340)));
+      const h = Math.max(120, Math.round(Number(height || 360)));
+      const options = opts || {};
+      let ax = typeof options.anchorX === "number" ? options.anchorX : 12;
+      let ay = typeof options.anchorY === "number" ? options.anchorY : 82;
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+        const r = anchorEl.getBoundingClientRect();
+        ax = Math.round(Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w)));
+        ay = Math.round(Math.max(8, Math.min(window.innerHeight - h - 8, r.bottom + 6)));
+      }
+      const enrichedPayload = Object.assign({
+        lang: currentLang,
+        surface_mode: activeSurfaceMode,
+        theme_id: activeThemeId
+      }, payload || {});
+
+      if (hasNativeIpc()) {
+        // NEVER calls set_overlay(true): web page stays 100% visible behind the floating popup!
+        sendNativeIpc({
+          cmd: "open_floating_popover",
+          kind,
+          anchor_x: ax,
+          anchor_y: ay,
+          width: w,
+          height: h,
+          auto_dismiss: options.autoDismiss !== false,
+          payload: enrichedPayload
+        });
+        return;
+      }
+
+      // Non-native fallback: render same UI inline inside #v3-popover-panel positioned near anchor
+      const pop = byId("v3-popover-panel");
+      if (!pop) return;
+      if (pop.classList.contains("open") && pop.dataset.kind === kind && !options.forceReopen) {
+        if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+        return;
+      }
+      if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(true);
+      pop.dataset.kind = kind;
+      pop.style.width = w + "px";
+      pop.style.maxHeight = Math.min(h + 24, window.innerHeight - 24) + "px";
+      pop.style.left = ax + "px";
+      pop.style.right = "auto";
+      pop.style.top = ay + "px";
+      pop.style.bottom = "auto";
+      pop.style.padding = "0";
+      pop.classList.add("open");
+      currentPopoverKind = kind;
+      currentPopoverPayload = enrichedPayload;
+      renderPopoverContent(pop, kind, enrichedPayload);
+    }
+    window.__sgOpenFloatingPopover = openFloatingPopover;
+
+    async function renderPopoverContent(root, kind, payload) {
+      if (!root) return;
+      const p = payload || {};
+      if (p.lang && p.lang !== currentLang) currentLang = p.lang;
+      if (p.surface_mode) applySurfaceMode(p.surface_mode);
+      if (p.theme_id) applyCosmicTheme(p.theme_id);
+      currentPopoverKind = kind;
+      currentPopoverPayload = p;
+
+      root.replaceChildren();
+
+      // --- POPOVER: AUTO-UPDATE PROMPT (BOTTOM-RIGHT, WHITE LOADING BAR + HOVER PAUSE) ---
+      if (kind === "update_prompt") {
+        const card = el("div", "sg-upd-popup");
+        const top = el("div", "");
+        top.style.cssText = "display:flex;align-items:center;gap:10px;";
+        const logo = el("img");
+        logo.src = "/api/logo.png";
+        logo.alt = "Singularity";
+        logo.style.cssText = "width:28px;height:28px;border-radius:7px;flex-shrink:0;";
+        const meta = el("div", "");
+        meta.style.cssText = "min-width:0;flex:1;";
+        meta.appendChild(el("div", "sg-pop-title", L(`Singularity v${p.latest_version || ""} available`, `Singularity v${p.latest_version || ""} disponible`)));
+        meta.appendChild(el("div", "sg-pop-sub", L(`Current: v${p.current_version || ""} · Ready to install`, `Actuelle : v${p.current_version || ""} · Prête à installer`)));
+        top.appendChild(logo);
+        top.appendChild(meta);
+        card.appendChild(top);
+
+        const acts = el("div", "");
+        acts.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:nowrap;";
+        const bNow = el("button", "btn-gold", L("Update now", "Mettre à jour maintenant"));
+        bNow.type = "button";
+        bNow.style.cssText = "height:29px;padding:0 11px;font-size:11.5px;white-space:nowrap;";
+        bNow.addEventListener("click", () => sendPopoverAction("update_now", p, true));
+
+        const bLater = el("button", "btn-subtle", L("Later", "Rappeler plus tard"));
+        bLater.type = "button";
+        bLater.style.cssText = "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;";
+        bLater.addEventListener("click", () => sendPopoverAction("update_later", p, true));
+
+        const bIgnore = el("button", "btn-subtle", L("Ignore", "Ignorer"));
+        bIgnore.type = "button";
+        bIgnore.style.cssText = "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;";
+        bIgnore.addEventListener("click", () => sendPopoverAction("update_ignore", { version: p.latest_tag || p.latest_version || "" }, true));
+
+        acts.appendChild(bNow);
+        acts.appendChild(bLater);
+        acts.appendChild(bIgnore);
+        card.appendChild(acts);
+
+        const barTrack = el("div", "sg-upd-bar-track");
+        const barFill = el("div", "sg-upd-bar-fill");
+        barTrack.appendChild(barFill);
+        card.appendChild(barTrack);
+        root.appendChild(card);
+
+        // Animate white bar 0->100% over 12s, pausing smoothly on hover, then fade out
+        const totalMs = 12000;
+        let elapsed = 0;
+        let last = performance.now();
+        let hovered = false;
+        card.addEventListener("mouseenter", () => { hovered = true; });
+        card.addEventListener("mouseleave", () => { hovered = false; last = performance.now(); });
+        const tick = (now) => {
+          if (!card.isConnected) return;
+          if (!hovered) elapsed += Math.max(0, now - last);
+          last = now;
+          const pct = Math.min(100, (elapsed / totalMs) * 100);
+          barFill.style.width = pct.toFixed(1) + "%";
+          if (elapsed >= totalMs) {
+            card.classList.add("fading-out");
+            setTimeout(() => {
+              if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
+              else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+            }, 260);
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+        return;
+      }
+
+      const shell = el("div", "sg-pop-shell");
+      const header = el("div", "sg-pop-header");
+      const body = el("div", "sg-pop-body");
+      const footer = el("div", "sg-pop-footer");
+      let hasFooter = false;
+
+      const closeBtn = el("button", "sg-dl-act", "✕");
+      closeBtn.type = "button";
+      closeBtn.addEventListener("click", () => {
+        if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
+        else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+      });
+
+      // --- POPOVER 1: ADBLOCK SHIELD PER-SITE ---
+      if (kind === "adblock") {
+        const domain = String(p.domain || "");
+        let enabled = p.enabled !== false;
+        const count = Number(p.count || 0);
+        const recent = Array.isArray(p.recent) ? p.recent : [];
+
+        const titleWrap = el("div", "sg-pop-title");
+        const im = el("img");
+        im.src = "/api/logo.png";
+        im.style.cssText = "width:16px;height:16px;border-radius:4px;" + (enabled ? "" : "filter:grayscale(1);opacity:0.55;");
+        titleWrap.appendChild(im);
+        titleWrap.appendChild(el("span", "", L("Singularity Shield", "Bouclier Singularity")));
+        header.appendChild(titleWrap);
+        header.appendChild(closeBtn);
+
+        const card = el("div", "sg-pop-card");
+        const row = el("div", "");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
+        const left = el("div", "");
+        left.appendChild(el("div", "sg-dl-name", domain || L("Current site", "Site actuel")));
+        left.appendChild(el("div", "sg-pop-sub", enabled
+          ? L(`${count} ad/tracker(s) blocked on this tab`, `${count} pub(s)/traqueur(s) bloqué(s) sur cet onglet`)
+          : L("Shields are DOWN for this site", "Bouclier désactivé pour ce site")));
+        const tog = el("button", "toggle-pill" + (enabled ? " on" : ""), enabled ? "ON" : "OFF");
+        tog.type = "button";
+        tog.disabled = !domain;
+        tog.addEventListener("click", async () => {
+          enabled = !enabled;
+          tog.classList.toggle("on", enabled);
+          tog.textContent = enabled ? "ON" : "OFF";
+          im.style.filter = enabled ? "" : "grayscale(1)";
+          im.style.opacity = enabled ? "1" : "0.55";
+          const r = await apiPost("/api/adblock/site_toggle", { domain, enabled }).then(x => x.json()).catch(() => ({}));
+          sendPopoverAction("adblock_toggled", { domain, enabled, disabled_domains: r.disabled_domains || null }, false);
+        });
+        row.appendChild(left);
+        row.appendChild(tog);
+        card.appendChild(row);
+        body.appendChild(card);
+
+        if (recent.length > 0) {
+          body.appendChild(el("div", "sg-pop-sub", L("Recently blocked requests:", "Requêtes bloquées récemment :")));
+          recent.slice(0, 12).forEach(item => {
+            const it = el("div", "sg-pop-card");
+            it.style.padding = "6px 8px";
+            it.appendChild(el("div", "sg-dl-meta", String(item)));
+            body.appendChild(it);
+          });
+        } else {
+          body.appendChild(el("div", "sg-pop-sub", L("No blocked ad requests recorded on this page yet.", "Aucune requête publicitaire bloquée sur cette page pour le moment.")));
+        }
+
+        hasFooter = true;
+        const reloadBtn = el("button", "btn-gold", L("Reload page", "Recharger la page"));
+        reloadBtn.type = "button";
+        reloadBtn.style.cssText = "height:28px;padding:0 12px;font-size:11.5px;";
+        reloadBtn.addEventListener("click", () => sendPopoverAction("reload_active_tab", {}, true));
+        const settingsBtn = el("button", "btn-subtle", L("Shield settings", "Réglages"));
+        settingsBtn.type = "button";
+        settingsBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
+        settingsBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
+        footer.appendChild(settingsBtn);
+        footer.appendChild(reloadBtn);
+      }
+
+      // --- POPOVER 2: PASSWORD SAVE PROMPT ("Oui" / "Non ▾ Jamais") ---
+      else if (kind === "password_save") {
+        header.appendChild(el("div", "sg-pop-title", L("Save this password?", "Voulez-vous enregistrer ce mot de passe ?")));
+        header.appendChild(closeBtn);
+
+        if (Number(p.dismiss_count || 0) >= 6 || p.suggest_never) {
+          body.appendChild(el("div", "sg-pw-hint-banner", L(
+            `You've dismissed saving for ${p.domain} ${p.dismiss_count || 6} times. Click the ▾ arrow next to No to select "Never for this site".`,
+            `Vous avez refusé ${p.dismiss_count || 6} fois sur ${p.domain}. Cliquez sur la flèche ▾ à côté de Non pour choisir « Non, ne plus jamais demander ».`
+          )));
+        }
+
+        body.appendChild(el("div", "sg-pop-sub", `${p.domain || ""}`));
+        const userInp = el("input", "text-field");
+        userInp.type = "text";
+        userInp.value = String(p.username || "");
+        userInp.placeholder = L("Username / Email", "Identifiant / Email");
+        body.appendChild(userInp);
+
+        const passRow = el("div", "");
+        passRow.style.cssText = "display:flex;gap:6px;align-items:center;";
+        const passInp = el("input", "text-field");
+        passInp.type = "password";
+        passInp.style.flex = "1";
+        passInp.value = String(p.password || "");
+        if (!passInp.value && p.prompt_id) {
+          const dotsLen = Math.min(Math.max(Number(p.password_len || 8), 4), 24);
+          passInp.placeholder = "•".repeat(dotsLen);
+        }
+        const eyeBtn = el("button", "btn-subtle", "👁");
+        eyeBtn.type = "button";
+        eyeBtn.style.cssText = "height:34px;padding:0 10px;";
+        eyeBtn.title = L("Show / hide password", "Afficher / masquer le mot de passe");
+        eyeBtn.addEventListener("click", async () => {
+          if (passInp.type === "password") {
+            if (!passInp.value && p.prompt_id) {
+              const rev = await apiPost("/api/vault/prompt_reveal", {
+                prompt_id: p.prompt_id
+              }).then(x => x.json()).catch(() => ({ ok: false }));
+              if (rev && rev.ok && typeof rev.password === "string") {
+                passInp.value = rev.password;
+              }
+            }
+            passInp.type = "text";
+          } else {
+            passInp.type = "password";
+          }
+        });
+        passRow.appendChild(passInp);
+        passRow.appendChild(eyeBtn);
+        body.appendChild(passRow);
+
+        const statusLine = el("div", "sg-pop-sub", "");
+        body.appendChild(statusLine);
+
+        hasFooter = true;
+        const splitWrap = el("div", "sg-split-btn-wrap");
+        const noBtn = el("button", "btn-subtle sg-split-btn-main", L("No", "Non"));
+        noBtn.type = "button";
+        const arrowBtn = el("button", "btn-subtle sg-split-btn-arrow", "▾");
+        arrowBtn.type = "button";
+        arrowBtn.title = L("More options", "Plus d'options");
+        const dropMenu = el("div", "sg-split-btn-menu");
+        const neverBtn = el("button", "sg-pop-item danger", L("No, never ask for this site", "Non, ne plus jamais demander"));
+        neverBtn.type = "button";
+        dropMenu.appendChild(neverBtn);
+
+        arrowBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          dropMenu.classList.toggle("open");
+        });
+
+        const commitDecision = async (decision) => {
+          const r = await apiPost("/api/vault/save_prompt_decision", {
+            prompt_id: p.prompt_id || "",
+            domain: p.domain || "",
+            url: p.origin || "",
+            username: userInp.value || "",
+            password: passInp.value || "",
+            decision
+          }).then(x => x.json()).catch(() => ({ ok: false }));
+          if (decision === "save" && r && r.locked) {
+            statusLine.style.color = "var(--gold-bright)";
+            statusLine.textContent = L("Vault is locked — unlock it in Settings > Passwords.", "Coffre verrouillé — déverrouillez-le dans Paramètres > Coffre-fort.");
+            const unlockBtn = el("button", "btn-gold", L("Unlock Vault", "Déverrouiller le coffre"));
+            unlockBtn.type = "button";
+            unlockBtn.style.cssText = "height:26px;margin-top:4px;font-size:11px;";
+            unlockBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
+            statusLine.appendChild(document.createElement("br"));
+            statusLine.appendChild(unlockBtn);
+            return;
+          }
+          sendPopoverAction("password_decision", { decision, domain: p.domain, tab_id: p.tab_id, result: r }, true);
+        };
+
+        noBtn.addEventListener("click", () => commitDecision("dismiss"));
+        neverBtn.addEventListener("click", () => commitDecision("never"));
+
+        const yesBtn = el("button", "btn-gold", L("Yes", "Oui"));
+        yesBtn.type = "button";
+        yesBtn.style.cssText = "height:31px;padding:0 18px;";
+        yesBtn.addEventListener("click", () => commitDecision("save"));
+
+        splitWrap.appendChild(noBtn);
+        splitWrap.appendChild(arrowBtn);
+        splitWrap.appendChild(dropMenu);
+        footer.appendChild(splitWrap);
+        footer.appendChild(yesBtn);
+      }
+
+      // --- POPOVER 3: BOOKMARK EDITOR (TITLE + FOLDER SELECTOR + INLINE FOLDER CREATE) ---
+      else if (kind === "bookmark_editor") {
+        header.appendChild(el("div", "sg-pop-title", p.is_new ? L("Bookmark added", "Favori ajouté") : L("Edit bookmark", "Modifier le favori")));
+        header.appendChild(closeBtn);
+
+        body.appendChild(el("div", "sg-pop-sub", L("Name", "Nom")));
+        const titleInp = el("input", "text-field");
+        titleInp.type = "text";
+        titleInp.value = String(p.title || "");
+        body.appendChild(titleInp);
+
+        body.appendChild(el("div", "sg-pop-sub", L("Folder / Group", "Dossier / Groupe")));
+        const folderSel = el("select", "engine-pill-select");
+        folderSel.style.width = "100%";
+        const optRoot = document.createElement("option");
+        optRoot.value = "bookmark_bar";
+        optRoot.textContent = L("Bookmarks bar", "Barre de favoris");
+        folderSel.appendChild(optRoot);
+        (p.folders || []).forEach(f => {
+          const o = document.createElement("option");
+          o.value = f.id;
+          o.textContent = f.title;
+          folderSel.appendChild(o);
+        });
+        body.appendChild(folderSel);
+
+        const newFolderRow = el("div", "");
+        newFolderRow.style.cssText = "display:flex;gap:6px;margin-top:4px;";
+        const newFolderInp = el("input", "text-field");
+        newFolderInp.style.flex = "1";
+        newFolderInp.placeholder = L("New folder (e.g. YouTube, Spotify)...", "Nouveau dossier (ex. YouTube, Spotify)...");
+        const addFolderBtn = el("button", "btn-subtle", "+ " + L("Folder", "Dossier"));
+        addFolderBtn.type = "button";
+        addFolderBtn.addEventListener("click", async () => {
+          const fn = (newFolderInp.value || "").trim();
+          if (!fn) return;
+          const res = await apiPost("/api/bookmarks/add", { kind: "folder", parent_id: "bookmark_bar", title: fn }).then(x => x.json()).catch(() => null);
+          const fid = res && res.node ? res.node.id : "";
+          if (fid) {
+            const o = document.createElement("option");
+            o.value = fid;
+            o.textContent = fn;
+            folderSel.appendChild(o);
+            folderSel.value = fid;
+            newFolderInp.value = "";
+            if (window.__sgRefreshSelect) window.__sgRefreshSelect(folderSel);
+          }
+        });
+        newFolderRow.appendChild(newFolderInp);
+        newFolderRow.appendChild(addFolderBtn);
+        body.appendChild(newFolderRow);
+
+        hasFooter = true;
+        const delBtn = el("button", "btn-subtle btn-danger", L("Remove", "Supprimer"));
+        delBtn.type = "button";
+        delBtn.addEventListener("click", async () => {
+          if (p.id) await apiPost("/api/bookmarks/delete", { id: p.id }).catch(() => {});
+          else await apiPost("/api/bookmarks/toggle", { url: p.url, title: p.title }).catch(() => {});
+          sendPopoverAction("bookmark_deleted", { id: p.id, url: p.url }, true);
+        });
+        const doneBtn = el("button", "btn-gold", L("Done", "Terminé"));
+        doneBtn.type = "button";
+        doneBtn.addEventListener("click", async () => {
+          const newTitle = (titleInp.value || "").trim() || p.url;
+          const targetFolder = folderSel.value || "bookmark_bar";
+          if (p.id) {
+            await apiPost("/api/bookmarks/update", { id: p.id, title: newTitle, url: p.url }).catch(() => {});
+            if (targetFolder !== "bookmark_bar") {
+              await apiPost("/api/bookmarks/move", { id: p.id, parent_id: targetFolder }).catch(() => {});
+            }
+          } else {
+            await apiPost("/api/bookmarks/add", { title: newTitle, url: p.url, parent_id: targetFolder }).catch(() => {});
+          }
+          sendPopoverAction("bookmark_saved", { url: p.url, title: newTitle, folder: targetFolder }, true);
+        });
+        footer.appendChild(delBtn);
+        footer.appendChild(doneBtn);
+      }
+
+      // --- POPOVER 4: BOOKMARK FOLDER & OVERFLOW (`»`) ---
+      else if (kind === "bookmark_folder" || kind === "bookmark_overflow") {
+        header.appendChild(el("div", "sg-pop-title", kind === "bookmark_folder" ? (p.title || L("Folder", "Dossier")) : L("More bookmarks", "Autres favoris")));
+        header.appendChild(closeBtn);
+        const items = Array.isArray(p.children) ? p.children : (Array.isArray(p.items) ? p.items : []);
+        if (!items.length) {
+          body.appendChild(el("div", "sg-pop-sub", L("Empty folder", "Dossier vide")));
+        } else {
+          const renderList = (nodes, depth) => {
+            nodes.forEach(n => {
+              if (!n || n.kind === "separator") return;
+              if (n.kind === "folder") {
+                const subHdr = el("div", "sg-pop-sub", "📁 " + (n.title || L("Folder", "Dossier")));
+                subHdr.style.paddingLeft = (depth * 10) + "px";
+                body.appendChild(subHdr);
+                if (Array.isArray(n.children)) renderList(n.children, depth + 1);
+                return;
+              }
+              if (!n.url) return;
+              const btn = el("button", "sg-pop-item");
+              btn.type = "button";
+              btn.style.paddingLeft = (10 + depth * 10) + "px";
+              const left = el("span", "sg-pop-item-left");
+              left.appendChild(createBookmarkIconNode(n.url));
+              left.appendChild(el("span", "sg-pop-item-label", n.title || n.url));
+              btn.appendChild(left);
+              btn.addEventListener("click", () => sendPopoverAction("navigate", { url: n.url, title: n.title }, true));
+              body.appendChild(btn);
+            });
+          };
+          renderList(items, 0);
+        }
+      }
+
+      // --- POPOVER 5: EXTENSIONS MENU (PUZZLE 🧩 BRAVE/CHROME STYLE) ---
+      else if (kind === "extensions") {
+        header.appendChild(el("div", "sg-pop-title", L("Extensions", "Extensions")));
+        header.appendChild(closeBtn);
+        const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ extensions: [] }));
+        const list = Array.isArray(resp.extensions) ? resp.extensions : [];
+        if (!list.length) {
+          body.appendChild(el("div", "sg-pop-sub", L("No extensions installed yet.", "Aucune extension installée.")));
+        } else {
+          list.forEach(ext => {
+            const row = el("div", "sg-pop-card");
+            row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;";
+            const left = el("button", "sg-pop-item");
+            left.type = "button";
+            left.style.cssText = "padding:2px 4px;flex:1;";
+            const ic = el("span", "sg-pop-item-left");
+            if (ext.has_icon) {
+              const im = el("img");
+              im.src = "/api/extensions/icon?id=" + encodeURIComponent(ext.id);
+              im.style.cssText = "width:18px;height:18px;border-radius:4px;object-fit:contain;flex-shrink:0;";
+              ic.appendChild(im);
+            }
+            ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
+            left.appendChild(ic);
+            left.addEventListener("click", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true));
+
+            const ctrls = el("div", "");
+            ctrls.style.cssText = "display:inline-flex;align-items:center;gap:4px;flex-shrink:0;";
+
+            const pinBtn = el("button", "sg-dl-act" + (ext.pinned ? " active" : ""), "📌");
+            pinBtn.type = "button";
+            pinBtn.title = ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre");
+            pinBtn.addEventListener("click", async () => {
+              await apiPost("/api/extensions/pin", { id: ext.id, pinned: !ext.pinned }).catch(() => {});
+              sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: !ext.pinned }, false);
+              renderPopoverContent(root, "extensions", p);
+            });
+
+            const moreBtn = el("button", "sg-dl-act", "⋮");
+            moreBtn.type = "button";
+            moreBtn.title = L("More actions", "Plus d'actions");
+
+            const subMenu = el("div", "sg-pop-submenu");
+            if (ext.options_path) {
+              const bOpt = el("button", "sg-pop-item", L("Options", "Options"));
+              bOpt.type = "button";
+              bOpt.addEventListener("click", () => sendPopoverAction("open_extension_options", { ext_id: ext.id }, true));
+              subMenu.appendChild(bOpt);
+            }
+            const bManage = el("button", "sg-pop-item", L("Manage & Permissions", "Gérer & Autorisations"));
+            bManage.type = "button";
+            bManage.addEventListener("click", () => sendPopoverAction("open_settings", { section: "extensions" }, true));
+            subMenu.appendChild(bManage);
+
+            const bReload = el("button", "sg-pop-item", L("Reload extension", "Recharger l'extension"));
+            bReload.type = "button";
+            bReload.addEventListener("click", () => sendPopoverAction("reload_extension", { ext_id: ext.id, name: ext.name }, true));
+            subMenu.appendChild(bReload);
+
+            const bRem = el("button", "sg-pop-item danger", L("Remove from Singularity", "Supprimer de Singularity"));
+            bRem.type = "button";
+            bRem.addEventListener("click", () => sendPopoverAction("remove_extension", { ext_id: ext.id }, true));
+            subMenu.appendChild(bRem);
+
+            moreBtn.addEventListener("click", () => subMenu.classList.toggle("open"));
+
+            ctrls.appendChild(pinBtn);
+            ctrls.appendChild(moreBtn);
+            row.appendChild(left);
+            row.appendChild(ctrls);
+            body.appendChild(row);
+            body.appendChild(subMenu);
+          });
+        }
+        hasFooter = true;
+        const mng = el("button", "sg-pop-item", L("Manage extensions", "Gérer les extensions"));
+        mng.type = "button";
+        mng.addEventListener("click", () => sendPopoverAction("open_settings", { section: "extensions" }, true));
+        footer.appendChild(mng);
+      }
+
+      // --- POPOVER 6: DOWNLOADS (CHROME STYLE) ---
+      else if (kind === "downloads") {
+        header.appendChild(el("div", "sg-pop-title", L("Recent downloads", "Téléchargements récents")));
+        const headRight = el("div", "");
+        headRight.style.cssText = "display:inline-flex;gap:5px;align-items:center;";
+        const clrBtn = el("button", "sg-dl-act", L("Clear", "Effacer"));
+        clrBtn.type = "button";
+        clrBtn.addEventListener("click", async () => {
+          await apiPost("/api/downloads/action", { action: "clear_completed" }).catch(() => {});
+          renderPopoverContent(root, "downloads", p);
+        });
+        headRight.appendChild(clrBtn);
+        headRight.appendChild(closeBtn);
+        header.appendChild(headRight);
+
+        const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
+        const records = Array.isArray(r.records) ? r.records : [];
+        if (!records.length) {
+          body.appendChild(el("div", "sg-pop-sub", L("No downloads yet.", "Aucun téléchargement pour le moment.")));
+        } else {
+          records.slice(0, 20).forEach(d => {
+            const stStr = String(d.state || "").toLowerCase();
+            const isActive = stStr === "inprogress" || stStr === "in_progress" || stStr === "queued";
+            const isPaused = stStr === "paused";
+            const isComplete = stStr === "completed";
+            const missing = isComplete && d.file_exists === false;
+
+            const item = el("div", "sg-dl-item" + (missing ? " deleted" : ""));
+            const top = el("div", "sg-dl-head");
+            top.appendChild(el("div", "sg-dl-name", d.filename || "download"));
+            if (missing) {
+              top.appendChild(el("span", "omni-badge", L("Deleted", "Supprimé")));
+            } else if (isActive || isPaused) {
+              const pct = (typeof d.percent === "number" && d.percent >= 0)
+                ? d.percent
+                : (d.total_bytes > 0 ? Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100) : 0);
+              top.appendChild(el("span", "sg-dl-meta", pct + "%"));
+            }
+            item.appendChild(top);
+
+            const speedTxt = (isActive && d.speed_bps > 0) ? ` · ${formatBytesShort(d.speed_bps)}/s` : "";
+            const sizeTxt = d.total_bytes > 0
+              ? `${formatBytesShort(d.received_bytes)} / ${formatBytesShort(d.total_bytes)}`
+              : formatBytesShort(d.received_bytes || d.bytes_downloaded);
+            item.appendChild(el("div", "sg-dl-meta", `${sizeTxt}${speedTxt} · ${d.state || ""}`));
+
+            if (isActive || isPaused) {
+              const bar = el("div", "sg-dl-bar");
+              const fill = el("div", "sg-dl-bar-fill");
+              const pct = (typeof d.percent === "number" && d.percent >= 0)
+                ? d.percent
+                : (d.total_bytes > 0 ? Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100) : 15);
+              fill.style.width = Math.min(100, Math.max(0, pct)) + "%";
+              bar.appendChild(fill);
+              item.appendChild(bar);
+            }
+
+            const acts = el("div", "sg-dl-actions");
+            const dlAct = async (action, extra) => {
+              await apiPost("/api/downloads/action", Object.assign({ id: d.id, action }, extra || {})).catch(() => {});
+              renderPopoverContent(root, "downloads", p);
+            };
+            if (isComplete && !missing) {
+              const bOpen = el("button", "sg-dl-act", L("Open", "Ouvrir"));
+              bOpen.type = "button";
+              bOpen.addEventListener("click", () => dlAct("open"));
+              acts.appendChild(bOpen);
+            }
+            if (isActive || isPaused) {
+              const bAuto = el("button", "sg-dl-act" + (d.auto_open ? " active" : ""), L("Auto-open", "Ouvrir auto"));
+              bAuto.type = "button";
+              bAuto.addEventListener("click", () => dlAct("toggle_auto_open", { auto_open: !d.auto_open, enabled: !d.auto_open }));
+              acts.appendChild(bAuto);
+
+              const bPause = el("button", "sg-dl-act", isPaused ? L("Resume", "Reprendre") : L("Pause", "Pause"));
+              bPause.type = "button";
+              bPause.addEventListener("click", () => dlAct(isPaused ? "resume" : "pause"));
+              acts.appendChild(bPause);
+
+              const bCancel = el("button", "sg-dl-act", L("Cancel", "Annuler"));
+              bCancel.type = "button";
+              bCancel.addEventListener("click", () => dlAct("cancel"));
+              acts.appendChild(bCancel);
+            }
+            if (!missing && d.destination_path) {
+              const bRev = el("button", "sg-dl-act", L("Folder", "Dossier"));
+              bRev.type = "button";
+              bRev.addEventListener("click", () => dlAct("reveal"));
+              acts.appendChild(bRev);
+            }
+            if (d.url) {
+              const bCopy = el("button", "sg-dl-act", L("Copy link", "Copier"));
+              bCopy.type = "button";
+              bCopy.addEventListener("click", () => {
+                sendNativeIpc({ cmd: "copy_text", text: d.url });
+                navigator.clipboard?.writeText(d.url).catch(() => {});
+              });
+              acts.appendChild(bCopy);
+            }
+            const bDel = el("button", "sg-dl-act", "✕");
+            bDel.type = "button";
+            bDel.title = L("Remove from list", "Retirer de la liste");
+            bDel.addEventListener("click", () => dlAct("remove"));
+            acts.appendChild(bDel);
+
+            item.appendChild(acts);
+            body.appendChild(item);
+          });
+        }
+
+        hasFooter = true;
+        const allBtn = el("button", "sg-pop-item", L("Show all downloads (browser://downloads)", "Afficher tous les téléchargements"));
+        allBtn.type = "button";
+        allBtn.addEventListener("click", () => sendPopoverAction("open_downloads_page", {}, true));
+        footer.appendChild(allBtn);
+      }
+
+      // --- POPOVER 7: MEDIA HUB (ONLY TABS WITH AUDIO/VIDEO) ---
+      else if (kind === "media") {
+        header.appendChild(el("div", "sg-pop-title", L("Media Hub", "Hub Média")));
+        header.appendChild(closeBtn);
+
+        const [ms] = await Promise.all([
+          apiFetch("/api/media/sessions").then(r => r.json()).catch(() => ({ sessions: [] }))
+        ]);
+        const mediaTabs = [];
+        const seenTabIds = new Set();
+        const rawSessions = Array.isArray(ms.sessions) ? ms.sessions : [];
+        rawSessions.forEach(s => {
+          const tid = Number(s.tab_id || 0);
+          if (tid > 0 && !seenTabIds.has(tid)) {
+            seenTabIds.add(tid);
+            mediaTabs.push({
+              tab_id: tid,
+              title: s.title || s.origin || `Tab #${tid}`,
+              artist: s.artist || s.origin || "",
+              playing: String(s.state || "").toLowerCase() === "playing",
+              muted: !!s.muted,
+              volume: typeof s.volume === "number" ? s.volume : 1.0
+            });
+          }
+        });
+        (Array.isArray(p.media_tabs) ? p.media_tabs : []).forEach(t => {
+          const tid = Number(t.id || t.tab_id || 0);
+          if (tid > 0 && !seenTabIds.has(tid)) {
+            seenTabIds.add(tid);
+            mediaTabs.push({
+              tab_id: tid,
+              title: t.title || t.url || `Tab #${tid}`,
+              artist: t.host || "",
+              playing: true,
+              muted: false,
+              volume: 1.0
+            });
+          }
+        });
+
+        if (!mediaTabs.length) {
+          body.appendChild(el("div", "sg-pop-sub", L("No tabs are currently playing audio or video.", "Aucun onglet ne lit d'audio ou de vidéo actuellement.")));
+        } else {
+          mediaTabs.forEach(m => {
+            const card = el("div", "sg-pop-card");
+            const titleBtn = el("button", "sg-pop-item");
+            titleBtn.type = "button";
+            titleBtn.style.padding = "2px 0";
+            titleBtn.appendChild(el("span", "sg-dl-name", m.title));
+            titleBtn.appendChild(el("span", "sg-pop-kbd", L("Go →", "Aller →")));
+            titleBtn.addEventListener("click", () => {
+              sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action: "focus" });
+              sendPopoverAction("activate_tab", { tab_id: m.tab_id }, true);
+            });
+            card.appendChild(titleBtn);
+            if (m.artist) card.appendChild(el("div", "sg-pop-sub", m.artist));
+
+            const ctrls = el("div", "sg-dl-actions");
+            const ctl = (label, action, value) => {
+              const b = el("button", "sg-dl-act", label);
+              b.type = "button";
+              b.addEventListener("click", () => {
+                sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action, value });
+                sendPopoverAction("media_control", { tab_id: m.tab_id, action, value }, false);
+              });
+              return b;
+            };
+            ctrls.appendChild(ctl("⏯", "toggle"));
+            ctrls.appendChild(ctl("-10s", "seek_rel", -10));
+            ctrls.appendChild(ctl("↺", "replay"));
+            ctrls.appendChild(ctl("+10s", "seek_rel", 10));
+            ctrls.appendChild(ctl("🔇", "toggle_mute"));
+            const closeTabBtn = ctl("✕ " + L("Close", "Fermer"), "close");
+            closeTabBtn.style.marginLeft = "auto";
+            ctrls.appendChild(closeTabBtn);
+            card.appendChild(ctrls);
+
+            const volRow = el("div", "");
+            volRow.style.cssText = "display:flex;align-items:center;gap:8px;";
+            const volLbl = el("span", "sg-dl-meta", Math.round((m.volume || 1) * 100) + "%");
+            const slider = el("input");
+            slider.type = "range";
+            slider.min = "0";
+            slider.max = "100";
+            slider.value = String(Math.round((m.volume || 1) * 100));
+            slider.style.flex = "1";
+            slider.addEventListener("input", () => {
+              volLbl.textContent = slider.value + "%";
+              sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action: "volume", value: Number(slider.value) / 100 });
+            });
+            volRow.appendChild(el("span", "sg-dl-meta", L("Vol", "Vol")));
+            volRow.appendChild(slider);
+            volRow.appendChild(volLbl);
+            card.appendChild(volRow);
+            body.appendChild(card);
+          });
+        }
+      }
+
+      // --- POPOVER 8: MULLVAD VPN & SPLIT-TUNNEL EXCEPTIONS ---
+      else if (kind === "mullvad") {
+        header.appendChild(el("div", "sg-pop-title", L("Mullvad VPN & Split-Tunnel", "Mullvad VPN & Exceptions")));
+        header.appendChild(closeBtn);
+
+        const det = await apiFetch("/api/mullvad/detect_local").then(r => r.json()).catch(() => ({}));
+        const st = await apiFetch("/api/state").then(r => r.json()).catch(() => ({}));
+        const linked = !!(det.mullvad_linked || st.mullvad_linked);
+        const bypassList = Array.isArray(st.mullvad_bypass_domains) ? st.mullvad_bypass_domains : [];
+        const curDomain = String(p.domain || "");
+
+        const pcCard = el("div", "sg-pop-card");
+        const pcRow = el("div", "");
+        pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
+        const pcTxt = el("div", "");
+        pcTxt.appendChild(el("div", "sg-dl-name", det.detected ? L("Mullvad VPN PC detected", "Mullvad VPN PC détecté") : L("Link Local Mullvad VPN", "Lier Mullvad VPN local")));
+        pcTxt.appendChild(el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC"))));
+        const linkBtn = el("button", "toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF");
+        linkBtn.type = "button";
+        linkBtn.addEventListener("click", async () => {
+          await apiPost("/api/mullvad/link_local", { linked: !linked }).catch(() => {});
+          sendPopoverAction("mullvad_updated", {}, false);
+          renderPopoverContent(root, "mullvad", p);
+        });
+        pcRow.appendChild(pcTxt);
+        pcRow.appendChild(linkBtn);
+        pcCard.appendChild(pcRow);
+        body.appendChild(pcCard);
+
+        if (curDomain) {
+          const alreadyBypassed = isDomainInList(curDomain, bypassList);
+          const quickBtn = el("button", alreadyBypassed ? "btn-subtle" : "btn-gold", alreadyBypassed
+            ? L(`Re-enable VPN on ${curDomain}`, `Réactiver le VPN sur ${curDomain}`)
+            : L(`Exclude ${curDomain} from VPN`, `Exclure ${curDomain} du VPN`));
+          quickBtn.type = "button";
+          quickBtn.style.cssText = "width:100%;height:31px;";
+          quickBtn.addEventListener("click", async () => {
+            await apiPost("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }).catch(() => {});
+            sendPopoverAction("mullvad_updated", {}, false);
+            renderPopoverContent(root, "mullvad", p);
+          });
+          body.appendChild(quickBtn);
+        }
+
+        const excCard = el("div", "sg-pop-card");
+        excCard.appendChild(el("div", "sg-dl-name", L("Split-Tunnel Bypass Domains", "Exceptions VPN par domaine")));
+        const addRow = el("div", "");
+        addRow.style.cssText = "display:flex;gap:6px;";
+        const domInp = el("input", "text-field");
+        domInp.style.flex = "1";
+        domInp.placeholder = "netflix.com";
+        const addBtn = el("button", "btn-subtle", "+");
+        addBtn.type = "button";
+        const doAdd = async () => {
+          const d = (domInp.value || "").trim();
+          if (!d) return;
+          await apiPost("/api/mullvad/bypass", { action: "add", domain: d }).catch(() => {});
+          domInp.value = "";
+          sendPopoverAction("mullvad_updated", {}, false);
+          renderPopoverContent(root, "mullvad", p);
+        };
+        addBtn.addEventListener("click", doAdd);
+        domInp.addEventListener("keydown", (e) => { if (e.key === "Enter") doAdd(); });
+        addRow.appendChild(domInp);
+        addRow.appendChild(addBtn);
+        excCard.appendChild(addRow);
+
+        const chips = el("div", "sg-chip-list");
+        if (!bypassList.length) {
+          chips.appendChild(el("div", "sg-pop-sub", L("No excluded domains yet.", "Aucun domaine exclu.")));
+        } else {
+          bypassList.forEach(dom => {
+            const c = el("span", "sg-domain-chip", dom);
+            const rm = el("button", "", "×");
+            rm.type = "button";
+            rm.addEventListener("click", async () => {
+              await apiPost("/api/mullvad/bypass", { action: "remove", domain: dom }).catch(() => {});
+              sendPopoverAction("mullvad_updated", {}, false);
+              renderPopoverContent(root, "mullvad", p);
+            });
+            c.appendChild(rm);
+            chips.appendChild(c);
+          });
+        }
+        excCard.appendChild(chips);
+        body.appendChild(excCard);
+
+        hasFooter = true;
+        const mCfg = el("button", "sg-pop-item", L("Full VPN & WireGuard settings", "Paramètres complets VPN & WireGuard"));
+        mCfg.type = "button";
+        mCfg.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
+        footer.appendChild(mCfg);
+      }
+
+      // --- POPOVER 9: MAIN MENU `≡` (BRAVE / CHROME STYLE) ---
+      else if (kind === "main_menu") {
+        header.appendChild(el("div", "sg-pop-title", "Singularity"));
+        header.appendChild(closeBtn);
+
+        const addMenuRow = (label, kbd, action, actPayload, opts) => {
+          const b = el("button", "sg-pop-item" + (opts && opts.danger ? " danger" : ""));
+          b.type = "button";
+          b.appendChild(el("span", "sg-pop-item-label", label));
+          if (kbd) b.appendChild(el("span", "sg-pop-kbd", kbd));
+          b.addEventListener("click", () => sendPopoverAction(action, actPayload || {}, opts ? opts.close !== false : true));
+          body.appendChild(b);
+          return b;
+        };
+
+        addMenuRow(L("New tab", "Nouvel onglet"), "Ctrl+T", "new_tab");
+        addMenuRow(L("New window", "Nouvelle fenêtre"), "Ctrl+N", "new_window");
+        addMenuRow(L("New Private Window", "Nouvelle fenêtre de navigation privée"), "Ctrl+Shift+N", "open_private_window");
+        body.appendChild(el("div", "sg-pop-sep"));
+
+        // Sidebar mode segmented control (On / Auto / Off)
+        const sbRow = el("div", "sg-pop-item");
+        sbRow.style.cursor = "default";
+        sbRow.appendChild(el("span", "sg-pop-item-label", L("Sidebar", "Barre latérale")));
+        const seg = el("div", "sg-pop-seg");
+        [
+          { id: "on", lbl: L("On", "Activé") },
+          { id: "auto", lbl: "Auto" },
+          { id: "off", lbl: L("Off", "Désactivé") }
+        ].forEach(opt => {
+          const sbBtn = el("button", (p.sidebar_mode || sidebarMode) === opt.id ? "active" : "", opt.lbl);
+          sbBtn.type = "button";
+          sbBtn.addEventListener("click", () => {
+            seg.querySelectorAll("button").forEach(x => x.classList.remove("active"));
+            sbBtn.classList.add("active");
+            sendPopoverAction("set_sidebar_mode", { mode: opt.id }, false);
+          });
+          seg.appendChild(sbBtn);
+        });
+        sbRow.appendChild(seg);
+        body.appendChild(sbRow);
+
+        addMenuRow(L("Passwords & Vault", "Mots de passe / Coffre-fort"), "", "open_settings", { section: "vault" });
+
+        // History expandable submenu (Open Ctrl+H, Delete 5m, Delete 15m, Recent Tabs)
+        const histBtn = el("button", "sg-pop-item");
+        histBtn.type = "button";
+        histBtn.appendChild(el("span", "sg-pop-item-label", L("History", "Historique")));
+        histBtn.appendChild(el("span", "sg-pop-kbd", "▸"));
+        const histSub = el("div", "sg-pop-submenu");
+        histBtn.addEventListener("click", () => histSub.classList.toggle("open"));
+        body.appendChild(histBtn);
+
+        const mkSub = (label, kbd, fn, danger) => {
+          const b = el("button", "sg-pop-item" + (danger ? " danger" : ""));
+          b.type = "button";
+          b.appendChild(el("span", "sg-pop-item-label", label));
+          if (kbd) b.appendChild(el("span", "sg-pop-kbd", kbd));
+          b.addEventListener("click", fn);
+          histSub.appendChild(b);
+        };
+        mkSub(L("Open History", "Ouvrir l'historique"), "Ctrl+H", () => sendPopoverAction("open_history_page", {}, true));
+        mkSub(L("Delete last 5 minutes", "Supprimer les 5 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 5 }, true), true);
+        mkSub(L("Delete last 15 minutes", "Supprimer les 15 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 15 }, true), true);
+        const closedList = Array.isArray(p.recent_closed) ? p.recent_closed : [];
+        if (closedList.length > 0) {
+          histSub.appendChild(el("div", "sg-pop-sub", L("Recently closed tabs:", "Onglets récents :")));
+          closedList.slice(0, 5).forEach((ct, idx) => {
+            mkSub(ct.title || ct.url, "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true));
+          });
+        }
+        body.appendChild(histSub);
+
+        addMenuRow(L("Bookmarks", "Favoris"), "", "open_settings", { section: "bookmarks" });
+        addMenuRow(L("Downloads", "Téléchargements"), "Ctrl+J", "open_downloads_page");
+        addMenuRow(L("Extensions", "Extensions"), "", "open_settings", { section: "extensions" });
+        addMenuRow(L("Delete browsing data...", "Supprimer les données de navigation"), "", "clear_browsing_data", { clear_tokens: false });
+        body.appendChild(el("div", "sg-pop-sep"));
+
+        // Zoom row (- 100% + and Fullscreen)
+        const zRow = el("div", "sg-pop-item");
+        zRow.style.cursor = "default";
+        zRow.appendChild(el("span", "sg-pop-item-label", L("Zoom", "Zoom")));
+        const zCtrls = el("div", "sg-dl-actions");
+        const zVal = el("span", "sg-dl-meta", (p.zoom_pct || currentZoomPct) + "%");
+        const zOut = el("button", "sg-dl-act", "−");
+        zOut.type = "button";
+        zOut.addEventListener("click", () => {
+          currentZoomPct = Math.max(25, (p.zoom_pct || currentZoomPct) - 10);
+          p.zoom_pct = currentZoomPct;
+          zVal.textContent = currentZoomPct + "%";
+          sendPopoverAction("zoom_out", {}, false);
+        });
+        const zIn = el("button", "sg-dl-act", "+");
+        zIn.type = "button";
+        zIn.addEventListener("click", () => {
+          currentZoomPct = Math.min(300, (p.zoom_pct || currentZoomPct) + 10);
+          p.zoom_pct = currentZoomPct;
+          zVal.textContent = currentZoomPct + "%";
+          sendPopoverAction("zoom_in", {}, false);
+        });
+        const zFs = el("button", "sg-dl-act", "⛶");
+        zFs.type = "button";
+        zFs.title = L("Fullscreen (F11)", "Plein écran (F11)");
+        zFs.addEventListener("click", () => sendPopoverAction("toggle_fullscreen", {}, true));
+        zCtrls.appendChild(zOut);
+        zCtrls.appendChild(zVal);
+        zCtrls.appendChild(zIn);
+        zCtrls.appendChild(zFs);
+        zRow.appendChild(zCtrls);
+        body.appendChild(zRow);
+
+        addMenuRow(L("Print...", "Imprimer"), "Ctrl+P", "print_page");
+        addMenuRow(L("Find in page...", "Rechercher"), "Ctrl+F", "find_in_page");
+        addMenuRow(L("Developer Tools", "DevTools"), "F12", "devtools_toggle");
+        body.appendChild(el("div", "sg-pop-sep"));
+        addMenuRow(L("Settings", "Paramètres"), "Ctrl+,", "open_settings", { section: "general" });
+        addMenuRow(L("Quit Singularity", "Quitter"), "", "quit_app", {}, { danger: true });
+      }
+
+      // --- POPOVER 10: QR SHARE ---
+      else if (kind === "qr") {
+        header.appendChild(el("div", "sg-pop-title", L("Share QR Code", "Partager par QR Code")));
+        header.appendChild(closeBtn);
+        const url = String(p.url || "https://singularity.browser");
+        const r = await apiFetch("/api/omnibox/qr?data=" + encodeURIComponent(url)).then(x => x.json()).catch(() => ({}));
+        body.appendChild(el("div", "sg-pop-sub", url));
+        if (r && r.svg) {
+          const im = el("img");
+          im.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg);
+          im.style.cssText = "width:210px;height:210px;align-self:center;border-radius:10px;background:#fff;padding:8px;";
+          body.appendChild(im);
+        }
+      }
+
+      shell.appendChild(header);
+      shell.appendChild(body);
+      if (hasFooter) shell.appendChild(footer);
+      root.appendChild(shell);
+      upgradeAllNativeSelects(root);
+    }
+
+    window.__sgOpenPopover = (kind, payload) => {
+      const root = byId("floating-popover-root");
+      if (!root) return;
+      renderPopoverContent(root, kind, payload || {});
+    };
+
+    if (IS_POPOVER_MODE) {
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          sendNativeIpc({ cmd: "close_floating_popover" });
+        }
+      });
+      if (window.__sgPendingPopover) {
+        const pend = window.__sgPendingPopover;
+        window.__sgPendingPopover = null;
+        window.__sgOpenPopover(pend.kind, pend.payload);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. MAIN WINDOW POPOVER ACTION DISPATCHER
+    // ------------------------------------------------------------------------
+    async function handlePopoverActionInMain(action, payload) {
+      const p = payload || {};
+      switch (action) {
+        case "navigate":
+          if (p.url) openUrlInActiveTab(p.url, p.title || "");
+          break;
+        case "activate_tab":
+          if (p.tab_id) activateTab(Number(p.tab_id));
+          break;
+        case "new_tab":
+          createNewTab();
+          break;
+        case "new_window":
+          openNewBrowserWindow();
+          break;
+        case "open_private_window":
+          if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window" });
+          else togglePrivateMode();
+          break;
+        case "open_settings":
+          openSheet(p.section || "general");
+          break;
+        case "open_downloads_page":
+          if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+          break;
+        case "open_history_page":
+          if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("history");
+          break;
+        case "set_sidebar_mode":
+          sidebarMode = p.mode || "auto";
+          if (window.__v3 && window.__v3.toggleSidebar) {
+            const isOpen = document.body.classList.contains("v3-sb-open");
+            if (sidebarMode === "on" && !isOpen) window.__v3.toggleSidebar();
+            else if (sidebarMode === "off" && isOpen) window.__v3.toggleSidebar();
+          }
+          break;
+        case "history_delete_range": {
+          const mins = Number(p.minutes || 5);
+          const r = await apiPost("/api/history/delete_range", { minutes: mins }).then(x => x.json()).catch(() => ({}));
+          if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks("clear");
+          showToast(L(`Deleted last ${mins} min of history (${r.removed || 0} entries)`, `Historique des ${mins} dernières minutes supprimé (${r.removed || 0})`));
+          break;
+        }
+        case "reopen_closed_tab":
+          reopenLastClosedTab();
+          break;
+        case "clear_browsing_data":
+          clearBrowsingDataUI(!!p.clear_tokens);
+          break;
+        case "zoom_in":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
+          break;
+        case "zoom_out":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_out" });
+          break;
+        case "zoom_reset":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
+          break;
+        case "toggle_fullscreen":
+          toggleNativeFullscreen();
+          break;
+        case "print_page":
+          sendNativeIpc({ cmd: "print_page" });
+          break;
+        case "find_in_page":
+          if (window.__v3 && window.__v3.openFindBar) window.__v3.openFindBar();
+          break;
+        case "devtools_toggle":
+          sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
+          break;
+        case "quit_app":
+          winAction("close");
+          break;
+        case "open_extension_popup": {
+          const ext = installedExtensions.find(x => x.id === p.ext_id);
+          if (ext) openExtensionPopupUI(ext, byId("btn-v3-extensions-menu"), false);
+          break;
+        }
+        case "open_extension_options": {
+          const ext = installedExtensions.find(x => x.id === p.ext_id);
+          if (ext) openExtensionPopupUI(ext, byId("btn-v3-extensions-menu"), true);
+          break;
+        }
+        case "reload_extension":
+          reloadExtensionUI(p.ext_id, p.name || p.ext_id, null);
+          break;
+        case "toggle_ext_pin":
+          refreshHeaderState(true);
+          break;
+        case "remove_extension":
+          removeExtensionUI(p.ext_id);
+          break;
+        case "reload_active_tab":
+          reloadActivePage();
+          break;
+        case "adblock_toggled":
+          if (Array.isArray(p.disabled_domains)) adblockDisabledDomains = p.disabled_domains;
+          else await refreshHeaderState(true);
+          syncOmnibarRightIndicators();
+          showToast(p.enabled
+            ? L(`Singularity Shield ON for ${p.domain}`, `Bouclier activé pour ${p.domain}`)
+            : L(`Singularity Shield OFF for ${p.domain}`, `Bouclier désactivé pour ${p.domain}`));
+          break;
+        case "bookmark_saved":
+        case "bookmark_deleted":
+          await refreshHeaderState(true);
+          renderBookmarksStrip();
+          showToast(action === "bookmark_saved" ? L("Bookmark saved", "Favori enregistré") : L("Bookmark removed", "Favori supprimé"));
+          break;
+        case "mullvad_updated":
+          await refreshHeaderState(true);
+          renderMullvadExtendedSettings();
+          break;
+        case "password_decision":
+          if (p.tab_id) passwordPromptByTab.delete(Number(p.tab_id));
+          syncOmnibarRightIndicators();
+          await refreshHeaderState(true);
+          if (p.decision === "save") showToast(L("Password saved to encrypted Vault", "Mot de passe enregistré dans le coffre chiffré"));
+          else if (p.decision === "never") showToast(L(`Never asking for ${p.domain}`, `Ne plus demander pour ${p.domain}`));
+          break;
+        case "update_now":
+          triggerUpdate();
+          break;
+        case "update_later":
+          break;
+        case "update_ignore":
+          if (p.version) {
+            ignoredUpdateVersion = String(p.version);
+            await apiPost("/api/profile/update_prefs", { ignored_update_version: ignoredUpdateVersion }).catch(() => {});
+            showToast(L(`Ignored update ${ignoredUpdateVersion}`, `Mise à jour ${ignoredUpdateVersion} ignorée`));
+          }
+          break;
+      }
+    }
+    window.__sgHandlePopoverAction = handlePopoverActionInMain;
+
+    // ------------------------------------------------------------------------
+    // 6. SETTINGS EXTENDED PANELS (DOWNLOADS, MULLVAD BYPASS, VAULT NEVER, KEYBINDS)
+    // ------------------------------------------------------------------------
+    function renderMullvadExtendedSettings() {
+      const pcBtn = byId("btn-mv-link-pc");
+      const pcTitle = byId("mv-pc-detect-title");
+      const pcDesc = byId("mv-pc-detect-desc");
+      if (pcBtn) {
+        pcBtn.classList.toggle("on", !!mullvadLinked);
+        pcBtn.textContent = mullvadLinked ? "ON" : "OFF";
+      }
+      if (pcTitle && mullvadPcDetected) {
+        pcTitle.textContent = L("Local Mullvad VPN PC Client (Detected)", "Client Mullvad VPN PC local (Détecté)");
+      }
+      if (pcDesc && mullvadPcPath) {
+        pcDesc.textContent = L(`Detected at ${mullvadPcPath} · SOCKS5h 10.64.0.1:1080`, `Détecté : ${mullvadPcPath} · SOCKS5h 10.64.0.1:1080`);
+      }
+
+      const obCard = byId("onboard-mullvad-pc-card");
+      if (obCard) {
+        obCard.style.display = mullvadPcDetected ? "flex" : "none";
+        const obBtn = byId("btn-onboard-link-mullvad");
+        if (obBtn) {
+          obBtn.textContent = mullvadLinked ? L("✓ Linked to Mullvad PC", "✓ Lié à Mullvad PC") : L("Link Mullvad PC", "Lier Mullvad PC");
+        }
+      }
+
+      const listEl = byId("mv-bypass-list");
+      if (listEl) {
+        listEl.replaceChildren();
+        if (!mullvadBypassDomains.length) {
+          listEl.appendChild(el("div", "sg-row-desc", L("No VPN bypass exceptions configured.", "Aucune exception VPN configurée.")));
+        } else {
+          mullvadBypassDomains.forEach(dom => {
+            const chip = el("span", "sg-domain-chip", dom);
+            const rm = el("button", "", "×");
+            rm.type = "button";
+            rm.addEventListener("click", async () => {
+              const r = await apiPost("/api/mullvad/bypass", { action: "remove", domain: dom }).then(x => x.json()).catch(() => ({}));
+              if (Array.isArray(r.domains)) mullvadBypassDomains = r.domains;
+              renderMullvadExtendedSettings();
+            });
+            chip.appendChild(rm);
+            listEl.appendChild(chip);
+          });
+        }
+      }
+    }
+
+    function renderVaultNeverSaveSettings() {
+      const box = byId("vault-never-save-list");
+      if (!box) return;
+      box.replaceChildren();
+      if (!passwordNeverSaveDomains.length) {
+        box.appendChild(el("div", "sg-row-desc", L("No excluded sites.", "Aucun site exclu.")));
+        return;
+      }
+      passwordNeverSaveDomains.forEach(dom => {
+        const row = el("div", "token-row");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:7px 10px;";
+        row.appendChild(el("span", "mono-val", dom));
+        const btn = el("button", "btn-subtle sg-btn-sm", L("Re-enable", "Réactiver"));
+        btn.type = "button";
+        btn.addEventListener("click", async () => {
+          const r = await apiPost("/api/vault/never_save_remove", { domain: dom }).then(x => x.json()).catch(() => ({}));
+          if (Array.isArray(r.password_never_save_domains)) passwordNeverSaveDomains = r.password_never_save_domains;
+          renderVaultNeverSaveSettings();
+          showToast(L(`Password prompts re-enabled for ${dom}`, `Propositions réactivées pour ${dom}`));
+        });
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    }
+
+    function renderDownloadsSettings() {
+      const dirEl = byId("gen-download-dir-val");
+      if (dirEl && effectiveDownloadDir) dirEl.textContent = effectiveDownloadDir;
+      const askBtn = byId("btn-dl-ask-save");
+      if (askBtn) {
+        askBtn.classList.toggle("on", !!askWhereToSave);
+        askBtn.textContent = askWhereToSave ? "ON" : "OFF";
+      }
+      const extInp = byId("gen-dl-auto-open-input");
+      if (extInp && document.activeElement !== extInp) {
+        extInp.value = (autoOpenSafeExtensions || []).join(", ");
+      }
+    }
+
+    // --- INTERACTIVE KEYBINDS EDITOR + LIVE DYNAMIC DISPATCH ---
+    function normalizeEventToCombo(e) {
+      const key = String(e.key || "");
+      if (["Control", "Shift", "Alt", "Meta"].includes(key)) return "";
+      const parts = [];
+      if (e.ctrlKey || e.metaKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey) parts.push("Shift");
+      let k = key.length === 1 ? key.toUpperCase() : key;
+      if (k === " ") k = "Space";
+      if (k === "ArrowLeft") k = "Left";
+      if (k === "ArrowRight") k = "Right";
+      if (k === "ArrowUp") k = "Up";
+      if (k === "ArrowDown") k = "Down";
+      parts.push(k);
+      return parts.join("+");
+    }
+
+    function rebuildUserKeybindMap(kb) {
+      userKeybindMap.clear();
+      const bindings = (kb && kb.bindings) || {};
+      const overrides = (kb && kb.user_overrides) || {};
+      const merged = Object.assign({}, bindings, overrides);
+      for (const [cmdId, combo] of Object.entries(merged)) {
+        const clean = String(combo || "").trim();
+        if (clean) userKeybindMap.set(clean.toLowerCase(), cmdId);
+      }
+    }
+
+    function renderKeybindsEditor(kb) {
+      const box = byId("v3-keybinds-editor");
+      if (!box || !kb) return;
+      rebuildUserKeybindMap(kb);
+      const q = String(byId("v3-kb-filter")?.value || "").trim().toLowerCase();
+      const bindings = kb.bindings || {};
+      const overrides = kb.user_overrides || {};
+      const cmds = Array.isArray(kb.commands) ? kb.commands : Object.keys(bindings).map(id => ({ id, label_en: id, label_fr: id }));
+      box.replaceChildren();
+
+      cmds.forEach(c => {
+        const id = typeof c === "string" ? c : c.id;
+        const lbl = typeof c === "string" ? c : (currentLang === "fr" ? (c.label_fr || c.label_en || id) : (c.label_en || id));
+        const curShortcut = (overrides[id] !== undefined ? overrides[id] : bindings[id]) || "";
+        if (q && !id.toLowerCase().includes(q) && !lbl.toLowerCase().includes(q) && !curShortcut.toLowerCase().includes(q)) return;
+
+        const row = el("div", "sg-kb-row");
+        const meta = el("div", "sg-kb-meta");
+        meta.appendChild(el("span", "sg-kb-title", lbl));
+        meta.appendChild(el("span", "sg-kb-id", id));
+
+        const ctrl = el("div", "sg-kb-ctrl");
+        const kbBtn = el("button", "sg-kb-btn", curShortcut || L("Unbound", "Non assigné"));
+        kbBtn.type = "button";
+        kbBtn.addEventListener("click", () => {
+          if (activeKeybindCapture) activeKeybindCapture.cleanup();
+          kbBtn.classList.add("capturing");
+          kbBtn.textContent = L("Press shortcut...", "Appuyez...");
+          const onKey = async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (ev.key === "Escape") {
+              cleanup();
+              kbBtn.textContent = curShortcut || L("Unbound", "Non assigné");
+              return;
+            }
+            const combo = normalizeEventToCombo(ev);
+            if (!combo) return;
+            cleanup();
+            const res = await apiPost("/api/keybinds/set", { command_id: id, shortcut: combo }).then(r => r.json()).catch(() => ({}));
+            if (res && res.ok !== false) {
+              showToast(L(`Shortcut saved: ${combo}`, `Raccourci enregistré : ${combo}`));
+              if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
+            } else {
+              showToast((res && res.error) || L("Could not save shortcut", "Impossible d'enregistrer ce raccourci"));
+            }
+          };
+          const cleanup = () => {
+            kbBtn.classList.remove("capturing");
+            window.removeEventListener("keydown", onKey, true);
+            activeKeybindCapture = null;
+          };
+          activeKeybindCapture = { cleanup };
+          window.addEventListener("keydown", onKey, true);
+        });
+        ctrl.appendChild(kbBtn);
+
+        if (overrides[id] !== undefined) {
+          const rst = el("button", "sg-dl-act", "↺");
+          rst.type = "button";
+          rst.title = L("Reset shortcut", "Réinitialiser");
+          rst.addEventListener("click", async () => {
+            await apiPost("/api/keybinds/reset", { command_id: id }).catch(() => {});
+            if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
+          });
+          ctrl.appendChild(rst);
+        }
+        row.appendChild(meta);
+        row.appendChild(ctrl);
+        box.appendChild(row);
+      });
+    }
+    window.__sgRenderKeybindsEditor = renderKeybindsEditor;
+
+    // ------------------------------------------------------------------------
+    // 7. CUSTOM ANIMATED <select> UPGRADER (HARMONIZED TROU NOIR / SOLEIL)
+    // ------------------------------------------------------------------------
+    let activeOpenSelectMenu = null;
+    function closeAllCustomSelectMenus() {
+      if (activeOpenSelectMenu) {
+        activeOpenSelectMenu.menu.classList.remove("open");
+        activeOpenSelectMenu.wrap.classList.remove("open");
+        activeOpenSelectMenu = null;
+      }
+    }
+
+    function syncCustomSelectLabel(sel) {
+      if (!sel || !sel.__sgSelectUi) return;
+      const { triggerLabel } = sel.__sgSelectUi;
+      const opt = sel.options[sel.selectedIndex];
+      triggerLabel.textContent = opt ? opt.textContent : "";
+    }
+
+    function upgradeSingleSelect(sel) {
+      if (!sel || sel.tagName !== "SELECT" || sel.dataset.sgUpgraded === "1") {
+        syncCustomSelectLabel(sel);
+        return;
+      }
+      sel.dataset.sgUpgraded = "1";
+      sel.classList.add("sg-select-native");
+
+      const wrap = el("div", "sg-select");
+      if (sel.classList.contains("split-tab-select")) wrap.style.flex = "1";
+
+      const trigger = el("button", "sg-select-trigger");
+      trigger.type = "button";
+      trigger.setAttribute("aria-haspopup", "listbox");
+      const triggerLabel = el("span", "sg-pop-item-label", "");
+      const caret = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      caret.setAttribute("class", "sg-select-caret");
+      caret.setAttribute("viewBox", "0 0 24 24");
+      caret.setAttribute("fill", "none");
+      caret.setAttribute("stroke", "currentColor");
+      caret.setAttribute("stroke-width", "2");
+      caret.setAttribute("stroke-linecap", "round");
+      caret.setAttribute("stroke-linejoin", "round");
+      const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      poly.setAttribute("points", "6 9 12 15 18 9");
+      caret.appendChild(poly);
+      trigger.appendChild(triggerLabel);
+      trigger.appendChild(caret);
+
+      const menu = el("div", "sg-select-menu");
+      menu.setAttribute("role", "listbox");
+
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(sel);
+      wrap.appendChild(trigger);
+      document.body.appendChild(menu);
+
+      sel.__sgSelectUi = { wrap, trigger, triggerLabel, menu };
+      syncCustomSelectLabel(sel);
+
+      const openMenu = () => {
+        if (activeOpenSelectMenu && activeOpenSelectMenu.menu === menu) {
+          closeAllCustomSelectMenus();
+          return;
+        }
+        closeAllCustomSelectMenus();
+        menu.replaceChildren();
+        Array.from(sel.options).forEach((opt, idx) => {
+          const item = el("button", "sg-select-opt" + (opt.selected ? " selected" : ""), opt.textContent);
+          item.type = "button";
+          item.style.setProperty("--opt-idx", String(Math.min(idx, 12)));
+          item.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            sel.value = opt.value;
+            syncCustomSelectLabel(sel);
+            closeAllCustomSelectMenus();
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          menu.appendChild(item);
+        });
+        const r = trigger.getBoundingClientRect();
+        const menuW = Math.max(r.width, 150);
+        const spaceBelow = window.innerHeight - r.bottom - 12;
+        menu.style.minWidth = menuW + "px";
+        menu.style.left = Math.max(8, Math.min(window.innerWidth - menuW - 8, r.left)) + "px";
+        if (spaceBelow < 160 && r.top > 180) {
+          menu.style.top = "auto";
+          menu.style.bottom = (window.innerHeight - r.top + 4) + "px";
+        } else {
+          menu.style.bottom = "auto";
+          menu.style.top = (r.bottom + 4) + "px";
+        }
+        wrap.classList.add("open");
+        menu.classList.add("open");
+        activeOpenSelectMenu = { wrap, menu };
+      };
+
+      trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openMenu();
+      });
+      trigger.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openMenu();
+        } else if (e.key === "Escape") {
+          closeAllCustomSelectMenus();
+        }
+      });
+      sel.addEventListener("change", () => syncCustomSelectLabel(sel));
+    }
+
+    function upgradeAllNativeSelects(container) {
+      const scope = container || document;
+      scope.querySelectorAll("select").forEach(upgradeSingleSelect);
+    }
+    window.__sgUpgradeSelects = upgradeAllNativeSelects;
+    window.__sgRefreshSelect = syncCustomSelectLabel;
+
+    document.addEventListener("click", () => closeAllCustomSelectMenus());
+    window.addEventListener("resize", () => closeAllCustomSelectMenus(), { passive: true });
+
+    // ------------------------------------------------------------------------
+    // 8. STATE SYNC & STARTUP AUTO-UPDATE CHECK
+    // ------------------------------------------------------------------------
+    window.__sgSyncExtendedState = (st) => {
+      if (!st) return;
+      if (typeof st.surface_mode === "string") applySurfaceMode(st.surface_mode);
+      if (typeof st.power_saver_mode === "boolean") {
+        powerSaverMode = st.power_saver_mode;
+        syncPowerSaverUI();
+      }
+      if (typeof st.mullvad_linked === "boolean") mullvadLinked = st.mullvad_linked;
+      if (typeof st.mullvad_pc_detected === "boolean") mullvadPcDetected = st.mullvad_pc_detected;
+      if (typeof st.mullvad_pc_path === "string") mullvadPcPath = st.mullvad_pc_path;
+      if (Array.isArray(st.mullvad_bypass_domains)) mullvadBypassDomains = st.mullvad_bypass_domains;
+      if (Array.isArray(st.adblock_disabled_domains)) adblockDisabledDomains = st.adblock_disabled_domains;
+      if (Array.isArray(st.password_never_save_domains)) passwordNeverSaveDomains = st.password_never_save_domains;
+      if (typeof st.ignored_update_version === "string") ignoredUpdateVersion = st.ignored_update_version;
+      if (typeof st.ask_where_to_save === "boolean") askWhereToSave = st.ask_where_to_save;
+      if (Array.isArray(st.auto_open_safe_extensions)) autoOpenSafeExtensions = st.auto_open_safe_extensions;
+      if (typeof st.effective_download_dir === "string" && st.effective_download_dir) effectiveDownloadDir = st.effective_download_dir;
+      else if (typeof st.download_dir === "string" && st.download_dir) effectiveDownloadDir = st.download_dir;
+      if (typeof st.private_browsing === "boolean") applyPrivateWindowChrome(st.private_browsing);
+
+      renderDownloadsSettings();
+      renderMullvadExtendedSettings();
+      renderVaultNeverSaveSettings();
+      syncOmnibarRightIndicators();
+    };
+
+    let startupUpdateChecked = false;
+    window.__sgScheduleStartupUpdateCheck = () => {
+      if (startupUpdateChecked || IS_POPOVER_MODE) return;
+      startupUpdateChecked = true;
+      setTimeout(async () => {
+        if (anyModalOpen()) return;
+        try {
+          const d = await apiFetch("/api/updater/check").then(r => r.json());
+          if (!d || !d.update_available) return;
+          const tag = String(d.latest_tag || d.latest_version || "");
+          if (tag && ignoredUpdateVersion && (tag === ignoredUpdateVersion || d.latest_version === ignoredUpdateVersion)) {
+            return;
+          }
+          openFloatingPopover(null, "update_prompt", 360, 126, {
+            current_version: d.current_version || "",
+            latest_version: d.latest_version || tag,
+            latest_tag: tag
+          }, {
+            anchorX: Math.max(12, window.innerWidth - 378),
+            anchorY: Math.max(88, window.innerHeight - 144),
+            autoDismiss: false,
+            forceReopen: true
+          });
+        } catch (_) {}
+      }, 2500);
+    };
+
+    // ------------------------------------------------------------------------
+    // 9. WIRE ALL NEW TOOLBAR, OMNIBAR & SETTINGS BUTTONS
+    // ------------------------------------------------------------------------
+    if (!IS_POPOVER_MODE) {
+      byId("btn-addr-adblock")?.addEventListener("click", (e) => {
+        const tab = getActiveTab();
+        const host = activeTabHost();
+        const st = tab ? adblockStatsByTab.get(tab.id) : null;
+        openFloatingPopover(e.currentTarget, "adblock", 340, 360, {
+          domain: host,
+          tab_id: tab ? tab.id : 0,
+          enabled: host ? !isDomainInList(host, adblockDisabledDomains) : true,
+          count: st ? st.count : 0,
+          recent: st ? st.recent : []
+        });
+      });
+
+      byId("btn-addr-vault-key")?.addEventListener("click", (e) => {
+        const tab = getActiveTab();
+        const prompt = tab ? passwordPromptByTab.get(tab.id) : null;
+        if (prompt) {
+          openFloatingPopover(e.currentTarget, "password_save", 352, prompt.suggest_never ? 316 : 264, prompt, { autoDismiss: false });
+        } else {
+          openSheet("vault");
+        }
+      });
+
+      byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {
+        openFloatingPopover(e.currentTarget, "extensions", 330, 390, {});
+      });
+
+      byId("btn-v3-power-saver")?.addEventListener("click", togglePowerSaverMode);
+      byId("btn-perf-power-saver")?.addEventListener("click", togglePowerSaverMode);
+
+      byId("btn-v3-vpn-shield")?.addEventListener("click", (e) => {
+        openFloatingPopover(e.currentTarget, "mullvad", 350, 390, { domain: activeTabHost() });
+      });
+
+      byId("btn-main-menu")?.addEventListener("click", (e) => {
+        openFloatingPopover(e.currentTarget, "main_menu", 308, 520, {
+          zoom_pct: currentZoomPct,
+          sidebar_mode: sidebarMode,
+          recent_closed: closedTabsStack.slice(-6).reverse()
+        });
+      });
+
+      byId("btn-ntp-bm-overflow")?.addEventListener("click", (e) => {
+        openFloatingPopover(e.currentTarget, "bookmark_overflow", 290, Math.min(400, Math.max(140, 62 + bookmarksBarOverflowItems.length * 34)), {
+          items: bookmarksBarOverflowItems
+        });
+      });
+
+      // Downloads Settings controls
+      byId("btn-pick-download-dir")?.addEventListener("click", () => {
+        if (!sendNativeIpc({ cmd: "pick_download_dir" })) {
+          showToast(L("Folder picker requires desktop mode", "Le sélecteur de dossier nécessite le mode bureau"));
+        }
+      });
+      byId("btn-open-downloads-page")?.addEventListener("click", () => {
+        if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+      });
+      byId("btn-dl-ask-save")?.addEventListener("click", async () => {
+        askWhereToSave = !askWhereToSave;
+        renderDownloadsSettings();
+        await apiPost("/api/profile/update_prefs", { ask_where_to_save: askWhereToSave }).catch(() => {});
+      });
+      byId("btn-dl-auto-open-save")?.addEventListener("click", async () => {
+        const raw = byId("gen-dl-auto-open-input")?.value || "";
+        const exts = raw.split(",").map(s => s.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
+        const r = await apiPost("/api/profile/update_prefs", { auto_open_safe_extensions: exts }).then(x => x.json()).catch(() => ({}));
+        if (Array.isArray(r.auto_open_safe_extensions)) autoOpenSafeExtensions = r.auto_open_safe_extensions;
+        else autoOpenSafeExtensions = exts;
+        renderDownloadsSettings();
+        showToast(L("Auto-open extensions updated", "Extensions à ouverture auto mises à jour"));
+      });
+
+      // Mullvad PC Link + Split-Tunnel Settings controls
+      const toggleMullvadLink = async () => {
+        const next = !mullvadLinked;
+        const r = await apiPost("/api/mullvad/link_local", { linked: next }).then(x => x.json()).catch(() => ({}));
+        if (r && r.ok !== false) {
+          mullvadLinked = next;
+          renderMullvadExtendedSettings();
+          refreshHeaderState(true);
+          showToast(next ? L("Linked to local Mullvad VPN PC", "Lié à Mullvad VPN PC") : L("Unlinked from Mullvad VPN PC", "Délié de Mullvad VPN PC"));
+        }
+      };
+      byId("btn-mv-link-pc")?.addEventListener("click", toggleMullvadLink);
+      byId("btn-onboard-link-mullvad")?.addEventListener("click", toggleMullvadLink);
+
+      const addBypassFromSettings = async () => {
+        const inp = byId("mv-bypass-input");
+        const dom = (inp?.value || "").trim();
+        if (!dom) return;
+        const r = await apiPost("/api/mullvad/bypass", { action: "add", domain: dom }).then(x => x.json()).catch(() => ({}));
+        if (r && r.ok !== false) {
+          if (Array.isArray(r.domains)) mullvadBypassDomains = r.domains;
+          if (inp) inp.value = "";
+          renderMullvadExtendedSettings();
+          showToast(L(`Excluded ${dom} from VPN`, `${dom} exclu du VPN`));
+        } else {
+          showToast((r && r.error) || L("Invalid domain for VPN bypass", "Domaine invalide pour l'exception VPN"));
+        }
+      };
+      byId("btn-mv-bypass-add")?.addEventListener("click", addBypassFromSettings);
+      byId("mv-bypass-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") addBypassFromSettings(); });
+
+      // Keybind filter & Reset All
+      byId("v3-kb-filter")?.addEventListener("input", () => {
+        if (window.__sgKeybindData) renderKeybindsEditor(window.__sgKeybindData);
+      });
+      byId("btn-v3-kb-reset-all")?.addEventListener("click", async () => {
+        await apiPost("/api/keybinds/reset", { all: true }).catch(() => {});
+        if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
+        showToast(L("All shortcuts reset to defaults", "Tous les raccourcis ont été réinitialisés"));
+      });
+
+      // Load user keybinds at boot for live custom shortcut dispatch
+      apiFetch("/api/keybinds/list").then(r => r.json()).then(kb => {
+        if (kb) {
+          window.__sgKeybindData = kb;
+          rebuildUserKeybindMap(kb);
+        }
+      }).catch(() => {});
+
+      window.addEventListener("keydown", (e) => {
+        if (activeKeybindCapture || (tutorialMandatoryLock && anyModalOpen())) return;
+        const ae = document.activeElement;
+        const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
+        if (ae && (tag === "INPUT" || tag === "TEXTAREA" || ae.isContentEditable) && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+        const combo = normalizeEventToCombo(e).toLowerCase();
+        if (!combo || !userKeybindMap.has(combo)) return;
+        const cmdId = userKeybindMap.get(combo);
+        const directMap = {
+          move_tab_left: "move_tab_left",
+          move_tab_right: "move_tab_right",
+          toggle_split_view: "toggle_split_view",
+          toggle_power_saver: "toggle_power_saver",
+          open_downloads: "open_downloads",
+          open_private_window: "open_private_window"
+        };
+        if (directMap[cmdId]) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleBrowserShortcut(directMap[cmdId], 0);
+        }
+      }, true);
+
+      // Keep omnibar indicators synced whenever active tab changes
+      const origActivateTab = activateTab;
+      window.addEventListener("click", () => requestAnimationFrame(syncOmnibarRightIndicators), true);
+      setInterval(() => {
+        if (!document.hidden) syncOmnibarRightIndicators();
+      }, 1200);
+      void origActivateTab;
+    }
+
+    // Upgrade all native <select> elements now and observe dynamically added ones
+    upgradeAllNativeSelects(document);
+    if (typeof MutationObserver === "function") {
+      const selObs = new MutationObserver((muts) => {
+        for (const m of muts) {
+          if (m.type === "childList") {
+            m.addedNodes.forEach(n => {
+              if (n && n.nodeType === 1) {
+                if (n.tagName === "SELECT") upgradeSingleSelect(n);
+                else if (n.querySelectorAll) n.querySelectorAll("select").forEach(upgradeSingleSelect);
+              }
+            });
+          }
+        }
+      });
+      selObs.observe(document.body, { childList: true, subtree: true });
+    }
   })();
 
   sendNativeIpc({ cmd: "ui_ready" });

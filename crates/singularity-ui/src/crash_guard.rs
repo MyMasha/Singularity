@@ -911,7 +911,7 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
     }
     #[link(name = "user32")]
     extern "system" {
-        fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+        fn RegisterClassExW(wc: *const core::ffi::c_void) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
             lp_class_name: *const u16,
@@ -1022,7 +1022,7 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
             lpsz_class_name: cls_name.as_ptr(),
             h_icon_sm: core::ptr::null_mut(),
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&wc as *const WndClassExW as *const core::ffi::c_void);
 
         let w = 680;
         let h = 500;
@@ -1217,7 +1217,7 @@ impl Win32ShutdownSentinel {
         }
         #[link(name = "user32")]
         extern "system" {
-            fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+            fn RegisterClassExW(wc: *const core::ffi::c_void) -> u16;
             fn CreateWindowExW(
                 dw_ex_style: u32,
                 lp_class_name: *const u16,
@@ -1291,7 +1291,7 @@ impl Win32ShutdownSentinel {
                 lpsz_class_name: cls.as_ptr(),
                 h_icon_sm: core::ptr::null_mut(),
             };
-            let _ = RegisterClassExW(&wc);
+            let _ = RegisterClassExW(&wc as *const WndClassExW as *const core::ffi::c_void);
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 cls.as_ptr(),

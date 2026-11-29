@@ -914,7 +914,7 @@ fn neutralize_csp_marker_html(html: &str) -> String {
 }
 
 /// Renders a complete, self-contained, OLED Pure Black (`#000000`) interactive HTML document
-/// for any of the 25 supported diagnostic, management, and security-interstitial internal pages.
+/// for any of the 27 supported diagnostic, management, and security-interstitial internal pages.
 ///
 /// Accepts either a canonical slug (`"process-manager"`), an alias (`"task-manager"`), or a
 /// full internal URL (`"chrome://gpu"`, `"singularity://flags"`). Returns `None` for unknown
@@ -952,6 +952,8 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
         "diff" => render_diff_body(ctx, is_fr),
         "apps" => render_apps_body(ctx, is_fr),
         "userscripts" => render_userscripts_body(ctx, is_fr),
+        "history" => render_history_body(is_fr),
+        "downloads" => render_downloads_body(is_fr),
         "cert-error" => render_cert_error_body(ctx, is_fr),
         "https-warning" => render_https_warning_body(ctx, is_fr),
         _ => return None,
@@ -1041,6 +1043,17 @@ fn wrap_oled_shell(
   --ok: #22C55E;
   --warn: #F59E0B;
   --danger: #EF4444;
+}}
+:root[data-theme="soleil"] {{
+  --bg: #130C06;
+  --surface: #1B0F06;
+  --surface-hover: #26160A;
+  --border: rgba(255, 176, 59, 0.24);
+  --text: #FFF5E6;
+  --muted: #BFA382;
+  --gold: #FF9F2E;
+  --cyan: #FFD07A;
+  --violet: #FFBE6B;
 }}
 * {{ box-sizing: border-box; }}
 html, body {{
@@ -1219,6 +1232,84 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       return {{ ok: false, status: 0, text: String(err) }};
     }}
   }};
+
+  window.sgInternalApi = async function(method, path, payload, opts) {{
+    const m = (method || "GET").toUpperCase();
+    const quiet = Boolean(opts && opts.quiet);
+    if (window.parent && window.parent !== window && window.location.origin === "null") {{
+      const reqId = "sg-" + (++__sgReqSeq) + "-" + Date.now();
+      const targetOrigin = SG_API_ORIGIN || "*";
+      return new Promise((resolve) => {{
+        const timer = setTimeout(() => {{
+          __sgPendingReqs.delete(reqId);
+          if (!quiet) showToast("API timeout: " + path);
+          resolve({{ ok: false, status: 504, text: "Request timed out", data: null }});
+        }}, 15000);
+        __sgPendingReqs.set(reqId, {{
+          timer,
+          resolve: (reply) => {{
+            const ok = Boolean(reply.ok);
+            const status = typeof reply.status === "number" ? reply.status : (ok ? 200 : 500);
+            let data = reply.data;
+            let txt = "";
+            if (reply.error) {{
+              txt = String(reply.error);
+            }} else if (typeof data === "string") {{
+              txt = data;
+              try {{ data = data ? JSON.parse(data) : null; }} catch (_) {{}}
+            }} else if (data !== undefined) {{
+              txt = JSON.stringify(data);
+            }}
+            if (!quiet && !ok) showToast("HTTP " + status + ": " + txt.slice(0, 120));
+            resolve({{ ok, status, text: txt, data }});
+          }},
+        }});
+        window.parent.postMessage(
+          {{ type: "sg-internal-api", reqId, method: m, path, body: payload }},
+          targetOrigin
+        );
+      }});
+    }}
+    const headers = {{ "Content-Type": "application/json" }};
+    if (SG_TOKEN) headers["X-Singularity-Token"] = SG_TOKEN;
+    try {{
+      const res = await fetch(SG_API_BASE + path, {{
+        method: m,
+        headers,
+        credentials: "same-origin",
+        body: (m !== "GET" && payload !== undefined) ? JSON.stringify(payload) : undefined,
+      }});
+      const txt = await res.text();
+      let data = null;
+      try {{ data = txt ? JSON.parse(txt) : null; }} catch (_) {{ data = null; }}
+      if (!quiet && !res.ok) showToast("HTTP " + res.status + ": " + txt.slice(0, 120));
+      return {{ ok: res.ok, status: res.status, text: txt, data }};
+    }} catch (err) {{
+      if (!quiet) showToast("API error: " + String(err));
+      return {{ ok: false, status: 0, text: String(err), data: null }};
+    }}
+  }};
+  const sgInternalApi = window.sgInternalApi;
+
+  (function syncTheme() {{
+    try {{
+      const qs = new URLSearchParams(window.location.search);
+      const t = qs.get("theme") || (window.parent && window.parent !== window && window.parent.document && window.parent.document.documentElement.getAttribute("data-theme"));
+      if (t) document.documentElement.setAttribute("data-theme", t);
+    }} catch (_) {{}}
+    window.addEventListener("message", (ev) => {{
+      if (!ev || ev.source !== window.parent) return;
+      if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+      const msg = ev.data;
+      if (msg && msg.type === "sg-theme" && typeof msg.theme === "string") {{
+        if (msg.theme && msg.theme !== "dark" && msg.theme !== "blackhole") {{
+          document.documentElement.setAttribute("data-theme", msg.theme);
+        }} else {{
+          document.documentElement.removeAttribute("data-theme");
+        }}
+      }}
+    }});
+  }})();
 
   const filterEl = document.getElementById("sg-filter");
   if (filterEl) {{
@@ -2018,6 +2109,2039 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
     (html, export, String::new())
 }
 
+fn render_history_body(is_fr: bool) -> (String, String, String) {
+    let brand_lbl = if is_fr {
+        "Historique Singularity"
+    } else {
+        "Singularity History"
+    };
+    let all_hist_lbl = if is_fr {
+        "Tout l'historique"
+    } else {
+        "All history"
+    };
+    let del_5m_lbl = if is_fr {
+        "Supprimer les 5 dernières min"
+    } else {
+        "Delete last 5 min"
+    };
+    let del_15m_lbl = if is_fr {
+        "Supprimer les 15 dernières min"
+    } else {
+        "Delete last 15 min"
+    };
+    let clear_data_lbl = if is_fr {
+        "Supprimer les données de navigation"
+    } else {
+        "Clear browsing data"
+    };
+    let search_ph = if is_fr {
+        "Rechercher par mot-clé ou site..."
+    } else {
+        "Search by keyword or site..."
+    };
+    let del_filtered_lbl = if is_fr {
+        "Supprimer les résultats filtrés"
+    } else {
+        "Delete filtered results"
+    };
+    let loading_lbl = if is_fr {
+        "Chargement de l'historique..."
+    } else {
+        "Loading browsing history..."
+    };
+    let del_sel_lbl = if is_fr {
+        "Supprimer la sélection"
+    } else {
+        "Delete selected"
+    };
+    let sel_all_lbl = if is_fr {
+        "Tout sélectionner"
+    } else {
+        "Select all"
+    };
+    let cancel_lbl = if is_fr { "Annuler" } else { "Cancel" };
+    let confirm_lbl = if is_fr { "Confirmer" } else { "Confirm" };
+
+    let mut html = String::from(
+        r#"<style>
+.sg-hist-layout {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.sg-hist-sidebar {
+  position: sticky;
+  top: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sg-hist-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px 12px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.sg-hist-brand svg { color: var(--gold); flex: 0 0 auto; }
+.sg-hist-nav-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.sg-hist-nav-btn .sg-hist-nav-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.sg-hist-nav-btn svg { flex: 0 0 auto; color: var(--muted); }
+.sg-hist-nav-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+.sg-hist-nav-btn.is-active {
+  background: rgba(240, 178, 84, 0.13);
+  border-color: rgba(240, 178, 84, 0.34);
+  color: var(--gold);
+}
+.sg-hist-nav-btn.is-active svg { color: var(--gold); }
+.sg-hist-nav-btn.is-danger { color: var(--danger); }
+.sg-hist-nav-btn.is-danger svg { color: var(--danger); }
+.sg-hist-nav-btn.is-danger:hover {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.38);
+}
+.sg-hist-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 6px 8px;
+}
+.sg-hist-pill {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
+.sg-hist-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.sg-hist-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.sg-hist-search-wrap {
+  position: relative;
+  flex: 1 1 320px;
+  max-width: 560px;
+  display: flex;
+  align-items: center;
+}
+.sg-hist-search-icon {
+  position: absolute;
+  left: 13px;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.sg-hist-search {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 9px 34px 9px 38px;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 140ms ease;
+}
+.sg-hist-search:focus { border-color: var(--gold); }
+.sg-hist-search-clear {
+  position: absolute;
+  right: 9px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: none;
+  background: var(--surface-hover);
+  color: var(--muted);
+  cursor: pointer;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+.sg-hist-search-clear.is-visible { display: inline-flex; }
+.sg-hist-search-clear:hover { color: var(--text); }
+.sg-hist-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 72px;
+}
+.sg-hist-day {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.sg-hist-day-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+}
+.sg-hist-day-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.sg-hist-day-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.sg-hist-list {
+  display: flex;
+  flex-direction: column;
+}
+.sg-hist-row {
+  display: grid;
+  grid-template-columns: 22px 50px 24px minmax(0, 1fr) auto 28px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  transition: background 120ms ease;
+}
+.sg-hist-row:last-child { border-bottom: none; }
+.sg-hist-row:hover { background: var(--surface-hover); }
+.sg-hist-row.is-selected {
+  background: rgba(240, 178, 84, 0.10);
+}
+.sg-hist-cb {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+.sg-hist-time {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+.sg-hist-fav {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--gold);
+  flex: 0 0 22px;
+}
+.sg-hist-fav img {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  display: block;
+}
+.sg-hist-title-cell {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+}
+.sg-hist-link {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.sg-hist-link:hover { color: var(--gold); text-decoration: underline; }
+.sg-hist-domain {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+.sg-hist-row-del {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.35;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease, border-color 120ms ease;
+}
+.sg-hist-row:hover .sg-hist-row-del,
+.sg-hist-row-del:focus-visible { opacity: 1; }
+.sg-hist-row-del:hover {
+  color: var(--danger);
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.36);
+}
+.sg-hist-empty {
+  text-align: center;
+  padding: 52px 24px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  color: var(--muted);
+}
+.sg-hist-empty strong {
+  display: block;
+  color: var(--text);
+  font-size: 15px;
+  margin-bottom: 6px;
+}
+.sg-hist-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+}
+.sg-hist-floatbar {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--gold);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  z-index: 80;
+  max-width: calc(100vw - 32px);
+}
+.sg-hist-floatbar.is-visible { display: flex; }
+.sg-hist-float-count {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+}
+.sg-hist-float-sep { color: var(--muted); }
+.sg-hist-modal-bg {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.76);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 95;
+}
+.sg-hist-modal-bg.is-open { display: flex; }
+.sg-hist-modal {
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 22px;
+  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.85);
+}
+.sg-hist-modal h3 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
+.sg-hist-modal p { margin: 0 0 18px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+.sg-hist-modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+@media (max-width: 820px) {
+  .sg-hist-layout { grid-template-columns: 1fr; }
+  .sg-hist-sidebar { position: static; }
+  .sg-hist-row {
+    grid-template-columns: 20px 44px 22px minmax(0, 1fr) 26px;
+  }
+  .sg-hist-domain { display: none; }
+}
+</style>
+"#,
+    );
+
+    html.push_str(&format!(
+        r#"<div class="sg-hist-layout">
+  <aside class="sg-hist-sidebar" aria-label="{brand_lbl}">
+    <div class="sg-hist-brand">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline>
+      </svg>
+      <span>{brand_lbl}</span>
+    </div>
+    <button id="sg-hist-nav-all" class="sg-hist-nav-btn is-active" type="button">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line>
+          <line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line>
+        </svg>
+        <span>{all_hist_lbl}</span>
+      </span>
+      <span id="sg-hist-total-pill" class="sg-hist-pill">0</span>
+    </button>
+    <div class="sg-hist-sep"></div>
+    <button id="sg-hist-del-5m" class="sg-hist-nav-btn" type="button" data-hist-purge-mins="5">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+        </svg>
+        <span>{del_5m_lbl}</span>
+      </span>
+    </button>
+    <button id="sg-hist-del-15m" class="sg-hist-nav-btn" type="button" data-hist-purge-mins="15">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+        </svg>
+        <span>{del_15m_lbl}</span>
+      </span>
+    </button>
+    <div class="sg-hist-sep"></div>
+    <button id="sg-hist-clear-all" class="sg-hist-nav-btn is-danger" type="button">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+          <path d="M10 11v6"></path><path d="M14 11v6"></path>
+        </svg>
+        <span>{clear_data_lbl}</span>
+      </span>
+    </button>
+  </aside>
+
+  <section class="sg-hist-main">
+    <div class="sg-hist-topbar">
+      <div class="sg-hist-search-wrap">
+        <svg class="sg-hist-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input id="sg-hist-search" class="sg-hist-search" type="search" placeholder="{search_ph}" autocomplete="off">
+        <button id="sg-hist-search-clear" class="sg-hist-search-clear" type="button" aria-label="Clear">&times;</button>
+      </div>
+      <button id="sg-hist-del-filtered" class="sg-btn danger" type="button" disabled>{del_filtered_lbl}</button>
+    </div>
+
+    <div id="sg-hist-root" class="sg-hist-groups">
+      <div class="sg-hist-empty">{loading_lbl}</div>
+    </div>
+  </section>
+</div>
+
+<div id="sg-hist-floatbar" class="sg-hist-floatbar" role="region" aria-live="polite">
+  <span id="sg-hist-float-count" class="sg-hist-float-count">0</span>
+  <span class="sg-hist-float-sep" aria-hidden="true">&mdash;</span>
+  <button id="sg-hist-float-delete" class="sg-btn danger" type="button">{del_sel_lbl}</button>
+  <button id="sg-hist-float-select-all" class="sg-btn" type="button">{sel_all_lbl}</button>
+  <button id="sg-hist-float-cancel" class="sg-btn" type="button">{cancel_lbl}</button>
+</div>
+
+<div id="sg-hist-modal-bg" class="sg-hist-modal-bg" role="dialog" aria-modal="true" aria-labelledby="sg-hist-modal-title">
+  <div class="sg-hist-modal">
+    <h3 id="sg-hist-modal-title"></h3>
+    <p id="sg-hist-modal-desc"></p>
+    <div class="sg-hist-modal-actions">
+      <button id="sg-hist-modal-cancel" class="sg-btn" type="button">{cancel_lbl}</button>
+      <button id="sg-hist-modal-confirm" class="sg-btn danger" type="button">{confirm_lbl}</button>
+    </div>
+  </div>
+</div>"#,
+        brand_lbl = html_escape(brand_lbl),
+        all_hist_lbl = html_escape(all_hist_lbl),
+        del_5m_lbl = html_escape(del_5m_lbl),
+        del_15m_lbl = html_escape(del_15m_lbl),
+        clear_data_lbl = html_escape(clear_data_lbl),
+        search_ph = html_escape(search_ph),
+        del_filtered_lbl = html_escape(del_filtered_lbl),
+        loading_lbl = html_escape(loading_lbl),
+        del_sel_lbl = html_escape(del_sel_lbl),
+        sel_all_lbl = html_escape(sel_all_lbl),
+        cancel_lbl = html_escape(cancel_lbl),
+        confirm_lbl = html_escape(confirm_lbl),
+    ));
+
+    let mut script = String::from(if is_fr {
+        "const SG_HIST_IS_FR = true;\n"
+    } else {
+        "const SG_HIST_IS_FR = false;\n"
+    });
+    script.push_str(
+        r##"(function() {
+  const IS_FR = SG_HIST_IS_FR;
+  const T = IS_FR ? {
+    today: "Aujourd'hui",
+    yesterday: "Hier",
+    emptyTitle: "Aucun historique",
+    emptySub: "Les pages que vous visitez apparaîtront ici, groupées par jour.",
+    noMatchTitle: "Aucun résultat",
+    noMatchSub: "Aucune entrée d'historique ne correspond à votre recherche.",
+    selectedSingular: "sélectionné",
+    selectedPlural: "sélectionnés",
+    visitSingular: "visite",
+    visitPlural: "visites",
+    loadMore: "Charger plus",
+    deleteItem: "Supprimer cette entrée",
+    selectItem: "Sélectionner",
+    deletedToast: "entrée(s) supprimée(s)",
+    clearedToast: "Données de navigation supprimées",
+    purged5m: "Historique des 5 dernières minutes supprimé",
+    purged15m: "Historique des 15 dernières minutes supprimé",
+    confirmClearTitle: "Supprimer les données de navigation ?",
+    confirmClearDesc: "Tout l'historique local de navigation sera définitivement effacé.",
+    confirmFilteredTitle: "Supprimer les résultats filtrés ?",
+    confirmFilteredDesc: "Toutes les entrées affichées correspondant à la recherche actuelle seront supprimées de l'historique.",
+    deleteFilteredBase: "Supprimer les résultats filtrés",
+  } : {
+    today: "Today",
+    yesterday: "Yesterday",
+    emptyTitle: "No browsing history",
+    emptySub: "Pages you visit will appear here, grouped by full date.",
+    noMatchTitle: "No matching history",
+    noMatchSub: "Try another keyword, title, or site domain.",
+    selectedSingular: "selected",
+    selectedPlural: "selected",
+    visitSingular: "visit",
+    visitPlural: "visits",
+    loadMore: "Load more",
+    deleteItem: "Delete this entry",
+    selectItem: "Select",
+    deletedToast: "entry(ies) removed",
+    clearedToast: "Browsing data cleared",
+    purged5m: "Deleted last 5 minutes of history",
+    purged15m: "Deleted last 15 minutes of history",
+    confirmClearTitle: "Clear browsing data?",
+    confirmClearDesc: "All local browsing history entries will be permanently removed.",
+    confirmFilteredTitle: "Delete filtered results?",
+    confirmFilteredDesc: "All currently displayed entries matching your search query will be deleted from history.",
+    deleteFilteredBase: "Delete filtered results",
+  };
+
+  const rootEl = document.getElementById("sg-hist-root");
+  const searchEl = document.getElementById("sg-hist-search");
+  const searchClearEl = document.getElementById("sg-hist-search-clear");
+  const headerFilterEl = document.getElementById("sg-filter");
+  const totalPillEl = document.getElementById("sg-hist-total-pill");
+  const delFilteredBtn = document.getElementById("sg-hist-del-filtered");
+  const navAllBtn = document.getElementById("sg-hist-nav-all");
+  const del5mBtn = document.getElementById("sg-hist-del-5m");
+  const del15mBtn = document.getElementById("sg-hist-del-15m");
+  const clearAllBtn = document.getElementById("sg-hist-clear-all");
+  const floatBarEl = document.getElementById("sg-hist-floatbar");
+  const floatCountEl = document.getElementById("sg-hist-float-count");
+  const floatDeleteBtn = document.getElementById("sg-hist-float-delete");
+  const floatSelectAllBtn = document.getElementById("sg-hist-float-select-all");
+  const floatCancelBtn = document.getElementById("sg-hist-float-cancel");
+  const modalBgEl = document.getElementById("sg-hist-modal-bg");
+  const modalTitleEl = document.getElementById("sg-hist-modal-title");
+  const modalDescEl = document.getElementById("sg-hist-modal-desc");
+  const modalCancelBtn = document.getElementById("sg-hist-modal-cancel");
+  const modalConfirmBtn = document.getElementById("sg-hist-modal-confirm");
+  if (!rootEl) return;
+
+  const PAGE_SIZE = 200;
+  let items = [];
+  let totalMatches = 0;
+  let hasMore = false;
+  let searchQuery = "";
+  let searchDebounce = null;
+  let fetchSeq = 0;
+  let lastCheckedIdx = -1;
+  let pendingConfirmAction = null;
+  const selectedKeys = new Set();
+
+  function itemKey(it) {
+    return String(it.visit_id != null ? it.visit_id : (it.url + "@" + (it.visit_time_unix || 0)));
+  }
+
+  function toMillis(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return Date.now();
+    return n < 1e12 ? n * 1000 : n;
+  }
+
+  function formatFullDayHeader(ts) {
+    const d = new Date(toMillis(ts));
+    const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const yestStart = todayStart - 86400000;
+    let fullDate = "";
+    try {
+      fullDate = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      }).format(d);
+    } catch (_) {
+      fullDate = d.toISOString().slice(0, 10);
+    }
+    let label;
+    if (dayStart === todayStart) {
+      label = T.today + " — " + fullDate;
+    } else if (dayStart === yestStart) {
+      label = T.yesterday + " — " + fullDate;
+    } else {
+      label = fullDate ? (fullDate.charAt(0).toUpperCase() + fullDate.slice(1)) : "";
+    }
+    return { key: String(dayStart), sortTs: dayStart, label };
+  }
+
+  function formatHHMM(ts) {
+    const d = new Date(toMillis(ts));
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return hh + ":" + mm;
+  }
+
+  function domainFromItem(it) {
+    if (it && typeof it.domain === "string" && it.domain.trim()) {
+      return it.domain.trim();
+    }
+    try {
+      return new URL(it.url || "").hostname.replace(/^www\./i, "");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isSafeHttpUrl(raw) {
+    return typeof raw === "string" && /^https?:\/\//i.test(raw.trim());
+  }
+
+  function isSafeLocalFavicon(raw) {
+    if (typeof raw !== "string") return false;
+    const t = raw.trim();
+    return t.startsWith("data:image/") || (t.startsWith("/") && !t.startsWith("//"));
+  }
+
+  function accentColorForDomain(dom) {
+    const palette = ["#F0B254", "#38D9F5", "#B975FF", "#22C55E", "#F59E0B", "#EC4899"];
+    let h = 0;
+    for (let i = 0; i < dom.length; i += 1) {
+      h = ((h << 5) - h + dom.charCodeAt(i)) | 0;
+    }
+    return palette[Math.abs(h) % palette.length];
+  }
+
+  function buildFaviconBadge(it, dom) {
+    const wrap = document.createElement("span");
+    wrap.className = "sg-hist-fav";
+    const initial = (dom || it.title || "?").trim().charAt(0).toUpperCase() || "?";
+    const accent = accentColorForDomain(dom || initial);
+    const showInitial = () => {
+      wrap.textContent = initial;
+      wrap.style.color = accent;
+    };
+    if (isSafeLocalFavicon(it.favicon_url)) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = it.favicon_url.trim();
+      img.addEventListener("error", showInitial, { once: true });
+      wrap.appendChild(img);
+    } else {
+      showInitial();
+    }
+    return wrap;
+  }
+
+  function updateSelectionUi() {
+    const count = selectedKeys.size;
+    if (floatBarEl) {
+      floatBarEl.classList.toggle("is-visible", count >= 1);
+    }
+    if (floatCountEl) {
+      const word = count === 1 ? T.selectedSingular : T.selectedPlural;
+      floatCountEl.textContent = count + " " + word;
+    }
+    rootEl.querySelectorAll(".sg-hist-row").forEach((row) => {
+      const key = row.getAttribute("data-hist-key") || "";
+      const checked = selectedKeys.has(key);
+      row.classList.toggle("is-selected", checked);
+      const cb = row.querySelector(".sg-hist-cb");
+      if (cb && cb.checked !== checked) cb.checked = checked;
+    });
+  }
+
+  function updateTopControls() {
+    if (totalPillEl) totalPillEl.textContent = String(totalMatches || items.length);
+    if (searchClearEl) {
+      searchClearEl.classList.toggle("is-visible", searchQuery.trim().length > 0);
+    }
+    if (delFilteredBtn) {
+      const hasFiltered = items.length > 0 && searchQuery.trim().length > 0;
+      delFilteredBtn.disabled = !hasFiltered;
+      delFilteredBtn.textContent = hasFiltered
+        ? (T.deleteFilteredBase + " (" + items.length + ")")
+        : T.deleteFilteredBase;
+    }
+  }
+
+  function render() {
+    const validKeys = new Set(items.map(itemKey));
+    for (const k of Array.from(selectedKeys)) {
+      if (!validKeys.has(k)) selectedKeys.delete(k);
+    }
+    updateTopControls();
+
+    rootEl.textContent = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sg-hist-empty";
+      const h = document.createElement("strong");
+      h.textContent = searchQuery.trim() ? T.noMatchTitle : T.emptyTitle;
+      const p = document.createElement("span");
+      p.textContent = searchQuery.trim() ? T.noMatchSub : T.emptySub;
+      empty.appendChild(h);
+      empty.appendChild(p);
+      rootEl.appendChild(empty);
+      updateSelectionUi();
+      return;
+    }
+
+    const groupsMap = new Map();
+    items.forEach((it, idx) => {
+      const g = formatFullDayHeader(it.visit_time_unix);
+      if (!groupsMap.has(g.key)) {
+        groupsMap.set(g.key, { label: g.label, sortTs: g.sortTs, rows: [] });
+      }
+      groupsMap.get(g.key).rows.push({ it, idx });
+    });
+
+    const groups = Array.from(groupsMap.values()).sort((a, b) => b.sortTs - a.sortTs);
+    groups.forEach((group) => {
+      const card = document.createElement("section");
+      card.className = "sg-hist-day";
+
+      const head = document.createElement("div");
+      head.className = "sg-hist-day-head";
+      const titleEl = document.createElement("span");
+      titleEl.className = "sg-hist-day-title";
+      titleEl.textContent = group.label;
+      const cntEl = document.createElement("span");
+      cntEl.className = "sg-hist-day-count";
+      const vWord = group.rows.length === 1 ? T.visitSingular : T.visitPlural;
+      cntEl.textContent = group.rows.length + " " + vWord;
+      head.appendChild(titleEl);
+      head.appendChild(cntEl);
+      card.appendChild(head);
+
+      const listEl = document.createElement("div");
+      listEl.className = "sg-hist-list";
+
+      group.rows.forEach(({ it, idx }) => {
+        const key = itemKey(it);
+        const dom = domainFromItem(it);
+        const row = document.createElement("div");
+        row.className = "sg-hist-row" + (selectedKeys.has(key) ? " is-selected" : "");
+        row.setAttribute("data-hist-key", key);
+        row.setAttribute("data-hist-idx", String(idx));
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "sg-hist-cb";
+        cb.checked = selectedKeys.has(key);
+        cb.setAttribute("data-hist-check", key);
+        cb.setAttribute("data-hist-idx", String(idx));
+        cb.setAttribute("aria-label", T.selectItem + " " + (it.title || it.url || ""));
+        row.appendChild(cb);
+
+        const timeEl = document.createElement("span");
+        timeEl.className = "sg-hist-time";
+        timeEl.textContent = formatHHMM(it.visit_time_unix);
+        row.appendChild(timeEl);
+
+        row.appendChild(buildFaviconBadge(it, dom));
+
+        const titleCell = document.createElement("div");
+        titleCell.className = "sg-hist-title-cell";
+        const displayTitle = (it.title && it.title.trim()) ? it.title.trim() : (dom || it.url || "");
+        if (isSafeHttpUrl(it.url)) {
+          const link = document.createElement("a");
+          link.className = "sg-hist-link";
+          link.href = it.url.trim();
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = displayTitle;
+          link.title = it.url;
+          titleCell.appendChild(link);
+        } else {
+          const span = document.createElement("span");
+          span.className = "sg-hist-link";
+          span.textContent = displayTitle;
+          span.title = it.url || "";
+          titleCell.appendChild(span);
+        }
+        row.appendChild(titleCell);
+
+        const domEl = document.createElement("span");
+        domEl.className = "sg-hist-domain";
+        domEl.textContent = dom;
+        domEl.title = it.url || dom;
+        row.appendChild(domEl);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "sg-hist-row-del";
+        delBtn.setAttribute("data-hist-del-one", key);
+        delBtn.setAttribute("aria-label", T.deleteItem);
+        delBtn.title = T.deleteItem;
+        delBtn.textContent = "×";
+        row.appendChild(delBtn);
+
+        listEl.appendChild(row);
+      });
+
+      card.appendChild(listEl);
+      rootEl.appendChild(card);
+    });
+
+    if (hasMore) {
+      const moreWrap = document.createElement("div");
+      moreWrap.className = "sg-hist-more-wrap";
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "sg-btn";
+      moreBtn.setAttribute("data-hist-load-more", "1");
+      moreBtn.textContent = T.loadMore;
+      moreWrap.appendChild(moreBtn);
+      rootEl.appendChild(moreWrap);
+    }
+
+    updateSelectionUi();
+  }
+
+  async function loadHistory(append) {
+    const seq = ++fetchSeq;
+    const offset = append ? items.length : 0;
+    const qs = new URLSearchParams();
+    if (searchQuery.trim()) qs.set("q", searchQuery.trim());
+    qs.set("limit", String(PAGE_SIZE));
+    qs.set("offset", String(offset));
+    const res = await sgInternalApi("GET", "/api/history/query?" + qs.toString(), undefined, { quiet: true });
+    if (seq !== fetchSeq) return;
+    if (res && res.ok && res.data && typeof res.data === "object") {
+      const batch = Array.isArray(res.data.items) ? res.data.items : [];
+      items = append ? items.concat(batch) : batch;
+      totalMatches = Number(res.data.total_matches != null ? res.data.total_matches : items.length);
+      hasMore = Boolean(res.data.has_more);
+      if (SG_DATA && typeof SG_DATA === "object") {
+        SG_DATA.items = items;
+      }
+      render();
+    } else if (!append) {
+      items = [];
+      totalMatches = 0;
+      hasMore = false;
+      render();
+    }
+  }
+
+  async function deleteBatchEntries(targetItems) {
+    if (!targetItems || targetItems.length === 0) return;
+    const urlsSet = new Set();
+    const visitIds = [];
+    targetItems.forEach((it) => {
+      if (it.url) urlsSet.add(String(it.url));
+      if (typeof it.visit_id === "number" && Number.isFinite(it.visit_id)) {
+        visitIds.push(it.visit_id);
+      }
+    });
+    const payload = {
+      urls: Array.from(urlsSet),
+      visit_ids: visitIds,
+    };
+    const res = await sgInternalApi("POST", "/api/history/delete_batch", payload);
+    if (res && res.ok) {
+      const removed = (res.data && typeof res.data.removed === "number") ? res.data.removed : targetItems.length;
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      showToast(removed + " " + T.deletedToast);
+      await loadHistory(false);
+    }
+  }
+
+  async function purgeLastMinutes(minutes) {
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const cutoffUnix = Math.max(0, nowUnix - minutes * 60);
+    let res = await sgInternalApi("POST", "/api/history/delete_batch", {
+      since_unix: cutoffUnix,
+      minutes,
+    });
+    if (res && !res.ok && res.status === 404) {
+      res = await sgInternalApi("POST", "/api/history/delete", {
+        since_unix: cutoffUnix,
+        until_unix: nowUnix + 60,
+      });
+    }
+    if (res && res.ok) {
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      showToast(minutes === 5 ? T.purged5m : T.purged15m);
+      await loadHistory(false);
+    }
+  }
+
+  function openConfirmModal(title, desc, onConfirm) {
+    if (!modalBgEl || !modalTitleEl || !modalDescEl) return;
+    modalTitleEl.textContent = title;
+    modalDescEl.textContent = desc;
+    pendingConfirmAction = onConfirm;
+    modalBgEl.classList.add("is-open");
+  }
+
+  function closeConfirmModal() {
+    if (!modalBgEl) return;
+    modalBgEl.classList.remove("is-open");
+    pendingConfirmAction = null;
+  }
+
+  rootEl.addEventListener("click", async (ev) => {
+    const moreBtn = ev.target.closest("[data-hist-load-more]");
+    if (moreBtn) {
+      moreBtn.disabled = true;
+      await loadHistory(true);
+      return;
+    }
+    const delBtn = ev.target.closest("[data-hist-del-one]");
+    if (delBtn) {
+      const key = delBtn.getAttribute("data-hist-del-one") || "";
+      const target = items.find((it) => itemKey(it) === key);
+      if (target) await deleteBatchEntries([target]);
+      return;
+    }
+    const cb = ev.target.closest("[data-hist-check]");
+    if (cb) {
+      const key = cb.getAttribute("data-hist-check") || "";
+      const idx = Number(cb.getAttribute("data-hist-idx"));
+      const checked = Boolean(cb.checked);
+      if (ev.shiftKey && lastCheckedIdx >= 0 && Number.isFinite(idx)) {
+        const lo = Math.min(lastCheckedIdx, idx);
+        const hi = Math.max(lastCheckedIdx, idx);
+        for (let i = lo; i <= hi && i < items.length; i += 1) {
+          const k = itemKey(items[i]);
+          if (checked) selectedKeys.add(k);
+          else selectedKeys.delete(k);
+        }
+      } else {
+        if (checked) selectedKeys.add(key);
+        else selectedKeys.delete(key);
+      }
+      if (Number.isFinite(idx)) lastCheckedIdx = idx;
+      updateSelectionUi();
+    }
+  });
+
+  if (floatDeleteBtn) {
+    floatDeleteBtn.addEventListener("click", async () => {
+      const chosen = items.filter((it) => selectedKeys.has(itemKey(it)));
+      await deleteBatchEntries(chosen);
+    });
+  }
+
+  if (floatSelectAllBtn) {
+    floatSelectAllBtn.addEventListener("click", () => {
+      items.forEach((it) => selectedKeys.add(itemKey(it)));
+      updateSelectionUi();
+    });
+  }
+
+  if (floatCancelBtn) {
+    floatCancelBtn.addEventListener("click", () => {
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      updateSelectionUi();
+    });
+  }
+
+  if (del5mBtn) {
+    del5mBtn.addEventListener("click", () => purgeLastMinutes(5));
+  }
+  if (del15mBtn) {
+    del15mBtn.addEventListener("click", () => purgeLastMinutes(15));
+  }
+
+  if (navAllBtn) {
+    navAllBtn.addEventListener("click", () => {
+      searchQuery = "";
+      if (searchEl) searchEl.value = "";
+      if (headerFilterEl) headerFilterEl.value = "";
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      loadHistory(false);
+    });
+  }
+
+  if (clearAllBtn) {
+    clearAllBtn.addEventListener("click", () => {
+      openConfirmModal(T.confirmClearTitle, T.confirmClearDesc, async () => {
+        let res = await sgInternalApi("POST", "/api/history/clear", {});
+        if (res && !res.ok && res.status === 404) {
+          res = await sgInternalApi("POST", "/api/history/delete_batch", { clear_all: true });
+        }
+        if (res && res.ok) {
+          selectedKeys.clear();
+          lastCheckedIdx = -1;
+          showToast(T.clearedToast);
+          await loadHistory(false);
+        }
+      });
+    });
+  }
+
+  if (delFilteredBtn) {
+    delFilteredBtn.addEventListener("click", () => {
+      if (items.length === 0 || !searchQuery.trim()) return;
+      openConfirmModal(T.confirmFilteredTitle, T.confirmFilteredDesc, async () => {
+        await deleteBatchEntries(items.slice());
+      });
+    });
+  }
+
+  if (modalCancelBtn) {
+    modalCancelBtn.addEventListener("click", closeConfirmModal);
+  }
+  if (modalBgEl) {
+    modalBgEl.addEventListener("click", (ev) => {
+      if (ev.target === modalBgEl) closeConfirmModal();
+    });
+  }
+  if (modalConfirmBtn) {
+    modalConfirmBtn.addEventListener("click", async () => {
+      const fn = pendingConfirmAction;
+      closeConfirmModal();
+      if (typeof fn === "function") await fn();
+    });
+  }
+
+  function scheduleSearch(q) {
+    searchQuery = q;
+    updateTopControls();
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => {
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      loadHistory(false);
+    }, 180);
+  }
+
+  if (searchEl) {
+    searchEl.addEventListener("input", () => {
+      const val = searchEl.value || "";
+      if (headerFilterEl && headerFilterEl.value !== val) headerFilterEl.value = val;
+      scheduleSearch(val);
+    });
+    searchEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        clearTimeout(searchDebounce);
+        selectedKeys.clear();
+        lastCheckedIdx = -1;
+        loadHistory(false);
+      }
+    });
+  }
+
+  if (searchClearEl) {
+    searchClearEl.addEventListener("click", () => {
+      if (searchEl) searchEl.value = "";
+      if (headerFilterEl) headerFilterEl.value = "";
+      clearTimeout(searchDebounce);
+      searchQuery = "";
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      loadHistory(false);
+      if (searchEl) searchEl.focus();
+    });
+  }
+
+  if (headerFilterEl) {
+    headerFilterEl.addEventListener("input", () => {
+      const val = headerFilterEl.value || "";
+      if (searchEl && searchEl.value !== val) searchEl.value = val;
+      scheduleSearch(val);
+    });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (modalBgEl && modalBgEl.classList.contains("is-open")) {
+        closeConfirmModal();
+      } else if (selectedKeys.size > 0) {
+        selectedKeys.clear();
+        lastCheckedIdx = -1;
+        updateSelectionUi();
+      }
+    }
+  });
+
+  loadHistory(false);
+})();
+"##,
+    );
+
+    (
+        html,
+        serde_json::json!({"page": "history", "items": []}).to_string(),
+        script,
+    )
+}
+
+fn render_downloads_body(is_fr: bool) -> (String, String, String) {
+    let search_ph = if is_fr {
+        "Rechercher dans l'historique des téléchargements"
+    } else {
+        "Search download history"
+    };
+    let clear_lbl = if is_fr { "Tout effacer" } else { "Clear all" };
+    let refresh_lbl = if is_fr { "Actualiser" } else { "Refresh" };
+    let loading_lbl = if is_fr {
+        "Chargement des téléchargements..."
+    } else {
+        "Loading downloads..."
+    };
+
+    let html = format!(
+        r#"<style>
+.sg-dl-shell {{ max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }}
+.sg-dl-bar {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 12px 14px; border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--border);
+}}
+.sg-dl-search-wrap {{
+  position: relative; flex: 1 1 280px; display: flex; align-items: center;
+}}
+.sg-dl-search-icon {{
+  position: absolute; left: 12px; width: 16px; height: 16px; color: var(--muted); pointer-events: none;
+}}
+.sg-dl-search {{
+  width: 100%; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 9px 12px 9px 36px; font-size: 13.5px; outline: none;
+  transition: border-color 140ms ease;
+}}
+.sg-dl-search:focus {{ border-color: var(--gold); }}
+.sg-dl-meta-pill {{
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  padding: 6px 10px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--bg); font-variant-numeric: tabular-nums;
+}}
+.sg-dl-group {{ display: flex; flex-direction: column; gap: 10px; }}
+.sg-dl-group-head {{
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 4px; color: var(--muted); font-size: 12px; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase;
+}}
+.sg-dl-list {{ display: flex; flex-direction: column; gap: 10px; }}
+.sg-dl-card {{
+  display: flex; align-items: flex-start; gap: 14px;
+  padding: 14px 16px; border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--border);
+  transition: background 140ms ease, border-color 140ms ease;
+}}
+.sg-dl-card:hover {{ background: var(--surface-hover); border-color: rgba(240, 178, 84, 0.34); }}
+.sg-dl-card.is-deleted {{ opacity: 0.88; }}
+.sg-dl-icon {{
+  width: 42px; height: 42px; flex: 0 0 42px; border-radius: 11px;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(240, 178, 84, 0.11); color: var(--gold);
+  border: 1px solid rgba(240, 178, 84, 0.24);
+}}
+.sg-dl-card.is-deleted .sg-dl-icon {{
+  background: rgba(126, 131, 146, 0.12); color: #7e8392; border-color: rgba(126, 131, 146, 0.26);
+}}
+.sg-dl-icon.cat-code, .sg-dl-icon.cat-archives {{
+  background: rgba(56, 217, 245, 0.11); color: var(--cyan); border-color: rgba(56, 217, 245, 0.25);
+}}
+.sg-dl-icon.cat-video, .sg-dl-icon.cat-audio, .sg-dl-icon.cat-images {{
+  background: rgba(185, 117, 255, 0.11); color: var(--violet); border-color: rgba(185, 117, 255, 0.25);
+}}
+.sg-dl-icon.cat-executables {{
+  background: rgba(245, 158, 11, 0.12); color: var(--warn); border-color: rgba(245, 158, 11, 0.28);
+}}
+.sg-dl-body {{ flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 5px; }}
+.sg-dl-title-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+.sg-dl-name-btn {{
+  background: none; border: none; padding: 0; margin: 0; cursor: pointer;
+  color: var(--text); font-size: 14.5px; font-weight: 650; text-align: left;
+  word-break: break-word; line-height: 1.35;
+}}
+.sg-dl-name-btn:hover {{ color: var(--gold); text-decoration: underline; }}
+.sg-dl-name {{
+  color: var(--text); font-size: 14.5px; font-weight: 650; word-break: break-word; line-height: 1.35;
+}}
+.sg-dl-name.sg-dl-deleted {{
+  text-decoration: line-through; color: #7e8392;
+}}
+.sg-dl-deleted-tag {{
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; color: #7e8392;
+  background: rgba(126, 131, 146, 0.14); border: 1px solid rgba(126, 131, 146, 0.30);
+}}
+.sg-dl-url {{
+  font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}}
+.sg-dl-progress-wrap {{ display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }}
+.sg-dl-progress-track {{
+  width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--border); position: relative;
+}}
+.sg-dl-progress-fill {{
+  height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--gold), var(--cyan));
+  transition: width 260ms ease;
+}}
+.sg-dl-progress-fill.is-paused {{ background: var(--muted); }}
+.sg-dl-progress-fill.is-indeterminate {{
+  width: 36% !important; animation: sgDlSlide 1.3s ease-in-out infinite;
+}}
+@keyframes sgDlSlide {{
+  0% {{ transform: translateX(-110%); }}
+  100% {{ transform: translateX(300%); }}
+}}
+.sg-dl-stats {{
+  font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}}
+.sg-dl-actions {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px;
+}}
+.sg-dl-btn {{
+  display: inline-flex; align-items: center; gap: 5px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}}
+.sg-dl-btn:hover {{ background: var(--surface-hover); border-color: var(--gold); color: var(--gold); }}
+.sg-dl-btn.primary {{ background: rgba(240, 178, 84, 0.14); border-color: rgba(240, 178, 84, 0.42); color: var(--gold); }}
+.sg-dl-btn.primary:hover {{ background: rgba(240, 178, 84, 0.22); border-color: var(--gold); }}
+.sg-dl-btn.is-active {{ background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.48); color: var(--ok); }}
+.sg-dl-btn.danger {{ color: var(--danger); border-color: rgba(239, 68, 68, 0.34); }}
+.sg-dl-btn.danger:hover {{ background: rgba(239, 68, 68, 0.14); border-color: var(--danger); color: var(--danger); }}
+.sg-dl-empty {{
+  text-align: center; padding: 48px 24px; border-radius: 14px;
+  background: var(--surface); border: 1px dashed var(--border); color: var(--muted);
+}}
+.sg-dl-empty strong {{ display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }}
+@media (max-width: 680px) {{
+  .sg-dl-card {{ flex-direction: column; gap: 10px; }}
+  .sg-dl-bar {{ flex-direction: column; align-items: stretch; }}
+}}
+</style>
+<div class="sg-dl-shell">
+  <div class="sg-dl-bar">
+    <div class="sg-dl-search-wrap">
+      <svg class="sg-dl-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input id="sg-dl-search" class="sg-dl-search" type="search" placeholder="{search_ph}" autocomplete="off">
+    </div>
+    <span id="sg-dl-summary" class="sg-dl-meta-pill">0</span>
+    <button id="sg-dl-refresh" class="sg-btn" type="button">{refresh_lbl}</button>
+    <button id="sg-dl-clear-completed" class="sg-btn danger" type="button">{clear_lbl}</button>
+  </div>
+  <div id="sg-dl-root">
+    <div class="sg-dl-empty">{loading_lbl}</div>
+  </div>
+</div>"#,
+        search_ph = html_escape(search_ph),
+        clear_lbl = html_escape(clear_lbl),
+        refresh_lbl = html_escape(refresh_lbl),
+        loading_lbl = html_escape(loading_lbl),
+    );
+
+    let is_fr_js = if is_fr { "true" } else { "false" };
+    let script = format!(
+        r##"
+(function() {{
+  const IS_FR = {is_fr_js};
+  const T = IS_FR ? {{
+    today: "Aujourd'hui",
+    yesterday: "Hier",
+    emptyTitle: "Aucun téléchargement",
+    emptySub: "Les fichiers téléchargés apparaîtront ici avec leur progression en temps réel.",
+    noMatchTitle: "Aucun résultat",
+    noMatchSub: "Aucun téléchargement ne correspond à votre recherche.",
+    open: "Ouvrir",
+    autoOpen: "Auto-ouvrir à la fin",
+    autoOpenOn: "Auto-ouverture activée",
+    pause: "Pause",
+    resume: "Reprendre",
+    cancel: "Annuler",
+    retry: "Réessayer",
+    copyLink: "Copier le lien",
+    reveal: "Ouvrir le dossier",
+    remove: "Supprimer",
+    removeList: "Supprimer de la liste",
+    deleted: "Supprimé",
+    stateInProgress: "En cours",
+    stateQueued: "En attente",
+    statePaused: "En pause",
+    stateCompleted: "Terminé",
+    stateCanceled: "Annulé",
+    stateFailed: "Échec",
+    stateBlocked: "Bloqué",
+    copied: "Lien copié dans le presse-papiers",
+    copyFailed: "Impossible de copier le lien",
+    cleared: "Téléchargements terminés effacés",
+    activeLabel: "en cours",
+    itemSingular: "fichier",
+    itemPlural: "fichiers",
+    unknownSize: "Taille inconnue",
+  }} : {{
+    today: "Today",
+    yesterday: "Yesterday",
+    emptyTitle: "No downloads yet",
+    emptySub: "Files you download will appear here with live progress and quick actions.",
+    noMatchTitle: "No matching downloads",
+    noMatchSub: "Try another filename, domain, or URL keyword.",
+    open: "Open",
+    autoOpen: "Auto-open when done",
+    autoOpenOn: "Auto-open enabled",
+    pause: "Pause",
+    resume: "Resume",
+    cancel: "Cancel",
+    retry: "Retry",
+    copyLink: "Copy link",
+    reveal: "Show in folder",
+    remove: "Remove",
+    removeList: "Remove from list",
+    deleted: "Deleted",
+    stateInProgress: "Downloading",
+    stateQueued: "Queued",
+    statePaused: "Paused",
+    stateCompleted: "Completed",
+    stateCanceled: "Canceled",
+    stateFailed: "Failed",
+    stateBlocked: "Blocked",
+    copied: "Link copied to clipboard",
+    copyFailed: "Unable to copy link",
+    cleared: "Completed downloads cleared",
+    activeLabel: "active",
+    itemSingular: "item",
+    itemPlural: "items",
+    unknownSize: "Unknown size",
+  }};
+
+  const rootEl = document.getElementById("sg-dl-root");
+  const searchEl = document.getElementById("sg-dl-search");
+  const headerFilterEl = document.getElementById("sg-filter");
+  const summaryEl = document.getElementById("sg-dl-summary");
+  const clearBtn = document.getElementById("sg-dl-clear-completed");
+  const refreshBtn = document.getElementById("sg-dl-refresh");
+  if (!rootEl) return;
+
+  let records = [];
+  let activeCount = 0;
+  let queuedCount = 0;
+  let searchQuery = "";
+  let pollTimer = null;
+  let fetchInFlight = false;
+  const speedCache = new Map();
+
+  function parseState(raw) {{
+    if (typeof raw === "string") {{
+      const k = raw.toLowerCase();
+      if (k === "inprogress" || k === "in_progress") return {{ kind: "InProgress", reason: "" }};
+      if (k === "queued") return {{ kind: "Queued", reason: "" }};
+      if (k === "paused") return {{ kind: "Paused", reason: "" }};
+      if (k === "completed") return {{ kind: "Completed", reason: "" }};
+      if (k === "canceled" || k === "cancelled") return {{ kind: "Canceled", reason: "" }};
+      if (k === "failed") return {{ kind: "Failed", reason: "" }};
+      if (k === "blockeddanger" || k === "blocked_danger") return {{ kind: "BlockedDanger", reason: "" }};
+      return {{ kind: raw, reason: "" }};
+    }}
+    if (raw && typeof raw === "object") {{
+      if (raw.Failed) return {{ kind: "Failed", reason: String(raw.Failed.reason || "") }};
+      if (raw.BlockedDanger) return {{ kind: "BlockedDanger", reason: String(raw.BlockedDanger.reason || "") }};
+    }}
+    return {{ kind: "Other", reason: "" }};
+  }}
+
+  function formatBytes(bytes) {{
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return "0 B";
+    const units = IS_FR ? ["o", "Ko", "Mo", "Go", "To"] : ["B", "KB", "MB", "GB", "TB"];
+    let val = n;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {{
+      val /= 1024;
+      idx += 1;
+    }}
+    const digits = idx === 0 ? 0 : (val >= 100 ? 0 : 1);
+    return val.toFixed(digits) + " " + units[idx];
+  }}
+
+  function formatEta(remBytes, speedBps) {{
+    if (!Number.isFinite(remBytes) || remBytes <= 0 || !Number.isFinite(speedBps) || speedBps <= 0) return "";
+    const secs = Math.ceil(remBytes / speedBps);
+    if (secs < 60) return "~" + secs + "s";
+    const mins = Math.floor(secs / 60);
+    const remS = secs % 60;
+    if (mins < 60) return "~" + mins + "m " + remS + "s";
+    const hrs = Math.floor(mins / 60);
+    return "~" + hrs + "h " + (mins % 60) + "m";
+  }}
+
+  function toMillis(ts) {{
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return Date.now();
+    return n < 1e12 ? n * 1000 : n;
+  }}
+
+  function dateGroupInfo(ts) {{
+    const d = new Date(toMillis(ts));
+    const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const yestStart = todayStart - 86400000;
+    let label;
+    if (dayStart === todayStart) {{
+      label = T.today;
+    }} else if (dayStart === yestStart) {{
+      label = T.yesterday;
+    }} else {{
+      try {{
+        label = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
+          day: "numeric",
+          month: "long",
+          year: "numeric",
+        }}).format(d);
+      }} catch (_) {{
+        label = d.toISOString().slice(0, 10);
+      }}
+    }}
+    return {{ key: String(dayStart), sortTs: dayStart, label }};
+  }}
+
+  function formatClock(ts) {{
+    const d = new Date(toMillis(ts));
+    try {{
+      return new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
+        hour: "2-digit",
+        minute: "2-digit",
+      }}).format(d);
+    }} catch (_) {{
+      return "";
+    }}
+  }}
+
+  function extractDomain(rawUrl) {{
+    if (!rawUrl) return "";
+    try {{
+      const u = new URL(rawUrl);
+      const path = u.pathname && u.pathname !== "/" ? u.pathname : "";
+      return u.hostname + path;
+    }} catch (_) {{
+      return String(rawUrl);
+    }}
+  }}
+
+  function inferCategory(rec) {{
+    if (rec && typeof rec.category === "string" && rec.category) {{
+      return rec.category.toLowerCase();
+    }}
+    const name = String((rec && rec.filename) || "").toLowerCase();
+    if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico)$/.test(name)) return "images";
+    if (/\.(mp4|mkv|webm|mov|avi|m4v)$/.test(name)) return "video";
+    if (/\.(mp3|wav|flac|ogg|m4a|opus)$/.test(name)) return "audio";
+    if (/\.(zip|rar|7z|tar|gz|xz|bz2|zst)$/.test(name)) return "archives";
+    if (/\.(exe|msi|dmg|pkg|deb|rpm|appimage|apk|bat|sh)$/.test(name)) return "executables";
+    if (/\.(rs|ts|tsx|js|jsx|py|go|c|cpp|h|json|toml|yaml|yml|html|css|md)$/.test(name)) return "code";
+    if (/\.(pdf|docx?|xlsx?|pptx?|txt|csv|rtf|epub)$/.test(name)) return "documents";
+    return "other";
+  }}
+
+  function makeSvg(paths, size) {{
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size || 18));
+    svg.setAttribute("height", String(size || 18));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    paths.forEach((p) => {{
+      const el = document.createElementNS(NS, p.tag || "path");
+      Object.keys(p).forEach((k) => {{
+        if (k !== "tag") el.setAttribute(k, String(p[k]));
+      }});
+      svg.appendChild(el);
+    }});
+    return svg;
+  }}
+
+  function categoryIconSvg(cat) {{
+    if (cat === "images") {{
+      return makeSvg([
+        {{ tag: "rect", x: 3, y: 3, width: 18, height: 18, rx: 2, ry: 2 }},
+        {{ tag: "circle", cx: 8.5, cy: 8.5, r: 1.5 }},
+        {{ tag: "polyline", points: "21 15 16 10 5 21" }},
+      ], 20);
+    }}
+    if (cat === "video") {{
+      return makeSvg([
+        {{ tag: "rect", x: 2, y: 5, width: 15, height: 14, rx: 2, ry: 2 }},
+        {{ tag: "polygon", points: "23 7 17 12 23 17 23 7" }},
+      ], 20);
+    }}
+    if (cat === "audio") {{
+      return makeSvg([
+        {{ d: "M9 18V5l12-2v13" }},
+        {{ tag: "circle", cx: 6, cy: 18, r: 3 }},
+        {{ tag: "circle", cx: 18, cy: 16, r: 3 }},
+      ], 20);
+    }}
+    if (cat === "archives") {{
+      return makeSvg([
+        {{ tag: "polyline", points: "21 8 21 21 3 21 3 8" }},
+        {{ tag: "rect", x: 1, y: 3, width: 22, height: 5 }},
+        {{ tag: "line", x1: 10, y1: 12, x2: 14, y2: 12 }},
+      ], 20);
+    }}
+    if (cat === "executables") {{
+      return makeSvg([
+        {{ tag: "rect", x: 4, y: 4, width: 16, height: 16, rx: 2 }},
+        {{ tag: "polyline", points: "9 9 12 12 9 15" }},
+        {{ tag: "line", x1: 13, y1: 15, x2: 16, y2: 15 }},
+      ], 20);
+    }}
+    if (cat === "code") {{
+      return makeSvg([
+        {{ tag: "polyline", points: "16 18 22 12 16 6" }},
+        {{ tag: "polyline", points: "8 6 2 12 8 18" }},
+      ], 20);
+    }}
+    return makeSvg([
+      {{ d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }},
+      {{ tag: "polyline", points: "14 2 14 8 20 8" }},
+      {{ tag: "line", x1: 8, y1: 13, x2: 16, y2: 13 }},
+      {{ tag: "line", x1: 8, y1: 17, x2: 13, y2: 17 }},
+    ], 20);
+  }}
+
+  function makeActionBtn(label, action, id, cls, titleText) {{
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sg-dl-btn" + (cls ? (" " + cls) : "");
+    btn.setAttribute("data-dl-action", action);
+    btn.setAttribute("data-dl-id", String(id));
+    if (titleText) btn.title = titleText;
+    btn.textContent = label;
+    return btn;
+  }}
+
+  function resolveSpeed(rec) {{
+    const serverSpeed = Number(rec.speed_bps || rec.bytes_per_sec || 0);
+    if (Number.isFinite(serverSpeed) && serverSpeed > 0) return serverSpeed;
+    const cached = speedCache.get(rec.id);
+    return cached && Number.isFinite(cached.speed) ? cached.speed : 0;
+  }}
+
+  function updateSpeedCache(list) {{
+    const now = Date.now();
+    const seen = new Set();
+    list.forEach((rec) => {{
+      seen.add(rec.id);
+      const recv = Number(rec.received_bytes || 0);
+      const prev = speedCache.get(rec.id);
+      if (prev && now > prev.ts) {{
+        const dt = (now - prev.ts) / 1000;
+        const delta = Math.max(0, recv - prev.received);
+        const speed = dt > 0 ? (delta / dt) : 0;
+        speedCache.set(rec.id, {{ received: recv, ts: now, speed }});
+      }} else {{
+        speedCache.set(rec.id, {{ received: recv, ts: now, speed: Number(rec.speed_bps || 0) }});
+      }}
+    }});
+    for (const k of Array.from(speedCache.keys())) {{
+      if (!seen.has(k)) speedCache.delete(k);
+    }}
+  }}
+
+  function hasActiveDownloads(list) {{
+    if (activeCount > 0 || queuedCount > 0) return true;
+    return list.some((r) => {{
+      const st = parseState(r.state).kind;
+      return st === "InProgress" || st === "Queued";
+    }});
+  }}
+
+  function schedulePoll() {{
+    if (pollTimer) {{
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }}
+    if (!document.hidden && hasActiveDownloads(records)) {{
+      pollTimer = setTimeout(() => {{
+        loadDownloads(true);
+      }}, 1000);
+    }}
+  }}
+
+  function render() {{
+    const q = searchQuery.trim().toLowerCase();
+    const totalCount = records.length;
+    const itemWord = totalCount === 1 ? T.itemSingular : T.itemPlural;
+    if (summaryEl) {{
+      const liveActive = records.filter((r) => {{
+        const k = parseState(r.state).kind;
+        return k === "InProgress" || k === "Queued";
+      }}).length;
+      const shownActive = Math.max(liveActive, activeCount);
+      summaryEl.textContent = shownActive > 0
+        ? (shownActive + " " + T.activeLabel + " · " + totalCount + " " + itemWord)
+        : (totalCount + " " + itemWord);
+    }}
+
+    const filtered = records
+      .filter((r) => {{
+        if (!q) return true;
+        const st = parseState(r.state);
+        const hay = [
+          r.filename || "",
+          r.url || "",
+          r.referring_page_url || "",
+          r.destination_path || "",
+          r.category || "",
+          st.kind,
+          st.reason,
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      }})
+      .sort((a, b) => {{
+        const ta = Number(a.updated_at_unix || a.created_at_unix || 0);
+        const tb = Number(b.updated_at_unix || b.created_at_unix || 0);
+        if (tb !== ta) return tb - ta;
+        return Number(b.id || 0) - Number(a.id || 0);
+      }});
+
+    rootEl.textContent = "";
+    if (filtered.length === 0) {{
+      const box = document.createElement("div");
+      box.className = "sg-dl-empty";
+      const h = document.createElement("strong");
+      h.textContent = q ? T.noMatchTitle : T.emptyTitle;
+      const p = document.createElement("span");
+      p.textContent = q ? T.noMatchSub : T.emptySub;
+      box.appendChild(h);
+      box.appendChild(p);
+      rootEl.appendChild(box);
+      return;
+    }}
+
+    const groupsMap = new Map();
+    filtered.forEach((rec) => {{
+      const ts = rec.created_at_unix || rec.updated_at_unix || 0;
+      const g = dateGroupInfo(ts);
+      if (!groupsMap.has(g.key)) {{
+        groupsMap.set(g.key, {{ label: g.label, sortTs: g.sortTs, items: [] }});
+      }}
+      groupsMap.get(g.key).items.push(rec);
+    }});
+
+    const groups = Array.from(groupsMap.values()).sort((a, b) => b.sortTs - a.sortTs);
+    groups.forEach((group) => {{
+      const sec = document.createElement("section");
+      sec.className = "sg-dl-group";
+
+      const head = document.createElement("div");
+      head.className = "sg-dl-group-head";
+      const hLbl = document.createElement("span");
+      hLbl.textContent = group.label;
+      const hCnt = document.createElement("span");
+      hCnt.textContent = String(group.items.length);
+      head.appendChild(hLbl);
+      head.appendChild(hCnt);
+      sec.appendChild(head);
+
+      const listEl = document.createElement("div");
+      listEl.className = "sg-dl-list";
+
+      group.items.forEach((rec) => {{
+        const st = parseState(rec.state);
+        const isCompleted = st.kind === "Completed";
+        const isInProgress = st.kind === "InProgress";
+        const isQueued = st.kind === "Queued";
+        const isPaused = st.kind === "Paused";
+        const isFailed = st.kind === "Failed";
+        const isCanceled = st.kind === "Canceled";
+        const isBlocked = st.kind === "BlockedDanger";
+        const isActive = isInProgress || isQueued || isPaused;
+        const fileExists = rec.file_exists !== false;
+        const isDeleted = isCompleted && !fileExists;
+
+        const card = document.createElement("article");
+        card.className = "sg-dl-card" + (isDeleted ? " is-deleted" : "");
+        card.setAttribute("data-dl-card-id", String(rec.id));
+
+        const cat = inferCategory(rec);
+        const iconWrap = document.createElement("div");
+        iconWrap.className = "sg-dl-icon cat-" + cat;
+        iconWrap.appendChild(categoryIconSvg(cat));
+        card.appendChild(iconWrap);
+
+        const body = document.createElement("div");
+        body.className = "sg-dl-body";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "sg-dl-title-row";
+
+        const fname = rec.filename || ("download-" + rec.id);
+        if (isCompleted && fileExists) {{
+          const nameBtn = document.createElement("button");
+          nameBtn.type = "button";
+          nameBtn.className = "sg-dl-name-btn";
+          nameBtn.setAttribute("data-dl-action", "open");
+          nameBtn.setAttribute("data-dl-id", String(rec.id));
+          nameBtn.textContent = fname;
+          nameBtn.title = rec.destination_path || fname;
+          titleRow.appendChild(nameBtn);
+        }} else {{
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "sg-dl-name" + (isDeleted ? " sg-dl-deleted" : "");
+          nameSpan.textContent = fname;
+          if (isDeleted) {{
+            nameSpan.style.textDecoration = "line-through";
+            nameSpan.style.color = "#7e8392";
+          }}
+          titleRow.appendChild(nameSpan);
+        }}
+
+        if (isDeleted) {{
+          const delTag = document.createElement("span");
+          delTag.className = "sg-dl-deleted-tag";
+          delTag.textContent = T.deleted;
+          titleRow.appendChild(delTag);
+        }} else if (!isCompleted) {{
+          const badge = document.createElement("span");
+          if (isInProgress) {{
+            badge.className = "sg-badge cyan";
+            badge.textContent = T.stateInProgress;
+          }} else if (isQueued) {{
+            badge.className = "sg-badge";
+            badge.textContent = T.stateQueued;
+          }} else if (isPaused) {{
+            badge.className = "sg-badge warn";
+            badge.textContent = T.statePaused;
+          }} else if (isCanceled) {{
+            badge.className = "sg-badge";
+            badge.textContent = T.stateCanceled;
+          }} else if (isFailed) {{
+            badge.className = "sg-badge danger";
+            badge.textContent = T.stateFailed;
+          }} else if (isBlocked) {{
+            badge.className = "sg-badge danger";
+            badge.textContent = T.stateBlocked;
+          }}
+          if (badge.textContent) titleRow.appendChild(badge);
+        }}
+        body.appendChild(titleRow);
+
+        const urlEl = document.createElement("div");
+        urlEl.className = "sg-dl-url";
+        urlEl.textContent = extractDomain(rec.url || "");
+        urlEl.title = rec.url || "";
+        body.appendChild(urlEl);
+
+        if (isActive) {{
+          const recv = Number(rec.received_bytes || 0);
+          const total = rec.total_bytes != null ? Number(rec.total_bytes) : 0;
+          let pct = typeof rec.percent === "number" && rec.percent >= 0 ? Math.min(100, rec.percent) : -1;
+          if (pct < 0 && total > 0) {{
+            pct = Math.min(100, Math.round((recv / total) * 100));
+          }}
+          const progWrap = document.createElement("div");
+          progWrap.className = "sg-dl-progress-wrap";
+
+          const track = document.createElement("div");
+          track.className = "sg-dl-progress-track";
+          const fill = document.createElement("div");
+          fill.className = "sg-dl-progress-fill"
+            + (isPaused ? " is-paused" : "")
+            + (pct < 0 && isInProgress ? " is-indeterminate" : "");
+          fill.style.width = (pct >= 0 ? pct : (isPaused ? 12 : 36)) + "%";
+          track.appendChild(fill);
+          progWrap.appendChild(track);
+
+          const stats = document.createElement("div");
+          stats.className = "sg-dl-stats";
+          const parts = [];
+          if (total > 0) {{
+            parts.push(formatBytes(recv) + " / " + formatBytes(total));
+          }} else {{
+            parts.push(formatBytes(recv));
+          }}
+          if (isInProgress) {{
+            const spd = resolveSpeed(rec);
+            if (spd > 0) {{
+              parts.push(formatBytes(spd) + "/s");
+              if (total > recv) {{
+                const eta = formatEta(total - recv, spd);
+                if (eta) parts.push(eta);
+              }}
+            }}
+          }}
+          if (pct >= 0) parts.push(pct + "%");
+          stats.textContent = parts.join(" · ");
+          progWrap.appendChild(stats);
+          body.appendChild(progWrap);
+        }} else {{
+          const stats = document.createElement("div");
+          stats.className = "sg-dl-stats";
+          const sizeBytes = Number(rec.total_bytes || rec.received_bytes || 0);
+          const metaParts = [];
+          if (sizeBytes > 0) metaParts.push(formatBytes(sizeBytes));
+          else if (isCompleted) metaParts.push(T.unknownSize);
+          const clk = formatClock(rec.updated_at_unix || rec.created_at_unix);
+          if (clk) metaParts.push(clk);
+          if (isDeleted) metaParts.push(T.deleted);
+          if (st.reason) metaParts.push(st.reason);
+          stats.textContent = metaParts.join(" · ");
+          body.appendChild(stats);
+        }}
+
+        const actions = document.createElement("div");
+        actions.className = "sg-dl-actions";
+
+        if (isCompleted && fileExists) {{
+          actions.appendChild(makeActionBtn(T.open, "open", rec.id, "primary"));
+          actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
+          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+          actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
+        }} else if (isDeleted) {{
+          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, "primary"));
+          actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, "danger"));
+        }} else if (isActive) {{
+          const autoOpenOn = Boolean(rec.auto_open);
+          actions.appendChild(
+            makeActionBtn(
+              autoOpenOn ? T.autoOpenOn : T.autoOpen,
+              "auto_open",
+              rec.id,
+              autoOpenOn ? "is-active" : ""
+            )
+          );
+          if (isPaused) {{
+            actions.appendChild(makeActionBtn(T.resume, "resume", rec.id, "primary"));
+          }} else {{
+            actions.appendChild(makeActionBtn(T.pause, "pause", rec.id, ""));
+          }}
+          actions.appendChild(makeActionBtn(T.cancel, "cancel", rec.id, "danger"));
+          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+          if (rec.destination_path) {{
+            actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
+          }}
+          actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, ""));
+        }} else {{
+          if (isFailed || isCanceled) {{
+            actions.appendChild(makeActionBtn(T.retry, "retry", rec.id, "primary"));
+          }}
+          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+          actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
+        }}
+
+        body.appendChild(actions);
+        card.appendChild(body);
+        listEl.appendChild(card);
+      }});
+
+      sec.appendChild(listEl);
+      rootEl.appendChild(sec);
+    }});
+  }}
+
+  async function loadDownloads(silent) {{
+    if (fetchInFlight) return;
+    fetchInFlight = true;
+    try {{
+      const res = await sgInternalApi("GET", "/api/downloads/list", undefined, {{ quiet: Boolean(silent) }});
+      if (res && res.ok && res.data && typeof res.data === "object") {{
+        records = Array.isArray(res.data.records) ? res.data.records : [];
+        activeCount = Number(res.data.active_count || 0);
+        queuedCount = Number(res.data.queued_count || 0);
+        updateSpeedCache(records);
+        if (SG_DATA && typeof SG_DATA === "object") {{
+          SG_DATA.records = records;
+        }}
+        render();
+      }} else if (!silent && records.length === 0) {{
+        render();
+      }}
+    }} finally {{
+      fetchInFlight = false;
+      schedulePoll();
+    }}
+  }}
+
+  async function copyUrlToClipboard(url) {{
+    if (!url) return;
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(url);
+        showToast(T.copied);
+        return;
+      }}
+    }} catch (_) {{}}
+    try {{
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast(T.copied);
+    }} catch (_) {{
+      showToast(T.copyFailed);
+    }}
+  }}
+
+  rootEl.addEventListener("click", async (ev) => {{
+    const btn = ev.target.closest("[data-dl-action]");
+    if (!btn) return;
+    const action = btn.getAttribute("data-dl-action");
+    const id = Number(btn.getAttribute("data-dl-id"));
+    const rec = records.find((r) => Number(r.id) === id);
+    if (action === "copy_link") {{
+      await copyUrlToClipboard(rec ? rec.url : "");
+      return;
+    }}
+    const payload = {{ id, action }};
+    if (action === "auto_open") {{
+      const nextVal = !(rec && Boolean(rec.auto_open));
+      payload.auto_open = nextVal;
+      payload.enabled = nextVal;
+    }}
+    await sgInternalApi("POST", "/api/downloads/action", payload);
+    await loadDownloads(true);
+  }});
+
+  if (clearBtn) {{
+    clearBtn.addEventListener("click", async () => {{
+      const res = await sgInternalApi("POST", "/api/downloads/action", {{ action: "clear_completed" }});
+      if (res && res.ok) showToast(T.cleared);
+      await loadDownloads(true);
+    }});
+  }}
+
+  if (refreshBtn) {{
+    refreshBtn.addEventListener("click", () => {{
+      loadDownloads(false);
+    }});
+  }}
+
+  if (searchEl) {{
+    searchEl.addEventListener("input", () => {{
+      searchQuery = searchEl.value || "";
+      if (headerFilterEl && headerFilterEl.value !== searchQuery) {{
+        headerFilterEl.value = searchQuery;
+      }}
+      render();
+    }});
+  }}
+
+  if (headerFilterEl) {{
+    headerFilterEl.addEventListener("input", () => {{
+      searchQuery = headerFilterEl.value || "";
+      if (searchEl && searchEl.value !== searchQuery) {{
+        searchEl.value = searchQuery;
+      }}
+      render();
+    }});
+  }}
+
+  document.addEventListener("visibilitychange", () => {{
+    if (!document.hidden) {{
+      loadDownloads(true);
+    }} else if (pollTimer) {{
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }}
+  }});
+
+  loadDownloads(false);
+}})();
+"##,
+        is_fr_js = is_fr_js,
+    );
+
+    (
+        html,
+        serde_json::json!({"page": "downloads", "records": []}).to_string(),
+        script,
+    )
+}
+
 fn render_cert_error_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let info = ctx.cert_error.clone().unwrap_or(CertErrorContext {
         target_url: "https://invalid.example".into(),
@@ -2232,6 +4356,8 @@ mod tests {
             "diff",
             "apps",
             "userscripts",
+            "history",
+            "downloads",
             "cert-error",
             "https-warning",
         ];
@@ -2335,5 +4461,84 @@ mod tests {
         assert!(html.contains("ev.source !== window.parent"));
         assert!(html.contains("SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN"));
         assert!(html.contains("const targetOrigin = SG_API_ORIGIN || \"*\";"));
+    }
+
+    #[test]
+    fn test_render_downloads_page_brave_chrome_ui_and_csp() {
+        let mut ctx = InternalPageContext::default();
+        ctx.language = "fr".into();
+        ctx.api_token = "dl_tok_test".into();
+        ctx.csp_nonce = Some("dlNonce99".into());
+
+        let html = render_internal_page_html("browser://downloads", &ctx)
+            .expect("browser://downloads must render instead of 404");
+
+        assert!(html.contains("<html lang=\"fr\">"));
+        assert!(html.contains("'nonce-dlNonce99'"));
+        assert!(!html.contains("onclick="));
+        assert!(html.contains("sgInternalApi(\"GET\", \"/api/downloads/list\""));
+        assert!(html.contains("/api/downloads/action"));
+        assert!(html.contains("clear_completed"));
+        assert!(html.contains("Rechercher dans l&#39;historique des téléchargements"));
+        assert!(html.contains("Tout effacer"));
+        assert!(html.contains("Aujourd'hui"));
+        assert!(html.contains("Hier"));
+        assert!(html.contains("text-decoration: line-through; color: #7e8392;"));
+        assert!(html.contains("Supprimé"));
+        assert!(html.contains("auto_open"));
+        assert!(html.contains("reveal"));
+        assert!(html.contains("remove"));
+        assert!(html.contains(":root[data-theme=\"soleil\"]"));
+
+        // Alias normalization & English rendering also succeed
+        ctx.language = "en".into();
+        let en_html = render_internal_page_html("chrome://telechargements", &ctx)
+            .expect("chrome://telechargements alias must resolve to downloads");
+        assert!(en_html.contains("<html lang=\"en\">"));
+        assert!(en_html.contains("Search download history"));
+        assert!(en_html.contains("Clear all"));
+    }
+
+    #[test]
+    fn test_render_history_page_brave_chrome_ui_and_csp() {
+        let mut ctx = InternalPageContext::default();
+        ctx.language = "fr".into();
+        ctx.api_token = "hist_tok_test".into();
+        ctx.csp_nonce = Some("histNonce42".into());
+
+        let html = render_internal_page_html("browser://history", &ctx)
+            .expect("browser://history must render instead of returning None");
+
+        assert!(html.contains("<html lang=\"fr\">"));
+        assert!(html.contains("'nonce-histNonce42'"));
+        assert!(html.contains("<script nonce=\"histNonce42\">"));
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains("onchange="));
+        assert!(!html.contains("onerror="));
+        assert!(html.contains("Historique Singularity"));
+        assert!(html.contains("Supprimer les 5 dernières min"));
+        assert!(html.contains("Supprimer les 15 dernières min"));
+        assert!(html.contains("Supprimer les données de navigation"));
+        assert!(html.contains("Rechercher par mot-clé ou site..."));
+        assert!(html.contains("Supprimer les résultats filtrés"));
+        assert!(html.contains("Supprimer la sélection"));
+        assert!(html.contains("Tout sélectionner"));
+        assert!(html.contains("Annuler"));
+        assert!(html.contains("sgInternalApi(\"GET\", \"/api/history/query?\""));
+        assert!(html.contains("sgInternalApi(\"POST\", \"/api/history/delete_batch\""));
+        assert!(html.contains("Aujourd'hui"));
+        assert!(html.contains("Hier"));
+        assert!(html.contains("weekday: \"long\""));
+        assert!(html.contains(":root[data-theme=\"soleil\"]"));
+
+        // Alias & English rendering also succeed
+        ctx.language = "en".into();
+        let en_html = render_internal_page_html("chrome://historique", &ctx)
+            .expect("chrome://historique alias must resolve to history");
+        assert!(en_html.contains("<html lang=\"en\">"));
+        assert!(en_html.contains("Singularity History"));
+        assert!(en_html.contains("Search by keyword or site..."));
+        assert!(en_html.contains("Delete filtered results"));
+        assert!(en_html.contains("Delete selected"));
     }
 }

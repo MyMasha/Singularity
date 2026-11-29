@@ -73,6 +73,589 @@ fn validate_safe_local_extension_path(raw: &str) -> Result<PathBuf, &'static str
     Ok(canon)
 }
 
+fn validate_safe_download_dir(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return Err("Invalid or disallowed download directory path.");
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err("Path traversal is not permitted in download_dir.");
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("Download directory must be an absolute local path.");
+    }
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Path traversal is not permitted in download_dir.");
+            }
+            std::path::Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Only local drive paths are permitted for download_dir.");
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err("Alternate data streams are not permitted in download_dir.");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Verify existing ancestors are not symlinks or Windows reparse points
+    for anc in candidate.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() {
+                return Err("Symbolic links are not permitted in download_dir.");
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err("Reparse points are not permitted in download_dir.");
+                }
+            }
+            if anc == candidate.as_path() && !meta.is_dir() {
+                return Err("Download path exists and is not a directory.");
+            }
+        }
+    }
+
+    if !candidate.exists() {
+        std::fs::create_dir_all(&candidate)
+            .map_err(|_| "Unable to create configured download directory.")?;
+    }
+    let canon = std::fs::canonicalize(&candidate)
+        .map_err(|_| "Unable to resolve configured download directory.")?;
+    let canon_str = canon.to_string_lossy();
+    if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+        return Err("UNC network paths are not permitted for download_dir.");
+    }
+    let clean = canon_str.strip_prefix("\\\\?\\").unwrap_or(&canon_str);
+    Ok(clean.to_string())
+}
+
+fn sanitize_auto_open_safe_extensions(arr: &[serde_json::Value]) -> Vec<String> {
+    let mut out = Vec::with_capacity(arr.len().min(32));
+    for item in arr.iter().take(64) {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if ext.is_empty()
+            || ext.len() > 24
+            || !singularity_core::is_safe_auto_open_extension(&ext)
+        {
+            continue;
+        }
+        if !out.contains(&ext) {
+            out.push(ext);
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+const PROFILE_MULLVAD_BYPASS_RULE_NOTE: &str = "profile_mullvad_bypass";
+
+/// Normalizes and validates a domain or HTTP(S) URL into a lowercase canonical hostname
+/// (e.g. `"https://www.Netflix.com/watch/1"` -> `"netflix.com"`).
+/// When `strict_vpn_bypass` is `true`, rejects `.onion`, loopback/LAN/local TLDs, and ALL
+/// IP literals (including POSIX/WHATWG hex/octal/decimal forms like `0x7f.0x0.0x0.0x1`) so
+/// Mullvad split-tunnel bypass can never weaken `.onion` isolation or RFC1918 kill-switch enforcement.
+pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains('*')
+    {
+        return None;
+    }
+
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        rest
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return None;
+    }
+
+    let host_part = if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+
+    let mut host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+
+    if let Some(stripped) = host.strip_prefix("www.") {
+        if stripped.contains('.') {
+            host = stripped.to_string();
+        }
+    }
+
+    if !strict_vpn_bypass && host == "localhost" {
+        return Some(host);
+    }
+
+    if strict_vpn_bypass {
+        if host == "localhost"
+            || host == "ip6-localhost"
+            || host == "ip6-loopback"
+            || host.parse::<IpAddr>().is_ok()
+            || singularity_net_mullvad::killswitch::parse_any_ip_representation(&host).is_some()
+        {
+            return None;
+        }
+        // Fail closed on any dotted host whose labels are all numeric/octal/hex (e.g. `0x7f.0x0.0x0.0x1`,
+        // `127.0.0.0x1`, `10.0.0.0x1`) so POSIX/WHATWG IPv4 literals can never bypass VPN rules.
+        let all_numeric_or_hex = host.split('.').all(|part| {
+            !part.is_empty()
+                && (part.bytes().all(|b| b.is_ascii_digit())
+                    || part
+                        .strip_prefix("0x")
+                        .or_else(|| part.strip_prefix("0X"))
+                        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+        });
+        if all_numeric_or_hex {
+            return None;
+        }
+    }
+
+    if !host.contains('.') {
+        return None;
+    }
+
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        last_label = label;
+    }
+
+    if strict_vpn_bypass {
+        let last_is_hex = last_label
+            .strip_prefix("0x")
+            .or_else(|| last_label.strip_prefix("0X"))
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if last_label.len() < 2
+            || last_label.bytes().all(|b| b.is_ascii_digit())
+            || last_is_hex
+            || matches!(
+                last_label,
+                "onion" | "local" | "localhost" | "internal" | "lan" | "home" | "arpa"
+            )
+        {
+            return None;
+        }
+    }
+
+    Some(host)
+}
+
+fn sanitize_domain_list(arr: &[serde_json::Value], strict_vpn_bypass: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(arr.len().min(64));
+    for item in arr.iter().take(512) {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let Some(norm) = normalize_safe_domain(raw, strict_vpn_bypass) else {
+            continue;
+        };
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&norm)) {
+            out.push(norm);
+            if out.len() >= 256 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn validate_ignored_update_version(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err("Invalid ignored_update_version format.");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sync_mullvad_bypass_rules(shell: &mut SingularityBrowserShell, removed_domain: Option<&str>) {
+    let mut rules: Vec<singularity_net_mullvad::SplitTunnelRule> = shell
+        .core
+        .mullvad_vpn
+        .split_tunnel_domain_rules()
+        .iter()
+        .filter(|r| {
+            if r.note.as_deref() == Some(PROFILE_MULLVAD_BYPASS_RULE_NOTE) {
+                return false;
+            }
+            if let Some(rem) = removed_domain {
+                if r.target == singularity_net_mullvad::SplitTunnelTarget::BypassDirect
+                    && r.pattern.eq_ignore_ascii_case(rem)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    let mut clean_domains = Vec::with_capacity(shell.roaming.profile.mullvad_bypass_domains.len());
+    for dom in &shell.roaming.profile.mullvad_bypass_domains {
+        if let Some(norm) = normalize_safe_domain(dom, true) {
+            if !clean_domains.iter().any(|d: &String| d.eq_ignore_ascii_case(&norm)) {
+                clean_domains.push(norm.clone());
+            }
+            let already = rules.iter().any(|r| {
+                r.target == singularity_net_mullvad::SplitTunnelTarget::BypassDirect
+                    && r.pattern.eq_ignore_ascii_case(&norm)
+            });
+            if !already {
+                rules.push(
+                    singularity_net_mullvad::SplitTunnelRule::bypass_direct(norm)
+                        .with_note(PROFILE_MULLVAD_BYPASS_RULE_NOTE),
+                );
+            }
+        }
+    }
+    shell.core.mullvad_vpn.set_split_tunnel_domain_rules(rules);
+
+    // Keep linked local Mullvad SOCKS5h proxy bypass list synchronized as well.
+    if shell.roaming.profile.mullvad_linked {
+        if let Some(existing_proxy) = shell.core.mullvad_vpn.get_proxy_config("default").cloned() {
+            if matches!(
+                existing_proxy.mode,
+                singularity_net_mullvad::ProxyMode::Manual { .. }
+            ) {
+                let mut updated = existing_proxy;
+                let mut bypass = vec![
+                    "localhost".to_string(),
+                    "127.0.0.1".to_string(),
+                    "::1".to_string(),
+                    "<local>".to_string(),
+                ];
+                for dom in &clean_domains {
+                    bypass.push(dom.clone());
+                    bypass.push(format!("*.{}", dom));
+                }
+                updated.bypass_list = bypass;
+                shell.core.mullvad_vpn.set_proxy_config("default", updated);
+            }
+        }
+    }
+}
+
+fn sync_adblock_disabled_domains(shell: &mut SingularityBrowserShell, prev_disabled: &[String]) {
+    let current = &shell.roaming.profile.adblock_disabled_domains;
+    for old_dom in prev_disabled {
+        if !current.iter().any(|d| d.eq_ignore_ascii_case(old_dom)) {
+            let mut pol = shell.core.adblocker.get_site_policy(old_dom);
+            pol.adblock_level = singularity_core::AdblockLevel::Standard;
+            shell.core.adblocker.set_site_policy(old_dom, pol);
+        }
+    }
+    for dom in current {
+        let mut pol = shell.core.adblocker.get_site_policy(dom);
+        pol.adblock_level = singularity_core::AdblockLevel::Off;
+        shell.core.adblocker.set_site_policy(dom, pol);
+    }
+    #[cfg(target_os = "windows")]
+    crate::cef_runtime::invalidate_adblock_disabled_domains_cache();
+}
+
+fn effective_download_dir_str(shell: &SingularityBrowserShell) -> String {
+    if let Some(ref custom) = shell.roaming.profile.download_dir {
+        let t = custom.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    resolve_downloads_dir().to_string_lossy().into_owned()
+}
+
+fn sync_download_manager_dir(shell: &mut SingularityBrowserShell) {
+    let eff_dir = effective_download_dir_str(shell);
+    let active_ids: Vec<u64> = shell
+        .core
+        .download_manager
+        .records()
+        .iter()
+        .filter(|r| r.state == singularity_core::DownloadState::InProgress)
+        .map(|r| r.id)
+        .collect();
+    let records = shell.core.download_manager.export_records();
+    let rules = shell.core.download_manager.routing_rules().to_vec();
+    let max_conc = shell.core.download_manager.max_concurrent();
+    let policy = shell.core.download_manager.collision_policy();
+    let mut mgr = singularity_core::DownloadManager::new(eff_dir, max_conc);
+    mgr.set_collision_policy(policy);
+    for rule in rules {
+        mgr.add_routing_rule(rule);
+    }
+    mgr.import_records(records);
+    let now = unix_now();
+    for id in active_ids {
+        let _ = mgr.resume(id, now);
+    }
+    shell.core.download_manager = mgr;
+}
+
+fn detect_local_mullvad_vpn_cross_platform() -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        super::win32_native::detect_local_mullvad_vpn()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for candidate in [
+            "/usr/bin/mullvad",
+            "/usr/local/bin/mullvad",
+            "/Applications/Mullvad VPN.app/Contents/Resources/mullvad",
+        ] {
+            if std::path::Path::new(candidate).is_file() {
+                return (true, Some(candidate.to_string()));
+            }
+        }
+        (false, None)
+    }
+}
+
+#[derive(Serialize)]
+struct BookmarksBarTreeNodeDto {
+    id: String,
+    kind: &'static str,
+    title: String,
+    url: Option<String>,
+    icon_only: bool,
+    children: Vec<BookmarksBarTreeNodeDto>,
+}
+
+fn build_bookmarks_subtree_dto(
+    store: &crate::bookmarks_store::BookmarksStore,
+    parent_id: &str,
+    depth: usize,
+) -> Vec<BookmarksBarTreeNodeDto> {
+    if depth >= 12 {
+        return Vec::new();
+    }
+    let children = store.children_of(parent_id);
+    let mut folders = Vec::new();
+    let mut others = Vec::new();
+    for node in children {
+        match node.kind {
+            crate::bookmarks_store::BookmarkNodeKind::Folder => {
+                folders.push(BookmarksBarTreeNodeDto {
+                    id: node.id.clone(),
+                    kind: "folder",
+                    title: node.title.clone(),
+                    url: None,
+                    icon_only: node.icon_only,
+                    children: build_bookmarks_subtree_dto(store, &node.id, depth + 1),
+                });
+            }
+            crate::bookmarks_store::BookmarkNodeKind::Url => {
+                others.push(BookmarksBarTreeNodeDto {
+                    id: node.id.clone(),
+                    kind: "url",
+                    title: node.title.clone(),
+                    url: node.url.clone(),
+                    icon_only: node.icon_only,
+                    children: Vec::new(),
+                });
+            }
+            crate::bookmarks_store::BookmarkNodeKind::Separator => {
+                others.push(BookmarksBarTreeNodeDto {
+                    id: node.id.clone(),
+                    kind: "separator",
+                    title: node.title.clone(),
+                    url: None,
+                    icon_only: false,
+                    children: Vec::new(),
+                });
+            }
+        }
+    }
+    if depth == 0 {
+        // Place folders first on the left of the bookmarks bar, followed by root links
+        folders.extend(others);
+        folders
+    } else {
+        folders.extend(others);
+        folders
+    }
+}
+
+fn build_bookmarks_bar_tree(
+    store: &crate::bookmarks_store::BookmarksStore,
+    fallback_bookmarks: &[BookmarkEntry],
+) -> Vec<BookmarksBarTreeNodeDto> {
+    let mut items = build_bookmarks_subtree_dto(store, crate::bookmarks_store::ROOT_BOOKMARK_BAR, 0);
+    if items.is_empty() && !fallback_bookmarks.is_empty() {
+        for bm in fallback_bookmarks {
+            items.push(BookmarksBarTreeNodeDto {
+                id: bm.id.clone(),
+                kind: "url",
+                title: bm.title.clone(),
+                url: Some(bm.url.clone()),
+                icon_only: false,
+                children: Vec::new(),
+            });
+        }
+    }
+    items
+}
+
+fn apply_extended_profile_prefs(
+    body: &serde_json::Value,
+    shell: &mut SingularityBrowserShell,
+) -> Result<(), &'static str> {
+    if let Some(dl_val) = body.get("download_dir") {
+        if dl_val.is_null() {
+            shell.roaming.profile.download_dir = None;
+            sync_download_manager_dir(shell);
+        } else if let Some(raw_dir) = dl_val.as_str() {
+            if raw_dir.trim().is_empty() {
+                shell.roaming.profile.download_dir = None;
+                sync_download_manager_dir(shell);
+            } else {
+                let valid_dir = validate_safe_download_dir(raw_dir)?;
+                shell.roaming.profile.download_dir = Some(valid_dir);
+                sync_download_manager_dir(shell);
+            }
+        }
+    }
+    if let Some(ask) = body.get("ask_where_to_save").and_then(|v| v.as_bool()) {
+        shell.roaming.profile.ask_where_to_save = ask;
+    }
+    if let Some(arr) = body
+        .get("auto_open_safe_extensions")
+        .and_then(|v| v.as_array())
+    {
+        shell.roaming.profile.auto_open_safe_extensions = sanitize_auto_open_safe_extensions(arr);
+    }
+    if let Some(sm) = body.get("surface_mode").and_then(|v| v.as_str()) {
+        if crate::roaming_store::is_valid_surface_mode(sm) {
+            shell.roaming.profile.surface_mode = sm.to_string();
+        }
+    }
+    if let Some(ps) = body.get("power_saver_mode").and_then(|v| v.as_bool()) {
+        shell.roaming.profile.power_saver_mode = ps;
+    }
+    if let Some(ml) = body.get("mullvad_linked").and_then(|v| v.as_bool()) {
+        shell.roaming.profile.mullvad_linked = ml;
+    }
+    if let Some(iv) = body.get("ignored_update_version") {
+        if iv.is_null() {
+            shell.roaming.profile.ignored_update_version.clear();
+        } else if let Some(raw) = iv.as_str() {
+            shell.roaming.profile.ignored_update_version = validate_ignored_update_version(raw)?;
+        }
+    }
+    if let Some(arr) = body
+        .get("adblock_disabled_domains")
+        .and_then(|v| v.as_array())
+    {
+        let prev = shell.roaming.profile.adblock_disabled_domains.clone();
+        shell.roaming.profile.adblock_disabled_domains = sanitize_domain_list(arr, false);
+        sync_adblock_disabled_domains(shell, &prev);
+    }
+    if let Some(arr) = body
+        .get("mullvad_bypass_domains")
+        .and_then(|v| v.as_array())
+    {
+        shell.roaming.profile.mullvad_bypass_domains = sanitize_domain_list(arr, true);
+        sync_mullvad_bypass_rules(shell, None);
+    }
+    shell.apply_profile_to_settings();
+    if body.get("download_dir").is_some() || body.get("ask_where_to_save").is_some() {
+        if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+            let _ = shell.roaming.save_settings_toml(&toml_str);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_download_fs_hooks_registered() {
+    #[cfg(target_os = "windows")]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            crate::api_v3::register_download_fs_hooks(
+                Arc::new(|path, allowed_dirs, tracked_paths| {
+                    super::win32_native::open_download_file(path, allowed_dirs, tracked_paths)
+                }),
+                Arc::new(|path, allowed_dirs, tracked_paths| {
+                    super::win32_native::reveal_download_in_explorer_with_allowed(
+                        path,
+                        allowed_dirs,
+                        tracked_paths,
+                    )
+                }),
+            );
+        });
+    }
+}
+
 pub(crate) fn handle_bookmarks_add(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
@@ -581,6 +1164,12 @@ pub(super) fn dispatch_http_request(
                 tutorial_v1_completed: bool,
                 language: String,
                 theme_id: String,
+                surface_mode: String,
+                power_saver_mode: bool,
+                download_dir: Option<String>,
+                effective_download_dir: String,
+                ask_where_to_save: bool,
+                auto_open_safe_extensions: Vec<String>,
                 default_search_engine: String,
                 restore_session: bool,
                 tab_unload_mode: String,
@@ -596,10 +1185,19 @@ pub(super) fn dispatch_http_request(
                 active_tab_index: usize,
                 private_browsing: bool,
                 bookmarks: Vec<BookmarkEntry>,
+                bookmarks_bar_tree: Vec<BookmarksBarTreeNodeDto>,
                 mullvad_authenticated: bool,
                 mullvad_connected: bool,
                 mullvad_real_tunnel: bool,
+                mullvad_linked: bool,
+                mullvad_pc_detected: bool,
+                mullvad_pc_path: Option<String>,
                 mullvad_route: R,
+                mullvad_bypass_domains: Vec<String>,
+                adblock_disabled_domains: Vec<String>,
+                ignored_update_version: String,
+                password_never_save_domains: Vec<String>,
+                password_dismiss_counts: HashMap<String, u32>,
                 strict_killswitch: bool,
                 killswitch_blocked: bool,
                 blocked_requests: u64,
@@ -678,6 +1276,12 @@ pub(super) fn dispatch_http_request(
                     )
                 };
 
+                let bookmarks_bar_tree = build_bookmarks_bar_tree(
+                    &shell.bookmarks_store,
+                    &shell.roaming.profile.bookmarks,
+                );
+                let eff_download_dir = effective_download_dir_str(&shell);
+
                 let dto_partial = StateResponseDto {
                     rev: cur_rev,
                     version: env!("CARGO_PKG_VERSION"),
@@ -686,6 +1290,16 @@ pub(super) fn dispatch_http_request(
                     tutorial_v1_completed: shell.roaming.profile.tutorial_v1_completed,
                     language: shell.roaming.profile.language.clone(),
                     theme_id: shell.roaming.profile.theme_id.clone(),
+                    surface_mode: shell.roaming.profile.surface_mode.clone(),
+                    power_saver_mode: shell.roaming.profile.power_saver_mode,
+                    download_dir: shell.roaming.profile.download_dir.clone(),
+                    effective_download_dir: eff_download_dir,
+                    ask_where_to_save: shell.roaming.profile.ask_where_to_save,
+                    auto_open_safe_extensions: shell
+                        .roaming
+                        .profile
+                        .auto_open_safe_extensions
+                        .clone(),
                     default_search_engine: shell.roaming.profile.default_search_engine.clone(),
                     restore_session: shell.roaming.profile.restore_session,
                     tab_unload_mode: shell.roaming.profile.tab_unload_mode.clone(),
@@ -701,10 +1315,27 @@ pub(super) fn dispatch_http_request(
                     active_tab_index,
                     private_browsing: shell.private_browsing_active,
                     bookmarks: shell.roaming.profile.bookmarks.clone(),
+                    bookmarks_bar_tree,
                     mullvad_authenticated: shell.core.mullvad_vpn.is_authenticated(),
                     mullvad_connected: mv_connected,
                     mullvad_real_tunnel: mv_real_tunnel,
+                    mullvad_linked: shell.roaming.profile.mullvad_linked,
+                    mullvad_pc_detected: false,
+                    mullvad_pc_path: None,
                     mullvad_route: shell.core.mullvad_vpn.active_route().toolbar_badge_label(),
+                    mullvad_bypass_domains: shell.roaming.profile.mullvad_bypass_domains.clone(),
+                    adblock_disabled_domains: shell
+                        .roaming
+                        .profile
+                        .adblock_disabled_domains
+                        .clone(),
+                    ignored_update_version: shell.roaming.profile.ignored_update_version.clone(),
+                    password_never_save_domains: shell
+                        .roaming
+                        .profile
+                        .password_never_save_domains
+                        .clone(),
+                    password_dismiss_counts: shell.roaming.profile.password_dismiss_counts.clone(),
                     strict_killswitch,
                     killswitch_blocked: ks_blocked,
                     blocked_requests: shell.core.adblocker.total_blocked_requests() as u64,
@@ -734,6 +1365,7 @@ pub(super) fn dispatch_http_request(
                 }
             }
             let installed_exts = extensions::list_extensions_cached(&ext_root, &ext_pinned);
+            let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cross_platform();
             let dto = StateResponseDto {
                 rev: partial.rev,
                 version: partial.version,
@@ -742,6 +1374,12 @@ pub(super) fn dispatch_http_request(
                 tutorial_v1_completed: partial.tutorial_v1_completed,
                 language: partial.language,
                 theme_id: partial.theme_id,
+                surface_mode: partial.surface_mode,
+                power_saver_mode: partial.power_saver_mode,
+                download_dir: partial.download_dir,
+                effective_download_dir: partial.effective_download_dir,
+                ask_where_to_save: partial.ask_where_to_save,
+                auto_open_safe_extensions: partial.auto_open_safe_extensions,
                 default_search_engine: partial.default_search_engine,
                 restore_session: partial.restore_session,
                 tab_unload_mode: partial.tab_unload_mode,
@@ -757,10 +1395,19 @@ pub(super) fn dispatch_http_request(
                 active_tab_index: partial.active_tab_index,
                 private_browsing: partial.private_browsing,
                 bookmarks: partial.bookmarks,
+                bookmarks_bar_tree: partial.bookmarks_bar_tree,
                 mullvad_authenticated: partial.mullvad_authenticated,
                 mullvad_connected: partial.mullvad_connected,
                 mullvad_real_tunnel: partial.mullvad_real_tunnel,
+                mullvad_linked: partial.mullvad_linked,
+                mullvad_pc_detected,
+                mullvad_pc_path,
                 mullvad_route: partial.mullvad_route,
+                mullvad_bypass_domains: partial.mullvad_bypass_domains,
+                adblock_disabled_domains: partial.adblock_disabled_domains,
+                ignored_update_version: partial.ignored_update_version,
+                password_never_save_domains: partial.password_never_save_domains,
+                password_dismiss_counts: partial.password_dismiss_counts,
                 strict_killswitch: partial.strict_killswitch,
                 killswitch_blocked: partial.killswitch_blocked,
                 blocked_requests: partial.blocked_requests,
@@ -777,7 +1424,7 @@ pub(super) fn dispatch_http_request(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let (language, theme_id) = {
+            let res = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
                     if is_valid_language(lang) {
@@ -802,30 +1449,45 @@ pub(super) fn dispatch_http_request(
                 if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
                     shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
                 }
-                let eff_sec = shell.roaming.effective_tab_unload_seconds();
-                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-                shell.roaming.profile.onboarding_completed = true;
-                shell.roaming.profile.tutorial_v1_completed = true;
-                let _ = shell.roaming.save_profile();
-                (
-                    shell.roaming.profile.language.clone(),
-                    shell.roaming.profile.theme_id.clone(),
-                )
+                if let Err(err_msg) = apply_extended_profile_prefs(&body, &mut shell) {
+                    Err(err_msg)
+                } else {
+                    let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                    shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                    shell.roaming.profile.onboarding_completed = true;
+                    shell.roaming.profile.tutorial_v1_completed = true;
+                    let _ = shell.roaming.save_profile();
+                    Ok((
+                        shell.roaming.profile.language.clone(),
+                        shell.roaming.profile.theme_id.clone(),
+                        shell.roaming.profile.surface_mode.clone(),
+                    ))
+                }
             };
-            #[derive(Serialize)]
-            struct CompleteOnboardingResp {
-                ok: bool,
-                language: String,
-                theme_id: String,
+            match res {
+                Ok((language, theme_id, surface_mode)) => {
+                    #[derive(Serialize)]
+                    struct CompleteOnboardingResp {
+                        ok: bool,
+                        language: String,
+                        theme_id: String,
+                        surface_mode: String,
+                    }
+                    HttpResponse::json_serialize(
+                        "200 OK",
+                        &CompleteOnboardingResp {
+                            ok: true,
+                            language,
+                            theme_id,
+                            surface_mode,
+                        },
+                    )
+                }
+                Err(msg) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": msg }),
+                ),
             }
-            HttpResponse::json_serialize(
-                "200 OK",
-                &CompleteOnboardingResp {
-                    ok: true,
-                    language,
-                    theme_id,
-                },
-            )
         }
         "/api/profile/update_prefs" => {
             let body = match require_post() {
@@ -867,22 +1529,45 @@ pub(super) fn dispatch_http_request(
                 if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
                     shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
                 }
-                let eff_sec = shell.roaming.effective_tab_unload_seconds();
-                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-                let _ = shell.roaming.save_profile();
-                serde_json::json!({
-                    "ok": true,
-                    "language": shell.roaming.profile.language,
-                    "theme_id": shell.roaming.profile.theme_id,
-                    "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
-                    "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
-                    "tab_unload_effective_seconds": eff_sec
-                })
+                if let Err(err_msg) = apply_extended_profile_prefs(&body, &mut shell) {
+                    Err(err_msg)
+                } else {
+                    let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                    shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                    let eff_dl = effective_download_dir_str(&shell);
+                    let _ = shell.roaming.save_profile();
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "language": shell.roaming.profile.language,
+                        "theme_id": shell.roaming.profile.theme_id,
+                        "surface_mode": shell.roaming.profile.surface_mode,
+                        "power_saver_mode": shell.roaming.profile.power_saver_mode,
+                        "download_dir": shell.roaming.profile.download_dir,
+                        "effective_download_dir": eff_dl,
+                        "ask_where_to_save": shell.roaming.profile.ask_where_to_save,
+                        "auto_open_safe_extensions": shell.roaming.profile.auto_open_safe_extensions,
+                        "mullvad_linked": shell.roaming.profile.mullvad_linked,
+                        "mullvad_bypass_domains": shell.roaming.profile.mullvad_bypass_domains,
+                        "adblock_disabled_domains": shell.roaming.profile.adblock_disabled_domains,
+                        "ignored_update_version": shell.roaming.profile.ignored_update_version,
+                        "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
+                        "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
+                        "tab_unload_effective_seconds": eff_sec
+                    }))
+                }
             };
-            if let Some(pb) = private_mode_update {
-                cfg.dispatch_private_mode(pb);
+            match out {
+                Ok(val) => {
+                    if let Some(pb) = private_mode_update {
+                        cfg.dispatch_private_mode(pb);
+                    }
+                    HttpResponse::json("200 OK", &val)
+                }
+                Err(msg) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": msg }),
+                ),
             }
-            HttpResponse::json("200 OK", &out)
         }
         "/api/import/browsers" => {
             let browsers = browser_import::scan_installed_browsers();
@@ -2158,6 +2843,298 @@ pub(super) fn dispatch_http_request(
             };
             HttpResponse::new("200 OK", "text/plain; charset=utf-8", toml_str.into_bytes())
         }
+        "/api/mullvad/detect_local" => {
+            if req.method != "GET" {
+                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            }
+            let (detected, path) = detect_local_mullvad_vpn_cross_platform();
+            let (mullvad_linked, strict_killswitch) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    shell.roaming.profile.mullvad_linked,
+                    shell.core.mullvad_vpn.kill_switch().is_strict_enabled(),
+                )
+            };
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "detected": detected,
+                    "path": path,
+                    "mullvad_linked": mullvad_linked,
+                    "strict_killswitch": strict_killswitch,
+                    "socks5_proxy": "10.64.0.1:1080"
+                }),
+            )
+        }
+        "/api/mullvad/link_local" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let linked = body
+                .get("linked")
+                .or_else(|| body.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let strict_ks_opt = body.get("strict_killswitch").and_then(|v| v.as_bool());
+            let (detected, path) = detect_local_mullvad_vpn_cross_platform();
+            let effective_strict = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.roaming.profile.mullvad_linked = linked;
+                if linked {
+                    let proxy_cfg = singularity_net_mullvad::ProxyProfileConfig::manual(
+                        singularity_net_mullvad::ProxyScheme::Socks5h,
+                        "10.64.0.1",
+                        1080,
+                        true,
+                        None,
+                        None,
+                        vec![
+                            "localhost".to_string(),
+                            "127.0.0.1".to_string(),
+                            "::1".to_string(),
+                            "<local>".to_string(),
+                        ],
+                    );
+                    shell.core.mullvad_vpn.set_proxy_config("default", proxy_cfg);
+                    sync_mullvad_bypass_rules(&mut shell, None);
+                } else {
+                    shell.core.mullvad_vpn.set_proxy_config(
+                        "default",
+                        singularity_net_mullvad::ProxyProfileConfig::direct(),
+                    );
+                }
+                if let Some(strict) = strict_ks_opt {
+                    shell.core.mullvad_vpn.kill_switch().set_strict_enabled(strict);
+                    shell
+                        .core
+                        .mullvad_vpn
+                        .kill_switch()
+                        .set_block_lan_rfc1918(strict);
+                    shell.roaming.profile.strict_mullvad_killswitch = strict;
+                }
+                let _ = shell.roaming.save_profile();
+                shell.core.mullvad_vpn.kill_switch().is_strict_enabled()
+            };
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "mullvad_linked": linked,
+                    "detected": detected,
+                    "path": path,
+                    "socks5_proxy": if linked { "10.64.0.1:1080" } else { "" },
+                    "strict_killswitch": effective_strict
+                }),
+            )
+        }
+        "/api/mullvad/bypass" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let action = body
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+            match action.as_str() {
+                "list" => {
+                    let (domains, rules_count) = {
+                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            shell.roaming.profile.mullvad_bypass_domains.clone(),
+                            shell.core.mullvad_vpn.split_tunnel_domain_rules().len(),
+                        )
+                    };
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "action": "list",
+                            "domains": domains,
+                            "bypass_domains": domains,
+                            "split_tunnel_rules_count": rules_count
+                        }),
+                    )
+                }
+                "add" => {
+                    let Some(norm_domain) = normalize_safe_domain(raw_domain, true) else {
+                        return HttpResponse::json(
+                            "400 Bad Request",
+                            &serde_json::json!({
+                                "ok": false,
+                                "error": "Invalid or disallowed domain for Mullvad split-tunnel bypass."
+                            }),
+                        );
+                    };
+                    let res: Result<(bool, Vec<String>), &'static str> = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let already = shell
+                            .roaming
+                            .profile
+                            .mullvad_bypass_domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&norm_domain));
+                        if !already && shell.roaming.profile.mullvad_bypass_domains.len() >= 256 {
+                            Err("Maximum number of Mullvad bypass domains (256) reached.")
+                        } else {
+                            if !already {
+                                shell
+                                    .roaming
+                                    .profile
+                                    .mullvad_bypass_domains
+                                    .push(norm_domain.clone());
+                            }
+                            sync_mullvad_bypass_rules(&mut shell, None);
+                            let _ = shell.roaming.save_profile();
+                            Ok((!already, shell.roaming.profile.mullvad_bypass_domains.clone()))
+                        }
+                    };
+                    match res {
+                        Ok((added, domains)) => HttpResponse::json(
+                            "200 OK",
+                            &serde_json::json!({
+                                "ok": true,
+                                "action": "add",
+                                "domain": norm_domain,
+                                "added": added,
+                                "domains": domains,
+                                "bypass_domains": domains
+                            }),
+                        ),
+                        Err(msg) => HttpResponse::json(
+                            "400 Bad Request",
+                            &serde_json::json!({ "ok": false, "error": msg }),
+                        ),
+                    }
+                }
+                "remove" => {
+                    let norm_domain = normalize_safe_domain(raw_domain, true).unwrap_or_else(|| {
+                        raw_domain
+                            .trim()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase()
+                    });
+                    if norm_domain.is_empty() {
+                        return HttpResponse::json(
+                            "400 Bad Request",
+                            &serde_json::json!({
+                                "ok": false,
+                                "error": "Missing domain to remove from Mullvad bypass list."
+                            }),
+                        );
+                    }
+                    let (removed, domains) = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let before = shell.roaming.profile.mullvad_bypass_domains.len();
+                        shell
+                            .roaming
+                            .profile
+                            .mullvad_bypass_domains
+                            .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
+                        let removed = shell.roaming.profile.mullvad_bypass_domains.len() < before;
+                        sync_mullvad_bypass_rules(&mut shell, Some(&norm_domain));
+                        let _ = shell.roaming.save_profile();
+                        (removed, shell.roaming.profile.mullvad_bypass_domains.clone())
+                    };
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "action": "remove",
+                            "domain": norm_domain,
+                            "removed": removed,
+                            "domains": domains,
+                            "bypass_domains": domains
+                        }),
+                    )
+                }
+                _ => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": "Unknown bypass action. Expected 'add', 'remove', or 'list'."
+                    }),
+                ),
+            }
+        }
+        "/api/adblock/site_toggle" => {
+            let body = match require_post() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(norm_domain) = normalize_safe_domain(raw_domain, false) else {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": "Invalid or missing domain."
+                    }),
+                );
+            };
+            let enabled_opt = body.get("enabled").and_then(|v| v.as_bool());
+            let (enabled, disabled_domains) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let currently_disabled = shell
+                    .roaming
+                    .profile
+                    .adblock_disabled_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&norm_domain));
+                let enabled = enabled_opt.unwrap_or(currently_disabled);
+                if enabled {
+                    shell
+                        .roaming
+                        .profile
+                        .adblock_disabled_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
+                    let mut pol = shell.core.adblocker.get_site_policy(&norm_domain);
+                    pol.adblock_level = singularity_core::AdblockLevel::Standard;
+                    shell.core.adblocker.set_site_policy(&norm_domain, pol);
+                } else {
+                    if !currently_disabled {
+                        if shell.roaming.profile.adblock_disabled_domains.len() >= 256 {
+                            return HttpResponse::json(
+                                "400 Bad Request",
+                                &serde_json::json!({
+                                    "ok": false,
+                                    "error": "Maximum of 256 adblock-disabled domains reached."
+                                }),
+                            );
+                        }
+                        shell
+                            .roaming
+                            .profile
+                            .adblock_disabled_domains
+                            .push(norm_domain.clone());
+                    }
+                    let mut pol = shell.core.adblocker.get_site_policy(&norm_domain);
+                    pol.adblock_level = singularity_core::AdblockLevel::Off;
+                    shell.core.adblocker.set_site_policy(&norm_domain, pol);
+                }
+                let _ = shell.roaming.save_profile();
+                #[cfg(target_os = "windows")]
+                crate::cef_runtime::invalidate_adblock_disabled_domains_cache();
+                (
+                    enabled,
+                    shell.roaming.profile.adblock_disabled_domains.clone(),
+                )
+            };
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "domain": norm_domain,
+                    "enabled": enabled,
+                    "disabled_domains": disabled_domains
+                }),
+            )
+        }
         "/api/mullvad/status" => {
             let body = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3087,8 +4064,11 @@ pub(super) fn dispatch_http_request(
                 }),
             )
         }
-        _ => crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
-            .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found")),
+        _ => {
+            ensure_download_fs_hooks_registered();
+            crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
+                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
+        }
     }
 }
 
@@ -3212,6 +4192,82 @@ mod u1_server_security_tests {
         let resp = handle_favicon_request(&req, &shell);
         assert_eq!(resp.status, "200 OK");
         assert_eq!(resp.content_type, "image/png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_s3_normalize_safe_domain_rejects_hex_ipv4_and_adblock_cap_256_consistent() {
+        // Hex/POSIX IPv4 literals must be rejected when strict_vpn_bypass == true
+        for bad in [
+            "0x7f.0x0.0x0.0x1",
+            "127.0.0.0x1",
+            "10.0.0.0x1",
+            "192.168.1.0x1",
+            "0x7f000001",
+            "ip6-localhost",
+            "ip6-loopback",
+        ] {
+            assert!(
+                normalize_safe_domain(bad, true).is_none(),
+                "normalize_safe_domain(strict) must reject '{}'",
+                bad
+            );
+        }
+        assert_eq!(
+            normalize_safe_domain("https://www.Example.COM/path", true).as_deref(),
+            Some("example.com")
+        );
+
+        // /api/adblock/site_toggle must NOT disable adblock in core.adblocker when cap (256) is full
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-s3-adblock-cap-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.roaming.profile.adblock_disabled_domains = (0..256)
+                .map(|i| format!("site{i}.example.com"))
+                .collect();
+        }
+        let cfg = ServerConfig::new(54398);
+        let req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/adblock/site_toggle".to_string(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("host".to_string(), "127.0.0.1:54398".to_string()),
+                ("origin".to_string(), "http://127.0.0.1:54398".to_string()),
+                ("sec-fetch-site".to_string(), "same-origin".to_string()),
+                ("x-singularity-token".to_string(), cfg.ipc_token.as_ref().clone()),
+            ]),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "domain": "overflow.example.org",
+                    "enabled": false
+                }))
+                .unwrap(),
+            ),
+        };
+        let resp = dispatch_http_request(&req, &cfg, &shell);
+        assert_eq!(resp.status, "400 Bad Request");
+        let pol = shell
+            .lock()
+            .unwrap()
+            .core
+            .adblocker
+            .get_site_policy("overflow.example.org");
+        assert_ne!(
+            pol.adblock_level,
+            singularity_core::AdblockLevel::Off,
+            "core.adblocker must not diverge from adblock_disabled_domains when at 256 cap"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

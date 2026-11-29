@@ -24,6 +24,7 @@ use crate::roaming_store::{
     CookieThreatKind, EncryptedAuthTokenRecord,
 };
 use crate::shell::SingularityBrowserShell;
+use base64::Engine as _;
 use cef::*;
 use singularity_core::{FilterDecision, NetworkResourceType};
 use singularity_net_mullvad::AtomicSocketKillSwitch;
@@ -34,10 +35,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use zeroize::Zeroizing;
 
 const WINDOWS_TO_UNIX_EPOCH_US: i64 = 11_644_473_600_000_000;
 const IPC_MESSAGE_NAME: &str = "sg_ipc";
 const LEGACY_IPC_MESSAGE_NAME: &str = "singularity_ipc";
+const EXT_BRIDGE_MESSAGE_NAME: &str = "sg_ext_bridge";
+const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
 
 fn monotonic_millis() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -110,8 +114,17 @@ fn is_ctrl_or_mbutton_down_cef() -> bool {
     }
 }
 
+/// Active web tab metadata passed to extension popups so `chrome.tabs.query` / `chrome.tabs.get`
+/// resolve the real active site (fixes uBlock Origin "not a website" and Proton Pass context).
+#[derive(Debug, Clone, Default)]
+pub struct ActiveTabMeta {
+    pub tab_id: u64,
+    pub url: String,
+    pub title: String,
+}
+
 /// Callback events emitted from CEF browser/client handlers into `server.rs`'s `tao` event loop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CefCallbackEvent {
     BrowserCreated {
         tab_id: u64,
@@ -170,6 +183,29 @@ pub enum CefCallbackEvent {
         background: bool,
         from_ui: bool,
     },
+    OpenExtensionUrl {
+        url: String,
+    },
+    ReloadActiveTab {
+        bypass_cache: bool,
+    },
+    ExtensionPopupResized {
+        width: u32,
+        height: u32,
+    },
+    AdBlocked {
+        tab_id: u64,
+        blocked_url: String,
+        domain: String,
+    },
+    PasswordFormSubmitted {
+        tab_id: u64,
+        origin: String,
+        domain: String,
+        username: String,
+        password: Zeroizing<String>,
+        is_registration: bool,
+    },
     OpenDroppedLocalImage {
         tab_id: u64,
         path: PathBuf,
@@ -182,6 +218,20 @@ pub enum CefCallbackEvent {
         download_id: u32,
         filename: String,
         path: String,
+    },
+    DownloadUpdated {
+        cef_id: u32,
+        url: String,
+        filename: String,
+        full_path: String,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        current_speed: u64,
+        percent: i32,
+        is_paused: bool,
+        is_in_progress: bool,
+        is_complete: bool,
+        is_canceled: bool,
     },
     DownloadCompleted {
         download_id: u32,
@@ -209,6 +259,190 @@ pub enum CefCallbackEvent {
     CloseExtensionPopup,
 }
 
+impl std::fmt::Debug for CefCallbackEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrowserCreated { tab_id, is_ui, hwnd } => f
+                .debug_struct("BrowserCreated")
+                .field("tab_id", tab_id)
+                .field("is_ui", is_ui)
+                .field("hwnd", hwnd)
+                .finish(),
+            Self::DestroyChildHwnd { hwnd } => f
+                .debug_struct("DestroyChildHwnd")
+                .field("hwnd", hwnd)
+                .finish(),
+            Self::UiIpc(s) => f.debug_tuple("UiIpc").field(&s.len()).finish(),
+            Self::ContentIpc { tab_id, body } => f
+                .debug_struct("ContentIpc")
+                .field("tab_id", tab_id)
+                .field("body_len", &body.len())
+                .finish(),
+            Self::PageStarted { tab_id, url } => f
+                .debug_struct("PageStarted")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .finish(),
+            Self::PageFinished { tab_id, url, http_status } => f
+                .debug_struct("PageFinished")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("http_status", http_status)
+                .finish(),
+            Self::LoadError { tab_id, is_ui, error_code, error_text, failed_url } => f
+                .debug_struct("LoadError")
+                .field("tab_id", tab_id)
+                .field("is_ui", is_ui)
+                .field("error_code", error_code)
+                .field("error_text", error_text)
+                .field("failed_url", failed_url)
+                .finish(),
+            Self::RenderProcessTerminated { tab_id, is_ui, status, error_code, error_string } => f
+                .debug_struct("RenderProcessTerminated")
+                .field("tab_id", tab_id)
+                .field("is_ui", is_ui)
+                .field("status", status)
+                .field("error_code", error_code)
+                .field("error_string", error_string)
+                .finish(),
+            Self::AddressChanged { tab_id, url } => f
+                .debug_struct("AddressChanged")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .finish(),
+            Self::TitleChanged { tab_id, title } => f
+                .debug_struct("TitleChanged")
+                .field("tab_id", tab_id)
+                .field("title", title)
+                .finish(),
+            Self::FaviconChanged { tab_id, favicon_url } => f
+                .debug_struct("FaviconChanged")
+                .field("tab_id", tab_id)
+                .field("favicon_url", favicon_url)
+                .finish(),
+            Self::FullscreenChanged { tab_id, enabled } => f
+                .debug_struct("FullscreenChanged")
+                .field("tab_id", tab_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::OpenNewTab { url, background, from_ui } => f
+                .debug_struct("OpenNewTab")
+                .field("url", url)
+                .field("background", background)
+                .field("from_ui", from_ui)
+                .finish(),
+            Self::OpenExtensionUrl { url } => f
+                .debug_struct("OpenExtensionUrl")
+                .field("url", url)
+                .finish(),
+            Self::ReloadActiveTab { bypass_cache } => f
+                .debug_struct("ReloadActiveTab")
+                .field("bypass_cache", bypass_cache)
+                .finish(),
+            Self::ExtensionPopupResized { width, height } => f
+                .debug_struct("ExtensionPopupResized")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::AdBlocked { tab_id, blocked_url, domain } => f
+                .debug_struct("AdBlocked")
+                .field("tab_id", tab_id)
+                .field("blocked_url", blocked_url)
+                .field("domain", domain)
+                .finish(),
+            Self::PasswordFormSubmitted {
+                tab_id,
+                origin,
+                domain,
+                username,
+                password: _,
+                is_registration,
+            } => f
+                .debug_struct("PasswordFormSubmitted")
+                .field("tab_id", tab_id)
+                .field("origin", origin)
+                .field("domain", domain)
+                .field("username_len", &username.len())
+                .field("password", &"<redacted>")
+                .field("is_registration", is_registration)
+                .finish(),
+            Self::OpenDroppedLocalImage { tab_id, path } => f
+                .debug_struct("OpenDroppedLocalImage")
+                .field("tab_id", tab_id)
+                .field("path", path)
+                .finish(),
+            Self::OpenDroppedDataImage { tab_id, data_url } => f
+                .debug_struct("OpenDroppedDataImage")
+                .field("tab_id", tab_id)
+                .field("data_url_len", &data_url.len())
+                .finish(),
+            Self::DownloadStarted { download_id, filename, path } => f
+                .debug_struct("DownloadStarted")
+                .field("download_id", download_id)
+                .field("filename", filename)
+                .field("path", path)
+                .finish(),
+            Self::DownloadUpdated {
+                cef_id,
+                url,
+                filename,
+                full_path,
+                received_bytes,
+                total_bytes,
+                current_speed,
+                percent,
+                is_paused,
+                is_in_progress,
+                is_complete,
+                is_canceled,
+            } => f
+                .debug_struct("DownloadUpdated")
+                .field("cef_id", cef_id)
+                .field("url", url)
+                .field("filename", filename)
+                .field("full_path", full_path)
+                .field("received_bytes", received_bytes)
+                .field("total_bytes", total_bytes)
+                .field("current_speed", current_speed)
+                .field("percent", percent)
+                .field("is_paused", is_paused)
+                .field("is_in_progress", is_in_progress)
+                .field("is_complete", is_complete)
+                .field("is_canceled", is_canceled)
+                .finish(),
+            Self::DownloadCompleted { download_id, filename, path, success } => f
+                .debug_struct("DownloadCompleted")
+                .field("download_id", download_id)
+                .field("filename", filename)
+                .field("path", path)
+                .field("success", success)
+                .finish(),
+            Self::NavigationStateChanged { tab_id, can_go_back, can_go_forward } => f
+                .debug_struct("NavigationStateChanged")
+                .field("tab_id", tab_id)
+                .field("can_go_back", can_go_back)
+                .field("can_go_forward", can_go_forward)
+                .finish(),
+            Self::NativeShortcut { tab_id, action } => f
+                .debug_struct("NativeShortcut")
+                .field("tab_id", tab_id)
+                .field("action", action)
+                .finish(),
+            Self::StatusMessage { tab_id, value } => f
+                .debug_struct("StatusMessage")
+                .field("tab_id", tab_id)
+                .field("value", value)
+                .finish(),
+            Self::LoadingProgress { tab_id, progress } => f
+                .debug_struct("LoadingProgress")
+                .field("tab_id", tab_id)
+                .field("progress", progress)
+                .finish(),
+            Self::CloseExtensionPopup => f.write_str("CloseExtensionPopup"),
+        }
+    }
+}
+
 pub type CefEventSink = Arc<dyn Fn(CefCallbackEvent) + Send + Sync>;
 pub type CefPumpCallback = Arc<dyn Fn(i64) + Send + Sync>;
 pub type CefRelaunchCallback = Arc<dyn Fn() + Send + Sync>;
@@ -217,7 +451,11 @@ pub type CefDownloadResolver = Arc<dyn Fn(&str, &str) -> (PathBuf, String) + Sen
 #[derive(Clone, Default)]
 struct RendererBrowserConfig {
     is_ui: bool,
+    is_ext_popup: bool,
     ui_port: u16,
+    active_tab_id: u64,
+    active_tab_url: String,
+    active_tab_title: String,
     init_script: String,
     resume_script: String,
 }
@@ -246,8 +484,10 @@ fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option
     }
 }
 
-/// Strictly validates that `url` is the exact local UI shell document (`/` or `/index.html`)
-/// on `http://127.0.0.1:<ui_port>`, excluding `/api/*` (notably `/api/web_proxy`) and other routes.
+/// Strictly validates that `url` is the exact local UI shell document (`/` or `/index.html`,
+/// including floating popover query `http://127.0.0.1:<ui_port>/?popover=1`) on
+/// `http://127.0.0.1:<ui_port>`, strictly excluding `/api/*` (notably `/api/web_proxy`) and any
+/// other route.
 pub(crate) fn is_exact_local_ui_origin(url: &str, ui_port: u16) -> bool {
     if ui_port == 0 {
         return false;
@@ -275,6 +515,9 @@ pub(crate) fn is_exact_local_ui_origin(url: &str, ui_port: u16) -> bool {
     }
     let after_auth = &after_host[port_end..];
     let path = after_auth.split(['?', '#']).next().unwrap_or("");
+    if path.to_ascii_lowercase().contains("/api/") {
+        return false;
+    }
     matches!(path, "" | "/" | "/index.html")
 }
 
@@ -721,7 +964,11 @@ fn is_local_or_ambiguous_host(host: &str) -> bool {
     if normalized.is_empty() {
         return true;
     }
-    if normalized == "localhost" || normalized.ends_with(".localhost") {
+    if normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized == "ip6-localhost"
+        || normalized == "ip6-loopback"
+    {
         return true;
     }
     if let Ok(v6) = normalized.parse::<Ipv6Addr>() {
@@ -884,6 +1131,333 @@ pub(crate) fn is_blocked_local_ipc_url(nav_url: &str, bind_port: u16) -> bool {
     }
 }
 
+fn percent_decode_query_value(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded < 0x20 || decoded == 0x7F {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else if b == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            if b < 0x20 || b == 0x7F {
+                return None;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_private_or_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o[0] == 0
+        || o[0] >= 240
+        || is_cgnat
+}
+
+fn is_private_or_non_public_redirect_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".arpa")
+    {
+        return true;
+    }
+    if let Ok(v6) = lower.parse::<Ipv6Addr>() {
+        let segs = v6.segments();
+        let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+        return v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || is_ula
+            || is_link_local
+            || v6.to_ipv4_mapped().is_some_and(is_private_or_non_public_ipv4)
+            || v6.to_ipv4().is_some_and(is_private_or_non_public_ipv4);
+    }
+    if let Some(v4) = parse_whatwg_ipv4(&lower) {
+        return is_private_or_non_public_ipv4(v4);
+    }
+    // Reject single-label intranet hostnames without a dot (e.g. `http://router/`, `http://intranet/`).
+    !lower.contains('.')
+}
+
+fn is_valid_unwrapped_http_target(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return None;
+    }
+    if !starts_with_ignore_ascii_case(trimmed, "https://")
+        && !starts_with_ignore_ascii_case(trimmed, "http://")
+    {
+        return None;
+    }
+    let (host, _port) = parse_http_host_port(trimmed)?;
+    if !host.is_ascii()
+        || is_local_or_ambiguous_host(&host)
+        || is_private_or_non_public_redirect_host(&host)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_google_search_host(host: &str) -> bool {
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    let Some(tld) = bare.strip_prefix("google.") else {
+        return false;
+    };
+    if tld == "com" {
+        return true;
+    }
+    if tld.len() == 2 && tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return true;
+    }
+    if let Some(cc) = tld.strip_prefix("co.").or_else(|| tld.strip_prefix("com.")) {
+        return cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase());
+    }
+    false
+}
+
+fn find_query_param<'a>(query: &'a str, names: &[&str]) -> Option<&'a str> {
+    for want in names {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case(want) && !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_bing_ck_target(raw_u: &str) -> Option<String> {
+    let decoded_param = percent_decode_query_value(raw_u)?;
+    let b64_raw = decoded_param.trim().strip_prefix("a1")?;
+    let b64 = b64_raw.trim().trim_end_matches('=');
+    if b64.is_empty() || b64.len() > 11_000 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
+        .ok()?;
+    let target = String::from_utf8(bytes).ok()?;
+    is_valid_unwrapped_http_target(&target)
+}
+
+enum RedirectHopResult {
+    NotARedirector,
+    RejectedTarget,
+    Unwrapped(String),
+}
+
+fn unwrap_single_redirect_hop(url: &str) -> RedirectHopResult {
+    let Some((host, _)) = parse_http_host_port(url) else {
+        return RedirectHopResult::NotARedirector;
+    };
+    let Some(rest) = strip_prefix_ignore_ascii_case(url, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(url, "http://"))
+    else {
+        return RedirectHopResult::NotARedirector;
+    };
+    let after_auth = rest
+        .find(['/', '?', '#'])
+        .map(|idx| &rest[idx..])
+        .unwrap_or("");
+    let before_frag = after_auth.split('#').next().unwrap_or("");
+    let Some((raw_path, query)) = before_frag.split_once('?') else {
+        return RedirectHopResult::NotARedirector;
+    };
+    let path_lower = raw_path.to_ascii_lowercase();
+
+    if (host == "bing.com" || host == "www.bing.com") && path_lower == "/ck/a" {
+        let Some(raw_u) = find_query_param(query, &["u"]) else {
+            return RedirectHopResult::NotARedirector;
+        };
+        return match decode_bing_ck_target(raw_u) {
+            Some(target) => RedirectHopResult::Unwrapped(target),
+            None => RedirectHopResult::RejectedTarget,
+        };
+    }
+
+    let param_names: Option<&[&str]> = if is_google_search_host(&host) && path_lower == "/url" {
+        Some(&["q", "url"])
+    } else if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    ) && path_lower == "/redirect"
+    {
+        Some(&["q"])
+    } else if matches!(host.as_str(), "duckduckgo.com" | "www.duckduckgo.com")
+        && (path_lower == "/l" || path_lower == "/l/")
+    {
+        Some(&["uddg"])
+    } else if matches!(
+        host.as_str(),
+        "l.facebook.com" | "lm.facebook.com" | "l.messenger.com"
+    ) && path_lower == "/l.php"
+    {
+        Some(&["u"])
+    } else if host == "l.instagram.com" {
+        Some(&["u"])
+    } else if host == "out.reddit.com" {
+        Some(&["url"])
+    } else if host == "search.brave.com" {
+        Some(&["url", "u", "target"])
+    } else {
+        None
+    };
+
+    let Some(keys) = param_names else {
+        return RedirectHopResult::NotARedirector;
+    };
+    let Some(raw_val) = find_query_param(query, keys) else {
+        return RedirectHopResult::NotARedirector;
+    };
+    let Some(decoded) = percent_decode_query_value(raw_val) else {
+        return RedirectHopResult::RejectedTarget;
+    };
+    match is_valid_unwrapped_http_target(&decoded) {
+        Some(target) => RedirectHopResult::Unwrapped(target),
+        None => RedirectHopResult::RejectedTarget,
+    }
+}
+
+fn is_tracking_query_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid" | "igshid"
+        )
+}
+
+fn strip_tracking_query_params(url: &str) -> String {
+    let (before_frag, frag) = match url.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_frag.split_once('?') else {
+        return url.to_string();
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed_any = false;
+    for pair in query.split('&') {
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if is_tracking_query_param_key(key) {
+            removed_any = true;
+        } else if !pair.is_empty() {
+            kept.push(pair);
+        }
+    }
+    if !removed_any {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    if !kept.is_empty() {
+        out.push('?');
+        for (idx, part) in kept.iter().enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            out.push_str(part);
+        }
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Unwraps explicit HTTP(S) destinations from search/social tracking redirectors (Google, YouTube,
+/// DuckDuckGo, Facebook/Messenger, Instagram, Reddit, Bing `a1<base64url>`, Brave Search) and
+/// strips common tracking query parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_cid`,
+/// `mc_eid`, `igshid`).
+///
+/// Strictly rejects non-HTTP(S) schemes (`javascript:`, `data:`, `file:`, etc.) and local/loopback
+/// hosts (`127.0.0.1`, `localhost`, `[::1]`, etc.). Returns `None` when nothing changed or the
+/// target is rejected.
+pub(crate) fn unwrap_tracking_redirect_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return None;
+    }
+    if !starts_with_ignore_ascii_case(trimmed, "https://")
+        && !starts_with_ignore_ascii_case(trimmed, "http://")
+    {
+        return None;
+    }
+
+    let mut current = trimmed.to_string();
+    for _ in 0..2 {
+        match unwrap_single_redirect_hop(&current) {
+            RedirectHopResult::Unwrapped(next) => {
+                if next == current {
+                    break;
+                }
+                current = next;
+            }
+            RedirectHopResult::RejectedTarget => return None,
+            RedirectHopResult::NotARedirector => break,
+        }
+    }
+
+    let cleaned = strip_tracking_query_params(&current);
+    let validated = is_valid_unwrapped_http_target(&cleaned)?;
+    if validated == trimmed {
+        None
+    } else {
+        Some(validated)
+    }
+}
+
 fn collect_enabled_extension_dirs(extensions_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(extensions_dir) else {
         return Vec::new();
@@ -974,6 +1548,551 @@ wrap_v8_handler! {
     }
 }
 
+wrap_v8_handler! {
+    struct SingularityExtBridgeV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_ext_bridge_post" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !payload.is_empty() && payload.len() <= 65_536 {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized =
+                                starts_with_ignore_ascii_case(&frame_url, "chrome-extension://")
+                                    && frame
+                                        .browser()
+                                        .map(|b| {
+                                            RENDERER_CONFIGS.with(|map| {
+                                                map.borrow().get(&b.identifier()).is_some_and(
+                                                    |cfg| cfg.is_ext_popup && !cfg.is_ui,
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(EXT_BRIDGE_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct SingularityPwFormV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_pw_report" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !payload.is_empty() && payload.len() <= 8_192 {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = parse_http_host_port(&frame_url).is_some()
+                                && !is_blocked_local_ipc_url(&frame_url, 0)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        RENDERER_CONFIGS.with(|map| {
+                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                                !cfg.is_ui
+                                                    && !cfg.is_ext_popup
+                                                    && (cfg.ui_port == 0
+                                                        || !is_blocked_local_ipc_url(
+                                                            &frame_url,
+                                                            cfg.ui_port,
+                                                        ))
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(PW_FORM_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
+fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
+    let tab_id_json = cfg.active_tab_id;
+    let tab_url_json = serde_json::to_string(&cfg.active_tab_url).unwrap_or_else(|_| "\"\"".into());
+    let tab_title_json =
+        serde_json::to_string(&cfg.active_tab_title).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{
+  'use strict';
+  if (globalThis.__sgExtPopupShimInstalled) return;
+  try {{ Object.defineProperty(globalThis, '__sgExtPopupShimInstalled', {{ value: true, configurable: false }}); }} catch (_) {{}}
+  const postBridge = globalThis.__sg_ext_bridge_post;
+  try {{ delete globalThis.__sg_ext_bridge_post; }} catch (_) {{}}
+  if (typeof postBridge !== 'function') return;
+
+  const ACTIVE_TAB = {{
+    id: {tab_id_json} || 1,
+    url: {tab_url_json},
+    title: {tab_title_json},
+  }};
+
+  const makeActiveTab = () => ({{
+    id: ACTIVE_TAB.id || 1,
+    index: 0,
+    windowId: 1,
+    active: true,
+    highlighted: true,
+    pinned: false,
+    incognito: false,
+    selected: true,
+    status: 'complete',
+    url: ACTIVE_TAB.url || '',
+    pendingUrl: ACTIVE_TAB.url || '',
+    title: ACTIVE_TAB.title || '',
+    audible: false,
+    discarded: false,
+    autoDiscardable: true,
+    mutedInfo: {{ muted: false }},
+  }});
+
+  const resolveUrl = (raw) => {{
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    try {{ return new URL(raw, location.href).href; }} catch (_) {{ return raw.trim(); }}
+  }};
+
+  const sendOp = (obj) => {{
+    try {{ postBridge(JSON.stringify(obj)); }} catch (_) {{}}
+  }};
+
+  const settle = (value, cb) => {{
+    if (typeof cb === 'function') {{
+      try {{ queueMicrotask(() => {{ try {{ cb(value); }} catch (_) {{}} }}); }} catch (_) {{ setTimeout(() => {{ try {{ cb(value); }} catch (_) {{}} }}, 0); }}
+      return undefined;
+    }}
+    return Promise.resolve(value);
+  }};
+
+  const installOn = (ns) => {{
+    if (!ns || typeof ns !== 'object') return;
+    if (!ns.tabs || typeof ns.tabs !== 'object') {{
+      try {{ ns.tabs = {{}}; }} catch (_) {{}}
+    }}
+    if (ns.tabs) {{
+      const origQuery = typeof ns.tabs.query === 'function' ? ns.tabs.query.bind(ns.tabs) : null;
+      const origGet = typeof ns.tabs.get === 'function' ? ns.tabs.get.bind(ns.tabs) : null;
+
+      ns.tabs.query = function(queryInfo, cb) {{
+        const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
+        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
+        const wantsActive = q.active === true || q.currentWindow === true || q.lastFocusedWindow === true || Object.keys(q).length === 0;
+        if (hasRealTab && wantsActive) {{
+          return settle([makeActiveTab()], cb);
+        }}
+        if (origQuery) {{
+          try {{
+            if (typeof cb === 'function') {{
+              return origQuery(q, (tabs) => {{
+                const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
+                cb(valid ? tabs : (hasRealTab ? [makeActiveTab()] : (Array.isArray(tabs) ? tabs : [])));
+              }});
+            }}
+            const res = origQuery(q);
+            if (res && typeof res.then === 'function') {{
+              return res.then((tabs) => {{
+                const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
+                return valid ? tabs : (hasRealTab ? [makeActiveTab()] : (Array.isArray(tabs) ? tabs : []));
+              }}).catch(() => (hasRealTab ? [makeActiveTab()] : []));
+            }}
+          }} catch (_) {{}}
+        }}
+        return settle(hasRealTab ? [makeActiveTab()] : [], cb);
+      }};
+
+      ns.tabs.get = function(tabId, cb) {{
+        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
+        if (hasRealTab && (!origGet || tabId === ACTIVE_TAB.id || tabId === 1)) {{
+          return settle(makeActiveTab(), cb);
+        }}
+        if (origGet) {{
+          try {{
+            if (typeof cb === 'function') {{
+              return origGet(tabId, (tab) => cb(tab || (hasRealTab ? makeActiveTab() : undefined)));
+            }}
+            const res = origGet(tabId);
+            if (res && typeof res.then === 'function') {{
+              return res.then((tab) => tab || (hasRealTab ? makeActiveTab() : undefined))
+                        .catch(() => (hasRealTab ? makeActiveTab() : undefined));
+            }}
+          }} catch (_) {{}}
+        }}
+        return settle(hasRealTab ? makeActiveTab() : undefined, cb);
+      }};
+
+      ns.tabs.create = function(createProps, cb) {{
+        const props = (createProps && typeof createProps === 'object') ? createProps : {{}};
+        const url = resolveUrl(props.url || '');
+        const active = props.active !== false;
+        if (url) {{
+          sendOp({{ op: 'tabs_create', url, active }});
+        }}
+        const stub = {{
+          id: (ACTIVE_TAB.id || 1) + 1,
+          index: 1,
+          windowId: 1,
+          active,
+          highlighted: active,
+          pinned: false,
+          incognito: false,
+          status: 'loading',
+          url,
+          pendingUrl: url,
+          title: '',
+        }};
+        return settle(stub, cb);
+      }};
+
+      ns.tabs.update = function(tabIdOrProps, maybeProps, maybeCb) {{
+        let props = null;
+        let cb = null;
+        if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
+          props = tabIdOrProps;
+          cb = typeof maybeProps === 'function' ? maybeProps : null;
+        }} else {{
+          props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : {{}};
+          cb = typeof maybeCb === 'function' ? maybeCb : null;
+        }}
+        const url = props && props.url ? resolveUrl(props.url) : '';
+        if (url) {{
+          sendOp({{ op: 'tabs_update', url, active: props.active !== false }});
+        }}
+        const tab = makeActiveTab();
+        if (url) tab.url = url;
+        return settle(tab, cb);
+      }};
+
+      ns.tabs.reload = function(tabIdOrProps, maybeProps, maybeCb) {{
+        let props = null;
+        let cb = null;
+        if (typeof tabIdOrProps === 'function') {{
+          cb = tabIdOrProps;
+        }} else if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
+          props = tabIdOrProps;
+          cb = typeof maybeProps === 'function' ? maybeProps : null;
+        }} else if (typeof maybeProps === 'function') {{
+          cb = maybeProps;
+        }} else {{
+          props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : null;
+          cb = typeof maybeCb === 'function' ? maybeCb : null;
+        }}
+        sendOp({{ op: 'tabs_reload', bypassCache: Boolean(props && props.bypassCache) }});
+        return settle(undefined, cb);
+      }};
+    }}
+
+    if (!ns.windows || typeof ns.windows !== 'object') {{
+      try {{ ns.windows = {{}}; }} catch (_) {{}}
+    }}
+    if (ns.windows) {{
+      ns.windows.create = function(createData, cb) {{
+        const data = (createData && typeof createData === 'object') ? createData : {{}};
+        let rawUrl = '';
+        if (typeof data.url === 'string') rawUrl = data.url;
+        else if (Array.isArray(data.url) && typeof data.url[0] === 'string') rawUrl = data.url[0];
+        const url = resolveUrl(rawUrl);
+        if (url) {{
+          sendOp({{ op: 'windows_create', url }});
+        }}
+        const win = {{
+          id: 1,
+          focused: true,
+          incognito: Boolean(data.incognito),
+          alwaysOnTop: false,
+          type: data.type || 'normal',
+          state: 'normal',
+          tabs: url ? [{{ id: (ACTIVE_TAB.id || 1) + 1, windowId: 1, active: true, url }}] : [],
+        }};
+        return settle(win, cb);
+      }};
+
+      ns.windows.update = function(windowId, updateInfo, cb) {{
+        const win = {{
+          id: typeof windowId === 'number' ? windowId : 1,
+          focused: true,
+          incognito: false,
+          type: 'normal',
+          state: (updateInfo && updateInfo.state) || 'normal',
+        }};
+        return settle(win, cb);
+      }};
+
+      ns.windows.getCurrent = function(getInfoOrCb, maybeCb) {{
+        const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
+        const win = {{
+          id: 1,
+          focused: true,
+          incognito: false,
+          alwaysOnTop: false,
+          type: 'normal',
+          state: 'normal',
+          tabs: hasRealTab ? [makeActiveTab()] : [],
+        }};
+        return settle(win, cb);
+      }};
+    }}
+
+    if (ns.runtime && typeof ns.runtime === 'object') {{
+      const origOpenOptions = typeof ns.runtime.openOptionsPage === 'function' ? ns.runtime.openOptionsPage.bind(ns.runtime) : null;
+      ns.runtime.openOptionsPage = function(cb) {{
+        let optUrl = '';
+        try {{
+          const m = typeof ns.runtime.getManifest === 'function' ? ns.runtime.getManifest() : null;
+          const page = (m && m.options_ui && m.options_ui.page) || (m && m.options_page) || '';
+          if (page) {{
+            optUrl = typeof ns.runtime.getURL === 'function' ? ns.runtime.getURL(page) : resolveUrl(page);
+          }}
+        }} catch (_) {{}}
+        if (optUrl) {{
+          sendOp({{ op: 'open_options', url: optUrl }});
+          return settle(undefined, cb);
+        }}
+        if (origOpenOptions) {{
+          try {{ return origOpenOptions(cb); }} catch (_) {{}}
+        }}
+        return settle(undefined, cb);
+      }};
+    }}
+  }};
+
+  if (typeof globalThis.chrome === 'object' && globalThis.chrome) installOn(globalThis.chrome);
+  if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) installOn(globalThis.browser);
+
+  // Auto-resize observer for extension popups (uBlock Origin, Proton Pass, etc.)
+  let lastW = 0;
+  let lastH = 0;
+  let timer = 0;
+  const measureAndEmit = () => {{
+    timer = 0;
+    const docEl = document.documentElement;
+    const body = document.body;
+    if (!docEl && !body) return;
+    const rDoc = docEl ? docEl.getBoundingClientRect() : {{ width: 0, height: 0 }};
+    const rBody = body ? body.getBoundingClientRect() : {{ width: 0, height: 0 }};
+    const wRaw = Math.max(
+      docEl ? docEl.scrollWidth : 0,
+      body ? body.scrollWidth : 0,
+      Math.ceil(rBody.width || 0),
+      Math.ceil(rDoc.width || 0)
+    );
+    const hRaw = Math.max(
+      docEl ? docEl.scrollHeight : 0,
+      body ? body.scrollHeight : 0,
+      Math.ceil(rBody.height || 0),
+      Math.ceil(rDoc.height || 0)
+    );
+    if (wRaw < 80 || hRaw < 60) return;
+    const width = Math.max(220, Math.min(800, Math.ceil(wRaw)));
+    const height = Math.max(120, Math.min(680, Math.ceil(hRaw)));
+    if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2) {{
+      lastW = width;
+      lastH = height;
+      sendOp({{ op: 'sg_ext_resize', width, height }});
+    }}
+  }};
+  const scheduleMeasure = () => {{
+    if (!timer) timer = setTimeout(measureAndEmit, 32);
+  }};
+  const attachObservers = () => {{
+    try {{
+      if (typeof ResizeObserver === 'function') {{
+        const ro = new ResizeObserver(scheduleMeasure);
+        if (document.documentElement) ro.observe(document.documentElement);
+        if (document.body) ro.observe(document.body);
+      }}
+    }} catch (_) {{}}
+    scheduleMeasure();
+  }};
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', attachObservers, {{ once: true }});
+  }} else {{
+    attachObservers();
+  }}
+  window.addEventListener('load', scheduleMeasure, {{ once: true }});
+}})();"#,
+    )
+}
+
+/// Strictly passive DOM observer for web pages (`!is_ui && !is_ext_popup`).
+/// NEVER clicks, focuses, modifies, or interferes with any form control or CAPTCHA widget.
+const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgPwObserverInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgPwObserverInstalled', { value: true, configurable: false }); } catch (_) {}
+  const sendPw = globalThis.__sg_pw_report;
+  try { delete globalThis.__sg_pw_report; } catch (_) {}
+  if (typeof sendPw !== 'function') return;
+
+  const jsonStringify = JSON.stringify;
+  let lastKey = '';
+  let lastTs = 0;
+
+  const REG_RE = /\b(register|signup|sign[-_]?up|create[-_\s]?account|inscription|creer|join)\b/i;
+  const AUTH_RE = /\b(register|signup|sign[-_]?up|sign[-_]?on|create|login|signin|sign[-_]?in)\b/i;
+  const USER_HINT_RE = /(user|email|e-mail|mail|login|ident|account|phone|tel|handle|pseudo)/i;
+  const CAPTCHA_SELECTOR = '[class*="captcha" i], [id*="captcha" i], iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"], .cf-turnstile, .h-captcha, .g-recaptcha';
+
+  const extractUsername = (form, firstPw) => {
+    const inputs = Array.from(form.querySelectorAll('input'));
+    const candidates = inputs.filter((el) => {
+      if (!el || el === firstPw) return false;
+      const t = (el.type || 'text').toLowerCase();
+      if (t === 'password' || t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'reset' || t === 'image') return false;
+      const val = typeof el.value === 'string' ? el.value.trim() : '';
+      return val.length > 0 && val.length <= 512;
+    });
+    if (candidates.length === 0) return '';
+    for (const el of candidates) {
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac === 'username' || ac === 'email') return el.value.trim();
+    }
+    for (const el of candidates) {
+      if ((el.type || '').toLowerCase() === 'email') return el.value.trim();
+    }
+    for (const el of candidates) {
+      const hint = (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '');
+      if (USER_HINT_RE.test(hint)) return el.value.trim();
+    }
+    // Fallback: last text/email/tel input appearing before the password field
+    let beforePw = '';
+    for (const el of inputs) {
+      if (el === firstPw) break;
+      const t = (el.type || 'text').toLowerCase();
+      if ((t === 'text' || t === 'email' || t === 'tel') && typeof el.value === 'string' && el.value.trim()) {
+        beforePw = el.value.trim();
+      }
+    }
+    return beforePw || candidates[0].value.trim();
+  };
+
+  const detectRegistrationPassive = (form, pwInputs, hasUser) => {
+    if (pwInputs.length >= 2) return true;
+    for (const pw of pwInputs) {
+      const ac = (pw.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac === 'new-password') return true;
+    }
+    let meta = (form.getAttribute('action') || '') + ' ' + (form.id || '') + ' ' + (form.name || '') + ' ' + (typeof form.className === 'string' ? form.className : '') + ' ' + (location.pathname || '');
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+    if (submitBtn) {
+      meta += ' ' + (submitBtn.textContent || submitBtn.value || '');
+    }
+    if (REG_RE.test(meta)) return true;
+    // Strictly read-only passive presence check for captcha containers in email+password context
+    if (hasUser && AUTH_RE.test(meta)) {
+      const scope = form.parentElement || form;
+      if (form.querySelector(CAPTCHA_SELECTOR) || scope.querySelector(CAPTCHA_SELECTOR)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  document.addEventListener('submit', (ev) => {
+    try {
+      if (!ev || ev.isTrusted !== true) return;
+      const target = ev && ev.target;
+      const form = (target && target.tagName === 'FORM')
+        ? target
+        : (target && typeof target.closest === 'function' ? target.closest('form') : null);
+      if (!form) return;
+      const pwInputs = Array.from(form.querySelectorAll('input[type="password"]'));
+      if (pwInputs.length === 0) return;
+      const nonEmptyPw = pwInputs.find((el) => typeof el.value === 'string' && el.value.length > 0 && el.value.length <= 1024);
+      if (!nonEmptyPw) return;
+      const username = extractUsername(form, nonEmptyPw);
+      const isRegistration = detectRegistrationPassive(form, pwInputs, username.length > 0);
+      const origin = location.origin || '';
+      if (!origin) return;
+      const now = Date.now();
+      const dedupKey = origin + '\u0000' + username;
+      if (dedupKey === lastKey && (now - lastTs) < 1500) return;
+      lastKey = dedupKey;
+      lastTs = now;
+      sendPw(jsonStringify({
+        origin,
+        username,
+        password: nonEmptyPw.value,
+        is_registration: isRegistration,
+      }));
+    } catch (_) {}
+  }, true);
+})();"#;
+
 wrap_render_process_handler! {
     struct SingularityRenderProcessHandler;
 
@@ -993,12 +2112,36 @@ wrap_render_process_handler! {
                 if info.has_key(Some(&k_ui)) != 0 {
                     cfg.is_ui = info.bool(Some(&k_ui)) != 0;
                 }
+                let k_ext_popup = CefString::from("sg_ext_popup");
+                if info.has_key(Some(&k_ext_popup)) != 0 {
+                    cfg.is_ext_popup = info.bool(Some(&k_ext_popup)) != 0;
+                }
                 let k_ui_port = CefString::from("ui_port");
                 if info.has_key(Some(&k_ui_port)) != 0 {
                     let raw_port = info.int(Some(&k_ui_port));
                     if (1..=u16::MAX as i32).contains(&raw_port) {
                         cfg.ui_port = raw_port as u16;
                     }
+                }
+                let k_tab_id = CefString::from("sg_active_tab_id");
+                if info.has_key(Some(&k_tab_id)) != 0 {
+                    let raw_id_str = cef_str_userfree(info.string(Some(&k_tab_id)));
+                    if let Ok(parsed) = raw_id_str.trim().parse::<u64>() {
+                        cfg.active_tab_id = parsed;
+                    } else {
+                        let raw_int = info.int(Some(&k_tab_id));
+                        if raw_int > 0 {
+                            cfg.active_tab_id = raw_int as u64;
+                        }
+                    }
+                }
+                let k_tab_url = CefString::from("sg_active_tab_url");
+                if info.has_key(Some(&k_tab_url)) != 0 {
+                    cfg.active_tab_url = cef_str_userfree(info.string(Some(&k_tab_url)));
+                }
+                let k_tab_title = CefString::from("sg_active_tab_title");
+                if info.has_key(Some(&k_tab_title)) != 0 {
+                    cfg.active_tab_title = cef_str_userfree(info.string(Some(&k_tab_title)));
                 }
                 let k_init = CefString::from("init_script");
                 if info.has_key(Some(&k_init)) != 0 {
@@ -1044,7 +2187,7 @@ wrap_render_process_handler! {
 
             // SECURITY (N4 #4): Expose `window.ipc.postMessage(payload)` EXCLUSIVELY to the main
             // frame of the local Singularity UI shell on exact origin `http://127.0.0.1:<ui_port>`.
-            // NEVER expose `window.ipc` to web pages (`!cfg.is_ui`) or any iframe!
+            // NEVER expose `window.ipc` to web pages (`!cfg.is_ui`), extension popups, or any iframe!
             if cfg.is_ui && is_main {
                 let frame_url = cef_str_userfree(frame.url());
                 if is_exact_local_ui_origin(&frame_url, cfg.ui_port) {
@@ -1072,8 +2215,34 @@ wrap_render_process_handler! {
                 }
             }
 
+            // Extension popup bridge (`sg_ext_bridge`): STRICTLY for `is_ext_popup && !is_ui && is_main`
+            // on `chrome-extension://` documents. ZERO `window.ipc` exposure!
+            if cfg.is_ext_popup && !cfg.is_ui && is_main {
+                let frame_url = cef_str_userfree(frame.url());
+                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                    if let Some(global) = context.global() {
+                        let mut handler = SingularityExtBridgeV8Handler::new();
+                        let fn_name = CefString::from("__sg_ext_bridge_post");
+                        if let Some(mut post_fn) =
+                            v8_value_create_function(Some(&fn_name), Some(&mut handler))
+                        {
+                            let _ = global.set_value_bykey(
+                                Some(&fn_name),
+                                Some(&mut post_fn),
+                                V8Propertyattribute::default(),
+                            );
+                            let shim_js = build_extension_popup_shim_js(&cfg);
+                            let code = CefString::from(shim_js.as_str());
+                            let src_url = CefString::from("singularity://init/ext_popup_bridge.js");
+                            frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                        }
+                    }
+                }
+                return;
+            }
+
             // Document-start injection BEFORE page scripts execute (zero autoplay blip!).
-            if !cfg.is_ui {
+            if !cfg.is_ui && !cfg.is_ext_popup {
                 if !cfg.init_script.is_empty() {
                     let code = CefString::from(cfg.init_script.as_str());
                     let src_url = CefString::from("singularity://init/content.js");
@@ -1083,6 +2252,31 @@ wrap_render_process_handler! {
                     let code = CefString::from(cfg.resume_script.as_str());
                     let src_url = CefString::from("singularity://init/resume.js");
                     frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                }
+                // Strictly passive password/registration form submit observer on main HTTP(S) web frames only
+                if is_main {
+                    let frame_url = cef_str_userfree(frame.url());
+                    if parse_http_host_port(&frame_url).is_some()
+                        && !is_blocked_local_ipc_url(&frame_url, 0)
+                        && (cfg.ui_port == 0 || !is_blocked_local_ipc_url(&frame_url, cfg.ui_port))
+                    {
+                        if let Some(global) = context.global() {
+                            let mut handler = SingularityPwFormV8Handler::new();
+                            let fn_name = CefString::from("__sg_pw_report");
+                            if let Some(mut report_fn) =
+                                v8_value_create_function(Some(&fn_name), Some(&mut handler))
+                            {
+                                let _ = global.set_value_bykey(
+                                    Some(&fn_name),
+                                    Some(&mut report_fn),
+                                    V8Propertyattribute::default(),
+                                );
+                                let code = CefString::from(PASSIVE_PASSWORD_FORM_OBSERVER_JS);
+                                let src_url = CefString::from("singularity://init/pw_observer.js");
+                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1203,7 +2397,7 @@ wrap_app! {
                 ("autoplay-policy", "no-user-gesture-required"),
                 ("js-flags", "--max-semi-space-size=32"),
                 ("disk-cache-size", "67108864"),
-                ("media-cache-size", "67108864"),
+                ("media-cache-size", "268435456"),
             ];
             for (k, v) in kv_switches {
                 cmd.append_switch_with_value(Some(&CefString::from(k)), Some(&CefString::from(v)));
@@ -1636,9 +2830,69 @@ fn is_url_blocked_by_kill_switch(
 
 static EXT_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, u64, Arc<Vec<String>>)>>> =
     OnceLock::new();
+static ADBLOCK_DISABLED_DOMAINS_CACHE: OnceLock<RwLock<(u64, Arc<Vec<String>>)>> =
+    OnceLock::new();
 static CACHED_GPC_ENABLED: AtomicBool = AtomicBool::new(true);
 static CACHED_HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
 static PRIVACY_CACHE_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidates the cached per-site `adblock_disabled_domains` snapshot so site toggles take
+/// immediate effect on the CEF IO/network thread.
+pub fn invalidate_adblock_disabled_domains_cache() {
+    if let Some(lock) = ADBLOCK_DISABLED_DOMAINS_CACHE.get() {
+        if let Ok(mut guard) = lock.write() {
+            guard.0 = 0;
+        }
+    }
+}
+
+fn is_adblock_disabled_for_host(host: &str, disabled_domains: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() || disabled_domains.is_empty() {
+        return false;
+    }
+    let h_bare = h.strip_prefix("www.").unwrap_or(h);
+    disabled_domains.iter().any(|d| {
+        let clean = d.trim().trim_start_matches('.').trim_end_matches('.');
+        !clean.is_empty()
+            && (host_matches_domain_ci(h, clean)
+                || clean
+                    .strip_prefix("www.")
+                    .is_some_and(|bare| h_bare.eq_ignore_ascii_case(bare)))
+    })
+}
+
+fn update_adblock_disabled_domains_cache(domains: &[String], now_ms: u64) {
+    let lock =
+        ADBLOCK_DISABLED_DOMAINS_CACHE.get_or_init(|| RwLock::new((0, Arc::new(Vec::new()))));
+    if let Ok(mut guard) = lock.write() {
+        *guard = (now_ms, Arc::new(domains.to_vec()));
+    }
+}
+
+fn cached_adblock_disabled_domains(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+) -> Arc<Vec<String>> {
+    const ADBLOCK_DISABLED_TTL_MS: u64 = 250;
+    let now = monotonic_millis();
+    let lock =
+        ADBLOCK_DISABLED_DOMAINS_CACHE.get_or_init(|| RwLock::new((0, Arc::new(Vec::new()))));
+    if let Ok(guard) = lock.read() {
+        if guard.0 != 0 && now.saturating_sub(guard.0) < ADBLOCK_DISABLED_TTL_MS {
+            return Arc::clone(&guard.1);
+        }
+    }
+    if let Ok(shell) = shared_shell.lock() {
+        let fresh = Arc::new(shell.roaming.profile.adblock_disabled_domains.clone());
+        if let Ok(mut guard) = lock.write() {
+            *guard = (now, Arc::clone(&fresh));
+        }
+        return fresh;
+    }
+    lock.read()
+        .map(|g| Arc::clone(&g.1))
+        .unwrap_or_else(|_| Arc::new(Vec::new()))
+}
 
 fn invalidate_extension_host_domains_cache() {
     if let Some(lock) = EXT_DOMAINS_CACHE.get() {
@@ -1688,9 +2942,11 @@ fn read_privacy_flags_from_shell(shell: &SingularityBrowserShell) -> (bool, bool
             .map(|e| &e.current_value),
         Some(singularity_settings_registry::schema::SettingValue::Bool(true))
     );
+    let now = monotonic_millis();
     CACHED_GPC_ENABLED.store(gpc, Ordering::Relaxed);
     CACHED_HTTPS_ONLY.store(https_only, Ordering::Relaxed);
-    PRIVACY_CACHE_UPDATED_MS.store(monotonic_millis(), Ordering::Release);
+    PRIVACY_CACHE_UPDATED_MS.store(now, Ordering::Release);
+    update_adblock_disabled_domains_cache(&shell.roaming.profile.adblock_disabled_domains, now);
     (gpc, https_only)
 }
 
@@ -1708,10 +2964,21 @@ fn cached_gpc_enabled(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> boo
     }
 }
 
+#[derive(Clone, Debug)]
+struct TrackedDownload {
+    url: String,
+    filename: String,
+    path: String,
+    last_emit_ms: u64,
+    last_paused: bool,
+    emitted_once: bool,
+}
+
 #[derive(Clone)]
 struct ClientConfig {
     is_ui: bool,
     is_ext_popup: bool,
+    ext_auto_resize: bool,
     is_standalone_popup: bool,
     tab_id: u64,
     bind_port: u16,
@@ -1720,7 +2987,8 @@ struct ClientConfig {
     roaming_root: Arc<PathBuf>,
     kill_switch: Arc<AtomicSocketKillSwitch>,
     download_resolver: CefDownloadResolver,
-    downloads: Arc<Mutex<HashMap<u32, (String, String)>>>,
+    downloads: Arc<Mutex<HashMap<u32, TrackedDownload>>>,
+    tab_adblocked_count: Arc<AtomicU64>,
     last_user_gesture_ms: Arc<AtomicU64>,
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
     last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
@@ -1806,11 +3074,19 @@ impl ClientConfig {
         if is_local_or_ambiguous_host(&host) {
             return false;
         }
+        let disabled = cached_adblock_disabled_domains(&self.shared_shell);
+        if is_adblock_disabled_for_host(&host, &disabled) {
+            return false;
+        }
         let ext_domains = cached_extension_host_domains(&self.roaming_root);
         if crate::extensions::host_matches_extension_domains(&host, &ext_domains) {
             return false;
         }
         if let Ok(shell) = self.shared_shell.lock() {
+            if is_adblock_disabled_for_host(&host, &shell.roaming.profile.adblock_disabled_domains)
+            {
+                return false;
+            }
             return matches!(
                 shell.core.adblocker.evaluate_request(
                     url,
@@ -2000,6 +3276,21 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             OPEN_CEF_BROWSERS.fetch_add(1, Ordering::AcqRel);
+            if self.cfg.is_ext_popup && self.cfg.ext_auto_resize {
+                if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
+                    host.set_auto_resize_enabled(
+                        1,
+                        Some(&Size {
+                            width: 240,
+                            height: 120,
+                        }),
+                        Some(&Size {
+                            width: 800,
+                            height: 680,
+                        }),
+                    );
+                }
+            }
             if self.cfg.is_standalone_popup {
                 return;
             }
@@ -2053,7 +3344,8 @@ wrap_life_span_handler! {
                 .map(|f| f.is_popup != 0 || f.width_set != 0 || f.height_set != 0)
                 .unwrap_or(false);
             if self.cfg.is_ext_popup {
-                if starts_with_ignore_ascii_case(&url, "chrome-extension://") {
+                let trimmed = url.trim();
+                if starts_with_ignore_ascii_case(trimmed, "chrome-extension://") {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
@@ -2061,6 +3353,7 @@ wrap_life_span_handler! {
                         let ext_popup_cfg = ClientConfig {
                             is_ui: false,
                             is_ext_popup: true,
+                            ext_auto_resize: false,
                             is_standalone_popup: true,
                             tab_id: 0,
                             bind_port: self.cfg.bind_port,
@@ -2070,6 +3363,7 @@ wrap_life_span_handler! {
                             kill_switch: Arc::clone(&self.cfg.kill_switch),
                             download_resolver: Arc::clone(&self.cfg.download_resolver),
                             downloads: Arc::new(Mutex::new(HashMap::new())),
+                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
                             last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
                             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
                             last_drag_files: Arc::new(Mutex::new(None)),
@@ -2079,9 +3373,40 @@ wrap_life_span_handler! {
                     }
                     return 0;
                 }
+                if (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank"))
+                    && user_gesture != 0
+                {
+                    if let Some(wi) = window_info {
+                        wi.runtime_style = RuntimeStyle::ALLOY;
+                    }
+                    if let Some(client_slot) = client {
+                        let popup_cfg = ClientConfig {
+                            is_ui: false,
+                            is_ext_popup: false,
+                            ext_auto_resize: false,
+                            is_standalone_popup: true,
+                            tab_id: 0,
+                            bind_port: self.cfg.bind_port,
+                            sink: Arc::clone(&self.cfg.sink),
+                            shared_shell: Arc::clone(&self.cfg.shared_shell),
+                            roaming_root: Arc::clone(&self.cfg.roaming_root),
+                            kill_switch: Arc::clone(&self.cfg.kill_switch),
+                            download_resolver: Arc::clone(&self.cfg.download_resolver),
+                            downloads: Arc::new(Mutex::new(HashMap::new())),
+                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
+                            last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
+                            no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+                            last_drag_files: Arc::new(Mutex::new(None)),
+                            last_drag_data_image: Arc::new(Mutex::new(None)),
+                        };
+                        *client_slot = Some(SingularityCefClient::new(popup_cfg));
+                    }
+                    return 0;
+                }
                 if is_explicit_popup
-                    && parse_http_host_port(&url).is_some()
-                    && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                    && parse_http_host_port(trimmed).is_some()
+                    && !is_blocked_local_ipc_url(trimmed, self.cfg.bind_port)
+                    && !self.cfg.is_blocked_by_kill_switch(trimmed)
                 {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
@@ -2094,6 +3419,7 @@ wrap_life_span_handler! {
                         let popup_cfg = ClientConfig {
                             is_ui: false,
                             is_ext_popup: false,
+                            ext_auto_resize: false,
                             is_standalone_popup: true,
                             tab_id: 0,
                             bind_port: self.cfg.bind_port,
@@ -2103,6 +3429,7 @@ wrap_life_span_handler! {
                             kill_switch: Arc::clone(&self.cfg.kill_switch),
                             download_resolver: Arc::clone(&self.cfg.download_resolver),
                             downloads: Arc::new(Mutex::new(HashMap::new())),
+                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
                             last_user_gesture_ms: Arc::new(AtomicU64::new(if user_gesture != 0 {
                                 monotonic_millis()
                             } else {
@@ -2116,6 +3443,20 @@ wrap_life_span_handler! {
                     }
                     return 0;
                 }
+                if !is_explicit_popup
+                    && parse_http_host_port(trimmed).is_some()
+                    && !is_blocked_local_ipc_url(trimmed, self.cfg.bind_port)
+                    && !self.cfg.is_blocked_by_kill_switch(trimmed)
+                {
+                    let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
+                        || is_ctrl_or_mbutton_down_cef();
+                    (self.cfg.sink)(CefCallbackEvent::OpenNewTab {
+                        url: trimmed.to_string(),
+                        background,
+                        from_ui: false,
+                    });
+                    return 1;
+                }
             }
             if target_disposition == WindowOpenDisposition::NEW_PICTURE_IN_PICTURE
                 && !self.cfg.is_ui
@@ -2128,6 +3469,7 @@ wrap_life_span_handler! {
                     let pip_cfg = ClientConfig {
                         is_ui: false,
                         is_ext_popup: false,
+                        ext_auto_resize: false,
                         is_standalone_popup: true,
                         tab_id: 0,
                         bind_port: self.cfg.bind_port,
@@ -2137,6 +3479,7 @@ wrap_life_span_handler! {
                         kill_switch: Arc::clone(&self.cfg.kill_switch),
                         download_resolver: Arc::clone(&self.cfg.download_resolver),
                         downloads: Arc::new(Mutex::new(HashMap::new())),
+                        tab_adblocked_count: Arc::new(AtomicU64::new(0)),
                         last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
                         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
                         last_drag_files: Arc::new(Mutex::new(None)),
@@ -2169,6 +3512,7 @@ wrap_life_span_handler! {
                     let oauth_popup_cfg = ClientConfig {
                         is_ui: false,
                         is_ext_popup: false,
+                        ext_auto_resize: false,
                         is_standalone_popup: true,
                         tab_id: 0,
                         bind_port: self.cfg.bind_port,
@@ -2178,6 +3522,7 @@ wrap_life_span_handler! {
                         kill_switch: Arc::clone(&self.cfg.kill_switch),
                         download_resolver: Arc::clone(&self.cfg.download_resolver),
                         downloads: Arc::new(Mutex::new(HashMap::new())),
+                        tab_adblocked_count: Arc::new(AtomicU64::new(0)),
                         last_user_gesture_ms: Arc::new(AtomicU64::new(if user_gesture != 0 {
                             monotonic_millis()
                         } else {
@@ -2350,6 +3695,23 @@ wrap_display_handler! {
                 tab_id: self.cfg.tab_id,
                 progress: progress.clamp(0.0, 1.0),
             });
+        }
+
+        fn on_auto_resize(
+            &self,
+            _browser: Option<&mut Browser>,
+            new_size: Option<&Size>,
+        ) -> ::std::os::raw::c_int {
+            if !self.cfg.is_ext_popup {
+                return 0;
+            }
+            if let Some(sz) = new_size {
+                let width = sz.width.clamp(220, 800) as u32;
+                let height = sz.height.clamp(120, 680) as u32;
+                (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized { width, height });
+                return 1;
+            }
+            0
         }
     }
 }
@@ -2669,8 +4031,10 @@ wrap_resource_request_handler! {
             }
             let rtype = req.resource_type();
             if rtype == ResourceType::MAIN_FRAME {
+                self.cfg.tab_adblocked_count.store(0, Ordering::Release);
                 // Single lock for main-frame navigation: refresh privacy flags (updating the
-                // atomic subresource cache) and evaluate the adblocker without redundant locks.
+                // atomic subresource cache + adblock_disabled_domains cache) and evaluate the
+                // adblocker without redundant locks.
                 let mut effective_url = url;
                 let parsed_host = parse_http_host_port(&effective_url).map(|(h, _)| h);
                 let is_local_or_ext = parsed_host.as_deref().map_or(true, |h| {
@@ -2680,33 +4044,39 @@ wrap_resource_request_handler! {
                             &cached_extension_host_domains(&self.cfg.roaming_root),
                         )
                 });
-                let (gpc_enabled, https_only_enabled, blocked_before_upgrade) = self
-                    .cfg
-                    .shared_shell
-                    .lock()
-                    .map(|shell| {
-                        let (gpc, https_only) = read_privacy_flags_from_shell(&shell);
-                        let blocked = if !https_only && !is_local_or_ext {
-                            if let Some(ref host) = parsed_host {
-                                matches!(
-                                    shell.core.adblocker.evaluate_request(
-                                        &effective_url,
-                                        host,
-                                        host,
-                                        NetworkResourceType::MainFrameDocument,
-                                    ),
-                                    FilterDecision::BlockedByDomainRule(_)
-                                        | FilterDecision::BlockedByPatternRule(_)
+                let (gpc_enabled, https_only_enabled, site_adblock_disabled, blocked_before_upgrade) =
+                    self.cfg
+                        .shared_shell
+                        .lock()
+                        .map(|shell| {
+                            let (gpc, https_only) = read_privacy_flags_from_shell(&shell);
+                            let site_disabled = parsed_host.as_deref().is_some_and(|h| {
+                                is_adblock_disabled_for_host(
+                                    h,
+                                    &shell.roaming.profile.adblock_disabled_domains,
                                 )
+                            });
+                            let blocked = if !https_only && !is_local_or_ext && !site_disabled {
+                                if let Some(ref host) = parsed_host {
+                                    matches!(
+                                        shell.core.adblocker.evaluate_request(
+                                            &effective_url,
+                                            host,
+                                            host,
+                                            NetworkResourceType::MainFrameDocument,
+                                        ),
+                                        FilterDecision::BlockedByDomainRule(_)
+                                            | FilterDecision::BlockedByPatternRule(_)
+                                    )
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
-                            }
-                        } else {
-                            false
-                        };
-                        (gpc, https_only, blocked)
-                    })
-                    .unwrap_or((true, false, false));
+                            };
+                            (gpc, https_only, site_disabled, blocked)
+                        })
+                        .unwrap_or((true, false, false, false));
                 if gpc_enabled {
                     req.set_header_by_name(
                         Some(&CefString::from("Sec-GPC")),
@@ -2715,6 +4085,14 @@ wrap_resource_request_handler! {
                     );
                 }
                 if blocked_before_upgrade {
+                    self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
+                    if self.cfg.tab_id != 0 {
+                        (self.cfg.sink)(CefCallbackEvent::AdBlocked {
+                            tab_id: self.cfg.tab_id,
+                            blocked_url: effective_url,
+                            domain: parsed_host.unwrap_or_default(),
+                        });
+                    }
                     return ReturnValue::CANCEL;
                 }
                 if https_only_enabled {
@@ -2728,8 +4106,18 @@ wrap_resource_request_handler! {
                             effective_url = upgraded;
                         }
                     }
-                    if !is_local_or_ext && self.cfg.is_blocked_main_frame_by_adblocker(&effective_url)
+                    if !is_local_or_ext
+                        && !site_adblock_disabled
+                        && self.cfg.is_blocked_main_frame_by_adblocker(&effective_url)
                     {
+                        self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
+                        if self.cfg.tab_id != 0 {
+                            (self.cfg.sink)(CefCallbackEvent::AdBlocked {
+                                tab_id: self.cfg.tab_id,
+                                blocked_url: effective_url,
+                                domain: parsed_host.unwrap_or_default(),
+                            });
+                        }
                         return ReturnValue::CANCEL;
                     }
                 }
@@ -2788,6 +4176,14 @@ wrap_resource_request_handler! {
                     }
                 }
             }
+            // Respect per-site adblocker opt-out (`adblock_disabled_domains`) for top-level/main frame
+            // using the lock-free/RwLock cache before invoking the native blocker.
+            if !doc_host.is_empty() {
+                let disabled_domains = cached_adblock_disabled_domains(&self.cfg.shared_shell);
+                if is_adblock_disabled_for_host(&doc_host, &disabled_domains) {
+                    return ReturnValue::CONTINUE;
+                }
+            }
             // Never block same-site or same-platform CDN/API resources (TikTok, YouTube, Twitch,
             // Google, Meta, Discord, X) so web SPAs and anti-bot telemetry stay 100% functional!
             if !doc_host.is_empty() && is_same_platform_ecosystem(&doc_host, &req_host) {
@@ -2797,14 +4193,33 @@ wrap_resource_request_handler! {
             if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
                 return ReturnValue::CONTINUE;
             }
+            // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) and emit
+            // real-time per-tab AdBlocked events so the shield badge updates live.
             let res_type = map_cef_resource_type(rtype);
-            if let Ok(shell) = self.cfg.shared_shell.lock() {
-                if !matches!(
-                    shell.core.adblocker.evaluate_request(&url, &req_host, &doc_host, res_type),
-                    FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
-                ) {
-                    return ReturnValue::CANCEL;
+            let blocked_by_native = self
+                .cfg
+                .shared_shell
+                .lock()
+                .map(|shell| {
+                    !matches!(
+                        shell
+                            .core
+                            .adblocker
+                            .evaluate_request(&url, &req_host, &doc_host, res_type),
+                        FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
+                    )
+                })
+                .unwrap_or(false);
+            if blocked_by_native {
+                self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
+                if self.cfg.tab_id != 0 {
+                    (self.cfg.sink)(CefCallbackEvent::AdBlocked {
+                        tab_id: self.cfg.tab_id,
+                        blocked_url: url,
+                        domain: req_host,
+                    });
                 }
+                return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
         }
@@ -2849,7 +4264,7 @@ wrap_request_handler! {
             }
             if let Some(req) = request {
                 let url = cef_str_userfree(req.url());
-                let is_main = frame.map(|f| f.is_main() != 0).unwrap_or(true);
+                let is_main = frame.as_ref().map(|f| f.is_main() != 0).unwrap_or(true);
                 // SECURITY: If the user dropped a local PC image onto a web tab and the page did
                 // not consume the drop, Chromium attempts default main-frame `file://` navigation.
                 // We STILL cancel `file://` unconditionally (`return 1`), and ONLY if the exact
@@ -2890,6 +4305,26 @@ wrap_request_handler! {
                 }
                 if self.cfg.is_blocked_by_kill_switch(&url) {
                     return 1; // Enforce Mullvad Kill-Switch / Emergency Lockdown on navigations & redirects
+                }
+                if is_main && !self.cfg.is_ext_popup {
+                    if let Some(unwrapped) = unwrap_tracking_redirect_url(&url) {
+                        if !is_blocked_local_ipc_url(&unwrapped, self.cfg.bind_port)
+                            && !self.cfg.is_blocked_by_kill_switch(&unwrapped)
+                        {
+                            if self.cfg.is_blocked_main_frame_by_adblocker(&unwrapped) {
+                                return 1;
+                            }
+                            if let Some(f) = frame {
+                                if f.is_valid() != 0 {
+                                    if user_gesture != 0 {
+                                        self.cfg.record_user_gesture();
+                                    }
+                                    f.load_url(Some(&CefString::from(unwrapped.as_str())));
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
                 }
                 if is_main && self.cfg.is_blocked_main_frame_by_adblocker(&url) {
                     return 1; // Enforce Singularity Shield MainFrameDocument blocking on in-page navigations
@@ -3056,6 +4491,108 @@ fn is_dangerous_download_mime(mime: &str) -> bool {
     )
 }
 
+thread_local! {
+    static ACTIVE_DOWNLOAD_CALLBACKS: RefCell<HashMap<u32, DownloadItemCallback>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Controls a live in-progress CEF download on the CEF UI thread (`"pause"`, `"resume"`, `"cancel"`).
+pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
+    let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow().get(&cef_id).cloned());
+    let Some(cb) = cb_opt else {
+        return false;
+    };
+    match action.trim().to_ascii_lowercase().as_str() {
+        "pause" => {
+            cb.pause();
+            true
+        }
+        "resume" => {
+            cb.resume();
+            true
+        }
+        "cancel" => {
+            cb.cancel();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let mut saw_disk_prefix = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Prefix(pref) => {
+                if matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    saw_disk_prefix = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_disk_prefix {
+        return None;
+    }
+    // Reject NTFS alternate data streams after drive colon (`C:\dir:stream`).
+    if trimmed.len() > 2 && trimmed[2..].contains(':') {
+        return None;
+    }
+    if std::fs::create_dir_all(p).is_err() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+fn choose_unique_path_in_dir(dir: &Path, filename: &str) -> (PathBuf, String) {
+    let clean_name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("download.bin");
+    let first = dir.join(clean_name);
+    if !first.exists() {
+        return (first, clean_name.to_string());
+    }
+    let p = Path::new(clean_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for idx in 1..=9999u32 {
+        let candidate_name = if ext.is_empty() {
+            format!("{stem} ({idx})")
+        } else {
+            format!("{stem} ({idx}).{ext}")
+        };
+        let candidate = dir.join(&candidate_name);
+        if !candidate.exists() {
+            return (candidate, candidate_name);
+        }
+    }
+    (first, clean_name.to_string())
+}
+
 wrap_download_handler! {
     struct SingularityDownloadHandler {
         cfg: ClientConfig,
@@ -3097,7 +4634,34 @@ wrap_download_handler! {
                 .map(CefString::to_string)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| cef_str_userfree(item.suggested_file_name()));
-            let (dest_path, filename) = (self.cfg.download_resolver)(&suggested, &uri);
+
+            let (custom_download_dir, ask_where_to_save) = self
+                .cfg
+                .shared_shell
+                .lock()
+                .map(|shell| {
+                    (
+                        shell.roaming.profile.download_dir.clone(),
+                        shell.roaming.profile.ask_where_to_save,
+                    )
+                })
+                .unwrap_or((None, false));
+
+            let (default_dest_path, default_filename) = (self.cfg.download_resolver)(&suggested, &uri);
+            let (dest_path, filename) = if let Some(valid_dir) = custom_download_dir
+                .as_deref()
+                .and_then(validate_custom_download_dir)
+            {
+                let base_name = default_dest_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_filename.as_str());
+                choose_unique_path_in_dir(&valid_dir, base_name)
+            } else {
+                (default_dest_path, default_filename)
+            };
+
             let dest_str = dest_path.to_string_lossy().into_owned();
             let dest_basename = dest_path
                 .file_name()
@@ -3106,6 +4670,7 @@ wrap_download_handler! {
 
             // SECURITY (N4 #6): Never silently drop potentially executable/dangerous payloads or
             // drive-by downloads lacking a verified user gesture — force an explicit OS Save dialog.
+            // Also respect the user's `ask_where_to_save` preference!
             let is_dangerous = is_dangerous_download_name(&suggested)
                 || is_dangerous_download_name(&filename)
                 || is_dangerous_download_name(dest_basename)
@@ -3114,10 +4679,25 @@ wrap_download_handler! {
                 || is_dangerous_download_mime(&mime);
             let has_user_gesture = self.cfg.has_verified_user_gesture(&uri, &orig_uri);
             let show_dialog: ::std::os::raw::c_int =
-                if is_dangerous || !has_user_gesture { 1 } else { 0 };
+                if ask_where_to_save || is_dangerous || !has_user_gesture {
+                    1
+                } else {
+                    0
+                };
 
+            let effective_url = if !uri.is_empty() { uri } else { orig_uri };
             if let Ok(mut map) = self.cfg.downloads.lock() {
-                map.insert(dl_id, (filename.clone(), dest_str.clone()));
+                map.insert(
+                    dl_id,
+                    TrackedDownload {
+                        url: effective_url,
+                        filename: filename.clone(),
+                        path: dest_str.clone(),
+                        last_emit_ms: 0,
+                        last_paused: false,
+                        emitted_once: false,
+                    },
+                );
             }
             cb.cont(Some(&CefString::from(dest_str.as_str())), show_dialog);
             (self.cfg.sink)(CefCallbackEvent::DownloadStarted {
@@ -3132,39 +4712,145 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
+            const DOWNLOAD_PROGRESS_THROTTLE_MS: u64 = 150;
             let Some(item) = download_item else {
                 return;
             };
             if item.is_valid() == 0 {
                 return;
             }
-            let complete = item.is_complete() != 0;
-            let canceled = item.is_canceled() != 0;
-            if !complete && !canceled {
-                return;
-            }
             let dl_id = item.id();
-            let tracked = self
-                .cfg
-                .downloads
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&dl_id));
-            let Some((filename, path)) = tracked else {
-                return;
+            let is_in_progress = item.is_in_progress() != 0;
+            let is_complete = item.is_complete() != 0;
+            let is_canceled = item.is_canceled() != 0;
+            let is_paused = item.is_paused() != 0;
+
+            if is_complete || is_canceled {
+                ACTIVE_DOWNLOAD_CALLBACKS.with(|map| {
+                    map.borrow_mut().remove(&dl_id);
+                });
+            } else if is_in_progress {
+                if let Some(cb) = callback {
+                    let cloned_cb = cb.clone();
+                    ACTIVE_DOWNLOAD_CALLBACKS.with(|map| {
+                        map.borrow_mut().insert(dl_id, cloned_cb);
+                    });
+                }
+            }
+
+            let received_bytes = item.received_bytes().max(0) as u64;
+            let raw_total = item.total_bytes();
+            let total_bytes = if raw_total > 0 {
+                Some(raw_total as u64)
+            } else {
+                None
             };
-            let final_path = {
-                let fp = cef_str_userfree(item.full_path());
-                if fp.is_empty() { path } else { fp }
+            let current_speed = item.current_speed().max(0) as u64;
+            let percent = item.percent_complete();
+
+            let item_url = {
+                let u = cef_str_userfree(item.url());
+                if !u.is_empty() {
+                    u
+                } else {
+                    cef_str_userfree(item.original_url())
+                }
             };
-            (self.cfg.sink)(CefCallbackEvent::DownloadCompleted {
-                download_id: dl_id,
-                filename,
-                path: final_path,
-                success: complete && !canceled,
-            });
+            let item_full_path = cef_str_userfree(item.full_path());
+            let item_suggested = cef_str_userfree(item.suggested_file_name());
+            let now_ms = monotonic_millis();
+
+            let (should_emit_update, resolved_url, resolved_filename, resolved_path, had_tracked) =
+                if let Ok(mut map) = self.cfg.downloads.lock() {
+                    if let Some(entry) = map.get_mut(&dl_id) {
+                        if !item_url.is_empty() {
+                            entry.url = item_url.clone();
+                        }
+                        if !item_full_path.is_empty() {
+                            entry.path = item_full_path.clone();
+                            if let Some(fname) = Path::new(&item_full_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                entry.filename = fname.to_string();
+                            }
+                        } else if entry.filename.is_empty() && !item_suggested.is_empty() {
+                            entry.filename = item_suggested.clone();
+                        }
+                        let state_changed = !entry.emitted_once
+                            || entry.last_paused != is_paused
+                            || is_complete
+                            || is_canceled
+                            || !is_in_progress;
+                        let throttle_due =
+                            now_ms.saturating_sub(entry.last_emit_ms) >= DOWNLOAD_PROGRESS_THROTTLE_MS;
+                        let emit_now = state_changed || throttle_due;
+                        if emit_now {
+                            entry.last_emit_ms = now_ms;
+                            entry.last_paused = is_paused;
+                            entry.emitted_once = true;
+                        }
+                        let url_out = entry.url.clone();
+                        let fname_out = entry.filename.clone();
+                        let path_out = entry.path.clone();
+                        if is_complete || is_canceled {
+                            map.remove(&dl_id);
+                        }
+                        (emit_now, url_out, fname_out, path_out, true)
+                    } else {
+                        let fname = Path::new(&item_full_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| item_suggested.clone());
+                        if is_in_progress && !is_complete && !is_canceled {
+                            map.insert(
+                                dl_id,
+                                TrackedDownload {
+                                    url: item_url.clone(),
+                                    filename: fname.clone(),
+                                    path: item_full_path.clone(),
+                                    last_emit_ms: now_ms,
+                                    last_paused: is_paused,
+                                    emitted_once: true,
+                                },
+                            );
+                        }
+                        (true, item_url, fname, item_full_path, false)
+                    }
+                } else {
+                    (false, item_url, item_suggested, item_full_path, false)
+                };
+
+            if should_emit_update {
+                (self.cfg.sink)(CefCallbackEvent::DownloadUpdated {
+                    cef_id: dl_id,
+                    url: resolved_url,
+                    filename: resolved_filename.clone(),
+                    full_path: resolved_path.clone(),
+                    received_bytes,
+                    total_bytes,
+                    current_speed,
+                    percent,
+                    is_paused,
+                    is_in_progress,
+                    is_complete,
+                    is_canceled,
+                });
+            }
+
+            if (is_complete || is_canceled) && had_tracked {
+                (self.cfg.sink)(CefCallbackEvent::DownloadCompleted {
+                    download_id: dl_id,
+                    filename: resolved_filename,
+                    path: resolved_path,
+                    success: is_complete && !is_canceled,
+                });
+            }
         }
     }
 }
@@ -3545,6 +5231,183 @@ wrap_client! {
                 return 0;
             };
             let msg_name = cef_str_userfree(msg.name());
+
+            // 1. Dedicated Chrome Extension Popup Bridge (`sg_ext_bridge`):
+            //    STRICTLY limited to `is_ext_popup && !is_ui` main frames on `chrome-extension://`.
+            if msg_name == EXT_BRIDGE_MESSAGE_NAME {
+                if !self.cfg.is_ext_popup
+                    || self.cfg.is_ui
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if !starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                    return 1;
+                }
+                let body = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if body.is_empty() || body.len() > 65_536 {
+                    return 1;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    return 1;
+                };
+                let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                match op {
+                    "tabs_create" | "tabs_update" | "windows_create" | "open_options" => {
+                        let raw_url = val
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if raw_url.is_empty()
+                            || raw_url.len() > 4096
+                            || raw_url.bytes().any(|b| b < 0x20 || b == 0x7F)
+                        {
+                            return 1;
+                        }
+                        if starts_with_ignore_ascii_case(raw_url, "chrome-extension://") {
+                            if !is_blocked_local_ipc_url(raw_url, self.cfg.bind_port) {
+                                (self.cfg.sink)(CefCallbackEvent::OpenExtensionUrl {
+                                    url: raw_url.to_string(),
+                                });
+                            }
+                        } else if parse_http_host_port(raw_url).is_some()
+                            && !is_blocked_local_ipc_url(raw_url, self.cfg.bind_port)
+                            && !self.cfg.is_blocked_by_kill_switch(raw_url)
+                        {
+                            let active = val
+                                .get("active")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            (self.cfg.sink)(CefCallbackEvent::OpenNewTab {
+                                url: raw_url.to_string(),
+                                background: !active,
+                                from_ui: false,
+                            });
+                        }
+                    }
+                    "tabs_reload" => {
+                        let bypass_cache = val
+                            .get("bypassCache")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        (self.cfg.sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
+                    }
+                    "sg_ext_resize" => {
+                        let w_opt = val
+                            .get("width")
+                            .and_then(|v| v.as_f64())
+                            .filter(|w| w.is_finite() && *w > 0.0);
+                        let h_opt = val
+                            .get("height")
+                            .and_then(|v| v.as_f64())
+                            .filter(|h| h.is_finite() && *h > 0.0);
+                        if let (Some(w), Some(h)) = (w_opt, h_opt) {
+                            let width = (w.round() as i64).clamp(220, 800) as u32;
+                            let height = (h.round() as i64).clamp(120, 680) as u32;
+                            (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
+                                width,
+                                height,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                return 1;
+            }
+
+            // 2. Passive Password/Registration Form Submit Observer (`sg_pw_form_submit`):
+            //    STRICTLY limited to normal web tabs (`!is_ui && !is_ext_popup`), never logged!
+            if msg_name == PW_FORM_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port) {
+                    return 1;
+                }
+                let Some((frame_host, frame_port)) = parse_http_host_port(&frame_url) else {
+                    return 1;
+                };
+                let body = Zeroizing::new(
+                    msg.argument_list()
+                        .filter(|a| a.size() > 0)
+                        .map(|a| cef_str_userfree(a.string(0)))
+                        .unwrap_or_default(),
+                );
+                if body.is_empty() || body.len() > 8_192 {
+                    return 1;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    return 1;
+                };
+                let password = Zeroizing::new(
+                    val.get("password")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                if password.is_empty() || password.len() > 1024 {
+                    return 1;
+                }
+                let username = val
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if username.len() > 512 {
+                    return 1;
+                }
+                let is_registration = val
+                    .get("is_registration")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // Derive authoritative origin & domain from browser-verified `frame_url`
+                let scheme = if starts_with_ignore_ascii_case(&frame_url, "https://") {
+                    "https"
+                } else {
+                    "http"
+                };
+                let default_port = if scheme == "https" { 443 } else { 80 };
+                let authoritative_origin = if frame_port == default_port {
+                    format!("{scheme}://{frame_host}")
+                } else {
+                    format!("{scheme}://{frame_host}:{frame_port}")
+                };
+                (self.cfg.sink)(CefCallbackEvent::PasswordFormSubmitted {
+                    tab_id: self.cfg.tab_id,
+                    origin: authoritative_origin,
+                    domain: frame_host,
+                    username,
+                    password,
+                    is_registration,
+                });
+                return 1;
+            }
+
             if msg_name != IPC_MESSAGE_NAME && msg_name != LEGACY_IPC_MESSAGE_NAME {
                 return 0;
             }
@@ -3880,9 +5743,8 @@ impl Drop for CefBrowserHandle {
     }
 }
 
-/// Spawns a pure Chromium (`RuntimeStyle::ALLOY`) child browser embedded inside `parent_hwnd`.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_cef_child_browser(
+fn spawn_cef_child_browser_inner(
     parent_hwnd_isize: isize,
     x: i32,
     y: i32,
@@ -3891,6 +5753,8 @@ pub fn spawn_cef_child_browser(
     url: &str,
     is_ui: bool,
     is_ext_popup: bool,
+    ext_auto_resize: bool,
+    active_tab: Option<ActiveTabMeta>,
     tab_id: u64,
     bind_port: u16,
     init_script: Option<&str>,
@@ -3933,6 +5797,7 @@ pub fn spawn_cef_child_browser(
     let cfg = ClientConfig {
         is_ui,
         is_ext_popup,
+        ext_auto_resize,
         is_standalone_popup: false,
         tab_id,
         bind_port,
@@ -3942,6 +5807,7 @@ pub fn spawn_cef_child_browser(
         kill_switch,
         download_resolver,
         downloads: Arc::new(Mutex::new(HashMap::new())),
+        tab_adblocked_count: Arc::new(AtomicU64::new(0)),
         last_user_gesture_ms: Arc::new(AtomicU64::new(0)),
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
         last_drag_files: Arc::new(Mutex::new(None)),
@@ -3952,7 +5818,28 @@ pub fn spawn_cef_child_browser(
     let mut extra = dictionary_value_create();
     if let Some(ref mut dict) = extra {
         let _ = dict.set_bool(Some(&CefString::from("is_ui")), if is_ui { 1 } else { 0 });
-        let _ = dict.set_int(Some(&CefString::from("ui_port")), bind_port as i32);
+        let _ = dict.set_bool(
+            Some(&CefString::from("sg_ext_popup")),
+            if is_ext_popup { 1 } else { 0 },
+        );
+        if is_ui && !is_ext_popup {
+            let _ = dict.set_int(Some(&CefString::from("ui_port")), bind_port as i32);
+        }
+        if let Some(ref meta) = active_tab {
+            let tab_id_str = meta.tab_id.to_string();
+            let _ = dict.set_string(
+                Some(&CefString::from("sg_active_tab_id")),
+                Some(&CefString::from(tab_id_str.as_str())),
+            );
+            let _ = dict.set_string(
+                Some(&CefString::from("sg_active_tab_url")),
+                Some(&CefString::from(meta.url.as_str())),
+            );
+            let _ = dict.set_string(
+                Some(&CefString::from("sg_active_tab_title")),
+                Some(&CefString::from(meta.title.as_str())),
+            );
+        }
         if let Some(script) = init_script {
             let _ = dict.set_string(
                 Some(&CefString::from("init_script")),
@@ -3977,6 +5864,22 @@ pub fn spawn_cef_child_browser(
     )
     .ok_or_else(|| "CEF browser_host_create_browser_sync returned None".to_string())?;
 
+    if is_ext_popup && ext_auto_resize {
+        if let Some(host) = browser.host() {
+            host.set_auto_resize_enabled(
+                1,
+                Some(&Size {
+                    width: 240,
+                    height: 120,
+                }),
+                Some(&Size {
+                    width: 800,
+                    height: 680,
+                }),
+            );
+        }
+    }
+
     let handle = CefBrowserHandle {
         browser,
         cached_hwnd: Cell::new(0),
@@ -3985,6 +5888,89 @@ pub fn spawn_cef_child_browser(
         handle.set_visible(false);
     }
     Ok(handle)
+}
+
+/// Spawns a pure Chromium (`RuntimeStyle::ALLOY`) child browser embedded inside `parent_hwnd`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cef_child_browser(
+    parent_hwnd_isize: isize,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    url: &str,
+    is_ui: bool,
+    is_ext_popup: bool,
+    tab_id: u64,
+    bind_port: u16,
+    init_script: Option<&str>,
+    resume_script: Option<&str>,
+    request_context: Option<RequestContext>,
+    sink: CefEventSink,
+    shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: CefDownloadResolver,
+) -> Result<CefBrowserHandle, String> {
+    spawn_cef_child_browser_inner(
+        parent_hwnd_isize,
+        x,
+        y,
+        width,
+        height,
+        url,
+        is_ui,
+        is_ext_popup,
+        false,
+        None,
+        tab_id,
+        bind_port,
+        init_script,
+        resume_script,
+        request_context,
+        sink,
+        shared_shell,
+        download_resolver,
+    )
+}
+
+/// Spawns a Chrome Extension popup (or options page) browser with active-tab metadata injected into
+/// `extra_info` (`sg_ext_popup`, `sg_active_tab_id`, `sg_active_tab_url`, `sg_active_tab_title`)
+/// and optional Chromium auto-resize (`240x120`..`800x680`) for non-options popups.
+#[allow(clippy::too_many_arguments)]
+pub fn create_cef_extension_popup_browser(
+    parent_hwnd_isize: isize,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    url: &str,
+    bind_port: u16,
+    active_tab: Option<ActiveTabMeta>,
+    enable_auto_resize: bool,
+    request_context: Option<RequestContext>,
+    sink: CefEventSink,
+    shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: CefDownloadResolver,
+) -> Result<CefBrowserHandle, String> {
+    spawn_cef_child_browser_inner(
+        parent_hwnd_isize,
+        x,
+        y,
+        width,
+        height,
+        url,
+        false,
+        true,
+        enable_auto_resize,
+        active_tab,
+        0,
+        bind_port,
+        None,
+        None,
+        request_context,
+        sink,
+        shared_shell,
+        download_resolver,
+    )
 }
 
 struct CookieHygieneFinalize {
@@ -4237,12 +6223,23 @@ pub(crate) fn resolve_cef_cookie_same_site(
     }
 }
 
+fn is_persistent_google_accounts_host_only_cookie(raw_dom_lower: &str, lower_name: &str) -> bool {
+    raw_dom_lower == "accounts.google.com"
+        && matches!(
+            lower_name,
+            "lsid" | "__host-1plsid" | "__host-3plsid" | "account_chooser"
+        )
+}
+
 /// Decides whether a persisted `tokens.enc` cookie record should be hydrated into Chromium's
 /// native SQLite cookie store.
 /// - Never hydrates expired cookies or transient/rotating Google login cookies (`__Host-GAPS`,
-///   `LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `OTZ`, `ACCOUNT_CHOOSER`, `SMSV`, etc.).
+///   `GAPS`, `OTZ`, `SMSV`, `NID`, `AEC`, `SOCS`, `__Secure-1PSIDTS`, `__Secure-3PSIDCC`, etc.).
+/// - Properly allows restoring persistent host-only `accounts.google.com` cookies (`lsid`,
+///   `__host-1plsid`, `__host-3plsid`, `account_chooser` — NEVER `.accounts.google.com`) with
+///   `path == "/"` strictly when absent from Chromium's cookie store.
 /// - Never overwrites or resurrects cookies into a Chromium SQLite store that already contains
-///   live cookies for that domain or auth provider (hydration is strictly for empty/migrated
+///   live cookies for that domain or auth provider (hydration is strictly for missing/migrated
 ///   stores so rotated or logged-out cookies can never cause `CookieMismatch`).
 /// - Preserves exact `(raw_domain, name, path, host_only)` uniqueness.
 pub(crate) fn should_hydrate_cookie_record(
@@ -4270,12 +6267,30 @@ pub(crate) fn should_hydrate_cookie_record(
     if clean_dom.is_empty() {
         return false;
     }
-    let is_host_only = is_host_prefix || rec.host_only || !raw_dom_lower.starts_with('.');
-    let effective_path = if is_host_prefix || rec.path.is_empty() {
+    let is_accounts_host_only =
+        is_persistent_google_accounts_host_only_cookie(&raw_dom_lower, &lower_name);
+    let is_host_only =
+        is_host_prefix || is_accounts_host_only || rec.host_only || !raw_dom_lower.starts_with('.');
+    let effective_path = if is_host_prefix || is_accounts_host_only || rec.path.is_empty() {
         "/".to_string()
     } else {
         rec.path.clone()
     };
+
+    if is_accounts_host_only {
+        // Reject mis-scoped paths or any leading-dot `.accounts.google.com` variant.
+        if (!rec.path.is_empty() && rec.path.trim() != "/") || raw_dom_lower != "accounts.google.com"
+        {
+            return false;
+        }
+        if existing_exact.contains(&(raw_dom_lower, lower_name, effective_path, true)) {
+            return false;
+        }
+        if existing_domains.contains("accounts.google.com") {
+            return false;
+        }
+        return true;
+    }
 
     if existing_exact.contains(&(raw_dom_lower, lower_name, effective_path, is_host_only)) {
         return false;
@@ -4335,8 +6350,11 @@ impl Drop for HydrateFinalize {
             }
             let lower_name = rec.token_name.to_ascii_lowercase();
             let is_host_prefix = lower_name.starts_with("__host-");
-            let clean_dom = rec.domain.trim_start_matches('.').to_ascii_lowercase();
-            let effective_path = if is_host_prefix || rec.path.is_empty() {
+            let raw_dom_lower = rec.domain.trim().to_ascii_lowercase();
+            let clean_dom = raw_dom_lower.trim_start_matches('.').to_string();
+            let is_accounts_host_only =
+                is_persistent_google_accounts_host_only_cookie(&raw_dom_lower, &lower_name);
+            let effective_path = if is_host_prefix || is_accounts_host_only || rec.path.is_empty() {
                 "/"
             } else {
                 rec.path.as_str()
@@ -4350,10 +6368,14 @@ impl Drop for HydrateFinalize {
                     "/"
                 }
             );
-            let is_host_only = is_host_prefix || rec.host_only || !rec.domain.starts_with('.');
+            let is_host_only = is_host_prefix
+                || is_accounts_host_only
+                || rec.host_only
+                || !raw_dom_lower.starts_with('.');
             let is_3p_cookie =
                 lower_name.starts_with("__secure-3p") || lower_name.starts_with("__host-3p");
             let secure_flag = if is_host_prefix
+                || is_accounts_host_only
                 || rec.secure
                 || lower_name.starts_with("__secure-")
                 || is_3p_cookie
@@ -4368,7 +6390,8 @@ impl Drop for HydrateFinalize {
                 name: CefString::from(rec.token_name.as_str()),
                 value: CefString::from(rec.secret_value.as_str()),
                 domain: if is_host_only {
-                    // Empty domain creates a host-only cookie (required by RFC 6265bis for `__Host-*`).
+                    // Empty domain creates a host-only cookie (required by RFC 6265bis for `__Host-*`
+                    // and Google `accounts.google.com` persistent auth cookies — NEVER `.accounts.google.com`).
                     CefString::default()
                 } else {
                     CefString::from(rec.domain.as_str())
@@ -4577,27 +6600,50 @@ pub(crate) fn detect_corrupted_google_cookies(
         }
     }
 
-    // Pass 2: Detect residual duplicates among the 8 critical auth cookies (plus `__Host-GAPS` /
-    // `GAPS`) that would still send >= 2 matching cookies to `https://accounts.google.com/`.
-    let mut surviving_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    // Pass 2: Detect genuine cross-scope collisions among the 8 critical auth cookies (plus
+    // `__Host-GAPS` / `GAPS`) where >= 2 surviving cookies with DIFFERENT `(domain, path)` scopes
+    // would both be sent to `https://accounts.google.com/` (triggering `/CookieMismatch`).
+    //
+    // IMPORTANT (Chromium 150 CHIPS): `_cef_cookie_t` does not expose `partition_key`, yet
+    // `visit_all_cookies()` enumerates both unpartitioned cookies and legitimate CHIPS
+    // `Partitioned` cookies created by `accounts.google.com/gsi/*` ("Sign in with Google" on
+    // third-party sites like Reddit). In Chromium's SQLite cookie store, the UNIQUE key includes
+    // `top_frame_site_key`, so multiple rows with the EXACT same `(domain, name, path)` are
+    // distinct partitions isolated by Chromium and NEVER sent together on first-party requests.
+    // Flagging identical `(domain, name, path)` rows would wipe healthy `accounts.google.com`
+    // session cookies (`LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `__Host-GAPS`) on every startup,
+    // breaking "Sign in with Google" popups while `.google.com` / `.youtube.com` remain logged in.
+    let mut surviving_by_name: HashMap<String, Vec<(usize, String, String)>> = HashMap::new();
     for (idx, c) in cookies.iter().enumerate() {
         if corrupted_flags[idx] {
             continue;
         }
         let raw_dom = c.domain.trim().to_ascii_lowercase();
         let lower_name = c.name.trim().to_ascii_lowercase();
+        let eff_path = if c.path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            c.path.trim().to_string()
+        };
         if matches_accounts_google_com_host(&raw_dom)
             && (is_google_cookiemismatch_critical_name(&lower_name)
                 || lower_name == "__host-gaps"
                 || lower_name == "gaps")
         {
-            surviving_by_name.entry(lower_name).or_default().push(idx);
+            surviving_by_name
+                .entry(lower_name)
+                .or_default()
+                .push((idx, raw_dom, eff_path));
         }
     }
-    for indices in surviving_by_name.values() {
-        if indices.len() >= 2 {
-            for &idx in indices {
-                corrupted_flags[idx] = true;
+    for entries in surviving_by_name.values() {
+        let mut distinct_scopes: HashSet<(&str, &str)> = HashSet::new();
+        for (_, dom, path) in entries {
+            distinct_scopes.insert((dom.as_str(), path.as_str()));
+        }
+        if distinct_scopes.len() >= 2 {
+            for (idx, _, _) in entries {
+                corrupted_flags[*idx] = true;
             }
         }
     }
@@ -4700,13 +6746,17 @@ struct GoogleCookieRepairFinalize {
 
 impl Drop for GoogleCookieRepairFinalize {
     fn drop(&mut self) {
-        let all = self
+        // `collected` contains ONLY cookies that survived Pass 1 (individually corrupted cookies
+        // were already deleted surgically in-place via `*delete_cookie = 1` without invoking
+        // `delete_cookies("https://accounts.google.com/", name)`, which would also wipe healthy
+        // host-only `accounts.google.com` cookies such as `LSID` / `__Host-1PLSID` / `ACCOUNT_CHOOSER`).
+        let surviving = self
             .collected
             .lock()
             .ok()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
-        let corrupted = detect_corrupted_google_cookies(&all);
+        let corrupted = detect_corrupted_google_cookies(&surviving);
         if !corrupted.is_empty() {
             if let Ok(mut slot) = self.corrupted_found.lock() {
                 *slot = corrupted.clone();
@@ -4765,6 +6815,12 @@ wrap_cookie_visitor! {
                     if let Some(del) = delete_cookie {
                         *del = 1;
                         self.fin.visitor_deleted.fetch_add(1, Ordering::AcqRel);
+                        // Do NOT push already-deleted Pass-1 cookies into `collected`: otherwise
+                        // `GoogleCookieRepairFinalize::drop` would strip the leading '.' (e.g.
+                        // `.accounts.google.com` -> `accounts.google.com`) and call
+                        // `delete_cookies("https://accounts.google.com/", name)`, wiping healthy
+                        // host-only `accounts.google.com` session cookies used by Sign-in with Google.
+                        return 1;
                     }
                 }
                 if let Ok(mut list) = self.fin.collected.lock() {
@@ -6004,12 +8060,20 @@ mod tests {
         );
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321", port));
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/?popover=1", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/index.html?popover=1", port));
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/index.html", port));
+        assert_eq!(
+            classify_ui_browser_navigation("http://127.0.0.1:54321/?popover=1", port),
+            UiBrowserNavigationAction::AllowInUi
+        );
         // Non-root routes on the local UI server (especially `/api/web_proxy`) MUST be rejected
         // so untrusted proxied HTML can NEVER receive `window.ipc` or run inside `ui_browser`.
         for disallowed_ui_route in [
             "http://127.0.0.1:54321/api/web_proxy?url=https://evil.example/",
+            "http://127.0.0.1:54321/api/web_proxy?popover=1",
             "http://127.0.0.1:54321/api/state",
+            "http://127.0.0.1:54321/api/state?popover=1",
             "http://127.0.0.1:54321//index.html",
             "http://127.0.0.1:543210/",
             "http://127.0.0.1:54321.evil.test/",
@@ -6333,14 +8397,16 @@ mod tests {
         let empty_domains = HashSet::new();
         let empty_providers = HashSet::new();
 
-        // 2. Transient/rotating Google login cookies must NEVER be hydrated even into an empty store
+        // 2. Transient/rotating Google login cookies & leading-dot `.accounts.google.com` cookies
+        //    must NEVER be hydrated even into an empty store
         for (dom, name) in [
             ("accounts.google.com", "__Host-GAPS"),
             ("accounts.google.com", "GAPS"),
-            ("accounts.google.com", "LSID"),
-            ("accounts.google.com", "__Host-1PLSID"),
-            ("accounts.google.com", "__Host-3PLSID"),
-            ("accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".accounts.google.com", "LSID"),
+            (".accounts.google.com", "__Host-1PLSID"),
+            (".accounts.google.com", "__Host-3PLSID"),
+            (".accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".google.com", "LSID"),
             (".google.com", "OTZ"),
             (".google.com", "SMSV"),
             (".google.com", "NID"),
@@ -6358,7 +8424,68 @@ mod tests {
                     &empty_domains,
                     &empty_providers
                 ),
-                "Transient Google cookie ({dom}, {name}) must never be hydrated"
+                "Transient or mis-scoped Google cookie ({dom}, {name}) must never be hydrated"
+            );
+        }
+
+        // 2b. Persistent host-only `accounts.google.com` cookies (`LSID`, `__Host-1PLSID`,
+        //     `__Host-3PLSID`, `ACCOUNT_CHOOSER`) hydrate strictly when absent from Chromium's
+        //     cookie store (even if `.google.com` already exists), and NEVER overwrite live ones.
+        let mut only_root_google_domains = HashSet::new();
+        only_root_google_domains.insert("google.com".to_string());
+        let mut only_google_provider = HashSet::new();
+        only_google_provider.insert("Google");
+        for name in ["LSID", "__Host-1PLSID", "__Host-3PLSID", "ACCOUNT_CHOOSER"] {
+            let rec = mk_rec("accounts.google.com", "/", name, true, future);
+            assert!(
+                should_hydrate_cookie_record(
+                    &rec,
+                    now,
+                    &empty_exact,
+                    &only_root_google_domains,
+                    &only_google_provider
+                ),
+                "Persistent host-only accounts.google.com cookie ({name}) should hydrate when absent"
+            );
+            let mut present_exact = HashSet::new();
+            present_exact.insert((
+                "accounts.google.com".to_string(),
+                name.to_ascii_lowercase(),
+                "/".to_string(),
+                true,
+            ));
+            assert!(
+                !should_hydrate_cookie_record(
+                    &rec,
+                    now,
+                    &present_exact,
+                    &empty_domains,
+                    &empty_providers
+                ),
+                "Existing accounts.google.com cookie ({name}) must not be overwritten"
+            );
+            let mut present_accounts_domain = HashSet::new();
+            present_accounts_domain.insert("accounts.google.com".to_string());
+            assert!(
+                !should_hydrate_cookie_record(
+                    &rec,
+                    now,
+                    &empty_exact,
+                    &present_accounts_domain,
+                    &empty_providers
+                ),
+                "Live accounts.google.com store must not be overwritten by ({name})"
+            );
+            let wrong_path = mk_rec("accounts.google.com", "/ServiceLogin", name, true, future);
+            assert!(
+                !should_hydrate_cookie_record(
+                    &wrong_path,
+                    now,
+                    &empty_exact,
+                    &empty_domains,
+                    &empty_providers
+                ),
+                "Non-root path on accounts.google.com ({name}) must be rejected"
             );
         }
 
@@ -6506,21 +8633,26 @@ mod tests {
         assert!(found_lsid.contains(&mk(".google.com", "__Host-GAPS", "/")));
         assert!(found_lsid.contains(&mk("accounts.youtube.com", "GAPS", "/")));
 
-        // 5. Residual duplicate (e.g. partitioned + unpartitioned identical `.google.com` `SID`
-        //    or `accounts.google.com` `LSID`) must flag all colliding entries while leaving
-        //    healthy `.youtube.com` `SID` untouched.
-        let residual_dup = vec![
+        // 5. Chromium 150 CHIPS `Partitioned` cookies share the exact same `(domain, name, path)`
+        //    with the unpartitioned cookie because `_cef_cookie_t` does not expose `partition_key`.
+        //    They MUST NOT be flagged as corrupted (otherwise Sign-in with Google on 3rd-party sites
+        //    like Reddit loses `accounts.google.com` `LSID`/`__Host-1PLSID`/`__Host-GAPS` at startup).
+        let chips_partitioned = vec![
             mk(".google.com", "SID", "/"),
             mk(".google.com", "SID", "/"),
             mk(".youtube.com", "SID", "/"),
             mk("accounts.google.com", "LSID", "/"),
             mk("accounts.google.com", "LSID", "/"),
+            mk("accounts.google.com", "__Host-1PLSID", "/"),
+            mk("accounts.google.com", "__Host-1PLSID", "/"),
+            mk("accounts.google.com", "__Host-GAPS", "/"),
+            mk("accounts.google.com", "__Host-GAPS", "/"),
             mk(".google.com", "HSID", "/"),
         ];
-        let found_dup = detect_corrupted_google_cookies(&residual_dup);
-        assert_eq!(found_dup.len(), 4);
-        assert!(!found_dup.contains(&mk(".youtube.com", "SID", "/")));
-        assert!(!found_dup.contains(&mk(".google.com", "HSID", "/")));
+        assert!(
+            detect_corrupted_google_cookies(&chips_partitioned).is_empty(),
+            "CHIPS partitioned + unpartitioned pairs with identical (domain, name, path) must NEVER be wiped"
+        );
 
         // 6. CookieMismatch URL detector & recovery target selector.
         assert!(is_google_cookie_mismatch_url(
@@ -6633,5 +8765,118 @@ mod tests {
                 "Expected non-OAuth / unsafe popup URL to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_unwrap_tracking_redirect_url_and_param_stripping() {
+        // 1. Standard redirectors unwrap directly to their clean HTTP(S) destinations
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fdocs%3Fid%3D42%26utm_source%3Dgoogle&sa=U"
+            ).as_deref(),
+            Some("https://example.com/docs?id=42")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://www.youtube.com/redirect?event=video_description&q=https%3A%2F%2Frust-lang.org%2F%3Ffbclid%3Dabc123"
+            ).as_deref(),
+            Some("https://rust-lang.org/")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.ycombinator.com%2Fitem%3Fid%3D1%26gclid%3Dxyz"
+            ).as_deref(),
+            Some("https://news.ycombinator.com/item?id=1")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2Fpost%3Ffbclid%3D12345%26ref%3Dok"
+            ).as_deref(),
+            Some("https://example.org/post?ref=ok")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://l.instagram.com/?u=https%3A%2F%2Fexample.org%2Fbio%3Figshid%3D999"
+            ).as_deref(),
+            Some("https://example.org/bio")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://out.reddit.com/?url=https%3A%2F%2Fgithub.com%2FMyMasha%2FSingularity%3Futm_medium%3Dsocial"
+            ).as_deref(),
+            Some("https://github.com/MyMasha/Singularity")
+        );
+        let bing_target = "https://example.com/article?page=2&msclkid=999&mc_cid=abc&mc_eid=def#top";
+        let bing_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bing_target);
+        let bing_url = format!("https://www.bing.com/ck/a?p=1&u=a1{bing_b64}&ntb=1");
+        assert_eq!(
+            unwrap_tracking_redirect_url(&bing_url).as_deref(),
+            Some("https://example.com/article?page=2#top")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://search.brave.com/gen/out?target=https%3A%2F%2Fdocs.rs%2Fcef%3Futm_campaign%3Dlaunch"
+            ).as_deref(),
+            Some("https://docs.rs/cef")
+        );
+
+        // 2. Direct URL tracking parameter stripping preserves legitimate params & fragments
+        assert_eq!(
+            unwrap_tracking_redirect_url(
+                "https://example.com/search?q=rust&utm_source=x&utm_term=y&fbclid=zzz&gclid=1&msclkid=2&mc_cid=3&mc_eid=4&igshid=5#sec"
+            ).as_deref(),
+            Some("https://example.com/search?q=rust#sec")
+        );
+        assert_eq!(
+            unwrap_tracking_redirect_url("https://example.com/clean?q=rust#sec"),
+            None
+        );
+
+        // 3. Strict security rejection: NEVER unwrap to javascript:, data:, file:, 127.0.0.1, or localhost
+        for unsafe_url in [
+            "https://www.google.com/url?q=javascript%3Aalert(1)",
+            "https://www.youtube.com/redirect?q=data%3Atext%2Fhtml%2C%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+            "https://duckduckgo.com/l/?uddg=file%3A%2F%2F%2FC%3A%2FWindows%2Fwin.ini",
+            "https://l.facebook.com/l.php?u=http%3A%2F%2F127.0.0.1%3A54321%2Fapi%2Fstate",
+            "https://out.reddit.com/?url=http%3A%2F%2Flocalhost%3A54321%2Fapi%2Fstate",
+            "https://search.brave.com/r?url=http%3A%2F%2F%5B%3A%3A1%5D%3A8080%2F",
+            "http://127.0.0.1:54321/?utm_source=evil",
+        ] {
+            assert!(
+                unwrap_tracking_redirect_url(unsafe_url).is_none(),
+                "Unsafe redirect/local URL must be strictly rejected: {unsafe_url}"
+            );
+        }
+        let bing_local = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode("http://127.0.0.1:54321/api/state");
+        assert!(
+            unwrap_tracking_redirect_url(&format!("https://www.bing.com/ck/a?u=a1{bing_local}"))
+                .is_none()
+        );
+
+        // 4. S3 hardening: reject ip6-localhost, ip6-loopback, single-label intranet hosts, RFC1918,
+        //    link-local metadata, CGNAT, and IPv6 ULA/link-local targets
+        for private_url in [
+            "https://www.google.com/url?q=http%3A%2F%2Fip6-localhost%3A8080%2F",
+            "https://www.google.com/url?q=http%3A%2F%2Fip6-loopback%2F",
+            "https://www.google.com/url?q=http%3A%2F%2Frouter%2Fadmin",
+            "https://www.google.com/url?q=http%3A%2F%2F192.168.1.1%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F10.0.0.1%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F172.16.0.1%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data",
+            "https://www.google.com/url?q=http%3A%2F%2F%5Bfc00%3A%3A1%5D%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F%5Bfe80%3A%3A1%5D%2F",
+        ] {
+            assert!(
+                unwrap_tracking_redirect_url(private_url).is_none(),
+                "Private/intranet redirect target must be rejected: {private_url}"
+            );
+        }
+
+        // 5. S2 hardening: password submit observer must require ev.isTrusted === true
+        assert!(
+            PASSIVE_PASSWORD_FORM_OBSERVER_JS.contains("ev.isTrusted !== true"),
+            "PASSIVE_PASSWORD_FORM_OBSERVER_JS must require trusted user submit events"
+        );
     }
 }

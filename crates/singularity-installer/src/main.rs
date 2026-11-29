@@ -2345,8 +2345,8 @@ mod win32_ops {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    use windows::core::{Interface, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -2370,7 +2370,9 @@ mod win32_ops {
         FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
         KF_FLAG_DEFAULT,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    };
 
     pub fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -2460,10 +2462,42 @@ mod win32_ops {
         true
     }
 
-    /// Terminates running `singularity.exe` and any Chromium/CEF subprocesses executing from
-    /// `target_dir`, polling with timeout until all matching processes exit and file locks on
-    /// `singularity.exe` / `libcef.dll` are released before overwriting.
-    /// Returns `Ok(true)` if at least one live matching process was terminated.
+    /// Posts `WM_CLOSE` to every top-level window owned by any PID in `pids`, allowing
+    /// `singularity.exe` to flush Chromium's SQLite `Network/Cookies` store and commit
+    /// `tokens.enc` / `profile.json` cleanly before installation overwrites binaries.
+    fn post_wm_close_to_pids(pids: &[u32]) -> usize {
+        struct CloseCtx<'a> {
+            pids: &'a [u32],
+            signaled: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut CloseCtx<'_>);
+            let mut win_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid != 0 && ctx.pids.contains(&win_pid) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                ctx.signaled = ctx.signaled.saturating_add(1);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = CloseCtx { pids, signaled: 0 };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_proc),
+                LPARAM((&mut ctx as *mut CloseCtx<'_>) as isize),
+            );
+        }
+        ctx.signaled
+    }
+
+    /// Gracefully requests running `singularity.exe` windows to close via `WM_CLOSE` and waits
+    /// up to 4 seconds for clean shutdown (flushing SQLite `Network/Cookies` + `tokens.enc`)
+    /// before falling back to `TerminateProcess` for any remaining hung/headless subprocesses.
+    /// Polls with timeout until all matching processes exit and file locks on `singularity.exe` /
+    /// `libcef.dll` are released before overwriting.
+    /// Returns `Ok(true)` if at least one live matching process was closed or terminated.
     pub fn terminate_running_singularity(
         target_dir: &Path,
         target_exe: &Path,
@@ -2479,6 +2513,38 @@ mod win32_ops {
         };
 
         let mut terminated_any = false;
+
+        // Phase 1: Graceful shutdown via WM_CLOSE + up to 4s wait (100ms polling / WaitForSingleObject)
+        let initial_pids = find_matching_install_pids(&expected_dir_prefix, &expected_exe);
+        if !initial_pids.is_empty() {
+            terminated_any = true;
+            let _ = post_wm_close_to_pids(&initial_pids);
+            let graceful_deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let remaining = find_matching_install_pids(&expected_dir_prefix, &expected_exe);
+                if remaining.is_empty() && locked_binaries_released(target_dir, target_exe) {
+                    return Ok(true);
+                }
+                if Instant::now() >= graceful_deadline {
+                    break;
+                }
+                let mut waited = false;
+                if let Some(&pid) = remaining.first() {
+                    unsafe {
+                        if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                            let _ = WaitForSingleObject(proc_h, 100);
+                            let _ = CloseHandle(proc_h);
+                            waited = true;
+                        }
+                    }
+                }
+                if !waited {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        // Phase 2: Forced fallback via TerminateProcess for any remaining processes/subprocesses
         let deadline = Instant::now() + Duration::from_secs(10);
 
         loop {

@@ -1685,7 +1685,7 @@ fn default_true() -> bool {
 }
 
 impl SearchEngineEntry {
-    /// Expands `{searchTerms}` or `%s` placeholders using RFC 3986 percent-encoding.
+    /// Expands `{searchTerms}`, `{query}`, or `%s` placeholders using RFC 3986 percent-encoding.
     pub fn build_search_url(&self, query: &str) -> String {
         let encoded = percent_encode_query(query);
         substitute_search_template(&self.search_url_template, &encoded)
@@ -1701,7 +1701,10 @@ impl SearchEngineEntry {
         self.post_params
             .iter()
             .map(|(k, v)| {
-                let val = v.replace("{searchTerms}", query).replace("%s", query);
+                let val = v
+                    .replace("{searchTerms}", query)
+                    .replace("{query}", query)
+                    .replace("%s", query);
                 (k.clone(), val)
             })
             .collect()
@@ -1711,6 +1714,8 @@ impl SearchEngineEntry {
 fn substitute_search_template(template: &str, encoded_query: &str) -> String {
     if template.contains("{searchTerms}") {
         template.replace("{searchTerms}", encoded_query)
+    } else if template.contains("{query}") {
+        template.replace("{query}", encoded_query)
     } else if template.contains("%s") {
         template.replace("%s", encoded_query)
     } else {
@@ -1929,6 +1934,48 @@ impl SearchEngineRegistry {
                 enabled: true,
                 is_builtin: true,
                 host: Some("ecosia.org".into()),
+            },
+            SearchEngineEntry {
+                id: "bing".into(),
+                name: "Bing".into(),
+                keyword: "bing".into(),
+                search_url_template: "https://www.bing.com/search?q={searchTerms}".into(),
+                suggest_url_template: Some("https://api.bing.com/osjson.aspx?query={searchTerms}".into()),
+                method: SearchHttpMethod::Get,
+                post_params: Vec::new(),
+                favicon_url: Some("https://www.bing.com/favicon.ico".into()),
+                show_in_one_off_bar: true,
+                enabled: true,
+                is_builtin: true,
+                host: Some("bing.com".into()),
+            },
+            SearchEngineEntry {
+                id: "yahoo".into(),
+                name: "Yahoo".into(),
+                keyword: "yahoo".into(),
+                search_url_template: "https://search.yahoo.com/search?p={searchTerms}".into(),
+                suggest_url_template: Some("https://search.yahoo.com/sugg/ff?output=fxjson&command={searchTerms}".into()),
+                method: SearchHttpMethod::Get,
+                post_params: Vec::new(),
+                favicon_url: Some("https://search.yahoo.com/favicon.ico".into()),
+                show_in_one_off_bar: false,
+                enabled: true,
+                is_builtin: true,
+                host: Some("search.yahoo.com".into()),
+            },
+            SearchEngineEntry {
+                id: "perplexity".into(),
+                name: "Perplexity".into(),
+                keyword: "perplexity".into(),
+                search_url_template: "https://www.perplexity.ai/search?q={searchTerms}".into(),
+                suggest_url_template: None,
+                method: SearchHttpMethod::Get,
+                post_params: Vec::new(),
+                favicon_url: Some("https://www.perplexity.ai/favicon.ico".into()),
+                show_in_one_off_bar: true,
+                enabled: true,
+                is_builtin: true,
+                host: Some("perplexity.ai".into()),
             },
         ];
 
@@ -6267,5 +6314,29 @@ mod tests {
         assert!(!empty_resp.items.is_empty());
         assert_eq!(empty_resp.items[0].url.as_deref(), Some("https://huggingface.co/"));
         assert!(empty_resp.items[0].is_bookmark);
+    }
+
+    #[test]
+    fn test_builtin_search_engines_include_bing_yahoo_perplexity_kagi_ecosia() {
+        let reg = SearchEngineRegistry::with_builtins();
+        assert_eq!(reg.default_engine_id, "duckduckgo");
+
+        let expected = [
+            ("bing", "https://www.bing.com/search?q=rust%20lang"),
+            ("yahoo", "https://search.yahoo.com/search?p=rust%20lang"),
+            ("perplexity", "https://www.perplexity.ai/search?q=rust%20lang"),
+            ("kagi", "https://kagi.com/search?q=rust%20lang"),
+            ("ecosia", "https://www.ecosia.org/search?q=rust%20lang"),
+        ];
+        for (id, expected_url) in expected {
+            let entry = reg
+                .engines
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("Missing builtin engine '{}'", id));
+            assert!(entry.is_builtin);
+            assert!(entry.enabled);
+            assert_eq!(entry.build_search_url("rust lang"), expected_url);
+        }
     }
 }

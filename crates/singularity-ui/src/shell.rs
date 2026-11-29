@@ -158,6 +158,54 @@ impl SingularityBrowserShell {
         let policy = PolicyEngine::load_default_linux_policies();
         let _ = core.settings.apply_policy_engine(&policy);
 
+        // Reconcile download preferences between `roaming.profile` and `core.settings`
+        // (`downloads.storage.default_dir_path`, `downloads.storage.ask_where_to_save`),
+        // then configure `core.download_manager` and restore persisted `downloads_history.json`.
+        if let Some(entry) = core.settings.get("downloads.storage.default_dir_path") {
+            if entry.is_modified() {
+                if let Some(dir) = entry.current_value.as_str() {
+                    let trimmed = dir.trim();
+                    roaming.profile.download_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+            } else if let Some(ref dir) = roaming.profile.download_dir {
+                let trimmed = dir.trim();
+                if !trimmed.is_empty() {
+                    let _ = core.settings.set(
+                        "downloads.storage.default_dir_path",
+                        SettingValue::Text(trimmed.to_string()),
+                    );
+                }
+            }
+        }
+        if let Some(entry) = core.settings.get("downloads.storage.ask_where_to_save") {
+            if entry.is_modified() {
+                if let Some(ask) = entry.current_value.as_bool() {
+                    roaming.profile.ask_where_to_save = ask;
+                }
+            } else if roaming.profile.ask_where_to_save {
+                let _ = core.settings.set(
+                    "downloads.storage.ask_where_to_save",
+                    SettingValue::Bool(true),
+                );
+            }
+        }
+        normalize_auto_open_extensions(&mut roaming.profile.auto_open_safe_extensions);
+
+        if let Some(ref dir) = roaming.profile.download_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                apply_download_dir_to_manager(&mut core.download_manager, trimmed);
+            }
+        }
+        let persisted_downloads = roaming.load_downloads_history();
+        if !persisted_downloads.is_empty() {
+            core.download_manager.import_records(persisted_downloads);
+        }
+
         // Configure Mullvad Kill-Switch for real end users with explicit precedence:
         // 1. Explicit `mullvad.killswitch.*` override in `settings.toml` (canonical key wins over legacy alias),
         //    so both explicit activation (`true`) and explicit deactivation (`false`) are respected.
@@ -459,10 +507,80 @@ impl SingularityBrowserShell {
         }
     }
 
+    /// Pushes download preferences from `roaming.profile` (`download_dir`, `ask_where_to_save`,
+    /// `auto_open_safe_extensions`) into `core.settings` (`downloads.storage.default_dir_path`,
+    /// `downloads.storage.ask_where_to_save`) and updates `core.download_manager`.
+    pub fn apply_profile_to_settings(&mut self) {
+        if let Some(ref dir) = self.roaming.profile.download_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let _ = self.core.settings.set(
+                    "downloads.storage.default_dir_path",
+                    SettingValue::Text(trimmed.to_string()),
+                );
+                if self.core.download_manager.active_count() == 0 {
+                    apply_download_dir_to_manager(&mut self.core.download_manager, trimmed);
+                }
+            }
+        }
+        let _ = self.core.settings.set(
+            "downloads.storage.ask_where_to_save",
+            SettingValue::Bool(self.roaming.profile.ask_where_to_save),
+        );
+        normalize_auto_open_extensions(&mut self.roaming.profile.auto_open_safe_extensions);
+    }
+
+    /// Pulls download preferences from `core.settings` (`downloads.storage.default_dir_path`,
+    /// `downloads.storage.ask_where_to_save`) into `roaming.profile`, keeps
+    /// `auto_open_safe_extensions` normalized, updates `core.download_manager`, and schedules
+    /// profile persistence if any field changed.
+    pub fn sync_settings_to_profile(&mut self) {
+        let mut changed = false;
+        if let Some(entry) = self.core.settings.get("downloads.storage.default_dir_path") {
+            if entry.is_modified() {
+                if let Some(dir) = entry.current_value.as_str() {
+                    let trimmed = dir.trim();
+                    let next = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    if self.roaming.profile.download_dir != next {
+                        self.roaming.profile.download_dir = next.clone();
+                        changed = true;
+                        if let Some(ref d) = next {
+                            if self.core.download_manager.active_count() == 0 {
+                                apply_download_dir_to_manager(&mut self.core.download_manager, d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ask) = self
+            .core
+            .settings
+            .get("downloads.storage.ask_where_to_save")
+            .and_then(|e| e.current_value.as_bool())
+        {
+            if self.roaming.profile.ask_where_to_save != ask {
+                self.roaming.profile.ask_where_to_save = ask;
+                changed = true;
+            }
+        }
+        if normalize_auto_open_extensions(&mut self.roaming.profile.auto_open_safe_extensions) {
+            changed = true;
+        }
+        if changed {
+            self.roaming.schedule_save_profile();
+        }
+    }
+
     /// Synchronizes live subsystem settings (media EQ boost, tab freezer timeout, vault KDF, auto-lock,
-    /// and Mullvad kill-switch profile persistence) from the 2,165 Settings Registry so UI changes
-    /// take immediate runtime effect and survive restarts coherently.
+    /// downloads preferences, and Mullvad kill-switch profile persistence) from the 2,165 Settings
+    /// Registry so UI changes take immediate runtime effect and survive restarts coherently.
     pub fn sync_runtime_from_settings(&mut self) {
+        self.sync_settings_to_profile();
         if let Some(boost) = self
             .core
             .settings
@@ -674,6 +792,48 @@ impl SingularityBrowserShell {
 }
 
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn normalize_auto_open_extensions(exts: &mut Vec<String>) -> bool {
+    let mut normalized: Vec<String> = Vec::with_capacity(exts.len());
+    for raw in exts.iter() {
+        let clean = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !clean.is_empty()
+            && singularity_core::is_safe_auto_open_extension(&clean)
+            && !normalized.iter().any(|e| e == &clean)
+        {
+            normalized.push(clean);
+            if normalized.len() >= 32 {
+                break;
+            }
+        }
+    }
+    if *exts != normalized {
+        *exts = normalized;
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_download_dir_to_manager(manager: &mut singularity_core::DownloadManager, dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let max_concurrent = manager.max_concurrent();
+    let collision_policy = manager.collision_policy();
+    let routing_rules = manager.routing_rules().to_vec();
+    let records = manager.export_records();
+    let mut rebuilt = singularity_core::DownloadManager::new(trimmed, max_concurrent);
+    rebuilt.set_collision_policy(collision_policy);
+    for rule in routing_rules {
+        rebuilt.add_routing_rule(rule);
+    }
+    if !records.is_empty() {
+        rebuilt.import_records(records);
+    }
+    *manager = rebuilt;
+}
 
 fn resolve_bool_setting_override(
     overrides: &std::collections::BTreeMap<String, SettingValue>,
@@ -929,6 +1089,103 @@ mod tests {
         assert!(
             !reloaded.roaming.profile.strict_mullvad_killswitch,
             "profile field must be synchronized with effective kill-switch state"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_downloads_bidirectional_sync_and_history_restore_on_launch() {
+        let unique = format!(
+            "singularity_shell_dl_sync_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+
+        {
+            let mut shell = SingularityBrowserShell::launch_at_dir(root.clone())
+                .expect("initial launch_at_dir");
+            shell.roaming.profile.download_dir = Some("~/Downloads/SingularityTest".into());
+            shell.roaming.profile.ask_where_to_save = true;
+            shell.roaming.profile.auto_open_safe_extensions = vec![".PDF".into(), "pdf".into()];
+            shell.apply_profile_to_settings();
+            assert_eq!(
+                shell
+                    .core
+                    .settings
+                    .get("downloads.storage.default_dir_path")
+                    .and_then(|e| e.current_value.as_str()),
+                Some("~/Downloads/SingularityTest")
+            );
+            assert_eq!(
+                shell
+                    .core
+                    .settings
+                    .get("downloads.storage.ask_where_to_save")
+                    .and_then(|e| e.current_value.as_bool()),
+                Some(true)
+            );
+            assert_eq!(
+                shell.roaming.profile.auto_open_safe_extensions,
+                vec!["pdf".to_string()]
+            );
+
+            // Reverse direction: settings -> profile
+            shell
+                .core
+                .settings
+                .set(
+                    "downloads.storage.default_dir_path",
+                    SettingValue::Text("~/Downloads/FromSettings".into()),
+                )
+                .expect("set default_dir_path");
+            shell
+                .core
+                .settings
+                .set(
+                    "downloads.storage.ask_where_to_save",
+                    SettingValue::Bool(false),
+                )
+                .expect("set ask_where_to_save");
+            shell.sync_settings_to_profile();
+            assert_eq!(
+                shell.roaming.profile.download_dir.as_deref(),
+                Some("~/Downloads/FromSettings")
+            );
+            assert!(!shell.roaming.profile.ask_where_to_save);
+
+            shell.core.download_manager.enqueue_download(
+                "https://example.org/archive.zip",
+                "archive.zip",
+                None,
+                Some("application/zip"),
+                Some(4096),
+                true,
+                None,
+                1_700_000_000,
+            );
+            shell
+                .roaming
+                .save_downloads_history(shell.core.download_manager.records())
+                .expect("save downloads history");
+            shell.roaming.save_profile().expect("save profile");
+        }
+
+        let reloaded = SingularityBrowserShell::launch_at_dir(root.clone())
+            .expect("reloaded launch_at_dir");
+        assert_eq!(reloaded.core.download_manager.records().len(), 1);
+        assert_eq!(
+            reloaded.core.download_manager.records()[0].filename,
+            "archive.zip"
+        );
+        assert_eq!(
+            reloaded.roaming.profile.download_dir.as_deref(),
+            Some("~/Downloads/FromSettings")
         );
 
         let _ = std::fs::remove_dir_all(&root);

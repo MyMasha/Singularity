@@ -40,11 +40,15 @@ pub use dns::{
     DNS_TYPE_HTTPS, DNS_TYPE_SVCB,
 };
 pub use downloader::{
-    classify_category, classify_download_danger, constant_time_eq, format_zone_identifier,
+    classify_category, classify_download_danger, classify_download_danger_for_paths,
+    classify_filename_danger, constant_time_eq, extract_clean_file_extension,
+    format_zone_identifier, is_blocked_open_download_path, is_dangerous_download_extension,
+    is_safe_auto_open_extension, is_safe_auto_open_filename, is_safe_download_destination_path,
     plan_parallel_segments, render_filename_template, resolve_collision_filename,
     sanitize_filename_component, sha256_file_hex, split_compound_filename, verify_file_sha256,
     write_mark_of_the_web, CollisionPolicy, DownloadCategory, DownloadDangerLevel, DownloadManager,
     DownloadRecord, DownloadRoutingRule, DownloadSegmentPlan, DownloadState, MotwWriteOutcome,
+    DANGEROUS_EXECUTABLE_EXTENSIONS, SAFE_AUTO_OPEN_EXTENSIONS,
 };
 pub use limiter::{
     BandwidthTokenBucket, OriginPerformancePolicy, PerformanceProfilePreset, ResourceLimiterConfig,

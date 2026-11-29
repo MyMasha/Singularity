@@ -1013,9 +1013,11 @@ impl TabSuspensionManager {
             }
         }
         if self.active_tab_id == tab_id {
-            if let Some(fallback_id) = self.tabs.last().map(|t| t.tab_id) {
+            if !self.tabs.is_empty() {
+                let fallback_idx = pos.min(self.tabs.len() - 1);
+                let fallback_id = self.tabs[fallback_idx].tab_id;
                 let fallback_handle = self.tab_view_handle(fallback_id);
-                if let Some(fallback_tab) = self.tabs.last_mut() {
+                if let Some(fallback_tab) = self.tabs.get_mut(fallback_idx) {
                     match fallback_tab.lifecycle {
                         TabLifecycleState::SuspendedFrozen {
                             ref compressed_snapshot_bytes,
@@ -1195,5 +1197,42 @@ mod tests {
         assert_eq!(mgr.active_tab_id(), t1);
         let tab1 = mgr.tabs().iter().find(|t| t.tab_id == t1).unwrap();
         assert_eq!(tab1.lifecycle, TabLifecycleState::ActiveForeground);
+    }
+
+    #[test]
+    fn test_close_active_tab_selects_right_neighbor_or_clamps_to_last() {
+        let reg = SettingsRegistry::new();
+        let bridge = init_chromium_from_registry(&reg).expect("FFI bridge");
+        let mut mgr = TabSuspensionManager::new(60);
+
+        let t1 = mgr.open_tab("Tab 1", "https://one.example", "one.example", &bridge);
+        let t2 = mgr.open_tab("Tab 2", "https://two.example", "two.example", &bridge);
+        let t3 = mgr.open_tab("Tab 3", "https://three.example", "three.example", &bridge);
+        let t4 = mgr.open_tab("Tab 4", "https://four.example", "four.example", &bridge);
+
+        // Activate middle tab t2 (index 1), close it -> must select right neighbor t3
+        mgr.activate_tab(t2, &bridge).expect("activate t2");
+        assert_eq!(mgr.active_tab_id(), t2);
+        mgr.close_tab_with_bridge(t2, &bridge).expect("close t2");
+        assert_eq!(mgr.active_tab_id(), t3);
+        assert_eq!(
+            mgr.tabs().iter().find(|t| t.tab_id == t3).unwrap().lifecycle,
+            TabLifecycleState::ActiveForeground
+        );
+
+        // Activate first tab t1 (index 0), close it -> must select right neighbor t3
+        mgr.activate_tab(t1, &bridge).expect("activate t1");
+        mgr.close_tab_with_bridge(t1, &bridge).expect("close t1");
+        assert_eq!(mgr.active_tab_id(), t3);
+
+        // Activate rightmost tab t4 (index 1), close it -> clamps to remaining t3
+        mgr.activate_tab(t4, &bridge).expect("activate t4");
+        mgr.close_tab_with_bridge(t4, &bridge).expect("close t4");
+        assert_eq!(mgr.active_tab_id(), t3);
+
+        // Closing the very last tab resets active_tab_id to 0
+        mgr.close_tab_with_bridge(t3, &bridge).expect("close t3");
+        assert_eq!(mgr.active_tab_id(), 0);
+        assert!(mgr.tabs().is_empty());
     }
 }
