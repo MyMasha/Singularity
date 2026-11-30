@@ -16,6 +16,11 @@ const PACK_SIGNING_DOMAIN: &[u8] = b"SINGULARITY-TRANSLATE-PACK-V1";
 const MAX_PACK_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_PACK_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
+/// Linux `aarch64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000` per
+/// `arch/arm64/include/uapi/asm/fcntl.h`; `0x10000` is `O_DIRECT` on arm64).
+#[allow(dead_code)]
+const O_NOFOLLOW_LINUX_AARCH64: i32 = 0o100000;
+
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TranslateError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -63,7 +68,7 @@ fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), Transla
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+        opts.custom_flags(O_NOFOLLOW_LINUX_AARCH64);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1129,27 +1134,36 @@ fn translate_single_word_into(
         return;
     }
 
-    // Handle French elisions (l', d', qu', n', c', j', s') cleanly
+    // Handle French elisions (l', d', qu', n', c', j', s') cleanly without injecting English
+    // into non-English target languages: translate the full prefix via `lexicon.words` first,
+    // and only fall back to literal English defaults when `dst_lang == "en"`.
     if src_lang == "fr" {
         if let Some((prefix, stem)) = key_buf.split_once('\'') {
-            let translated_prefix = match prefix {
-                "l" => Some("the"),
-                "d" => Some("of"),
-                "qu" => Some("that"),
-                "n" => Some("not"),
-                "c" => Some("it"),
-                "j" => Some("I"),
-                "s" => Some("if"),
+            let elision_spec = match prefix {
+                "l" => Some(("le", "the")),
+                "d" => Some(("de", "of")),
+                "qu" => Some(("que", "that")),
+                "n" => Some(("ne", "not")),
+                "c" => Some(("ce", "it")),
+                "j" => Some(("je", "I")),
+                "s" => Some(("si", "if")),
                 _ => None,
             };
-            if let Some(p_tr) = translated_prefix {
-                let stem_tr = lexicon
+            if let Some((full_prefix, en_fallback)) = elision_spec {
+                let translated_prefix = lexicon
                     .words
-                    .get(stem)
+                    .get(full_prefix)
                     .map(|s| s.as_str())
-                    .unwrap_or(stem);
-                push_elision_cased(out, word, p_tr, stem_tr);
-                return;
+                    .or_else(|| (dst_lang == "en").then_some(en_fallback));
+                if let Some(p_tr) = translated_prefix {
+                    let stem_tr = lexicon
+                        .words
+                        .get(stem)
+                        .map(|s| s.as_str())
+                        .unwrap_or(stem);
+                    push_elision_cased(out, word, p_tr, stem_tr);
+                    return;
+                }
             }
         }
     }
@@ -2108,6 +2122,83 @@ mod tests {
         assert_eq!(
             prefs.evaluate_page_policy("fr", "https://[::1]:8080/secret"),
             PageTranslationAction::NeverTranslateSite
+        );
+    }
+
+    #[test]
+    fn linux_aarch64_o_nofollow_constant_and_no_symlink_write() {
+        assert_eq!(O_NOFOLLOW_LINUX_AARCH64, 0x8000);
+        assert_eq!(O_NOFOLLOW_LINUX_AARCH64, 0o100000);
+        assert_ne!(O_NOFOLLOW_LINUX_AARCH64, 0x10000); // 0x10000 is O_DIRECT on Linux aarch64
+
+        let root = unique_temp_root("o_nofollow_write");
+        let target = root.join("pack.json");
+        // Unaligned 53-byte write must succeed without EINVAL
+        let payload = br#"{"source_lang":"fr","target_lang":"de","words":{"a":1}"#;
+        assert_eq!(payload.len(), 54);
+        write_regular_file_no_symlink(&target, &payload[..53])
+            .expect("unaligned 53-byte write must succeed");
+        assert_eq!(fs::read(&target).unwrap(), &payload[..53]);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(
+                write_regular_file_no_symlink(&link, b"overwrite"),
+                Err(TranslateError::InvalidPackJson(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn french_elisions_use_target_lexicon_and_do_not_inject_english_into_non_english_pairs() {
+        let mut engine = OfflineTranslationEngine::default();
+        let mut words = BTreeMap::new();
+        words.insert("le".to_string(), "der".to_string());
+        words.insert("utilisateur".to_string(), "benutzer".to_string());
+        engine
+            .load_table(LocalTranslationTable {
+                source_lang: "fr".to_string(),
+                target_lang: "de".to_string(),
+                phrases: BTreeMap::new(),
+                words,
+            })
+            .expect("load direct fr->de table");
+
+        let translated = engine
+            .translate_text("fr", "de", "l'utilisateur")
+            .expect("translate fr->de elision");
+        assert!(!translated.contains("the"));
+        assert_eq!(translated, "der benutzer");
+
+        // Capitalized form preserves casing without English leakage
+        assert_eq!(
+            engine.translate_text("fr", "de", "L'utilisateur").unwrap(),
+            "Der benutzer"
+        );
+
+        // Elision whose full prefix is absent from fr->de must NOT fall back to English ("of")
+        let untranslated_prefix = engine
+            .translate_text("fr", "de", "d'utilisateur")
+            .expect("translate fr->de elision without prefix mapping");
+        assert!(!untranslated_prefix.contains("of"));
+        assert_eq!(untranslated_prefix, "d'utilisateur");
+
+        // Built-in fr->en still translates French elisions cleanly (lexicon + English fallback)
+        assert_eq!(
+            engine.translate_text("fr", "en", "l'utilisateur").unwrap(),
+            "the user"
+        );
+        assert_eq!(
+            engine.translate_text("fr", "en", "d'utilisateur").unwrap(),
+            "of user"
+        );
+        assert_eq!(
+            engine.translate_text("fr", "en", "qu'utilisateur").unwrap(),
+            "that user"
         );
     }
 }
