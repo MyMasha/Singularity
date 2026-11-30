@@ -1096,8 +1096,10 @@ pub(super) fn pick_win32_extension_folder() -> Option<String> {
 
 /// Opens the full native Windows folder browser for selecting or creating a download directory
 /// (`BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS | BIF_EDITBOX`, with the New Folder button enabled).
+/// Runs with a null owner HWND on a worker thread to avoid cross-thread modal input-queue
+/// deadlocks and `IsWindow` TOCTOU races.
 pub fn pick_win32_downloads_folder(
-    owner_hwnd: isize,
+    _owner_hwnd: isize,
     initial_dir: Option<&str>,
 ) -> Option<String> {
     #[link(name = "ole32")]
@@ -1152,20 +1154,12 @@ pub fn pick_win32_downloads_folder(
         .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
         .map(|s| s.encode_utf16().chain(Some(0)).collect());
 
-    let hwnd_owner = if owner_hwnd != 0 {
-        let ptr = owner_hwnd as *mut core::ffi::c_void;
-        if unsafe { IsWindow(ptr) != 0 } {
-            ptr
-        } else {
-            std::ptr::null_mut()
-        }
-    } else {
-        std::ptr::null_mut()
-    };
-
     let mut display_buf = [0u16; 260];
     let mut bi = Win32BrowseInfoW {
-        hwnd_owner,
+        // Always pass a null owner HWND on a worker thread: attaching a modal Win32 dialog
+        // to an HWND owned by the main UI thread links input queues and can deadlock, and
+        // validating a foreign HWND with `IsWindow` beforehand is a TOCTOU race.
+        hwnd_owner: std::ptr::null_mut(),
         pidl_root: std::ptr::null(),
         psz_display_name: display_buf.as_mut_ptr(),
         lpsz_title: title.as_ptr(),

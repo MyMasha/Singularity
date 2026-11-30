@@ -424,6 +424,7 @@ pub(super) fn run_windows_frameless_browser(
 
     let launched_private = smoke_opt.is_none()
         && std::env::args().any(|a| a == "--private" || a == "--incognito");
+    let track_global_process_lifecycle = smoke_opt.is_none() && !launched_private;
     let ephemeral_private_profile_dir: Option<PathBuf> = if launched_private {
         let p = std::env::temp_dir().join(format!("singularity-private-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&p);
@@ -511,7 +512,7 @@ pub(super) fn run_windows_frameless_browser(
 
     // Capture previous session's `cef.log` tail BEFORE `CefRuntimeGuard::initialize()` opens and
     // truncates `cef.log`, so any real crash report preserves the dead session's actual error lines!
-    let prev_cef_log_tail = if smoke_opt.is_none() {
+    let prev_cef_log_tail = if track_global_process_lifecycle {
         crate::crash_guard::anonymize_crash_text(&crate::crash_guard::read_cef_log_tail(
             &root_dir, 40,
         ))
@@ -568,7 +569,7 @@ pub(super) fn run_windows_frameless_browser(
             if let Some(ref sm) = smoke_tracker {
                 sm.log(&format!("FAIL: CefRuntimeGuard::initialize failed: {}", e));
             }
-            if smoke_opt.is_none() {
+            if track_global_process_lifecycle {
                 // If another Singularity instance already owns the CEF profile, CEF forwarded our
                 // relaunch via `on_already_running_app_relaunch` (opening a new window in-process).
                 let has_other_live = shared_shell
@@ -584,22 +585,26 @@ pub(super) fn run_windows_frameless_browser(
     };
 
     // Detect any previous crash (panic, Win32 SEH, or stale dead-PID lock) and arm `running.lock`
-    // ONLY after acquiring ownership of the single Chromium profile so relaunches never clobber it.
-    let mut pending_crash_report: Option<crate::crash_guard::CrashReport> = if smoke_opt.is_none() {
-        crate::crash_guard::detect_previous_crash_and_mark_running_with_cef_log(
-            &root_dir,
-            &prev_cef_log_tail,
-        )
-    } else {
-        // Also arm `running.lock` inside the isolated smoke profile so CI verifies clean removal!
-        let _ = crate::crash_guard::detect_previous_crash_and_mark_running(&cef_profile_dir);
-        None
-    };
+    // ONLY after acquiring ownership of the single Chromium profile so relaunches (and `--private`
+    // isolated processes sharing `root_dir`) never clobber the primary session's lock.
+    let mut pending_crash_report: Option<crate::crash_guard::CrashReport> =
+        if track_global_process_lifecycle {
+            crate::crash_guard::detect_previous_crash_and_mark_running_with_cef_log(
+                &root_dir,
+                &prev_cef_log_tail,
+            )
+        } else if smoke_opt.is_some() {
+            // Also arm `running.lock` inside the isolated smoke profile so CI verifies clean removal!
+            let _ = crate::crash_guard::detect_previous_crash_and_mark_running(&cef_profile_dir);
+            None
+        } else {
+            None
+        };
 
     // Register a hidden top-level Win32 WM_QUERYENDSESSION/WM_ENDSESSION sentinel AFTER CEF init
     // so Windows OS shutdown/restart clears `running.lock` and arms `planned_restart.flag`
     // immediately before Chromium/tao teardown can stall or exit.
-    let mut shutdown_sentinel = if smoke_opt.is_none() {
+    let mut shutdown_sentinel = if track_global_process_lifecycle {
         Some(crate::crash_guard::Win32ShutdownSentinel::install(&root_dir))
     } else {
         None
@@ -703,7 +708,7 @@ pub(super) fn run_windows_frameless_browser(
             if ui_hwnd.is_null() { 0 } else { unsafe { IsWindowVisible(ui_hwnd) } }
         ));
     }
-    if smoke_opt.is_none() {
+    if track_global_process_lifecycle {
         let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
         shell.roaming.register_live_window(
             bind_port,
@@ -715,7 +720,7 @@ pub(super) fn run_windows_frameless_browser(
 
     // Multi-window restart: open EVERY restored sibling window separately right inside this
     // SAME single low-RAM Chromium process (zero duplicate Chromium Browser/GPU/Network trees!)
-    if smoke_opt.is_none() {
+    if track_global_process_lifecycle {
         for rid in pending_restore_ids {
             if let Some(rp) =
                 crate::roaming_store::RoamingSingularityStore::consume_window_restore_handoff(
@@ -852,7 +857,7 @@ pub(super) fn run_windows_frameless_browser(
         }
     };
 
-    if smoke_opt.is_none() {
+    if track_global_process_lifecycle {
         flush_live_crash_checkpoint(&windows, &cfg_clone, &shared_shell);
     }
 
@@ -1094,9 +1099,11 @@ pub(super) fn run_windows_frameless_browser(
                         {
                             let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
                             shell.roaming.flush_async_persistence();
-                            shell.roaming.unregister_live_window();
+                            if track_global_process_lifecycle {
+                                shell.roaming.unregister_live_window();
+                            }
                         }
-                        if smoke_tracker.is_none() {
+                        if track_global_process_lifecycle {
                             crate::crash_guard::mark_clean_shutdown(&root_dir);
                         }
                         let _ = cef_runtime::drain_browsers_before_shutdown(
@@ -3336,7 +3343,7 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     last_media_disk_flush = std::time::Instant::now();
                                 }
-                                if should_flush_checkpoint && smoke_tracker.is_none() {
+                                if should_flush_checkpoint && track_global_process_lifecycle {
                                     let _ = st;
                                     flush_live_crash_checkpoint(&windows, &cfg_clone, &shared_shell);
                                 }
@@ -3392,7 +3399,7 @@ pub(super) fn run_windows_frameless_browser(
                                             ram_active_count: st.tab_browsers.len(),
                                         },
                                     );
-                                    if smoke_tracker.is_none() {
+                                    if track_global_process_lifecycle {
                                         if let Some(rep) = pending_crash_report.take() {
                                             emit_ui_sync(
                                                 &st.ui_browser,
@@ -3623,9 +3630,11 @@ pub(super) fn run_windows_frameless_browser(
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             shell.roaming.flush_async_persistence();
-                                            shell.roaming.unregister_live_window();
+                                            if track_global_process_lifecycle {
+                                                shell.roaming.unregister_live_window();
+                                            }
                                         }
-                                        if smoke_tracker.is_none() {
+                                        if track_global_process_lifecycle {
                                             crate::crash_guard::mark_clean_shutdown(&root_dir);
                                         }
                                         let _ = cef_runtime::drain_browsers_before_shutdown(
@@ -4227,7 +4236,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::RestartBrowser => {
-                                if smoke_tracker.is_none() {
+                                if track_global_process_lifecycle {
                                     flush_live_crash_checkpoint(
                                         &windows,
                                         &cfg_clone,
@@ -4244,6 +4253,7 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Ok(shell) = shared_shell.lock() {
                                         let _ = shell.roaming.save_profile();
                                         shell.roaming.flush_async_persistence();
+                                        shell.roaming.unregister_live_window();
                                     }
                                     crate::crash_guard::mark_planned_restart(&root_dir);
                                     if let Ok(exe) = std::env::current_exe() {
@@ -4262,7 +4272,9 @@ pub(super) fn run_windows_frameless_browser(
                                 let _ = cef_runtime::drain_browsers_before_shutdown(
                                     Duration::from_millis(1200),
                                 );
-                                crate::crash_guard::mark_clean_shutdown(&root_dir);
+                                if track_global_process_lifecycle {
+                                    crate::crash_guard::mark_clean_shutdown(&root_dir);
+                                }
                                 drop(drm_web_context.take());
                                 drop(incognito_ctx.take());
                                 drop(cef_guard.take());
@@ -4957,7 +4969,10 @@ pub(super) fn run_windows_frameless_browser(
                                             cef_runtime::flush_cookie_store_cef_sync(
                                                 Duration::from_millis(800),
                                             );
-                                            if smoke_tracker.is_none() {
+                                            if track_global_process_lifecycle {
+                                                if let Ok(shell) = shared_shell.lock() {
+                                                    shell.roaming.unregister_live_window();
+                                                }
                                                 crate::crash_guard::mark_clean_shutdown(&root_dir);
                                             }
                                             let _ = cef_runtime::drain_browsers_before_shutdown(
@@ -5541,8 +5556,6 @@ pub(super) fn run_windows_frameless_browser(
                                 {
                                     return;
                                 }
-                                let owner_hwnd =
-                                    windows.get(&wid).map(|s| s.window.hwnd()).unwrap_or(0);
                                 let initial_dir = shared_shell
                                     .lock()
                                     .ok()
@@ -5559,8 +5572,10 @@ pub(super) fn run_windows_frameless_browser(
                                 if std::thread::Builder::new()
                                     .name("singularity-dl-dir-picker".into())
                                     .spawn(move || {
+                                        // Use a null owner HWND (`0`) on this worker thread to
+                                        // prevent cross-thread Win32 modal input deadlocks.
                                         let picked = pick_win32_downloads_folder(
-                                            owner_hwnd,
+                                            0,
                                             initial_dir.as_deref(),
                                         );
                                         DL_PICKER_BUSY
@@ -5684,7 +5699,7 @@ pub(super) fn run_windows_frameless_browser(
                 if had_open_windows {
                     flush_live_crash_checkpoint(&windows, &cfg_clone, &shared_shell);
                 }
-                if smoke_tracker.is_none() {
+                if track_global_process_lifecycle {
                     if had_open_windows {
                         crate::crash_guard::mark_planned_restart(&root_dir);
                     } else {
@@ -5704,13 +5719,22 @@ pub(super) fn run_windows_frameless_browser(
                     {
                         let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
                         shell.roaming.flush_async_persistence();
-                        shell.roaming.unregister_live_window();
+                        if track_global_process_lifecycle {
+                            shell.roaming.unregister_live_window();
+                        }
                     }
                 } else {
                     flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
                 }
+                if cef_guard.is_some() {
+                    let _ = cef_runtime::drain_browsers_before_shutdown(
+                        Duration::from_millis(800),
+                    );
+                }
                 drop(shutdown_sentinel.take());
                 drop(drm_web_context.take());
+                drop(incognito_ctx.take());
+                drop(cef_guard.take());
                 if let Some(ref priv_dir) = ephemeral_private_profile_dir {
                     let _ = std::fs::remove_dir_all(priv_dir);
                 }
