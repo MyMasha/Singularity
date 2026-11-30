@@ -36,7 +36,10 @@ use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     Key, XChaCha20Poly1305, XNonce,
 };
-use transport::{collection_replay_stream_str, decode_24_b64, decode_b64_zeroizing};
+use transport::{
+    collection_replay_stream_str, decode_24_b64, decode_b64_zeroizing,
+    parse_canonical_envelope_filename,
+};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -968,15 +971,34 @@ impl SingularitySyncEngine {
         now_ms: u64,
     ) -> Result<FolderSyncReport, SyncError> {
         let backend = EncryptedFolderBackend::new(folder_dir);
-        let envelopes = backend.read_all_envelopes()?;
-        let mut report = FolderSyncReport {
-            envelopes_scanned: envelopes.len(),
-            ..Default::default()
-        };
+        let paths = backend.sorted_envelope_paths()?;
+        let mut report = FolderSyncReport::default();
         let mut state_dirty = false;
         let mut fatal_err: Option<SyncError> = None;
+        let mut scratch = Vec::with_capacity(4096);
 
-        for env in envelopes {
+        for path in &paths {
+            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                let chain_prefix =
+                    &self.master_keys.chain_id[..self.master_keys.chain_id.len().min(12)];
+                if let Some((device_id, replay_stream, seq)) =
+                    parse_canonical_envelope_filename(file_name, chain_prefix)
+                {
+                    let is_self = device_id == self.local_device_id;
+                    let is_replayed = seq > 0
+                        && seq <= self.replay_guard.last_seen_seq(device_id, replay_stream);
+                    if is_self || is_replayed {
+                        report.envelopes_scanned += 1;
+                        report.envelopes_skipped_duplicate_or_self += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(env) = EncryptedFolderBackend::read_envelope_file(path, &mut scratch) else {
+                continue;
+            };
+            report.envelopes_scanned += 1;
             if env.device_id == self.local_device_id {
                 report.envelopes_skipped_duplicate_or_self += 1;
                 continue;
@@ -1893,6 +1915,156 @@ mod tests {
             .unwrap();
         assert_eq!(report_replay.envelopes_applied, 0);
         assert_eq!(report_replay.envelopes_skipped_duplicate_or_self, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_from_encrypted_folder_prefilter_with_underscore_device_id_and_seq_plus_one() {
+        let dir = unique_temp_dir("folder_prefilter_underscore");
+        let now_sec = 1_795_651_200u64;
+
+        let (peer_init, phrase_24, _) =
+            SingularitySyncEngine::create_new_chain("PeerUnderscore", "linux", now_sec);
+        let mnemonic = SyncMnemonic::from_24_words(&phrase_24).unwrap();
+
+        // Give peer a device_id containing multiple underscores (including a collection-like suffix)
+        let mut peer_state = peer_init.export_persisted_state();
+        let peer_custom_id = "dev_peer_with_underscores_settings_42".to_string();
+        peer_state.local_device_id = peer_custom_id.clone();
+        peer_state.device_registry = DeviceRegistry::new();
+        peer_state.device_registry.register_device(SyncDeviceInfo {
+            device_id: peer_custom_id.clone(),
+            device_name: "PeerUnderscore".to_string(),
+            platform: "linux".to_string(),
+            ed25519_pubkey_hex: peer_init.local_device_pubkey_hex(),
+            enrolled_at_ms: now_sec * 1000,
+            last_seen_ms: now_sec * 1000,
+            revoked: false,
+            revoked_at_ms: None,
+        });
+        let mut peer =
+            SingularitySyncEngine::restore_from_persisted_state(mnemonic.clone(), &peer_state)
+                .expect("restore peer with underscore device_id");
+        assert_eq!(peer.local_device_id(), peer_custom_id);
+
+        let mut receiver =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, now_sec, "Receiver", "linux")
+                .unwrap();
+
+        // Receiver also pushes a self envelope (to verify self pre-filter)
+        receiver.upsert_item(
+            SyncCollectionKind::Bookmarks,
+            "self-bm",
+            json!({"title": "Self"}),
+            10_000,
+        );
+        receiver.push_to_encrypted_folder(&dir).unwrap();
+
+        // Peer pushes seq=1 for TabGroupsAndWorkspaces (tag with underscores!) and a SendTab
+        peer.upsert_item(
+            SyncCollectionKind::TabGroupsAndWorkspaces,
+            "ws-1",
+            json!({"name": "Research"}),
+            10_010,
+        );
+        let pushed_1 = peer.push_to_encrypted_folder(&dir).unwrap();
+        assert_eq!(pushed_1, 1);
+
+        let tab_env = peer
+            .create_send_tab_envelope(
+                "https://singularity.example/underscore",
+                "Underscore Peer Tab",
+                Some(12.5),
+                receiver.local_device_id(),
+                10_015,
+            )
+            .unwrap();
+        let backend = EncryptedFolderBackend::new(&dir);
+        let tab_path = backend.write_envelope_atomic(&tab_env).unwrap();
+
+        // Also place a dotfile and non-delta file to ensure they are ignored before stat/read
+        std::fs::write(dir.join(".tmp_ignore.singularity-delta.enc"), b"ignore").unwrap();
+        std::fs::write(dir.join("README.txt"), b"ignore").unwrap();
+
+        // First pull on receiver: 3 envelope files (1 self skipped + 1 delta applied + 1 tab applied)
+        let r1 = receiver.pull_from_encrypted_folder(&dir, 10_050).unwrap();
+        assert_eq!(r1.envelopes_scanned, 3);
+        assert_eq!(r1.envelopes_applied, 2);
+        assert_eq!(r1.tabs_received, 1);
+        assert_eq!(r1.envelopes_skipped_duplicate_or_self, 1);
+        assert_eq!(
+            receiver
+                .document(SyncCollectionKind::TabGroupsAndWorkspaces)
+                .get("ws-1"),
+            Some(&json!({"name": "Research"}))
+        );
+
+        // Overwrite already-ingested canonical seq=1 files and self file with unparseable bytes:
+        // If pull_from_encrypted_folder tried to read/parse them, read_envelope_file would return None
+        // and envelopes_scanned would drop to 0! Pre-filtering by canonical filename must skip I/O
+        // and still report envelopes_scanned == 3, envelopes_skipped_duplicate_or_self == 3.
+        let chain_prefix = &peer.chain_id()[..peer.chain_id().len().min(12)];
+        let seq1_ws_path = dir.join(format!(
+            "{chain_prefix}_{peer_custom_id}_tab_groups_and_workspaces_{:020}{ENCRYPTED_DELTA_EXTENSION}",
+            1u64
+        ));
+        assert!(seq1_ws_path.exists());
+        std::fs::write(&seq1_ws_path, b"NOT_JSON_SHOULD_NOT_BE_READ").unwrap();
+        std::fs::write(&tab_path, b"NOT_JSON_SHOULD_NOT_BE_READ").unwrap();
+
+        let r2 = receiver.pull_from_encrypted_folder(&dir, 10_060).unwrap();
+        assert_eq!(r2.envelopes_scanned, 3);
+        assert_eq!(r2.envelopes_applied, 0);
+        assert_eq!(r2.envelopes_skipped_duplicate_or_self, 3);
+
+        // Now peer pushes seq + 1 (seq=2) on TabGroupsAndWorkspaces
+        peer.upsert_item(
+            SyncCollectionKind::TabGroupsAndWorkspaces,
+            "ws-2",
+            json!({"name": "Engineering"}),
+            10_070,
+        );
+        assert_eq!(peer.push_to_encrypted_folder(&dir).unwrap(), 1);
+
+        let r3 = receiver.pull_from_encrypted_folder(&dir, 10_080).unwrap();
+        assert_eq!(r3.envelopes_scanned, 4);
+        assert_eq!(r3.envelopes_applied, 1);
+        assert_eq!(r3.envelopes_skipped_duplicate_or_self, 3);
+        assert_eq!(
+            receiver
+                .document(SyncCollectionKind::TabGroupsAndWorkspaces)
+                .get("ws-2"),
+            Some(&json!({"name": "Engineering"}))
+        );
+
+        // Non-canonical filename carrying valid seq=3 must follow the normal path and be ingested
+        peer.upsert_item(
+            SyncCollectionKind::TabGroupsAndWorkspaces,
+            "ws-3",
+            json!({"name": "NonCanonical"}),
+            10_090,
+        );
+        let env3 = peer
+            .seal_collection_delta(SyncCollectionKind::TabGroupsAndWorkspaces)
+            .unwrap();
+        assert_eq!(env3.seq, 3);
+        std::fs::write(
+            dir.join("zz_custom_non_canonical_name.singularity-delta.enc"),
+            serde_json::to_vec(&env3).unwrap(),
+        )
+        .unwrap();
+
+        let r4 = receiver.pull_from_encrypted_folder(&dir, 10_100).unwrap();
+        assert_eq!(r4.envelopes_scanned, 5);
+        assert_eq!(r4.envelopes_applied, 1);
+        assert_eq!(r4.envelopes_skipped_duplicate_or_self, 4);
+        assert_eq!(
+            receiver
+                .document(SyncCollectionKind::TabGroupsAndWorkspaces)
+                .get("ws-3"),
+            Some(&json!({"name": "NonCanonical"}))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
