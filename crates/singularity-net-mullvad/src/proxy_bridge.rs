@@ -1744,7 +1744,9 @@ fn verify_http_proxy_basic_auth(
         let mut stack_buf = [0u8; 320];
         let written = BASE64.decode_slice(b64, &mut stack_buf).ok()?;
         let result = std::str::from_utf8(&stack_buf[..written]).ok().and_then(|cred| {
-            let (user, pass) = cred.split_once(':')?;
+            // Split on the LAST ':' because scoped usernames (`singularity:t=12:c=work`)
+            // contain ':' while standard Base64 session tokens (`[A-Za-z0-9+/=]`) never do.
+            let (user, pass) = cred.rsplit_once(':')?;
             verify_session_credentials(
                 user,
                 pass.as_bytes(),
@@ -1757,7 +1759,7 @@ fn verify_http_proxy_basic_auth(
     }
     let mut decoded = BASE64.decode(b64).ok()?;
     let result = std::str::from_utf8(&decoded).ok().and_then(|cred| {
-        let (user, pass) = cred.split_once(':')?;
+        let (user, pass) = cred.rsplit_once(':')?;
         verify_session_credentials(
             user,
             pass.as_bytes(),
@@ -3889,5 +3891,166 @@ mod tests {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
         slow_client.join().unwrap();
+    }
+
+    #[test]
+    fn test_loopback_http_connect_scoped_username_auth_and_routing() {
+        let (echo_port_work, echo_handle_work) = spawn_loopback_echo_server();
+        let (echo_port_long, echo_handle_long) = spawn_loopback_echo_server();
+
+        let long_container = format!("work-{}", "a".repeat(300));
+        let ks = Arc::new(AtomicSocketKillSwitch::new(true, false));
+        ks.set_tunnel_established(true);
+
+        // Default Mullvad relay has no upstream_vpn_socks5 (so default route fails closed with 403),
+        // while container "work" and `long_container` route BypassDirect (200 Connection Established),
+        // and tab 99 forces a MullvadRelay override (403) even inside container "work".
+        let policy = SplitTunnelPolicy {
+            container_rules: HashMap::from([
+                ("work".into(), SplitTunnelTarget::BypassDirect),
+                (long_container.clone(), SplitTunnelTarget::BypassDirect),
+            ]),
+            per_tab_relay_overrides: HashMap::from([(99, "se-got-wg-001".into())]),
+            default_relay_hostname: Some("ch-zrh-wg-001".into()),
+            ..Default::default()
+        };
+
+        let mut bridge = LoopbackProxyBridge::new(Arc::clone(&ks), policy, HashMap::new());
+        let port = bridge.start().expect("start bridge");
+
+        // (A) Scoped username (tab_id=Some(12), container_id=Some("work")) on stack decode path
+        //     must authenticate and route via container_rules["work"] -> BypassDirect (200 + relay).
+        let scoped_user = bridge.format_scoped_username(Some(12), Some("work"));
+        assert_eq!(scoped_user, "singularity:t=12:c=work");
+        let scoped_b64 = BASE64.encode(format!("{}:{}", scoped_user, bridge.session_token()));
+        assert!(scoped_b64.len() <= 384);
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                echo_port_work, echo_port_work, scoped_b64
+            );
+            client.write_all(req.as_bytes()).unwrap();
+
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut b).unwrap();
+                hdr.push(b[0]);
+            }
+            let hdr_str = std::str::from_utf8(&hdr).unwrap();
+            assert!(
+                hdr_str.starts_with("HTTP/1.1 200 Connection Established"),
+                "Scoped HTTP CONNECT must succeed, got: {hdr_str:?}"
+            );
+
+            let msg = b"scoped http connect payload";
+            client.write_all(msg).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut echoed = Vec::new();
+            client.read_to_end(&mut echoed).unwrap();
+            assert_eq!(echoed, msg);
+        }
+        assert_eq!(bridge.auth_failures(), 0);
+
+        // (B) Scoped username (tab_id=Some(99), container_id=Some("work")) must authenticate
+        //     and apply per_tab_relay_overrides[99] -> MullvadRelay fail-closed 403 (NOT 407, NOT 200),
+        //     proving tab_id was parsed from the scoped Basic auth username.
+        let tab99_user = bridge.format_scoped_username(Some(99), Some("work"));
+        let tab99_b64 = BASE64.encode(format!("{}:{}", tab99_user, bridge.session_token()));
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                echo_port_long, echo_port_long, tab99_b64
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "Tab 99 relay override must fail-closed with 403 (not 407), got: {resp:?}"
+            );
+        }
+        assert_eq!(bridge.auth_failures(), 0);
+
+        // (C) Long scoped username (b64.len() > 384, heap decode branch) must also authenticate and route.
+        let long_scoped_user = bridge.format_scoped_username(Some(12), Some(&long_container));
+        let long_scoped_b64 =
+            BASE64.encode(format!("{}:{}", long_scoped_user, bridge.session_token()));
+        assert!(long_scoped_b64.len() > 384);
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                echo_port_long, echo_port_long, long_scoped_b64
+            );
+            client.write_all(req.as_bytes()).unwrap();
+
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut b).unwrap();
+                hdr.push(b[0]);
+            }
+            let hdr_str = std::str::from_utf8(&hdr).unwrap();
+            assert!(
+                hdr_str.starts_with("HTTP/1.1 200 Connection Established"),
+                "Long scoped HTTP CONNECT (heap path) must succeed, got: {hdr_str:?}"
+            );
+
+            let msg = b"long scoped heap path payload";
+            client.write_all(msg).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut echoed = Vec::new();
+            client.read_to_end(&mut echoed).unwrap();
+            assert_eq!(echoed, msg);
+        }
+        assert_eq!(bridge.auth_failures(), 0);
+
+        // (D) Non-scoped username non-regression: authenticates cleanly (0 auth failures) and
+        //     follows default_relay_hostname -> 403 Forbidden (not 407).
+        let unscoped_b64 = BASE64.encode(format!(
+            "{}:{}",
+            bridge.session_username(),
+            bridge.session_token()
+        ));
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                echo_port_work, echo_port_work, unscoped_b64
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "Unscoped HTTP CONNECT must pass auth and hit default route (403), got: {resp:?}"
+            );
+        }
+        assert_eq!(bridge.auth_failures(), 0);
+
+        // (E) Scoped username with wrong password MUST still fail with 407 Proxy Authentication Required.
+        let bad_scoped_b64 = BASE64.encode(format!("{}:wrong-token", scoped_user));
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                echo_port_work, echo_port_work, bad_scoped_b64
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+                "Scoped username with invalid token must return 407, got: {resp:?}"
+            );
+        }
+        assert_eq!(bridge.auth_failures(), 1);
+
+        let _ = echo_handle_work.join();
+        let _ = echo_handle_long.join();
+        bridge.stop();
     }
 }
