@@ -3,23 +3,28 @@
 //! and Exporters (CSV, Plain JSON, and Password-Protected Encrypted JSON).
 
 use crate::crypto::{
-    generate_salt_and_xnonce, Argon2idConfig, DerivedVaultKey, VaultCryptoError,
+    decode_24_b64, decode_32_b64, decode_b64_zeroizing, generate_salt_and_xnonce, Argon2idConfig,
+    DerivedVaultKey, VaultCryptoError,
 };
 use crate::cxf::{deserialize_cxf_json, import_cxf_to_vault_parts};
 use crate::format::{
-    CardPayload, CustomField, CustomFieldKind, IdentityPayload, LoginPayload, SecureNotePayload,
-    VaultFolder, VaultItem, VaultItemKind, VaultPlaintextPayloadV2,
+    estimate_v2_payload_json_capacity, CardPayload, CustomField, CustomFieldKind, IdentityPayload,
+    LoginPayload, SecureNotePayload, VaultFolder, VaultItem, VaultItemKind,
+    VaultPlaintextPayloadV2,
 };
 use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
 use crate::passkey::StoredPasskeyCredential;
 use crate::payment::{detect_card_brand, CardBrand};
 use crate::totp::{decode_base32_secret, format_otpauth_uri, parse_otpauth_uri, OtpAuthConfig};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 pub const SINGULARITY_ENCRYPTED_EXPORT_MAGIC: &str =
     "SINGULARITY-EXPORT-ENCRYPTED-V1-XCHACHA20-POLY1305";
@@ -100,90 +105,158 @@ pub struct ImportApplyResult {
 // PURE-RUST RFC 4180 CSV PARSER & WRITER
 // ============================================================================
 
+/// Parses the next non-blank RFC 4180 CSV row directly from `cleaned.as_bytes()`.
+/// ASCII delimiters (`"`, `,`, `\r`, `\n`) never appear inside multi-byte UTF-8 sequences,
+/// so byte indexing is 100% UTF-8 boundary safe and avoids allocating `Vec<char>`.
+fn parse_next_csv_row(
+    cleaned: &str,
+    pos: &mut usize,
+    row_buf: &mut Vec<String>,
+) -> Result<bool, ImportError> {
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+
+    loop {
+        if *pos >= len {
+            return Ok(false);
+        }
+        row_buf.clear();
+
+        loop {
+            if *pos >= len {
+                // Reached EOF immediately after a trailing comma -> final empty field
+                row_buf.push(String::new());
+                break;
+            }
+
+            if bytes[*pos] == b'"' {
+                *pos += 1;
+                let mut seg_start = *pos;
+                let mut unescaped: Option<String> = None;
+
+                loop {
+                    while *pos < len && bytes[*pos] != b'"' {
+                        *pos += 1;
+                    }
+                    if *pos >= len {
+                        return Err(ImportError::InvalidCsv(
+                            "Unterminated quoted CSV field".into(),
+                        ));
+                    }
+                    if *pos + 1 < len && bytes[*pos + 1] == b'"' {
+                        // Escaped double-quote `""`
+                        let buf = unescaped.get_or_insert_with(|| {
+                            String::with_capacity((*pos - seg_start).saturating_add(16))
+                        });
+                        buf.push_str(&cleaned[seg_start..*pos]);
+                        buf.push('"');
+                        *pos += 2;
+                        seg_start = *pos;
+                    } else {
+                        // Closing quote
+                        let close_pos = *pos;
+                        *pos += 1;
+
+                        // Preserve any trailing unquoted chars before delimiter/EOL
+                        let tail_start = *pos;
+                        while *pos < len
+                            && bytes[*pos] != b','
+                            && bytes[*pos] != b'\r'
+                            && bytes[*pos] != b'\n'
+                        {
+                            *pos += 1;
+                        }
+                        let tail_end = *pos;
+
+                        let field = match unescaped {
+                            Some(mut buf) => {
+                                buf.push_str(&cleaned[seg_start..close_pos]);
+                                if tail_end > tail_start {
+                                    buf.push_str(&cleaned[tail_start..tail_end]);
+                                }
+                                buf
+                            }
+                            None if tail_end == tail_start => {
+                                cleaned[seg_start..close_pos].to_string()
+                            }
+                            None => {
+                                let mut buf = String::with_capacity(
+                                    (close_pos - seg_start) + (tail_end - tail_start),
+                                );
+                                buf.push_str(&cleaned[seg_start..close_pos]);
+                                buf.push_str(&cleaned[tail_start..tail_end]);
+                                buf
+                            }
+                        };
+                        row_buf.push(field);
+                        break;
+                    }
+                }
+            } else {
+                // Unquoted field: zero-copy slice directly from `cleaned`
+                let start = *pos;
+                while *pos < len
+                    && bytes[*pos] != b','
+                    && bytes[*pos] != b'\r'
+                    && bytes[*pos] != b'\n'
+                {
+                    *pos += 1;
+                }
+                row_buf.push(cleaned[start..*pos].to_string());
+            }
+
+            if *pos >= len {
+                break;
+            }
+            match bytes[*pos] {
+                b',' => {
+                    *pos += 1;
+                }
+                b'\r' => {
+                    if *pos + 1 < len && bytes[*pos + 1] == b'\n' {
+                        *pos += 2;
+                    } else {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                b'\n' => {
+                    *pos += 1;
+                    break;
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        if !(row_buf.len() == 1 && row_buf[0].is_empty()) {
+            return Ok(true);
+        }
+    }
+}
+
+/// Parses only the first non-blank RFC 4180 CSV header row in O(header_len).
+fn parse_csv_header_row(input: &str) -> Result<Option<Vec<String>>, ImportError> {
+    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut pos = 0usize;
+    let mut row = Vec::new();
+    if parse_next_csv_row(cleaned, &mut pos, &mut row)? {
+        Ok(Some(row))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Parses an RFC 4180 CSV document (supporting UTF-8 BOM, CRLF/LF, quoted fields with
-/// embedded commas/newlines, and escaped `""` double quotes).
+/// embedded commas/newlines, and escaped `""` double quotes) directly on UTF-8 bytes.
 pub fn parse_csv_rfc4180(input: &str) -> Result<Vec<Vec<String>>, ImportError> {
     let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
-    let mut current_field = String::new();
-    let mut in_quotes = false;
-    let mut field_started = false;
+    let mut pos = 0usize;
 
-    let chars: Vec<char> = cleaned.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_quotes {
-            if ch == '"' {
-                if i + 1 < chars.len() && chars[i + 1] == '"' {
-                    current_field.push('"');
-                    i += 2;
-                    continue;
-                } else {
-                    in_quotes = false;
-                    i += 1;
-                    continue;
-                }
-            } else {
-                current_field.push(ch);
-                i += 1;
-                continue;
-            }
-        } else {
-            match ch {
-                '"' if !field_started => {
-                    in_quotes = true;
-                    field_started = true;
-                    i += 1;
-                }
-                ',' => {
-                    current_row.push(std::mem::take(&mut current_field));
-                    field_started = false;
-                    i += 1;
-                }
-                '\r' => {
-                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    current_row.push(std::mem::take(&mut current_field));
-                    if !(current_row.len() == 1 && current_row[0].is_empty()) {
-                        rows.push(std::mem::take(&mut current_row));
-                    } else {
-                        current_row.clear();
-                    }
-                    field_started = false;
-                }
-                '\n' => {
-                    i += 1;
-                    current_row.push(std::mem::take(&mut current_field));
-                    if !(current_row.len() == 1 && current_row[0].is_empty()) {
-                        rows.push(std::mem::take(&mut current_row));
-                    } else {
-                        current_row.clear();
-                    }
-                    field_started = false;
-                }
-                other => {
-                    current_field.push(other);
-                    field_started = true;
-                    i += 1;
-                }
-            }
-        }
-    }
-
-    if in_quotes {
-        return Err(ImportError::InvalidCsv("Unterminated quoted CSV field".into()));
-    }
-    if field_started || !current_row.is_empty() {
-        current_row.push(current_field);
-        if !(current_row.len() == 1 && current_row[0].is_empty()) {
-            rows.push(current_row);
-        }
+    while parse_next_csv_row(cleaned, &mut pos, &mut current_row)? {
+        let cap = current_row.len();
+        rows.push(std::mem::replace(&mut current_row, Vec::with_capacity(cap)));
     }
 
     Ok(rows)
@@ -210,65 +283,198 @@ fn encode_csv_row_rfc4180(fields: &[String]) -> String {
 // FORMAT AUTO-DETECTION
 // ============================================================================
 
-fn is_encrypted_singularity_json(val: &Value) -> bool {
-    if val.get("ciphertext_base64").is_some() {
-        return true;
-    }
-    val.get("magic")
-        .and_then(|v| v.as_str())
-        .map(|m| {
-            m.starts_with("SINGULARITY-EXPORT-ENCRYPTED-")
-                || m.starts_with("SINGULARITY-VAULT-")
-        })
-        .unwrap_or(false)
+/// JSON field shape recorded by [`ImportJsonProbe`] without allocating nested `serde_json::Value` trees.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ProbeFieldKind {
+    #[default]
+    Missing,
+    Other,
+    Array,
+    Object,
 }
 
-/// Auto-detects the source password manager format from raw CSV or JSON content.
-pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
-    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
-    if trimmed.is_empty() {
-        return Err(ImportError::UnknownFormat("Input is empty".into()));
+impl ProbeFieldKind {
+    fn is_present(self) -> bool {
+        self != Self::Missing
+    }
+    fn is_array(self) -> bool {
+        self == Self::Array
+    }
+    fn is_object(self) -> bool {
+        self == Self::Object
+    }
+}
+
+impl<'de> Deserialize<'de> for ProbeFieldKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+        impl<'de> Visitor<'de> for KindVisitor {
+            type Value = ProbeFieldKind;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProbeFieldKind::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ProbeFieldKind::Array)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ProbeFieldKind::Object)
+            }
+        }
+        deserializer.deserialize_any(KindVisitor)
+    }
+}
+
+fn deserialize_opt_str_or_ignore<'de, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptStrVisitor;
+    impl<'de> Visitor<'de> for OptStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional JSON string")
+        }
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_string())))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptStrVisitor)
+}
+
+/// Lightweight streaming JSON top-level schema probe avoiding `serde_json::Value` DOM allocation.
+#[derive(Deserialize)]
+struct ImportJsonProbe<'a> {
+    #[serde(default)]
+    ciphertext_base64: ProbeFieldKind,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_str_or_ignore")]
+    magic: Option<Cow<'a, str>>,
+    #[serde(default)]
+    accounts: ProbeFieldKind,
+    #[serde(default)]
+    version: ProbeFieldKind,
+    #[serde(default)]
+    vaults: ProbeFieldKind,
+    #[serde(default)]
+    schema_version: ProbeFieldKind,
+    #[serde(default)]
+    singularity_export_version: ProbeFieldKind,
+    #[serde(default)]
+    items: ProbeFieldKind,
+    #[serde(default)]
+    folders: ProbeFieldKind,
+    #[serde(default)]
+    passkeys: ProbeFieldKind,
+    #[serde(default)]
+    credentials: ProbeFieldKind,
+}
+
+impl ImportJsonProbe<'_> {
+    fn is_encrypted_singularity(&self) -> bool {
+        if self.ciphertext_base64.is_present() {
+            return true;
+        }
+        self.magic
+            .as_deref()
+            .map(|m| {
+                m.starts_with("SINGULARITY-EXPORT-ENCRYPTED-")
+                    || m.starts_with("SINGULARITY-VAULT-")
+            })
+            .unwrap_or(false)
     }
 
-    if trimmed.starts_with('{') {
-        let val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
-        if is_encrypted_singularity_json(&val) {
-            return Err(ImportError::InvalidJson(
-                "Encrypted Singularity vault or export must be decrypted before plaintext import"
-                    .into(),
-            ));
-        }
-        if val.get("accounts").and_then(|v| v.as_array()).is_some()
-            && val.get("version").is_some()
-        {
-            return Ok(ImportFormat::FidoCxf);
-        }
-        if val.get("vaults").and_then(|v| v.as_object()).is_some() {
-            return Ok(ImportFormat::ProtonPassJson);
-        }
-        if val.get("schema_version").is_some()
-            || val.get("singularity_export_version").is_some()
-            || val
-                .get("magic")
-                .and_then(|v| v.as_str())
-                .map(|m| m.starts_with("SINGULARITY-"))
-                .unwrap_or(false)
-        {
-            return Ok(ImportFormat::SingularityJson);
-        }
-        if val.get("items").and_then(|v| v.as_array()).is_some() {
-            return Ok(ImportFormat::BitwardenJson);
-        }
-        return Err(ImportError::UnknownFormat(
-            "Unrecognized JSON vault schema".into(),
+    fn has_singularity_plaintext_key(&self) -> bool {
+        self.items.is_present()
+            || self.folders.is_present()
+            || self.passkeys.is_present()
+            || self.credentials.is_present()
+    }
+}
+
+fn detect_json_import_format(trimmed: &str) -> Result<ImportFormat, ImportError> {
+    let probe: ImportJsonProbe<'_> =
+        serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+    if probe.is_encrypted_singularity() {
+        return Err(ImportError::InvalidJson(
+            "Encrypted Singularity vault or export must be decrypted before plaintext import"
+                .into(),
         ));
     }
+    if probe.accounts.is_array() && probe.version.is_present() {
+        return Ok(ImportFormat::FidoCxf);
+    }
+    if probe.vaults.is_object() {
+        return Ok(ImportFormat::ProtonPassJson);
+    }
+    if probe.schema_version.is_present()
+        || probe.singularity_export_version.is_present()
+        || probe
+            .magic
+            .as_deref()
+            .map(|m| m.starts_with("SINGULARITY-"))
+            .unwrap_or(false)
+    {
+        return Ok(ImportFormat::SingularityJson);
+    }
+    if probe.items.is_array() {
+        return Ok(ImportFormat::BitwardenJson);
+    }
+    Err(ImportError::UnknownFormat(
+        "Unrecognized JSON vault schema".into(),
+    ))
+}
 
-    let rows = parse_csv_rfc4180(trimmed)?;
-    let header_row = rows
-        .first()
-        .ok_or_else(|| ImportError::UnknownFormat("Empty CSV input".into()))?;
+fn detect_csv_format_from_headers(header_row: &[String]) -> Result<ImportFormat, ImportError> {
     let headers: Vec<String> = header_row
         .iter()
         .map(|h| h.trim().to_ascii_lowercase())
@@ -309,6 +515,22 @@ pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
         "Unrecognized CSV header columns: {:?}",
         headers
     )))
+}
+
+/// Auto-detects the source password manager format from raw CSV or JSON content.
+pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
+    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    if trimmed.is_empty() {
+        return Err(ImportError::UnknownFormat("Input is empty".into()));
+    }
+
+    if trimmed.starts_with('{') {
+        return detect_json_import_format(trimmed);
+    }
+
+    let header_row = parse_csv_header_row(trimmed)?
+        .ok_or_else(|| ImportError::UnknownFormat("Empty CSV input".into()))?;
+    detect_csv_format_from_headers(&header_row)
 }
 
 // ============================================================================
@@ -366,6 +588,7 @@ fn apply_totp_str(login: &mut LoginPayload, raw_totp: &str, warnings: &mut Vec<S
 
 fn get_or_create_folder(
     folders: &mut Vec<VaultFolder>,
+    folder_by_lower_name: &mut HashMap<String, String>,
     folder_name: &str,
     now_unix: u64,
 ) -> Option<String> {
@@ -373,11 +596,9 @@ fn get_or_create_folder(
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(existing) = folders
-        .iter()
-        .find(|f| f.name.eq_ignore_ascii_case(trimmed))
-    {
-        return Some(existing.id.clone());
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(existing_id) = folder_by_lower_name.get(&lower) {
+        return Some(existing_id.clone());
     }
     let id = format!("folder-imp-{}", folders.len() + 1);
     folders.push(VaultFolder {
@@ -389,6 +610,7 @@ fn get_or_create_folder(
         revision: 1,
         updated_at_unix: now_unix,
     });
+    folder_by_lower_name.insert(lower, id.clone());
     Some(id)
 }
 
@@ -440,18 +662,18 @@ fn make_login_item(
     item
 }
 
-fn parse_csv_bundle(
+fn parse_csv_bundle_from_rows(
     format: ImportFormat,
-    input: &str,
+    rows: &[Vec<String>],
     now_unix: u64,
 ) -> Result<ParsedBundle, ImportError> {
-    let rows = parse_csv_rfc4180(input)?;
     if rows.is_empty() {
         return Err(ImportError::InvalidCsv("Empty CSV document".into()));
     }
     let cols = col_map(&rows[0]);
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(rows.len().saturating_sub(1));
     let mut folders = Vec::new();
+    let mut folder_by_lower_name: HashMap<String, String> = HashMap::new();
     let mut warnings = Vec::new();
 
     for (idx, row) in rows.iter().skip(1).enumerate() {
@@ -471,7 +693,8 @@ fn parse_csv_bundle(
                     get_col(row, &cols, &["favorite"]).to_ascii_lowercase().as_str(),
                     "1" | "true" | "yes"
                 );
-                let fid = get_or_create_folder(&mut folders, folder, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
                 items.push(make_login_item(
                     idx,
                     "chrome",
@@ -509,7 +732,8 @@ fn parse_csv_bundle(
             ImportFormat::BitwardenCsv => {
                 let item_type = get_col(row, &cols, &["type"]).to_ascii_lowercase();
                 let folder = get_col(row, &cols, &["folder"]);
-                let fid = get_or_create_folder(&mut folders, folder, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
                 let fav = matches!(
                     get_col(row, &cols, &["favorite"]).to_ascii_lowercase().as_str(),
                     "1" | "true"
@@ -599,7 +823,8 @@ fn parse_csv_bundle(
             }
             ImportFormat::KeePassCsv => {
                 let group = get_col(row, &cols, &["group"]);
-                let fid = get_or_create_folder(&mut folders, group, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, group, now_unix);
                 let title = get_col(row, &cols, &["title", "account"]);
                 let url = get_col(row, &cols, &["url", "web site"]);
                 let user = get_col(row, &cols, &["username", "login name"]);
@@ -636,7 +861,8 @@ fn parse_csv_bundle(
                 let totp = get_col(row, &cols, &["totp"]);
                 let note = get_col(row, &cols, &["note"]);
                 let vault = get_col(row, &cols, &["vault"]);
-                let fid = get_or_create_folder(&mut folders, vault, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, vault, now_unix);
                 items.push(make_login_item(
                     idx,
                     "proton-csv",
@@ -667,7 +893,8 @@ fn parse_csv_bundle(
                 let totp = get_col(row, &cols, &["otpsecret"]);
                 let note = get_col(row, &cols, &["note"]);
                 let cat = get_col(row, &cols, &["category"]);
-                let fid = get_or_create_folder(&mut folders, cat, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, cat, now_unix);
                 items.push(make_login_item(
                     idx,
                     "dashlane",
@@ -695,7 +922,8 @@ fn parse_csv_bundle(
                     get_col(row, &cols, &["fav"]).to_ascii_lowercase().as_str(),
                     "1" | "true"
                 );
-                let fid = get_or_create_folder(&mut folders, group, now_unix);
+                let fid =
+                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, group, now_unix);
                 if url.eq_ignore_ascii_case("http://sn") {
                     let mut it = VaultItem::new(
                         format!("lp-{}", idx + 1),
@@ -736,6 +964,15 @@ fn parse_csv_bundle(
         passkeys: Vec::new(),
         warnings,
     })
+}
+
+fn parse_csv_bundle(
+    format: ImportFormat,
+    input: &str,
+    now_unix: u64,
+) -> Result<ParsedBundle, ImportError> {
+    let rows = parse_csv_rfc4180(input)?;
+    parse_csv_bundle_from_rows(format, &rows, now_unix)
 }
 
 fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
@@ -964,6 +1201,7 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
 
     let mut items = Vec::new();
     let mut folders = Vec::new();
+    let mut folder_by_lower_name: HashMap<String, String> = HashMap::new();
     let mut warnings = Vec::new();
 
     for (vault_id, vault_val) in vaults {
@@ -971,7 +1209,8 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or(vault_id);
-        let fid = get_or_create_folder(&mut folders, vault_name, now_unix);
+        let fid =
+            get_or_create_folder(&mut folders, &mut folder_by_lower_name, vault_name, now_unix);
         let Some(v_items) = vault_val.get("items").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -1085,26 +1324,22 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
 
 fn parse_singularity_json(input: &str) -> Result<ParsedBundle, ImportError> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
-    let val: Value =
+    let probe: ImportJsonProbe<'_> =
         serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
-    if is_encrypted_singularity_json(&val) {
+    if probe.is_encrypted_singularity() {
         return Err(ImportError::InvalidJson(
             "Encrypted Singularity vault or export must be decrypted before plaintext import"
                 .into(),
         ));
     }
-    let has_plaintext_key = val.get("items").is_some()
-        || val.get("folders").is_some()
-        || val.get("passkeys").is_some()
-        || val.get("credentials").is_some();
-    if !has_plaintext_key {
+    if !probe.has_singularity_plaintext_key() {
         return Err(ImportError::InvalidJson(
             "Singularity plaintext JSON must contain at least one of: items, folders, passkeys, credentials"
                 .into(),
         ));
     }
     let payload: VaultPlaintextPayloadV2 =
-        serde_json::from_value(val).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     Ok(ParsedBundle {
         items: payload.items,
         folders: payload.folders,
@@ -1192,21 +1427,18 @@ fn items_content_equal(a: &VaultItem, b: &VaultItem) -> bool {
     }
 }
 
-/// Parses an import payload (auto-detecting format if `format_override` is `None`) and classifies
-/// every incoming entry into `new_items`, exact `duplicates`, or `conflicts` against `existing_items`.
-pub fn preview_import(
+/// Classifies an already-parsed import bundle into `new_items`, exact `duplicates`, and
+/// `conflicts` against `existing_items` without re-serializing or re-parsing.
+pub(crate) fn preview_import_from_bundle(
     existing_items: &[VaultItem],
-    input: &str,
-    format_override: Option<ImportFormat>,
-    now_unix: u64,
-) -> Result<ImportPreview, ImportError> {
-    let format = match format_override {
-        Some(f) => f,
-        None => detect_import_format(input)?,
-    };
-    let bundle = parse_bundle(format, input, now_unix)?;
-
-    let mut existing_by_key: HashMap<String, &VaultItem> = HashMap::new();
+    format: ImportFormat,
+    items: Vec<VaultItem>,
+    folders: Vec<VaultFolder>,
+    passkeys: Vec<StoredPasskeyCredential>,
+    warnings: Vec<String>,
+) -> ImportPreview {
+    let mut existing_by_key: HashMap<String, &VaultItem> =
+        HashMap::with_capacity(existing_items.len());
     for ex in existing_items {
         if !ex.is_trashed() {
             existing_by_key.insert(item_identity_key(ex), ex);
@@ -1217,7 +1449,7 @@ pub fn preview_import(
     let mut duplicates = Vec::new();
     let mut conflicts = Vec::new();
 
-    for incoming in bundle.items {
+    for incoming in items {
         let key = item_identity_key(&incoming);
         if let Some(&existing) = existing_by_key.get(&key) {
             if items_content_equal(existing, &incoming) {
@@ -1235,71 +1467,124 @@ pub fn preview_import(
         }
     }
 
-    Ok(ImportPreview {
+    ImportPreview {
         format,
         new_items,
         duplicates,
         conflicts,
-        folders: bundle.folders,
-        passkeys: bundle.passkeys,
-        warnings: bundle.warnings,
-    })
+        folders,
+        passkeys,
+        warnings,
+    }
 }
 
-/// Atomically applies an [`ImportPreview`] onto `payload` using `resolution` (`Skip`, `Overwrite`,
-/// or `KeepBoth`). Stages all mutations on a clone before committing so partial failures never
-/// corrupt the vault state.
+/// Parses an import payload (auto-detecting format if `format_override` is `None`) in a single pass
+/// for CSV and classifies every incoming entry into `new_items`, exact `duplicates`, or `conflicts`
+/// against `existing_items`.
+pub fn preview_import(
+    existing_items: &[VaultItem],
+    input: &str,
+    format_override: Option<ImportFormat>,
+    now_unix: u64,
+) -> Result<ImportPreview, ImportError> {
+    let (format, bundle) = match format_override {
+        Some(f) => (f, parse_bundle(f, input, now_unix)?),
+        None => {
+            let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+            if trimmed.is_empty() {
+                return Err(ImportError::UnknownFormat("Input is empty".into()));
+            }
+            if trimmed.starts_with('{') {
+                let f = detect_json_import_format(trimmed)?;
+                let b = parse_bundle(f, input, now_unix)?;
+                (f, b)
+            } else {
+                // Single-pass CSV: parse once, detect format from header row, convert rows directly
+                let rows = parse_csv_rfc4180(input)?;
+                let header_row = rows
+                    .first()
+                    .ok_or_else(|| ImportError::UnknownFormat("Empty CSV input".into()))?;
+                let f = detect_csv_format_from_headers(header_row)?;
+                let b = parse_csv_bundle_from_rows(f, &rows, now_unix)?;
+                (f, b)
+            }
+        }
+    };
+
+    Ok(preview_import_from_bundle(
+        existing_items,
+        format,
+        bundle.items,
+        bundle.folders,
+        bundle.passkeys,
+        bundle.warnings,
+    ))
+}
+
+/// Atomically applies an [`ImportPreview`] onto `payload` in O(N + K + F + P) using `resolution`
+/// (`Skip`, `Overwrite`, or `KeepBoth`). Because this commit step is infallible, mutations are
+/// applied in-place without cloning the vault or its multi-megabyte attachments.
 pub fn apply_import_atomic(
     payload: &mut VaultPlaintextPayloadV2,
     preview: ImportPreview,
     resolution: ConflictResolution,
     now_unix: u64,
 ) -> ImportApplyResult {
-    let mut staged = payload.clone();
     let mut result = ImportApplyResult::default();
 
-    // 1. Merge folders (remapping folder IDs by case-insensitive name if already present,
-    //    and assigning collision-free IDs for newly added folders)
-    let ensure_unique_folder_id = |folders: &[VaultFolder], base_id: &str| -> String {
+    // 1. Pre-index folders by lowercased name and by ID for O(1) deduplication and collision-free IDs
+    let mut folder_by_lower_name: HashMap<String, String> =
+        HashMap::with_capacity(payload.folders.len() + preview.folders.len());
+    let mut existing_folder_ids: HashSet<String> =
+        HashSet::with_capacity(payload.folders.len() + preview.folders.len());
+    for f in &payload.folders {
+        folder_by_lower_name
+            .entry(f.name.to_ascii_lowercase())
+            .or_insert_with(|| f.id.clone());
+        existing_folder_ids.insert(f.id.clone());
+    }
+
+    let ensure_unique_folder_id = |ids: &mut HashSet<String>, base_id: &str| -> String {
         let base = if base_id.trim().is_empty() {
             "folder-imp"
         } else {
             base_id
         };
-        if !folders.iter().any(|f| f.id == base) {
-            return base.to_string();
+        if !ids.contains(base) {
+            let s = base.to_string();
+            ids.insert(s.clone());
+            return s;
         }
         let mut n = 1usize;
         loop {
             let cand = format!("{}-copy-{}", base, n);
-            if !folders.iter().any(|f| f.id == cand) {
+            if !ids.contains(&cand) {
+                ids.insert(cand.clone());
                 return cand;
             }
             n += 1;
         }
     };
 
-    let mut folder_id_remap: HashMap<String, String> = HashMap::new();
-    let added_folders_start = staged.folders.len();
+    let mut folder_id_remap: HashMap<String, String> = HashMap::with_capacity(preview.folders.len());
+    let added_folders_start = payload.folders.len();
     for mut folder in preview.folders {
-        if let Some(existing) = staged
-            .folders
-            .iter()
-            .find(|f| f.name.eq_ignore_ascii_case(&folder.name))
-        {
-            folder_id_remap.insert(folder.id.clone(), existing.id.clone());
+        let lower_name = folder.name.to_ascii_lowercase();
+        if let Some(existing_id) = folder_by_lower_name.get(&lower_name) {
+            folder_id_remap.insert(folder.id, existing_id.clone());
         } else {
             let old_id = folder.id.clone();
-            let unique_id = ensure_unique_folder_id(&staged.folders, &old_id);
+            let unique_id = ensure_unique_folder_id(&mut existing_folder_ids, &old_id);
             folder.id = unique_id.clone();
-            folder_id_remap.insert(old_id, unique_id);
-            staged.folders.push(folder);
+            folder_id_remap.insert(old_id, unique_id.clone());
+            folder_by_lower_name.insert(lower_name, unique_id);
+            payload.folders.push(folder);
             result.folders_added += 1;
         }
     }
 
     // Second pass: remap parent_id for newly added hierarchical folders (e.g. CXF collections)
-    for folder in &mut staged.folders[added_folders_start..] {
+    for folder in &mut payload.folders[added_folders_start..] {
         if let Some(ref pid) = folder.parent_id {
             if let Some(mapped) = folder_id_remap.get(pid) {
                 if mapped != &folder.id {
@@ -1319,15 +1604,21 @@ pub fn apply_import_atomic(
         }
     };
 
-    // Helper to ensure unique item IDs
-    let ensure_unique_id = |items: &[VaultItem], base_id: &str| -> String {
-        if !items.iter().any(|i| i.id == base_id) {
+    // Pre-index existing items by ID for O(1) uniqueness checks and O(1) Overwrite lookups
+    let mut item_idx_by_id: HashMap<String, usize> =
+        HashMap::with_capacity(payload.items.len() + preview.new_items.len());
+    for (idx, it) in payload.items.iter().enumerate() {
+        item_idx_by_id.entry(it.id.clone()).or_insert(idx);
+    }
+
+    let ensure_unique_id = |map: &HashMap<String, usize>, base_id: &str| -> String {
+        if !map.contains_key(base_id) {
             return base_id.to_string();
         }
         let mut n = 1usize;
         loop {
             let cand = format!("{}-copy-{}", base_id, n);
-            if !items.iter().any(|i| i.id == cand) {
+            if !map.contains_key(&cand) {
                 return cand;
             }
             n += 1;
@@ -1335,10 +1626,13 @@ pub fn apply_import_atomic(
     };
 
     // 2. Add new items
+    payload.items.reserve(preview.new_items.len());
     for mut item in preview.new_items {
         remap_folder(&mut item);
-        item.id = ensure_unique_id(&staged.items, &item.id);
-        staged.items.push(item);
+        item.id = ensure_unique_id(&item_idx_by_id, &item.id);
+        let new_idx = payload.items.len();
+        item_idx_by_id.insert(item.id.clone(), new_idx);
+        payload.items.push(item);
         result.added += 1;
     }
 
@@ -1354,24 +1648,19 @@ pub fn apply_import_atomic(
                 result.skipped += 1;
             }
             ConflictResolution::Overwrite => {
-                if let Some(existing) = staged
-                    .items
-                    .iter_mut()
-                    .find(|i| i.id == conflict.existing_item_id)
-                {
-                    // Preserve password history when overwriting a Login item
+                if let Some(&existing_idx) = item_idx_by_id.get(&conflict.existing_item_id) {
+                    let existing = &mut payload.items[existing_idx];
+                    // Preserve password history when overwriting a Login item without cloning secrets
                     if let (
                         VaultItemKind::Login(ref mut ex_login),
-                        VaultItemKind::Login(ref inc_login),
-                    ) = (&mut existing.kind, &incoming.kind)
+                        VaultItemKind::Login(ref mut inc_login),
+                    ) = (&mut existing.kind, &mut incoming.kind)
                     {
-                        let mut updated_login = inc_login.clone();
-                        updated_login.password_history = ex_login.password_history.clone();
-                        let old_pw = ex_login.password.clone();
-                        let new_pw = inc_login.password.clone();
-                        updated_login.password = old_pw;
-                        updated_login.update_password(new_pw, now_unix);
-                        existing.kind = VaultItemKind::Login(updated_login);
+                        let new_pw = std::mem::take(&mut inc_login.password);
+                        inc_login.password_history = std::mem::take(&mut ex_login.password_history);
+                        inc_login.password = std::mem::take(&mut ex_login.password);
+                        inc_login.update_password(new_pw, now_unix);
+                        existing.kind = incoming.kind;
                         existing.password_updated_at_unix = Some(now_unix);
                     } else {
                         existing.kind = incoming.kind;
@@ -1381,34 +1670,41 @@ pub fn apply_import_atomic(
                     existing.revision = existing.revision.saturating_add(1);
                     result.overwritten += 1;
                 } else {
-                    incoming.id = ensure_unique_id(&staged.items, &incoming.id);
-                    staged.items.push(incoming);
+                    incoming.id = ensure_unique_id(&item_idx_by_id, &incoming.id);
+                    let new_idx = payload.items.len();
+                    item_idx_by_id.insert(incoming.id.clone(), new_idx);
+                    payload.items.push(incoming);
                     result.added += 1;
                 }
             }
             ConflictResolution::KeepBoth => {
-                incoming.id = ensure_unique_id(&staged.items, &incoming.id);
+                incoming.id = ensure_unique_id(&item_idx_by_id, &incoming.id);
                 incoming.name = format!("{} (Imported)", incoming.name);
-                staged.items.push(incoming);
+                let new_idx = payload.items.len();
+                item_idx_by_id.insert(incoming.id.clone(), new_idx);
+                payload.items.push(incoming);
                 result.kept_both += 1;
             }
         }
     }
 
-    // 5. Merge passkeys (deduplicated by credential_id_hex)
-    for pk in preview.passkeys {
-        if !staged
-            .passkeys
-            .iter()
-            .any(|p| p.credential_id_hex.eq_ignore_ascii_case(&pk.credential_id_hex))
-        {
-            staged.passkeys.push(pk);
-            result.passkeys_added += 1;
+    // 5. Merge passkeys in O(P) (deduplicated case-insensitively by credential_id_hex)
+    if !preview.passkeys.is_empty() {
+        let mut existing_passkeys: HashSet<String> =
+            HashSet::with_capacity(payload.passkeys.len() + preview.passkeys.len());
+        for p in &payload.passkeys {
+            existing_passkeys.insert(p.credential_id_hex.to_ascii_lowercase());
+        }
+        for pk in preview.passkeys {
+            let key = pk.credential_id_hex.to_ascii_lowercase();
+            if existing_passkeys.insert(key) {
+                payload.passkeys.push(pk);
+                result.passkeys_added += 1;
+            }
         }
     }
 
-    staged.bump_revision(now_unix);
-    *payload = staged;
+    payload.bump_revision(now_unix);
     result
 }
 
@@ -1519,8 +1815,9 @@ pub fn export_to_encrypted_json(
     let (salt, xnonce) = generate_salt_and_xnonce();
     let key = DerivedVaultKey::derive_argon2id(export_password, &salt, kdf_config)?;
 
-    let mut pt =
-        serde_json::to_vec(payload).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(estimate_v2_payload_json_capacity(payload)));
+    serde_json::to_writer(&mut *buf, payload)
+        .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     let aad = build_export_aad(
         SINGULARITY_ENCRYPTED_EXPORT_MAGIC,
         now_unix,
@@ -1528,9 +1825,7 @@ pub fn export_to_encrypted_json(
         &salt,
         &xnonce,
     );
-    let enc = key.encrypt_xchacha20_poly1305(&pt, &xnonce, &aad);
-    pt.zeroize();
-    let ct = enc?;
+    key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
 
     let env = EncryptedJsonExportEnvelope {
         magic: SINGULARITY_ENCRYPTED_EXPORT_MAGIC.to_string(),
@@ -1538,7 +1833,7 @@ pub fn export_to_encrypted_json(
         kdf_config,
         salt_base64: BASE64.encode(salt),
         xnonce_base64: BASE64.encode(xnonce),
-        ciphertext_base64: BASE64.encode(ct),
+        ciphertext_base64: BASE64.encode(&*buf),
     };
     serde_json::to_string_pretty(&env).map_err(|e| ImportError::InvalidJson(e.to_string()))
 }
@@ -1555,19 +1850,9 @@ pub fn import_from_encrypted_json(
     }
     env.kdf_config.validate_bounds()?;
 
-    let salt: [u8; 32] = BASE64
-        .decode(&env.salt_base64)
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?
-        .try_into()
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    let xnonce: [u8; 24] = BASE64
-        .decode(&env.xnonce_base64)
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?
-        .try_into()
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    let ct = BASE64
-        .decode(&env.ciphertext_base64)
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+    let salt = decode_32_b64(&env.salt_base64)?;
+    let xnonce = decode_24_b64(&env.xnonce_base64)?;
+    let mut buf = decode_b64_zeroizing(&env.ciphertext_base64)?;
 
     let key = DerivedVaultKey::derive_argon2id(export_password, &salt, env.kdf_config)?;
     let aad = build_export_aad(
@@ -1577,11 +1862,9 @@ pub fn import_from_encrypted_json(
         &salt,
         &xnonce,
     );
-    let mut pt = key.decrypt_xchacha20_poly1305(&ct, &xnonce, &aad)?;
-    let parsed = serde_json::from_slice::<VaultPlaintextPayloadV2>(&pt)
-        .map_err(|e| ImportError::InvalidJson(e.to_string()));
-    pt.zeroize();
-    parsed
+    key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
+    serde_json::from_slice::<VaultPlaintextPayloadV2>(&buf)
+        .map_err(|e| ImportError::InvalidJson(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1954,5 +2237,202 @@ Proton,https://proton.me,alice@proton.me,proton-secret,mail";
             preview_import(&[], r#"{"schema_version":"V2"}"#, None, 2_000),
             Err(ImportError::InvalidJson(_))
         ));
+    }
+
+    #[test]
+    fn test_csv_byte_parser_utf8_quotes_crlf_and_header_probe() {
+        // Multi-byte UTF-8 (accents, CJK, emoji), BOM, CRLF/CR/LF, escaped quotes, embedded commas/newlines,
+        // blank lines, and trailing empty field at EOF
+        let csv = "\u{FEFF}name,url,username,password,note\r\n\
+                   \r\n\
+                   \"Café 🔐, 日本語\",https://cafe.example,étudiant@例え.jp,\"p\"\"w\r\nline2\",\"hello, \"\"world\"\"\"\r\n\
+                   Simple,https://simple.example,bob,secret,\n\
+                   CRLine,https://cr.example,carol,pw3,end\r\
+                   Trailing,https://eof.example,dave,pw4,";
+
+        let header = parse_csv_header_row(csv).unwrap().unwrap();
+        assert_eq!(header, vec!["name", "url", "username", "password", "note"]);
+
+        let rows = parse_csv_rfc4180(csv).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1], vec!["Café 🔐, 日本語", "https://cafe.example", "étudiant@例え.jp", "p\"w\r\nline2", "hello, \"world\""]);
+        assert_eq!(rows[2], vec!["Simple", "https://simple.example", "bob", "secret", ""]);
+        assert_eq!(rows[3], vec!["CRLine", "https://cr.example", "carol", "pw3", "end"]);
+        assert_eq!(rows[4], vec!["Trailing", "https://eof.example", "dave", "pw4", ""]);
+
+        // Single-pass preview_import matches auto-detected format and parses all 4 UTF-8 items
+        let preview = preview_import(&[], csv, None, 1_000).unwrap();
+        assert_eq!(preview.format, ImportFormat::ChromeCsv);
+        assert_eq!(preview.new_items.len(), 4);
+        assert_eq!(preview.new_items[0].name, "Café 🔐, 日本語");
+
+        // Unterminated quote must still fail with InvalidCsv
+        let bad_csv = "name,url,username,password\n\"unterminated,https://a.com,u,p";
+        assert!(matches!(
+            parse_csv_rfc4180(bad_csv),
+            Err(ImportError::InvalidCsv(_))
+        ));
+    }
+
+    #[test]
+    fn test_apply_import_1000_plus_1000_items_conflicts_and_attachments() {
+        use crate::crypto::{seal_attachment_chunks, unseal_attachment_chunks, DataEncryptionKey};
+
+        let dek = DataEncryptionKey::generate();
+        let attachment_blob = vec![0xD7u8; 256 * 1024];
+        let sealed_att = seal_attachment_chunks(
+            &dek,
+            "att-large",
+            "keys.bin",
+            "application/octet-stream",
+            &attachment_blob,
+        )
+        .unwrap();
+
+        let make_base_vault = || {
+            let mut v = VaultPlaintextPayloadV2::default();
+            v.attachments.push(sealed_att.clone());
+            for f in 0..10 {
+                v.folders.push(VaultFolder {
+                    id: format!("ex-f-{}", f),
+                    name: format!("Folder {}", f),
+                    parent_id: None,
+                    icon: None,
+                    color: None,
+                    revision: 1,
+                    updated_at_unix: 1_000,
+                });
+            }
+            for i in 0..1_000 {
+                let mut lp = LoginPayload::default();
+                lp.username = format!("user{}", i);
+                lp.password = format!("old-pass-{}", i);
+                lp.uris = vec![VaultUriEntry::base_domain(format!(
+                    "https://svc{}.example.com",
+                    i
+                ))];
+                let mut it = VaultItem::new(
+                    format!("ex-{}", i),
+                    format!("Service {}", i),
+                    VaultItemKind::Login(lp),
+                    1_000,
+                );
+                it.folder_id = Some(format!("ex-f-{}", i % 10));
+                v.items.push(it);
+            }
+            v.passkeys
+                .push(StoredPasskeyCredential::enroll_new("svc0.example.com", "user0"));
+            v
+        };
+
+        // Build 1,000 incoming CSV rows:
+        // - 0..300: exact duplicates
+        // - 300..600: conflicts (different password)
+        // - 600..1000: brand new items (indices 1000..1400)
+        let mut csv = String::with_capacity(128 * 1024);
+        csv.push_str("name,url,username,password,folder,note\n");
+        for i in 0..300 {
+            csv.push_str(&format!(
+                "Service {},https://svc{}.example.com,user{},old-pass-{},Folder {},\n",
+                i,
+                i,
+                i,
+                i,
+                i % 10
+            ));
+        }
+        for i in 300..600 {
+            csv.push_str(&format!(
+                "Service {},https://svc{}.example.com,user{},rotated-pass-{},Folder {},updated\n",
+                i,
+                i,
+                i,
+                i,
+                i % 10
+            ));
+        }
+        for i in 1_000..1_400 {
+            csv.push_str(&format!(
+                "Service {},https://svc{}.example.com,user{},brand-new-{},Folder {},\n",
+                i,
+                i,
+                i,
+                i,
+                i % 15
+            ));
+        }
+
+        // 1. Overwrite policy
+        let mut v_overwrite = make_base_vault();
+        let prev_ow = preview_import(&v_overwrite.items, &csv, None, 2_000).unwrap();
+        assert_eq!(prev_ow.duplicates.len(), 300);
+        assert_eq!(prev_ow.conflicts.len(), 300);
+        assert_eq!(prev_ow.new_items.len(), 400);
+        let res_ow = apply_import_atomic(
+            &mut v_overwrite,
+            prev_ow,
+            ConflictResolution::Overwrite,
+            2_000,
+        );
+        assert_eq!(res_ow.added, 400);
+        assert_eq!(res_ow.overwritten, 300);
+        assert_eq!(res_ow.skipped, 300);
+        assert_eq!(res_ow.folders_added, 5); // Folder 10..15
+        assert_eq!(v_overwrite.items.len(), 1_400);
+        // Verify attachment preserved verbatim and password history kept on overwritten item
+        assert_eq!(v_overwrite.attachments.len(), 1);
+        assert_eq!(
+            unseal_attachment_chunks(&dek, &v_overwrite.attachments[0]).unwrap(),
+            attachment_blob
+        );
+        if let VaultItemKind::Login(ref l) = v_overwrite.items[300].kind {
+            assert_eq!(l.password, "rotated-pass-300");
+            assert_eq!(l.password_history.len(), 1);
+            assert_eq!(l.password_history[0].password, "old-pass-300");
+        } else {
+            panic!("Expected login item at index 300");
+        }
+
+        // 2. KeepBoth policy
+        let mut v_both = make_base_vault();
+        let prev_both = preview_import(&v_both.items, &csv, None, 2_000).unwrap();
+        let res_both =
+            apply_import_atomic(&mut v_both, prev_both, ConflictResolution::KeepBoth, 2_000);
+        assert_eq!(res_both.added, 400);
+        assert_eq!(res_both.kept_both, 300);
+        assert_eq!(res_both.skipped, 300);
+        assert_eq!(v_both.items.len(), 1_700);
+        let unique_ids: HashSet<&str> = v_both.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 1_700, "all item IDs must remain unique");
+        assert_eq!(v_both.attachments.len(), 1);
+
+        // 3. Skip policy
+        let mut v_skip = make_base_vault();
+        let prev_skip = preview_import(&v_skip.items, &csv, None, 2_000).unwrap();
+        let res_skip = apply_import_atomic(&mut v_skip, prev_skip, ConflictResolution::Skip, 2_000);
+        assert_eq!(res_skip.added, 400);
+        assert_eq!(res_skip.skipped, 600);
+        assert_eq!(v_skip.items.len(), 1_400);
+        if let VaultItemKind::Login(ref l) = v_skip.items[300].kind {
+            assert_eq!(l.password, "old-pass-300");
+        } else {
+            panic!("Expected login item at index 300");
+        }
+
+        // 4. Encrypted JSON export/import roundtrip (in-place AEAD) with attachments intact
+        let fast_kdf = Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let enc_json =
+            export_to_encrypted_json(&v_overwrite, b"bulk-export-pw", fast_kdf, 3_000).unwrap();
+        let dec = import_from_encrypted_json(&enc_json, b"bulk-export-pw").unwrap();
+        assert_eq!(dec.items.len(), 1_400);
+        assert_eq!(dec.attachments.len(), 1);
+        assert_eq!(
+            unseal_attachment_chunks(&dek, &dec.attachments[0]).unwrap(),
+            attachment_blob
+        );
     }
 }
