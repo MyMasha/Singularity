@@ -323,6 +323,7 @@ pub struct EncryptedDnsResolver {
     cache: HashMap<String, CachedDnsEntry>,
     cache_order: VecDeque<(String, u64)>,
     cache_insert_seq: u64,
+    min_expires_at_unix: u64,
     custom_transport: Option<DohTransportFn>,
     allow_explicit_loopback: bool,
 }
@@ -349,6 +350,7 @@ impl EncryptedDnsResolver {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_insert_seq: 0,
+            min_expires_at_unix: u64::MAX,
             custom_transport: None,
             allow_explicit_loopback: false,
         }
@@ -365,6 +367,7 @@ impl EncryptedDnsResolver {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_insert_seq: 0,
+            min_expires_at_unix: u64::MAX,
             custom_transport: None,
             allow_explicit_loopback: false,
         }
@@ -465,9 +468,18 @@ impl EncryptedDnsResolver {
                 }
             }
 
-            // Purge any remaining expired entries if still at capacity.
-            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                self.cache.retain(|_, entry| entry.expires_at_unix > now);
+            // Purge any remaining expired entries only if at least one cached entry can be expired.
+            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES && self.min_expires_at_unix <= now {
+                let mut next_min = u64::MAX;
+                self.cache.retain(|_, entry| {
+                    if entry.expires_at_unix > now {
+                        next_min = next_min.min(entry.expires_at_unix);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.min_expires_at_unix = next_min;
             }
 
             // O(1) amortized FIFO eviction of oldest inserted entries.
@@ -515,6 +527,7 @@ impl EncryptedDnsResolver {
                 inserted_seq,
             },
         );
+        self.min_expires_at_unix = self.min_expires_at_unix.min(expires_at_unix);
     }
 
     /// Returns a sorted snapshot of all live (non-expired) DNS cache entries.
@@ -540,6 +553,7 @@ impl EncryptedDnsResolver {
         let n = self.cache.len();
         self.cache.clear();
         self.cache_order.clear();
+        self.min_expires_at_unix = u64::MAX;
         n
     }
 
@@ -2636,5 +2650,70 @@ mod tests {
                 good_ep
             );
         }
+    }
+
+    #[test]
+    fn test_dns_cache_expired_ttl_purged_before_fifo_and_5000_full_insertions() {
+        let mut resolver = EncryptedDnsResolver::from_preset(DnsProviderPreset::Cloudflare);
+        let make_rec = |host: String, ttl: u32| EncryptedDnsRecord {
+            query_hostname: host,
+            canonical_cname_chain: Vec::new(),
+            ipv4_addresses: vec!["93.184.216.34".into()],
+            ipv6_addresses: Vec::new(),
+            ech_config_base64: None,
+            ttl_seconds: ttl,
+        };
+
+        // 1. Fill cache to exact capacity with long-TTL records
+        for i in 0..MAX_DNS_CACHE_ENTRIES {
+            resolver.insert_cached_record(make_rec(format!("base-{i}.example.test"), 600));
+        }
+        assert_eq!(resolver.cache.len(), MAX_DNS_CACHE_ENTRIES);
+        assert!(resolver.min_expires_at_unix > now_unix_sec());
+
+        // 2. Simulate 5 short-TTL entries in the middle of the cache having expired
+        for i in 100..105usize {
+            let entry = resolver
+                .cache
+                .get_mut(&format!("base-{i}.example.test"))
+                .expect("middle entry present");
+            entry.expires_at_unix = 1;
+        }
+        resolver.min_expires_at_unix = 1;
+
+        // Inserting one new record must sweep the 5 expired entries BEFORE evicting base-0 via FIFO
+        resolver.insert_cached_record(make_rec("fresh-after-sweep.example.test".into(), 600));
+        for i in 100..105usize {
+            assert!(
+                !resolver.cache.contains_key(&format!("base-{i}.example.test")),
+                "expired entry base-{i} must be purged"
+            );
+        }
+        assert!(
+            resolver.cache.contains_key("base-0.example.test"),
+            "oldest live entry must survive when expired entries freed capacity"
+        );
+        assert!(resolver.cache.contains_key("fresh-after-sweep.example.test"));
+        assert_eq!(resolver.cache.len(), MAX_DNS_CACHE_ENTRIES - 5 + 1);
+        assert!(
+            resolver.min_expires_at_unix > now_unix_sec(),
+            "min_expires_at_unix must be recomputed to live minimum after sweep"
+        );
+
+        // 3. Perform 5,000 insertions against a full cache of live entries (O(1) amortized FIFO, no retain sweep)
+        for i in 0..5_000usize {
+            resolver.insert_cached_record(make_rec(format!("burst-{i}.example.test"), 600));
+        }
+        assert_eq!(resolver.cache.len(), MAX_DNS_CACHE_ENTRIES);
+        assert!(resolver.min_expires_at_unix > now_unix_sec());
+        assert!(!resolver.cache.contains_key("base-0.example.test"));
+        assert!(resolver.cache.contains_key("burst-4999.example.test"));
+        assert!(resolver
+            .cache
+            .contains_key(&format!("burst-{}.example.test", 5_000 - MAX_DNS_CACHE_ENTRIES)));
+
+        // 4. clear_cache resets min_expires_at_unix to u64::MAX
+        assert_eq!(resolver.clear_cache(), MAX_DNS_CACHE_ENTRIES);
+        assert_eq!(resolver.min_expires_at_unix, u64::MAX);
     }
 }

@@ -79,17 +79,15 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
     let mut hash_table = vec![u32::MAX; HASH_SIZE];
 
     let mut pos = 0usize;
-    let mut literals: Vec<u8> = Vec::with_capacity(128);
+    let mut literals = [0u8; 128];
+    let mut lit_len = 0usize;
 
-    let flush_literals = |lits: &mut Vec<u8>, dst: &mut Vec<u8>| {
-        let mut idx = 0;
-        while idx < lits.len() {
-            let chunk = (lits.len() - idx).min(128);
-            dst.push((chunk - 1) as u8); // 0x00..=0x7F => 1..=128 literal bytes
-            dst.extend_from_slice(&lits[idx..idx + chunk]);
-            idx += chunk;
+    let flush_literals = |lits: &[u8; 128], len: &mut usize, dst: &mut Vec<u8>| {
+        if *len > 0 {
+            dst.push((*len - 1) as u8); // 0x00..=0x7F => 1..=128 literal bytes
+            dst.extend_from_slice(&lits[..*len]);
+            *len = 0;
         }
-        lits.clear();
     };
 
     while pos < input.len() {
@@ -126,12 +124,12 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
         }
 
         if rle_len >= 3 && rle_len >= best_lz_len {
-            flush_literals(&mut literals, &mut out);
+            flush_literals(&literals, &mut lit_len, &mut out);
             out.push(0x80 | ((rle_len - 3) as u8));
             out.push(b);
             pos += rle_len;
         } else if best_lz_len >= 4 {
-            flush_literals(&mut literals, &mut out);
+            flush_literals(&literals, &mut lit_len, &mut out);
             out.push(0xC0 | ((best_lz_len - 4) as u8));
             out.extend_from_slice(&(best_lz_dist as u16).to_le_bytes());
             // Index intermediate positions for better compression density
@@ -142,15 +140,16 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
             }
             pos += best_lz_len;
         } else {
-            literals.push(b);
-            if literals.len() == 128 {
-                flush_literals(&mut literals, &mut out);
+            literals[lit_len] = b;
+            lit_len += 1;
+            if lit_len == 128 {
+                flush_literals(&literals, &mut lit_len, &mut out);
             }
             pos += 1;
         }
     }
 
-    flush_literals(&mut literals, &mut out);
+    flush_literals(&literals, &mut lit_len, &mut out);
     out
 }
 
@@ -210,9 +209,20 @@ pub fn decompress_lossless(encoded: &[u8]) -> Result<Vec<u8>, String> {
             if out.len().saturating_add(lz_len) > expected_len {
                 return Err("SLZ1 back-reference exceeds declared output size".into());
             }
-            for _ in 0..lz_len {
-                let copy_byte = out[out.len() - dist];
-                out.push(copy_byte);
+            let start = out.len() - dist;
+            if dist >= lz_len {
+                out.extend_from_within(start..start + lz_len);
+            } else if dist == 1 {
+                let fill = out[start];
+                out.resize(out.len() + lz_len, fill);
+            } else {
+                out.reserve(lz_len);
+                let mut copied = 0usize;
+                while copied < lz_len {
+                    let chunk = (dist + copied).min(lz_len - copied);
+                    out.extend_from_within(start..start + chunk);
+                    copied += chunk;
+                }
             }
         }
     }
@@ -311,7 +321,8 @@ pub struct BTreeRamAssetCache {
     max_capacity_bytes: usize,
     current_size_bytes: usize,
     access_seq: u64,
-    index: BTreeMap<(String, String), StoredCacheEntry>,
+    index: BTreeMap<String, BTreeMap<String, StoredCacheEntry>>,
+    lru_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
     hits: u64,
     misses: u64,
     quota_config: CacheQuotaConfig,
@@ -332,6 +343,7 @@ impl BTreeRamAssetCache {
             current_size_bytes: 0,
             access_seq: 0,
             index: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
             hits: 0,
             misses: 0,
             quota_config,
@@ -347,6 +359,7 @@ impl BTreeRamAssetCache {
             current_size_bytes: 0,
             access_seq: 0,
             index: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
             hits: 0,
             misses: 0,
             quota_config: config,
@@ -396,33 +409,53 @@ impl BTreeRamAssetCache {
         expires_at_unix_sec: u64,
     ) -> bool {
         let uncompressed_len = payload.len();
-        let digest = Sha256::digest(&payload);
-        let sha256_hex = format!("{:x}", digest);
+        let will_attempt_compress = is_compressible_mime(mime_type)
+            && uncompressed_len >= MIN_COMPRESS_PAYLOAD_BYTES
+            && uncompressed_len <= MAX_DECOMPRESSED_BYTES;
 
-        let (stored_bytes, compressed) = if is_compressible_mime(mime_type)
-            && payload.len() >= MIN_COMPRESS_PAYLOAD_BYTES
-            && payload.len() <= MAX_DECOMPRESSED_BYTES
+        // Fast reject oversized non-compressible entries before hashing or compression work.
+        if !will_attempt_compress
+            && accounted_entry_bytes(first_party_etld, url, uncompressed_len)
+                > self.max_capacity_bytes
         {
+            return false;
+        }
+
+        let (compressed_candidate, compressed) = if will_attempt_compress {
             let candidate = compress_lossless(&payload);
-            if candidate.len() < payload.len() {
-                (candidate, true)
+            if candidate.len() < uncompressed_len {
+                (Some(candidate), true)
             } else {
-                (payload, false)
+                (None, false)
             }
         } else {
-            (payload, false)
+            (None, false)
         };
 
-        let entry_size = accounted_entry_bytes(first_party_etld, url, stored_bytes.len());
+        let stored_len = compressed_candidate
+            .as_ref()
+            .map_or(uncompressed_len, Vec::len);
+        let entry_size = accounted_entry_bytes(first_party_etld, url, stored_len);
         if entry_size > self.max_capacity_bytes {
             return false;
         }
 
-        let key = (first_party_etld.to_string(), url.to_string());
-        if let Some(old) = self.index.remove(&key) {
-            self.current_size_bytes = self
-                .current_size_bytes
-                .saturating_sub(old.accounted_bytes());
+        let digest = Sha256::digest(&payload);
+        let sha256_hex = format!("{:x}", digest);
+        let stored_bytes = compressed_candidate.unwrap_or(payload);
+
+        let mut remove_empty_partition = false;
+        if let Some(partition) = self.index.get_mut(first_party_etld) {
+            if let Some(old) = partition.remove(url) {
+                self.lru_order.remove(&old.access_seq);
+                self.current_size_bytes = self
+                    .current_size_bytes
+                    .saturating_sub(old.accounted_bytes());
+            }
+            remove_empty_partition = partition.is_empty();
+        }
+        if remove_empty_partition {
+            self.index.remove(first_party_etld);
         }
 
         self.evict_until_within_capacity(entry_size);
@@ -437,33 +470,43 @@ impl BTreeRamAssetCache {
         };
 
         self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
         let stored = StoredCacheEntry {
             asset,
             compressed,
             uncompressed_len,
             stored_at_unix_sec,
-            access_seq: self.access_seq,
+            access_seq: seq,
         };
-        self.index.insert(key, stored);
+        if let Some(partition) = self.index.get_mut(first_party_etld) {
+            partition.insert(url.to_string(), stored);
+        } else {
+            let mut partition = BTreeMap::new();
+            partition.insert(url.to_string(), stored);
+            self.index.insert(first_party_etld.to_string(), partition);
+        }
+        self.lru_order
+            .insert(seq, (Arc::from(first_party_etld), Arc::from(url)));
         self.current_size_bytes = self.current_size_bytes.saturating_add(entry_size);
         true
     }
 
     fn evict_until_within_capacity(&mut self, incoming_bytes: usize) {
         while self.current_size_bytes.saturating_add(incoming_bytes) > self.max_capacity_bytes {
-            let lru_key = self
-                .index
-                .iter()
-                .min_by_key(|(_, entry)| entry.access_seq)
-                .map(|(k, _)| k.clone());
-            if let Some(evict_key) = lru_key {
-                if let Some(removed) = self.index.remove(&evict_key) {
+            let Some((_, (etld, url))) = self.lru_order.pop_first() else {
+                break;
+            };
+            let mut remove_partition = false;
+            if let Some(partition) = self.index.get_mut(etld.as_ref()) {
+                if let Some(removed) = partition.remove(url.as_ref()) {
                     self.current_size_bytes = self
                         .current_size_bytes
                         .saturating_sub(removed.accounted_bytes());
                 }
-            } else {
-                break;
+                remove_partition = partition.is_empty();
+            }
+            if remove_partition {
+                self.index.remove(etld.as_ref());
             }
         }
     }
@@ -476,99 +519,118 @@ impl BTreeRamAssetCache {
         url: &str,
         now_unix_sec: u64,
     ) -> Option<CachedAsset> {
-        let key = (first_party_etld.to_string(), url.to_string());
-        let expired = self
-            .index
-            .get(&key)
-            .is_some_and(|entry| entry.asset.expires_at_unix_sec < now_unix_sec);
-        if expired {
-            if let Some(removed) = self.index.remove(&key) {
-                self.current_size_bytes = self
-                    .current_size_bytes
-                    .saturating_sub(removed.accounted_bytes());
-            }
-            self.misses += 1;
-            return None;
-        }
-        let materialized = if let Some(entry) = self.index.get_mut(&key) {
-            if let Some(asset) = entry.materialize() {
-                self.access_seq = self.access_seq.wrapping_add(1);
-                entry.access_seq = self.access_seq;
-                Some(asset)
+        let mut should_remove = false;
+        let mut materialized: Option<CachedAsset> = None;
+
+        let partition_empty = if let Some(partition) = self.index.get_mut(first_party_etld) {
+            if let Some(entry) = partition.get_mut(url) {
+                if entry.asset.expires_at_unix_sec < now_unix_sec {
+                    should_remove = true;
+                } else if let Some(asset) = entry.materialize() {
+                    let old_seq = entry.access_seq;
+                    self.access_seq = self.access_seq.wrapping_add(1);
+                    let new_seq = self.access_seq;
+                    entry.access_seq = new_seq;
+                    let lru_key = self.lru_order.remove(&old_seq).unwrap_or_else(|| {
+                        (
+                            Arc::from(entry.asset.partition_etld_plus_one.as_str()),
+                            Arc::from(entry.asset.url.as_str()),
+                        )
+                    });
+                    self.lru_order.insert(new_seq, lru_key);
+                    materialized = Some(asset);
+                } else {
+                    should_remove = true;
+                }
             } else {
-                None
+                self.misses += 1;
+                return None;
+            }
+
+            if should_remove {
+                if let Some(removed) = partition.remove(url) {
+                    self.lru_order.remove(&removed.access_seq);
+                    self.current_size_bytes = self
+                        .current_size_bytes
+                        .saturating_sub(removed.accounted_bytes());
+                }
+                partition.is_empty()
+            } else {
+                false
             }
         } else {
             self.misses += 1;
             return None;
         };
 
-        if let Some(asset) = materialized {
-            self.hits += 1;
-            return Some(asset);
+        if should_remove {
+            if partition_empty {
+                self.index.remove(first_party_etld);
+            }
+            self.misses += 1;
+            return None;
         }
 
-        if let Some(removed) = self.index.remove(&key) {
-            self.current_size_bytes = self
-                .current_size_bytes
-                .saturating_sub(removed.accounted_bytes());
+        if let Some(asset) = materialized {
+            self.hits += 1;
+            Some(asset)
+        } else {
+            self.misses += 1;
+            None
         }
-        self.misses += 1;
-        None
     }
 
     /// Wipes all cached assets belonging to `first_party_etld` when the domain's last tab closes.
     pub fn purge_first_party_partition(&mut self, first_party_etld: &str) -> usize {
-        let keys_to_remove: Vec<(String, String)> = self
-            .index
-            .range((first_party_etld.to_string(), String::new())..)
-            .take_while(|((etld, _), _)| etld == first_party_etld)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let count = keys_to_remove.len();
-        for k in keys_to_remove {
-            if let Some(removed) = self.index.remove(&k) {
-                self.current_size_bytes = self
-                    .current_size_bytes
-                    .saturating_sub(removed.accounted_bytes());
-            }
+        let Some(partition) = self.index.remove(first_party_etld) else {
+            return 0;
+        };
+        let count = partition.len();
+        for entry in partition.into_values() {
+            self.lru_order.remove(&entry.access_seq);
+            self.current_size_bytes = self
+                .current_size_bytes
+                .saturating_sub(entry.accounted_bytes());
         }
         count
     }
 
     /// Purges all entries stored strictly before `cutoff_unix` (seconds since Unix epoch).
     pub fn purge_older_than(&mut self, cutoff_unix: u64) -> usize {
-        let keys_to_remove: Vec<(String, String)> = self
-            .index
-            .iter()
-            .filter(|(_, entry)| entry.stored_at_unix_sec < cutoff_unix)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let count = keys_to_remove.len();
-        for k in keys_to_remove {
-            if let Some(removed) = self.index.remove(&k) {
-                self.current_size_bytes = self
-                    .current_size_bytes
-                    .saturating_sub(removed.accounted_bytes());
-            }
-        }
-        count
+        let mut removed_count = 0usize;
+        let lru_order = &mut self.lru_order;
+        let current_size_bytes = &mut self.current_size_bytes;
+        self.index.retain(|_, partition| {
+            partition.retain(|_, entry| {
+                if entry.stored_at_unix_sec < cutoff_unix {
+                    lru_order.remove(&entry.access_seq);
+                    *current_size_bytes =
+                        current_size_bytes.saturating_sub(entry.accounted_bytes());
+                    removed_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !partition.is_empty()
+        });
+        removed_count
     }
 
     /// Returns `(total_bytes_saved_by_compression, compressed_entry_count)`.
     pub fn compression_stats(&self) -> (usize, usize) {
         let mut saved = 0usize;
         let mut count = 0usize;
-        for entry in self.index.values() {
-            if entry.compressed {
-                count += 1;
-                saved = saved.saturating_add(
-                    entry
-                        .uncompressed_len
-                        .saturating_sub(entry.asset.payload.len()),
-                );
+        for partition in self.index.values() {
+            for entry in partition.values() {
+                if entry.compressed {
+                    count += 1;
+                    saved = saved.saturating_add(
+                        entry
+                            .uncompressed_len
+                            .saturating_sub(entry.asset.payload.len()),
+                    );
+                }
             }
         }
         (saved, count)
@@ -579,11 +641,11 @@ impl BTreeRamAssetCache {
     }
 
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.lru_order.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.lru_order.is_empty()
     }
 }
 
@@ -741,11 +803,11 @@ mod tests {
         assert!(cache.stats().2 > 0);
 
         // Corrupt the stored SLZ1 header in place (preserving payload byte length so accounting stays exact)
-        let key = (
-            "example.com".to_string(),
-            "https://example.com/corrupt.html".to_string(),
-        );
-        let entry = cache.index.get_mut(&key).expect("entry present");
+        let entry = cache
+            .index
+            .get_mut("example.com")
+            .and_then(|p| p.get_mut("https://example.com/corrupt.html"))
+            .expect("entry present");
         assert!(entry.compressed);
         let mut bad_bytes = (*entry.asset.payload).clone();
         bad_bytes[0..4].copy_from_slice(b"XXXX");
@@ -759,6 +821,127 @@ mod tests {
         assert_eq!(cache.stats().1, 1);
         assert_eq!(cache.stats().2, 0);
         assert!(cache.is_empty());
+        assert!(cache.lru_order.is_empty());
+        assert!(cache.index.is_empty());
         assert_eq!(cache.access_seq, seq_before);
+    }
+
+    #[test]
+    fn test_lru_eviction_5000_insertions_quota_shrink_and_exact_order() {
+        // 1. Exact LRU ordering with promotion via get()
+        let entry_size = accounted_entry_bytes("p.test", "https://p.test/k0", 100);
+        let mut lru = BTreeRamAssetCache::new(entry_size * 3);
+        assert!(lru.put("p.test", "https://p.test/k0", "application/octet-stream", vec![0; 100], 9999));
+        assert!(lru.put("p.test", "https://p.test/k1", "application/octet-stream", vec![1; 100], 9999));
+        assert!(lru.put("p.test", "https://p.test/k2", "application/octet-stream", vec![2; 100], 9999));
+        // Promote k0 to MRU; now LRU order is k1, k2, k0
+        assert!(lru.get("p.test", "https://p.test/k0", 100).is_some());
+        assert!(lru.put("p.test", "https://p.test/k3", "application/octet-stream", vec![3; 100], 9999));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.lru_order.len(), 3);
+        assert!(lru.get("p.test", "https://p.test/k1", 100).is_none());
+        assert!(lru.get("p.test", "https://p.test/k0", 100).is_some());
+        assert!(lru.get("p.test", "https://p.test/k2", 100).is_some());
+        assert!(lru.get("p.test", "https://p.test/k3", 100).is_some());
+
+        // 2. 5,000+ continuous insertions under tight capacity with LRU evictions
+        let cap = 256 * 1024;
+        let mut cache = BTreeRamAssetCache::new(cap);
+        for i in 0..5_500usize {
+            let etld = format!("site-{}.test", i % 16);
+            let url = format!("https://site-{}.test/asset/{}", i % 16, i);
+            let payload = vec![(i & 0xFF) as u8; 512];
+            assert!(cache.put(&etld, &url, "application/octet-stream", payload, 999_999));
+            assert!(cache.stats().2 <= cap);
+        }
+        assert!(cache.len() > 0);
+        let index_total: usize = cache.index.values().map(BTreeMap::len).sum();
+        assert_eq!(cache.len(), index_total);
+        assert_eq!(cache.len(), cache.lru_order.len());
+        // Oldest entry must be evicted, newest must be present
+        assert!(cache.get("site-0.test", "https://site-0.test/asset/0", 100).is_none());
+        let last_i = 5_499usize;
+        let last_etld = format!("site-{}.test", last_i % 16);
+        let last_url = format!("https://site-{}.test/asset/{}", last_i % 16, last_i);
+        assert!(cache.get(&last_etld, &last_url, 100).is_some());
+
+        // 3. set_quota_config dividing capacity by 4 (4 MiB -> 1 MiB)
+        let mut qcache = BTreeRamAssetCache::with_quota_config(CacheQuotaConfig {
+            ram_max_mb: 4,
+            ..CacheQuotaConfig::default()
+        });
+        for i in 0..600usize {
+            let etld = format!("q-{}.test", i % 8);
+            let url = format!("https://q-{}.test/blob/{}", i % 8, i);
+            assert!(qcache.put(&etld, &url, "application/octet-stream", vec![0xAB; 4096], 999_999));
+        }
+        assert!(qcache.stats().2 > 2 * 1024 * 1024);
+        qcache.set_quota_config(CacheQuotaConfig {
+            ram_max_mb: 1,
+            ..CacheQuotaConfig::default()
+        });
+        assert!(qcache.stats().2 <= 1024 * 1024);
+        let qindex_total: usize = qcache.index.values().map(BTreeMap::len).sum();
+        assert_eq!(qcache.len(), qindex_total);
+        assert_eq!(qcache.len(), qcache.lru_order.len());
+        // Most recent entry survived shrink, earliest evicted
+        assert!(qcache.get("q-0.test", "https://q-0.test/blob/0", 100).is_none());
+        assert!(qcache.get("q-7.test", "https://q-7.test/blob/599", 100).is_some());
+
+        // Fast-reject oversized non-compressible payload without touching existing entries
+        let len_before = qcache.len();
+        let bytes_before = qcache.stats().2;
+        assert!(!qcache.put(
+            "huge.test",
+            "https://huge.test/video.mp4",
+            "video/mp4",
+            vec![0xCD; 2 * 1024 * 1024],
+            999_999,
+        ));
+        assert_eq!(qcache.len(), len_before);
+        assert_eq!(qcache.stats().2, bytes_before);
+    }
+
+    #[test]
+    fn test_slz1_decompress_overlapping_and_non_overlapping_backrefs() {
+        // Manually construct SLZ1 streams testing dist == 1, dist == 2, dist == 3 (overlapping),
+        // and dist >= lz_len (non-overlapping).
+        let build_stream = |expected_len: u32, ops: &[u8]| -> Vec<u8> {
+            let mut v = Vec::from(*b"SLZ1");
+            v.extend_from_slice(&expected_len.to_le_bytes());
+            v.extend_from_slice(ops);
+            v
+        };
+
+        // dist = 1, lz_len = 20 (tag = 0xC0 | (20 - 4) = 0xD0)
+        let s1 = build_stream(21, &[0x00, b'Z', 0xD0, 0x01, 0x00]);
+        assert_eq!(decompress_lossless(&s1).unwrap(), vec![b'Z'; 21]);
+
+        // dist = 2, lz_len = 15 (tag = 0xC0 | (15 - 4) = 0xCB) -> "AB" + 15 bytes = "ABABABABABABABABA"
+        let s2 = build_stream(17, &[0x01, b'A', b'B', 0xCB, 0x02, 0x00]);
+        assert_eq!(decompress_lossless(&s2).unwrap(), b"ABABABABABABABABA");
+
+        // dist = 3, lz_len = 10 (tag = 0xC0 | (10 - 4) = 0xC6) -> "XYZ" + "XYZXYZXYZX"
+        let s3 = build_stream(13, &[0x02, b'X', b'Y', b'Z', 0xC6, 0x03, 0x00]);
+        assert_eq!(decompress_lossless(&s3).unwrap(), b"XYZXYZXYZXYZX");
+
+        // non-overlapping: dist = 8, lz_len = 6 (tag = 0xC0 | (6 - 4) = 0xC2)
+        let s4 = build_stream(
+            14,
+            &[0x07, b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', 0xC2, 0x08, 0x00],
+        );
+        assert_eq!(decompress_lossless(&s4).unwrap(), b"01234567012345");
+
+        // Round-trip through compress_lossless with repeating 2-byte, 3-byte, and >128-byte literal runs
+        let mut mixed = Vec::new();
+        for i in 0..300u16 {
+            mixed.push(((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8);
+        }
+        mixed.extend_from_slice(&b"ab".repeat(40));
+        mixed.extend_from_slice(&b"123".repeat(30));
+        mixed.extend_from_slice(b"Singularity-LZ77-Test-Pattern-");
+        mixed.extend_from_slice(b"Singularity-LZ77-Test-Pattern-");
+        let encoded = compress_lossless(&mixed);
+        assert_eq!(decompress_lossless(&encoded).unwrap(), mixed);
     }
 }
