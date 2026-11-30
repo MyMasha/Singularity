@@ -102,8 +102,15 @@ struct FuzzyScratch {
     orig_chars: Vec<char>,
     lowered: Vec<(char, usize)>,
     is_boundary: Vec<bool>,
-    dp: Vec<i64>,
-    parent: Vec<usize>,
+    prev_dp: Vec<i64>,
+    curr_dp: Vec<i64>,
+    parent: Vec<u16>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FUZZY_INDICES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_CANONICAL_DEDUP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -120,6 +127,10 @@ fn fuzzy_score_prepared(
     need_indices: bool,
     scratch: &mut FuzzyScratch,
 ) -> Option<(i64, Vec<usize>)> {
+    #[cfg(test)]
+    if need_indices {
+        TEST_FUZZY_INDICES_CALLS.with(|c| c.set(c.get() + 1));
+    }
     if pat.is_empty() {
         return Some((0, Vec::new()));
     }
@@ -161,15 +172,19 @@ fn fuzzy_score_prepared(
 
         if m <= 64 && n <= 512 {
             const NEG_INF: i64 = i64::MIN / 4;
-            let total = m * n;
-            scratch.dp.clear();
-            scratch.dp.resize(total, NEG_INF);
+            scratch.prev_dp.clear();
+            scratch.prev_dp.resize(n, NEG_INF);
+            if m > 1 {
+                scratch.curr_dp.clear();
+                scratch.curr_dp.resize(n, NEG_INF);
+            }
             if need_indices {
                 scratch.parent.clear();
-                scratch.parent.resize(total, usize::MAX);
+                scratch.parent.resize(m * n, u16::MAX);
             }
 
-            let dp = &mut scratch.dp;
+            let prev_dp = &mut scratch.prev_dp;
+            let curr_dp = &mut scratch.curr_dp;
             let parent = &mut scratch.parent;
             let is_boundary = &scratch.is_boundary;
 
@@ -184,13 +199,13 @@ fn fuzzy_score_prepared(
                     } else {
                         sc -= (j as i64).min(24);
                     }
-                    dp[j] = sc;
+                    prev_dp[j] = sc;
                 }
             }
 
             for i in 1..m {
+                curr_dp.fill(NEG_INF);
                 let row = i * n;
-                let prev_row = row - n;
                 let pi_byte = pat_bytes[i];
                 let mut best_non_adj_val = NEG_INF;
                 let mut best_non_adj_k = usize::MAX;
@@ -198,7 +213,7 @@ fn fuzzy_score_prepared(
                 for j in i..n {
                     if j >= 2 {
                         let k = j - 2;
-                        let prev_val = dp[prev_row + k];
+                        let prev_val = prev_dp[k];
                         if prev_val > NEG_INF {
                             let cand = prev_val + 2 * (k as i64);
                             if cand > best_non_adj_val {
@@ -220,7 +235,7 @@ fn fuzzy_score_prepared(
                     let mut best_here = NEG_INF;
                     let mut best_prev = usize::MAX;
 
-                    let consec_prev = dp[prev_row + j - 1];
+                    let consec_prev = prev_dp[j - 1];
                     if consec_prev > NEG_INF {
                         let consec = consec_prev + base_bonus + 22;
                         if consec > best_here {
@@ -237,18 +252,19 @@ fn fuzzy_score_prepared(
                         }
                     }
 
-                    dp[row + j] = best_here;
+                    curr_dp[j] = best_here;
                     if need_indices {
-                        parent[row + j] = best_prev;
+                        parent[row + j] = best_prev as u16;
                     }
                 }
+
+                std::mem::swap(prev_dp, curr_dp);
             }
 
-            let last_row = (m - 1) * n;
             let mut best_end_score = NEG_INF;
             let mut best_end_j = usize::MAX;
             for j in (m - 1)..n {
-                let val = dp[last_row + j];
+                let val = prev_dp[j];
                 if val > best_end_score {
                     best_end_score = val;
                     best_end_j = j;
@@ -266,7 +282,7 @@ fn fuzzy_score_prepared(
                         idx_vec.push(cur_j);
                     }
                     if i > 0 {
-                        cur_j = parent[i * n + cur_j];
+                        cur_j = parent[i * n + cur_j] as usize;
                     }
                 }
                 idx_vec.reverse();
@@ -380,15 +396,19 @@ fn fuzzy_score_prepared(
     // Exact DP alignment for patterns up to 64 chars and texts up to 512 chars
     if m <= 64 && n <= 512 {
         const NEG_INF: i64 = i64::MIN / 4;
-        let total = m * n;
-        scratch.dp.clear();
-        scratch.dp.resize(total, NEG_INF);
+        scratch.prev_dp.clear();
+        scratch.prev_dp.resize(n, NEG_INF);
+        if m > 1 {
+            scratch.curr_dp.clear();
+            scratch.curr_dp.resize(n, NEG_INF);
+        }
         if need_indices {
             scratch.parent.clear();
-            scratch.parent.resize(total, usize::MAX);
+            scratch.parent.resize(m * n, u16::MAX);
         }
 
-        let dp = &mut scratch.dp;
+        let prev_dp = &mut scratch.prev_dp;
+        let curr_dp = &mut scratch.curr_dp;
         let parent = &mut scratch.parent;
         let lowered = &scratch.lowered;
         let is_boundary = &scratch.is_boundary;
@@ -403,20 +423,20 @@ fn fuzzy_score_prepared(
                 } else {
                     sc -= (j as i64).min(24);
                 }
-                dp[j] = sc;
+                prev_dp[j] = sc;
             }
         }
 
         for i in 1..m {
+            curr_dp.fill(NEG_INF);
             let row = i * n;
-            let prev_row = row - n;
             let mut best_non_adj_val = NEG_INF;
             let mut best_non_adj_k = usize::MAX;
 
             for j in i..n {
                 if j >= 2 {
                     let k = j - 2;
-                    let prev_val = dp[prev_row + k];
+                    let prev_val = prev_dp[k];
                     if prev_val > NEG_INF {
                         let cand = prev_val + 2 * (k as i64);
                         if cand > best_non_adj_val {
@@ -438,7 +458,7 @@ fn fuzzy_score_prepared(
                 let mut best_here = NEG_INF;
                 let mut best_prev = usize::MAX;
 
-                let consec_prev = dp[prev_row + j - 1];
+                let consec_prev = prev_dp[j - 1];
                 if consec_prev > NEG_INF {
                     let consec = consec_prev + base_bonus + 22;
                     if consec > best_here {
@@ -455,18 +475,19 @@ fn fuzzy_score_prepared(
                     }
                 }
 
-                dp[row + j] = best_here;
+                curr_dp[j] = best_here;
                 if need_indices {
-                    parent[row + j] = best_prev;
+                    parent[row + j] = best_prev as u16;
                 }
             }
+
+            std::mem::swap(prev_dp, curr_dp);
         }
 
-        let last_row = (m - 1) * n;
         let mut best_end_score = NEG_INF;
         let mut best_end_j = usize::MAX;
         for j in (m - 1)..n {
-            let val = dp[last_row + j];
+            let val = prev_dp[j];
             if val > best_end_score {
                 best_end_score = val;
                 best_end_j = j;
@@ -485,7 +506,7 @@ fn fuzzy_score_prepared(
                     idx_vec.push(orig_idx);
                 }
                 if i > 0 {
-                    cur_j = parent[i * n + cur_j];
+                    cur_j = parent[i * n + cur_j] as usize;
                 }
             }
             idx_vec.reverse();
@@ -5028,56 +5049,243 @@ impl OmniboxEngine {
             _ => (None, trimmed),
         };
 
-        let need_bookmarks_index = active_scope.is_none()
-            || matches!(
-                active_scope,
-                Some(OmniboxScope::Tabs | OmniboxScope::Bookmarks | OmniboxScope::History)
-            );
-        let need_history_index = active_scope.is_none()
-            || matches!(
-                active_scope,
-                Some(OmniboxScope::Bookmarks | OmniboxScope::History)
-            );
+        let include_tabs = active_scope.is_none() || active_scope == Some(OmniboxScope::Tabs);
+        let include_bookmarks =
+            active_scope.is_none() || active_scope == Some(OmniboxScope::Bookmarks);
+        let include_history =
+            active_scope.is_none() || active_scope == Some(OmniboxScope::History);
+        let query_is_empty = effective_query.is_empty();
 
-        // Canonicalize each bookmark & history URL at most ONCE per query (instead of 2x)
-        // and borrow those strings inside HashSet<&str> / HashMap<&str, _> / seen_urls.
-        let bm_canons: Vec<String> = if need_bookmarks_index {
-            ctx.bookmarks
-                .iter()
-                .map(|bm| canonical_dedup_key(&bm.url))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let hist_canons: Vec<String> = if need_history_index {
-            ctx.history
-                .iter()
-                .map(|h| canonical_dedup_key(&h.url))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Precompute query pattern & lowercase helpers ONCE outside all candidate loops
+        let mut prepared_pat = PreparedPattern::new(effective_query);
+        let mut fuzzy_scratch = FuzzyScratch::default();
+        let effective_query_lower = effective_query.to_ascii_lowercase();
+        let eq_has_slash = effective_query_lower.contains('/');
+        let eq_has_ws = effective_query_lower.contains(char::is_whitespace);
+        let trimmed_has_ws = trimmed.contains(char::is_whitespace);
+        let trimmed_has_slash = trimmed.contains('/');
 
-        let mut items: Vec<OmniboxItem> = Vec::with_capacity((max_results * 2).min(64));
-        let mut seen_urls: HashSet<Cow<'_, str>> =
-            HashSet::with_capacity((max_results * 2).min(64));
-
-        // Pre-index canonical bookmark URLs and aggregated history stats so bookmarks and
-        // history entries pointing to the same canonical URL merge visits, typed intent,
-        // recency, and favicon cleanly without duplicates.
-        let mut bookmark_urls: HashSet<&str> = HashSet::with_capacity(bm_canons.len());
-        for canon in &bm_canons {
-            if !canon.is_empty() {
-                bookmark_urls.insert(canon.as_str());
+        // Phase 1: Score-only candidate matching (need_indices = false, zero URL canonicalizations).
+        let mut matched_tabs: Vec<MatchedTab> = Vec::new();
+        if include_tabs {
+            for (idx, tab) in ctx.open_tabs.iter().enumerate() {
+                let matched = if query_is_empty {
+                    Some((500, false))
+                } else {
+                    best_fuzzy_pair_score_only(
+                        &mut prepared_pat,
+                        &tab.title,
+                        &tab.url,
+                        &mut fuzzy_scratch,
+                    )
+                };
+                if let Some((fscore, title_matched)) = matched {
+                    matched_tabs.push(MatchedTab {
+                        idx,
+                        fscore,
+                        title_matched,
+                    });
+                }
             }
         }
 
+        let mut matched_bookmarks: Vec<MatchedUrlEntry> = Vec::new();
+        if include_bookmarks {
+            for (idx, bm) in ctx.bookmarks.iter().enumerate() {
+                let matched = if query_is_empty {
+                    Some((300, false))
+                } else {
+                    // Exact nickname match gets huge priority
+                    let nickname_exact = bm
+                        .nickname
+                        .as_deref()
+                        .map_or(false, |n| !n.is_empty() && n.eq_ignore_ascii_case(effective_query));
+                    if nickname_exact {
+                        Some((1200, false))
+                    } else {
+                        best_fuzzy_pair_score_only(
+                            &mut prepared_pat,
+                            &bm.title,
+                            &bm.url,
+                            &mut fuzzy_scratch,
+                        )
+                    }
+                };
+                if let Some((fscore, title_matched)) = matched {
+                    matched_bookmarks.push(MatchedUrlEntry {
+                        idx,
+                        fscore,
+                        title_matched,
+                        canon_idx: 0,
+                    });
+                }
+            }
+        }
+
+        let mut matched_history: Vec<MatchedUrlEntry> = Vec::new();
+        if include_history {
+            for (idx, h) in ctx.history.iter().enumerate() {
+                let matched = if query_is_empty {
+                    Some((200, false))
+                } else {
+                    best_fuzzy_pair_score_only(
+                        &mut prepared_pat,
+                        &h.title,
+                        &h.url,
+                        &mut fuzzy_scratch,
+                    )
+                };
+                if let Some((fscore, title_matched)) = matched {
+                    matched_history.push(MatchedUrlEntry {
+                        idx,
+                        fscore,
+                        title_matched,
+                        canon_idx: 0,
+                    });
+                }
+            }
+        }
+
+        // Phase 2: Host-filtered canonicalization & cross-source index construction.
+        // Because two URLs can only share a non-empty `canonical_dedup_key` if they share
+        // the same `extract_url_host_key` (normalized host without `www.`), restricting
+        // canonicalization to matched entries plus entries sharing a matched host is
+        // mathematically equivalent to canonicalizing 100% of bookmarks and history.
+        let canonicalize_all_bm = query_is_empty && include_bookmarks;
+        let canonicalize_all_hist = query_is_empty && include_history;
+
+        let mut needed_bm_hosts: HashSet<UrlHostKey<'_>> = HashSet::new();
+        if !canonicalize_all_bm && !ctx.bookmarks.is_empty() {
+            if active_scope.is_none() && !trimmed.is_empty() {
+                if let OmniboxInputKind::DirectUrl { normalized_url }
+                | OmniboxInputKind::LocalHostOrIp { normalized_url } = &input_kind
+                {
+                    if let Some(hk) = extract_url_host_key(normalized_url) {
+                        needed_bm_hosts.insert(hk);
+                    }
+                }
+            }
+            for m in &matched_tabs {
+                if let Some(hk) = extract_url_host_key(&ctx.open_tabs[m.idx].url) {
+                    needed_bm_hosts.insert(hk);
+                }
+            }
+            for m in &matched_history {
+                if let Some(hk) = extract_url_host_key(&ctx.history[m.idx].url) {
+                    needed_bm_hosts.insert(hk);
+                }
+            }
+        }
+
+        let mut needed_hist_hosts: HashSet<UrlHostKey<'_>> = HashSet::new();
+        if !canonicalize_all_hist && !ctx.history.is_empty() {
+            for m in &matched_bookmarks {
+                if let Some(hk) = extract_url_host_key(&ctx.bookmarks[m.idx].url) {
+                    needed_hist_hosts.insert(hk);
+                }
+            }
+            for m in &matched_history {
+                if let Some(hk) = extract_url_host_key(&ctx.history[m.idx].url) {
+                    needed_hist_hosts.insert(hk);
+                }
+            }
+        }
+
+        let mut bm_canon_pool: Vec<String> = Vec::new();
+        if canonicalize_all_bm {
+            bm_canon_pool.reserve(ctx.bookmarks.len());
+            for (m, bm) in matched_bookmarks.iter_mut().zip(ctx.bookmarks.iter()) {
+                m.canon_idx = bm_canon_pool.len();
+                bm_canon_pool.push(canonical_dedup_key(&bm.url));
+            }
+        } else if needed_bm_hosts.is_empty() {
+            if !matched_bookmarks.is_empty() {
+                bm_canon_pool.reserve(matched_bookmarks.len());
+                for m in &mut matched_bookmarks {
+                    m.canon_idx = bm_canon_pool.len();
+                    bm_canon_pool.push(canonical_dedup_key(&ctx.bookmarks[m.idx].url));
+                }
+            }
+        } else {
+            let mut m_pos = 0usize;
+            for (idx, bm) in ctx.bookmarks.iter().enumerate() {
+                let is_matched = matched_bookmarks.get(m_pos).is_some_and(|m| m.idx == idx);
+                let needed = is_matched
+                    || extract_url_host_key(&bm.url)
+                        .is_some_and(|hk| needed_bm_hosts.contains(&hk));
+                if needed {
+                    let pool_idx = bm_canon_pool.len();
+                    bm_canon_pool.push(canonical_dedup_key(&bm.url));
+                    if is_matched {
+                        matched_bookmarks[m_pos].canon_idx = pool_idx;
+                        m_pos += 1;
+                    }
+                }
+            }
+        }
+
+        let mut hist_canon_pool: Vec<(usize, String)> = Vec::new();
+        if canonicalize_all_hist {
+            hist_canon_pool.reserve(ctx.history.len());
+            for (m, (idx, h)) in matched_history.iter_mut().zip(ctx.history.iter().enumerate()) {
+                m.canon_idx = hist_canon_pool.len();
+                hist_canon_pool.push((idx, canonical_dedup_key(&h.url)));
+            }
+        } else if needed_hist_hosts.is_empty() {
+            if !matched_history.is_empty() {
+                hist_canon_pool.reserve(matched_history.len());
+                for m in &mut matched_history {
+                    m.canon_idx = hist_canon_pool.len();
+                    hist_canon_pool.push((m.idx, canonical_dedup_key(&ctx.history[m.idx].url)));
+                }
+            }
+        } else {
+            let mut m_pos = 0usize;
+            for (idx, h) in ctx.history.iter().enumerate() {
+                let is_matched = matched_history.get(m_pos).is_some_and(|m| m.idx == idx);
+                let needed = is_matched
+                    || extract_url_host_key(&h.url)
+                        .is_some_and(|hk| needed_hist_hosts.contains(&hk));
+                if needed {
+                    let pool_idx = hist_canon_pool.len();
+                    hist_canon_pool.push((idx, canonical_dedup_key(&h.url)));
+                    if is_matched {
+                        matched_history[m_pos].canon_idx = pool_idx;
+                        m_pos += 1;
+                    }
+                }
+            }
+        }
+
+        let need_bm_url_set = !bm_canon_pool.is_empty()
+            && (!matched_tabs.is_empty()
+                || !matched_history.is_empty()
+                || (active_scope.is_none()
+                    && !trimmed.is_empty()
+                    && matches!(
+                        input_kind,
+                        OmniboxInputKind::DirectUrl { .. }
+                            | OmniboxInputKind::LocalHostOrIp { .. }
+                    )));
+        let bookmark_urls: HashSet<&str> = if need_bm_url_set {
+            let mut set = HashSet::with_capacity(bm_canon_pool.len());
+            for canon in &bm_canon_pool {
+                if !canon.is_empty() {
+                    set.insert(canon.as_str());
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
+
         let mut history_by_canon: HashMap<&str, MergedHistoryStats<'_>> =
-            HashMap::with_capacity(hist_canons.len());
-        for (h, canon) in ctx.history.iter().zip(hist_canons.iter()) {
+            HashMap::with_capacity(hist_canon_pool.len());
+        for &(idx, ref canon) in &hist_canon_pool {
             if canon.is_empty() {
                 continue;
             }
+            let h = &ctx.history[idx];
             history_by_canon
                 .entry(canon.as_str())
                 .and_modify(|acc| {
@@ -5096,28 +5304,29 @@ impl OmniboxEngine {
                 });
         }
 
-        // Precompute query pattern & lowercase helpers ONCE outside all candidate loops
-        let mut prepared_pat = PreparedPattern::new(effective_query);
-        let mut fuzzy_scratch = FuzzyScratch::default();
-        let effective_query_lower = effective_query.to_ascii_lowercase();
-        let eq_has_slash = effective_query_lower.contains('/');
-        let eq_has_ws = effective_query_lower.contains(char::is_whitespace);
-        let trimmed_has_ws = trimmed.contains(char::is_whitespace);
-        let trimmed_has_slash = trimmed.contains('/');
+        // Phase 3: Lightweight candidate collection (defer OmniboxItem + match_indices until top-K).
+        let mut candidates: Vec<RankedCandidate<'_>> = Vec::with_capacity((max_results * 2).min(64));
+        let mut seen_urls: HashSet<Cow<'_, str>> =
+            HashSet::with_capacity((max_results * 2).min(64));
 
         // 1. Instant answer top item
         if let Some(ref ans) = instant_answer {
-            items.push(OmniboxItem {
-                kind: OmniboxItemKind::InstantAnswer,
-                title: ans.result.clone(),
-                subtitle: ans.headline.clone(),
-                url: None,
-                tab_id: None,
-                quick_action: None,
-                favicon_url: None,
+            let order = candidates.len();
+            candidates.push(RankedCandidate {
                 score: 10_000.0,
-                match_indices: Vec::new(),
-                is_bookmark: false,
+                order,
+                payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                    kind: OmniboxItemKind::InstantAnswer,
+                    title: ans.result.clone(),
+                    subtitle: ans.headline.clone(),
+                    url: None,
+                    tab_id: None,
+                    quick_action: None,
+                    favicon_url: None,
+                    score: 10_000.0,
+                    match_indices: Vec::new(),
+                    is_bookmark: false,
+                })),
             });
         }
 
@@ -5129,17 +5338,22 @@ impl OmniboxEngine {
                     let canon = canonical_dedup_key(normalized_url);
                     let is_bm = bookmark_urls.contains(canon.as_str());
                     seen_urls.insert(Cow::Owned(canon));
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::NavigateUrl,
-                        title: trimmed.to_string(),
-                        subtitle: format!("Go to {}", normalized_url),
-                        url: Some(normalized_url.clone()),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 9_500.0,
-                        match_indices: Vec::new(),
-                        is_bookmark: is_bm,
+                        order,
+                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                            kind: OmniboxItemKind::NavigateUrl,
+                            title: trimmed.to_string(),
+                            subtitle: format!("Go to {}", normalized_url),
+                            url: Some(normalized_url.clone()),
+                            tab_id: None,
+                            quick_action: None,
+                            favicon_url: None,
+                            score: 9_500.0,
+                            match_indices: Vec::new(),
+                            is_bookmark: is_bm,
+                        })),
                     });
                 }
                 OmniboxInputKind::InternalUrl { scheme, target } => {
@@ -5149,52 +5363,67 @@ impl OmniboxEngine {
                         format!("{}://{}", scheme, target)
                     };
                     seen_urls.insert(Cow::Owned(canonical_dedup_key(&full)));
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::NavigateUrl,
-                        title: full.clone(),
-                        subtitle: "Singularity internal page".into(),
-                        url: Some(full),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 9_600.0,
-                        match_indices: Vec::new(),
-                        is_bookmark: false,
+                        order,
+                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                            kind: OmniboxItemKind::NavigateUrl,
+                            title: full.clone(),
+                            subtitle: "Singularity internal page".into(),
+                            url: Some(full),
+                            tab_id: None,
+                            quick_action: None,
+                            favicon_url: None,
+                            score: 9_600.0,
+                            match_indices: Vec::new(),
+                            is_bookmark: false,
+                        })),
                     });
                 }
                 OmniboxInputKind::ViewSource { inner_url } => {
                     let full = format!("view-source:{}", inner_url);
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::NavigateUrl,
-                        title: full.clone(),
-                        subtitle: "Inspect page source".into(),
-                        url: Some(full),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 9_600.0,
-                        match_indices: Vec::new(),
-                        is_bookmark: false,
+                        order,
+                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                            kind: OmniboxItemKind::NavigateUrl,
+                            title: full.clone(),
+                            subtitle: "Inspect page source".into(),
+                            url: Some(full),
+                            tab_id: None,
+                            quick_action: None,
+                            favicon_url: None,
+                            score: 9_600.0,
+                            match_indices: Vec::new(),
+                            is_bookmark: false,
+                        })),
                     });
                 }
                 OmniboxInputKind::BangQuery { bang, query } => {
                     if let Some((engine_name, url)) = self.search_engines.resolve_bang(bang, query)
                     {
-                        items.push(OmniboxItem {
-                            kind: OmniboxItemKind::BangSearch,
-                            title: if query.is_empty() {
-                                format!("Search {}", engine_name)
-                            } else {
-                                format!("Search {} for \"{}\"", engine_name, query)
-                            },
-                            subtitle: format!("!{} · {}", bang, engine_name),
-                            url: Some(url),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
+                        let order = candidates.len();
+                        candidates.push(RankedCandidate {
                             score: 9_800.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: false,
+                            order,
+                            payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                                kind: OmniboxItemKind::BangSearch,
+                                title: if query.is_empty() {
+                                    format!("Search {}", engine_name)
+                                } else {
+                                    format!("Search {} for \"{}\"", engine_name, query)
+                                },
+                                subtitle: format!("!{} · {}", bang, engine_name),
+                                url: Some(url),
+                                tab_id: None,
+                                quick_action: None,
+                                favicon_url: None,
+                                score: 9_800.0,
+                                match_indices: Vec::new(),
+                                is_bookmark: false,
+                            })),
                         });
                     } else {
                         let engine_name = self
@@ -5203,17 +5432,22 @@ impl OmniboxEngine {
                             .map(|e| e.name.as_str())
                             .unwrap_or("Search");
                         let url = self.search_engines.build_search_url(trimmed, ctx.is_private);
-                        items.push(OmniboxItem {
-                            kind: OmniboxItemKind::Search,
-                            title: trimmed.to_string(),
-                            subtitle: format!("Search with {}", engine_name),
-                            url: Some(url),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
+                        let order = candidates.len();
+                        candidates.push(RankedCandidate {
                             score: 2_000.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: false,
+                            order,
+                            payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                                kind: OmniboxItemKind::Search,
+                                title: trimmed.to_string(),
+                                subtitle: format!("Search with {}", engine_name),
+                                url: Some(url),
+                                tab_id: None,
+                                quick_action: None,
+                                favicon_url: None,
+                                score: 2_000.0,
+                                match_indices: Vec::new(),
+                                is_bookmark: false,
+                            })),
                         });
                     }
                 }
@@ -5224,17 +5458,22 @@ impl OmniboxEngine {
                         .map(|e| e.name.as_str())
                         .unwrap_or("Search");
                     let url = self.search_engines.build_search_url(query, ctx.is_private);
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::Search,
-                        title: query.clone(),
-                        subtitle: format!("Search with {}", engine_name),
-                        url: Some(url),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 2_000.0,
-                        match_indices: Vec::new(),
-                        is_bookmark: false,
+                        order,
+                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                            kind: OmniboxItemKind::Search,
+                            title: query.clone(),
+                            subtitle: format!("Search with {}", engine_name),
+                            url: Some(url),
+                            tab_id: None,
+                            quick_action: None,
+                            favicon_url: None,
+                            score: 2_000.0,
+                            match_indices: Vec::new(),
+                            is_bookmark: false,
+                        })),
                     });
                 }
                 OmniboxInputKind::InstantAnswer { .. } | OmniboxInputKind::ScopedQuery { .. } => {}
@@ -5242,204 +5481,151 @@ impl OmniboxEngine {
         }
 
         // 3. Open Tabs (in Tabs scope or global search)
-        if active_scope.is_none() || active_scope == Some(OmniboxScope::Tabs) {
-            for tab in &ctx.open_tabs {
-                let matched = if effective_query.is_empty() {
-                    Some((500, Vec::new()))
-                } else {
-                    best_fuzzy_pair_with_scratch(
-                        &mut prepared_pat,
-                        &tab.title,
-                        &tab.url,
-                        &mut fuzzy_scratch,
-                    )
-                };
-                if let Some((fscore, indices)) = matched {
-                    let is_bm = if bookmark_urls.is_empty() {
-                        false
-                    } else {
-                        bookmark_urls.contains(canonical_dedup_key(&tab.url).as_str())
-                    };
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::SwitchToTab,
-                        title: tab.title.clone(),
-                        subtitle: format!("Switch to tab · {}", tab.url),
-                        url: Some(tab.url.clone()),
-                        tab_id: Some(tab.tab_id.clone()),
-                        quick_action: None,
-                        favicon_url: tab.favicon_url.clone(),
-                        score: 4_500.0 + fscore as f64,
-                        match_indices: indices,
-                        is_bookmark: is_bm,
-                    });
-                }
-            }
+        for m in &matched_tabs {
+            let tab = &ctx.open_tabs[m.idx];
+            let is_bm = if bookmark_urls.is_empty() {
+                false
+            } else {
+                bookmark_urls.contains(canonical_dedup_key(&tab.url).as_str())
+            };
+            let order = candidates.len();
+            candidates.push(RankedCandidate {
+                score: 4_500.0 + m.fscore as f64,
+                order,
+                payload: CandidatePayload::Tab {
+                    tab_idx: m.idx,
+                    is_bookmark: is_bm,
+                    title_matched: m.title_matched,
+                },
+            });
         }
 
         // 4. Bookmarks (participates in both ranked suggestions AND inline_completion)
         let mut best_inline: Option<(f64, String)> = None;
         let mut exact_root_matched = false;
 
-        if active_scope.is_none() || active_scope == Some(OmniboxScope::Bookmarks) {
-            for (bm, canon) in ctx.bookmarks.iter().zip(bm_canons.iter()) {
-                // Exact nickname match gets huge priority
-                let nickname_exact = bm
-                    .nickname
-                    .as_deref()
-                    .map_or(false, |n| !n.is_empty() && n.eq_ignore_ascii_case(effective_query));
-                let matched = if effective_query.is_empty() {
-                    Some((300, Vec::new()))
-                } else if nickname_exact {
-                    Some((1200, Vec::new()))
+        for m in &matched_bookmarks {
+            let bm = &ctx.bookmarks[m.idx];
+            let canon = bm_canon_pool[m.canon_idx].as_str();
+            let hist_stats = history_by_canon.get(canon);
+            let merged_visits = bm
+                .visit_count
+                .max(hist_stats.map_or(0, |s| s.visit_count));
+            let merged_typed = hist_stats.map_or(0, |s| s.typed_count);
+            let merged_last_visit = match (
+                bm.last_visited_unix.filter(|&ts| ts > 0),
+                hist_stats.map(|s| s.last_visit_unix).filter(|&ts| ts > 0),
+            ) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            };
+            // Never penalize a freshly added / unvisited bookmark with a 56-year age when
+            // the user is actively typing a query. On empty queries (NTP recent links /
+            // blank omnibox), keep truly unvisited bookmarks as a lower-priority fallback
+            // so recently visited history and visited bookmarks always rank first.
+            let age = if merged_last_visit == 0 {
+                3_600
+            } else {
+                now_unix.saturating_sub(merged_last_visit)
+            };
+            let frecency = compute_frecency(merged_visits, merged_typed, age, true);
+            let (rank_adj, path_depth) = url_rank_adjustment_fast(
+                &effective_query_lower,
+                eq_has_slash,
+                eq_has_ws,
+                &bm.url,
+                true,
+                merged_typed,
+            );
+            let total_score =
+                if query_is_empty && merged_visits == 0 && merged_last_visit == 0 {
+                    1_500.0 + rank_adj
                 } else {
-                    best_fuzzy_pair_with_scratch(
-                        &mut prepared_pat,
-                        &bm.title,
-                        &bm.url,
-                        &mut fuzzy_scratch,
-                    )
+                    3_350.0 + frecency * 5.2 + m.fscore as f64 * 5.0 + rank_adj
                 };
 
-                if let Some((fscore, indices)) = matched {
-                    let hist_stats = history_by_canon.get(canon.as_str());
-                    let merged_visits = bm
-                        .visit_count
-                        .max(hist_stats.map_or(0, |s| s.visit_count));
-                    let merged_typed = hist_stats.map_or(0, |s| s.typed_count);
-                    let merged_last_visit = match (
-                        bm.last_visited_unix.filter(|&ts| ts > 0),
-                        hist_stats.map(|s| s.last_visit_unix).filter(|&ts| ts > 0),
-                    ) {
-                        (Some(a), Some(b)) => a.max(b),
-                        (Some(a), None) => a,
-                        (None, Some(b)) => b,
-                        (None, None) => 0,
-                    };
-                    // Never penalize a freshly added / unvisited bookmark with a 56-year age when
-                    // the user is actively typing a query. On empty queries (NTP recent links /
-                    // blank omnibox), keep truly unvisited bookmarks as a lower-priority fallback
-                    // so recently visited history and visited bookmarks always rank first.
-                    let age = if merged_last_visit == 0 {
-                        3_600
-                    } else {
-                        now_unix.saturating_sub(merged_last_visit)
-                    };
-                    let frecency = compute_frecency(merged_visits, merged_typed, age, true);
-                    let (rank_adj, path_depth) = url_rank_adjustment_fast(
-                        &effective_query_lower,
-                        eq_has_slash,
-                        eq_has_ws,
-                        &bm.url,
-                        true,
-                        merged_typed,
-                    );
-                    let total_score =
-                        if effective_query.is_empty() && merged_visits == 0 && merged_last_visit == 0
-                        {
-                            1_500.0 + rank_adj
-                        } else {
-                            3_350.0 + frecency * 5.2 + fscore as f64 * 5.0 + rank_adj
-                        };
+            if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
+                consider_inline_completion(
+                    &mut best_inline,
+                    &mut exact_root_matched,
+                    trimmed,
+                    trimmed_has_slash,
+                    &bm.url,
+                    total_score,
+                    true,
+                    path_depth,
+                );
+            }
 
-                    if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
-                        consider_inline_completion(
-                            &mut best_inline,
-                            &mut exact_root_matched,
-                            trimmed,
-                            trimmed_has_slash,
-                            &bm.url,
-                            total_score,
-                            true,
-                            path_depth,
-                        );
-                    }
-
-                    if seen_urls.insert(Cow::Borrowed(canon.as_str())) {
-                        items.push(OmniboxItem {
-                            kind: OmniboxItemKind::Bookmark,
-                            title: bm.title.clone(),
-                            subtitle: bm.url.clone(),
-                            url: Some(bm.url.clone()),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: hist_stats.and_then(|s| s.favicon_url).map(str::to_string),
-                            score: total_score,
-                            match_indices: indices,
-                            is_bookmark: true,
-                        });
-                    }
-                }
+            if seen_urls.insert(Cow::Borrowed(canon)) {
+                let order = candidates.len();
+                candidates.push(RankedCandidate {
+                    score: total_score,
+                    order,
+                    payload: CandidatePayload::Bookmark {
+                        bm_idx: m.idx,
+                        favicon_url: hist_stats.and_then(|s| s.favicon_url),
+                        title_matched: m.title_matched,
+                    },
+                });
             }
         }
 
         // 5. History
-        if active_scope.is_none() || active_scope == Some(OmniboxScope::History) {
-            for (h, canon) in ctx.history.iter().zip(hist_canons.iter()) {
-                let matched = if effective_query.is_empty() {
-                    Some((200, Vec::new()))
-                } else {
-                    best_fuzzy_pair_with_scratch(
-                        &mut prepared_pat,
-                        &h.title,
-                        &h.url,
-                        &mut fuzzy_scratch,
-                    )
-                };
-                if let Some((fscore, indices)) = matched {
-                    let merged = history_by_canon.get(canon.as_str());
-                    let visits = merged.map_or(h.visit_count, |s| s.visit_count);
-                    let typed = merged.map_or(h.typed_count, |s| s.typed_count);
-                    let last_visit = merged.map_or(h.last_visit_unix, |s| s.last_visit_unix);
-                    let age = if last_visit == 0 {
-                        3_600
-                    } else {
-                        now_unix.saturating_sub(last_visit)
-                    };
-                    let is_bm = bookmark_urls.contains(canon.as_str());
-                    let frecency = compute_frecency(visits, typed, age, is_bm);
-                    let (rank_adj, path_depth) = url_rank_adjustment_fast(
-                        &effective_query_lower,
-                        eq_has_slash,
-                        eq_has_ws,
-                        &h.url,
-                        is_bm,
-                        typed,
-                    );
-                    let total_score =
-                        2_500.0 + frecency * 5.0 + fscore as f64 * 4.0 + rank_adj;
+        for m in &matched_history {
+            let h = &ctx.history[m.idx];
+            let canon = hist_canon_pool[m.canon_idx].1.as_str();
+            let merged = history_by_canon.get(canon);
+            let visits = merged.map_or(h.visit_count, |s| s.visit_count);
+            let typed = merged.map_or(h.typed_count, |s| s.typed_count);
+            let last_visit = merged.map_or(h.last_visit_unix, |s| s.last_visit_unix);
+            let age = if last_visit == 0 {
+                3_600
+            } else {
+                now_unix.saturating_sub(last_visit)
+            };
+            let is_bm = bookmark_urls.contains(canon);
+            let frecency = compute_frecency(visits, typed, age, is_bm);
+            let (rank_adj, path_depth) = url_rank_adjustment_fast(
+                &effective_query_lower,
+                eq_has_slash,
+                eq_has_ws,
+                &h.url,
+                is_bm,
+                typed,
+            );
+            let total_score = 2_500.0 + frecency * 5.0 + m.fscore as f64 * 4.0 + rank_adj;
 
-                    // Compute inline URL autocompletion when user typed a clean host/path prefix
-                    if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
-                        consider_inline_completion(
-                            &mut best_inline,
-                            &mut exact_root_matched,
-                            trimmed,
-                            trimmed_has_slash,
-                            &h.url,
-                            total_score,
-                            is_bm,
-                            path_depth,
-                        );
-                    }
+            // Compute inline URL autocompletion when user typed a clean host/path prefix
+            if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
+                consider_inline_completion(
+                    &mut best_inline,
+                    &mut exact_root_matched,
+                    trimmed,
+                    trimmed_has_slash,
+                    &h.url,
+                    total_score,
+                    is_bm,
+                    path_depth,
+                );
+            }
 
-                    if seen_urls.insert(Cow::Borrowed(canon.as_str())) {
-                        items.push(OmniboxItem {
-                            kind: OmniboxItemKind::History,
-                            title: h.title.clone(),
-                            subtitle: h.url.clone(),
-                            url: Some(h.url.clone()),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: merged
-                                .and_then(|s| s.favicon_url)
-                                .map(str::to_string)
-                                .or_else(|| h.favicon_url.clone()),
-                            score: total_score,
-                            match_indices: indices,
-                            is_bookmark: is_bm,
-                        });
-                    }
-                }
+            if seen_urls.insert(Cow::Borrowed(canon)) {
+                let order = candidates.len();
+                candidates.push(RankedCandidate {
+                    score: total_score,
+                    order,
+                    payload: CandidatePayload::History {
+                        hist_idx: m.idx,
+                        favicon_url: merged
+                            .and_then(|s| s.favicon_url)
+                            .or(h.favicon_url.as_deref()),
+                        is_bookmark: is_bm,
+                        title_matched: m.title_matched,
+                    },
+                });
             }
         }
 
@@ -5449,29 +5635,26 @@ impl OmniboxEngine {
 
         // 6. Settings scope
         if active_scope == Some(OmniboxScope::Settings) {
-            for s in &ctx.settings {
-                let matched = if effective_query.is_empty() {
-                    Some((200, Vec::new()))
+            for (idx, s) in ctx.settings.iter().enumerate() {
+                let matched = if query_is_empty {
+                    Some((200, false))
                 } else {
-                    best_fuzzy_pair_with_scratch(
+                    best_fuzzy_pair_score_only(
                         &mut prepared_pat,
                         &s.label,
                         &s.key,
                         &mut fuzzy_scratch,
                     )
                 };
-                if let Some((fscore, indices)) = matched {
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::Setting,
-                        title: s.label.clone(),
-                        subtitle: format!("{} · {}", s.category, s.key),
-                        url: Some(format!("singularity://settings#{}", s.key)),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                if let Some((fscore, title_matched)) = matched {
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 3_500.0 + fscore as f64 * 4.0,
-                        match_indices: indices,
-                        is_bookmark: false,
+                        order,
+                        payload: CandidatePayload::Setting {
+                            setting_idx: idx,
+                            title_matched,
+                        },
                     });
                 }
             }
@@ -5479,30 +5662,26 @@ impl OmniboxEngine {
 
         // 7. Extensions scope
         if active_scope == Some(OmniboxScope::Extensions) {
-            for ext in &ctx.extensions {
-                let matched = if effective_query.is_empty() {
-                    Some((200, Vec::new()))
+            for (idx, ext) in ctx.extensions.iter().enumerate() {
+                let matched = if query_is_empty {
+                    Some((200, false))
                 } else {
-                    best_fuzzy_pair_with_scratch(
+                    best_fuzzy_pair_score_only(
                         &mut prepared_pat,
                         &ext.name,
                         &ext.description,
                         &mut fuzzy_scratch,
                     )
                 };
-                if let Some((fscore, indices)) = matched {
-                    let state = if ext.enabled { "Enabled" } else { "Disabled" };
-                    items.push(OmniboxItem {
-                        kind: OmniboxItemKind::Extension,
-                        title: ext.name.clone(),
-                        subtitle: format!("{} · {}", state, ext.description),
-                        url: Some(format!("singularity://extensions#{}", ext.id)),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
+                if let Some((fscore, title_matched)) = matched {
+                    let order = candidates.len();
+                    candidates.push(RankedCandidate {
                         score: 3_500.0 + fscore as f64 * 4.0,
-                        match_indices: indices,
-                        is_bookmark: false,
+                        order,
+                        payload: CandidatePayload::Extension {
+                            ext_idx: idx,
+                            title_matched,
+                        },
                     });
                 }
             }
@@ -5514,17 +5693,23 @@ impl OmniboxEngine {
                 .into_iter()
                 .take(2)
             {
-                items.push(OmniboxItem {
-                    kind: OmniboxItemKind::QuickAction,
-                    title: qa.title,
-                    subtitle: qa.subtitle,
-                    url: None,
-                    tab_id: None,
-                    quick_action: Some(qa.kind),
-                    favicon_url: None,
-                    score: 3_800.0 + qa.score as f64 * 3.0,
-                    match_indices: Vec::new(),
-                    is_bookmark: false,
+                let score = 3_800.0 + qa.score as f64 * 3.0;
+                let order = candidates.len();
+                candidates.push(RankedCandidate {
+                    score,
+                    order,
+                    payload: CandidatePayload::Owned(Box::new(OmniboxItem {
+                        kind: OmniboxItemKind::QuickAction,
+                        title: qa.title,
+                        subtitle: qa.subtitle,
+                        url: None,
+                        tab_id: None,
+                        quick_action: Some(qa.kind),
+                        favicon_url: None,
+                        score,
+                        match_indices: Vec::new(),
+                        is_bookmark: false,
+                    })),
                 });
             }
         }
@@ -5535,29 +5720,184 @@ impl OmniboxEngine {
                 if sugg.eq_ignore_ascii_case(trimmed) {
                     continue;
                 }
-                let url = self.search_engines.build_search_url(sugg, ctx.is_private);
-                items.push(OmniboxItem {
-                    kind: OmniboxItemKind::SearchSuggestion,
-                    title: sugg.clone(),
-                    subtitle: "Search suggestion".into(),
-                    url: Some(url),
-                    tab_id: None,
-                    quick_action: None,
-                    favicon_url: None,
+                let order = candidates.len();
+                candidates.push(RankedCandidate {
                     score: 1_500.0 - (idx as f64 * 50.0),
-                    match_indices: Vec::new(),
-                    is_bookmark: false,
+                    order,
+                    payload: CandidatePayload::RemoteSuggestion { sugg_idx: idx },
                 });
             }
         }
 
-        items.sort_by(|a, b| {
+        // Phase 4: O(K) top-K selection + O(max_results log max_results) final sort,
+        // preserving exact stable-sort tie-breaking via `order`.
+        let cmp = |a: &RankedCandidate<'_>, b: &RankedCandidate<'_>| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.title.cmp(&b.title))
-        });
-        items.truncate(max_results);
+                .then_with(|| a.title(ctx).cmp(b.title(ctx)))
+                .then_with(|| a.order.cmp(&b.order))
+        };
+        if candidates.len() > max_results {
+            candidates.select_nth_unstable_by(max_results - 1, cmp);
+            candidates.truncate(max_results);
+        }
+        candidates.sort_unstable_by(cmp);
+
+        // Phase 5: Materialize OmniboxItem and compute `match_indices` ONLY for the <= max_results winners.
+        let mut items: Vec<OmniboxItem> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let item = match cand.payload {
+                CandidatePayload::Owned(item) => *item,
+                CandidatePayload::Tab {
+                    tab_idx,
+                    is_bookmark,
+                    title_matched,
+                } => {
+                    let tab = &ctx.open_tabs[tab_idx];
+                    let match_indices = if title_matched {
+                        fuzzy_score_prepared(&mut prepared_pat, &tab.title, true, &mut fuzzy_scratch)
+                            .map(|(_, idx)| idx)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    OmniboxItem {
+                        kind: OmniboxItemKind::SwitchToTab,
+                        title: tab.title.clone(),
+                        subtitle: format!("Switch to tab · {}", tab.url),
+                        url: Some(tab.url.clone()),
+                        tab_id: Some(tab.tab_id.clone()),
+                        quick_action: None,
+                        favicon_url: tab.favicon_url.clone(),
+                        score: cand.score,
+                        match_indices,
+                        is_bookmark,
+                    }
+                }
+                CandidatePayload::Bookmark {
+                    bm_idx,
+                    favicon_url,
+                    title_matched,
+                } => {
+                    let bm = &ctx.bookmarks[bm_idx];
+                    let match_indices = if title_matched {
+                        fuzzy_score_prepared(&mut prepared_pat, &bm.title, true, &mut fuzzy_scratch)
+                            .map(|(_, idx)| idx)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    OmniboxItem {
+                        kind: OmniboxItemKind::Bookmark,
+                        title: bm.title.clone(),
+                        subtitle: bm.url.clone(),
+                        url: Some(bm.url.clone()),
+                        tab_id: None,
+                        quick_action: None,
+                        favicon_url: favicon_url.map(str::to_string),
+                        score: cand.score,
+                        match_indices,
+                        is_bookmark: true,
+                    }
+                }
+                CandidatePayload::History {
+                    hist_idx,
+                    favicon_url,
+                    is_bookmark,
+                    title_matched,
+                } => {
+                    let h = &ctx.history[hist_idx];
+                    let match_indices = if title_matched {
+                        fuzzy_score_prepared(&mut prepared_pat, &h.title, true, &mut fuzzy_scratch)
+                            .map(|(_, idx)| idx)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    OmniboxItem {
+                        kind: OmniboxItemKind::History,
+                        title: h.title.clone(),
+                        subtitle: h.url.clone(),
+                        url: Some(h.url.clone()),
+                        tab_id: None,
+                        quick_action: None,
+                        favicon_url: favicon_url.map(str::to_string),
+                        score: cand.score,
+                        match_indices,
+                        is_bookmark,
+                    }
+                }
+                CandidatePayload::Setting {
+                    setting_idx,
+                    title_matched,
+                } => {
+                    let s = &ctx.settings[setting_idx];
+                    let match_indices = if title_matched {
+                        fuzzy_score_prepared(&mut prepared_pat, &s.label, true, &mut fuzzy_scratch)
+                            .map(|(_, idx)| idx)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    OmniboxItem {
+                        kind: OmniboxItemKind::Setting,
+                        title: s.label.clone(),
+                        subtitle: format!("{} · {}", s.category, s.key),
+                        url: Some(format!("singularity://settings#{}", s.key)),
+                        tab_id: None,
+                        quick_action: None,
+                        favicon_url: None,
+                        score: cand.score,
+                        match_indices,
+                        is_bookmark: false,
+                    }
+                }
+                CandidatePayload::Extension {
+                    ext_idx,
+                    title_matched,
+                } => {
+                    let ext = &ctx.extensions[ext_idx];
+                    let match_indices = if title_matched {
+                        fuzzy_score_prepared(&mut prepared_pat, &ext.name, true, &mut fuzzy_scratch)
+                            .map(|(_, idx)| idx)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let state = if ext.enabled { "Enabled" } else { "Disabled" };
+                    OmniboxItem {
+                        kind: OmniboxItemKind::Extension,
+                        title: ext.name.clone(),
+                        subtitle: format!("{} · {}", state, ext.description),
+                        url: Some(format!("singularity://extensions#{}", ext.id)),
+                        tab_id: None,
+                        quick_action: None,
+                        favicon_url: None,
+                        score: cand.score,
+                        match_indices,
+                        is_bookmark: false,
+                    }
+                }
+                CandidatePayload::RemoteSuggestion { sugg_idx } => {
+                    let sugg = &ctx.remote_suggestions[sugg_idx];
+                    let url = self.search_engines.build_search_url(sugg, ctx.is_private);
+                    OmniboxItem {
+                        kind: OmniboxItemKind::SearchSuggestion,
+                        title: sugg.clone(),
+                        subtitle: "Search suggestion".into(),
+                        url: Some(url),
+                        tab_id: None,
+                        quick_action: None,
+                        favicon_url: None,
+                        score: cand.score,
+                        match_indices: Vec::new(),
+                        is_bookmark: false,
+                    }
+                }
+            };
+            items.push(item);
+        }
 
         OmniboxResponse {
             input_kind,
@@ -5570,6 +5910,145 @@ impl OmniboxEngine {
     }
 }
 
+struct MatchedTab {
+    idx: usize,
+    fscore: i64,
+    title_matched: bool,
+}
+
+struct MatchedUrlEntry {
+    idx: usize,
+    fscore: i64,
+    title_matched: bool,
+    canon_idx: usize,
+}
+
+enum CandidatePayload<'a> {
+    Tab {
+        tab_idx: usize,
+        is_bookmark: bool,
+        title_matched: bool,
+    },
+    Bookmark {
+        bm_idx: usize,
+        favicon_url: Option<&'a str>,
+        title_matched: bool,
+    },
+    History {
+        hist_idx: usize,
+        favicon_url: Option<&'a str>,
+        is_bookmark: bool,
+        title_matched: bool,
+    },
+    Setting {
+        setting_idx: usize,
+        title_matched: bool,
+    },
+    Extension {
+        ext_idx: usize,
+        title_matched: bool,
+    },
+    RemoteSuggestion {
+        sugg_idx: usize,
+    },
+    Owned(Box<OmniboxItem>),
+}
+
+struct RankedCandidate<'a> {
+    score: f64,
+    order: usize,
+    payload: CandidatePayload<'a>,
+}
+
+impl RankedCandidate<'_> {
+    #[inline]
+    fn title<'a>(&'a self, ctx: &'a OmniboxQueryContext) -> &'a str {
+        match &self.payload {
+            CandidatePayload::Tab { tab_idx, .. } => &ctx.open_tabs[*tab_idx].title,
+            CandidatePayload::Bookmark { bm_idx, .. } => &ctx.bookmarks[*bm_idx].title,
+            CandidatePayload::History { hist_idx, .. } => &ctx.history[*hist_idx].title,
+            CandidatePayload::Setting { setting_idx, .. } => &ctx.settings[*setting_idx].label,
+            CandidatePayload::Extension { ext_idx, .. } => &ctx.extensions[*ext_idx].name,
+            CandidatePayload::RemoteSuggestion { sugg_idx } => &ctx.remote_suggestions[*sugg_idx],
+            CandidatePayload::Owned(item) => &item.title,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AsciiCaseInsensitive<'a>(&'a str);
+
+impl PartialEq for AsciiCaseInsensitive<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiCaseInsensitive<'_> {}
+
+impl std::hash::Hash for AsciiCaseInsensitive<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xff);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum UrlHostKey<'a> {
+    HttpHost(AsciiCaseInsensitive<'a>),
+    NonHttp(AsciiCaseInsensitive<'a>),
+}
+
+/// Zero-allocation equivalence-class key for `canonical_dedup_key`.
+///
+/// Invariant: for any two URLs `u1`, `u2` with non-empty `canonical_dedup_key(u1) == canonical_dedup_key(u2)`,
+/// `extract_url_host_key(u1) == extract_url_host_key(u2)`.
+#[inline]
+fn extract_url_host_key(raw_url: &str) -> Option<UrlHostKey<'_>> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if starts_with_ascii_ci(trimmed, "https://") {
+        &trimmed[8..]
+    } else if starts_with_ascii_ci(trimmed, "http://") {
+        &trimmed[7..]
+    } else {
+        return Some(UrlHostKey::NonHttp(AsciiCaseInsensitive(trimmed)));
+    };
+
+    let before_hash = rest.split('#').next().unwrap_or(rest);
+    let before_query = before_hash
+        .split_once('?')
+        .map_or(before_hash, |(bq, _)| bq);
+    let authority = before_query
+        .find('/')
+        .map_or(before_query, |idx| &before_query[..idx]);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    let host_raw = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => h,
+            _ => host_port,
+        }
+    };
+    let mut clean_host = host_raw;
+    while starts_with_ascii_ci(clean_host, "www.") {
+        clean_host = &clean_host[4..];
+    }
+    Some(UrlHostKey::HttpHost(AsciiCaseInsensitive(clean_host)))
+}
+
 struct MergedHistoryStats<'a> {
     visit_count: u32,
     typed_count: u32,
@@ -5578,6 +6057,9 @@ struct MergedHistoryStats<'a> {
 }
 
 fn canonical_dedup_key(raw_url: &str) -> String {
+    #[cfg(test)]
+    TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(c.get() + 1));
+
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -5769,24 +6251,27 @@ fn consider_inline_completion(
     }
 }
 
-fn best_fuzzy_pair_with_scratch(
+/// Scores `(primary, secondary)` with `need_indices = false` and returns
+/// `Some((best_score, primary_won))` so `match_indices` can be computed lazily
+/// only for the `<= max_results` top-K winners.
+fn best_fuzzy_pair_score_only(
     pat: &mut PreparedPattern,
     primary: &str,
     secondary: &str,
     scratch: &mut FuzzyScratch,
-) -> Option<(i64, Vec<usize>)> {
-    let m1 = fuzzy_score_prepared(pat, primary, true, scratch);
+) -> Option<(i64, bool)> {
+    let m1 = fuzzy_score_prepared(pat, primary, false, scratch);
     let m2 = fuzzy_score_prepared(pat, secondary, false, scratch);
     match (m1, m2) {
-        (Some((s1, i1)), Some((s2, _))) => {
+        (Some((s1, _)), Some((s2, _))) => {
             if s1 >= s2 {
-                Some((s1 + 25, i1))
+                Some((s1 + 25, true))
             } else {
-                Some((s2, Vec::new()))
+                Some((s2, false))
             }
         }
-        (Some((s1, i1)), None) => Some((s1 + 25, i1)),
-        (None, Some((s2, _))) => Some((s2, Vec::new())),
+        (Some((s1, _)), None) => Some((s1 + 25, true)),
+        (None, Some((s2, _))) => Some((s2, false)),
         (None, None) => None,
     }
 }
@@ -6448,5 +6933,599 @@ mod tests {
         let c1_spoof = segment_url_for_display("https://xn--123-a.com/");
         assert!(c1_spoof.is_idn_suspicious);
         assert_eq!(c1_spoof.display_host, "xn--123-a.com");
+    }
+
+    /// Full 2D `m * n` DP reference implementation used solely to verify bit-for-bit
+    /// parity of the L1-resident rolling 2-row DP in `fuzzy_score_prepared`.
+    fn reference_fuzzy_2d_dp(pattern: &str, text: &str) -> Option<(i64, Vec<usize>)> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Some((0, Vec::new()));
+        }
+        let pat_chars: Vec<char> = trimmed.chars().flat_map(|c| c.to_lowercase()).collect();
+        let orig_chars: Vec<char> = text.chars().collect();
+        let mut lowered: Vec<(char, usize)> = Vec::new();
+        for (idx, ch) in orig_chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                lowered.push((lc, idx));
+            }
+        }
+        let m = pat_chars.len();
+        let n = lowered.len();
+        if m > n || m > 64 || n > 512 {
+            return None;
+        }
+        let mut is_boundary = vec![false; n];
+        for i in 0..n {
+            let orig_idx = lowered[i].1;
+            if orig_idx == 0 {
+                is_boundary[i] = true;
+            } else {
+                let prev = orig_chars[orig_idx - 1];
+                let curr = orig_chars[orig_idx];
+                if matches!(
+                    prev,
+                    '/' | '.'
+                        | '-'
+                        | '_'
+                        | ' '
+                        | ':'
+                        | '?'
+                        | '&'
+                        | '='
+                        | '#'
+                        | '@'
+                        | '+'
+                        | '('
+                        | '['
+                ) || (prev.is_lowercase() && curr.is_uppercase())
+                {
+                    is_boundary[i] = true;
+                }
+            }
+        }
+        const NEG_INF: i64 = i64::MIN / 4;
+        let mut dp = vec![NEG_INF; m * n];
+        let mut parent = vec![usize::MAX; m * n];
+        for j in 0..n {
+            if lowered[j].0 == pat_chars[0] {
+                let mut sc: i64 = 16;
+                if j == 0 {
+                    sc += 32;
+                } else if is_boundary[j] {
+                    sc += 20;
+                } else {
+                    sc -= (j as i64).min(24);
+                }
+                dp[j] = sc;
+            }
+        }
+        for i in 1..m {
+            let row = i * n;
+            let prev_row = row - n;
+            let mut best_non_adj_val = NEG_INF;
+            let mut best_non_adj_k = usize::MAX;
+            for j in i..n {
+                if j >= 2 {
+                    let k = j - 2;
+                    let prev_val = dp[prev_row + k];
+                    if prev_val > NEG_INF {
+                        let cand = prev_val + 2 * (k as i64);
+                        if cand > best_non_adj_val {
+                            best_non_adj_val = cand;
+                            best_non_adj_k = k;
+                        }
+                    }
+                }
+                if lowered[j].0 != pat_chars[i] {
+                    continue;
+                }
+                let mut base_bonus: i64 = 16;
+                if is_boundary[j] {
+                    base_bonus += 18;
+                }
+                let mut best_here = NEG_INF;
+                let mut best_prev = usize::MAX;
+                let consec_prev = dp[prev_row + j - 1];
+                if consec_prev > NEG_INF {
+                    let consec = consec_prev + base_bonus + 22;
+                    if consec > best_here {
+                        best_here = consec;
+                        best_prev = j - 1;
+                    }
+                }
+                if best_non_adj_k != usize::MAX {
+                    let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
+                    if gapped > best_here {
+                        best_here = gapped;
+                        best_prev = best_non_adj_k;
+                    }
+                }
+                dp[row + j] = best_here;
+                parent[row + j] = best_prev;
+            }
+        }
+        let last_row = (m - 1) * n;
+        let mut best_end_score = NEG_INF;
+        let mut best_end_j = usize::MAX;
+        for j in (m - 1)..n {
+            if dp[last_row + j] > best_end_score {
+                best_end_score = dp[last_row + j];
+                best_end_j = j;
+            }
+        }
+        if best_end_j == usize::MAX || best_end_score <= NEG_INF / 2 {
+            return None;
+        }
+        let mut idx_vec = Vec::with_capacity(m);
+        let mut cur_j = best_end_j;
+        for i in (0..m).rev() {
+            let orig_idx = lowered[cur_j].1;
+            if idx_vec.last().copied() != Some(orig_idx) {
+                idx_vec.push(orig_idx);
+            }
+            if i > 0 {
+                cur_j = parent[i * n + cur_j];
+            }
+        }
+        idx_vec.reverse();
+        let mut final_score = best_end_score - ((orig_chars.len().saturating_sub(m)) as i64 / 3);
+        if m == n {
+            final_score += 50;
+        }
+        Some((final_score, idx_vec))
+    }
+
+    #[test]
+    fn test_opt11_rolling_dp_exact_parity_ascii_and_unicode() {
+        let cases: &[(&str, &str)] = &[
+            // ASCII: single char, exact match, prefix, camelCase, repeated chars, gaps, misses
+            ("r", "rust-lang.org"),
+            ("g", "rust-lang.org"),
+            ("rust", "rust"),
+            ("rust", "rust-lang.org"),
+            ("rlo", "rust-lang.org"),
+            ("abc", "a_b_c_abc_ab_c"),
+            ("aaa", "baaaabaaa"),
+            ("fb", "fooBarBazFooBar"),
+            ("http", "https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html"),
+            ("rtm", "https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html"),
+            ("xyz", "rust-lang.org"),
+            ("longerthan", "short"),
+            // Mixed ASCII pattern + Unicode text (takes Unicode DP path)
+            ("cafe", "Le Café Singularity"),
+            ("sing", "Étoile · Singularity Browser"),
+            ("e", "Étoile Éphémère"),
+            // Unicode pattern + Unicode text
+            ("é", "Café Singularity"),
+            ("café", "Mon Café Préféré à Paris"),
+            ("étoile", "L'Étoile Filante de l'Été"),
+            ("東京", "旅行ガイド: 東京タワー & 東京駅"),
+            // Multi-char Unicode lowercase expansion: 'İ' (U+0130) -> 'i' + '\u{0307}'
+            ("i", "İSTANBUL"),
+            ("ist", "İSTANBUL/tr"),
+            ("nomatch", "Café Étoile 東京"),
+        ];
+
+        // Reuse the SAME scratch buffers across all cases (large -> small -> m=1 -> large)
+        // to prove rolling prev_dp/curr_dp never leak stale values between queries.
+        let mut scratch_with_idx = FuzzyScratch::default();
+        let mut scratch_score_only = FuzzyScratch::default();
+
+        for &(pat_str, text) in cases {
+            let expected = reference_fuzzy_2d_dp(pat_str, text);
+
+            let mut pat1 = PreparedPattern::new(pat_str);
+            let got_with_idx = fuzzy_score_prepared(&mut pat1, text, true, &mut scratch_with_idx);
+            assert_eq!(
+                got_with_idx, expected,
+                "rolling DP (need_indices=true) mismatch for pat={pat_str:?}, text={text:?}"
+            );
+
+            let mut pat2 = PreparedPattern::new(pat_str);
+            let got_score_only =
+                fuzzy_score_prepared(&mut pat2, text, false, &mut scratch_score_only);
+            match (&expected, &got_score_only) {
+                (Some((exp_score, _)), Some((got_score, got_idx))) => {
+                    assert_eq!(
+                        got_score, exp_score,
+                        "rolling DP (need_indices=false) score mismatch for pat={pat_str:?}, text={text:?}"
+                    );
+                    assert!(
+                        got_idx.is_empty(),
+                        "need_indices=false must not materialize match_indices"
+                    );
+                }
+                (None, None) => {}
+                _ => panic!(
+                    "rolling DP match presence mismatch for pat={pat_str:?}, text={text:?}"
+                ),
+            }
+
+            // Rolling buffers stay bounded by <= 512 cells (<= 4 KiB each, <= 8 KiB total),
+            // and `parent` is never allocated when `need_indices == false`.
+            assert!(scratch_score_only.prev_dp.len() <= 512);
+            assert!(scratch_score_only.curr_dp.len() <= 512);
+            assert!(
+                scratch_score_only.parent.is_empty(),
+                "parent table must remain unallocated when need_indices=false"
+            );
+        }
+
+        // Long input (> 512 chars) exercises greedy fallback consistently with/without indices
+        let long_ascii = format!("{}rust_target_{}", "a".repeat(520), "b".repeat(40));
+        let mut p_long_a = PreparedPattern::new("rust");
+        let mut p_long_b = PreparedPattern::new("rust");
+        let (sc_true, idx_true) =
+            fuzzy_score_prepared(&mut p_long_a, &long_ascii, true, &mut scratch_with_idx)
+                .expect("long ASCII match");
+        let (sc_false, idx_false) =
+            fuzzy_score_prepared(&mut p_long_b, &long_ascii, false, &mut scratch_score_only)
+                .expect("long ASCII match score-only");
+        assert_eq!(sc_true, sc_false);
+        assert_eq!(idx_true, vec![520, 521, 522, 523]);
+        assert!(idx_false.is_empty());
+    }
+
+    #[test]
+    fn test_opt11_lazy_topk_and_match_indices_materialization() {
+        let engine = OmniboxEngine::default();
+        let now = 1_760_000_000;
+
+        let mut history = Vec::with_capacity(500);
+        // Three identical-score, identical-title entries at top frecency to verify exact
+        // insertion-order stability under select_nth_unstable_by + sort_unstable_by.
+        for tie_idx in 0..3 {
+            history.push(OmniboxHistoryCandidate {
+                url: format!("https://tie-{tie_idx}.example.dev/project"),
+                title: "Project Tie Winner".into(),
+                visit_count: 500,
+                typed_count: 100,
+                last_visit_unix: now - 10,
+                favicon_url: None,
+            });
+        }
+        for i in 0..497 {
+            history.push(OmniboxHistoryCandidate {
+                url: format!("https://site-{i:04}.example.dev/project/docs"),
+                title: format!("Project Workspace #{i:04}"),
+                visit_count: (i % 25) as u32 + 1,
+                typed_count: (i % 5) as u32,
+                last_visit_unix: now - 3_600 - (i as u64 * 10),
+                favicon_url: None,
+            });
+        }
+
+        let ctx = OmniboxQueryContext {
+            open_tabs: vec![OmniboxOpenTab {
+                tab_id: "tab-proj".into(),
+                title: "Active Project Board".into(),
+                url: "https://board.example.dev/".into(),
+                favicon_url: None,
+            }],
+            bookmarks: vec![OmniboxBookmarkCandidate {
+                id: "bm-proj".into(),
+                title: "Project Roadmap".into(),
+                url: "https://roadmap.example.dev/".into(),
+                nickname: None,
+                tags: Vec::new(),
+                visit_count: 40,
+                last_visited_unix: Some(now - 60),
+            }],
+            history,
+            settings: (0..120)
+                .map(|i| OmniboxSettingCandidate {
+                    key: format!("privacy.project.opt_{i:03}"),
+                    label: format!("Project Privacy Setting {i:03}"),
+                    category: "Privacy".into(),
+                })
+                .collect(),
+            extensions: (0..120)
+                .map(|i| OmniboxExtensionCandidate {
+                    id: format!("ext-{i:03}"),
+                    name: format!("Project Extension {i:03}"),
+                    description: "Helper extension".into(),
+                    enabled: i % 2 == 0,
+                })
+                .collect(),
+            now_unix: now,
+            max_results: 8,
+            ..Default::default()
+        };
+
+        // 1. Global query matching >500 entries must only compute match_indices for <= max_results winners
+        TEST_FUZZY_INDICES_CALLS.with(|c| c.set(0));
+        let resp = engine.query("project", &ctx);
+        let indices_calls = TEST_FUZZY_INDICES_CALLS.with(|c| c.get());
+        assert_eq!(resp.items.len(), 8);
+        assert!(
+            indices_calls <= 8,
+            "expected lazy match_indices computation (<= 8 calls), got {indices_calls}"
+        );
+
+        // Verify exact match_indices on materialized winners
+        for item in &resp.items {
+            if matches!(
+                item.kind,
+                OmniboxItemKind::SwitchToTab
+                    | OmniboxItemKind::Bookmark
+                    | OmniboxItemKind::History
+            ) {
+                let (_, expected_idx) =
+                    fuzzy_score("project", &item.title).expect("winner title matches query");
+                assert_eq!(item.match_indices, expected_idx);
+            }
+        }
+
+        // Verify strict ordering + exact insertion-order tie-break preservation
+        for pair in resp.items.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "items must be sorted descending by score"
+            );
+            if (pair[0].score - pair[1].score).abs() < f64::EPSILON {
+                assert!(pair[0].title <= pair[1].title);
+            }
+        }
+        let tie_urls: Vec<&str> = resp
+            .items
+            .iter()
+            .filter(|it| it.title == "Project Tie Winner")
+            .filter_map(|it| it.url.as_deref())
+            .collect();
+        assert_eq!(
+            tie_urls,
+            vec![
+                "https://tie-0.example.dev/project",
+                "https://tie-1.example.dev/project",
+                "https://tie-2.example.dev/project",
+            ],
+            "equal-score equal-title candidates must preserve original insertion order"
+        );
+
+        // 2. Scoped @settings and @extensions must also lazily compute match_indices for <= max_results
+        TEST_FUZZY_INDICES_CALLS.with(|c| c.set(0));
+        let s_resp = engine.query("@settings project", &ctx);
+        let s_calls = TEST_FUZZY_INDICES_CALLS.with(|c| c.get());
+        assert_eq!(s_resp.items.len(), 8);
+        assert!(s_calls <= 8, "settings lazy indices calls={s_calls}");
+        assert!(!s_resp.items[0].match_indices.is_empty());
+
+        TEST_FUZZY_INDICES_CALLS.with(|c| c.set(0));
+        let e_resp = engine.query("@extensions project", &ctx);
+        let e_calls = TEST_FUZZY_INDICES_CALLS.with(|c| c.get());
+        assert_eq!(e_resp.items.len(), 8);
+        assert!(e_calls <= 8, "extensions lazy indices calls={e_calls}");
+        assert!(!e_resp.items[0].match_indices.is_empty());
+    }
+
+    #[test]
+    fn test_opt11_5000_history_nickname_bookmark_merge_and_filtered_canon() {
+        let engine = OmniboxEngine::default();
+        let now = 1_760_000_000;
+
+        let mut history = Vec::with_capacity(5_002);
+        for i in 0..5_000 {
+            history.push(OmniboxHistoryCandidate {
+                url: format!("https://site-{i:04}.example.net/article/{i}"),
+                title: format!("Generic Article Number {i:04}"),
+                visit_count: (i % 10) as u32 + 1,
+                typed_count: 0,
+                last_visit_unix: now - 86_400 - (i as u64 * 60),
+                favicon_url: None,
+            });
+        }
+        // Two canonical-equivalent history entries (http + www + tracking param + fragment)
+        // whose title/URL do NOT fuzzy-match the bookmark's nickname `"dash"`.
+        history.push(OmniboxHistoryCandidate {
+            url: "http://www.portal-secret.example.org/control/?utm_source=email#section".into(),
+            title: "Internal Operations Console".into(),
+            visit_count: 42,
+            typed_count: 15,
+            last_visit_unix: now - 120,
+            favicon_url: Some("https://portal-secret.example.org/favicon.ico".into()),
+        });
+        history.push(OmniboxHistoryCandidate {
+            url: "https://portal-secret.example.org/control".into(),
+            title: "Ops Console".into(),
+            visit_count: 8,
+            typed_count: 5,
+            last_visit_unix: now - 30,
+            favicon_url: None,
+        });
+
+        let bookmarks = vec![
+            OmniboxBookmarkCandidate {
+                id: "bm-dash".into(),
+                title: "Mission Control Panel".into(),
+                url: "https://portal-secret.example.org/control/".into(),
+                nickname: Some("dash".into()),
+                tags: vec!["ops".into()],
+                visit_count: 0,
+                last_visited_unix: None,
+            },
+            OmniboxBookmarkCandidate {
+                id: "bm-other".into(),
+                title: "Unrelated Docs".into(),
+                url: "https://unrelated.example.com/docs".into(),
+                nickname: None,
+                tags: Vec::new(),
+                visit_count: 1,
+                last_visited_unix: Some(now - 5_000),
+            },
+        ];
+
+        let ctx = OmniboxQueryContext {
+            open_tabs: vec![OmniboxOpenTab {
+                tab_id: "tab-portal".into(),
+                title: "Live Portal Session".into(),
+                url: "http://www.portal-secret.example.org/control".into(),
+                favicon_url: None,
+            }],
+            bookmarks,
+            history,
+            now_unix: now,
+            max_results: 10,
+            ..Default::default()
+        };
+
+        // 1. Bookmark matching ONLY by nickname `"dash"` merges with both non-matching
+        //    history entries sharing the canonical host (`portal-secret.example.org`),
+        //    while skipping canonicalization of the other 5,000 history entries!
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let resp = engine.query("dash", &ctx);
+        let canon_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            canon_calls <= 10,
+            "host-filtered canonicalization must avoid scanning 5,000 unrelated URLs (got {canon_calls})"
+        );
+        let bm_item = resp
+            .items
+            .iter()
+            .find(|it| it.kind == OmniboxItemKind::Bookmark)
+            .expect("nickname-matched bookmark must be returned");
+        assert_eq!(bm_item.title, "Mission Control Panel");
+        assert!(bm_item.is_bookmark);
+        assert!(bm_item.match_indices.is_empty());
+        assert_eq!(
+            bm_item.favicon_url.as_deref(),
+            Some("https://portal-secret.example.org/favicon.ico"),
+            "favicon must be merged from non-matching http://www. history entry"
+        );
+        // Verify exact score reflects merged_visits = 50, merged_typed = 20, age = 30s
+        let expected_frecency = compute_frecency(50, 20, 30, true);
+        let (expected_adj, _) = url_rank_adjustment_fast(
+            "dash",
+            false,
+            false,
+            "https://portal-secret.example.org/control/",
+            true,
+            20,
+        );
+        let expected_score = 3_350.0 + expected_frecency * 5.2 + 1200.0 * 5.0 + expected_adj;
+        assert!(
+            (bm_item.score - expected_score).abs() < 1e-6,
+            "bookmark score must reflect merged history stats: got {}, expected {}",
+            bm_item.score,
+            expected_score
+        );
+
+        // 2. Non-matching query over 5,000 entries performs ZERO URL canonicalizations
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let miss_resp = engine.query("zzzz_unmatched_query_999", &ctx);
+        let miss_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert_eq!(
+            miss_calls, 0,
+            "zero-match search query must perform 0 URL canonicalizations"
+        );
+        assert_eq!(miss_resp.items.len(), 1);
+        assert_eq!(miss_resp.items[0].kind, OmniboxItemKind::Search);
+
+        // 3. History entry matched only by title ("Internal") still detects `is_bookmark = true`
+        //    from the non-matching bookmark on the same canonical host (with www. stripped)
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let hist_resp = engine.query("Internal", &ctx);
+        let hist_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(hist_calls <= 10, "expected <= 10 canon calls, got {hist_calls}");
+        let hist_item = hist_resp
+            .items
+            .iter()
+            .find(|it| it.kind == OmniboxItemKind::History)
+            .expect("history item matching 'Internal'");
+        assert!(
+            hist_item.is_bookmark,
+            "history entry must detect canonical bookmark even when bookmark did not match query"
+        );
+
+        // 4. DirectUrl with `www.` detects `is_bookmark = true` with <= 10 canonicalizations
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let direct_resp = engine.query("www.portal-secret.example.org/control", &ctx);
+        let direct_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            direct_calls <= 10,
+            "DirectUrl host-filtered canon expected <= 10 calls, got {direct_calls}"
+        );
+        assert_eq!(direct_resp.items[0].kind, OmniboxItemKind::NavigateUrl);
+        assert!(direct_resp.items[0].is_bookmark);
+
+        // 5. Scoped `@tabs` detects `is_bookmark = true` on open tab without canonicalizing 5,000 history entries
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let tabs_resp = engine.query("@tabs portal", &ctx);
+        let tabs_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            tabs_calls <= 10,
+            "@tabs scope must not canonicalize 5,000 history entries (got {tabs_calls})"
+        );
+        assert_eq!(tabs_resp.items.len(), 1);
+        assert_eq!(tabs_resp.items[0].kind, OmniboxItemKind::SwitchToTab);
+        assert!(tabs_resp.items[0].is_bookmark);
+
+        // 6. Empty query over 5,000 history entries still ranks top-K accurately
+        let empty_resp = engine.query("", &ctx);
+        assert!(empty_resp.inline_completion.is_none());
+        assert_eq!(empty_resp.items.len(), 10);
+        // Open tab + high-frecency merged bookmark must appear near the top
+        assert!(empty_resp
+            .items
+            .iter()
+            .any(|it| it.kind == OmniboxItemKind::Bookmark && it.title == "Mission Control Panel"));
+    }
+
+    #[test]
+    fn test_opt11_extract_url_host_key_canonical_equivalence() {
+        let equivalent_pairs = [
+            (
+                "http://www.Example.COM:80/path/?utm_source=a#frag",
+                "https://example.com/path",
+            ),
+            (
+                "https://WWW.www.Portal.Org:443/",
+                "http://portal.org",
+            ),
+            (
+                "https://user:pass@www.api.test:8443/v1",
+                "http://api.test:8443/v1/",
+            ),
+            (
+                "http://[::1]:8080/health",
+                "https://[::1]:8080/health/",
+            ),
+            (
+                "  SINGULARITY://Settings  ",
+                "singularity://settings",
+            ),
+            (
+                "file:///home/user/Doc.pdf",
+                "FILE:///HOME/USER/DOC.PDF",
+            ),
+        ];
+
+        for (a, b) in equivalent_pairs {
+            assert_eq!(
+                canonical_dedup_key(a),
+                canonical_dedup_key(b),
+                "test pair must have equal canonical_dedup_key: {a:?} vs {b:?}"
+            );
+            assert_eq!(
+                extract_url_host_key(a),
+                extract_url_host_key(b),
+                "equivalent canonical URLs MUST share extract_url_host_key: {a:?} vs {b:?}"
+            );
+        }
+
+        // Empty / whitespace URLs map to None
+        assert_eq!(extract_url_host_key(""), None);
+        assert_eq!(extract_url_host_key("   "), None);
+
+        // Distinct hosts produce distinct host keys
+        assert_ne!(
+            extract_url_host_key("https://alpha.example.com/"),
+            extract_url_host_key("https://beta.example.com/")
+        );
+        // HTTP vs non-HTTP never collide
+        assert_ne!(
+            extract_url_host_key("https://settings"),
+            extract_url_host_key("singularity://settings")
+        );
     }
 }
