@@ -1333,6 +1333,7 @@ impl RoamingSingularityStore {
     ) -> Result<(), String> {
         let sessions_dir = self.sessions_dir();
         let path = Self::window_session_path_checked(&sessions_dir, window_id)?;
+        profile_persist_worker().invalidate_profile_key(&self.root_dir, window_id);
         let _ = std::fs::create_dir_all(&sessions_dir);
         let sess = WindowSessionFileRef {
             window_id,
@@ -1360,6 +1361,7 @@ impl RoamingSingularityStore {
         let Ok(p) = Self::window_session_path_checked(&self.sessions_dir(), window_id) else {
             return;
         };
+        profile_persist_worker().invalidate_profile_key(&self.root_dir, window_id);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("json.bak"));
     }
@@ -1658,6 +1660,7 @@ impl RoamingSingularityStore {
     /// Atomically persists THIS window's own tabs, active tab, tab groups, and window geometry to
     /// `sessions/<window_id>.json` + `.bak` so multiple simultaneous windows never clash.
     pub fn save_window_session(&self) -> Result<(), String> {
+        profile_persist_worker().invalidate_profile_key(&self.root_dir, &self.window_id);
         Self::write_window_session_snapshot(
             &self.root_dir,
             &self.window_id,
@@ -1678,6 +1681,7 @@ impl RoamingSingularityStore {
             self.delete_window_session();
             return;
         }
+        profile_persist_worker().invalidate_profile_key(&self.root_dir, &self.window_id);
         let other_live = Self::has_other_live_windows_at(&self.root_dir, &self.window_id);
         let _ = Self::write_window_session_snapshot(
             &self.root_dir,
@@ -1690,6 +1694,7 @@ impl RoamingSingularityStore {
     }
 
     pub fn save_profile(&self) -> Result<(), String> {
+        profile_persist_worker().invalidate_profile_key(&self.root_dir, &self.window_id);
         Self::write_profile_snapshot(
             &self.root_dir,
             &self.window_id,
@@ -1758,6 +1763,7 @@ impl RoamingSingularityStore {
     }
 
     pub fn save_settings_toml(&self, toml_content: &str) -> Result<(), String> {
+        profile_persist_worker().invalidate_settings_key(&self.root_dir);
         let path = self.settings_file_path();
         if file_bytes_equal(&path, toml_content.as_bytes()) {
             return Ok(());
@@ -1778,6 +1784,7 @@ impl RoamingSingularityStore {
     /// `tokens.enc` (plus redundant `tokens.enc.bak`) while holding `.tokens.lock` solely for the
     /// atomic disk commit.
     pub fn save_tokens(&self) -> Result<(), String> {
+        profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         write_tokens_encoded_with_backup(&self.root_dir, &encoded)
@@ -2042,6 +2049,7 @@ impl RoamingSingularityStore {
     /// preventing resurrection of tokens deleted during this session, and skipping disk rewrites
     /// when a stale or identical record causes no state change).
     pub fn upsert_token(&mut self, record: EncryptedAuthTokenRecord) -> Result<(), String> {
+        let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
@@ -2054,7 +2062,7 @@ impl RoamingSingularityStore {
             self.record_deleted_token_id(id.clone(), now_u64.max(record.updated_unix));
             let before = self.tokens.sessions.len();
             self.tokens.sessions.retain(|r| r.id != id);
-            if self.tokens.sessions.len() != before || disk_needs_rewrite {
+            if self.tokens.sessions.len() != before || disk_needs_rewrite || had_pending {
                 self.write_tokens_unlocked()?;
             }
             return Ok(());
@@ -2090,7 +2098,7 @@ impl RoamingSingularityStore {
             self.tokens.sessions.push(record);
             changed = true;
         }
-        if changed || disk_needs_rewrite || !self.tokens_file_path().exists() {
+        if changed || disk_needs_rewrite || had_pending || !self.tokens_file_path().exists() {
             self.write_tokens_unlocked()?;
         }
         Ok(())
@@ -2106,6 +2114,7 @@ impl RoamingSingularityStore {
         if incoming.is_empty() {
             return Ok(0);
         }
+        let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         let _ = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
@@ -2171,7 +2180,7 @@ impl RoamingSingularityStore {
                 changed += 1;
             }
         }
-        if changed > 0 {
+        if changed > 0 || had_pending {
             self.write_tokens_unlocked()?;
         }
         Ok(changed)
@@ -2187,6 +2196,7 @@ impl RoamingSingularityStore {
         live_cookies: Vec<EncryptedAuthTokenRecord>,
         prune_missing: bool,
     ) -> Result<usize, String> {
+        let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         let _ = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
@@ -2260,7 +2270,7 @@ impl RoamingSingularityStore {
             }
         }
 
-        if changed > 0 {
+        if changed > 0 || had_pending {
             self.write_tokens_unlocked()?;
         }
         Ok(changed)
@@ -2269,6 +2279,7 @@ impl RoamingSingularityStore {
     /// Removes all encrypted tokens matching a specific provider (e.g. `"Google"`, `"Microsoft"`),
     /// token ID, or `"ALL"` wildcard under `.tokens.lock`.
     pub fn remove_tokens_by_provider_or_id(&mut self, target: &str) -> Result<usize, String> {
+        let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         self.merge_disk_tokens_unlocked();
         let before = self.tokens.sessions.len();
@@ -2294,7 +2305,7 @@ impl RoamingSingularityStore {
             self.record_deleted_token_id(id, ts);
         }
         let removed = before.saturating_sub(self.tokens.sessions.len());
-        if removed > 0 {
+        if removed > 0 || had_pending {
             self.write_tokens_unlocked()?;
         }
         // Always purge any pre-update backup snapshot when explicitly removing tokens so deleted
@@ -2304,6 +2315,7 @@ impl RoamingSingularityStore {
     }
 
     pub fn clear_all_tokens(&mut self) -> Result<(), String> {
+        profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
         self.merge_disk_tokens_unlocked();
         let removed_entries: Vec<(String, u64)> = self
@@ -4705,6 +4717,20 @@ struct PersistQueueState {
     dirty_settings: HashMap<PathBuf, (String, u64)>,
     /// Per-`root_dir` coalesced encrypted `tokens.enc` payloads (encrypted off-lock on worker).
     dirty_tokens: HashMap<PathBuf, (RoamingTokensPlaintext, Zeroizing<[u8; 32]>, u64)>,
+    /// Keys currently drained by the worker thread and actively being persisted off-lock.
+    in_flight_profiles: HashSet<(PathBuf, String)>,
+    in_flight_settings: HashSet<PathBuf>,
+    in_flight_tokens: HashSet<PathBuf>,
+    /// Cached `(sha256(profile_json), geometry, has_backup)` per `(root_dir, window_id)` so
+    /// unchanged snapshots skip redundant disk I/O while synchronous writes/deletes can
+    /// invalidate cached entries atomically under `state`.
+    last_written_state_by_key: HashMap<(PathBuf, String), ([u8; 32], WindowGeometry, bool)>,
+    /// Monotonic invalidation generations so an in-flight worker write started before a
+    /// synchronous barrier never commits stale data or repopulates a stale digest cache entry.
+    profile_invalidation_gen_by_key: HashMap<(PathBuf, String), u64>,
+    profile_invalidation_gen_by_root: HashMap<PathBuf, u64>,
+    settings_invalidation_gen: HashMap<PathBuf, u64>,
+    tokens_invalidation_gen: HashMap<PathBuf, u64>,
     in_flight: usize,
     flush_requested: bool,
     generation: u64,
@@ -4750,6 +4776,14 @@ impl ProfilePersistWorker {
                     dirty: HashMap::new(),
                     dirty_settings: HashMap::new(),
                     dirty_tokens: HashMap::new(),
+                    in_flight_profiles: HashSet::new(),
+                    in_flight_settings: HashSet::new(),
+                    in_flight_tokens: HashSet::new(),
+                    last_written_state_by_key: HashMap::new(),
+                    profile_invalidation_gen_by_key: HashMap::new(),
+                    profile_invalidation_gen_by_root: HashMap::new(),
+                    settings_invalidation_gen: HashMap::new(),
+                    tokens_invalidation_gen: HashMap::new(),
                     in_flight: 0,
                     flush_requested: false,
                     generation: 0,
@@ -4769,31 +4803,40 @@ impl ProfilePersistWorker {
                         .unwrap_or_else(Instant::now);
                     let mut last_written_gen_by_key: HashMap<(PathBuf, String), u64> =
                         HashMap::new();
-                    let mut last_written_state_by_key: HashMap<
-                        (PathBuf, String),
-                        ([u8; 32], WindowGeometry, bool),
-                    > = HashMap::new();
                     loop {
                         let (batch, settings_batch, tokens_batch, batch_max_gen, force_bak) = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while st.is_queues_empty() {
-                                if st.flush_requested {
-                                    st.flush_requested = false;
-                                    if st.generation > st.flushed_generation {
+                            loop {
+                                while st.is_queues_empty() {
+                                    if st.in_flight == 0 && st.generation > st.flushed_generation {
                                         st.flushed_generation = st.generation;
+                                        w.done_cond.notify_all();
                                     }
-                                    w.done_cond.notify_all();
+                                    if st.flush_requested {
+                                        st.flush_requested = false;
+                                        if st.generation > st.flushed_generation {
+                                            st.flushed_generation = st.generation;
+                                        }
+                                        w.done_cond.notify_all();
+                                    }
+                                    st = w.wake_cond.wait(st).unwrap_or_else(|e| e.into_inner());
                                 }
-                                st = w.wake_cond.wait(st).unwrap_or_else(|e| e.into_inner());
-                            }
-                            // Brief 220ms coalescing window so rapid tab switches / title ticks
-                            // collapse per `(root_dir, window_id)` instead of hammering disk I/O.
-                            if !st.flush_requested {
-                                let (guard, _) = w
-                                    .wake_cond
-                                    .wait_timeout(st, Duration::from_millis(220))
-                                    .unwrap_or_else(|e| e.into_inner());
-                                st = guard;
+                                // Brief 220ms coalescing window so rapid tab switches / title ticks
+                                // collapse per `(root_dir, window_id)` instead of hammering disk I/O.
+                                if !st.flush_requested {
+                                    let (guard, _) = w
+                                        .wake_cond
+                                        .wait_timeout(st, Duration::from_millis(220))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st = guard;
+                                }
+                                // A synchronous barrier may have cancelled and emptied all queues
+                                // during the coalescing window; loop back to advance
+                                // flushed_generation and sleep cleanly.
+                                if st.is_queues_empty() {
+                                    continue;
+                                }
+                                break;
                             }
                             let batch: Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> =
                                 st.dirty
@@ -4802,11 +4845,18 @@ impl ProfilePersistWorker {
                                         (root_dir, window_id, profile, geometry, gen_id)
                                     })
                                     .collect();
+                            for (root_dir, window_id, _, _, _) in &batch {
+                                st.in_flight_profiles
+                                    .insert((root_dir.clone(), window_id.clone()));
+                            }
                             let settings_batch: Vec<(PathBuf, String, u64)> = st
                                 .dirty_settings
                                 .drain()
                                 .map(|(root_dir, (toml, gen_id))| (root_dir, toml, gen_id))
                                 .collect();
+                            for (root_dir, _, _) in &settings_batch {
+                                st.in_flight_settings.insert(root_dir.clone());
+                            }
                             let tokens_batch: Vec<(
                                 PathBuf,
                                 RoamingTokensPlaintext,
@@ -4819,6 +4869,9 @@ impl ProfilePersistWorker {
                                     (root_dir, tokens, key, gen_id)
                                 })
                                 .collect();
+                            for (root_dir, _, _, _) in &tokens_batch {
+                                st.in_flight_tokens.insert(root_dir.clone());
+                            }
 
                             let max_profile_gen = batch.iter().map(|e| e.4).max().unwrap_or(0);
                             let max_settings_gen =
@@ -4844,31 +4897,51 @@ impl ProfilePersistWorker {
                         for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
                             let write_backup =
                                 force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
+                            let key = (root_dir.clone(), window_id.clone());
+                            let (key_superseded, cached_state) = {
+                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let superseded = st
+                                    .profile_invalidation_gen_by_key
+                                    .get(&key)
+                                    .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                                let root_invalidated = st
+                                    .profile_invalidation_gen_by_root
+                                    .get(&root_dir)
+                                    .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                                let cached = if superseded || root_invalidated {
+                                    None
+                                } else {
+                                    st.last_written_state_by_key.get(&key).copied()
+                                };
+                                (superseded, cached)
+                            };
+                            if key_superseded {
+                                last_written_gen_by_key.insert(key, gen_id);
+                                continue;
+                            }
                             let pre_json = serialize_user_profile_prealloc(&profile).ok();
                             let digest_opt: Option<[u8; 32]> =
                                 pre_json.as_deref().map(|b| Sha256::digest(b).into());
-                            let key = (root_dir.clone(), window_id.clone());
-                            if let Some(digest) = digest_opt {
-                                if let Some(&(prev_digest, prev_geom, prev_has_bak)) =
-                                    last_written_state_by_key.get(&key)
-                                {
-                                    let bak_satisfied = !write_backup
-                                        || prev_has_bak
-                                        || profile.saved_tabs.is_empty();
-                                    let session_exists = RoamingSingularityStore::window_session_path_checked(
+                            if let (Some(digest), Some((prev_digest, prev_geom, prev_has_bak))) =
+                                (digest_opt, cached_state)
+                            {
+                                let bak_satisfied = !write_backup
+                                    || prev_has_bak
+                                    || profile.saved_tabs.is_empty();
+                                let session_exists =
+                                    RoamingSingularityStore::window_session_path_checked(
                                         &root_dir.join("sessions"),
                                         &window_id,
                                     )
                                     .is_ok_and(|p| p.is_file());
-                                    if prev_digest == digest
-                                        && prev_geom == geometry
-                                        && bak_satisfied
-                                        && root_dir.join("profile.json").is_file()
-                                        && session_exists
-                                    {
-                                        last_written_gen_by_key.insert(key, gen_id);
-                                        continue;
-                                    }
+                                if prev_digest == digest
+                                    && prev_geom == geometry
+                                    && bak_satisfied
+                                    && root_dir.join("profile.json").is_file()
+                                    && session_exists
+                                {
+                                    last_written_gen_by_key.insert(key, gen_id);
+                                    continue;
                                 }
                             }
                             if RoamingSingularityStore::write_profile_snapshot_with_json(
@@ -4882,15 +4955,29 @@ impl ProfilePersistWorker {
                             .is_ok()
                             {
                                 if let Some(digest) = digest_opt {
-                                    let prev_has_bak = last_written_state_by_key
+                                    let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    let invalidated_since = st
+                                        .profile_invalidation_gen_by_key
                                         .get(&key)
-                                        .is_some_and(|&(d, g, hb)| {
-                                            d == digest && g == geometry && hb
-                                        });
-                                    last_written_state_by_key.insert(
-                                        key.clone(),
-                                        (digest, geometry, write_backup || prev_has_bak),
-                                    );
+                                        .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                                        || st
+                                            .profile_invalidation_gen_by_root
+                                            .get(&root_dir)
+                                            .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                                    if !invalidated_since {
+                                        st.last_written_state_by_key
+                                            .retain(|(r, w_id), _| r != &root_dir || w_id == &window_id);
+                                        let prev_has_bak = st
+                                            .last_written_state_by_key
+                                            .get(&key)
+                                            .is_some_and(|&(d, g, hb)| {
+                                                d == digest && g == geometry && hb
+                                            });
+                                        st.last_written_state_by_key.insert(
+                                            key.clone(),
+                                            (digest, geometry, write_backup || prev_has_bak),
+                                        );
+                                    }
                                 }
                                 last_written_gen_by_key.insert(key, gen_id);
                                 if write_backup {
@@ -4902,14 +4989,32 @@ impl ProfilePersistWorker {
                             last_backup_at = Instant::now();
                         }
 
-                        for (root_dir, toml_content, _) in settings_batch {
+                        for (root_dir, toml_content, gen_id) in settings_batch {
+                            let superseded = {
+                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.settings_invalidation_gen
+                                    .get(&root_dir)
+                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                            };
+                            if superseded {
+                                continue;
+                            }
                             let path = root_dir.join("settings.toml");
                             if !file_bytes_equal(&path, toml_content.as_bytes()) {
                                 let _ = atomic_write(&path, toml_content.as_bytes());
                             }
                         }
 
-                        for (root_dir, tokens, master_key, _) in tokens_batch {
+                        for (root_dir, tokens, master_key, gen_id) in tokens_batch {
+                            let superseded = {
+                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.tokens_invalidation_gen
+                                    .get(&root_dir)
+                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                            };
+                            if superseded {
+                                continue;
+                            }
                             if let Ok(encoded) = encode_tokens_envelope(&tokens, &master_key) {
                                 if let Ok(_lock) =
                                     InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
@@ -4920,11 +5025,17 @@ impl ProfilePersistWorker {
                         }
 
                         let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight_profiles.clear();
+                        st.in_flight_settings.clear();
+                        st.in_flight_tokens.clear();
                         st.in_flight = st.in_flight.saturating_sub(batch_len);
                         if batch_max_gen > st.flushed_generation {
                             st.flushed_generation = batch_max_gen;
                         }
                         if st.is_queues_empty() && st.in_flight == 0 {
+                            if st.generation > st.flushed_generation {
+                                st.flushed_generation = st.generation;
+                            }
                             st.flush_requested = false;
                         }
                         w.done_cond.notify_all();
@@ -4969,6 +5080,126 @@ impl ProfilePersistWorker {
         st.dirty_tokens
             .insert(root_dir, (tokens, master_key, gen_id));
         self.wake_cond.notify_one();
+    }
+
+    /// Lightweight per-key barrier invoked BEFORE any synchronous write or deletion of
+    /// `profile.json` or `sessions/<window_id>.json`:
+    /// 1. Cancels any queued stale snapshot for `(root_dir, window_id)`.
+    /// 2. Invalidates `last_written_state_by_key` for `root_dir` so future async writes never
+    ///    skip persisting a reverted snapshot due to a stale digest.
+    /// 3. Waits for any already-drained in-flight profile write on `root_dir` to finish so it can
+    ///    never commit after the synchronous write/delete.
+    fn invalidate_profile_key(&self, root_dir: &Path, window_id: &str) {
+        let key = (root_dir.to_path_buf(), window_id.to_string());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let inv_gen = st.generation;
+        st.dirty.remove(&key);
+        st.profile_invalidation_gen_by_key
+            .insert(key.clone(), inv_gen);
+        st.profile_invalidation_gen_by_root
+            .insert(root_dir.to_path_buf(), inv_gen);
+        st.last_written_state_by_key
+            .retain(|(r, _), _| r != root_dir);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.in_flight_profiles.iter().any(|(r, _)| r == root_dir) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .done_cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+
+        if st.dirty.get(&key).is_some_and(|e| e.2 <= inv_gen) {
+            st.dirty.remove(&key);
+        }
+        st.last_written_state_by_key
+            .retain(|(r, _), _| r != root_dir);
+        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
+            st.flushed_generation = st.generation;
+            self.done_cond.notify_all();
+        }
+    }
+
+    /// Lightweight per-`root_dir` barrier invoked BEFORE any synchronous `settings.toml` write.
+    fn invalidate_settings_key(&self, root_dir: &Path) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let inv_gen = st.generation;
+        st.dirty_settings.remove(root_dir);
+        st.settings_invalidation_gen
+            .insert(root_dir.to_path_buf(), inv_gen);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.in_flight_settings.contains(root_dir) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .done_cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+
+        if st
+            .dirty_settings
+            .get(root_dir)
+            .is_some_and(|e| e.1 <= inv_gen)
+        {
+            st.dirty_settings.remove(root_dir);
+        }
+        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
+            st.flushed_generation = st.generation;
+            self.done_cond.notify_all();
+        }
+    }
+
+    /// Lightweight per-`root_dir` barrier invoked BEFORE acquiring `.tokens.lock` for any
+    /// synchronous `tokens.enc` write/delete. Returns `true` if a queued or in-flight async
+    /// token write was superseded so callers with conditional write paths still persist the
+    /// latest in-memory tokens snapshot.
+    fn invalidate_tokens_key(&self, root_dir: &Path) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let inv_gen = st.generation;
+        let mut had_pending = st.dirty_tokens.remove(root_dir).is_some()
+            || st.in_flight_tokens.contains(root_dir);
+        st.tokens_invalidation_gen
+            .insert(root_dir.to_path_buf(), inv_gen);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.in_flight_tokens.contains(root_dir) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .done_cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+
+        if st
+            .dirty_tokens
+            .get(root_dir)
+            .is_some_and(|e| e.2 <= inv_gen)
+        {
+            st.dirty_tokens.remove(root_dir);
+            had_pending = true;
+        }
+        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
+            st.flushed_generation = st.generation;
+            self.done_cond.notify_all();
+        }
+        had_pending
     }
 
     fn flush_now(&self) {
@@ -5957,6 +6188,177 @@ mod tests {
         assert!(
             store.tokens_pre_update_backup_file_path().is_file(),
             "startup maintenance must preserve tokens.pre-update.enc if primary & backup are corrupted"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_sync_save_profile_and_delete_session_cancel_pending_async_snapshot() {
+        let test_dir = unique_test_dir("singularity_fix05_sync_profile_race");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store.record_history_in_memory("Sensitive Page", "https://sensitive.example/secret");
+        store.profile.saved_tabs.push(SavedTabEntry {
+            title: "Sensitive Tab".into(),
+            url: "https://sensitive.example/secret".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+
+        // 1. Enqueue async profile snapshot with history, then immediately clear history and
+        //    save synchronously before the 220ms coalescing window elapses.
+        store.schedule_save_profile();
+        store.profile.history.clear();
+        store.save_profile().unwrap();
+        store.flush_async_persistence();
+
+        let loaded = load_profile(&test_dir).unwrap();
+        assert!(
+            loaded.history.is_empty(),
+            "stale async profile snapshot must never resurrect history cleared by save_profile()"
+        );
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened.profile.history.is_empty(),
+            "reopened store must observe empty history after sync save_profile()"
+        );
+
+        // 2. Enqueue async profile snapshot, then immediately delete the window session file.
+        //    Flushing the async worker must NOT recreate the deleted session file.
+        store.schedule_save_profile();
+        store.delete_window_session();
+        store.flush_async_persistence();
+        assert!(
+            !store.window_session_file_path().exists(),
+            "stale async profile snapshot must never recreate a deleted window session file"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_async_save_profile_after_sync_save_invalidates_digest_cache() {
+        let test_dir = unique_test_dir("singularity_fix05_digest_cache");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // State A persisted asynchronously -> populates worker digest cache for (root, window_id).
+        store.profile.default_search_engine = "brave".into();
+        store.profile.history = vec![HistoryItem {
+            title: "State A".into(),
+            url: "https://state-a.example".into(),
+            visited_unix: 1_700_000_001,
+        }];
+        let profile_a = store.profile.clone();
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+        assert_eq!(load_profile(&test_dir).unwrap().default_search_engine, "brave");
+
+        // State B persisted synchronously -> must invalidate worker digest cache.
+        store.profile.default_search_engine = "startpage".into();
+        store.profile.history = vec![HistoryItem {
+            title: "State B".into(),
+            url: "https://state-b.example".into(),
+            visited_unix: 1_700_000_002,
+        }];
+        store.save_profile().unwrap();
+        assert_eq!(
+            load_profile(&test_dir).unwrap().default_search_engine,
+            "startpage"
+        );
+
+        // Revert back to exact State A and persist asynchronously -> worker must NOT skip write!
+        store.profile = profile_a;
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let loaded = load_profile(&test_dir).unwrap();
+        assert_eq!(
+            loaded.default_search_engine, "brave",
+            "async A -> sync B -> async A must persist A instead of skipping via stale digest cache"
+        );
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].url, "https://state-a.example");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_sync_tokens_and_settings_cancel_pending_async_writes() {
+        let test_dir = unique_test_dir("singularity_fix05_tokens_settings_race");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+        let tok = EncryptedAuthTokenRecord {
+            id: "Google::.google.com::__Secure-1PSID".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "__Secure-1PSID".into(),
+            secret_value: "secret-async-token".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(now as i64 + 86_400),
+            updated_unix: now,
+            kind: "cookie_session".into(),
+        };
+
+        // 1. Schedule async token save, then immediately clear_all_tokens() synchronously.
+        store.tokens.sessions.push(tok.clone());
+        store.schedule_save_tokens();
+        store.clear_all_tokens().unwrap();
+        store.flush_async_persistence();
+
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened.tokens.sessions.is_empty(),
+            "stale async tokens snapshot must never resurrect tokens wiped by clear_all_tokens()"
+        );
+
+        // 2. Schedule async settings write, then immediately overwrite via save_settings_toml().
+        store.schedule_save_settings_toml("theme = \"stale\"\n".into());
+        store.save_settings_toml("theme = \"fresh\"\n").unwrap();
+        store.flush_async_persistence();
+        assert_eq!(
+            store.load_settings_toml().as_deref(),
+            Some("theme = \"fresh\"\n"),
+            "stale async settings.toml snapshot must never overwrite synchronous save_settings_toml()"
+        );
+
+        // 3. If a pending async token snapshot is superseded by an idempotent upsert_token(),
+        //    the pending in-memory token must still be flushed synchronously and not lost.
+        let tok2 = EncryptedAuthTokenRecord {
+            id: "GitHub::.github.com::user_session".into(),
+            provider: "GitHub".into(),
+            domain: ".github.com".into(),
+            path: "/".into(),
+            token_name: "user_session".into(),
+            secret_value: "secret-pending-gh".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(now as i64 + 86_400),
+            updated_unix: now + 10,
+            kind: "cookie_session".into(),
+        };
+        store.tokens.sessions.push(tok2.clone());
+        store.schedule_save_tokens();
+        store.upsert_token(tok2.clone()).unwrap();
+        store.flush_async_persistence();
+
+        let reopened2 = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened2.tokens.sessions.iter().any(|t| t.id == tok2.id),
+            "superseding a pending async token save with an idempotent upsert_token must still persist it"
         );
 
         let _ = std::fs::remove_dir_all(&test_dir);
