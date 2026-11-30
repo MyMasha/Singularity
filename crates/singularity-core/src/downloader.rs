@@ -9,6 +9,7 @@ use crate::tabs::wildcard_match;
 use crate::threat_guard::{ThreatGuard, ThreatVerdict};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -680,15 +681,19 @@ pub fn render_filename_template(
     sanitize_filename_component(&rendered)
 }
 
-fn resolve_collision_filename_with<F>(
+fn resolve_collision_from_iter<'a, I>(
     desired_name: &str,
     policy: CollisionPolicy,
-    exists: F,
+    existing_iter: I,
 ) -> Option<String>
 where
-    F: Fn(&str) -> bool,
+    I: Iterator<Item = &'a str> + Clone,
 {
-    if !exists(desired_name) {
+    // Fast path: zero heap allocation when desired_name does not collide.
+    if !existing_iter
+        .clone()
+        .any(|e| e.eq_ignore_ascii_case(desired_name))
+    {
         return Some(desired_name.to_string());
     }
 
@@ -696,11 +701,23 @@ where
         CollisionPolicy::Overwrite | CollisionPolicy::Prompt => Some(desired_name.to_string()),
         CollisionPolicy::Skip => None,
         CollisionPolicy::AutoRename => {
+            use std::fmt::Write as _;
+
             let (stem, ext) = split_compound_filename(desired_name);
+            let stem_lower = stem.to_ascii_lowercase();
+            let ext_lower = ext.to_ascii_lowercase();
+            let min_len = stem.len() + ext.len() + 4; // " (1)"
+            let existing_lower: HashSet<String> = existing_iter
+                .filter(|e| e.len() >= min_len)
+                .map(str::to_ascii_lowercase)
+                .collect();
+
+            let mut probe = String::with_capacity(stem_lower.len() + ext_lower.len() + 8);
             for n in 1u32..=10_000 {
-                let candidate = format!("{} ({}){}", stem, n, ext);
-                if !exists(&candidate) {
-                    return Some(candidate);
+                probe.clear();
+                let _ = write!(&mut probe, "{} ({}){}", stem_lower, n, ext_lower);
+                if !existing_lower.contains(&probe) {
+                    return Some(format!("{} ({}){}", stem, n, ext));
                 }
             }
             None
@@ -714,9 +731,11 @@ pub fn resolve_collision_filename(
     existing_names: &[String],
     policy: CollisionPolicy,
 ) -> Option<String> {
-    resolve_collision_filename_with(desired_name, policy, |cand| {
-        existing_names.iter().any(|e| e.eq_ignore_ascii_case(cand))
-    })
+    resolve_collision_from_iter(
+        desired_name,
+        policy,
+        existing_names.iter().map(String::as_str),
+    )
 }
 
 /// Classifies a download into a [`DownloadCategory`] based on compound extension and MIME type.
@@ -933,23 +952,22 @@ pub fn classify_download_danger_for_paths(
     threat_guard: Option<&ThreatGuard>,
 ) -> DownloadDangerLevel {
     if !download_url.trim().is_empty() {
+        // `classify_download_danger` already checks `classify_filename_danger(filename)` when safe.
         let url_verdict =
             classify_download_danger(filename, download_url, referring_page_url, threat_guard);
         if !url_verdict.is_safe() {
             return url_verdict;
         }
+    } else {
+        let name_verdict = classify_filename_danger(filename);
+        if !name_verdict.is_safe() {
+            return name_verdict;
+        }
     }
-    let name_verdict = classify_filename_danger(filename);
-    if !name_verdict.is_safe() {
-        return name_verdict;
-    }
-    if !destination_path.trim().is_empty() {
-        let dest_base = destination_path
-            .trim()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("");
-        if !dest_base.is_empty() {
+    let trimmed_dest = destination_path.trim();
+    if !trimmed_dest.is_empty() {
+        let dest_base = trimmed_dest.rsplit(['/', '\\']).next().unwrap_or("");
+        if !dest_base.is_empty() && dest_base != filename {
             let dest_verdict = classify_filename_danger(dest_base);
             if !dest_verdict.is_safe() {
                 return dest_verdict;
@@ -1430,26 +1448,23 @@ impl DownloadManager {
             })
             .unwrap_or(safe_raw_name);
 
-        if danger_level.is_safe() {
-            let post_template_danger =
-                classify_download_danger(&templated_name, url, referring_page_url, None);
+        if danger_level.is_safe() && templated_name != raw_filename {
+            let post_template_danger = classify_filename_danger(&templated_name);
             if !post_template_danger.is_safe() {
                 danger_level = post_template_danger;
             }
         }
 
         let target_dir_path = Path::new(&target_dir);
-        let resolved_filename = resolve_collision_filename_with(
+        let resolved_filename = resolve_collision_from_iter(
             &templated_name,
             self.collision_policy,
-            |cand| {
-                self.records.iter().any(|r| {
-                    r.filename.eq_ignore_ascii_case(cand)
-                        && Path::new(&r.destination_path)
-                            .parent()
-                            .is_some_and(|p| p == target_dir_path)
-                })
-            },
+            self.records.iter().filter_map(|r| {
+                Path::new(&r.destination_path)
+                    .parent()
+                    .filter(|&p| p == target_dir_path)
+                    .map(|_| r.filename.as_str())
+            }),
         );
         let collision_skipped = resolved_filename.is_none();
         let final_filename = resolved_filename.unwrap_or(templated_name);
@@ -1687,31 +1702,33 @@ impl DownloadManager {
             percent.min(100)
         };
 
+        let url_trimmed = url.trim();
+        let filename_trimmed = filename.trim();
+        let dest_trimmed = destination_path.trim();
+
         let existing_pos = self.records.iter().rposition(|r| {
             r.cef_download_id == Some(cef_id)
-                && (url.trim().is_empty()
+                && (url_trimmed.is_empty()
                     || r.url.is_empty()
                     || r.url == url
                     || matches!(r.state, DownloadState::InProgress | DownloadState::Queued))
         });
 
-        let safe_dest_path = if !destination_path.trim().is_empty()
-            && is_safe_download_destination_path(destination_path)
-        {
-            Some(destination_path.trim().to_string())
-        } else {
-            None
-        };
-
         if let Some(pos) = existing_pos {
             let rec = &mut self.records[pos];
-            if !url.trim().is_empty() {
+            let mut identity_changed = false;
+
+            if !url_trimmed.is_empty() && rec.url != url {
                 rec.url = url.to_string();
+                identity_changed = true;
             }
-            if !filename.trim().is_empty() {
-                rec.filename = filename.to_string();
-                rec.category = classify_category(&rec.filename, rec.mime_type.as_deref());
-            } else if rec.filename.is_empty() && !destination_path.trim().is_empty() {
+            if !filename_trimmed.is_empty() {
+                if rec.filename != filename {
+                    rec.filename = filename.to_string();
+                    rec.category = classify_category(&rec.filename, rec.mime_type.as_deref());
+                    identity_changed = true;
+                }
+            } else if rec.filename.is_empty() && !dest_trimmed.is_empty() {
                 if let Some(base) = Path::new(destination_path)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1719,35 +1736,43 @@ impl DownloadManager {
                     if !base.is_empty() {
                         rec.filename = base.to_string();
                         rec.category = classify_category(&rec.filename, rec.mime_type.as_deref());
+                        identity_changed = true;
                     }
                 }
             }
-            if let Some(clean_dest) = safe_dest_path {
-                rec.destination_path = clean_dest;
+            if !dest_trimmed.is_empty() && dest_trimmed != rec.destination_path {
+                identity_changed = true;
+                if is_safe_download_destination_path(destination_path) {
+                    rec.destination_path = dest_trimmed.to_string();
+                }
             }
-            let effective_dest_for_danger = if !destination_path.trim().is_empty() {
-                destination_path
-            } else {
-                &rec.destination_path
-            };
-            let recomputed_danger = classify_download_danger_for_paths(
-                &rec.filename,
-                effective_dest_for_danger,
-                &rec.url,
-                rec.referring_page_url.as_deref(),
-                None,
-            );
-            if !recomputed_danger.is_safe() || rec.danger_level.is_safe() {
-                rec.danger_level = recomputed_danger;
+
+            if identity_changed {
+                let effective_dest_for_danger = if !dest_trimmed.is_empty() {
+                    destination_path
+                } else {
+                    &rec.destination_path
+                };
+                let recomputed_danger = classify_download_danger_for_paths(
+                    &rec.filename,
+                    effective_dest_for_danger,
+                    &rec.url,
+                    rec.referring_page_url.as_deref(),
+                    None,
+                );
+                if !recomputed_danger.is_safe() || rec.danger_level.is_safe() {
+                    rec.danger_level = recomputed_danger;
+                }
+                if rec.auto_open
+                    && (!rec.danger_level.is_safe()
+                        || !is_safe_auto_open_filename(&rec.filename)
+                        || (!effective_dest_for_danger.trim().is_empty()
+                            && !is_safe_auto_open_filename(effective_dest_for_danger)))
+                {
+                    rec.auto_open = false;
+                }
             }
-            if rec.auto_open
-                && (!rec.danger_level.is_safe()
-                    || !is_safe_auto_open_filename(&rec.filename)
-                    || (!effective_dest_for_danger.trim().is_empty()
-                        && !is_safe_auto_open_filename(effective_dest_for_danger)))
-            {
-                rec.auto_open = false;
-            }
+
             rec.received_bytes = received_bytes;
             if let Some(total) = total_bytes {
                 rec.total_bytes = Some(total);
@@ -1764,7 +1789,7 @@ impl DownloadManager {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
 
-        let resolved_filename = if !filename.trim().is_empty() {
+        let resolved_filename = if !filename_trimmed.is_empty() {
             filename.to_string()
         } else {
             Path::new(destination_path)
@@ -1774,7 +1799,13 @@ impl DownloadManager {
                 .unwrap_or("download")
                 .to_string()
         };
-        let resolved_dest_path = safe_dest_path.unwrap_or_default();
+        let resolved_dest_path = if !dest_trimmed.is_empty()
+            && is_safe_download_destination_path(destination_path)
+        {
+            dest_trimmed.to_string()
+        } else {
+            String::new()
+        };
         let category = classify_category(&resolved_filename, None);
         let danger_level = classify_download_danger_for_paths(
             &resolved_filename,
@@ -2784,5 +2815,212 @@ mod tests {
         assert!(!restored.retry(777, 1_700_000_013));
         assert_eq!(restored.active_count(), 0);
         assert_eq!(restored.queued_count(), 0);
+    }
+
+    #[test]
+    fn test_upsert_cef_download_unchanged_ticks_and_identity_change_reclassification() {
+        let mut mgr = DownloadManager::new("/tmp/downloads", 4);
+        let now = 1_700_100_000;
+
+        // 1. Initial safe download + enable auto_open
+        let id1 = mgr.upsert_cef_download(
+            501,
+            "https://example.org/manual.pdf",
+            "manual.pdf",
+            "/tmp/downloads/manual.pdf",
+            1024,
+            Some(100_000),
+            50_000,
+            1,
+            false,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(mgr.get(id1).unwrap().destination_path, "/tmp/downloads/manual.pdf");
+        assert_eq!(mgr.get(id1).unwrap().category, DownloadCategory::Documents);
+        assert!(mgr.get(id1).unwrap().danger_level.is_safe());
+        assert!(mgr.set_auto_open(id1, true));
+
+        // 2. 200 unchanged progress ticks update progress fields while preserving safety/category
+        for tick in 1u64..=200 {
+            let same = mgr.upsert_cef_download(
+                501,
+                "https://example.org/manual.pdf",
+                "manual.pdf",
+                "/tmp/downloads/manual.pdf",
+                1024 + tick * 400,
+                Some(100_000),
+                64_000,
+                (tick / 2) as i32,
+                false,
+                false,
+                false,
+                now + tick,
+            );
+            assert_eq!(same, id1);
+        }
+        let rec1 = mgr.get(id1).unwrap();
+        assert_eq!(rec1.received_bytes, 1024 + 200 * 400);
+        assert_eq!(rec1.percent, 100);
+        assert!(rec1.danger_level.is_safe());
+        assert!(rec1.auto_open);
+
+        // 3. Filename changes to executable -> category & danger recalculated, auto_open stripped
+        mgr.upsert_cef_download(
+            501,
+            "https://example.org/manual.pdf",
+            "installer.exe",
+            "/tmp/downloads/manual.pdf",
+            100_000,
+            Some(100_000),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now + 201,
+        );
+        let rec1_after = mgr.get(id1).unwrap();
+        assert_eq!(rec1_after.category, DownloadCategory::Executables);
+        assert!(!rec1_after.danger_level.is_safe());
+        assert!(!rec1_after.auto_open);
+
+        // 4. URL changes to SSRF loopback -> danger recalculated, auto_open stripped
+        let id2 = mgr.upsert_cef_download(
+            502,
+            "https://example.org/notes.txt",
+            "notes.txt",
+            "/tmp/downloads/notes.txt",
+            10,
+            Some(100),
+            10,
+            10,
+            false,
+            false,
+            false,
+            now,
+        );
+        assert!(mgr.set_auto_open(id2, true));
+        mgr.upsert_cef_download(
+            502,
+            "http://127.0.0.1:8080/internal",
+            "notes.txt",
+            "/tmp/downloads/notes.txt",
+            100,
+            Some(100),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now + 1,
+        );
+        let rec2 = mgr.get(id2).unwrap();
+        assert!(!rec2.danger_level.is_safe());
+        assert!(!rec2.auto_open);
+
+        // 5. Unsafe UNC destination_path update must NOT overwrite safe path, yet MUST reclassify danger
+        let id3 = mgr.upsert_cef_download(
+            503,
+            "https://example.org/report.pdf",
+            "report.pdf",
+            "/tmp/downloads/report.pdf",
+            10,
+            Some(100),
+            10,
+            10,
+            false,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(mgr.get(id3).unwrap().destination_path, "/tmp/downloads/report.pdf");
+        assert!(mgr.set_auto_open(id3, true));
+        mgr.upsert_cef_download(
+            503,
+            "https://example.org/report.pdf",
+            "report.pdf",
+            r"\\attacker\share\evil.exe",
+            100,
+            Some(100),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now + 1,
+        );
+        let rec3 = mgr.get(id3).unwrap();
+        assert_eq!(rec3.destination_path, "/tmp/downloads/report.pdf");
+        assert!(!rec3.danger_level.is_safe());
+        assert!(!rec3.auto_open);
+    }
+
+    #[test]
+    fn test_autorename_200_collisions_and_single_pass_danger_for_paths() {
+        // 1. Direct resolve_collision_filename with 200 colliding compound-extension entries (mixed case)
+        let mut existing = Vec::with_capacity(200);
+        existing.push("archive.tar.gz".to_string());
+        for i in 1..200 {
+            if i % 10 == 0 {
+                existing.push(format!("ARCHIVE ({}).TAR.GZ", i));
+            } else {
+                existing.push(format!("archive ({}).tar.gz", i));
+            }
+        }
+        let resolved = resolve_collision_filename(
+            "archive.tar.gz",
+            &existing,
+            CollisionPolicy::AutoRename,
+        );
+        assert_eq!(resolved.as_deref(), Some("archive (200).tar.gz"));
+
+        // 2. DownloadManager::enqueue_download with 205 colliding downloads in the same directory
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl-collisions", 4);
+        let mut seen = HashSet::new();
+        for idx in 0..205 {
+            let id = mgr.enqueue_download(
+                "https://example.org/bundle.tar.gz",
+                "bundle.tar.gz",
+                None,
+                Some("application/gzip"),
+                Some(1024),
+                false,
+                None,
+                1_700_200_000 + idx as u64,
+            );
+            let name = mgr.get(id).unwrap().filename.clone();
+            assert!(seen.insert(name.clone()), "duplicate filename '{}'", name);
+        }
+        assert!(seen.contains("bundle.tar.gz"));
+        assert!(seen.contains("bundle (1).tar.gz"));
+        assert!(seen.contains("bundle (204).tar.gz"));
+
+        // 3. classify_download_danger_for_paths parity across URL / filename / dest_base combinations
+        assert!(classify_download_danger_for_paths(
+            "report.pdf",
+            "/tmp/report.pdf",
+            "https://example.org/report.pdf",
+            None,
+            None
+        )
+        .is_safe());
+        assert!(!classify_download_danger_for_paths(
+            "report.pdf",
+            "/tmp/payload.exe",
+            "https://example.org/report.pdf",
+            None,
+            None
+        )
+        .is_safe());
+        assert!(!classify_download_danger_for_paths(
+            "payload.exe",
+            "/tmp/report.pdf",
+            "",
+            None,
+            None
+        )
+        .is_safe());
     }
 }

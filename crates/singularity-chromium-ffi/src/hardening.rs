@@ -1,7 +1,7 @@
 //! Anti-fingerprinting hardening hooks inspired by Mullvad Browser:
 //! - Dynamic `200x100` viewport letterboxing
-//! - Deterministic aperiodic per-origin Canvas2D RGBA sub-LSB noise injection (SHA-256 CTR)
-//! - Deterministic aperiodic AudioContext float frequency noise injection (SHA-256 CTR)
+//! - Deterministic aperiodic per-origin Canvas2D RGBA sub-LSB noise injection (ChaCha20 CTR)
+//! - Deterministic aperiodic AudioContext float frequency noise injection (ChaCha20 CTR)
 //! - Uniform WebGL, User-Agent, Timezone (UTC), and Locale (`en-US`) spoofing
 
 use serde::{Deserialize, Serialize};
@@ -65,19 +65,94 @@ fn derive_origin_base_key(domain_sep: &[u8], first_party_origin: &str, session_m
     hasher.finalize().into()
 }
 
-/// Derives an independent aperiodic 32-byte keystream block for `(base_hasher, block_counter)`
-/// via SHA-256 in counter mode, eliminating any periodic modulo-32 noise artifacts.
+const CHACHA20_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+#[inline(always)]
+fn chacha20_quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(16);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(12);
+
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(8);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(7);
+}
+
 #[inline]
-fn derive_ctr_keystream_block(base_hasher: &Sha256, block_counter: u64) -> [u8; 32] {
-    let mut hasher = base_hasher.clone();
-    hasher.update(block_counter.to_le_bytes());
-    hasher.finalize().into()
+fn key_to_words(key: &[u8; 32]) -> [u32; 8] {
+    let mut words = [0u32; 8];
+    for (dst, chunk) in words.iter_mut().zip(key.chunks_exact(4)) {
+        *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    words
+}
+
+/// Pure-Rust RFC 8439 Section 2.3 ChaCha20 block function producing 64 keystream bytes.
+#[inline]
+fn chacha20_block_from_words(key_words: &[u32; 8], counter: u32, nonce: [u32; 3]) -> [u8; 64] {
+    let initial: [u32; 16] = [
+        CHACHA20_CONSTANTS[0],
+        CHACHA20_CONSTANTS[1],
+        CHACHA20_CONSTANTS[2],
+        CHACHA20_CONSTANTS[3],
+        key_words[0],
+        key_words[1],
+        key_words[2],
+        key_words[3],
+        key_words[4],
+        key_words[5],
+        key_words[6],
+        key_words[7],
+        counter,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+    ];
+    let mut working = initial;
+
+    for _ in 0..10 {
+        // Column rounds
+        chacha20_quarter_round(&mut working, 0, 4, 8, 12);
+        chacha20_quarter_round(&mut working, 1, 5, 9, 13);
+        chacha20_quarter_round(&mut working, 2, 6, 10, 14);
+        chacha20_quarter_round(&mut working, 3, 7, 11, 15);
+        // Diagonal rounds
+        chacha20_quarter_round(&mut working, 0, 5, 10, 15);
+        chacha20_quarter_round(&mut working, 1, 6, 11, 12);
+        chacha20_quarter_round(&mut working, 2, 7, 8, 13);
+        chacha20_quarter_round(&mut working, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+        let word = working[i].wrapping_add(initial[i]).to_le_bytes();
+        dst.copy_from_slice(&word);
+    }
+    out
+}
+
+/// Derives an independent aperiodic 64-byte ChaCha20 keystream block for `(key_words, block_counter)`.
+#[inline]
+fn derive_ctr_keystream_block(key_words: &[u32; 8], block_counter: u64) -> [u8; 64] {
+    chacha20_block_from_words(
+        key_words,
+        block_counter as u32,
+        [(block_counter >> 32) as u32, 0, 0],
+    )
 }
 
 /// Applies deterministic, aperiodic, per-origin keyed sub-LSB noise to a Canvas2D RGBA buffer (`getImageData`).
 /// Identical calls from the same first-party origin within a session produce consistent noise
 /// (defeating multi-read statistical averaging), while differing across origins, sessions, and
-/// every pixel coordinate without modulo-32 periodicity.
+/// every pixel coordinate without periodic artifacts.
 pub fn apply_deterministic_canvas_noise(
     rgba_pixels: &mut [u8],
     first_party_origin: &str,
@@ -92,16 +167,21 @@ pub fn apply_deterministic_canvas_noise(
         first_party_origin,
         session_master_seed,
     );
-    let mut base_hasher = Sha256::new();
-    base_hasher.update(base_key);
+    let key_words = key_to_words(&base_key);
 
-    for (block_idx, pixel_block) in rgba_pixels.chunks_mut(128).enumerate() {
-        let block = derive_ctr_keystream_block(&base_hasher, block_idx as u64);
+    // 1 ChaCha20 block (64 bytes = 128 nibbles) covers 128 RGBA pixels (512 bytes).
+    for (block_idx, pixel_block) in rgba_pixels.chunks_mut(512).enumerate() {
+        let block = derive_ctr_keystream_block(&key_words, block_idx as u64);
         for (lane, chunk) in pixel_block.chunks_exact_mut(4).enumerate() {
-            let mask = block[lane];
-            // Perturb ~25% of pixels by +/- 1 LSB in a deterministic RGB channel (alpha untouched)
-            if (mask & 0b0000_0011) == 0b0000_0001 {
-                let c = (mask >> 2) & 0x03;
+            let byte = block[lane >> 1];
+            let nibble = if (lane & 1) == 0 {
+                byte & 0x0F
+            } else {
+                byte >> 4
+            };
+            // Perturb exact 25% of pixels (4/16 nibbles) by +/- 1 LSB in a deterministic RGB channel (alpha untouched)
+            if (nibble & 0b0011) == 0b0001 {
+                let c = (nibble >> 2) & 0x03;
                 let channel = if c == 3 { 0 } else { c as usize };
                 chunk[channel] ^= 0x01;
             }
@@ -125,8 +205,7 @@ pub fn apply_audiocontext_frequency_noise(
         first_party_origin,
         session_master_seed,
     );
-    let mut base_hasher = Sha256::new();
-    base_hasher.update(base_key);
+    let key_words = key_to_words(&base_key);
 
     let safe_floor = if noise_floor_db.is_finite() {
         noise_floor_db.clamp(-120.0, -40.0)
@@ -135,8 +214,9 @@ pub fn apply_audiocontext_frequency_noise(
     };
     let scale = 10.0_f32.powf(safe_floor / 20.0);
 
-    for (block_idx, sample_block) in freq_bins_db.chunks_mut(16).enumerate() {
-        let block = derive_ctr_keystream_block(&base_hasher, block_idx as u64);
+    // 1 ChaCha20 block (64 bytes = 32 u16 words) covers 32 frequency bins.
+    for (block_idx, sample_block) in freq_bins_db.chunks_mut(32).enumerate() {
+        let block = derive_ctr_keystream_block(&key_words, block_idx as u64);
         for (pair_idx, sample) in sample_block.iter_mut().enumerate() {
             if sample.is_finite() {
                 let word = u16::from_le_bytes([block[pair_idx * 2], block[pair_idx * 2 + 1]]);
@@ -218,5 +298,105 @@ mod tests {
         // Must not repeat with period 32
         assert_ne!(&bins_a[0..32], &bins_a[32..64]);
         assert_ne!(&bins_a[32..64], &bins_a[64..96]);
+    }
+
+    #[test]
+    fn test_chacha20_rfc8439_section_2_3_2_vector() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let nonce_bytes: [u8; 12] = [
+            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let nonce = [
+            u32::from_le_bytes([nonce_bytes[0], nonce_bytes[1], nonce_bytes[2], nonce_bytes[3]]),
+            u32::from_le_bytes([nonce_bytes[4], nonce_bytes[5], nonce_bytes[6], nonce_bytes[7]]),
+            u32::from_le_bytes([nonce_bytes[8], nonce_bytes[9], nonce_bytes[10], nonce_bytes[11]]),
+        ];
+        let key_words = key_to_words(&key);
+        let actual = chacha20_block_from_words(&key_words, 1, nonce);
+        let expected: [u8; 64] = [
+            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
+            0x71, 0xc4, 0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a,
+            0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2,
+            0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9,
+            0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_canvas_noise_1080p_distribution_alpha_and_origin_isolation() {
+        const PIXELS: usize = 1920 * 1080;
+        let mut buf = vec![128u8; PIXELS * 4];
+        apply_deterministic_canvas_noise(&mut buf, "https://canvas.example", "seed-1080p");
+
+        let mut perturbed = 0usize;
+        let mut channel_hits = [0usize; 3];
+        for chunk in buf.chunks_exact(4) {
+            assert_eq!(chunk[3], 128, "alpha channel must never be modified");
+            let mut changed_in_pixel = 0usize;
+            for ch in 0..3 {
+                let diff = chunk[ch] ^ 128;
+                if diff != 0 {
+                    assert_eq!(diff, 0x01, "perturbation must be strictly +/- 1 LSB");
+                    changed_in_pixel += 1;
+                    channel_hits[ch] += 1;
+                }
+            }
+            assert!(changed_in_pixel <= 1);
+            if changed_in_pixel == 1 {
+                perturbed += 1;
+            }
+        }
+
+        let ratio = perturbed as f64 / PIXELS as f64;
+        assert!(
+            (0.245..=0.255).contains(&ratio),
+            "expected ~25% perturbed pixels on 1080p canvas, got {:.5}",
+            ratio
+        );
+        // Channel 0 gets c==0 and c==3 (50% of perturbed), channels 1 and 2 get 25% each
+        assert!(channel_hits[0] > 0 && channel_hits[1] > 0 && channel_hits[2] > 0);
+        // Consecutive 128-pixel (512-byte) ChaCha20 blocks must not repeat
+        assert_ne!(&buf[0..512], &buf[512..1024]);
+        assert_ne!(&buf[512..1024], &buf[1024..1536]);
+
+        // Deterministic XOR involution: applying the same key twice restores the original buffer
+        apply_deterministic_canvas_noise(&mut buf, "https://canvas.example", "seed-1080p");
+        assert!(buf.iter().all(|&b| b == 128));
+
+        // Origin and session isolation
+        let mut a = vec![64u8; 512];
+        let mut b = vec![64u8; 512];
+        let mut c = vec![64u8; 512];
+        apply_deterministic_canvas_noise(&mut a, "https://a.example", "seed-1");
+        apply_deterministic_canvas_noise(&mut b, "https://b.example", "seed-1");
+        apply_deterministic_canvas_noise(&mut c, "https://a.example", "seed-2");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn test_audiocontext_noise_preserves_non_finite_and_bounds_amplitude() {
+        let mut bins = vec![-50.0f32; 97]; // 3 full 32-bin blocks + 1 tail bin
+        bins[0] = f32::NEG_INFINITY;
+        bins[33] = f32::NAN;
+        bins[96] = f32::INFINITY;
+
+        apply_audiocontext_frequency_noise(&mut bins, "https://audio.example", "seed-a", -80.0);
+        assert_eq!(bins[0], f32::NEG_INFINITY);
+        assert!(bins[33].is_nan());
+        assert_eq!(bins[96], f32::INFINITY);
+
+        let max_delta = 0.5 * 10.0_f32.powf(-80.0 / 20.0) + 1e-7;
+        for (i, &val) in bins.iter().enumerate() {
+            if i == 0 || i == 33 || i == 96 {
+                continue;
+            }
+            assert!((val - (-50.0)).abs() <= max_delta, "bin {} delta too large", i);
+        }
     }
 }

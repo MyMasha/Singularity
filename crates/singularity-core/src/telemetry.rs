@@ -299,7 +299,7 @@ impl Default for LogHistogram {
 
 impl LogHistogram {
     pub fn new() -> Self {
-        let mut upper_bounds = Vec::with_capacity(176);
+        let mut upper_bounds = Vec::with_capacity(161);
         // Exact integer buckets 0..=15
         for v in 0u64..=15 {
             upper_bounds.push(v);
@@ -324,10 +324,23 @@ impl LogHistogram {
         }
     }
 
+    /// Computes the exact logarithmic bucket index in O(1) via `leading_zeros()`,
+    /// matching `self.upper_bounds.binary_search(&value)` across all `u64` values.
+    #[inline]
+    fn bucket_index(value: u64) -> usize {
+        if value <= 15 {
+            value as usize
+        } else if value < (1u64 << 40) {
+            let exp = 63 - value.leading_zeros();
+            let sub = (value >> (exp - 2)) & 0x03;
+            16 + ((exp - 4) as usize) * 4 + (sub as usize)
+        } else {
+            160
+        }
+    }
+
     pub fn record(&mut self, value: u64) {
-        let idx = match self.upper_bounds.binary_search(&value) {
-            Ok(i) | Err(i) => i.min(self.counts.len() - 1),
-        };
+        let idx = Self::bucket_index(value).min(self.counts.len() - 1);
         self.counts[idx] = self.counts[idx].saturating_add(1);
         self.total_count = self.total_count.saturating_add(1);
         self.sum = self.sum.saturating_add(u128::from(value));
@@ -378,6 +391,47 @@ impl LogHistogram {
         Some(self.max_val)
     }
 
+    /// Computes `(p50, p95, p99)` in a single pass over the histogram buckets,
+    /// matching `(self.p50()?, self.p95()?, self.p99()?)`.
+    pub fn quantiles_p50_p95_p99(&self) -> Option<(u64, u64, u64)> {
+        if self.total_count == 0 {
+            return None;
+        }
+        let n = self.total_count as f64;
+        let r50 = ((0.50 * n).ceil() as u64).clamp(1, self.total_count);
+        let r95 = ((0.95 * n).ceil() as u64).clamp(1, self.total_count);
+        let r99 = ((0.99 * n).ceil() as u64).clamp(1, self.total_count);
+
+        let mut p50 = None;
+        let mut p95 = None;
+        let mut p99 = None;
+        let mut cumulative = 0u64;
+
+        for (idx, &c) in self.counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            cumulative = cumulative.saturating_add(c);
+            let clamped = self.upper_bounds[idx].clamp(self.min_val, self.max_val);
+            if p50.is_none() && cumulative >= r50 {
+                p50 = Some(clamped);
+            }
+            if p95.is_none() && cumulative >= r95 {
+                p95 = Some(clamped);
+            }
+            if cumulative >= r99 {
+                p99 = Some(clamped);
+                break;
+            }
+        }
+
+        Some((
+            p50.unwrap_or(self.max_val),
+            p95.unwrap_or(self.max_val),
+            p99.unwrap_or(self.max_val),
+        ))
+    }
+
     pub fn p50(&self) -> Option<u64> {
         self.percentile(0.50)
     }
@@ -414,29 +468,35 @@ impl LocalHistogramRegistry {
         if metric_name.is_empty() {
             return;
         }
-        self.histograms
-            .entry(metric_name.to_string())
-            .or_default()
-            .record(value);
+        if let Some(hist) = self.histograms.get_mut(metric_name) {
+            hist.record(value);
+        } else {
+            let mut hist = LogHistogram::new();
+            hist.record(value);
+            self.histograms.insert(metric_name.to_string(), hist);
+        }
     }
 
     /// Returns `(p50, p95, p99)` for `metric_name` if at least one sample was recorded.
     pub fn percentiles(&self, metric_name: &str) -> Option<(u64, u64, u64)> {
-        let h = self.histograms.get(metric_name)?;
-        Some((h.p50()?, h.p95()?, h.p99()?))
+        self.histograms.get(metric_name)?.quantiles_p50_p95_p99()
     }
 
     pub fn summary(&self, metric_name: &str) -> Option<HistogramSummary> {
         let h = self.histograms.get(metric_name)?;
+        let (p50, p95, p99) = match h.quantiles_p50_p95_p99() {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
         Some(HistogramSummary {
             name: metric_name.to_string(),
             count: h.count(),
             min: h.min(),
             max: h.max(),
             mean: h.mean(),
-            p50: h.p50(),
-            p95: h.p95(),
-            p99: h.p99(),
+            p50,
+            p95,
+            p99,
         })
     }
 
@@ -498,5 +558,109 @@ mod tests {
         assert_eq!(summary.count, 100);
         assert_eq!(summary.min, Some(1));
         assert_eq!(summary.max, Some(100));
+    }
+
+    #[test]
+    fn test_log_histogram_bucket_index_exhaustive_parity_with_binary_search() {
+        let hist = LogHistogram::new();
+        assert_eq!(hist.upper_bounds.len(), 161);
+
+        let check = |value: u64| {
+            let expected = match hist.upper_bounds.binary_search(&value) {
+                Ok(i) | Err(i) => i.min(hist.counts.len() - 1),
+            };
+            let actual = LogHistogram::bucket_index(value);
+            assert_eq!(
+                actual, expected,
+                "bucket_index({}) = {}, binary_search = {}",
+                value, actual, expected
+            );
+        };
+
+        // Exhaustive check over 0..=2048
+        for v in 0u64..=2048 {
+            check(v);
+        }
+
+        // Every bucket upper_bound and immediate neighbors across all 161 buckets
+        for &bound in &hist.upper_bounds {
+            check(bound.saturating_sub(1));
+            check(bound);
+            check(bound.saturating_add(1));
+        }
+
+        // Extreme boundaries: 0, 2^40 - 1, 2^40, 2^40 + 1, 2^55, u64::MAX - 1, u64::MAX
+        for v in [
+            0u64,
+            15,
+            16,
+            (1u64 << 40) - 1,
+            1u64 << 40,
+            (1u64 << 40) + 1,
+            1u64 << 55,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            check(v);
+        }
+    }
+
+    #[test]
+    fn test_log_histogram_quantiles_p50_p95_p99_single_pass_parity() {
+        // 1. Empty histogram returns None
+        let empty = LogHistogram::new();
+        assert_eq!(empty.quantiles_p50_p95_p99(), None);
+
+        // 2. Single-sample histogram
+        let mut single = LogHistogram::new();
+        single.record(42);
+        assert_eq!(
+            single.quantiles_p50_p95_p99(),
+            Some((
+                single.p50().unwrap(),
+                single.p95().unwrap(),
+                single.p99().unwrap()
+            ))
+        );
+        assert_eq!(single.quantiles_p50_p95_p99(), Some((42, 42, 42)));
+
+        // 3. Wide-range skewed distribution including 0 and u64::MAX
+        let mut reg = LocalHistogramRegistry::new();
+        let samples = [
+            0u64,
+            1,
+            2,
+            5,
+            15,
+            16,
+            19,
+            20,
+            31,
+            32,
+            100,
+            250,
+            1_000,
+            10_000,
+            1_000_000,
+            1u64 << 39,
+            1u64 << 40,
+            u64::MAX,
+        ];
+        for (i, &v) in samples.iter().enumerate() {
+            for _ in 0..=(i % 5) {
+                reg.record("frame_time_us", v);
+            }
+        }
+        let h = reg.histograms.get("frame_time_us").unwrap();
+        let expected = (h.p50().unwrap(), h.p95().unwrap(), h.p99().unwrap());
+        assert_eq!(h.quantiles_p50_p95_p99(), Some(expected));
+        assert_eq!(reg.percentiles("frame_time_us"), Some(expected));
+
+        let summary = reg.summary("frame_time_us").unwrap();
+        assert_eq!(summary.p50, Some(expected.0));
+        assert_eq!(summary.p95, Some(expected.1));
+        assert_eq!(summary.p99, Some(expected.2));
+        assert_eq!(summary.min, Some(0));
+        assert_eq!(summary.max, Some(u64::MAX));
     }
 }

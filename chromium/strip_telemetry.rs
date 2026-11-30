@@ -327,65 +327,100 @@ pub fn apply_chromium_telemetry_strip(chromium_src_root: &Path) -> io::Result<St
     Ok(report)
 }
 
-/// Fast ASCII case-insensitive substring presence check (zero heap allocation).
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let hay = haystack.as_bytes();
-    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let end = hay.len() - needle_lower.len();
-    let mut i = 0;
-    while i <= end {
-        let b = hay[i];
-        if b == first || b == first_upper {
-            if hay[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
+const TELEMETRY_DOMAIN_ANCHOR: &[u8] = b".google";
 
-/// Scrubs telemetry endpoints only when at least one blacklisted domain is present,
-/// returning `None` with zero buffer copy on clean files.
+/// Pre-split `(prefix, suffix)` around `".google"` matching every entry in
+/// [`TELEMETRY_DOMAINS_BLACKLIST`], allowing single-pass zero-lowercase-copy scrubbing.
+const TELEMETRY_DOMAIN_PARTS: &[(&[u8], &[u8])] = &[
+    (b"clients1", b".com"),
+    (b"clients2", b".com"),
+    (b"clients3", b".com"),
+    (b"clients4", b".com"),
+    (b"clients5", b".com"),
+    (b"clients6", b".com"),
+    (b"clients2", b"usercontent.com"),
+    (b"update", b"apis.com"),
+    (b"safebrowsing", b"apis.com"),
+    (b"sb-ssl", b".com"),
+    (b"clientservices", b"apis.com"),
+    (b"optimizationguide-pa", b"apis.com"),
+    (b"content-autofill", b"apis.com"),
+    (b"crashreports", b".com"),
+    (b"www", b"-analytics.com"),
+    (b"ssl", b"-analytics.com"),
+    (b"apis", b".com"),
+    (b"chromesync", b"apis.com"),
+    (b"chromevariations", b"apis.com"),
+    (b"pagead2", b"syndication.com"),
+];
+
+/// Scrubs telemetry endpoints in a single pass anchored on `b".google"` (present in 20/20
+/// blacklisted domains), returning `None` with zero heap allocation on clean files.
 fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
-    // Every entry in `TELEMETRY_DOMAINS_BLACKLIST` contains "google": fast-reject clean files
-    // in a single zero-allocation scan before allocating any lowercased copy.
-    if !contains_ascii_ci(source, b"google") {
+    let hay = source.as_bytes();
+    let anchor_len = TELEMETRY_DOMAIN_ANCHOR.len();
+    if hay.len() < anchor_len {
         return None;
     }
 
-    let mut lower = source.to_ascii_lowercase();
-    let mut scrubbed: Option<String> = None;
+    let search_limit = hay.len() - (anchor_len - 1);
+    let mut scan_pos = 0usize;
+    let mut cursor = 0usize;
     let mut total_replaced = 0usize;
+    let mut out: Option<String> = None;
 
-    for &domain in TELEMETRY_DOMAINS_BLACKLIST {
-        let Some(first_rel) = lower.find(domain) else {
-            continue;
+    while scan_pos < search_limit {
+        let Some(rel_dot) = hay[scan_pos..search_limit]
+            .iter()
+            .position(|&b| b == b'.')
+        else {
+            break;
         };
-        let cur_src: &str = scrubbed.as_deref().unwrap_or(source);
-        let mut out = String::with_capacity(cur_src.len());
-        let mut cursor = 0usize;
-        let mut found = 0usize;
-        let mut next_match = Some(first_rel);
-        while let Some(abs) = next_match {
-            out.push_str(&cur_src[cursor..abs]);
-            out.push_str("0.0.0.0.invalid");
-            cursor = abs + domain.len();
-            found += 1;
-            next_match = lower[cursor..].find(domain).map(|rel| cursor + rel);
+        let dot_pos = scan_pos + rel_dot;
+        if (hay[dot_pos + 1] | 0x20) != b'g'
+            || !hay[dot_pos..dot_pos + anchor_len].eq_ignore_ascii_case(TELEMETRY_DOMAIN_ANCHOR)
+        {
+            scan_pos = dot_pos + 1;
+            continue;
         }
-        out.push_str(&cur_src[cursor..]);
-        lower = out.to_ascii_lowercase();
-        scrubbed = Some(out);
-        total_replaced += found;
+
+        let after_anchor = dot_pos + anchor_len;
+        let mut matched_span: Option<(usize, usize)> = None;
+        for &(prefix, suffix) in TELEMETRY_DOMAIN_PARTS {
+            let Some(start) = dot_pos.checked_sub(prefix.len()) else {
+                continue;
+            };
+            if start < cursor {
+                continue;
+            }
+            let end = after_anchor + suffix.len();
+            if end > hay.len() {
+                continue;
+            }
+            if hay[start..dot_pos].eq_ignore_ascii_case(prefix)
+                && hay[after_anchor..end].eq_ignore_ascii_case(suffix)
+            {
+                matched_span = Some((start, end));
+                break;
+            }
+        }
+
+        if let Some((start, end)) = matched_span {
+            let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
+            buf.push_str(&source[cursor..start]);
+            buf.push_str("0.0.0.0.invalid");
+            cursor = end;
+            scan_pos = end;
+            total_replaced += 1;
+        } else {
+            scan_pos = dot_pos + 1;
+        }
     }
 
-    scrubbed.map(|s| (s, total_replaced))
+    out.map(|mut buf| {
+        buf.push_str(&source[cursor..]);
+        (buf, total_replaced)
+    })
 }
 
 /// Scrubs an arbitrary C++ source buffer of all Google telemetry endpoints in-memory (case-insensitive).
@@ -552,5 +587,49 @@ mod tests {
         assert!(!scrubbed.to_ascii_lowercase().contains("clients4.google.com"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_single_pass_anchor_table_parity_mixed_case_boundaries_and_clean_fast_reject() {
+        // 1. Exact 1-for-1 parity between TELEMETRY_DOMAINS_BLACKLIST and TELEMETRY_DOMAIN_PARTS
+        assert_eq!(TELEMETRY_DOMAINS_BLACKLIST.len(), TELEMETRY_DOMAIN_PARTS.len());
+        for (&domain, &(prefix, suffix)) in TELEMETRY_DOMAINS_BLACKLIST
+            .iter()
+            .zip(TELEMETRY_DOMAIN_PARTS.iter())
+        {
+            assert!(domain.contains(".google"), "domain '{}' missing .google", domain);
+            let reconstructed = format!(
+                "{}.google{}",
+                std::str::from_utf8(prefix).unwrap(),
+                std::str::from_utf8(suffix).unwrap()
+            );
+            assert_eq!(reconstructed, domain);
+        }
+
+        // 2. Clean files (with "google" or non-blacklisted ".google") return None with zero copy
+        assert!(scrub_source_buffer_if_matched("// Copyright 2026 Google LLC\nint google = 1;").is_none());
+        assert!(scrub_source_buffer_if_matched("https://www.google.com/search?q=rust").is_none());
+        assert!(scrub_source_buffer_if_matched(".google").is_none());
+        assert!(scrub_source_buffer_if_matched("clients1.google").is_none());
+        assert!(scrub_source_buffer_if_matched("").is_none());
+
+        // 3. Every blacklisted domain matches at exact start/end boundaries and in mixed case
+        for &domain in TELEMETRY_DOMAINS_BLACKLIST {
+            let mixed: String = domain
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| if i % 2 == 0 { ch.to_ascii_uppercase() } else { ch })
+                .collect();
+            let (out, count) = scrub_source_buffer_if_matched(&mixed)
+                .unwrap_or_else(|| panic!("expected match for '{}'", mixed));
+            assert_eq!(count, 1);
+            assert_eq!(out, "0.0.0.0.invalid");
+        }
+
+        // 4. Back-to-back domains without separators and adjacent multi-byte UTF-8
+        let packed = "ééClients2.GoogleUserContent.ComUPDATE.GOOGLEAPIS.COMéé";
+        let (scrubbed, count) = scrub_source_buffer_if_matched(packed).expect("packed match");
+        assert_eq!(count, 2);
+        assert_eq!(scrubbed, "éé0.0.0.0.invalid0.0.0.0.invalidéé");
     }
 }
