@@ -1310,7 +1310,9 @@ fn build_mp4_moov_box(
         opus_payload.extend_from_slice(&channels.max(1).to_be_bytes());
         opus_payload.extend_from_slice(&16u16.to_be_bytes()); // sample size
         opus_payload.extend_from_slice(&0u32.to_be_bytes()); // pre_defined + reserved
-        opus_payload.extend_from_slice(&(sample_rate_hz.max(8_000) << 16).to_be_bytes());
+        opus_payload.extend_from_slice(
+            &(sample_rate_hz.clamp(8_000, u16::MAX as u32) << 16).to_be_bytes(),
+        );
         build_mp4_box(b"Opus", &opus_payload)
     } else {
         let mut av01_payload = Vec::with_capacity(78);
@@ -1787,5 +1789,34 @@ mod tests {
         assert!(!disk_rec.is_recording());
         assert!(!disk_rec.is_file_streaming());
         assert!(!partial_path.exists());
+    }
+
+    #[test]
+    fn test_mp4_opus_samplerate_high_hz_clamped_without_overflow() {
+        for (sr_hz, expected_fixed_16_16) in [
+            (44_100u32, 44_100u32 << 16),
+            (48_000u32, 48_000u32 << 16),
+            (65_536u32, (u16::MAX as u32) << 16),
+            (96_000u32, (u16::MAX as u32) << 16),
+        ] {
+            let mut rec = DirectStreamRecorder::with_capacity_limit(4096);
+            rec.configure_audio_params(sr_hz, 2, 16);
+            rec.configure_stream_geometry(0, 0, true);
+            rec.start_recording(StreamContainerFormat::FragmentedMp4);
+            assert!(rec.ingest_stream_segment(b"OPUS_AUDIO_PKT"));
+            let mp4 = rec.stop_and_finalize();
+
+            let opus_pos = find_subslice(&mp4, b"Opus").expect("Opus box missing in MP4 moov");
+            let sr_bytes = &mp4[opus_pos + 28..opus_pos + 32];
+            let encoded_sr = u32::from_be_bytes([sr_bytes[0], sr_bytes[1], sr_bytes[2], sr_bytes[3]]);
+            assert_ne!(encoded_sr, 0, "samplerate must never wrap to 0 for {} Hz", sr_hz);
+            assert_ne!(
+                encoded_sr,
+                30_464u32 << 16,
+                "samplerate must never wrap to 30464<<16 for {} Hz",
+                sr_hz
+            );
+            assert_eq!(encoded_sr, expected_fixed_16_16, "unexpected 16.16 samplerate for {} Hz", sr_hz);
+        }
     }
 }

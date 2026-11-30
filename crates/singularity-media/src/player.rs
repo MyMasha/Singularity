@@ -841,8 +841,9 @@ pub fn format_as_webvtt(cues: &[SubtitleCue], sync_offset_ms: i64) -> String {
         if shifted_end_i128 <= 0 && cue.end_ms > 0 {
             continue;
         }
-        let shifted_start = ((cue.start_ms as i128) + (sync_offset_ms as i128)).max(0) as u64;
-        let shifted_end = shifted_end_i128.max(shifted_start as i128) as u64;
+        let shifted_start =
+            ((cue.start_ms as i128) + (sync_offset_ms as i128)).clamp(0, u64::MAX as i128) as u64;
+        let shifted_end = shifted_end_i128.clamp(shifted_start as i128, u64::MAX as i128) as u64;
 
         let clean_text: String = cue
             .text
@@ -1054,5 +1055,22 @@ Dialogue: 0,0:00:02.00,0:00:05.00,Sign,,0,0,0,,Intro\hCard
         let cleaned = clean_ass_dialogue_text(&adversarial);
         assert!(cleaned.starts_with(&"{".repeat(50_000)));
         assert!(cleaned.ends_with("hello\nworld !"));
+    }
+
+    #[test]
+    fn test_format_as_webvtt_positive_offset_saturates_at_u64_max() {
+        let cues = [SubtitleCue::new(u64::MAX - 600, u64::MAX, "Overflow")];
+        let vtt = format_as_webvtt(&cues, 500);
+        let parsed = parse_vtt(&vtt);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "Overflow");
+        assert!(
+            parsed[0].start_ms <= parsed[0].end_ms,
+            "start_ms ({}) must be <= end_ms ({})",
+            parsed[0].start_ms,
+            parsed[0].end_ms
+        );
+        assert_eq!(parsed[0].start_ms, u64::MAX - 100);
+        assert_eq!(parsed[0].end_ms, u64::MAX);
     }
 }
