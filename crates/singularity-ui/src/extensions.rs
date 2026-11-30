@@ -1995,14 +1995,20 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
             return false;
         }
 
-        if is_closing {
-            if local_tag == "style" && in_style {
-                let style_body = &txt[style_start..i];
-                if contains_dangerous_css_or_uri(style_body) {
-                    return false;
-                }
-                in_style = false;
+        if in_style {
+            if !is_closing || inner.ends_with('/') || local_tag != "style" {
+                return false;
             }
+            let style_body = &txt[style_start..i];
+            if contains_dangerous_css_or_uri(style_body) {
+                return false;
+            }
+            in_style = false;
+            i = j + 1;
+            continue;
+        }
+
+        if is_closing {
             i = j + 1;
             continue;
         }
@@ -2106,7 +2112,23 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
                     return false;
                 }
             }
-            if (local_attr == "style" || compact_val.contains("url("))
+            let is_css_presentation_attr = matches!(
+                local_attr.as_str(),
+                "style"
+                    | "fill"
+                    | "stroke"
+                    | "filter"
+                    | "clip-path"
+                    | "mask"
+                    | "cursor"
+                    | "marker-start"
+                    | "marker-mid"
+                    | "marker-end"
+            );
+            if (is_css_presentation_attr
+                || compact_val.contains("url(")
+                || decoded_val.contains('\\')
+                || decoded_val.contains("/*"))
                 && contains_dangerous_css_or_uri(attr_val)
             {
                 return false;
@@ -3657,15 +3679,36 @@ pub fn install_from_local_path(
                     .unwrap_or("local_ext");
                 (derive_safe_id(explicit_id.unwrap_or(stem)), None)
             };
-            save_extension_source_path(roaming_root, &id, &trimmed);
-            return install_bytes_under_id_with_verified(
+            if !raw.starts_with(b"Cr24") && explicit_id.is_none() {
+                let enabled_root = enabled_extensions_dir(roaming_root);
+                let disabled_root = disabled_extensions_dir(roaming_root);
+                let existing_same_source = read_extension_meta(roaming_root, &id)
+                    .source_path
+                    .as_deref()
+                    .and_then(|s| std::fs::canonicalize(s).ok())
+                    .zip(std::fs::canonicalize(&src).ok())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false);
+                if !existing_same_source
+                    && (enabled_root.join(&id).exists() || disabled_root.join(&id).exists())
+                {
+                    return Err(format!(
+                        "Refusing to overwrite existing installed extension '{}' from a different unauthenticated local path.",
+                        id
+                    ));
+                }
+            }
+            let mut info = install_bytes_under_id_with_verified(
                 roaming_root,
                 &id,
                 &raw,
                 pinned_ids,
                 allow_local_crx2,
                 pre_verified,
-            );
+            )?;
+            save_extension_source_path(roaming_root, &id, &trimmed);
+            info.source_path = Some(trimmed);
+            return Ok(info);
         }
     } else {
         src.clone()
@@ -5217,6 +5260,130 @@ mod tests {
             vec!["javascript:alert(1)".into()],
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_svg_icon_sanitizer_blocks_nested_style_and_css_escaped_presentation_attrs() {
+        for bad_svg in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.test/x.css");<style></style></style></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style><style></style>@import url("https://evil.test/x.css");</style></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style><rect/>@import url("https://evil.test/x.css");</style></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="u\72 l(https://evil.test/x.svg#a)"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect stroke="u/*c*/rl(https://evil.test/x.svg#a)"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect filter="u\72 l(https://evil.test/f.svg#a)"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect clip-path="u\72 l(https://evil.test/c.svg#a)"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect data-x="u\72 l(https://evil.test/x.svg#a)"/></svg>"#,
+        ] {
+            assert!(
+                !is_safe_svg_icon(bad_svg),
+                "must reject SVG bypass payload: {}",
+                String::from_utf8_lossy(bad_svg)
+            );
+        }
+
+        // Valid SVG with style block and local fragment presentation attributes still passes
+        assert!(is_safe_svg_icon(
+            br##"<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g1"/></defs><style>rect { fill: #fff; }</style><rect fill="url(#g1)" stroke="none"/></svg>"##
+        ));
+    }
+
+    #[test]
+    fn test_local_zip_install_preserves_meta_on_failure_and_blocks_signed_overwrite() {
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity-ext-zip-integrity-{}-{}",
+            std::process::id(),
+            random_hex_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_zip = |name: &str, version: &str| -> Vec<u8> {
+            let mut zip_buf = Vec::new();
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(
+                format!(
+                    r#"{{"manifest_version":3,"name":"{}","version":"{}"}}"#,
+                    name, version
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+            zip_buf
+        };
+
+        // 1. Install a signed CRX3 extension first
+        let signed_zip = make_zip("Signed Store Ext", "1.0.0");
+        let crx3 = build_signed_crx3(&signed_zip);
+        let crx_path = tmp.join("signed_store.crx");
+        std::fs::write(&crx_path, &crx3).unwrap();
+        let installed = install_from_local_path(&tmp, &crx_path.to_string_lossy(), None, &[])
+            .expect("install signed CRX3");
+        assert_eq!(installed.id, TEST_RSA_EXT_ID);
+        assert_eq!(
+            installed.source_path.as_deref(),
+            Some(crx_path.to_string_lossy().as_ref())
+        );
+
+        // 2. An unsigned ZIP named `<TEST_RSA_EXT_ID>.zip` MUST NOT overwrite the signed extension
+        let attacker_zip_path = tmp.join(format!("{}.zip", TEST_RSA_EXT_ID));
+        std::fs::write(&attacker_zip_path, make_zip("Evil Unsigned Zip", "9.9.9")).unwrap();
+        let overwrite_err =
+            install_from_local_path(&tmp, &attacker_zip_path.to_string_lossy(), None, &[])
+                .expect_err("unsigned zip must not overwrite existing signed extension");
+        assert!(
+            overwrite_err.contains("Refusing to overwrite"),
+            "unexpected overwrite error: {overwrite_err}"
+        );
+        // Verify installed extension and metadata remain untouched
+        let meta_after_block = read_extension_meta(&tmp, TEST_RSA_EXT_ID);
+        assert_eq!(
+            meta_after_block.source_path.as_deref(),
+            Some(crx_path.to_string_lossy().as_ref())
+        );
+        let listed = list_extensions(&tmp, &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Signed Store Ext");
+
+        // 3. A failed install with an invalid ZIP MUST NOT corrupt existing `meta.source_path`
+        let corrupt_zip_path = tmp.join("corrupt_update.zip");
+        std::fs::write(&corrupt_zip_path, b"not-a-valid-zip-archive").unwrap();
+        assert!(
+            install_from_local_path(
+                &tmp,
+                &corrupt_zip_path.to_string_lossy(),
+                Some(TEST_RSA_EXT_ID),
+                &[],
+            )
+            .is_err(),
+            "corrupt zip install must fail"
+        );
+        let meta_after_fail = read_extension_meta(&tmp, TEST_RSA_EXT_ID);
+        assert_eq!(
+            meta_after_fail.source_path.as_deref(),
+            Some(crx_path.to_string_lossy().as_ref()),
+            "failed zip install must not overwrite existing meta.source_path"
+        );
+
+        // 4. Same-source re-install of an unsigned ZIP succeeds and records source_path
+        let local_zip_path = tmp.join("my_local_ext.zip");
+        std::fs::write(&local_zip_path, make_zip("Local Zip V1", "1.0.0")).unwrap();
+        let info1 = install_from_local_path(&tmp, &local_zip_path.to_string_lossy(), None, &[])
+            .expect("first unsigned zip install");
+        assert_eq!(info1.name, "Local Zip V1");
+        assert_eq!(
+            info1.source_path.as_deref(),
+            Some(local_zip_path.to_string_lossy().as_ref())
+        );
+        std::fs::write(&local_zip_path, make_zip("Local Zip V2", "2.0.0")).unwrap();
+        let info2 = install_from_local_path(&tmp, &local_zip_path.to_string_lossy(), None, &[])
+            .expect("same-source unsigned zip update");
+        assert_eq!(info2.name, "Local Zip V2");
+        assert_eq!(info2.version, "2.0.0");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

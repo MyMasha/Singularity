@@ -599,7 +599,7 @@ pub(super) fn parse_curl_http_response(
 
 pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
     let loc = location.trim();
-    if loc.is_empty() {
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x1f || b == 0x7f) {
         return None;
     }
     if loc.len() >= 8 && loc.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
@@ -608,28 +608,65 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
     if loc.len() >= 7 && loc.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         return Some(format!("http://{}", &loc[7..]));
     }
-    if loc.starts_with("//") {
-        let scheme = if base_url.len() >= 7
-            && base_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
-        {
-            "http:"
-        } else {
-            "https:"
-        };
-        return Some(format!("{}{}", scheme, loc));
+
+    let scheme_idx = base_url.find("://")?;
+    let base_scheme = &base_url[..scheme_idx];
+    let scheme = if base_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if base_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return None;
+    };
+
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Some(format!("{}://{}", scheme, rest));
     }
-    if loc.starts_with('/') {
-        let scheme_idx = base_url.find("://")?;
-        let after = &base_url[scheme_idx + 3..];
-        let auth_end = after.find(&['/', '?', '#'][..]).unwrap_or(after.len());
-        let origin = &base_url[..scheme_idx + 3 + auth_end];
-        return Some(format!("{}{}", origin, loc));
-    }
-    if loc.contains(':') {
-        // Reject non-HTTP schemes like `javascript:`, `file:`, `data:`
+
+    let after = &base_url[scheme_idx + 3..];
+    let auth_end = after.find(&['/', '?', '#'][..]).unwrap_or(after.len());
+    if auth_end == 0 {
         return None;
     }
-    Some(format!("{}{}", extract_origin_base(base_url), loc))
+    let origin = format!("{}://{}", scheme, &after[..auth_end]);
+    let rest_after_auth = &after[auth_end..];
+    let path_end = rest_after_auth
+        .find(&['?', '#'][..])
+        .unwrap_or(rest_after_auth.len());
+    let raw_base_path = &rest_after_auth[..path_end];
+    let base_path = if raw_base_path.is_empty() {
+        "/"
+    } else {
+        raw_base_path
+    };
+
+    if loc.starts_with('/') {
+        return Some(format!("{}{}", origin, loc));
+    }
+    if loc.starts_with('?') {
+        return Some(format!("{}{}{}", origin, base_path, loc));
+    }
+    if loc.starts_with('#') {
+        let before_frag = rest_after_auth.split('#').next().unwrap_or("");
+        let target = if before_frag.is_empty() {
+            "/".to_string()
+        } else if before_frag.starts_with('/') {
+            before_frag.to_string()
+        } else {
+            format!("/{}", before_frag)
+        };
+        return Some(format!("{}{}{}", origin, target, loc));
+    }
+    // Reject non-HTTP URI schemes (e.g. `javascript:`, `file:`, `data:`) in the first path segment
+    let first_seg = loc.split(&['/', '?', '#'][..]).next().unwrap_or(loc);
+    if first_seg.contains(':') {
+        return None;
+    }
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    Some(format!("{}{}{}", origin, dir, loc))
 }
 
 /// ASCII case-insensitive byte search that always returns a valid UTF-8 char boundary in `haystack`
@@ -707,5 +744,80 @@ pub(super) fn render_proxy_error_page(url: &str, title: &str, detail: &str) -> S
 </html>"#,
         safe_title, safe_detail, safe_url
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_redirect_url_rfc3986_relative_and_control_rejection() {
+        // Relative file resolved against current directory of base_url
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "next.html"),
+            Some("https://example.com/a/b/next.html".to_string())
+        );
+        // Query-only redirect resolved against origin + base_path (replacing old query/fragment)
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "?tab=2"),
+            Some("https://example.com/a/b/page.html?tab=2".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html?old=1#top", "?tab=2"),
+            Some("https://example.com/a/b/page.html?tab=2".to_string())
+        );
+        // Colon in non-first path segment is valid per RFC 3986 (e.g. wiki namespaces)
+        assert_eq!(
+            resolve_redirect_url("https://example.com/wiki/Index", "sub/Category:Rust"),
+            Some("https://example.com/wiki/sub/Category:Rust".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/wiki/", "sub/Category:Rust"),
+            Some("https://example.com/wiki/sub/Category:Rust".to_string())
+        );
+        // Non-HTTP schemes (colon in first segment) must be rejected
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "javascript:alert(1)"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "file:///etc/passwd"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "data:text/html,hi"),
+            None
+        );
+        // ASCII control characters (0x00..=0x1f and 0x7f) must be rejected everywhere
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/", "next.html\r\nX-Injected: 1"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/", "next\x00.html"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/", "next\x7f.html"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/", "https://other.test/\nfoo"),
+            None
+        );
+        // Root-relative and protocol-relative redirects still work
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "/root/path"),
+            Some("https://example.com/root/path".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_url("HTTP://example.com/a", "//cdn.example.com/x"),
+            Some("http://cdn.example.com/x".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "HTTPS://Other.Test/path"),
+            Some("https://Other.Test/path".to_string())
+        );
+    }
 }
 

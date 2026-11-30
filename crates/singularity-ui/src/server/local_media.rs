@@ -323,36 +323,55 @@ pub(super) fn decode_html_entities_for_scan(input: &str) -> std::borrow::Cow<'_,
         if bytes[i] == b'&' {
             if i + 2 < bytes.len() && bytes[i + 1] == b'#' {
                 let is_hex = matches!(bytes[i + 2], b'x' | b'X');
-                let start = if is_hex { i + 3 } else { i + 2 };
-                let mut end = start;
-                while end < bytes.len() && end - start < 7 {
-                    let b = bytes[end];
-                    let ok = if is_hex {
-                        b.is_ascii_hexdigit()
-                    } else {
-                        b.is_ascii_digit()
-                    };
-                    if !ok {
-                        break;
-                    }
-                    end += 1;
+                let mut p = if is_hex { i + 3 } else { i + 2 };
+                let mut had_zero = false;
+                while p < bytes.len() && bytes[p] == b'0' {
+                    had_zero = true;
+                    p += 1;
                 }
-                if end > start {
-                    let digits = &input[start..end];
-                    let radix = if is_hex { 16 } else { 10 };
-                    if let Ok(code) = u32::from_str_radix(digits, radix) {
-                        if code != 0 {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                                i = if end < bytes.len() && bytes[end] == b';' {
-                                    end + 1
-                                } else {
-                                    end
-                                };
-                                continue;
-                            }
+                let radix: u32 = if is_hex { 16 } else { 10 };
+                let mut code: u32 = 0;
+                let mut had_nonzero = false;
+                let mut overflow = false;
+                while p < bytes.len() {
+                    let digit = match bytes[p] {
+                        b'0'..=b'9' => Some((bytes[p] - b'0') as u32),
+                        b'a'..=b'f' if is_hex => Some((bytes[p] - b'a' + 10) as u32),
+                        b'A'..=b'F' if is_hex => Some((bytes[p] - b'A' + 10) as u32),
+                        _ => None,
+                    };
+                    let Some(d) = digit else {
+                        break;
+                    };
+                    had_nonzero = true;
+                    if !overflow {
+                        code = code.saturating_mul(radix).saturating_add(d);
+                        if code > 0x10FFFF {
+                            overflow = true;
                         }
                     }
+                    p += 1;
+                }
+                if had_zero || had_nonzero {
+                    let next_i = if p < bytes.len() && bytes[p] == b';' {
+                        p + 1
+                    } else {
+                        p
+                    };
+                    if !overflow && code != 0 {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    // Fail-closed: consume the entire entity so leading zeros or overflowed
+                    // codepoints can never leak trailing digits or split dangerous tokens.
+                    if overflow || code != 0 {
+                        out.push('\u{FFFD}');
+                    }
+                    i = next_i;
+                    continue;
                 }
             } else {
                 let max_end = (i + 12).min(bytes.len());
@@ -781,5 +800,60 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
     }
 
     saw_svg_root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_html_entities_leading_zeros_and_overflow() {
+        assert_eq!(
+            decode_html_entities_for_scan("&#0000000106;avascript:alert(1)").as_ref(),
+            "javascript:alert(1)"
+        );
+        assert_eq!(
+            decode_html_entities_for_scan("&#000000106;avascript:alert(1)").as_ref(),
+            "javascript:alert(1)"
+        );
+        assert_eq!(
+            decode_html_entities_for_scan(
+                "&#x000000068;ttp&#x00000003a;&#x00000002f;&#x00000002f;evil.test/x.png"
+            )
+            .as_ref(),
+            "http://evil.test/x.png"
+        );
+        // Overflowed numeric entity must be consumed completely without leaking low digits
+        assert_eq!(
+            decode_html_entities_for_scan("&#99999999999999999999;ok").as_ref(),
+            "\u{FFFD}ok"
+        );
+        // NUL entity must not split tokens like `javascript:`
+        assert_eq!(
+            decode_html_entities_for_scan("j&#00000000;avascript:alert(1)").as_ref(),
+            "javascript:alert(1)"
+        );
+    }
+
+    #[test]
+    fn test_is_safe_svg_blocks_zero_padded_numeric_entity_bypasses() {
+        for bad_svg in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="&#0000000106;avascript:alert(1)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="&#000000106;avascript:alert(1)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="&#x000000068;ttp&#x00000003a;&#x00000002f;&#x00000002f;evil.test/x.png"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>&#0000000064;import &#0000000117;rl("https://evil.test/x.css");</style></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="j&#00000000;avascript:alert(1)"/></svg>"#,
+        ] {
+            assert!(
+                !is_safe_svg(bad_svg),
+                "is_safe_svg must reject zero-padded entity bypass: {bad_svg}"
+            );
+        }
+
+        // Benign SVG remains accepted
+        assert!(is_safe_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><style>circle { fill: #f0b254; }</style><circle cx="8" cy="8" r="6"/></svg>"##
+        ));
+    }
 }
 
