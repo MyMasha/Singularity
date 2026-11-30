@@ -1407,6 +1407,11 @@ pub struct SingularitySendEnvelope {
     pub ciphertext_base64: String,
 }
 
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
 fn build_send_aad(
     send_id: &str,
     created_at_unix: u64,
@@ -1416,26 +1421,25 @@ fn build_send_aad(
     protection_bytes: &[u8],
     xnonce: &[u8; 24],
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(96 + send_id.len() + protection_bytes.len());
+    let mut aad = Vec::with_capacity(112 + send_id.len() + protection_bytes.len());
     aad.extend_from_slice(b"SINGULARITY-SEND-V1:");
-    aad.extend_from_slice(send_id.as_bytes());
+    push_len_prefixed(&mut aad, send_id.as_bytes());
     aad.extend_from_slice(&created_at_unix.to_le_bytes());
     aad.extend_from_slice(&expires_at_unix.to_le_bytes());
     aad.extend_from_slice(&max_views.to_le_bytes());
     match payload_type {
-        SendPayloadType::Text => aad.extend_from_slice(b"text"),
-        SendPayloadType::VaultItem => aad.extend_from_slice(b"vault_item"),
+        SendPayloadType::Text => aad.push(0u8),
+        SendPayloadType::VaultItem => aad.push(1u8),
         SendPayloadType::File {
             filename,
             mime_type,
         } => {
-            aad.extend_from_slice(b"file:");
-            aad.extend_from_slice(filename.as_bytes());
-            aad.push(0);
-            aad.extend_from_slice(mime_type.as_bytes());
+            aad.push(2u8);
+            push_len_prefixed(&mut aad, filename.as_bytes());
+            push_len_prefixed(&mut aad, mime_type.as_bytes());
         }
     }
-    aad.extend_from_slice(protection_bytes);
+    push_len_prefixed(&mut aad, protection_bytes);
     aad.extend_from_slice(xnonce);
     aad
 }
@@ -1999,6 +2003,67 @@ mod tests {
             b"x25519-encrypted-secret"
         );
         assert!(send_x.is_expired_or_exhausted(2_031));
+    }
+
+    #[test]
+    fn test_singularity_send_aad_rejects_field_shift_forgery() {
+        // Reproduce the unframed AAD shift attack:
+        // created_at_unix = 0x65646362 (LE bytes b"bcde\0\0\0\0", valid UTF-8)
+        // and filename = "my_file:key.pem" ("my_" + "file:" + "key.pem").
+        // Without length-prefixing & binary payload_type discriminants, shifting 8 bytes
+        // into send_id/created_at/expires_at/max_views produced a byte-identical AAD.
+        let recipient = SendX25519Keypair::generate();
+        let created_at: u64 = 0x65646362;
+        let ttl_secs: u64 = 60;
+        let max_views: u32 = 1;
+        let orig = SingularitySendEnvelope::seal_with_x25519(
+            "s",
+            b"secret-private-key",
+            SendPayloadType::File {
+                filename: "my_file:key.pem".into(),
+                mime_type: "application/x-pem-file".into(),
+            },
+            recipient.public_key_bytes(),
+            created_at,
+            ttl_secs,
+            max_views,
+        )
+        .expect("seal send envelope");
+
+        // Construct the exact 8-byte shifted forged envelope with huge TTL and max_views
+        let mut forged = orig.clone();
+        let mut forged_send_id_bytes = orig.send_id.as_bytes().to_vec();
+        forged_send_id_bytes.extend_from_slice(&orig.created_at_unix.to_le_bytes());
+        forged.send_id = String::from_utf8(forged_send_id_bytes).expect("valid UTF-8 forged send_id");
+        forged.created_at_unix = orig.expires_at_unix;
+
+        let mut forged_exp_bytes = [0u8; 8];
+        forged_exp_bytes[0..4].copy_from_slice(&orig.max_views.to_le_bytes());
+        forged_exp_bytes[4..8].copy_from_slice(b"file");
+        forged.expires_at_unix = u64::from_le_bytes(forged_exp_bytes);
+        forged.max_views = u32::from_le_bytes(*b":my_");
+        forged.payload_type = SendPayloadType::File {
+            filename: "key.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+        };
+
+        assert!(forged.expires_at_unix > orig.expires_at_unix);
+        assert!(forged.max_views > orig.max_views);
+
+        // Must be rejected by AEAD authentication with DecryptionFailed
+        assert!(matches!(
+            forged.open_with_x25519(recipient.secret_key_bytes(), orig.expires_at_unix + 10_000),
+            Err(VaultCryptoError::DecryptionFailed)
+        ));
+
+        // Original envelope still opens cleanly within TTL
+        let mut valid = orig;
+        assert_eq!(
+            valid
+                .open_with_x25519(recipient.secret_key_bytes(), created_at + 10)
+                .expect("open valid envelope"),
+            b"secret-private-key"
+        );
     }
 
     #[test]

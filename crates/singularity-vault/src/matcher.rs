@@ -311,6 +311,10 @@ fn compute_etld_plus_one_cow<'a>(host: &'a str, is_ip: bool) -> Cow<'a, str> {
         if dots_found <= 1 {
             return Cow::Borrowed(host);
         }
+        // Preserve known 3-label public suffixes intact instead of truncating to last2
+        if dots_found == 2 && is_known_multi_label_public_suffix(host) {
+            return Cow::Borrowed(host);
+        }
         // Check 3-label public suffix first (requires >= 4 labels, i.e. >= 3 dots)
         if dots_found >= 3 {
             let last3 = &host[dot_positions[2] + 1..];
@@ -340,6 +344,12 @@ fn compute_etld_plus_one_cow<'a>(host: &'a str, is_ip: bool) -> Cow<'a, str> {
     let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
     if labels.len() <= 2 {
         return Cow::Owned(labels.join("."));
+    }
+    if labels.len() == 3 {
+        let full3 = labels.join(".");
+        if is_known_multi_label_public_suffix(&full3) {
+            return Cow::Owned(full3);
+        }
     }
     if labels.len() >= 4 {
         let last3 = labels[labels.len() - 3..].join(".");
@@ -389,26 +399,61 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 const MAX_REGEX_STEPS: usize = 10_000;
+const MAX_REGEX_GROUP_DEPTH: usize = 16;
+
+fn is_escaped_at(s: &str, byte_idx: usize) -> bool {
+    let bytes = s.as_bytes();
+    let mut backslashes = 0usize;
+    let mut pos = byte_idx;
+    while pos > 0 && bytes[pos - 1] == b'\\' {
+        backslashes += 1;
+        pos -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_unescaped_char(s: &str, target: char) -> Option<usize> {
+    for (idx, ch) in s.char_indices() {
+        if ch == target && !is_escaped_at(s, idx) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn split_unescaped_pipe(group: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in group.char_indices() {
+        if ch == '|' && !is_escaped_at(group, idx) {
+            parts.push(&group[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&group[start..]);
+    parts
+}
 
 /// Bounded regex subset matcher supporting `^`, `$`, `.`, `.*`, `.+`, `?`, `\*`, `\.`,
 /// character classes `[a-z0-9]`, and top-level alternation `(a|b)`.
 fn simple_regex_match(pattern: &str, text: &str) -> bool {
     let mut remaining_steps = MAX_REGEX_STEPS;
-    simple_regex_match_budgeted(pattern, text, &mut remaining_steps)
+    simple_regex_match_budgeted(pattern, text, &mut remaining_steps, 0)
 }
 
 fn simple_regex_match_budgeted(
     pattern: &str,
     text: &str,
     remaining_steps: &mut usize,
+    depth: usize,
 ) -> bool {
-    if *remaining_steps == 0 {
+    if *remaining_steps == 0 || depth > MAX_REGEX_GROUP_DEPTH {
         return false;
     }
     *remaining_steps -= 1;
 
     let anchored_start = pattern.starts_with('^');
-    let anchored_end = pattern.ends_with('$') && !pattern.ends_with("\\$");
+    let anchored_end = pattern.ends_with('$') && !is_escaped_at(pattern, pattern.len() - 1);
     let core = pattern.strip_prefix('^').unwrap_or(pattern);
     let core = if anchored_end {
         core.strip_suffix('$').unwrap_or(core)
@@ -416,11 +461,16 @@ fn simple_regex_match_budgeted(
         core
     };
 
-    // Expand simple top-level or single parenthesized alternation `(a|b)` into branches
-    if let Some((before, rest)) = core.split_once('(') {
-        if let Some((group, after)) = rest.split_once(')') {
-            if !group.contains('(') {
-                for alt in group.split('|') {
+    // Expand simple top-level or single parenthesized alternation `(a|b)` into branches,
+    // ignoring escaped literal parentheses `\(` and `\)`.
+    if let Some(open_idx) = find_unescaped_char(core, '(') {
+        let before = &core[..open_idx];
+        let rest = &core[open_idx + 1..];
+        if let Some(close_rel) = find_unescaped_char(rest, ')') {
+            let group = &rest[..close_rel];
+            let after = &rest[close_rel + 1..];
+            if find_unescaped_char(group, '(').is_none() {
+                for alt in split_unescaped_pipe(group) {
                     if *remaining_steps == 0 {
                         return false;
                     }
@@ -432,7 +482,7 @@ fn simple_regex_match_budgeted(
                         after,
                         if anchored_end { "$" } else { "" }
                     );
-                    if simple_regex_match_budgeted(&expanded, text, remaining_steps) {
+                    if simple_regex_match_budgeted(&expanded, text, remaining_steps, depth + 1) {
                         return true;
                     }
                 }
@@ -1726,6 +1776,56 @@ mod tests {
             "https://bank.com",
             UriMatchRule::StartsWith,
             "https://bank.com/login"
+        ));
+    }
+
+    #[test]
+    fn test_three_label_public_suffix_and_glob_regex_depth_and_escaped_parens() {
+        // 3-label public suffixes MUST stay intact (both fast path and fallback path)
+        assert_eq!(
+            extract_etld_plus_one("https://s3.amazonaws.com/bucket/a"),
+            Some("s3.amazonaws.com".to_string())
+        );
+        assert_eq!(
+            extract_etld_plus_one("https://mybucket.s3.amazonaws.com/a"),
+            Some("mybucket.s3.amazonaws.com".to_string())
+        );
+        assert_eq!(
+            compute_etld_plus_one_cow("s3..amazonaws.com", false).as_ref(),
+            "s3.amazonaws.com"
+        );
+        assert_eq!(
+            extract_etld_plus_one("https://compute.amazonaws.com/path"),
+            Some("compute.amazonaws.com".to_string())
+        );
+        assert!(!matches_uri_rule(
+            "https://console.amazonaws.com",
+            UriMatchRule::BaseDomain,
+            "https://s3.amazonaws.com/attacker/phish.html"
+        ));
+
+        // Repeated empty groups MUST fail-closed via MAX_REGEX_GROUP_DEPTH without stack overflow
+        assert!(!matches_uri_rule(
+            &"()".repeat(5_000),
+            UriMatchRule::GlobRegex,
+            "https://example.com"
+        ));
+
+        // Escaped parentheses MUST be matched literally and MUST preserve end-of-line anchor `$`
+        assert!(matches_uri_rule(
+            r"^https://example\.com/\(login\)$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/(login)"
+        ));
+        assert!(!matches_uri_rule(
+            r"^https://example\.com/\(login\)$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/(login)/evil"
+        ));
+        assert!(!matches_uri_rule(
+            r"^https://example\.com/\(login\)$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/login"
         ));
     }
 }
