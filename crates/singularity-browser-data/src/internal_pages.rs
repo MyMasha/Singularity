@@ -6,6 +6,8 @@
 //! authenticated `/api/...` actions.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt::{self, Write as FmtWrite};
 
 // ============================================================================
 // 1. Internal Page Registry & Canonical URL Normalization
@@ -865,31 +867,90 @@ impl Default for InternalPageContext {
 // 3. Escaping & OLED Pure Black HTML Page Generator
 // ============================================================================
 
+/// Zero-allocation `Display` wrapper that streams HTML-escaped text directly into a formatter.
+struct HtmlEscaped<'a>(&'a str);
+
+impl fmt::Display for HtmlEscaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = self.0.as_bytes();
+        let mut last = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\'' => "&#39;",
+                _ => continue,
+            };
+            if i > last {
+                f.write_str(&self.0[last..i])?;
+            }
+            f.write_str(esc)?;
+            last = i + 1;
+        }
+        if last < bytes.len() {
+            f.write_str(&self.0[last..])?;
+        }
+        Ok(())
+    }
+}
+
+fn html_escape_into(out: &mut String, input: &str) {
+    let _ = write!(out, "{}", HtmlEscaped(input));
+}
+
 /// Strictly escapes HTML special characters to prevent XSS in text and attribute contexts.
 pub fn html_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
+    html_escape_into(&mut out, input);
     out
 }
 
-/// Escapes a JSON string so it can be embedded safely inside an inline `<script>` tag
-/// and neutralizes the legacy `__CSP_NONCE__` placeholder marker.
-fn safe_json_for_script(json: &str) -> String {
-    json.replace('<', "\\u003C")
-        .replace('>', "\\u003E")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        .replace("__CSP_NONCE__", "\\u005F_CSP_NONCE__")
+/// Escapes a JSON string in a single pass so it can be embedded safely inside an inline `<script>`
+/// tag and neutralizes the legacy `__CSP_NONCE__` placeholder marker (zero-copy when clean).
+fn safe_json_for_script<'a>(json: &'a str) -> Cow<'a, str> {
+    const MARKER: &[u8] = b"__CSP_NONCE__";
+    let bytes = json.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (replacement, step) = match bytes[i] {
+            b'<' => ("\\u003C", 1),
+            b'>' => ("\\u003E", 1),
+            b'&' => ("\\u0026", 1),
+            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0xA8 => {
+                ("\\u2028", 3)
+            }
+            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0xA9 => {
+                ("\\u2029", 3)
+            }
+            b'_' if i + MARKER.len() <= bytes.len() && &bytes[i..i + MARKER.len()] == MARKER => {
+                ("\\u005F_CSP_NONCE__", MARKER.len())
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(json.len() + 16));
+        if i > last {
+            buf.push_str(&json[last..i]);
+        }
+        buf.push_str(replacement);
+        i += step;
+        last = i;
+    }
+    match out {
+        None => Cow::Borrowed(json),
+        Some(mut buf) => {
+            if last < bytes.len() {
+                buf.push_str(&json[last..]);
+            }
+            Cow::Owned(buf)
+        }
+    }
 }
 
 fn sanitize_csp_nonce(raw: &str) -> Option<String> {
@@ -905,11 +966,11 @@ fn sanitize_csp_nonce(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn neutralize_csp_marker_html(html: &str) -> String {
+fn neutralize_csp_marker_html<'a>(html: &'a str) -> Cow<'a, str> {
     if html.contains("__CSP_NONCE__") {
-        html.replace("__CSP_NONCE__", "&#95;_CSP_NONCE__")
+        Cow::Owned(html.replace("__CSP_NONCE__", "&#95;_CSP_NONCE__"))
     } else {
-        html.to_string()
+        Cow::Borrowed(html)
     }
 }
 
@@ -1007,19 +1068,18 @@ fn wrap_oled_shell(
     } else {
         ctx.api_token.as_str()
     };
-    let token_json = safe_json_for_script(
-        &serde_json::to_string(token_to_embed).unwrap_or_else(|_| "\"\"".into()),
-    );
-    let api_base_json = safe_json_for_script(
-        &serde_json::to_string(&ctx.api_base_url).unwrap_or_else(|_| "\"\"".into()),
-    );
+    let token_raw = serde_json::to_string(token_to_embed).unwrap_or_else(|_| "\"\"".into());
+    let token_json = safe_json_for_script(&token_raw);
+    let api_base_raw = serde_json::to_string(&ctx.api_base_url).unwrap_or_else(|_| "\"\"".into());
+    let api_base_json = safe_json_for_script(&api_base_raw);
     let export_payload_js = safe_json_for_script(export_json);
     let safe_body_html = neutralize_csp_marker_html(body_html);
-    let csp_nonce = ctx
+    let csp_nonce: Cow<'_, str> = ctx
         .csp_nonce
         .as_deref()
         .and_then(sanitize_csp_nonce)
-        .unwrap_or_else(|| "__CSP_NONCE__".to_string());
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed("__CSP_NONCE__"));
 
     format!(
         r#"<!DOCTYPE html>
@@ -1185,54 +1245,6 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     entry.resolve(msg);
   }});
 
-  window.sgApi = async function(path, method, payload) {{
-    const m = method || "POST";
-    if (window.parent && window.parent !== window && window.location.origin === "null") {{
-      const reqId = "sg-" + (++__sgReqSeq) + "-" + Date.now();
-      const targetOrigin = SG_API_ORIGIN || "*";
-      return new Promise((resolve) => {{
-        const timer = setTimeout(() => {{
-          __sgPendingReqs.delete(reqId);
-          showToast("API timeout: " + path);
-          resolve({{ ok: false, status: 504, text: "Request timed out" }});
-        }}, 15000);
-        __sgPendingReqs.set(reqId, {{
-          timer,
-          resolve: (reply) => {{
-            const ok = Boolean(reply.ok);
-            const status = typeof reply.status === "number" ? reply.status : (ok ? 200 : 500);
-            const txt = reply.error
-              ? String(reply.error)
-              : (typeof reply.data === "string"
-                  ? reply.data
-                  : (reply.data !== undefined ? JSON.stringify(reply.data) : ""));
-            showToast(ok ? ("OK: " + path) : ("HTTP " + status + ": " + txt.slice(0, 120)));
-            resolve({{ ok, status, text: txt, data: reply.data }});
-          }},
-        }});
-        window.parent.postMessage(
-          {{ type: "sg-internal-api", reqId, method: m, path, body: payload }},
-          targetOrigin
-        );
-      }});
-    }}
-    const headers = {{ "Content-Type": "application/json" }};
-    if (SG_TOKEN) headers["X-Singularity-Token"] = SG_TOKEN;
-    try {{
-      const res = await fetch(SG_API_BASE + path, {{
-        method: m,
-        headers,
-        body: (m.toUpperCase() !== "GET" && payload !== undefined) ? JSON.stringify(payload) : undefined,
-      }});
-      const txt = await res.text();
-      showToast(res.ok ? ("OK: " + path) : ("HTTP " + res.status + ": " + txt.slice(0, 120)));
-      return {{ ok: res.ok, status: res.status, text: txt }};
-    }} catch (err) {{
-      showToast("API error: " + String(err));
-      return {{ ok: false, status: 0, text: String(err) }};
-    }}
-  }};
-
   window.sgInternalApi = async function(method, path, payload, opts) {{
     const m = (method || "GET").toUpperCase();
     const quiet = Boolean(opts && opts.quiet);
@@ -1290,6 +1302,12 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     }}
   }};
   const sgInternalApi = window.sgInternalApi;
+
+  window.sgApi = async function(path, method, payload) {{
+    const res = await sgInternalApi(method || "POST", path, payload, {{ quiet: false }});
+    if (res.ok) showToast("OK: " + path);
+    return res;
+  }};
 
   (function syncTheme() {{
     try {{
@@ -1374,13 +1392,13 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 </html>
 "#,
         lang = lang,
-        slug = html_escape(slug),
-        title = html_escape(title),
-        description = html_escape(description),
-        filter_ph = html_escape(filter_ph),
-        copy_lbl = html_escape(copy_lbl),
-        export_lbl = html_escape(export_lbl),
-        all_urls_lbl = html_escape(all_urls_lbl),
+        slug = HtmlEscaped(slug),
+        title = HtmlEscaped(title),
+        description = HtmlEscaped(description),
+        filter_ph = HtmlEscaped(filter_ph),
+        copy_lbl = HtmlEscaped(copy_lbl),
+        export_lbl = HtmlEscaped(export_lbl),
+        all_urls_lbl = HtmlEscaped(all_urls_lbl),
         body_html = safe_body_html,
         csp_nonce = csp_nonce,
         token_json = token_json,
@@ -1393,8 +1411,9 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 // --- Per-page Body Builders ---
 
 fn render_urls_body(is_fr: bool) -> (String, String, String) {
-    let mut cards = String::from("<div class=\"sg-grid\">");
-    let mut export_list = Vec::new();
+    let mut cards = String::with_capacity(INTERNAL_PAGE_REGISTRY.len() * 320 + 64);
+    cards.push_str("<div class=\"sg-grid\">");
+    let mut export_list = Vec::with_capacity(INTERNAL_PAGE_REGISTRY.len());
     for spec in INTERNAL_PAGE_REGISTRY {
         let title = if is_fr { spec.title_fr } else { spec.title_en };
         let desc = if is_fr {
@@ -1407,20 +1426,29 @@ fn render_urls_body(is_fr: bool) -> (String, String, String) {
         } else {
             spec.category.label_en()
         };
-        let hay = format!("{} {} {} {}", spec.slug, title, desc, spec.aliases.join(" "));
-        cards.push_str(&format!(
-            "<div class=\"sg-card\" data-filterable=\"{hay}\">\
+        cards.push_str("<div class=\"sg-card\" data-filterable=\"");
+        html_escape_into(&mut cards, spec.slug);
+        cards.push(' ');
+        html_escape_into(&mut cards, title);
+        cards.push(' ');
+        html_escape_into(&mut cards, desc);
+        for alias in spec.aliases {
+            cards.push(' ');
+            html_escape_into(&mut cards, alias);
+        }
+        let _ = write!(
+            cards,
+            "\">\
              <span class=\"sg-badge cyan\">{cat}</span>\
              <h3><a href=\"browser://{slug}\">browser://{slug}</a></h3>\
              <div style=\"font-weight:600;margin-bottom:4px\">{title}</div>\
              <p class=\"sg-desc\">{desc}</p>\
              </div>",
-            hay = html_escape(&hay),
-            cat = html_escape(cat),
-            slug = html_escape(spec.slug),
-            title = html_escape(title),
-            desc = html_escape(desc),
-        ));
+            cat = HtmlEscaped(cat),
+            slug = HtmlEscaped(spec.slug),
+            title = HtmlEscaped(title),
+            desc = HtmlEscaped(desc),
+        );
         export_list.push(serde_json::json!({
             "url": format!("browser://{}", spec.slug),
             "title": title,
@@ -1442,13 +1470,15 @@ fn render_version_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
         (if is_fr { "Exécutable" } else { "Executable" }, ctx.executable_path.as_str()),
         ("License", "MPL-2.0 (100% Zero-Telemetry)"),
     ];
-    let mut html = String::from("<div class=\"sg-card\"><dl class=\"sg-kv\">");
+    let mut html = String::with_capacity(1024);
+    html.push_str("<div class=\"sg-card\"><dl class=\"sg-kv\">");
     for (k, v) in rows {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<dt data-filterable=\"{k} {v}\">{k}</dt><dd data-filterable=\"{k} {v}\"><code>{v}</code></dd>",
-            k = html_escape(k),
-            v = html_escape(v),
-        ));
+            k = HtmlEscaped(k),
+            v = HtmlEscaped(v),
+        );
     }
     html.push_str("</dl></div>");
     let export = serde_json::json!({
@@ -1469,11 +1499,13 @@ fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String,
     } else {
         "Reset All Flags to Default"
     };
-    let mut html = format!(
+    let mut html = String::with_capacity(ctx.flags.len() * 448 + 256);
+    let _ = write!(
+        html,
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn danger\" data-api-action=\"/api/flags/reset_all\" data-api-payload=\"{{}}\">{}</button>\
          </div><div class=\"sg-grid\">",
-        html_escape(reset_lbl)
+        HtmlEscaped(reset_lbl)
     );
     for flag in &ctx.flags {
         let next_idx: u64 = if flag.enabled { 0 } else { 1 };
@@ -1490,7 +1522,8 @@ fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String,
         } else {
             "Enable"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{id} {name} {desc} {cat}\">\
              <div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px\">\
              <span class=\"sg-badge cyan\">{cat}</span>{state_badge}</div>\
@@ -1500,14 +1533,14 @@ fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String,
              <code class=\"sg-muted\">{id}</code>\
              <button class=\"sg-btn primary\" data-api-action=\"/api/flags/set\" data-api-payload=\"{payload}\">{toggle_lbl}</button>\
              </div></div>",
-            id = html_escape(&flag.id),
-            name = html_escape(&flag.name),
-            desc = html_escape(&flag.description),
-            cat = html_escape(&flag.category),
+            id = HtmlEscaped(&flag.id),
+            name = HtmlEscaped(&flag.name),
+            desc = HtmlEscaped(&flag.description),
+            cat = HtmlEscaped(&flag.category),
             state_badge = state_badge,
-            payload = html_escape(&payload),
-            toggle_lbl = html_escape(toggle_lbl),
-        ));
+            payload = HtmlEscaped(&payload),
+            toggle_lbl = HtmlEscaped(toggle_lbl),
+        );
     }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.flags).unwrap_or_else(|_| "[]".into());
@@ -1534,9 +1567,9 @@ fn render_gpu_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, 
          <dt>WGSL Black Hole Shader</dt><dd>{wgsl}</dd>\
          <dt>OLED Pure Black (#000000)</dt><dd>{oled}</dd>\
          </dl></div>",
-        vendor = html_escape(&g.vendor),
-        renderer = html_escape(&g.renderer),
-        api = html_escape(&g.api_backend),
+        vendor = HtmlEscaped(&g.vendor),
+        renderer = HtmlEscaped(&g.renderer),
+        api = HtmlEscaped(&g.api_backend),
         hz = g.refresh_rate_hz,
         hwdec = bool_badge(g.hardware_video_decode),
         webgpu = bool_badge(g.webgpu_enabled),
@@ -1548,17 +1581,19 @@ fn render_gpu_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, 
 }
 
 fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.processes.len() * 384 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>PID</th><th>Type</th><th>Title</th><th>CPU %</th><th>RAM (MB)</th><th>GPU (MB)</th><th>Actions</th>\
          </tr></thead><tbody>",
     );
+    let sleep_lbl = if is_fr { "Veille" } else { "Hibernate" };
+    let kill_lbl = if is_fr { "Terminer" } else { "End Process" };
     for p in &ctx.processes {
         let kill_payload = serde_json::json!({ "pid": p.pid, "action": "terminate" }).to_string();
         let sleep_payload = serde_json::json!({ "pid": p.pid, "action": "hibernate" }).to_string();
-        let sleep_lbl = if is_fr { "Veille" } else { "Hibernate" };
-        let kill_lbl = if is_fr { "Terminer" } else { "End Process" };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{pid} {kind} {title}\">\
              <td><code>{pid}</code></td>\
              <td><span class=\"sg-badge cyan\">{kind}</span></td>\
@@ -1571,16 +1606,16 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
                <button class=\"sg-btn danger\" data-api-action=\"/api/process/action\" data-api-payload=\"{kill_payload}\">{kill_lbl}</button>\
              </td></tr>",
             pid = p.pid,
-            kind = html_escape(&p.kind),
-            title = html_escape(&p.title),
+            kind = HtmlEscaped(&p.kind),
+            title = HtmlEscaped(&p.title),
             cpu = p.cpu_percent,
             ram = p.memory_mb,
             gpu = p.gpu_mb,
-            sleep_payload = html_escape(&sleep_payload),
-            sleep_lbl = html_escape(sleep_lbl),
-            kill_payload = html_escape(&kill_payload),
-            kill_lbl = html_escape(kill_lbl),
-        ));
+            sleep_payload = HtmlEscaped(&sleep_payload),
+            sleep_lbl = HtmlEscaped(sleep_lbl),
+            kill_payload = HtmlEscaped(&kill_payload),
+            kill_lbl = HtmlEscaped(kill_lbl),
+        );
     }
     if ctx.processes.is_empty() {
         html.push_str("<tr><td colspan=\"7\" class=\"sg-muted\">No live child processes reported yet.</td></tr>");
@@ -1592,14 +1627,16 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
 
 fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let flush_lbl = if is_fr { "Vider le cache DNS" } else { "Flush DNS Cache" };
-    let mut html = format!(
+    let mut html = String::with_capacity(ctx.net_events.len() * 224 + 320);
+    let _ = write!(
+        html,
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn primary\" data-api-action=\"/api/dns/clear_cache\" data-api-payload=\"{{}}\">{}</button>\
          </div>\
          <table class=\"sg-table\"><thead><tr>\
          <th>Time</th><th>Protocol</th><th>Host</th><th>Status</th><th>Latency</th><th>Mullvad</th>\
          </tr></thead><tbody>",
-        html_escape(flush_lbl)
+        HtmlEscaped(flush_lbl)
     );
     for e in &ctx.net_events {
         let vpn = if e.via_mullvad {
@@ -1607,17 +1644,18 @@ fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
         } else {
             "<span class=\"sg-badge\">DIRECT</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{proto} {host} {status}\">\
              <td><code>{ts}</code></td><td>{proto}</td><td><code>{host}</code></td>\
              <td>{status}</td><td>{lat} ms</td><td>{vpn}</td></tr>",
-            ts = html_escape(&e.timestamp),
-            proto = html_escape(&e.protocol),
-            host = html_escape(&e.host),
-            status = html_escape(&e.status),
+            ts = HtmlEscaped(&e.timestamp),
+            proto = HtmlEscaped(&e.protocol),
+            host = HtmlEscaped(&e.host),
+            status = HtmlEscaped(&e.status),
             lat = e.latency_ms,
             vpn = vpn,
-        ));
+        );
     }
     if ctx.net_events.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No recent network socket events recorded.</td></tr>");
@@ -1628,7 +1666,8 @@ fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
 }
 
 fn render_crashes_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.crashes.len() * 224 + 320);
+    html.push_str(
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn danger\" data-api-action=\"/api/crashes/purge\" data-api-payload=\"{}\">Clear Local Crash Journal</button>\
          </div><table class=\"sg-table\"><thead><tr>\
@@ -1636,15 +1675,16 @@ fn render_crashes_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
          </tr></thead><tbody>",
     );
     for c in &ctx.crashes {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{id} {proc} {reason}\">\
              <td><code>{id}</code></td><td>{ts}</td><td>{proc}</td><td>{reason}</td><td>{tabs}</td></tr>",
-            id = html_escape(&c.id),
-            ts = html_escape(&c.timestamp),
-            proc = html_escape(&c.process_kind),
-            reason = html_escape(&c.reason),
+            id = HtmlEscaped(&c.id),
+            ts = HtmlEscaped(&c.timestamp),
+            proc = HtmlEscaped(&c.process_kind),
+            reason = HtmlEscaped(&c.reason),
             tabs = c.recovered_tabs,
-        ));
+        );
     }
     if ctx.crashes.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">Zero crashes recorded. Local-only Crash Guard active.</td></tr>");
@@ -1655,14 +1695,16 @@ fn render_crashes_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
 }
 
 fn render_components_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from("<div class=\"sg-grid\">");
+    let mut html = String::with_capacity(ctx.components.len() * 320 + 64);
+    html.push_str("<div class=\"sg-grid\">");
     for c in &ctx.components {
         let sig = if c.signature_verified {
             "<span class=\"sg-badge ok\">ED25519 VERIFIED</span>"
         } else {
             "<span class=\"sg-badge warn\">UNVERIFIED</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{id} {name} {ver}\">\
              <div style=\"display:flex;justify-content:space-between;align-items:center\">\
              <span class=\"sg-badge cyan\">v{ver}</span>{sig}</div>\
@@ -1670,12 +1712,12 @@ fn render_components_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
              <p class=\"sg-desc\">Status: {status}</p>\
              <button class=\"sg-btn\" style=\"margin-top:10px\" data-api-action=\"/api/internal/components\" data-api-method=\"GET\">Check Update</button>\
              </div>",
-            id = html_escape(&c.id),
-            name = html_escape(&c.name),
-            ver = html_escape(&c.version),
+            id = HtmlEscaped(&c.id),
+            name = HtmlEscaped(&c.name),
+            ver = HtmlEscaped(&c.version),
             sig = sig,
-            status = html_escape(&c.status),
-        ));
+            status = HtmlEscaped(&c.status),
+        );
     }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.components).unwrap_or_else(|_| "[]".into());
@@ -1683,20 +1725,22 @@ fn render_components_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
 }
 
 fn render_sandbox_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from("<div class=\"sg-grid\">");
+    let mut html = String::with_capacity(ctx.sandbox_layers.len() * 224 + 64);
+    html.push_str("<div class=\"sg-grid\">");
     for s in &ctx.sandbox_layers {
         let badge = if s.enabled {
             "<span class=\"sg-badge ok\">ENFORCED</span>"
         } else {
             "<span class=\"sg-badge danger\">DISABLED</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{layer} {detail}\">\
              {badge}<h3 style=\"margin-top:8px\">{layer}</h3><p class=\"sg-desc\">{detail}</p></div>",
             badge = badge,
-            layer = html_escape(&s.layer),
-            detail = html_escape(&s.detail),
-        ));
+            layer = HtmlEscaped(&s.layer),
+            detail = HtmlEscaped(&s.detail),
+        );
     }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.sandbox_layers).unwrap_or_else(|_| "[]".into());
@@ -1704,7 +1748,8 @@ fn render_sandbox_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
 }
 
 fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.media_streams.len() * 224 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>Tab</th><th>Codec</th><th>Resolution</th><th>HW Decode</th><th>DRM</th><th>State</th>\
          </tr></thead><tbody>",
@@ -1712,16 +1757,17 @@ fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (Stri
     for m in &ctx.media_streams {
         let hw = if m.hardware_decoded { "GPU" } else { "CPU" };
         let drm = m.drm_system.as_deref().unwrap_or("None");
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{tab} {codec} {drm}\">\
              <td>{tab}</td><td><code>{codec}</code></td><td>{res}</td><td>{hw}</td><td>{drm}</td><td>{state}</td></tr>",
-            tab = html_escape(&m.tab_title),
-            codec = html_escape(&m.codec),
-            res = html_escape(&m.resolution),
+            tab = HtmlEscaped(&m.tab_title),
+            codec = HtmlEscaped(&m.codec),
+            res = HtmlEscaped(&m.resolution),
             hw = hw,
-            drm = html_escape(drm),
-            state = html_escape(&m.state),
-        ));
+            drm = HtmlEscaped(drm),
+            state = HtmlEscaped(&m.state),
+        );
     }
     if ctx.media_streams.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No active audio/video playback pipelines.</td></tr>");
@@ -1732,7 +1778,8 @@ fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (Stri
 }
 
 fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.policies.len() * 224 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>Policy Key</th><th>Value</th><th>Source</th><th>Enforcement</th>\
          </tr></thead><tbody>",
@@ -1743,14 +1790,15 @@ fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
         } else {
             "<span class=\"sg-badge cyan\">RECOMMENDED</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{k} {v} {s}\">\
              <td><code>{k}</code></td><td><code>{v}</code></td><td>{s}</td><td>{enf}</td></tr>",
-            k = html_escape(&p.key),
-            v = html_escape(&p.value),
-            s = html_escape(&p.source),
+            k = HtmlEscaped(&p.key),
+            v = HtmlEscaped(&p.value),
+            s = HtmlEscaped(&p.source),
             enf = enf,
-        ));
+        );
     }
     html.push_str("</tbody></table>");
     let export = serde_json::to_string(&ctx.policies).unwrap_or_else(|_| "[]".into());
@@ -1760,24 +1808,27 @@ fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
 fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let start_lbl = if is_fr { "Démarrer Trace" } else { "Start Trace" };
     let stop_lbl = if is_fr { "Arrêter Trace" } else { "Stop Trace" };
-    let mut html = format!(
+    let mut html = String::with_capacity(ctx.trace_events.len() * 192 + 384);
+    let _ = write!(
+        html,
         "<div style=\"margin-bottom:14px;display:flex;gap:10px\">\
          <button class=\"sg-btn primary\" data-api-action=\"/api/tracing/toggle\" data-api-payload='{{\"active\":true}}'>{start}</button>\
          <button class=\"sg-btn\" data-api-action=\"/api/tracing/toggle\" data-api-payload='{{\"active\":false}}'>{stop}</button>\
          </div><table class=\"sg-table\"><thead><tr>\
          <th>Event</th><th>Category</th><th>Duration (ms)</th><th>Timestamp (us)</th>\
          </tr></thead><tbody>",
-        start = html_escape(start_lbl),
-        stop = html_escape(stop_lbl),
+        start = HtmlEscaped(start_lbl),
+        stop = HtmlEscaped(stop_lbl),
     );
     for t in &ctx.trace_events {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{n} {c}\"><td>{n}</td><td>{c}</td><td>{d:.3}</td><td><code>{ts}</code></td></tr>",
-            n = html_escape(&t.name),
-            c = html_escape(&t.category),
+            n = HtmlEscaped(&t.name),
+            c = HtmlEscaped(&t.category),
             d = t.duration_ms,
             ts = t.ts_us,
-        ));
+        );
     }
     if ctx.trace_events.is_empty() {
         html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">Click Start Trace to record local frame & IPC spans.</td></tr>");
@@ -1788,20 +1839,22 @@ fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
 }
 
 fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.histograms.len() * 192 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>Histogram</th><th>Samples</th><th>Mean (ms)</th><th>P95 (ms)</th><th>Max (ms)</th>\
          </tr></thead><tbody>",
     );
     for h in &ctx.histograms {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{n}\"><td><code>{n}</code></td><td>{s}</td><td>{m:.2}</td><td>{p95:.2}</td><td>{max:.2}</td></tr>",
-            n = html_escape(&h.name),
+            n = HtmlEscaped(&h.name),
             s = h.samples,
             m = h.mean_ms,
             p95 = h.p95_ms,
             max = h.max_ms,
-        ));
+        );
     }
     if ctx.histograms.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">No local histogram samples collected yet.</td></tr>");
@@ -1813,7 +1866,8 @@ fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
 
 fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let discard_lbl = if is_fr { "Mettre en veille" } else { "Discard Now" };
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.tab_discards.len() * 320 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>Tab</th><th>RAM (MB)</th><th>Idle (s)</th><th>State</th><th>Action</th>\
          </tr></thead><tbody>",
@@ -1825,19 +1879,20 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
         } else {
             "<span class=\"sg-badge cyan\">ACTIVE</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{t} {u}\">\
              <td><div>{t}</div><code class=\"sg-muted\">{u}</code></td>\
              <td>{mem:.1}</td><td>{idle}</td><td>{badge}</td>\
              <td><button class=\"sg-btn\" data-api-action=\"/api/tabs/discard\" data-api-payload=\"{payload}\">{lbl}</button></td></tr>",
-            t = html_escape(&d.title),
-            u = html_escape(&d.url),
+            t = HtmlEscaped(&d.title),
+            u = HtmlEscaped(&d.url),
             mem = d.memory_mb,
             idle = d.idle_seconds,
             badge = badge,
-            payload = html_escape(&payload),
-            lbl = html_escape(discard_lbl),
-        ));
+            payload = HtmlEscaped(&payload),
+            lbl = HtmlEscaped(discard_lbl),
+        );
     }
     if ctx.tab_discards.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">All open tabs are currently active.</td></tr>");
@@ -1848,13 +1903,15 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
 }
 
 fn render_system_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from("<div class=\"sg-card\"><dl class=\"sg-kv\">");
+    let mut html = String::with_capacity(ctx.system_kv.len() * 160 + 64);
+    html.push_str("<div class=\"sg-card\"><dl class=\"sg-kv\">");
     for (k, v) in &ctx.system_kv {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<dt data-filterable=\"{k} {v}\">{k}</dt><dd data-filterable=\"{k} {v}\"><code>{v}</code></dd>",
-            k = html_escape(k),
-            v = html_escape(v),
-        ));
+            k = HtmlEscaped(k),
+            v = HtmlEscaped(v),
+        );
     }
     html.push_str("</dl></div>");
     let export = serde_json::to_string(&ctx.system_kv).unwrap_or_else(|_| "[]".into());
@@ -1870,17 +1927,19 @@ fn render_credits_body(_is_fr: bool) -> (String, String, String) {
         ("dalek-cryptography (ed25519-dalek, x25519-dalek)", "BSD-3-Clause", "Signed updates and WireGuard key exchange"),
         ("zip-rs", "MIT", "Pure-Rust ZIP/CRX archive extraction"),
     ];
-    let mut html = String::from("<div class=\"sg-grid\">");
-    let mut json_items = Vec::new();
+    let mut html = String::with_capacity(components.len() * 256 + 64);
+    html.push_str("<div class=\"sg-grid\">");
+    let mut json_items = Vec::with_capacity(components.len());
     for (name, lic, desc) in components {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{name} {lic} {desc}\">\
              <span class=\"sg-badge\">{lic}</span><h3 style=\"margin-top:8px\">{name}</h3>\
              <p class=\"sg-desc\">{desc}</p></div>",
-            name = html_escape(name),
-            lic = html_escape(lic),
-            desc = html_escape(desc),
-        ));
+            name = HtmlEscaped(name),
+            lic = HtmlEscaped(lic),
+            desc = HtmlEscaped(desc),
+        );
         json_items.push(serde_json::json!({ "name": name, "license": lic, "description": desc }));
     }
     html.push_str("</div>");
@@ -1899,7 +1958,7 @@ fn render_omnibox_body(is_fr: bool) -> (String, String, String) {
          <input id=\"omni-probe\" class=\"sg-input\" style=\"flex:1\" placeholder=\"{lbl}\">\
          <button id=\"omni-run\" class=\"sg-btn primary\" type=\"button\">Analyze</button>\
          </div><pre id=\"omni-out\" class=\"sg-muted\">Ready.</pre></div>",
-        lbl = html_escape(lbl),
+        lbl = HtmlEscaped(lbl),
     );
     let script = r#"
 const probeIn = document.getElementById("omni-probe");
@@ -1917,21 +1976,23 @@ if (probeBtn && probeIn && probeOut) {
 }
 
 fn render_inspect_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from("<div class=\"sg-grid\">");
+    let mut html = String::with_capacity(ctx.inspect_targets.len() * 320 + 64);
+    html.push_str("<div class=\"sg-grid\">");
     for t in &ctx.inspect_targets {
         let payload = serde_json::json!({ "target_id": t.id }).to_string();
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{ty} {title} {url}\">\
              <span class=\"sg-badge cyan\">{ty}</span>\
              <h3 style=\"margin-top:8px\">{title}</h3>\
              <p class=\"sg-desc\"><code>{url}</code></p>\
              <button class=\"sg-btn primary\" style=\"margin-top:10px\" data-api-action=\"/api/devtools/inspect\" data-api-payload=\"{payload}\">Inspect</button>\
              </div>",
-            ty = html_escape(&t.target_type),
-            title = html_escape(&t.title),
-            url = html_escape(&t.url),
-            payload = html_escape(&payload),
-        ));
+            ty = HtmlEscaped(&t.target_type),
+            title = HtmlEscaped(&t.title),
+            url = HtmlEscaped(&t.url),
+            payload = HtmlEscaped(&payload),
+        );
     }
     if ctx.inspect_targets.is_empty() {
         html.push_str("<div class=\"sg-card sg-muted\">No active inspectable DevTools targets.</div>");
@@ -1968,7 +2029,8 @@ fn render_performance_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, 
 }
 
 fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.log_entries.len() * 256 + 320);
+    html.push_str(
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn\" data-api-action=\"/api/shields/logger_toggle\" data-api-payload='{\"enabled\":true,\"clear\":true}'>Clear Log</button>\
          </div><table class=\"sg-table\"><thead><tr>\
@@ -1976,17 +2038,18 @@ fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
          </tr></thead><tbody>",
     );
     for l in &ctx.log_entries {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{lvl} {src} {tgt} {rule} {act}\">\
              <td><code>{ts}</code></td><td><span class=\"sg-badge\">{lvl}</span></td>\
              <td>{src}</td><td><code>{tgt}</code></td><td><code>{rule}</code></td><td>{act}</td></tr>",
-            ts = html_escape(&l.timestamp),
-            lvl = html_escape(&l.level),
-            src = html_escape(&l.source),
-            tgt = html_escape(&l.target),
-            rule = html_escape(&l.rule),
-            act = html_escape(&l.action),
-        ));
+            ts = HtmlEscaped(&l.timestamp),
+            lvl = HtmlEscaped(&l.level),
+            src = HtmlEscaped(&l.source),
+            tgt = HtmlEscaped(&l.target),
+            rule = HtmlEscaped(&l.rule),
+            act = HtmlEscaped(&l.action),
+        );
     }
     if ctx.log_entries.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No shield or network log entries recorded yet.</td></tr>");
@@ -1998,24 +2061,26 @@ fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
 
 fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let reset_lbl = if is_fr { "Réinitialiser" } else { "Reset" };
-    let mut html = String::from(
+    let mut html = String::with_capacity(ctx.diff_entries.len() * 256 + 256);
+    html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
          <th>Setting Key</th><th>Default</th><th>Current Override</th><th>Action</th>\
          </tr></thead><tbody>",
     );
     for d in &ctx.diff_entries {
         let payload = serde_json::json!({ "key": d.key }).to_string();
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<tr data-filterable=\"{k} {def} {cur}\">\
              <td><code>{k}</code></td><td class=\"sg-muted\"><code>{def}</code></td>\
              <td><code style=\"color:var(--gold)\">{cur}</code></td>\
              <td><button class=\"sg-btn\" data-api-action=\"/api/settings/reset_key\" data-api-payload=\"{payload}\">{lbl}</button></td></tr>",
-            k = html_escape(&d.key),
-            def = html_escape(&d.default_value),
-            cur = html_escape(&d.current_value),
-            payload = html_escape(&payload),
-            lbl = html_escape(reset_lbl),
-        ));
+            k = HtmlEscaped(&d.key),
+            def = HtmlEscaped(&d.default_value),
+            cur = HtmlEscaped(&d.current_value),
+            payload = HtmlEscaped(&payload),
+            lbl = HtmlEscaped(reset_lbl),
+        );
     }
     if ctx.diff_entries.is_empty() {
         html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">All 2,165+ settings match hardened defaults.</td></tr>");
@@ -2028,32 +2093,32 @@ fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
 fn render_apps_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let launch_lbl = if is_fr { "Lancer" } else { "Launch" };
     let remove_lbl = if is_fr { "Désinstaller" } else { "Uninstall" };
-    let mut html = String::from("<div class=\"sg-grid\">");
+    let mut html = String::with_capacity(ctx.pwa_apps.len() * 384 + 64);
+    html.push_str("<div class=\"sg-grid\">");
     for a in &ctx.pwa_apps {
-        let launch_p = serde_json::json!({ "id": a.id }).to_string();
-        let del_p = serde_json::json!({ "id": a.id }).to_string();
+        let id_payload = serde_json::json!({ "id": a.id }).to_string();
         let kind_badge = if a.is_synthetic {
             "<span class=\"sg-badge cyan\">SITE APP</span>"
         } else {
             "<span class=\"sg-badge ok\">PWA MANIFEST</span>"
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{name} {url} {id}\">\
              {kind_badge}<h3 style=\"margin-top:8px\">{name}</h3>\
              <p class=\"sg-desc\"><code>{url}</code></p>\
              <div style=\"margin-top:12px;display:flex;gap:8px\">\
-             <button class=\"sg-btn primary\" data-api-action=\"/api/pwa/launch\" data-api-payload=\"{launch_p}\">{launch_lbl}</button>\
-             <button class=\"sg-btn danger\" data-api-action=\"/api/pwa/uninstall\" data-api-payload=\"{del_p}\">{remove_lbl}</button>\
+             <button class=\"sg-btn primary\" data-api-action=\"/api/pwa/launch\" data-api-payload=\"{id_p}\">{launch_lbl}</button>\
+             <button class=\"sg-btn danger\" data-api-action=\"/api/pwa/uninstall\" data-api-payload=\"{id_p}\">{remove_lbl}</button>\
              </div></div>",
             kind_badge = kind_badge,
-            name = html_escape(&a.name),
-            url = html_escape(&a.start_url),
-            id = html_escape(&a.id),
-            launch_p = html_escape(&launch_p),
-            del_p = html_escape(&del_p),
-            launch_lbl = html_escape(launch_lbl),
-            remove_lbl = html_escape(remove_lbl),
-        ));
+            name = HtmlEscaped(&a.name),
+            url = HtmlEscaped(&a.start_url),
+            id = HtmlEscaped(&a.id),
+            id_p = HtmlEscaped(&id_payload),
+            launch_lbl = HtmlEscaped(launch_lbl),
+            remove_lbl = HtmlEscaped(remove_lbl),
+        );
     }
     if ctx.pwa_apps.is_empty() {
         html.push_str("<div class=\"sg-card sg-muted\">No Web Apps installed yet.</div>");
@@ -2064,7 +2129,8 @@ fn render_apps_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
 }
 
 fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let mut html = String::from("<div class=\"sg-grid\">");
+    let mut html = String::with_capacity(ctx.userscripts.len() * 448 + 64);
+    html.push_str("<div class=\"sg-grid\">");
     for s in &ctx.userscripts {
         let toggle_p = serde_json::json!({ "id": s.id, "enabled": !s.enabled }).to_string();
         let del_p = serde_json::json!({ "id": s.id }).to_string();
@@ -2080,7 +2146,9 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
             "medium" => "warn",
             _ => "ok",
         };
-        html.push_str(&format!(
+        let matches_joined = s.matches.join(", ");
+        let _ = write!(
+            html,
             "<div class=\"sg-card\" data-filterable=\"{name} {matches} {risk}\">\
              <div style=\"display:flex;justify-content:space-between\">\
              <span class=\"sg-badge cyan\">v{ver}</span>\
@@ -2091,15 +2159,15 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
              <button class=\"sg-btn primary\" data-api-action=\"/api/userscripts/toggle\" data-api-payload=\"{toggle_p}\">{toggle_lbl}</button>\
              <button class=\"sg-btn danger\" data-api-action=\"/api/userscripts/delete\" data-api-payload=\"{del_p}\">Remove</button>\
              </div></div>",
-            name = html_escape(&s.name),
-            ver = html_escape(&s.version),
-            risk = html_escape(&s.risk_level),
+            name = HtmlEscaped(&s.name),
+            ver = HtmlEscaped(&s.version),
+            risk = HtmlEscaped(&s.risk_level),
             risk_cls = risk_cls,
-            matches = html_escape(&s.matches.join(", ")),
-            toggle_p = html_escape(&toggle_p),
-            del_p = html_escape(&del_p),
-            toggle_lbl = html_escape(toggle_lbl),
-        ));
+            matches = HtmlEscaped(&matches_joined),
+            toggle_p = HtmlEscaped(&toggle_p),
+            del_p = HtmlEscaped(&del_p),
+            toggle_lbl = HtmlEscaped(toggle_lbl),
+        );
     }
     if ctx.userscripts.is_empty() {
         html.push_str("<div class=\"sg-card sg-muted\">No userscripts installed.</div>");
@@ -2721,20 +2789,28 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     return n < 1e12 ? n * 1000 : n;
   }
 
-  function formatFullDayHeader(ts) {
+  let fullDayFmt = null;
+  try {
+    fullDayFmt = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+  } catch (_) {
+    fullDayFmt = null;
+  }
+  const dayHeaderCache = new Map();
+  let cachedTodayStart = -1;
+
+  function formatFullDayHeader(ts, todayStart, yestStart) {
     const d = new Date(toMillis(ts));
     const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const yestStart = todayStart - 86400000;
+    const cached = dayHeaderCache.get(dayStart);
+    if (cached) return cached;
     let fullDate = "";
     try {
-      fullDate = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {
-        weekday: "long",
-        day: "numeric",
-        month: "long",
-        year: "numeric",
-      }).format(d);
+      fullDate = fullDayFmt ? fullDayFmt.format(d) : d.toISOString().slice(0, 10);
     } catch (_) {
       fullDate = d.toISOString().slice(0, 10);
     }
@@ -2746,7 +2822,9 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     } else {
       label = fullDate ? (fullDate.charAt(0).toUpperCase() + fullDate.slice(1)) : "";
     }
-    return { key: String(dayStart), sortTs: dayStart, label };
+    const info = { key: String(dayStart), sortTs: dayStart, label };
+    dayHeaderCache.set(dayStart, info);
+    return info;
   }
 
   function formatHHMM(ts) {
@@ -2807,7 +2885,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     return wrap;
   }
 
-  function updateSelectionUi() {
+  function updateSelectionUi(skipRows) {
     const count = selectedKeys.size;
     if (floatBarEl) {
       floatBarEl.classList.toggle("is-visible", count >= 1);
@@ -2816,13 +2894,15 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       const word = count === 1 ? T.selectedSingular : T.selectedPlural;
       floatCountEl.textContent = count + " " + word;
     }
-    rootEl.querySelectorAll(".sg-hist-row").forEach((row) => {
-      const key = row.getAttribute("data-hist-key") || "";
-      const checked = selectedKeys.has(key);
-      row.classList.toggle("is-selected", checked);
-      const cb = row.querySelector(".sg-hist-cb");
-      if (cb && cb.checked !== checked) cb.checked = checked;
-    });
+    if (!skipRows) {
+      rootEl.querySelectorAll(".sg-hist-row").forEach((row) => {
+        const key = row.getAttribute("data-hist-key") || "";
+        const checked = selectedKeys.has(key);
+        row.classList.toggle("is-selected", checked);
+        const cb = row.querySelector(".sg-hist-cb");
+        if (cb && cb.checked !== checked) cb.checked = checked;
+      });
+    }
   }
 
   function updateTopControls() {
@@ -2846,7 +2926,6 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     }
     updateTopControls();
 
-    rootEl.textContent = "";
     if (items.length === 0) {
       const empty = document.createElement("div");
       empty.className = "sg-hist-empty";
@@ -2856,20 +2935,29 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       p.textContent = searchQuery.trim() ? T.noMatchSub : T.emptySub;
       empty.appendChild(h);
       empty.appendChild(p);
-      rootEl.appendChild(empty);
-      updateSelectionUi();
+      rootEl.replaceChildren(empty);
+      updateSelectionUi(true);
       return;
     }
 
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (todayStart !== cachedTodayStart) {
+      dayHeaderCache.clear();
+      cachedTodayStart = todayStart;
+    }
+    const yestStart = todayStart - 86400000;
+
     const groupsMap = new Map();
     items.forEach((it, idx) => {
-      const g = formatFullDayHeader(it.visit_time_unix);
+      const g = formatFullDayHeader(it.visit_time_unix, todayStart, yestStart);
       if (!groupsMap.has(g.key)) {
         groupsMap.set(g.key, { label: g.label, sortTs: g.sortTs, rows: [] });
       }
       groupsMap.get(g.key).rows.push({ it, idx });
     });
 
+    const frag = document.createDocumentFragment();
     const groups = Array.from(groupsMap.values()).sort((a, b) => b.sortTs - a.sortTs);
     groups.forEach((group) => {
       const card = document.createElement("section");
@@ -2894,15 +2982,16 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       group.rows.forEach(({ it, idx }) => {
         const key = itemKey(it);
         const dom = domainFromItem(it);
+        const isSelected = selectedKeys.has(key);
         const row = document.createElement("div");
-        row.className = "sg-hist-row" + (selectedKeys.has(key) ? " is-selected" : "");
+        row.className = "sg-hist-row" + (isSelected ? " is-selected" : "");
         row.setAttribute("data-hist-key", key);
         row.setAttribute("data-hist-idx", String(idx));
 
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.className = "sg-hist-cb";
-        cb.checked = selectedKeys.has(key);
+        cb.checked = isSelected;
         cb.setAttribute("data-hist-check", key);
         cb.setAttribute("data-hist-idx", String(idx));
         cb.setAttribute("aria-label", T.selectItem + " " + (it.title || it.url || ""));
@@ -2955,7 +3044,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       });
 
       card.appendChild(listEl);
-      rootEl.appendChild(card);
+      frag.appendChild(card);
     });
 
     if (hasMore) {
@@ -2967,10 +3056,11 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       moreBtn.setAttribute("data-hist-load-more", "1");
       moreBtn.textContent = T.loadMore;
       moreWrap.appendChild(moreBtn);
-      rootEl.appendChild(moreWrap);
+      frag.appendChild(moreWrap);
     }
 
-    updateSelectionUi();
+    rootEl.replaceChildren(frag);
+    updateSelectionUi(true);
   }
 
   async function loadHistory(append) {
@@ -3498,9 +3588,34 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
   let activeCount = 0;
   let queuedCount = 0;
   let searchQuery = "";
+  let searchDebounce = null;
   let pollTimer = null;
   let fetchInFlight = false;
+  let lastLayoutSig = "";
   const speedCache = new Map();
+  const cardRefs = new Map();
+  const svgIconCache = new Map();
+  const dayGroupCache = new Map();
+  let cachedTodayStart = -1;
+  let dateDayFmt = null;
+  let clockFmt = null;
+  try {{
+    dateDayFmt = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }});
+  }} catch (_) {{
+    dateDayFmt = null;
+  }}
+  try {{
+    clockFmt = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
+      hour: "2-digit",
+      minute: "2-digit",
+    }});
+  }} catch (_) {{
+    clockFmt = null;
+  }}
 
   function parseState(raw) {{
     if (typeof raw === "string") {{
@@ -3552,12 +3667,11 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
     return n < 1e12 ? n * 1000 : n;
   }}
 
-  function dateGroupInfo(ts) {{
+  function dateGroupInfo(ts, todayStart, yestStart) {{
     const d = new Date(toMillis(ts));
     const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const yestStart = todayStart - 86400000;
+    const cached = dayGroupCache.get(dayStart);
+    if (cached) return cached;
     let label;
     if (dayStart === todayStart) {{
       label = T.today;
@@ -3565,25 +3679,20 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       label = T.yesterday;
     }} else {{
       try {{
-        label = new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
-          day: "numeric",
-          month: "long",
-          year: "numeric",
-        }}).format(d);
+        label = dateDayFmt ? dateDayFmt.format(d) : d.toISOString().slice(0, 10);
       }} catch (_) {{
         label = d.toISOString().slice(0, 10);
       }}
     }}
-    return {{ key: String(dayStart), sortTs: dayStart, label }};
+    const info = {{ key: String(dayStart), sortTs: dayStart, label }};
+    dayGroupCache.set(dayStart, info);
+    return info;
   }}
 
   function formatClock(ts) {{
     const d = new Date(toMillis(ts));
     try {{
-      return new Intl.DateTimeFormat(IS_FR ? "fr-FR" : "en-US", {{
-        hour: "2-digit",
-        minute: "2-digit",
-      }}).format(d);
+      return clockFmt ? clockFmt.format(d) : "";
     }} catch (_) {{
       return "";
     }}
@@ -3637,7 +3746,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
     return svg;
   }}
 
-  function categoryIconSvg(cat) {{
+  function buildCategoryIconSvg(cat) {{
     if (cat === "images") {{
       return makeSvg([
         {{ tag: "rect", x: 3, y: 3, width: 18, height: 18, rx: 2, ry: 2 }},
@@ -3684,6 +3793,15 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       {{ tag: "line", x1: 8, y1: 13, x2: 16, y2: 13 }},
       {{ tag: "line", x1: 8, y1: 17, x2: 13, y2: 17 }},
     ], 20);
+  }}
+
+  function categoryIconSvg(cat) {{
+    let tpl = svgIconCache.get(cat);
+    if (!tpl) {{
+      tpl = buildCategoryIconSvg(cat);
+      svgIconCache.set(cat, tpl);
+    }}
+    return tpl.cloneNode(true);
   }}
 
   function makeActionBtn(label, action, id, cls, titleText) {{
@@ -3745,7 +3863,218 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
     }}
   }}
 
-  function render() {{
+  function cardStructureSig(rec, st, cat) {{
+    const fileExists = rec.file_exists !== false;
+    return [
+      st.kind,
+      st.reason || "",
+      fileExists ? "1" : "0",
+      rec.auto_open ? "1" : "0",
+      rec.destination_path ? "1" : "0",
+      rec.filename || "",
+      cat,
+    ].join("|");
+  }}
+
+  function computeActiveProgressText(rec, isInProgress, isPaused) {{
+    const recv = Number(rec.received_bytes || 0);
+    const total = rec.total_bytes != null ? Number(rec.total_bytes) : 0;
+    let pct = typeof rec.percent === "number" && rec.percent >= 0 ? Math.min(100, rec.percent) : -1;
+    if (pct < 0 && total > 0) {{
+      pct = Math.min(100, Math.round((recv / total) * 100));
+    }}
+    const fillClass = "sg-dl-progress-fill"
+      + (isPaused ? " is-paused" : "")
+      + (pct < 0 && isInProgress ? " is-indeterminate" : "");
+    const fillWidth = (pct >= 0 ? pct : (isPaused ? 12 : 36)) + "%";
+    const parts = [];
+    if (total > 0) {{
+      parts.push(formatBytes(recv) + " / " + formatBytes(total));
+    }} else {{
+      parts.push(formatBytes(recv));
+    }}
+    if (isInProgress) {{
+      const spd = resolveSpeed(rec);
+      if (spd > 0) {{
+        parts.push(formatBytes(spd) + "/s");
+        if (total > recv) {{
+          const eta = formatEta(total - recv, spd);
+          if (eta) parts.push(eta);
+        }}
+      }}
+    }}
+    if (pct >= 0) parts.push(pct + "%");
+    return {{ fillClass, fillWidth, statsText: parts.join(" · ") }};
+  }}
+
+  function computeInactiveStatsText(rec, st, isCompleted, isDeleted) {{
+    const sizeBytes = Number(rec.total_bytes || rec.received_bytes || 0);
+    const metaParts = [];
+    if (sizeBytes > 0) metaParts.push(formatBytes(sizeBytes));
+    else if (isCompleted) metaParts.push(T.unknownSize);
+    const clk = formatClock(rec.updated_at_unix || rec.created_at_unix);
+    if (clk) metaParts.push(clk);
+    if (isDeleted) metaParts.push(T.deleted);
+    if (st.reason) metaParts.push(st.reason);
+    return metaParts.join(" · ");
+  }}
+
+  function buildDownloadCard(rec, st) {{
+    const isCompleted = st.kind === "Completed";
+    const isInProgress = st.kind === "InProgress";
+    const isQueued = st.kind === "Queued";
+    const isPaused = st.kind === "Paused";
+    const isFailed = st.kind === "Failed";
+    const isCanceled = st.kind === "Canceled";
+    const isBlocked = st.kind === "BlockedDanger";
+    const isActive = isInProgress || isQueued || isPaused;
+    const fileExists = rec.file_exists !== false;
+    const isDeleted = isCompleted && !fileExists;
+    const cat = inferCategory(rec);
+    const sig = cardStructureSig(rec, st, cat);
+
+    const card = document.createElement("article");
+    card.className = "sg-dl-card" + (isDeleted ? " is-deleted" : "");
+    card.setAttribute("data-dl-card-id", String(rec.id));
+
+    const iconWrap = document.createElement("div");
+    iconWrap.className = "sg-dl-icon cat-" + cat;
+    iconWrap.appendChild(categoryIconSvg(cat));
+    card.appendChild(iconWrap);
+
+    const body = document.createElement("div");
+    body.className = "sg-dl-body";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "sg-dl-title-row";
+
+    const fname = rec.filename || ("download-" + rec.id);
+    if (isCompleted && fileExists) {{
+      const nameBtn = document.createElement("button");
+      nameBtn.type = "button";
+      nameBtn.className = "sg-dl-name-btn";
+      nameBtn.setAttribute("data-dl-action", "open");
+      nameBtn.setAttribute("data-dl-id", String(rec.id));
+      nameBtn.textContent = fname;
+      nameBtn.title = rec.destination_path || fname;
+      titleRow.appendChild(nameBtn);
+    }} else {{
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "sg-dl-name" + (isDeleted ? " sg-dl-deleted" : "");
+      nameSpan.textContent = fname;
+      if (isDeleted) {{
+        nameSpan.style.textDecoration = "line-through";
+        nameSpan.style.color = "#7e8392";
+      }}
+      titleRow.appendChild(nameSpan);
+    }}
+
+    if (isDeleted) {{
+      const delTag = document.createElement("span");
+      delTag.className = "sg-dl-deleted-tag";
+      delTag.textContent = T.deleted;
+      titleRow.appendChild(delTag);
+    }} else if (!isCompleted) {{
+      const badge = document.createElement("span");
+      if (isInProgress) {{
+        badge.className = "sg-badge cyan";
+        badge.textContent = T.stateInProgress;
+      }} else if (isQueued) {{
+        badge.className = "sg-badge";
+        badge.textContent = T.stateQueued;
+      }} else if (isPaused) {{
+        badge.className = "sg-badge warn";
+        badge.textContent = T.statePaused;
+      }} else if (isCanceled) {{
+        badge.className = "sg-badge";
+        badge.textContent = T.stateCanceled;
+      }} else if (isFailed) {{
+        badge.className = "sg-badge danger";
+        badge.textContent = T.stateFailed;
+      }} else if (isBlocked) {{
+        badge.className = "sg-badge danger";
+        badge.textContent = T.stateBlocked;
+      }}
+      if (badge.textContent) titleRow.appendChild(badge);
+    }}
+    body.appendChild(titleRow);
+
+    const urlEl = document.createElement("div");
+    urlEl.className = "sg-dl-url";
+    urlEl.textContent = extractDomain(rec.url || "");
+    urlEl.title = rec.url || "";
+    body.appendChild(urlEl);
+
+    let fillEl = null;
+    const statsEl = document.createElement("div");
+    statsEl.className = "sg-dl-stats";
+    if (isActive) {{
+      const prog = computeActiveProgressText(rec, isInProgress, isPaused);
+      const progWrap = document.createElement("div");
+      progWrap.className = "sg-dl-progress-wrap";
+
+      const track = document.createElement("div");
+      track.className = "sg-dl-progress-track";
+      fillEl = document.createElement("div");
+      fillEl.className = prog.fillClass;
+      fillEl.style.width = prog.fillWidth;
+      track.appendChild(fillEl);
+      progWrap.appendChild(track);
+
+      statsEl.textContent = prog.statsText;
+      progWrap.appendChild(statsEl);
+      body.appendChild(progWrap);
+    }} else {{
+      statsEl.textContent = computeInactiveStatsText(rec, st, isCompleted, isDeleted);
+      body.appendChild(statsEl);
+    }}
+
+    const actions = document.createElement("div");
+    actions.className = "sg-dl-actions";
+
+    if (isCompleted && fileExists) {{
+      actions.appendChild(makeActionBtn(T.open, "open", rec.id, "primary"));
+      actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
+      actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+      actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
+    }} else if (isDeleted) {{
+      actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, "primary"));
+      actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, "danger"));
+    }} else if (isActive) {{
+      const autoOpenOn = Boolean(rec.auto_open);
+      actions.appendChild(
+        makeActionBtn(
+          autoOpenOn ? T.autoOpenOn : T.autoOpen,
+          "toggle_auto_open",
+          rec.id,
+          autoOpenOn ? "is-active" : ""
+        )
+      );
+      if (isPaused) {{
+        actions.appendChild(makeActionBtn(T.resume, "resume", rec.id, "primary"));
+      }} else {{
+        actions.appendChild(makeActionBtn(T.pause, "pause", rec.id, ""));
+      }}
+      actions.appendChild(makeActionBtn(T.cancel, "cancel", rec.id, "danger"));
+      actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+      if (rec.destination_path) {{
+        actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
+      }}
+      actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, ""));
+    }} else {{
+      if (isFailed || isCanceled) {{
+        actions.appendChild(makeActionBtn(T.retry, "retry", rec.id, "primary"));
+      }}
+      actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
+      actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
+    }}
+
+    body.appendChild(actions);
+    card.appendChild(body);
+    return {{ card, sig, fillEl, statsEl, isActive }};
+  }}
+
+  function render(isPoll) {{
     const q = searchQuery.trim().toLowerCase();
     const totalCount = records.length;
     const itemWord = totalCount === 1 ? T.itemSingular : T.itemPlural;
@@ -3782,31 +4111,92 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
         return Number(b.id || 0) - Number(a.id || 0);
       }});
 
-    rootEl.textContent = "";
     if (filtered.length === 0) {{
-      const box = document.createElement("div");
-      box.className = "sg-dl-empty";
-      const h = document.createElement("strong");
-      h.textContent = q ? T.noMatchTitle : T.emptyTitle;
-      const p = document.createElement("span");
-      p.textContent = q ? T.noMatchSub : T.emptySub;
-      box.appendChild(h);
-      box.appendChild(p);
-      rootEl.appendChild(box);
+      const emptySig = "EMPTY:" + (q ? "1" : "0");
+      if (lastLayoutSig !== emptySig) {{
+        const box = document.createElement("div");
+        box.className = "sg-dl-empty";
+        const h = document.createElement("strong");
+        h.textContent = q ? T.noMatchTitle : T.emptyTitle;
+        const p = document.createElement("span");
+        p.textContent = q ? T.noMatchSub : T.emptySub;
+        box.appendChild(h);
+        box.appendChild(p);
+        rootEl.replaceChildren(box);
+        cardRefs.clear();
+        lastLayoutSig = emptySig;
+      }}
       return;
     }}
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (todayStart !== cachedTodayStart) {{
+      dayGroupCache.clear();
+      cachedTodayStart = todayStart;
+    }}
+    const yestStart = todayStart - 86400000;
 
     const groupsMap = new Map();
     filtered.forEach((rec) => {{
       const ts = rec.created_at_unix || rec.updated_at_unix || 0;
-      const g = dateGroupInfo(ts);
+      const g = dateGroupInfo(ts, todayStart, yestStart);
       if (!groupsMap.has(g.key)) {{
-        groupsMap.set(g.key, {{ label: g.label, sortTs: g.sortTs, items: [] }});
+        groupsMap.set(g.key, {{ key: g.key, label: g.label, sortTs: g.sortTs, items: [] }});
       }}
       groupsMap.get(g.key).items.push(rec);
     }});
 
     const groups = Array.from(groupsMap.values()).sort((a, b) => b.sortTs - a.sortTs);
+    const layoutSig = groups
+      .map((g) => g.key + ":" + g.items.map((r) => String(r.id)).join(","))
+      .join(";");
+
+    // Fast path: in-place incremental update by data-dl-card-id on polling
+    if (isPoll && layoutSig === lastLayoutSig && cardRefs.size === filtered.length) {{
+      let allConnected = true;
+      for (let i = 0; i < filtered.length; i += 1) {{
+        const rec = filtered[i];
+        const idStr = String(rec.id);
+        const ref = cardRefs.get(idStr);
+        if (!ref || !ref.card.isConnected || ref.card.getAttribute("data-dl-card-id") !== idStr) {{
+          allConnected = false;
+          break;
+        }}
+      }}
+      if (allConnected) {{
+        filtered.forEach((rec) => {{
+          const idStr = String(rec.id);
+          const ref = cardRefs.get(idStr);
+          const st = parseState(rec.state);
+          const cat = inferCategory(rec);
+          const sig = cardStructureSig(rec, st, cat);
+          if (ref.sig !== sig) {{
+            const nextRef = buildDownloadCard(rec, st);
+            ref.card.replaceWith(nextRef.card);
+            cardRefs.set(idStr, nextRef);
+          }} else if (ref.isActive) {{
+            const prog = computeActiveProgressText(rec, st.kind === "InProgress", st.kind === "Paused");
+            if (ref.fillEl) {{
+              if (ref.fillEl.className !== prog.fillClass) ref.fillEl.className = prog.fillClass;
+              if (ref.fillEl.style.width !== prog.fillWidth) ref.fillEl.style.width = prog.fillWidth;
+            }}
+            if (ref.statsEl && ref.statsEl.textContent !== prog.statsText) {{
+              ref.statsEl.textContent = prog.statsText;
+            }}
+          }} else if (ref.statsEl) {{
+            const isCompleted = st.kind === "Completed";
+            const isDeleted = isCompleted && rec.file_exists === false;
+            const txt = computeInactiveStatsText(rec, st, isCompleted, isDeleted);
+            if (ref.statsEl.textContent !== txt) ref.statsEl.textContent = txt;
+          }}
+        }});
+        return;
+      }}
+    }}
+
+    const frag = document.createDocumentFragment();
+    const nextRefs = new Map();
     groups.forEach((group) => {{
       const sec = document.createElement("section");
       sec.className = "sg-dl-group";
@@ -3826,195 +4216,19 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
 
       group.items.forEach((rec) => {{
         const st = parseState(rec.state);
-        const isCompleted = st.kind === "Completed";
-        const isInProgress = st.kind === "InProgress";
-        const isQueued = st.kind === "Queued";
-        const isPaused = st.kind === "Paused";
-        const isFailed = st.kind === "Failed";
-        const isCanceled = st.kind === "Canceled";
-        const isBlocked = st.kind === "BlockedDanger";
-        const isActive = isInProgress || isQueued || isPaused;
-        const fileExists = rec.file_exists !== false;
-        const isDeleted = isCompleted && !fileExists;
-
-        const card = document.createElement("article");
-        card.className = "sg-dl-card" + (isDeleted ? " is-deleted" : "");
-        card.setAttribute("data-dl-card-id", String(rec.id));
-
-        const cat = inferCategory(rec);
-        const iconWrap = document.createElement("div");
-        iconWrap.className = "sg-dl-icon cat-" + cat;
-        iconWrap.appendChild(categoryIconSvg(cat));
-        card.appendChild(iconWrap);
-
-        const body = document.createElement("div");
-        body.className = "sg-dl-body";
-
-        const titleRow = document.createElement("div");
-        titleRow.className = "sg-dl-title-row";
-
-        const fname = rec.filename || ("download-" + rec.id);
-        if (isCompleted && fileExists) {{
-          const nameBtn = document.createElement("button");
-          nameBtn.type = "button";
-          nameBtn.className = "sg-dl-name-btn";
-          nameBtn.setAttribute("data-dl-action", "open");
-          nameBtn.setAttribute("data-dl-id", String(rec.id));
-          nameBtn.textContent = fname;
-          nameBtn.title = rec.destination_path || fname;
-          titleRow.appendChild(nameBtn);
-        }} else {{
-          const nameSpan = document.createElement("span");
-          nameSpan.className = "sg-dl-name" + (isDeleted ? " sg-dl-deleted" : "");
-          nameSpan.textContent = fname;
-          if (isDeleted) {{
-            nameSpan.style.textDecoration = "line-through";
-            nameSpan.style.color = "#7e8392";
-          }}
-          titleRow.appendChild(nameSpan);
-        }}
-
-        if (isDeleted) {{
-          const delTag = document.createElement("span");
-          delTag.className = "sg-dl-deleted-tag";
-          delTag.textContent = T.deleted;
-          titleRow.appendChild(delTag);
-        }} else if (!isCompleted) {{
-          const badge = document.createElement("span");
-          if (isInProgress) {{
-            badge.className = "sg-badge cyan";
-            badge.textContent = T.stateInProgress;
-          }} else if (isQueued) {{
-            badge.className = "sg-badge";
-            badge.textContent = T.stateQueued;
-          }} else if (isPaused) {{
-            badge.className = "sg-badge warn";
-            badge.textContent = T.statePaused;
-          }} else if (isCanceled) {{
-            badge.className = "sg-badge";
-            badge.textContent = T.stateCanceled;
-          }} else if (isFailed) {{
-            badge.className = "sg-badge danger";
-            badge.textContent = T.stateFailed;
-          }} else if (isBlocked) {{
-            badge.className = "sg-badge danger";
-            badge.textContent = T.stateBlocked;
-          }}
-          if (badge.textContent) titleRow.appendChild(badge);
-        }}
-        body.appendChild(titleRow);
-
-        const urlEl = document.createElement("div");
-        urlEl.className = "sg-dl-url";
-        urlEl.textContent = extractDomain(rec.url || "");
-        urlEl.title = rec.url || "";
-        body.appendChild(urlEl);
-
-        if (isActive) {{
-          const recv = Number(rec.received_bytes || 0);
-          const total = rec.total_bytes != null ? Number(rec.total_bytes) : 0;
-          let pct = typeof rec.percent === "number" && rec.percent >= 0 ? Math.min(100, rec.percent) : -1;
-          if (pct < 0 && total > 0) {{
-            pct = Math.min(100, Math.round((recv / total) * 100));
-          }}
-          const progWrap = document.createElement("div");
-          progWrap.className = "sg-dl-progress-wrap";
-
-          const track = document.createElement("div");
-          track.className = "sg-dl-progress-track";
-          const fill = document.createElement("div");
-          fill.className = "sg-dl-progress-fill"
-            + (isPaused ? " is-paused" : "")
-            + (pct < 0 && isInProgress ? " is-indeterminate" : "");
-          fill.style.width = (pct >= 0 ? pct : (isPaused ? 12 : 36)) + "%";
-          track.appendChild(fill);
-          progWrap.appendChild(track);
-
-          const stats = document.createElement("div");
-          stats.className = "sg-dl-stats";
-          const parts = [];
-          if (total > 0) {{
-            parts.push(formatBytes(recv) + " / " + formatBytes(total));
-          }} else {{
-            parts.push(formatBytes(recv));
-          }}
-          if (isInProgress) {{
-            const spd = resolveSpeed(rec);
-            if (spd > 0) {{
-              parts.push(formatBytes(spd) + "/s");
-              if (total > recv) {{
-                const eta = formatEta(total - recv, spd);
-                if (eta) parts.push(eta);
-              }}
-            }}
-          }}
-          if (pct >= 0) parts.push(pct + "%");
-          stats.textContent = parts.join(" · ");
-          progWrap.appendChild(stats);
-          body.appendChild(progWrap);
-        }} else {{
-          const stats = document.createElement("div");
-          stats.className = "sg-dl-stats";
-          const sizeBytes = Number(rec.total_bytes || rec.received_bytes || 0);
-          const metaParts = [];
-          if (sizeBytes > 0) metaParts.push(formatBytes(sizeBytes));
-          else if (isCompleted) metaParts.push(T.unknownSize);
-          const clk = formatClock(rec.updated_at_unix || rec.created_at_unix);
-          if (clk) metaParts.push(clk);
-          if (isDeleted) metaParts.push(T.deleted);
-          if (st.reason) metaParts.push(st.reason);
-          stats.textContent = metaParts.join(" · ");
-          body.appendChild(stats);
-        }}
-
-        const actions = document.createElement("div");
-        actions.className = "sg-dl-actions";
-
-        if (isCompleted && fileExists) {{
-          actions.appendChild(makeActionBtn(T.open, "open", rec.id, "primary"));
-          actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
-          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
-          actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
-        }} else if (isDeleted) {{
-          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, "primary"));
-          actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, "danger"));
-        }} else if (isActive) {{
-          const autoOpenOn = Boolean(rec.auto_open);
-          actions.appendChild(
-            makeActionBtn(
-              autoOpenOn ? T.autoOpenOn : T.autoOpen,
-              "toggle_auto_open",
-              rec.id,
-              autoOpenOn ? "is-active" : ""
-            )
-          );
-          if (isPaused) {{
-            actions.appendChild(makeActionBtn(T.resume, "resume", rec.id, "primary"));
-          }} else {{
-            actions.appendChild(makeActionBtn(T.pause, "pause", rec.id, ""));
-          }}
-          actions.appendChild(makeActionBtn(T.cancel, "cancel", rec.id, "danger"));
-          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
-          if (rec.destination_path) {{
-            actions.appendChild(makeActionBtn(T.reveal, "reveal", rec.id, ""));
-          }}
-          actions.appendChild(makeActionBtn(T.remove, "remove", rec.id, ""));
-        }} else {{
-          if (isFailed || isCanceled) {{
-            actions.appendChild(makeActionBtn(T.retry, "retry", rec.id, "primary"));
-          }}
-          actions.appendChild(makeActionBtn(T.copyLink, "copy_link", rec.id, ""));
-          actions.appendChild(makeActionBtn(T.removeList, "remove", rec.id, "danger"));
-        }}
-
-        body.appendChild(actions);
-        card.appendChild(body);
-        listEl.appendChild(card);
+        const built = buildDownloadCard(rec, st);
+        nextRefs.set(String(rec.id), built);
+        listEl.appendChild(built.card);
       }});
 
       sec.appendChild(listEl);
-      rootEl.appendChild(sec);
+      frag.appendChild(sec);
     }});
+
+    rootEl.replaceChildren(frag);
+    cardRefs.clear();
+    nextRefs.forEach((v, k) => cardRefs.set(k, v));
+    lastLayoutSig = layoutSig;
   }}
 
   async function loadDownloads(silent) {{
@@ -4030,9 +4244,9 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
         if (SG_DATA && typeof SG_DATA === "object") {{
           SG_DATA.records = records;
         }}
-        render();
+        render(Boolean(silent));
       }} else if (!silent && records.length === 0) {{
-        render();
+        render(false);
       }}
     }} finally {{
       fetchInFlight = false;
@@ -4102,13 +4316,20 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
     }});
   }}
 
+  function scheduleSearchRender() {{
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => {{
+      render(false);
+    }}, 120);
+  }}
+
   if (searchEl) {{
     searchEl.addEventListener("input", () => {{
       searchQuery = searchEl.value || "";
       if (headerFilterEl && headerFilterEl.value !== searchQuery) {{
         headerFilterEl.value = searchQuery;
       }}
-      render();
+      scheduleSearchRender();
     }});
   }}
 
@@ -4118,7 +4339,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       if (searchEl && searchEl.value !== searchQuery) {{
         searchEl.value = searchQuery;
       }}
-      render();
+      scheduleSearchRender();
     }});
   }}
 
@@ -4184,14 +4405,14 @@ fn render_cert_error_body(ctx: &InternalPageContext, is_fr: bool) -> (String, St
            <button class=\"sg-btn primary\" type=\"button\" data-action=\"history-back\">{back_lbl}</button>\
            <button class=\"sg-btn danger\" type=\"button\" data-api-action=\"/api/security/cert_bypass\" data-api-payload=\"{proceed_payload}\">Proceed Temporarily (Unsafe)</button>\
          </div></div>",
-        code = html_escape(&info.error_code),
-        heading = html_escape(heading),
-        host = html_escape(&info.host),
-        issuer = html_escape(&info.issuer),
-        valid = html_escape(&info.valid_range),
-        spki = html_escape(&info.spki_sha256),
-        back_lbl = html_escape(back_lbl),
-        proceed_payload = html_escape(&proceed_payload),
+        code = HtmlEscaped(&info.error_code),
+        heading = HtmlEscaped(heading),
+        host = HtmlEscaped(&info.host),
+        issuer = HtmlEscaped(&info.issuer),
+        valid = HtmlEscaped(&info.valid_range),
+        spki = HtmlEscaped(&info.spki_sha256),
+        back_lbl = HtmlEscaped(back_lbl),
+        proceed_payload = HtmlEscaped(&proceed_payload),
     );
     let export = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
     (html, export, String::new())
@@ -4230,11 +4451,11 @@ fn render_https_warning_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
            <button class=\"sg-btn primary\" type=\"button\" data-action=\"history-back\">{back_lbl}</button>\
            <button class=\"sg-btn\" type=\"button\" data-api-action=\"/api/security/allow_http_once\" data-api-payload=\"{allow_payload}\">Continue to HTTP Site (Session Only)</button>\
          </div></div>",
-        heading = html_escape(heading),
-        url = html_escape(&info.target_url),
-        reason = html_escape(&info.reason),
-        back_lbl = html_escape(back_lbl),
-        allow_payload = html_escape(&allow_payload),
+        heading = HtmlEscaped(heading),
+        url = HtmlEscaped(&info.target_url),
+        reason = HtmlEscaped(&info.reason),
+        back_lbl = HtmlEscaped(back_lbl),
+        allow_payload = HtmlEscaped(&allow_payload),
     );
     let export = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
     (html, export, String::new())
@@ -4583,5 +4804,159 @@ mod tests {
             dl_html.contains("res.data.ok === false"),
             "browser://downloads must handle ok === false responses"
         );
+    }
+
+    #[test]
+    fn test_opt12_cow_escaping_and_internal_pages_dom_optimizations() {
+        // safe_json_for_script returns Cow::Borrowed on clean JSON (zero-copy)
+        let clean_json = r#"{"ok":true,"items":["a","b"],"count":42}"#;
+        let clean_res = safe_json_for_script(clean_json);
+        assert!(matches!(clean_res, Cow::Borrowed(_)));
+        assert_eq!(clean_res.as_ref(), clean_json);
+
+        // safe_json_for_script escapes all dangerous tokens in a single pass
+        let dirty_json = "{\"html\":\"</script>&>\",\"sep\":\"a\u{2028}b\u{2029}c\",\"m\":\"__CSP_NONCE__\"}";
+        let dirty_res = safe_json_for_script(dirty_json);
+        assert!(matches!(dirty_res, Cow::Owned(_)));
+        assert!(!dirty_res.contains('<'));
+        assert!(!dirty_res.contains('>'));
+        assert!(!dirty_res.contains('&'));
+        assert!(!dirty_res.contains('\u{2028}'));
+        assert!(!dirty_res.contains('\u{2029}'));
+        assert!(!dirty_res.contains("__CSP_NONCE__"));
+        assert!(dirty_res.contains("\\u003C/script\\u003E\\u0026\\u003E"));
+        assert!(dirty_res.contains("a\\u2028b\\u2029c"));
+        assert!(dirty_res.contains("\\u005F_CSP_NONCE__"));
+
+        // neutralize_csp_marker_html returns Cow::Borrowed when marker is absent
+        let clean_html = "<div>Hello</div>";
+        assert!(matches!(neutralize_csp_marker_html(clean_html), Cow::Borrowed(_)));
+        let dirty_html = "<div>__CSP_NONCE__</div>";
+        let neutralized = neutralize_csp_marker_html(dirty_html);
+        assert!(matches!(neutralized, Cow::Owned(_)));
+        assert_eq!(neutralized.as_ref(), "<div>&#95;_CSP_NONCE__</div>");
+
+        let mut ctx = InternalPageContext::default();
+        ctx.language = "en".into();
+        ctx.api_token = "tok_opt12".into();
+
+        // sgApi delegates to sgInternalApi (single postMessage relay definition)
+        let hist_html = render_internal_page_html("browser://history", &ctx).unwrap();
+        assert_eq!(
+            hist_html.matches("type: \"sg-internal-api\"").count(),
+            1,
+            "sgApi must delegate to sgInternalApi without duplicating the relay block"
+        );
+        assert!(hist_html.contains("const dayHeaderCache = new Map();"));
+        assert!(hist_html.contains("document.createDocumentFragment()"));
+        assert!(hist_html.contains("rootEl.replaceChildren(frag)"));
+        assert_eq!(
+            hist_html.matches("new Intl.DateTimeFormat(").count(),
+            1,
+            "browser://history must instantiate Intl.DateTimeFormat only once"
+        );
+
+        // browser://downloads uses cached Intl/SVG, DocumentFragment, incremental card update, and 120ms debounce
+        let dl_html = render_internal_page_html("browser://downloads", &ctx).unwrap();
+        assert!(dl_html.contains("const dayGroupCache = new Map();"));
+        assert!(dl_html.contains("const svgIconCache = new Map();"));
+        assert!(dl_html.contains("tpl.cloneNode(true)"));
+        assert!(dl_html.contains("document.createDocumentFragment()"));
+        assert!(dl_html.contains("rootEl.replaceChildren(frag)"));
+        assert!(dl_html.contains("data-dl-card-id"));
+        assert!(dl_html.contains("ref.card.replaceWith(nextRef.card)"));
+        assert!(dl_html.contains("scheduleSearchRender()"));
+        assert!(dl_html.contains("}, 120);"));
+        assert!(!dl_html.contains("innerHTML"));
+        assert_eq!(
+            dl_html.matches("new Intl.DateTimeFormat(").count(),
+            2,
+            "browser://downloads must instantiate Intl.DateTimeFormat only once per formatter (date + clock)"
+        );
+    }
+
+    #[test]
+    fn test_opt12_all_internal_pages_scripts_pass_node_check() {
+        use std::io::Write as IoWrite;
+        use std::process::{Command, Stdio};
+
+        let slugs = [
+            "urls",
+            "version",
+            "flags",
+            "gpu",
+            "process-manager",
+            "net-internals",
+            "crashes",
+            "components",
+            "sandbox",
+            "media-internals",
+            "policy",
+            "tracing",
+            "histograms",
+            "discards",
+            "system",
+            "credits",
+            "omnibox",
+            "inspect",
+            "performance",
+            "logger",
+            "diff",
+            "apps",
+            "userscripts",
+            "history",
+            "downloads",
+            "cert-error",
+            "https-warning",
+        ];
+
+        for lang in ["en", "fr"] {
+            let mut ctx = InternalPageContext::default();
+            ctx.language = lang.into();
+            ctx.api_token = "tok_check".into();
+            ctx.csp_nonce = Some("nonceCheck123".into());
+
+            for slug in slugs {
+                let html = render_internal_page_html(slug, &ctx)
+                    .unwrap_or_else(|| panic!("Expected HTML for {slug}"));
+                let marker = "<script nonce=\"nonceCheck123\">";
+                let start = html
+                    .find(marker)
+                    .unwrap_or_else(|| panic!("Missing script tag on {slug} ({lang})"))
+                    + marker.len();
+                let end = html[start..]
+                    .find("</script>")
+                    .unwrap_or_else(|| panic!("Missing closing </script> on {slug} ({lang})"))
+                    + start;
+                let script = &html[start..end];
+
+                // Ensure node --check validates the exact inline script without syntax errors
+                match Command::new("node")
+                    .arg("--check")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            stdin
+                                .write_all(script.as_bytes())
+                                .expect("write script to node stdin");
+                        }
+                        let output = child.wait_with_output().expect("wait for node --check");
+                        assert!(
+                            output.status.success(),
+                            "node --check failed for browser://{slug} ({lang}): {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return;
+                    }
+                    Err(e) => panic!("failed to launch node --check: {e}"),
+                }
+            }
+        }
     }
 }
