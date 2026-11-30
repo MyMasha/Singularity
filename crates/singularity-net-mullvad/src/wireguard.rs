@@ -4,11 +4,11 @@
 //! Post-Quantum preshared key (PSK) mixing, and ChaCha20-Poly1305 AEAD transport packet
 //! encapsulation with DAITA and receiver_index validation.
 
-use crate::daita::{pad_daita_frame_into, unpad_daita_frame};
+use crate::daita::{pad_daita_frame_into, unpad_daita_frame_in_place};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Key, Nonce,
+    aead::{AeadInPlace, KeyInit},
+    ChaCha20Poly1305, Key, Nonce, Tag,
 };
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -392,9 +392,18 @@ impl UserspaceWireGuardTunnel {
         nonce_bytes[4..12].copy_from_slice(&counter_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let mut plaintext = cipher
-            .decrypt(nonce, &wg_packet[16..])
-            .map_err(|_| "WireGuard Poly1305 MAC authentication failed".to_string())?;
+        let ct_len = wg_packet.len() - 32;
+        let tag = Tag::from_slice(&wg_packet[16 + ct_len..]);
+        let mut plaintext = Vec::with_capacity(ct_len);
+        plaintext.extend_from_slice(&wg_packet[16..16 + ct_len]);
+
+        if cipher
+            .decrypt_in_place_detached(nonce, b"", &mut plaintext, tag)
+            .is_err()
+        {
+            plaintext.zeroize();
+            return Err("WireGuard Poly1305 MAC authentication failed".to_string());
+        }
 
         // Record counter ONLY after Poly1305 MAC authentication succeeds
         {
@@ -407,9 +416,11 @@ impl UserspaceWireGuardTunnel {
         }
 
         if self.daita_enabled {
-            let unpadded = unpad_daita_frame(&plaintext).map_err(|e| e.to_string());
-            plaintext.zeroize();
-            unpadded
+            match unpad_daita_frame_in_place(&mut plaintext) {
+                Ok(true) => Ok(Some(plaintext)),
+                Ok(false) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
         } else {
             Ok(Some(plaintext))
         }
@@ -488,5 +499,73 @@ mod tests {
         assert!(dbg_kp.contains("[REDACTED]"));
         let dbg_tun = format!("{:?}", init_tun);
         assert!(dbg_tun.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_decapsulate_in_place_daita_empty_dummy_and_non_daita() {
+        let k_init = LocalWireGuardKeypair::generate();
+        let k_resp = LocalWireGuardKeypair::generate();
+        let (init_tun, resp_tun) =
+            UserspaceWireGuardTunnel::try_new_paired(&k_init, &k_resp, None, true, 1360)
+                .expect("valid paired DAITA tunnels");
+
+        // Empty payload round-trip with DAITA enabled
+        let empty_pkt = init_tun.encapsulate_packet(b"").expect("encapsulate empty");
+        assert_eq!(empty_pkt.len(), 16 + 1360 + 16);
+        let dec_empty = resp_tun
+            .decapsulate_packet(&empty_pkt)
+            .expect("decapsulate empty")
+            .expect("empty data frame");
+        assert!(dec_empty.is_empty());
+
+        // Tampered Poly1305 tag fails without advancing replay window
+        let mut tampered = init_tun.encapsulate_packet(b"secret").expect("encapsulate");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(resp_tun.decapsulate_packet(&tampered).is_err());
+        tampered[last] ^= 0x01;
+        let dec_ok = resp_tun
+            .decapsulate_packet(&tampered)
+            .expect("valid after untamper")
+            .expect("data payload");
+        assert_eq!(dec_ok, b"secret");
+
+        // Maybenot cover dummy frame (0xD0) decapsulates cleanly to Ok(None)
+        {
+            let counter = init_tun.tx_counter.fetch_add(1, Ordering::SeqCst);
+            let mut dummy_pkt = Vec::with_capacity(16 + 1360 + 16);
+            dummy_pkt.extend_from_slice(&[4u8, 0, 0, 0]);
+            dummy_pkt.extend_from_slice(&init_tun.remote_index.to_le_bytes());
+            dummy_pkt.extend_from_slice(&counter.to_le_bytes());
+            dummy_pkt.extend_from_slice(&crate::daita::synthesize_daita_cover_packet(1360));
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&init_tun.tx_key));
+            let mut nonce_bytes = [0u8; 12];
+            nonce_bytes[4..12].copy_from_slice(&counter.to_le_bytes());
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), b"", &mut dummy_pkt[16..])
+                .expect("encrypt dummy");
+            dummy_pkt.extend_from_slice(tag.as_ref());
+            assert_eq!(resp_tun.decapsulate_packet(&dummy_pkt), Ok(None));
+        }
+
+        // DAITA disabled (raw payload, including empty payload)
+        let (raw_init, raw_resp) =
+            UserspaceWireGuardTunnel::try_new_paired(&k_init, &k_resp, None, false, 1360)
+                .expect("valid paired raw tunnels");
+        let raw_empty = raw_init.encapsulate_packet(b"").expect("raw empty");
+        assert_eq!(raw_empty.len(), 32);
+        assert_eq!(
+            raw_resp
+                .decapsulate_packet(&raw_empty)
+                .expect("dec raw empty"),
+            Some(Vec::new())
+        );
+        let raw_msg = raw_init
+            .encapsulate_packet(b"raw wireguard payload")
+            .expect("raw msg");
+        assert_eq!(
+            raw_resp.decapsulate_packet(&raw_msg).expect("dec raw msg"),
+            Some(b"raw wireguard payload".to_vec())
+        );
     }
 }

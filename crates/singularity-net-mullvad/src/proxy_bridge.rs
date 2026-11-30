@@ -26,6 +26,7 @@ const WORKER_STACK_SIZE: usize = 256 * 1024;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_WORKERS: usize = 32;
 const RELAY_BUF_SIZE: usize = 16 * 1024;
+const MAX_CHUNKS_PER_POLL: usize = 8;
 
 fn default_true() -> bool {
     true
@@ -156,9 +157,13 @@ impl ProxyProfileConfig {
     /// Evaluates whether `host` matches any entry in `bypass_list`
     /// (supports exact domains, wildcards `*.local`, CIDR IPv4/IPv6 `192.168.0.0/16`, `localhost`, `<local>`).
     pub fn should_bypass(&self, host: &str) -> bool {
+        if self.bypass_list.is_empty() {
+            return false;
+        }
+        let parsed = ParsedHost::parse(host);
         self.bypass_list
             .iter()
-            .any(|rule| host_matches_pattern(host, rule))
+            .any(|rule| parsed_host_matches_pattern(&parsed, rule))
     }
 
     /// Strictly validates `host`, `port`, `bypass_list` entries, and PAC URL scheme so
@@ -577,8 +582,10 @@ pub fn resolve_route_for_request(
     default_relay_hostname: Option<&str>,
     tor_onion_config: Option<&TorOnionProxyConfig>,
 ) -> RouteDecision {
+    let parsed = ParsedHost::parse(host);
+
     // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default even when None)
-    if is_onion_host(host) {
+    if parsed.is_onion() {
         match tor_onion_config {
             Some(tor_cfg) if tor_cfg.enabled => {
                 return RouteDecision::TorOnionSocks5h {
@@ -598,7 +605,7 @@ pub fn resolve_route_for_request(
 
     // 2. Domain-level split-tunnel rules (first matching enabled rule wins)
     for rule in domain_rules {
-        if rule.matches_host(host) {
+        if rule.enabled && parsed_host_matches_pattern(&parsed, &rule.pattern) {
             return target_to_decision(&rule.target, RouteSource::DomainRule, || {
                 format!("Matched domain rule '{}'", rule.pattern)
             });
@@ -763,10 +770,505 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+/// Pre-parsed target host evaluated once before iterating over split-tunnel or bypass rules.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParsedHost<'a> {
+    pub(crate) clean_host: &'a str,
+    pub(crate) port: Option<u16>,
+    pub(crate) ip: Option<IpAddr>,
+}
+
+impl<'a> ParsedHost<'a> {
+    #[inline]
+    pub(crate) fn parse(host: &'a str) -> Self {
+        let (raw_host, port) = split_host_and_port(host);
+        let clean_host = raw_host.trim_end_matches('.');
+        let ip = if clean_host.is_empty() {
+            None
+        } else {
+            parse_host_ip(clean_host)
+        };
+        Self {
+            clean_host,
+            port,
+            ip,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_onion(&self) -> bool {
+        let bytes = self.clean_host.as_bytes();
+        bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".onion")
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledMatcher {
+    Any,
+    Local,
+    CidrV4 {
+        net: u32,
+        mask: u32,
+    },
+    CidrV6 {
+        net: u128,
+        mask: u128,
+    },
+    ExactIpOrDomain {
+        normalized_ip: IpAddr,
+        clean_rule_lower: String,
+        port: Option<u16>,
+    },
+    SubdomainOnly {
+        suffix_lower: String,
+        port: Option<u16>,
+    },
+    DomainOrSub {
+        domain_lower: String,
+        port: Option<u16>,
+    },
+    Glob {
+        pattern_lower: String,
+        port: Option<u16>,
+    },
+}
+
+impl CompiledMatcher {
+    #[inline]
+    fn matches(&self, parsed: &ParsedHost<'_>) -> bool {
+        match self {
+            Self::Any => !parsed.clean_host.is_empty(),
+            Self::Local => {
+                if let Some(ip) = parsed.ip {
+                    ip.is_loopback()
+                } else {
+                    !parsed.clean_host.contains('.')
+                }
+            }
+            Self::CidrV4 { net, mask } => match parsed.ip.map(normalize_ip) {
+                Some(IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *net,
+                _ => false,
+            },
+            Self::CidrV6 { net, mask } => match parsed.ip.map(normalize_ip) {
+                Some(IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *net,
+                _ => false,
+            },
+            Self::ExactIpOrDomain {
+                normalized_ip,
+                clean_rule_lower,
+                port,
+            } => {
+                if let Some(rp) = *port {
+                    if parsed.port != Some(rp) {
+                        return false;
+                    }
+                }
+                if let Some(h_ip) = parsed.ip {
+                    normalize_ip(h_ip) == *normalized_ip
+                } else {
+                    parsed.clean_host.eq_ignore_ascii_case(clean_rule_lower)
+                        || ends_with_subdomain_ascii_ci(parsed.clean_host, clean_rule_lower)
+                }
+            }
+            Self::SubdomainOnly { suffix_lower, port } => {
+                if let Some(rp) = *port {
+                    if parsed.port != Some(rp) {
+                        return false;
+                    }
+                }
+                ends_with_subdomain_ascii_ci(parsed.clean_host, suffix_lower)
+            }
+            Self::DomainOrSub { domain_lower, port } => {
+                if let Some(rp) = *port {
+                    if parsed.port != Some(rp) {
+                        return false;
+                    }
+                }
+                parsed.clean_host.eq_ignore_ascii_case(domain_lower)
+                    || ends_with_subdomain_ascii_ci(parsed.clean_host, domain_lower)
+            }
+            Self::Glob {
+                pattern_lower,
+                port,
+            } => {
+                if let Some(rp) = *port {
+                    if parsed.port != Some(rp) {
+                        return false;
+                    }
+                }
+                glob_match(pattern_lower, parsed.clean_host)
+            }
+        }
+    }
+}
+
+enum CompiledPattern {
+    Never,
+    DomainExactOrSub(String),
+    DomainSubOnly(String),
+    Linear(CompiledMatcher),
+}
+
+fn compile_pattern(pattern: &str) -> CompiledPattern {
+    let raw_rule = pattern.trim();
+    if raw_rule.is_empty() {
+        return CompiledPattern::Never;
+    }
+
+    if raw_rule == "*" {
+        return CompiledPattern::Linear(CompiledMatcher::Any);
+    }
+
+    if raw_rule.eq_ignore_ascii_case("<local>") {
+        return CompiledPattern::Linear(CompiledMatcher::Local);
+    }
+
+    if raw_rule.contains('/') {
+        let Some((net_str, prefix_str)) = raw_rule.split_once('/') else {
+            return CompiledPattern::Never;
+        };
+        let Ok(prefix_len) = prefix_str.trim().parse::<u32>() else {
+            return CompiledPattern::Never;
+        };
+        let Some(net_ip) = parse_host_ip(net_str.trim()) else {
+            return CompiledPattern::Never;
+        };
+        return match normalize_ip(net_ip) {
+            IpAddr::V4(net_v4) if prefix_len <= 32 => {
+                let mask = if prefix_len == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                CompiledPattern::Linear(CompiledMatcher::CidrV4 {
+                    net: u32::from(net_v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(net_v6) if prefix_len <= 128 => {
+                let mask = if prefix_len == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix_len)
+                };
+                CompiledPattern::Linear(CompiledMatcher::CidrV6 {
+                    net: u128::from(net_v6) & mask,
+                    mask,
+                })
+            }
+            _ => CompiledPattern::Never,
+        };
+    }
+
+    let (raw_rule_host, rule_port) = split_host_and_port(raw_rule);
+    let clean_rule = raw_rule_host.trim_end_matches('.');
+    if clean_rule.is_empty() {
+        return CompiledPattern::Never;
+    }
+
+    if clean_rule.eq_ignore_ascii_case("localhost") {
+        return match rule_port {
+            None => CompiledPattern::DomainExactOrSub("localhost".to_string()),
+            Some(_) => CompiledPattern::Linear(CompiledMatcher::DomainOrSub {
+                domain_lower: "localhost".to_string(),
+                port: rule_port,
+            }),
+        };
+    }
+
+    if let Some(r_ip) = parse_host_ip(clean_rule) {
+        return CompiledPattern::Linear(CompiledMatcher::ExactIpOrDomain {
+            normalized_ip: normalize_ip(r_ip),
+            clean_rule_lower: clean_rule.to_ascii_lowercase(),
+            port: rule_port,
+        });
+    }
+
+    if let Some(suffix) = clean_rule.strip_prefix("*.") {
+        if !suffix.contains('*') {
+            let suffix_lower = suffix.to_ascii_lowercase();
+            return match rule_port {
+                None => CompiledPattern::DomainSubOnly(suffix_lower),
+                Some(_) => CompiledPattern::Linear(CompiledMatcher::SubdomainOnly {
+                    suffix_lower,
+                    port: rule_port,
+                }),
+            };
+        }
+    }
+
+    if let Some(suffix) = clean_rule.strip_prefix('.') {
+        if !suffix.contains('*') {
+            let domain_lower = suffix.to_ascii_lowercase();
+            return match rule_port {
+                None => CompiledPattern::DomainExactOrSub(domain_lower),
+                Some(_) => CompiledPattern::Linear(CompiledMatcher::DomainOrSub {
+                    domain_lower,
+                    port: rule_port,
+                }),
+            };
+        }
+    }
+
+    if clean_rule.contains('*') {
+        return CompiledPattern::Linear(CompiledMatcher::Glob {
+            pattern_lower: clean_rule.to_ascii_lowercase(),
+            port: rule_port,
+        });
+    }
+
+    let domain_lower = clean_rule.to_ascii_lowercase();
+    match rule_port {
+        None => CompiledPattern::DomainExactOrSub(domain_lower),
+        Some(_) => CompiledPattern::Linear(CompiledMatcher::DomainOrSub {
+            domain_lower,
+            port: rule_port,
+        }),
+    }
+}
+
+/// Pre-compiled domain/IP/CIDR/glob rule matcher preserving strict first-match priority.
+///
+/// Pure domain/suffix rules (`example.com`, `.example.com`, `*.example.com`) are indexed in
+/// `domain_index` (`lower_domain -> (min_exact_idx, min_subdomain_idx)`) for `O(labels)` lookup
+/// using a 256-byte stack ASCII-lowercasing buffer; CIDR/IP/glob/port rules are pre-parsed into
+/// `linear_rules` in ascending index order and evaluated only while `rule_idx < best_domain_idx`.
+#[derive(Debug, Default)]
+struct CompiledDomainRules {
+    domain_index: HashMap<String, (usize, usize)>,
+    linear_rules: Vec<(usize, CompiledMatcher)>,
+}
+
+impl CompiledDomainRules {
+    fn insert_pattern(&mut self, rule_idx: usize, pattern: &str) {
+        match compile_pattern(pattern) {
+            CompiledPattern::Never => {}
+            CompiledPattern::DomainExactOrSub(dom) => {
+                let entry = self
+                    .domain_index
+                    .entry(dom)
+                    .or_insert((usize::MAX, usize::MAX));
+                entry.0 = entry.0.min(rule_idx);
+                entry.1 = entry.1.min(rule_idx);
+            }
+            CompiledPattern::DomainSubOnly(dom) => {
+                let entry = self
+                    .domain_index
+                    .entry(dom)
+                    .or_insert((usize::MAX, usize::MAX));
+                entry.1 = entry.1.min(rule_idx);
+            }
+            CompiledPattern::Linear(matcher) => {
+                self.linear_rules.push((rule_idx, matcher));
+            }
+        }
+    }
+
+    fn from_split_tunnel_rules(rules: &[SplitTunnelRule]) -> Self {
+        let mut compiled = Self::default();
+        for (idx, rule) in rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            compiled.insert_pattern(idx, &rule.pattern);
+        }
+        compiled
+    }
+
+    fn from_patterns(patterns: &[String]) -> Self {
+        let mut compiled = Self::default();
+        for (idx, pat) in patterns.iter().enumerate() {
+            compiled.insert_pattern(idx, pat);
+        }
+        compiled
+    }
+
+    #[inline]
+    fn lookup_domain_index(&self, lower: &str) -> usize {
+        let mut best = usize::MAX;
+        if let Some(&(exact_idx, _)) = self.domain_index.get(lower) {
+            best = best.min(exact_idx);
+        }
+        let bytes = lower.as_bytes();
+        for dot_pos in 1..bytes.len() {
+            if bytes[dot_pos] == b'.' {
+                let suffix = &lower[dot_pos + 1..];
+                if let Some(&(_, sub_idx)) = self.domain_index.get(suffix) {
+                    best = best.min(sub_idx);
+                }
+            }
+        }
+        best
+    }
+
+    fn first_matching_index(&self, parsed: &ParsedHost<'_>) -> Option<usize> {
+        if parsed.clean_host.is_empty() {
+            return None;
+        }
+        let mut best_idx = usize::MAX;
+
+        if !self.domain_index.is_empty() {
+            let host_bytes = parsed.clean_host.as_bytes();
+            if host_bytes.len() <= 256 {
+                let mut lower_buf = [0u8; 256];
+                for (dst, &src) in lower_buf[..host_bytes.len()].iter_mut().zip(host_bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(lower) = std::str::from_utf8(&lower_buf[..host_bytes.len()]) {
+                    best_idx = self.lookup_domain_index(lower);
+                }
+            } else {
+                let lower = parsed.clean_host.to_ascii_lowercase();
+                best_idx = self.lookup_domain_index(&lower);
+            }
+        }
+
+        for &(rule_idx, ref matcher) in &self.linear_rules {
+            if rule_idx >= best_idx {
+                break;
+            }
+            if matcher.matches(parsed) {
+                best_idx = rule_idx;
+                break;
+            }
+        }
+
+        if best_idx == usize::MAX {
+            None
+        } else {
+            Some(best_idx)
+        }
+    }
+}
+
+/// Internal compiled split-tunnel router maintained by [`LoopbackProxyBridge`].
+struct CompiledSplitTunnelPolicy {
+    policy: SplitTunnelPolicy,
+    compiled_domains: CompiledDomainRules,
+}
+
+impl CompiledSplitTunnelPolicy {
+    fn compile(policy: SplitTunnelPolicy) -> Self {
+        let compiled_domains = CompiledDomainRules::from_split_tunnel_rules(&policy.domain_rules);
+        Self {
+            policy,
+            compiled_domains,
+        }
+    }
+
+    fn set_tor_onion_config(&mut self, config: TorOnionProxyConfig) {
+        self.policy.tor_onion_config = Some(config);
+    }
+
+    fn tor_onion_enabled(&self) -> bool {
+        self.policy
+            .tor_onion_config
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false)
+    }
+
+    fn resolve_route_for_request(
+        &self,
+        tab_id: Option<u64>,
+        container_id: Option<&str>,
+        host: &str,
+    ) -> RouteDecision {
+        let parsed = ParsedHost::parse(host);
+
+        // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default even when None)
+        if parsed.is_onion() {
+            match self.policy.tor_onion_config.as_ref() {
+                Some(tor_cfg) if tor_cfg.enabled => {
+                    return RouteDecision::TorOnionSocks5h {
+                        socks5h_host: tor_cfg.socks5h_host.clone(),
+                        socks5h_port: tor_cfg.socks5h_port,
+                        stream_isolation_key: tor_cfg.stream_isolation_key(tab_id, container_id),
+                    };
+                }
+                Some(tor_cfg) if !tor_cfg.block_onion_when_disabled => {}
+                _ => {
+                    return RouteDecision::Blocked {
+                        reason: "Tor .onion routing is disabled or unconfigured (fail-closed to prevent clearnet DNS leak)".into(),
+                    };
+                }
+            }
+        }
+
+        // 2. Domain-level split-tunnel rules (O(labels) domain map + pre-parsed linear short-circuit)
+        if let Some(rule_idx) = self.compiled_domains.first_matching_index(&parsed) {
+            let rule = &self.policy.domain_rules[rule_idx];
+            return target_to_decision(&rule.target, RouteSource::DomainRule, || {
+                format!("Matched domain rule '{}'", rule.pattern)
+            });
+        }
+
+        // 3. Per-tab relay override
+        if let Some(tid) = tab_id {
+            if let Some(relay_hostname) = self.policy.per_tab_relay_overrides.get(&tid) {
+                return RouteDecision::MullvadRelay {
+                    relay_hostname: relay_hostname.clone(),
+                    source: RouteSource::TabOverride,
+                };
+            }
+        }
+
+        // 4. Per-container split-tunnel target
+        if let Some(cid) = container_id {
+            if let Some(target) = self.policy.container_rules.get(cid) {
+                return target_to_decision(target, RouteSource::ContainerRule, || {
+                    format!("Matched container '{}' rule", cid)
+                });
+            }
+        }
+
+        // 5. Default active Mullvad relay or direct fallback
+        if let Some(default_relay) = self.policy.default_relay_hostname.as_deref() {
+            RouteDecision::MullvadRelay {
+                relay_hostname: default_relay.to_string(),
+                source: RouteSource::DefaultTunnel,
+            }
+        } else {
+            RouteDecision::BypassDirect {
+                reason: "No default Mullvad relay configured".into(),
+            }
+        }
+    }
+}
+
+/// Pre-compiled proxy profile stored behind `Arc` so `dial_upstream` never deep-clones
+/// `bypass_list` or cached PAC scripts per connection.
+struct CompiledProxyProfile {
+    config: ProxyProfileConfig,
+    compiled_bypass: CompiledDomainRules,
+}
+
+impl CompiledProxyProfile {
+    fn compile(config: ProxyProfileConfig) -> Self {
+        let compiled_bypass = CompiledDomainRules::from_patterns(&config.bypass_list);
+        Self {
+            config,
+            compiled_bypass,
+        }
+    }
+
+    #[inline]
+    fn should_bypass(&self, host: &str) -> bool {
+        if self.config.bypass_list.is_empty() {
+            return false;
+        }
+        let parsed = ParsedHost::parse(host);
+        self.compiled_bypass.first_matching_index(&parsed).is_some()
+    }
+}
+
 struct BridgeSharedState {
     kill_switch: Arc<AtomicSocketKillSwitch>,
-    policy: RwLock<SplitTunnelPolicy>,
-    proxy_profiles: RwLock<HashMap<String, ProxyProfileConfig>>,
+    policy: RwLock<CompiledSplitTunnelPolicy>,
+    proxy_profiles: RwLock<HashMap<String, Arc<CompiledProxyProfile>>>,
     upstream_vpn_socks5: RwLock<Option<SocketAddr>>,
     worker_pool: Mutex<WorkerPool>,
     worker_cv: Condvar,
@@ -775,12 +1277,12 @@ struct BridgeSharedState {
     require_auth: bool,
     running: AtomicBool,
     bound_port: AtomicU16,
-    bytes_sent: AtomicU64,
-    bytes_received: AtomicU64,
     active_connections: AtomicUsize,
     total_connections: AtomicU64,
     blocked_requests: AtomicU64,
     auth_failures: AtomicU64,
+    bytes_sent: CachePadded<AtomicU64>,
+    bytes_received: CachePadded<AtomicU64>,
 }
 
 /// Pure-Rust local TCP loopback proxy bridge (`127.0.0.1:0`) supporting both:
@@ -828,10 +1330,15 @@ impl LoopbackProxyBridge {
         session_username: impl Into<String>,
         require_auth: bool,
     ) -> Self {
+        let compiled_policy = CompiledSplitTunnelPolicy::compile(policy);
+        let compiled_profiles: HashMap<String, Arc<CompiledProxyProfile>> = proxy_profiles
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(CompiledProxyProfile::compile(v))))
+            .collect();
         let state = Arc::new(BridgeSharedState {
             kill_switch,
-            policy: RwLock::new(policy),
-            proxy_profiles: RwLock::new(proxy_profiles),
+            policy: RwLock::new(compiled_policy),
+            proxy_profiles: RwLock::new(compiled_profiles),
             upstream_vpn_socks5: RwLock::new(None),
             worker_pool: Mutex::new(WorkerPool {
                 queue: VecDeque::new(),
@@ -843,12 +1350,12 @@ impl LoopbackProxyBridge {
             require_auth,
             running: AtomicBool::new(false),
             bound_port: AtomicU16::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(0),
             active_connections: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
             blocked_requests: AtomicU64::new(0),
             auth_failures: AtomicU64::new(0),
+            bytes_sent: CachePadded(AtomicU64::new(0)),
+            bytes_received: CachePadded(AtomicU64::new(0)),
         });
         Self {
             state,
@@ -954,11 +1461,11 @@ impl LoopbackProxyBridge {
     }
 
     pub fn bytes_sent(&self) -> u64 {
-        self.state.bytes_sent.load(Ordering::Relaxed)
+        self.state.bytes_sent.0.load(Ordering::Relaxed)
     }
 
     pub fn bytes_received(&self) -> u64 {
-        self.state.bytes_received.load(Ordering::Relaxed)
+        self.state.bytes_received.0.load(Ordering::Relaxed)
     }
 
     pub fn active_connections(&self) -> usize {
@@ -979,24 +1486,29 @@ impl LoopbackProxyBridge {
 
     /// Hot-updates the split-tunneling policy without restarting the loopback listener.
     pub fn set_split_tunnel_policy(&self, policy: SplitTunnelPolicy) {
+        let compiled = CompiledSplitTunnelPolicy::compile(policy);
         let mut guard = self.state.policy.write().unwrap_or_else(|e| e.into_inner());
-        *guard = policy;
+        *guard = compiled;
     }
 
     /// Hot-updates the Tor `.onion` SOCKS5h isolation config.
     pub fn set_tor_onion_config(&self, config: TorOnionProxyConfig) {
         let mut guard = self.state.policy.write().unwrap_or_else(|e| e.into_inner());
-        guard.tor_onion_config = Some(config);
+        guard.set_tor_onion_config(config);
     }
 
     /// Hot-updates the named proxy profile table.
     pub fn set_proxy_profiles(&self, profiles: HashMap<String, ProxyProfileConfig>) {
+        let compiled: HashMap<String, Arc<CompiledProxyProfile>> = profiles
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(CompiledProxyProfile::compile(v))))
+            .collect();
         let mut guard = self
             .state
             .proxy_profiles
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = profiles;
+        *guard = compiled;
     }
 
     /// Configures an optional upstream Mullvad WireGuard SOCKS5 exit proxy (e.g. `10.64.0.1:1080`).
@@ -1032,10 +1544,7 @@ impl LoopbackProxyBridge {
             .policy
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .tor_onion_config
-            .as_ref()
-            .map(|c| c.enabled)
-            .unwrap_or(false);
+            .tor_onion_enabled();
         LoopbackBridgeStatus {
             running: self.is_running(),
             port: self.running_port(),
@@ -1819,7 +2328,7 @@ fn dial_upstream(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(profile_name)
-                .cloned()
+                .map(Arc::clone)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1831,7 +2340,7 @@ fn dial_upstream(
                 return dial_direct_checked(&state.kill_switch, dest_host, dest_port);
             }
 
-            match profile.mode {
+            match &profile.config.mode {
                 ProxyMode::Direct => {
                     dial_direct_checked(&state.kill_switch, dest_host, dest_port)
                 }
@@ -1849,7 +2358,7 @@ fn dial_upstream(
                     username,
                     ..
                 } => {
-                    if !is_valid_proxy_host(&host) || port == 0 {
+                    if !is_valid_proxy_host(host) || *port == 0 {
                         state.blocked_requests.fetch_add(1, Ordering::Relaxed);
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -1859,19 +2368,19 @@ fn dial_upstream(
                     match scheme {
                         ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
                             let auth = username.as_deref().map(|u| (u, ""));
-                            dial_via_upstream_socks5h(&host, port, auth, dest_host, dest_port)
+                            dial_via_upstream_socks5h(host, *port, auth, dest_host, dest_port)
                         }
                         ProxyScheme::Socks4 => {
                             dial_via_upstream_socks4a(
-                                &host,
-                                port,
+                                host,
+                                *port,
                                 username.as_deref().unwrap_or(""),
                                 dest_host,
                                 dest_port,
                             )
                         }
                         ProxyScheme::Http => {
-                            dial_via_upstream_http_connect(&host, port, dest_host, dest_port)
+                            dial_via_upstream_http_connect(host, *port, dest_host, dest_port)
                         }
                         ProxyScheme::Https => Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -2420,6 +2929,18 @@ fn relay_bidirectional(
     let mut c2u_blocked_since: Option<Instant> = None;
     let mut u2c_blocked_since: Option<Instant> = None;
     let poll_timeout_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
+    let mut batch_sent = 0u64;
+    let mut batch_recv = 0u64;
+    let flush_counters = |sent: &mut u64, recv: &mut u64| {
+        if *sent > 0 {
+            state.bytes_sent.0.fetch_add(*sent, Ordering::Relaxed);
+            *sent = 0;
+        }
+        if *recv > 0 {
+            state.bytes_received.0.fetch_add(*recv, Ordering::Relaxed);
+            *recv = 0;
+        }
+    };
 
     loop {
         if !is_relay_permitted(state) {
@@ -2514,7 +3035,7 @@ fn relay_bidirectional(
                     }
                     Ok(w) => {
                         c2u_pos += w;
-                        state.bytes_sent.fetch_add(w as u64, Ordering::Relaxed);
+                        batch_sent += w as u64;
                         c2u_blocked_since = None;
                         if c2u_pos == c2u_len {
                             c2u_pos = 0;
@@ -2555,7 +3076,7 @@ fn relay_bidirectional(
                     }
                     Ok(w) => {
                         u2c_pos += w;
-                        state.bytes_received.fetch_add(w as u64, Ordering::Relaxed);
+                        batch_recv += w as u64;
                         u2c_blocked_since = None;
                         if u2c_pos == u2c_len {
                             u2c_pos = 0;
@@ -2580,110 +3101,136 @@ fn relay_bidirectional(
             }
         }
 
-        // 3. Read from client and opportunistically forward immediately to upstream
+        // 3. Read from client and opportunistically forward immediately to upstream (bounded batch)
         if !client_eof
             && c2u_pos == c2u_len
             && (client_revents & (sys_poll::POLL_READ | sys_poll::POLL_ERR_HUP)) != 0
         {
-            match client.read(c2u) {
-                Ok(0) => {
-                    client_eof = true;
+            for _ in 0..MAX_CHUNKS_PER_POLL {
+                if !is_relay_permitted(state) {
+                    killed = true;
+                    break;
                 }
-                Ok(n) => {
-                    if !is_relay_permitted(state) {
-                        killed = true;
+                match client.read(c2u) {
+                    Ok(0) => {
+                        client_eof = true;
                         break;
                     }
-                    let mut written = 0usize;
-                    while written < n {
-                        match upstream.write(&c2u[written..n]) {
-                            Ok(0) => {
-                                client_eof = true;
-                                upstream_shut_wr = true;
-                                break;
-                            }
-                            Ok(w) => {
-                                written += w;
-                                state.bytes_sent.fetch_add(w as u64, Ordering::Relaxed);
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                c2u_pos = written;
-                                c2u_len = n;
-                                c2u_blocked_since = Some(Instant::now());
-                                break;
-                            }
-                            Err(_) => {
-                                client_eof = true;
-                                upstream_shut_wr = true;
-                                break;
+                    Ok(n) => {
+                        if !is_relay_permitted(state) {
+                            killed = true;
+                            break;
+                        }
+                        let mut written = 0usize;
+                        while written < n {
+                            match upstream.write(&c2u[written..n]) {
+                                Ok(0) => {
+                                    client_eof = true;
+                                    upstream_shut_wr = true;
+                                    break;
+                                }
+                                Ok(w) => {
+                                    written += w;
+                                    batch_sent += w as u64;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    c2u_pos = written;
+                                    c2u_len = n;
+                                    c2u_blocked_since = Some(Instant::now());
+                                    break;
+                                }
+                                Err(_) => {
+                                    client_eof = true;
+                                    upstream_shut_wr = true;
+                                    break;
+                                }
                             }
                         }
+                        if client_eof || c2u_pos < c2u_len {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        client_eof = true;
+                        break;
                     }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => {
-                    client_eof = true;
-                }
+            }
+            if killed {
+                break;
             }
         }
 
-        // 4. Read from upstream and opportunistically forward immediately to client
+        // 4. Read from upstream and opportunistically forward immediately to client (bounded batch)
         if !upstream_eof
             && u2c_pos == u2c_len
             && (upstream_revents & (sys_poll::POLL_READ | sys_poll::POLL_ERR_HUP)) != 0
         {
-            match upstream.read(u2c) {
-                Ok(0) => {
-                    upstream_eof = true;
+            for _ in 0..MAX_CHUNKS_PER_POLL {
+                if !is_relay_permitted(state) {
+                    killed = true;
+                    break;
                 }
-                Ok(n) => {
-                    if !is_relay_permitted(state) {
-                        killed = true;
+                match upstream.read(u2c) {
+                    Ok(0) => {
+                        upstream_eof = true;
                         break;
                     }
-                    let mut written = 0usize;
-                    while written < n {
-                        match client.write(&u2c[written..n]) {
-                            Ok(0) => {
-                                upstream_eof = true;
-                                client_shut_wr = true;
-                                break;
-                            }
-                            Ok(w) => {
-                                written += w;
-                                state.bytes_received.fetch_add(w as u64, Ordering::Relaxed);
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                u2c_pos = written;
-                                u2c_len = n;
-                                u2c_blocked_since = Some(Instant::now());
-                                break;
-                            }
-                            Err(_) => {
-                                upstream_eof = true;
-                                client_shut_wr = true;
-                                break;
+                    Ok(n) => {
+                        if !is_relay_permitted(state) {
+                            killed = true;
+                            break;
+                        }
+                        let mut written = 0usize;
+                        while written < n {
+                            match client.write(&u2c[written..n]) {
+                                Ok(0) => {
+                                    upstream_eof = true;
+                                    client_shut_wr = true;
+                                    break;
+                                }
+                                Ok(w) => {
+                                    written += w;
+                                    batch_recv += w as u64;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    u2c_pos = written;
+                                    u2c_len = n;
+                                    u2c_blocked_since = Some(Instant::now());
+                                    break;
+                                }
+                                Err(_) => {
+                                    upstream_eof = true;
+                                    client_shut_wr = true;
+                                    break;
+                                }
                             }
                         }
+                        if upstream_eof || u2c_pos < u2c_len {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        upstream_eof = true;
+                        break;
                     }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => {
-                    upstream_eof = true;
-                }
+            }
+            if killed {
+                break;
             }
         }
+
+        flush_counters(&mut batch_sent, &mut batch_recv);
     }
+
+    flush_counters(&mut batch_sent, &mut batch_recv);
 
     if killed {
         let _ = client.shutdown(Shutdown::Both);
@@ -2736,6 +3283,7 @@ fn relay_bidirectional(
                     }
                     rx_state
                         .bytes_received
+                        .0
                         .fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(e)
@@ -2776,7 +3324,7 @@ fn relay_bidirectional(
                 if upstream_write.write_all(&buf[..n]).is_err() {
                     break;
                 }
-                state.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                state.bytes_sent.0.fetch_add(n as u64, Ordering::Relaxed);
             }
             Err(e)
                 if matches!(
@@ -2810,18 +3358,9 @@ fn ends_with_subdomain_ascii_ci(host: &str, suffix: &str) -> bool {
         && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
 }
 
-/// Evaluates whether `host` (domain, `host:port`, IPv4, IPv6, `[ipv6]:port`) matches a bypass/split-tunnel
-/// pattern (domain, `*.wildcard`, `.suffix`, `localhost`, `<local>`, exact IP, IPv4/IPv6 CIDR, or glob `*`)
-/// without heap allocation.
-pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+pub(crate) fn parsed_host_matches_pattern(parsed: &ParsedHost<'_>, pattern: &str) -> bool {
     let raw_rule = pattern.trim();
-    if raw_rule.is_empty() {
-        return false;
-    }
-
-    let (raw_host, host_port) = split_host_and_port(host);
-    let clean_host = raw_host.trim_end_matches('.');
-    if clean_host.is_empty() {
+    if raw_rule.is_empty() || parsed.clean_host.is_empty() {
         return false;
     }
 
@@ -2830,15 +3369,15 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 
     if raw_rule.eq_ignore_ascii_case("<local>") {
-        if let Some(ip) = parse_host_ip(clean_host) {
+        if let Some(ip) = parsed.ip {
             return ip.is_loopback();
         }
-        return !clean_host.contains('.');
+        return !parsed.clean_host.contains('.');
     }
 
     // CIDR check (e.g. `192.168.0.0/16`, `10.0.0.0/8`, `fe80::/10`)
     if raw_rule.contains('/') {
-        return match parse_host_ip(clean_host) {
+        return match parsed.ip {
             Some(ip) => ip_matches_cidr(ip, raw_rule),
             None => false,
         };
@@ -2846,7 +3385,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 
     let (raw_rule_host, rule_port) = split_host_and_port(raw_rule);
     if let Some(rp) = rule_port {
-        if host_port != Some(rp) {
+        if parsed.port != Some(rp) {
             return false;
         }
     }
@@ -2858,49 +3397,53 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 
     // Explicit `localhost` rule matches `localhost` and `*.localhost`
     if clean_rule.eq_ignore_ascii_case("localhost") {
-        return clean_host.eq_ignore_ascii_case("localhost")
-            || ends_with_subdomain_ascii_ci(clean_host, "localhost");
+        return parsed.clean_host.eq_ignore_ascii_case("localhost")
+            || ends_with_subdomain_ascii_ci(parsed.clean_host, "localhost");
     }
 
     // Exact IP literal comparison (including IPv4-mapped IPv6 normalization)
-    if let (Some(h_ip), Some(r_ip)) = (parse_host_ip(clean_host), parse_host_ip(clean_rule)) {
+    if let (Some(h_ip), Some(r_ip)) = (parsed.ip, parse_host_ip(clean_rule)) {
         return normalize_ip(h_ip) == normalize_ip(r_ip);
     }
 
     // Leading wildcard subdomain: `*.local` or `*.example.com`
     if let Some(suffix) = clean_rule.strip_prefix("*.") {
         if !suffix.contains('*') {
-            return ends_with_subdomain_ascii_ci(clean_host, suffix);
+            return ends_with_subdomain_ascii_ci(parsed.clean_host, suffix);
         }
     }
 
     // Leading dot suffix: `.example.com` matches `example.com` and `sub.example.com`
     if let Some(suffix) = clean_rule.strip_prefix('.') {
         if !suffix.contains('*') {
-            return clean_host.eq_ignore_ascii_case(suffix)
-                || ends_with_subdomain_ascii_ci(clean_host, suffix);
+            return parsed.clean_host.eq_ignore_ascii_case(suffix)
+                || ends_with_subdomain_ascii_ci(parsed.clean_host, suffix);
         }
     }
 
     // General wildcard glob (e.g. `192.168.*`, `api-*.internal`)
     if clean_rule.contains('*') {
-        return glob_match(clean_rule, clean_host);
+        return glob_match(clean_rule, parsed.clean_host);
     }
 
     // Standard domain/suffix match (`example.com` matches `example.com` and `sub.example.com`)
-    clean_host.eq_ignore_ascii_case(clean_rule)
-        || ends_with_subdomain_ascii_ci(clean_host, clean_rule)
+    parsed.clean_host.eq_ignore_ascii_case(clean_rule)
+        || ends_with_subdomain_ascii_ci(parsed.clean_host, clean_rule)
 }
 
+/// Evaluates whether `host` (domain, `host:port`, IPv4, IPv6, `[ipv6]:port`) matches a bypass/split-tunnel
+/// pattern (domain, `*.wildcard`, `.suffix`, `localhost`, `<local>`, exact IP, IPv4/IPv6 CIDR, or glob `*`)
+/// without heap allocation.
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    if pattern.trim().is_empty() {
+        return false;
+    }
+    let parsed = ParsedHost::parse(host);
+    parsed_host_matches_pattern(&parsed, pattern)
+}
+
+#[inline]
 fn parse_host_ip(host: &str) -> Option<IpAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Some((addr_part, _zone)) = host.split_once('%') {
-        if let Ok(v6) = addr_part.parse::<Ipv6Addr>() {
-            return Some(IpAddr::V6(v6));
-        }
-    }
     parse_any_ip_representation(host)
 }
 
@@ -4051,6 +4594,267 @@ mod tests {
 
         let _ = echo_handle_work.join();
         let _ = echo_handle_long.join();
+        bridge.stop();
+    }
+
+    #[test]
+    fn test_compiled_split_tunnel_router_exact_parity_on_500_overlapping_rules() {
+        assert!(std::mem::align_of::<CachePadded<AtomicU64>>() >= 64);
+
+        let mut rules = Vec::with_capacity(500);
+
+        // Priority-sensitive overlapping rules: disabled rules, port rules, CIDRs, globs, exact & wildcard domains
+        let mut disabled_rule = SplitTunnelRule::block("overlap.example");
+        disabled_rule.enabled = false;
+        rules.push(disabled_rule);
+
+        rules.push(SplitTunnelRule::force_relay("*.overlap.example", "se-got-wg-001"));
+        rules.push(SplitTunnelRule::bypass_direct("overlap.example"));
+        rules.push(SplitTunnelRule::use_proxy_profile("api.overlap.example", "late-shadowed"));
+        rules.push(SplitTunnelRule::block("port-target.example:8443"));
+        rules.push(SplitTunnelRule::force_relay("port-target.example", "ch-zrh-wg-001"));
+        rules.push(SplitTunnelRule::force_relay("*.port-sub.example:9000", "de-fra-wg-003"));
+        rules.push(SplitTunnelRule::bypass_direct(".dot-suffix.example"));
+        rules.push(SplitTunnelRule::block("10.10.0.0/16"));
+        rules.push(SplitTunnelRule::bypass_direct("10.0.0.0/8"));
+        rules.push(SplitTunnelRule::force_relay("192.168.42.0/24", "fr-par-wg-001"));
+        rules.push(SplitTunnelRule::use_proxy_profile("192.168.*", "lan-glob"));
+        rules.push(SplitTunnelRule::block("fe80::/10"));
+        rules.push(SplitTunnelRule::force_relay("2001:db8:abcd::/48", "gb-lon-wg-002"));
+        rules.push(SplitTunnelRule::bypass_direct("2001:db8::/32"));
+        rules.push(SplitTunnelRule::force_relay("[2001:4860:4860::8888]:443", "is-rek-wg-001"));
+        rules.push(SplitTunnelRule::bypass_direct("127.0.0.1"));
+        rules.push(SplitTunnelRule::block("api-*.internal"));
+        rules.push(SplitTunnelRule::force_relay("*.*.cdn.test", "fi-hel-wg-001"));
+        rules.push(SplitTunnelRule::bypass_direct("localhost:8080"));
+        rules.push(SplitTunnelRule::force_relay("localhost", "nl-ams-wg-001"));
+        rules.push(SplitTunnelRule::bypass_direct("<local>"));
+        rules.push(SplitTunnelRule::block("   "));
+        rules.push(SplitTunnelRule::block("invalid-cidr/999"));
+        rules.push(SplitTunnelRule::block("192.168.1.1/33"));
+
+        // Pad up to 500 rules with diverse overlapping exact, `.suffix`, `*.wildcard`, CIDR, port, and glob rules
+        let mut idx = 0usize;
+        while rules.len() < 500 {
+            let target = match idx % 4 {
+                0 => SplitTunnelTarget::BypassDirect,
+                1 => SplitTunnelTarget::ForceRelay(format!("relay-{:03}", idx)),
+                2 => SplitTunnelTarget::UseProxyProfile(format!("prof-{}", idx % 17)),
+                _ => SplitTunnelTarget::Block,
+            };
+            let pattern = match idx % 7 {
+                0 => format!("svc-{}.corp-{}.example", idx, idx % 13),
+                1 => format!("*.wild-{}.example", idx % 60),
+                2 => format!(".dot-{}.example", idx % 55),
+                3 => format!("172.{}.{}.0/24", 16 + (idx % 16), idx % 256),
+                4 => format!("fd00:{:x}::/32", idx % 64),
+                5 => format!("edge-{}.svc.example:{}", idx % 40, 8000 + (idx % 10)),
+                _ => format!("worker-*-{}.mesh.test", idx % 30),
+            };
+            rules.push(SplitTunnelRule {
+                pattern,
+                target,
+                enabled: idx % 19 != 0,
+                note: None,
+            });
+            idx += 1;
+        }
+        assert_eq!(rules.len(), 500);
+
+        let policy = SplitTunnelPolicy {
+            domain_rules: rules.clone(),
+            container_rules: HashMap::from([(
+                "work".into(),
+                SplitTunnelTarget::ForceRelay("de-fra-wg-003".into()),
+            )]),
+            per_tab_relay_overrides: HashMap::from([(7, "jp-tyo-wg-001".into())]),
+            default_relay_hostname: Some("ch-zrh-wg-001".into()),
+            tor_onion_config: Some(TorOnionProxyConfig::enabled_local(9050)),
+        };
+
+        let compiled = CompiledSplitTunnelPolicy::compile(policy.clone());
+
+        let long_host = format!("{}.dot-5.example", "a".repeat(260));
+        let test_hosts: Vec<&str> = vec![
+            "",
+            ".",
+            "overlap.example",
+            "OVERLAP.EXAMPLE.",
+            "api.overlap.example",
+            "deep.sub.overlap.example",
+            "notoverlap.example",
+            "port-target.example:8443",
+            "port-target.example:443",
+            "port-target.example",
+            "sub.port-target.example:8443",
+            "a.port-sub.example:9000",
+            "port-sub.example:9000",
+            "a.port-sub.example:9001",
+            "dot-suffix.example",
+            "sub.dot-suffix.example",
+            "10.10.5.4",
+            "10.20.5.4",
+            "192.168.42.99",
+            "192.168.99.1",
+            "::ffff:192.168.42.7",
+            "::ffff:10.10.0.1",
+            "fe80::1",
+            "fe80::1%eth0",
+            "[fe80::1%eth0]:443",
+            "2001:db8:abcd::1",
+            "2001:db8:1234::1",
+            "[2001:4860:4860::8888]:443",
+            "[2001:4860:4860::8888]:80",
+            "127.0.0.1",
+            "0x7f000001",
+            "2130706433",
+            "sub.127.0.0.1",
+            "api-blue.internal",
+            "API-GREEN.INTERNAL.",
+            "a.b.cdn.test",
+            "a.cdn.test",
+            "localhost",
+            "LOCALHOST:8080",
+            "dev.localhost:8080",
+            "dev.localhost:9999",
+            "intranet",
+            "::1",
+            "svc-0.corp-0.example",
+            "sub.svc-0.corp-0.example",
+            "x.wild-1.example",
+            "wild-1.example",
+            "dot-2.example",
+            "sub.dot-2.example",
+            "172.19.3.42",
+            "172.31.255.1",
+            "fd00:4::1234",
+            "edge-5.svc.example:8005",
+            "edge-5.svc.example:8006",
+            "worker-alpha-6.mesh.test",
+            "unmatched.public.org",
+            "hiddenservicev3.onion",
+            "hiddenservicev3.onion:80",
+            long_host.as_str(),
+        ];
+
+        for host in &test_hosts {
+            for &(tab_id, cid) in &[
+                (None, None),
+                (Some(7), Some("work")),
+                (Some(8), Some("work")),
+            ] {
+                let expected = policy.resolve_route_for_request(tab_id, cid, host);
+                let actual = compiled.resolve_route_for_request(tab_id, cid, host);
+                assert_eq!(
+                    actual, expected,
+                    "Parity mismatch for host={host:?}, tab={tab_id:?}, container={cid:?}"
+                );
+            }
+        }
+
+        // Also verify CompiledProxyProfile::should_bypass matches ProxyProfileConfig::should_bypass
+        let bypass_list: Vec<String> = rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.pattern.clone())
+            .collect();
+        let cfg = ProxyProfileConfig::manual(
+            ProxyScheme::Socks5h,
+            "127.0.0.1",
+            1080,
+            true,
+            None,
+            None,
+            bypass_list,
+        );
+        let compiled_profile = CompiledProxyProfile::compile(cfg.clone());
+        for host in &test_hosts {
+            assert_eq!(
+                compiled_profile.should_bypass(host),
+                cfg.should_bypass(host),
+                "ProxyProfile bypass parity mismatch for host={host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_loopback_bidirectional_2mib_transfer_integrity_and_byte_counters() {
+        const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+        let payload: Vec<u8> = (0..TOTAL_BYTES)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8)
+            .collect();
+
+        let (echo_port, echo_handle) = spawn_loopback_echo_server();
+        let ks = Arc::new(AtomicSocketKillSwitch::new(true, false));
+        ks.set_tunnel_established(true);
+
+        let mut bridge = LoopbackProxyBridge::new(
+            Arc::clone(&ks),
+            SplitTunnelPolicy::default(),
+            HashMap::new(),
+        );
+        let port = bridge.start().expect("start bridge");
+
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
+
+        // SOCKS5 RFC 1929 auth + CONNECT 127.0.0.1:<echo_port>
+        client.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut m = [0u8; 2];
+        client.read_exact(&mut m).unwrap();
+        assert_eq!(m, [0x05, 0x02]);
+
+        let uname = bridge.session_username().as_bytes();
+        let tok = bridge.session_token().as_bytes();
+        let mut auth = vec![0x01, uname.len() as u8];
+        auth.extend_from_slice(uname);
+        auth.push(tok.len() as u8);
+        auth.extend_from_slice(tok);
+        client.write_all(&auth).unwrap();
+        let mut aresp = [0u8; 2];
+        client.read_exact(&mut aresp).unwrap();
+        assert_eq!(aresp, [0x01, 0x00]);
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        client.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        client.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[0], 0x05);
+        assert_eq!(rep[1], 0x00);
+
+        // Concurrent write + read so 2 MiB never stalls on loopback socket buffers
+        let mut writer = client.try_clone().expect("clone client socket");
+        let send_payload = payload.clone();
+        let writer_handle = thread::spawn(move || {
+            writer.write_all(&send_payload).expect("write 2 MiB");
+            writer.shutdown(Shutdown::Write).expect("shutdown write");
+        });
+
+        let mut received = Vec::with_capacity(TOTAL_BYTES);
+        client.read_to_end(&mut received).expect("read 2 MiB echo");
+
+        writer_handle.join().expect("writer thread");
+        echo_handle.join().expect("echo server thread");
+        drop(client);
+
+        assert_eq!(received.len(), TOTAL_BYTES);
+        assert_eq!(received, payload);
+
+        // Bounded wait for relay worker to finish flushing and exit
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (bridge.bytes_sent() < TOTAL_BYTES as u64
+            || bridge.bytes_received() < TOTAL_BYTES as u64
+            || bridge.active_connections() > 0)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(bridge.bytes_sent(), TOTAL_BYTES as u64);
+        assert_eq!(bridge.bytes_received(), TOTAL_BYTES as u64);
+
         bridge.stop();
     }
 }
