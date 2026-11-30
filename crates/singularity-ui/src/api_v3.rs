@@ -1086,11 +1086,14 @@ fn filter_safe_bookmark_tree_nodes(
     out
 }
 
-/// Persists the unlocked vault to disk while executing Argon2id sealing outside `shell_mutex`
-/// whenever a V1 envelope is sealed, and preserving V2 DEK-slot envelopes (e.g. recovery key)
-/// without re-running Argon2id. Caller must hold `vault_op_lock` (if `cfg` is present) and must
-/// NOT hold `shell_mutex`.
-fn persist_unlocked_vault_off_lock(
+/// Persists the unlocked vault to disk in V2 DEK-slot format without ever downgrading to V1.
+/// Fast path: when an active `MasterPassword` slot is already present, seals directly with the
+/// in-memory DEK (XChaCha20-Poly1305, no Argon2id). Otherwise automatically promotes the vault to
+/// V2 (creating an active `MasterPassword` slot using `kdf_cfg`) — off `shell_mutex` when no
+/// existing DEK slots or attachments bind the current DEK, or in-place via
+/// `export_encrypted_vault_v2` to preserve existing slots (e.g. `RecoveryKey256`) and attachments.
+/// Caller must hold `vault_op_lock` (if `cfg` is present) and must NOT hold `shell_mutex`.
+pub(crate) fn persist_unlocked_vault_off_lock(
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     cfg: Option<&ServerConfig>,
     now_unix: u64,
@@ -1098,8 +1101,9 @@ fn persist_unlocked_vault_off_lock(
     let cached_master = cfg.and_then(|c| c.cached_vault_master());
     enum SealPlan {
         AlreadySealedV2(String),
-        SealV1OffLock {
-            payload: singularity_vault::VaultPlaintextPayload,
+        PromoteV2OffLock {
+            payload: singularity_vault::VaultPlaintextPayloadV2,
+            vault_id: String,
             master: Zeroizing<Vec<u8>>,
             kdf_cfg: singularity_vault::Argon2idConfig,
         },
@@ -1110,80 +1114,98 @@ fn persist_unlocked_vault_off_lock(
         if shell.vault.is_locked() {
             return Err("Vault is locked.".to_string());
         }
-        let master = cached_master
-            .or_else(|| {
-                shell
-                    .verified_vault_master_bytes()
-                    .map(|b| Zeroizing::new(b.to_vec()))
-            })
-            .ok_or_else(|| {
-                "Vault is locked or master key is absent from the session".to_string()
-            })?;
-        if !shell.vault.dek_slots().is_empty() {
-            let has_active_master_slot = shell.vault.dek_slots().iter().any(|s| {
-                matches!(s.kind, singularity_vault::DekSlotKind::MasterPassword { .. })
-                    && !s.is_destroyed()
-            });
-            let sealed = if has_active_master_slot {
-                // Fast path: DEK is already wrapped by an active MasterPassword slot — seal with
-                // in-memory XChaCha20-Poly1305 directly without re-running Argon2id under lock.
-                shell
-                    .vault
-                    .seal_v2_envelope(now_unix)
-                    .and_then(|env| env.to_json_pretty())
-                    .map_err(|e| e.to_string())?
-            } else {
-                shell
-                    .vault
-                    .export_encrypted_vault_v2(master.as_slice(), now_unix)
-                    .map_err(|e| e.to_string())?
-            };
+        let has_active_master_slot = shell.vault.dek_slots().iter().any(|s| {
+            matches!(s.kind, singularity_vault::DekSlotKind::MasterPassword { .. })
+                && !s.is_destroyed()
+        });
+        if has_active_master_slot {
+            // Fast path: DEK is already wrapped by an active MasterPassword slot — seal with
+            // in-memory XChaCha20-Poly1305 directly without re-running Argon2id under lock.
+            let sealed = shell
+                .vault
+                .seal_v2_envelope(now_unix)
+                .and_then(|env| env.to_json_pretty())
+                .map_err(|e| e.to_string())?;
             SealPlan::AlreadySealedV2(sealed)
         } else {
-            let creds = shell
-                .vault
-                .credentials()
-                .map(|c| c.to_vec())
-                .unwrap_or_default();
-            let passkeys = shell
-                .vault
-                .passkeys()
-                .map(|p| p.to_vec())
-                .unwrap_or_default();
+            let master = cached_master
+                .or_else(|| {
+                    shell
+                        .verified_vault_master_bytes()
+                        .map(|b| Zeroizing::new(b.to_vec()))
+                })
+                .ok_or_else(|| {
+                    "Vault is locked or master key is absent from the session".to_string()
+                })?;
             let kdf_cfg = crate::server::extract_vault_kdf_config(&shell);
-            SealPlan::SealV1OffLock {
-                payload: singularity_vault::VaultPlaintextPayload {
-                    credentials: creds,
-                    passkeys,
-                },
-                master,
-                kdf_cfg,
+            let has_other_slots = !shell.vault.dek_slots().is_empty();
+            let has_attachments = shell
+                .vault
+                .v2_payload()
+                .map(|p| !p.attachments.is_empty())
+                .unwrap_or(false);
+            if has_other_slots || has_attachments {
+                // Preserve the active DEK so existing non-master slots (e.g. RecoveryKey256)
+                // and STREAM attachments remain decryptable, while binding an active
+                // MasterPassword slot before sealing the V2 envelope.
+                shell.vault.set_kdf_config(kdf_cfg);
+                let sealed = shell
+                    .vault
+                    .export_encrypted_vault_v2(master.as_slice(), now_unix)
+                    .map_err(|e| e.to_string())?;
+                SealPlan::AlreadySealedV2(sealed)
+            } else {
+                // Promote a legacy V1 unlocked vault (empty dek_slots, no attachments) to V2
+                // outside `shell_mutex` so Argon2id never stalls the UI event loop.
+                let payload = shell.vault.v2_payload()?.clone();
+                let vault_id = shell.vault.vault_id().to_string();
+                SealPlan::PromoteV2OffLock {
+                    payload,
+                    vault_id,
+                    master,
+                    kdf_cfg,
+                }
             }
         }
     };
 
-    let sealed = match plan {
-        SealPlan::AlreadySealedV2(s) => s,
-        SealPlan::SealV1OffLock {
+    let (sealed, promoted_vault) = match plan {
+        SealPlan::AlreadySealedV2(s) => (s, None),
+        SealPlan::PromoteV2OffLock {
             payload,
+            vault_id,
             master,
             kdf_cfg,
-        } => singularity_vault::EncryptedSingularityVaultEnvelope::seal(
-            &payload,
-            master.as_slice(),
-            kdf_cfg,
-        )
-        .map_err(|e| e.to_string())?,
+        } => {
+            let (env, _dek) =
+                singularity_vault::EncryptedSingularityVaultEnvelopeV2::seal_with_master_password(
+                    &payload,
+                    master.as_slice(),
+                    kdf_cfg,
+                    vault_id,
+                    now_unix,
+                )
+                .map_err(|e| e.to_string())?;
+            let sealed = env.to_json_pretty().map_err(|e| e.to_string())?;
+            let mut promoted = singularity_vault::SingularityVault::new_locked(kdf_cfg);
+            promoted
+                .unlock_v2_envelope_with_master_password(&env, master.as_slice())
+                .map_err(|e| e.to_string())?;
+            (sealed, Some(promoted))
+        }
     };
 
     let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
     if shell.vault.is_locked() {
         return Err("Vault was locked before save completed.".to_string());
     }
-    shell
-        .roaming
-        .write_vault_envelope_to_disk(&sealed)
-        .map(|()| shell.touch_vault_activity())
+    shell.roaming.write_vault_envelope_to_disk(&sealed)?;
+    if let Some(promoted) = promoted_vault {
+        shell.vault = promoted;
+        shell.sync_runtime_from_settings();
+    }
+    shell.touch_vault_activity();
+    Ok(())
 }
 
 fn resolve_stage_review_allowed_roots_for(roaming_root: &Path) -> Vec<PathBuf> {
