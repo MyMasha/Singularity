@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -223,6 +223,24 @@ pub struct HistoryQueryItem {
     pub match_score: i64,
 }
 
+#[derive(Serialize)]
+struct HistoryQueryItemRef<'a> {
+    visit_id: u64,
+    url_id: u64,
+    url: &'a str,
+    title: &'a str,
+    domain: &'a str,
+    visit_time_unix: u64,
+    transition_type: VisitTransitionType,
+    referrer_visit_id: Option<u64>,
+    dwell_time_ms: u64,
+    search_query: Option<&'a str>,
+    visit_count: u32,
+    typed_count: u32,
+    favicon_url: Option<&'a str>,
+    match_score: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryQueryPage {
     pub items: Vec<HistoryQueryItem>,
@@ -307,6 +325,8 @@ pub struct HistoryStore {
     urls: HashMap<u64, HistoryUrlRecord>,
     url_to_id: HashMap<String, u64>,
     visits: Vec<HistoryVisitRecord>,
+    visits_head: usize,
+    visits_sorted_by_id: bool,
 }
 
 impl Default for HistoryStore {
@@ -325,6 +345,20 @@ impl HistoryStore {
             urls: HashMap::new(),
             url_to_id: HashMap::new(),
             visits: Vec::new(),
+            visits_head: 0,
+            visits_sorted_by_id: true,
+        }
+    }
+
+    #[inline]
+    fn active_visits(&self) -> &[HistoryVisitRecord] {
+        &self.visits[self.visits_head..]
+    }
+
+    fn compact_visits(&mut self) {
+        if self.visits_head > 0 {
+            self.visits.drain(0..self.visits_head);
+            self.visits_head = 0;
         }
     }
 
@@ -366,6 +400,7 @@ impl HistoryStore {
         for v in &disk.visits {
             max_vid = max_vid.max(v.id + 1);
         }
+        let visits_sorted_by_id = disk.visits.windows(2).all(|w| w[0].id < w[1].id);
         Ok(Self {
             max_visits: disk.max_visits.max(100),
             retention: disk.retention,
@@ -374,6 +409,8 @@ impl HistoryStore {
             urls,
             url_to_id,
             visits: disk.visits,
+            visits_head: 0,
+            visits_sorted_by_id,
         })
     }
 
@@ -399,10 +436,9 @@ impl HistoryStore {
             next_visit_id: self.next_visit_id,
             retention: &self.retention,
             urls: urls_sorted,
-            visits: &self.visits,
+            visits: self.active_visits(),
         };
-        let bytes = serde_json::to_vec(&disk)?;
-        atomic_write_with_backup(path, &bytes)?;
+        atomic_write_with_backup(path, &disk)?;
         Ok(())
     }
 
@@ -411,7 +447,7 @@ impl HistoryStore {
     }
 
     pub fn visit_count(&self) -> usize {
-        self.visits.len()
+        self.visits.len() - self.visits_head
     }
 
     pub fn get_url_record(&self, url_id: u64) -> Option<&HistoryUrlRecord> {
@@ -423,7 +459,7 @@ impl HistoryStore {
     }
 
     pub fn all_visits(&self) -> &[HistoryVisitRecord] {
-        &self.visits
+        self.active_visits()
     }
 
     /// Records a new visit. Returns `None` if the URL is empty, a tracking/redirect bounce URL,
@@ -510,11 +546,53 @@ impl HistoryStore {
             search_query: inferred_search,
         });
 
-        // Enforce configurable visit capacity (no hardcoded 400 cap!)
-        if self.visits.len() > self.max_visits {
-            let overflow = self.visits.len() - self.max_visits;
-            self.visits.drain(0..overflow);
-            self.reconcile_url_aggregates();
+        // Enforce configurable visit capacity with amortized O(1) eviction via `visits_head`
+        while self.visits.len() - self.visits_head > self.max_visits {
+            let evicted = &mut self.visits[self.visits_head];
+            let evicted_url_id = evicted.url_id;
+            let evicted_time = evicted.visit_time_unix;
+            let evicted_dwell = evicted.dwell_time_ms;
+            let evicted_is_typed = matches!(
+                evicted.transition_type,
+                VisitTransitionType::Typed | VisitTransitionType::Keyword
+            );
+            // Release any heap-allocated search query immediately on eviction.
+            let _ = evicted.search_query.take();
+            self.visits_head += 1;
+
+            let mut should_remove = false;
+            let mut needs_last_visit_recompute = false;
+            if let Some(rec) = self.urls.get_mut(&evicted_url_id) {
+                rec.visit_count = rec.visit_count.saturating_sub(1);
+                if evicted_is_typed {
+                    rec.typed_count = rec.typed_count.saturating_sub(1);
+                }
+                rec.total_dwell_ms = rec.total_dwell_ms.saturating_sub(evicted_dwell);
+                if rec.visit_count == 0 {
+                    should_remove = true;
+                } else if rec.last_visit_unix == evicted_time {
+                    needs_last_visit_recompute = true;
+                }
+            }
+            if should_remove {
+                if let Some(removed) = self.urls.remove(&evicted_url_id) {
+                    self.url_to_id.remove(&removed.url);
+                }
+            } else if needs_last_visit_recompute {
+                let new_last = self.visits[self.visits_head..]
+                    .iter()
+                    .filter(|v| v.url_id == evicted_url_id)
+                    .map(|v| v.visit_time_unix)
+                    .max()
+                    .unwrap_or(0);
+                if let Some(rec) = self.urls.get_mut(&evicted_url_id) {
+                    rec.last_visit_unix = new_last;
+                }
+            }
+        }
+        let compact_threshold = (self.max_visits / 8).max(1024);
+        if self.visits_head >= compact_threshold {
+            self.compact_visits();
         }
 
         Some(visit_id)
@@ -525,7 +603,16 @@ impl HistoryStore {
         if delta_ms == 0 {
             return false;
         }
-        if let Some(v) = self.visits.iter_mut().find(|v| v.id == visit_id) {
+        let active = &mut self.visits[self.visits_head..];
+        let visit_opt = if self.visits_sorted_by_id {
+            active
+                .binary_search_by_key(&visit_id, |v| v.id)
+                .ok()
+                .map(|idx| &mut active[idx])
+        } else {
+            active.iter_mut().rev().find(|v| v.id == visit_id)
+        };
+        if let Some(v) = visit_opt {
             v.dwell_time_ms = v.dwell_time_ms.saturating_add(delta_ms);
             if let Some(u) = self.urls.get_mut(&v.url_id) {
                 u.total_dwell_ms = u.total_dwell_ms.saturating_add(delta_ms);
@@ -581,16 +668,19 @@ impl HistoryStore {
             .collect();
 
         // Collect lightweight references first and only clone Strings for the paginated slice
+        let active = self.active_visits();
         let mut matched: Vec<(&HistoryVisitRecord, &HistoryUrlRecord, i64)> =
-            Vec::with_capacity(self.visits.len().min(256));
+            Vec::with_capacity(active.len().min(256));
         let mut seen_urls: HashSet<u64> = if params.deduplicate_urls {
             HashSet::with_capacity(self.urls.len().min(256))
         } else {
             HashSet::new()
         };
+        // Cache `(title, url)` fuzzy scores per unique `url_id` when `visit.search_query.is_none()`.
+        let mut url_score_cache: HashMap<u64, Option<i64>> = HashMap::new();
 
         // Iterate newest first
-        for visit in self.visits.iter().rev() {
+        for visit in active.iter().rev() {
             if let Some(since) = effective_since {
                 if visit.visit_time_unix < since {
                     continue;
@@ -617,58 +707,92 @@ impl HistoryStore {
                 }
             }
 
+            if params.deduplicate_urls && seen_urls.contains(&url_rec.id) {
+                continue;
+            }
+
             let mut total_score = 0i64;
             if !prepared_terms.is_empty() {
-                let mut all_ok = true;
-                for term in &prepared_terms {
-                    let s_title = term.score(&url_rec.title);
-                    let s_url = term.score(&url_rec.url);
-                    let s_sq = visit
-                        .search_query
-                        .as_deref()
-                        .and_then(|sq| term.score(sq));
-                    let best = [s_title.map(|s| s + 25), s_url, s_sq.map(|s| s + 20)]
-                        .into_iter()
-                        .flatten()
-                        .max();
-                    match best {
-                        Some(sc) => total_score += sc,
-                        None => {
-                            all_ok = false;
-                            break;
+                if let Some(ref sq) = visit.search_query {
+                    let mut all_ok = true;
+                    for term in &prepared_terms {
+                        let s_title = term.score(&url_rec.title).map(|s| s + 25);
+                        let s_url = term.score(&url_rec.url);
+                        let s_sq = term.score(sq).map(|s| s + 20);
+                        let best = s_title.max(s_url).max(s_sq);
+                        match best {
+                            Some(sc) => total_score += sc,
+                            None => {
+                                all_ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if !all_ok {
-                    continue;
+                    if !all_ok {
+                        continue;
+                    }
+                } else {
+                    let cached = *url_score_cache.entry(url_rec.id).or_insert_with(|| {
+                        let mut sum = 0i64;
+                        for term in &prepared_terms {
+                            let s_title = term.score(&url_rec.title).map(|s| s + 25);
+                            let s_url = term.score(&url_rec.url);
+                            match s_title.max(s_url) {
+                                Some(sc) => sum += sc,
+                                None => return None,
+                            }
+                        }
+                        Some(sum)
+                    });
+                    match cached {
+                        Some(sc) => total_score = sc,
+                        None => continue,
+                    }
                 }
             }
 
-            if params.deduplicate_urls && !seen_urls.insert(url_rec.id) {
-                continue;
+            if params.deduplicate_urls {
+                seen_urls.insert(url_rec.id);
             }
 
             matched.push((visit, url_rec, total_score));
         }
 
-        // Sort: when query terms are provided, blend relevance and recency; otherwise strictly newest first
-        if !prepared_terms.is_empty() {
-            matched.sort_by(|a, b| {
-                b.2.cmp(&a.2)
-                    .then_with(|| b.0.visit_time_unix.cmp(&a.0.visit_time_unix))
-                    .then_with(|| b.0.id.cmp(&a.0.id))
-            });
-        } else {
-            matched.sort_by(|a, b| {
-                b.0.visit_time_unix
-                    .cmp(&a.0.visit_time_unix)
-                    .then_with(|| b.0.id.cmp(&a.0.id))
-            });
-        }
-
         let total_matches = matched.len();
         let start = params.offset.min(total_matches);
-        let end = (start + limit).min(total_matches);
+        let end = start.saturating_add(limit).min(total_matches);
+
+        // Partial top-K selection + sort for the paginated prefix `[..end]` while preserving exact order
+        if start < end {
+            if !prepared_terms.is_empty() {
+                let cmp = |a: &(&HistoryVisitRecord, &HistoryUrlRecord, i64),
+                           b: &(&HistoryVisitRecord, &HistoryUrlRecord, i64)| {
+                    b.2.cmp(&a.2)
+                        .then_with(|| b.0.visit_time_unix.cmp(&a.0.visit_time_unix))
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                };
+                if end < total_matches {
+                    matched.select_nth_unstable_by(end - 1, cmp);
+                    matched[..end].sort_by(cmp);
+                } else {
+                    matched.sort_by(cmp);
+                }
+            } else {
+                let cmp = |a: &(&HistoryVisitRecord, &HistoryUrlRecord, i64),
+                           b: &(&HistoryVisitRecord, &HistoryUrlRecord, i64)| {
+                    b.0.visit_time_unix
+                        .cmp(&a.0.visit_time_unix)
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                };
+                if end < total_matches {
+                    matched.select_nth_unstable_by(end - 1, cmp);
+                    matched[..end].sort_by(cmp);
+                } else {
+                    matched.sort_by(cmp);
+                }
+            }
+        }
+
         let page_items: Vec<HistoryQueryItem> = matched[start..end]
             .iter()
             .map(|&(visit, url_rec, total_score)| HistoryQueryItem {
@@ -707,31 +831,42 @@ impl HistoryStore {
     /// 2. 45-minute inactivity session windows (`JOURNEY_INACTIVITY_WINDOW_SECS`)
     /// 3. Shared domain or shared content/search keywords within a session.
     pub fn build_history_journeys(&self, max_journeys: usize) -> Vec<HistoryJourney> {
-        if self.visits.is_empty() {
+        let active = self.active_visits();
+        if active.is_empty() {
             return Vec::new();
         }
 
         // Build chronologically sorted joined items
-        let mut sorted_visits: Vec<&HistoryVisitRecord> = self.visits.iter().collect();
+        let mut sorted_visits: Vec<&HistoryVisitRecord> = active.iter().collect();
         sorted_visits.sort_by_key(|v| (v.visit_time_unix, v.id));
 
         let n = sorted_visits.len();
         let mut id_to_idx: HashMap<u64, usize> = HashMap::with_capacity(n);
-        let mut kw_sets: Vec<HashSet<String>> = Vec::with_capacity(n);
+        let mut url_refs: Vec<Option<&HistoryUrlRecord>> = Vec::with_capacity(n);
         let mut domains: Vec<&str> = Vec::with_capacity(n);
+        let mut url_keywords: HashMap<u64, Vec<String>> =
+            HashMap::with_capacity(self.urls.len().min(n));
+        // Per-visit extra keywords from `search_query` disjoint from `url_keywords[url_id]`.
+        let mut extra_kws: Vec<Vec<String>> = vec![Vec::new(); n];
 
         for (i, v) in sorted_visits.iter().enumerate() {
             id_to_idx.insert(v.id, i);
             if let Some(u) = self.urls.get(&v.url_id) {
+                url_refs.push(Some(u));
                 domains.push(u.domain.as_str());
-                let mut kws = extract_keywords(&u.title);
+                let title_kws = url_keywords
+                    .entry(v.url_id)
+                    .or_insert_with(|| extract_keywords(&u.title));
                 if let Some(ref sq) = v.search_query {
-                    kws.extend(extract_keywords(sq));
+                    let mut sq_kws = extract_keywords(sq);
+                    sq_kws.retain(|kw| title_kws.binary_search(kw).is_err());
+                    if !sq_kws.is_empty() {
+                        extra_kws[i] = sq_kws;
+                    }
                 }
-                kw_sets.push(kws);
             } else {
+                url_refs.push(None);
                 domains.push("");
-                kw_sets.push(HashSet::new());
             }
         }
 
@@ -766,41 +901,85 @@ impl HistoryStore {
             }
         }
 
-        // Pass 2: link visits within 45-minute inactivity window sharing domain or >= 1 keyword
-        for i in 1..n {
+        // Pass 2: link visits within 45-minute inactivity window sharing domain or >= 1 keyword.
+        // Because `sorted_visits` is monotone in `visit_time_unix` and Union-Find is transitive,
+        // linking each visit with the most recent prior occurrence of its domain / each keyword
+        // within the 45-minute window is mathematically identical to scanning all prior visits in O(N*K).
+        let mut last_by_domain: HashMap<&str, usize> = HashMap::new();
+        let mut last_by_kw: HashMap<&str, usize> = HashMap::new();
+        for i in 0..n {
             let t_curr = sorted_visits[i].visit_time_unix;
-            // Scan backwards within the 45-minute window
-            let mut j = i;
-            while j > 0 {
-                j -= 1;
-                let gap = t_curr.saturating_sub(sorted_visits[j].visit_time_unix);
-                if gap > JOURNEY_INACTIVITY_WINDOW_SECS {
-                    break;
+            let dom = domains[i];
+            if !dom.is_empty() {
+                if let Some(prev) = last_by_domain.insert(dom, i) {
+                    if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
+                        <= JOURNEY_INACTIVITY_WINDOW_SECS
+                    {
+                        union(&mut parent, prev, i);
+                    }
                 }
-                let same_domain = !domains[i].is_empty() && domains[i] == domains[j];
-                let shared_kw = !kw_sets[i].is_empty()
-                    && kw_sets[i].iter().any(|k| kw_sets[j].contains(k));
-                if same_domain || shared_kw {
-                    union(&mut parent, j, i);
+            }
+            if url_refs[i].is_some() {
+                if let Some(title_kws) = url_keywords.get(&sorted_visits[i].url_id) {
+                    for kw in title_kws {
+                        if let Some(prev) = last_by_kw.insert(kw.as_str(), i) {
+                            if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
+                                <= JOURNEY_INACTIVITY_WINDOW_SECS
+                            {
+                                union(&mut parent, prev, i);
+                            }
+                        }
+                    }
+                }
+                for kw in &extra_kws[i] {
+                    if let Some(prev) = last_by_kw.insert(kw.as_str(), i) {
+                        if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
+                            <= JOURNEY_INACTIVITY_WINDOW_SECS
+                        {
+                            union(&mut parent, prev, i);
+                        }
+                    }
                 }
             }
         }
+        drop(last_by_domain);
+        drop(last_by_kw);
 
-        // Collect clusters
-        let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Collect clusters (only visits with valid URL records contribute to materialized journeys)
+        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::new();
         for i in 0..n {
+            if url_refs[i].is_none() {
+                continue;
+            }
             let root = find(&mut parent, i);
-            clusters.entry(root).or_default().push(i);
+            cluster_map.entry(root).or_default().push(i);
         }
 
-        let mut journeys = Vec::with_capacity(clusters.len());
-        for (_, indices) in clusters {
+        // Rank clusters by (end_unix DESC, visit_count DESC) and only materialize the retained top K
+        let mut ranked_clusters: Vec<(u64, usize, Vec<usize>)> =
+            Vec::with_capacity(cluster_map.len());
+        for (_, indices) in cluster_map {
             if indices.is_empty() {
                 continue;
             }
+            let end_unix = sorted_visits[*indices.last().unwrap()].visit_time_unix;
+            let count = indices.len();
+            ranked_clusters.push((end_unix, count, indices));
+        }
+
+        let cmp_cluster = |a: &(u64, usize, Vec<usize>), b: &(u64, usize, Vec<usize>)| {
+            b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+        };
+        if max_journeys > 0 && max_journeys < ranked_clusters.len() {
+            ranked_clusters.select_nth_unstable_by(max_journeys - 1, cmp_cluster);
+            ranked_clusters.truncate(max_journeys);
+        }
+        ranked_clusters.sort_by(cmp_cluster);
+
+        let mut journeys = Vec::with_capacity(ranked_clusters.len());
+        for (end_unix, _, indices) in ranked_clusters {
             let mut items = Vec::with_capacity(indices.len());
-            let mut start_unix = u64::MAX;
-            let mut end_unix = 0u64;
+            let start_unix = sorted_visits[indices[0]].visit_time_unix;
             let mut total_dwell_ms = 0u64;
             let mut kw_freq: HashMap<&str, usize> = HashMap::new();
             let mut dom_freq: HashMap<&str, usize> = HashMap::new();
@@ -808,17 +987,20 @@ impl HistoryStore {
 
             for &idx in &indices {
                 let v = sorted_visits[idx];
-                let Some(u) = self.urls.get(&v.url_id) else {
+                let Some(u) = url_refs[idx] else {
                     continue;
                 };
-                start_unix = start_unix.min(v.visit_time_unix);
-                end_unix = end_unix.max(v.visit_time_unix);
                 total_dwell_ms = total_dwell_ms.saturating_add(v.dwell_time_ms);
 
                 if !u.domain.is_empty() {
                     *dom_freq.entry(u.domain.as_str()).or_insert(0) += 1;
                 }
-                for kw in &kw_sets[idx] {
+                if let Some(title_kws) = url_keywords.get(&v.url_id) {
+                    for kw in title_kws {
+                        *kw_freq.entry(kw.as_str()).or_insert(0) += 1;
+                    }
+                }
+                for kw in &extra_kws[idx] {
                     *kw_freq.entry(kw.as_str()).or_insert(0) += 1;
                 }
                 if let Some(ref sq) = v.search_query {
@@ -853,12 +1035,8 @@ impl HistoryStore {
             if items.is_empty() {
                 continue;
             }
-            // Show items newest-first inside each journey
-            items.sort_by(|a, b| {
-                b.visit_time_unix
-                    .cmp(&a.visit_time_unix)
-                    .then_with(|| b.visit_id.cmp(&a.visit_id))
-            });
+            // `indices` is already ascending by `(visit_time_unix, visit_id)`, so reversing yields newest-first.
+            items.reverse();
 
             let mut top_kws: Vec<(&str, usize)> = kw_freq.into_iter().collect();
             top_kws.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -905,15 +1083,6 @@ impl HistoryStore {
             });
         }
 
-        // Most recent journeys first
-        journeys.sort_by(|a, b| {
-            b.end_unix
-                .cmp(&a.end_unix)
-                .then_with(|| b.visit_count.cmp(&a.visit_count))
-        });
-        if max_journeys > 0 {
-            journeys.truncate(max_journeys);
-        }
         journeys
     }
 
@@ -926,6 +1095,7 @@ impl HistoryStore {
         if visit_ids.is_empty() {
             return 0;
         }
+        self.compact_visits();
         let target: HashSet<u64> = visit_ids.iter().copied().collect();
         let before = self.visits.len();
         self.visits.retain(|v| !target.contains(&v.id));
@@ -953,6 +1123,7 @@ impl HistoryStore {
             return 0;
         }
 
+        self.compact_visits();
         let before = self.visits.len();
         self.visits.retain(|v| !matching_url_ids.contains(&v.url_id));
         let removed = before - self.visits.len();
@@ -964,6 +1135,7 @@ impl HistoryStore {
     pub fn delete_time_range(&mut self, since_unix: u64, until_unix: u64) -> usize {
         let lo = since_unix.min(until_unix);
         let hi = since_unix.max(until_unix);
+        self.compact_visits();
         let before = self.visits.len();
         self.visits
             .retain(|v| v.visit_time_unix < lo || v.visit_time_unix > hi);
@@ -977,6 +1149,7 @@ impl HistoryStore {
     /// Deletes all visits with timestamps `>= cutoff_unix` (e.g. last 5 or 15 minutes)
     /// and reconciles URL counters / removes orphaned URL records.
     pub fn delete_since(&mut self, cutoff_unix: u64) -> usize {
+        self.compact_visits();
         let before = self.visits.len();
         self.visits.retain(|v| v.visit_time_unix < cutoff_unix);
         let removed = before - self.visits.len();
@@ -1005,6 +1178,7 @@ impl HistoryStore {
         if matching_url_ids.is_empty() {
             return 0;
         }
+        self.compact_visits();
         let before = self.visits.len();
         self.visits.retain(|v| !matching_url_ids.contains(&v.url_id));
         let removed = before - self.visits.len();
@@ -1015,6 +1189,8 @@ impl HistoryStore {
     /// Clears all history visits and URL records.
     pub fn clear_all(&mut self) {
         self.visits.clear();
+        self.visits_head = 0;
+        self.visits_sorted_by_id = true;
         self.urls.clear();
         self.url_to_id.clear();
     }
@@ -1033,6 +1209,7 @@ impl HistoryStore {
             .map(|u| u.id)
             .collect();
 
+        self.compact_visits();
         let before = self.visits.len();
         self.visits.retain(|v| {
             if excluded_url_ids.contains(&v.url_id) {
@@ -1055,7 +1232,7 @@ impl HistoryStore {
     fn reconcile_url_aggregates(&mut self) {
         // Recompute visit_count, typed_count, last_visit_unix, total_dwell_ms from live visits
         let mut agg: HashMap<u64, (u32, u32, u64, u64)> = HashMap::with_capacity(self.urls.len());
-        for v in &self.visits {
+        for v in &self.visits[self.visits_head..] {
             let is_typed = matches!(
                 v.transition_type,
                 VisitTransitionType::Typed | VisitTransitionType::Keyword
@@ -1108,7 +1285,7 @@ impl HistoryStore {
         let mut domain_agg: HashMap<&str, (usize, HashSet<u64>, u64)> = HashMap::new();
         let mut daily_agg: BTreeMap<(i64, u32, u32), (usize, u64)> = BTreeMap::new();
 
-        for v in &self.visits {
+        for v in self.active_visits() {
             if v.visit_time_unix < since_unix || v.visit_time_unix > now_unix + 86_400 {
                 continue;
             }
@@ -1180,37 +1357,44 @@ impl HistoryStore {
     // ------------------------------------------------------------------------
 
     pub fn export_json(&self) -> Result<String, HistoryStoreError> {
-        let mut joined: Vec<HistoryQueryItem> = Vec::with_capacity(self.visits.len());
-        for v in &self.visits {
+        let active = self.active_visits();
+        let mut pairs: Vec<(&HistoryVisitRecord, &HistoryUrlRecord)> =
+            Vec::with_capacity(active.len());
+        for v in active {
             if let Some(u) = self.urls.get(&v.url_id) {
-                joined.push(HistoryQueryItem {
-                    visit_id: v.id,
-                    url_id: u.id,
-                    url: u.url.clone(),
-                    title: u.title.clone(),
-                    domain: u.domain.clone(),
-                    visit_time_unix: v.visit_time_unix,
-                    transition_type: v.transition_type,
-                    referrer_visit_id: v.referrer_visit_id,
-                    dwell_time_ms: v.dwell_time_ms,
-                    search_query: v.search_query.clone(),
-                    visit_count: u.visit_count,
-                    typed_count: u.typed_count,
-                    favicon_url: u.favicon_url.clone(),
-                    match_score: 0,
-                });
+                pairs.push((v, u));
             }
         }
-        joined.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
+        pairs.sort_by(|a, b| b.0.visit_time_unix.cmp(&a.0.visit_time_unix));
+        let joined: Vec<HistoryQueryItemRef<'_>> = pairs
+            .into_iter()
+            .map(|(v, u)| HistoryQueryItemRef {
+                visit_id: v.id,
+                url_id: u.id,
+                url: u.url.as_str(),
+                title: u.title.as_str(),
+                domain: u.domain.as_str(),
+                visit_time_unix: v.visit_time_unix,
+                transition_type: v.transition_type,
+                referrer_visit_id: v.referrer_visit_id,
+                dwell_time_ms: v.dwell_time_ms,
+                search_query: v.search_query.as_deref(),
+                visit_count: u.visit_count,
+                typed_count: u.typed_count,
+                favicon_url: u.favicon_url.as_deref(),
+                match_score: 0,
+            })
+            .collect();
         Ok(serde_json::to_string_pretty(&joined)?)
     }
 
     pub fn export_csv(&self) -> String {
-        let mut out = String::with_capacity(self.visits.len() * 160 + 128);
+        let active = self.active_visits();
+        let mut out = String::with_capacity(active.len() * 160 + 128);
         out.push_str(
             "visit_id,url_id,visit_time_unix,visit_time_iso,url,title,domain,transition_type,dwell_time_ms,search_query\n",
         );
-        let mut visits_sorted: Vec<&HistoryVisitRecord> = self.visits.iter().collect();
+        let mut visits_sorted: Vec<&HistoryVisitRecord> = active.iter().collect();
         visits_sorted.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
 
         for v in visits_sorted {
@@ -1665,23 +1849,25 @@ impl PreparedHistoryTerm {
     }
 }
 
-fn extract_keywords(text: &str) -> HashSet<String> {
+fn extract_keywords(text: &str) -> Vec<String> {
     const STOP_WORDS: &[&str] = &[
         "the", "and", "for", "with", "from", "that", "this", "your", "have", "about", "into",
         "home", "page", "search", "results", "www", "http", "https", "com", "org", "net",
         "les", "des", "une", "pour", "dans", "avec", "sur", "par", "plus", "vous", "nous",
         "qui", "que", "est", "sont", "aux", "accueil", "recherche",
     ];
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if word.len() < 3 {
             continue;
         }
         let lower = word.to_lowercase();
         if lower.chars().count() >= 3 && !STOP_WORDS.contains(&lower.as_str()) {
-            out.insert(lower);
+            out.push(lower);
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -1727,7 +1913,10 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+fn atomic_write_with_backup<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), HistoryStoreError> {
     let mut tmp_name = path
         .file_name()
         .map(|s| s.to_os_string())
@@ -1735,14 +1924,33 @@ fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Err
     tmp_name.push(".tmp");
     let tmp_path = path.with_file_name(tmp_name);
     let bak_path = backup_path_for(path);
+    let mut bak_tmp_name = bak_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    bak_tmp_name.push(".tmp");
+    let bak_tmp_path = path.with_file_name(bak_tmp_name);
 
-    {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let write_res: Result<(), HistoryStoreError> = (|| {
+        let f = std::fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
+
     if path.exists() {
-        let _ = std::fs::copy(path, &bak_path);
+        let _ = std::fs::remove_file(&bak_tmp_path);
+        let staged = std::fs::hard_link(path, &bak_tmp_path).is_ok()
+            || std::fs::copy(path, &bak_tmp_path).is_ok();
+        if staged && std::fs::rename(&bak_tmp_path, &bak_path).is_err() {
+            let _ = std::fs::remove_file(&bak_tmp_path);
+        }
     }
     std::fs::rename(&tmp_path, path)?;
     Ok(())
@@ -2309,5 +2517,435 @@ mod tests {
         });
         assert_eq!(normal.total_matches, 1);
         assert_eq!(normal.items[0].url, "https://new.example/2024");
+    }
+
+    #[test]
+    fn test_opt05_amortized_eviction_aggregates_and_lazy_compaction() {
+        let mut store = HistoryStore::new(500);
+        let base_ts = 1_765_000_000u64;
+        let mut recorded_ids = Vec::with_capacity(1_500);
+
+        for i in 0..1_500usize {
+            let (url, title) = if i < 200 {
+                // Early-only URLs that must be completely evicted & removed from urls/url_to_id
+                (
+                    format!("https://early.example.org/p/{}", i % 40),
+                    format!("Early Page {}", i % 40),
+                )
+            } else if i % 5 == 0 {
+                // Recurring URLs across the eviction boundary
+                (
+                    format!("https://shared.example.org/doc/{}", i % 30),
+                    format!("Shared Doc {}", i % 30),
+                )
+            } else {
+                // Mix of unique and repeated URLs
+                (
+                    format!("https://pool.example.net/item/{}", i % 180),
+                    format!("Pool Item {}", i % 180),
+                )
+            };
+
+            let tt = match i % 4 {
+                0 => VisitTransitionType::Typed,
+                1 => VisitTransitionType::Link,
+                2 => VisitTransitionType::Keyword,
+                _ => VisitTransitionType::Reload,
+            };
+
+            // Intentionally inject out-of-order timestamps so some evicted visits had the max
+            // `last_visit_unix` for their URL (exercising the rare recompute branch).
+            let ts = if i % 17 == 0 {
+                base_ts + 50_000 + (i as u64)
+            } else {
+                base_ts + (i as u64) * 10
+            };
+
+            let sq = if i % 9 == 0 {
+                Some(format!("query term {}", i % 11))
+            } else {
+                None
+            };
+
+            let vid = store
+                .record_visit(&url, &title, tt, None, None, sq, ts)
+                .expect("visit recorded");
+            recorded_ids.push(vid);
+
+            if i % 3 == 0 {
+                assert!(store.add_dwell_time(vid, ((i % 7) as u64 + 1) * 1_500));
+            }
+        }
+
+        assert_eq!(store.visit_count(), 500);
+        assert_eq!(store.all_visits().len(), 500);
+        // 1,000 evictions < compact_threshold (1024), so lazy head offset is active
+        assert_eq!(store.visits_head, 1_000);
+        assert_eq!(store.url_count(), store.url_to_id.len());
+
+        // Compare bit-for-bit against a full reconcile_url_aggregates() recomputation
+        let mut expected = store.clone();
+        expected.reconcile_url_aggregates();
+        assert_eq!(store.url_count(), expected.url_count());
+        assert_eq!(store.url_to_id, expected.url_to_id);
+        for (uid, exp_rec) in &expected.urls {
+            let got = store.get_url_record(*uid).expect("url present");
+            assert_eq!(got.visit_count, exp_rec.visit_count, "visit_count mismatch for url {}", uid);
+            assert_eq!(got.typed_count, exp_rec.typed_count, "typed_count mismatch for url {}", uid);
+            assert_eq!(got.last_visit_unix, exp_rec.last_visit_unix, "last_visit_unix mismatch for url {}", uid);
+            assert_eq!(got.total_dwell_ms, exp_rec.total_dwell_ms, "total_dwell_ms mismatch for url {}", uid);
+        }
+
+        // Evicted visits must not be found by add_dwell_time; surviving first/last must succeed
+        assert!(!store.add_dwell_time(recorded_ids[0], 500));
+        assert!(!store.add_dwell_time(recorded_ids[999], 500));
+        assert!(store.add_dwell_time(recorded_ids[1_000], 2_500));
+        assert!(store.add_dwell_time(recorded_ids[1_499], 3_500));
+
+        // Verify persistence while visits_head > 0 writes only active visits and rotates .bak
+        let dir = temp_test_dir("opt05_evict_persist");
+        let path = store.save_to_dir(&dir).expect("save 1");
+        store.save_to_dir(&dir).expect("save 2");
+        assert!(backup_path_for(&path).exists());
+        let reloaded = HistoryStore::load_from_dir(&dir).expect("reload");
+        assert_eq!(reloaded.visit_count(), 500);
+        assert_eq!(reloaded.url_count(), store.url_count());
+        assert_eq!(reloaded.all_visits(), store.all_visits());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Push past the 1024 lazy compaction threshold and re-verify exact aggregate parity
+        for j in 0..50usize {
+            store.record_visit(
+                &format!("https://shared.example.org/doc/{}", j % 30),
+                &format!("Shared Doc {}", j % 30),
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                base_ts + 100_000 + (j as u64) * 5,
+            );
+        }
+        assert_eq!(store.visit_count(), 500);
+        assert!(store.visits_head < 1_024, "lazy compaction should have run");
+        let mut expected2 = store.clone();
+        expected2.reconcile_url_aggregates();
+        assert_eq!(store.url_count(), expected2.url_count());
+        assert_eq!(store.url_to_id, expected2.url_to_id);
+        for (uid, exp_rec) in &expected2.urls {
+            let got = store.get_url_record(*uid).expect("url present after compact");
+            assert_eq!(got.visit_count, exp_rec.visit_count);
+            assert_eq!(got.typed_count, exp_rec.typed_count);
+            assert_eq!(got.last_visit_unix, exp_rec.last_visit_unix);
+            assert_eq!(got.total_dwell_ms, exp_rec.total_dwell_ms);
+        }
+    }
+
+    #[test]
+    fn test_opt05_journeys_dense_window_equivalence_and_top_k() {
+        let mut store = HistoryStore::default();
+        let t0 = 1_766_000_000u64;
+
+        // Dense session A: 180 visits within 45 minutes sharing keywords, repeated URLs,
+        // search queries (including overlap with title keywords), and explicit referrer links.
+        let mut prev_vid: Option<u64> = None;
+        for i in 0..180u64 {
+            let (url, title, sq, ref_id) = if i % 15 == 0 {
+                // Unrelated domain/title pulled into session A via referrer chain
+                (
+                    format!("https://bridge{}.example/page", i),
+                    format!("Miscellaneous Entry {}", i),
+                    None,
+                    prev_vid,
+                )
+            } else if i % 3 == 0 {
+                (
+                    format!("https://rustdocs.example/chapter/{}", i % 12),
+                    "Rust Async Tokio Runtime Guide".to_string(),
+                    Some("rust tokio guide".to_string()),
+                    None,
+                )
+            } else {
+                (
+                    format!("https://blog{}.example/post/{}", i % 5, i % 20),
+                    format!("Deep Dive Tokio Futures Part {}", i % 20),
+                    None,
+                    None,
+                )
+            };
+            let vid = store
+                .record_visit(&url, &title, VisitTransitionType::Link, ref_id, None, sq, t0 + i * 10)
+                .unwrap();
+            store.add_dwell_time(vid, 1_000 + (i % 5) * 500);
+            prev_vid = Some(vid);
+        }
+
+        // Dense session B: 140 visits 3 hours later within 45 minutes linked by shared domain
+        let t1 = t0 + 3 * 3600;
+        for i in 0..140u64 {
+            let vid = store
+                .record_visit(
+                    &format!("https://kitchen.example/recipe/{}", i % 25),
+                    &format!("Unique Dish Number {}", i),
+                    VisitTransitionType::Link,
+                    None,
+                    None,
+                    None,
+                    t1 + i * 12,
+                )
+                .unwrap();
+            store.add_dwell_time(vid, 2_000);
+        }
+
+        // 14 additional distinct journeys spaced > 2 hours apart so total clusters > max_journeys (10)
+        for c in 0..14u64 {
+            let tc = t1 + (c + 2) * 2 * 3600;
+            for k in 0..3u64 {
+                store.record_visit(
+                    &format!("https://topic{}.example/item/{}", c, k),
+                    &format!("Topic{} Article Alpha{}", c, k),
+                    VisitTransitionType::Typed,
+                    None,
+                    None,
+                    None,
+                    tc + k * 60,
+                );
+            }
+        }
+
+        assert!(store.visit_count() >= 360);
+
+        let all_journeys = store.build_history_journeys(0);
+        let top10 = store.build_history_journeys(10);
+
+        // Expect 16 clusters: Session A + Session B + 14 distinct topic sessions
+        assert_eq!(all_journeys.len(), 16);
+        assert_eq!(top10.len(), 10);
+        assert_eq!(top10, all_journeys[..10]);
+
+        // Verify Session A and Session B merged cleanly into single clusters of 180 and 140 visits
+        let session_a = all_journeys
+            .iter()
+            .find(|j| j.visit_count == 180)
+            .expect("dense session A must cluster all 180 visits");
+        assert_eq!(session_a.start_unix, t0);
+        assert_eq!(session_a.end_unix, t0 + 179 * 10);
+        assert_eq!(session_a.title, "rust tokio guide");
+        // Verify newest-first ordering inside journey items
+        for w in session_a.items.windows(2) {
+            assert!(
+                (w[0].visit_time_unix, w[0].visit_id) >= (w[1].visit_time_unix, w[1].visit_id)
+            );
+        }
+
+        let session_b = all_journeys
+            .iter()
+            .find(|j| j.visit_count == 140)
+            .expect("dense session B must cluster all 140 visits");
+        assert_eq!(session_b.primary_domain, "kitchen.example");
+        assert_eq!(session_b.total_dwell_ms, 140 * 2_000);
+
+        // Verify journeys are strictly ordered by (end_unix DESC, visit_count DESC)
+        for w in top10.windows(2) {
+            assert!((w[0].end_unix, w[0].visit_count) >= (w[1].end_unix, w[1].visit_count));
+        }
+    }
+
+    #[test]
+    fn test_opt05_query_pagination_dedup_dwell_and_export_json_parity() {
+        let mut store = HistoryStore::default();
+        let base = 1_767_000_000u64;
+        let mut visit_ids = Vec::new();
+
+        // Insert 130 visits with out-of-order timestamps, timestamp ties, and repeated URLs
+        for i in 0..130u64 {
+            let url = format!("https://docs.example/section/{}", i % 25);
+            let title = if i % 2 == 0 {
+                format!("Rust Compiler Guide {}", i % 25)
+            } else {
+                format!("WebAssembly Runtime Notes {}", i % 25)
+            };
+            // Scrambled timestamps with intentional duplicates (every 5th shares a bucket)
+            let scrambled_ts = base + ((i * 37) % 43) * 60;
+            let vid = store
+                .record_visit(
+                    &url,
+                    &title,
+                    if i % 3 == 0 {
+                        VisitTransitionType::Typed
+                    } else {
+                        VisitTransitionType::Link
+                    },
+                    None,
+                    Some("https://docs.example/favicon.ico".into()),
+                    None,
+                    scrambled_ts,
+                )
+                .unwrap();
+            visit_ids.push(vid);
+        }
+
+        // Special dedup + search_query case: older visit matches via search_query, newer visit
+        // to the same URL has no search_query and does NOT match "needleunique".
+        let older_sq_vid = store
+            .record_visit(
+                "https://special.example/page",
+                "Generic Portal",
+                VisitTransitionType::Generated,
+                None,
+                None,
+                Some("needleunique query".into()),
+                base + 500,
+            )
+            .unwrap();
+        let newer_no_sq_vid = store
+            .record_visit(
+                "https://special.example/page",
+                "Generic Portal",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                base + 600,
+            )
+            .unwrap();
+
+        // Test add_dwell_time at beginning, middle, end, and missing ID (binary search path)
+        assert!(store.visits_sorted_by_id);
+        assert!(store.add_dwell_time(visit_ids[0], 1_111));
+        assert!(store.add_dwell_time(visit_ids[65], 2_222));
+        assert!(store.add_dwell_time(newer_no_sq_vid, 3_333));
+        assert!(!store.add_dwell_time(999_999, 1_000));
+        assert!(!store.add_dwell_time(visit_ids[0], 0));
+
+        // Verify fallback path when visits_sorted_by_id is false
+        let mut unsorted_clone = store.clone();
+        unsorted_clone.visits_sorted_by_id = false;
+        assert!(unsorted_clone.add_dwell_time(visit_ids[0], 4_444));
+        assert!(unsorted_clone.add_dwell_time(newer_no_sq_vid, 5_555));
+        assert!(!unsorted_clone.add_dwell_time(999_999, 100));
+
+        // Pagination parity without query terms (offset 0..50, 50..100, 100..150 vs full)
+        let full = store.query(&HistoryQueryParams {
+            offset: 0,
+            limit: 500,
+            ..Default::default()
+        });
+        assert_eq!(full.total_matches, 132);
+        let p0 = store.query(&HistoryQueryParams {
+            offset: 0,
+            limit: 50,
+            ..Default::default()
+        });
+        let p1 = store.query(&HistoryQueryParams {
+            offset: 50,
+            limit: 50,
+            ..Default::default()
+        });
+        let p2 = store.query(&HistoryQueryParams {
+            offset: 100,
+            limit: 50,
+            ..Default::default()
+        });
+        assert_eq!(p0.items.len(), 50);
+        assert!(p0.has_more);
+        assert_eq!(p1.items.len(), 50);
+        assert!(p1.has_more);
+        assert_eq!(p2.items.len(), 32);
+        assert!(!p2.has_more);
+
+        let mut stitched = Vec::new();
+        stitched.extend(p0.items);
+        stitched.extend(p1.items);
+        stitched.extend(p2.items);
+        assert_eq!(stitched, full.items);
+        for w in full.items.windows(2) {
+            assert!(
+                (w[0].visit_time_unix, w[0].visit_id) >= (w[1].visit_time_unix, w[1].visit_id)
+            );
+        }
+
+        // Pagination parity WITH fuzzy query terms (exercises url_score_cache + top-K sort)
+        let q_full = store.query(&HistoryQueryParams {
+            query: "docs.example".into(),
+            offset: 0,
+            limit: 500,
+            ..Default::default()
+        });
+        let q_p0 = store.query(&HistoryQueryParams {
+            query: "docs.example".into(),
+            offset: 0,
+            limit: 50,
+            ..Default::default()
+        });
+        let q_p1 = store.query(&HistoryQueryParams {
+            query: "docs.example".into(),
+            offset: 50,
+            limit: 50,
+            ..Default::default()
+        });
+        let q_p2 = store.query(&HistoryQueryParams {
+            query: "docs.example".into(),
+            offset: 100,
+            limit: 50,
+            ..Default::default()
+        });
+        let mut q_stitched = Vec::new();
+        q_stitched.extend(q_p0.items);
+        q_stitched.extend(q_p1.items);
+        q_stitched.extend(q_p2.items);
+        assert_eq!(q_stitched, q_full.items);
+
+        // Deduplication with fuzzy search_query edge case
+        let dedup_special = store.query(&HistoryQueryParams {
+            query: "needleunique".into(),
+            deduplicate_urls: true,
+            ..Default::default()
+        });
+        assert_eq!(dedup_special.total_matches, 1);
+        assert_eq!(dedup_special.items[0].visit_id, older_sq_vid);
+
+        // Deduplication on repeated URLs returns unique url_ids only
+        let dedup_all = store.query(&HistoryQueryParams {
+            query: "docs.example".into(),
+            deduplicate_urls: true,
+            limit: 500,
+            ..Default::default()
+        });
+        assert_eq!(dedup_all.total_matches, 25);
+        let unique_ids: HashSet<u64> = dedup_all.items.iter().map(|it| it.url_id).collect();
+        assert_eq!(unique_ids.len(), 25);
+
+        // export_json() exact byte-for-byte parity with owned Vec<HistoryQueryItem>
+        let exported_json = store.export_json().expect("export_json");
+        let parsed_items: Vec<HistoryQueryItem> =
+            serde_json::from_str(&exported_json).expect("valid HistoryQueryItem JSON");
+        assert_eq!(parsed_items.len(), store.visit_count());
+
+        let mut reference_items: Vec<HistoryQueryItem> = store
+            .all_visits()
+            .iter()
+            .filter_map(|v| {
+                let u = store.get_url_record(v.url_id)?;
+                Some(HistoryQueryItem {
+                    visit_id: v.id,
+                    url_id: u.id,
+                    url: u.url.clone(),
+                    title: u.title.clone(),
+                    domain: u.domain.clone(),
+                    visit_time_unix: v.visit_time_unix,
+                    transition_type: v.transition_type,
+                    referrer_visit_id: v.referrer_visit_id,
+                    dwell_time_ms: v.dwell_time_ms,
+                    search_query: v.search_query.clone(),
+                    visit_count: u.visit_count,
+                    typed_count: u.typed_count,
+                    favicon_url: u.favicon_url.clone(),
+                    match_score: 0,
+                })
+            })
+            .collect();
+        reference_items.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
+        let expected_json = serde_json::to_string_pretty(&reference_items).unwrap();
+        assert_eq!(exported_json, expected_json);
     }
 }
