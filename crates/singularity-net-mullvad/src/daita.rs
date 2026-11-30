@@ -5,6 +5,7 @@
 //! dummy cover frames during burst transitions.
 
 use thiserror::Error;
+use zeroize::Zeroize;
 
 pub const DAITA_MAGIC_DATA_FRAME: u8 = 0xD1;
 pub const DAITA_MAGIC_COVER_DUMMY: u8 = 0xD0;
@@ -115,6 +116,44 @@ pub fn unpad_daita_frame(frame: &[u8]) -> Result<Option<Vec<u8>>, DaitaError> {
     }
 }
 
+/// Unpads a decrypted DAITA frame in-place without allocating a second buffer.
+///
+/// - Returns `Ok(true)` when `frame` holds a valid data payload, compacted to `frame[..len]` with
+///   trailing padding/header bytes zeroized prior to truncation.
+/// - Returns `Ok(false)` when `frame` is a Maybenot cover dummy packet (`frame` is zeroized and cleared).
+/// - Returns `Err(DaitaError::MalformedFrame)` on malformed header/length (`frame` is zeroized and cleared).
+pub(crate) fn unpad_daita_frame_in_place(frame: &mut Vec<u8>) -> Result<bool, DaitaError> {
+    if frame.len() < 3 {
+        frame.zeroize();
+        frame.clear();
+        return Err(DaitaError::MalformedFrame);
+    }
+    match frame[0] {
+        DAITA_MAGIC_COVER_DUMMY => {
+            frame.zeroize();
+            frame.clear();
+            Ok(false)
+        }
+        DAITA_MAGIC_DATA_FRAME => {
+            let len = u16::from_be_bytes([frame[1], frame[2]]) as usize;
+            if 3 + len > frame.len() {
+                frame.zeroize();
+                frame.clear();
+                return Err(DaitaError::MalformedFrame);
+            }
+            frame.copy_within(3..3 + len, 0);
+            frame[len..].zeroize();
+            frame.truncate(len);
+            Ok(true)
+        }
+        _ => {
+            frame.zeroize();
+            frame.clear();
+            Err(DaitaError::MalformedFrame)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +191,58 @@ mod tests {
             pad_daita_frame(&too_long, 65_535),
             Err(DaitaError::PayloadExceedsBlockSize { .. })
         ));
+    }
+
+    #[test]
+    fn test_unpad_daita_frame_in_place_empty_max_dummy_and_malformed() {
+        // 1. Empty payload round-trip in-place (preserving allocation pointer)
+        let mut empty_frame = pad_daita_frame(b"", 1360).expect("pad empty");
+        let empty_ptr = empty_frame.as_ptr();
+        assert_eq!(unpad_daita_frame_in_place(&mut empty_frame), Ok(true));
+        assert!(empty_frame.is_empty());
+        assert_eq!(empty_frame.as_ptr(), empty_ptr);
+
+        // 2. Typical payload matches `unpad_daita_frame`
+        let msg = b"Singularity DAITA in-place unpad payload";
+        let expected = pad_daita_frame(msg, 1360).expect("pad msg");
+        let mut in_place = expected.clone();
+        let in_place_ptr = in_place.as_ptr();
+        assert_eq!(unpad_daita_frame_in_place(&mut in_place), Ok(true));
+        assert_eq!(in_place, msg);
+        assert_eq!(in_place.as_ptr(), in_place_ptr);
+        assert_eq!(
+            unpad_daita_frame(&expected).expect("unpad").expect("data"),
+            in_place
+        );
+
+        // 3. Maximal u16 payload (65_532 bytes in 65_535-byte block)
+        let max_payload: Vec<u8> = (0..65_532usize).map(|i| (i % 251) as u8).collect();
+        let mut max_frame = pad_daita_frame(&max_payload, 65_535).expect("pad max");
+        let max_ptr = max_frame.as_ptr();
+        assert_eq!(unpad_daita_frame_in_place(&mut max_frame), Ok(true));
+        assert_eq!(max_frame, max_payload);
+        assert_eq!(max_frame.as_ptr(), max_ptr);
+
+        // 4. Maybenot cover dummy frame (0xD0) -> Ok(false) and cleared
+        let mut dummy = synthesize_daita_cover_packet(1360);
+        assert_eq!(dummy[0], DAITA_MAGIC_COVER_DUMMY);
+        assert_eq!(unpad_daita_frame_in_place(&mut dummy), Ok(false));
+        assert!(dummy.is_empty());
+
+        // 5. Malformed frames: too short (< 3), unknown magic, truncated length
+        for bad in [
+            vec![],
+            vec![DAITA_MAGIC_DATA_FRAME],
+            vec![DAITA_MAGIC_DATA_FRAME, 0x00],
+            vec![0xFF, 0x00, 0x01, 0x42],
+            vec![DAITA_MAGIC_DATA_FRAME, 0x00, 0x05, 0x01, 0x02],
+        ] {
+            let mut buf = bad;
+            assert_eq!(
+                unpad_daita_frame_in_place(&mut buf),
+                Err(DaitaError::MalformedFrame)
+            );
+            assert!(buf.is_empty());
+        }
     }
 }

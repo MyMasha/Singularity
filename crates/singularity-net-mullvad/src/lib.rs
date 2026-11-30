@@ -15,6 +15,7 @@ pub use account::{
 };
 pub use daita::{pad_daita_frame, synthesize_daita_cover_packet, unpad_daita_frame, DaitaError};
 pub use killswitch::{AtomicSocketKillSwitch, KillSwitchBlockReason};
+use crate::proxy_bridge::{parsed_host_matches_pattern, ParsedHost};
 pub use proxy_bridge::{
     host_matches_pattern, is_onion_host, resolve_route_for_request, LoopbackBridgeStatus,
     LoopbackProxyBridge, ProxyBridgeError, ProxyMode, ProxyProfileConfig, ProxyScheme,
@@ -383,8 +384,10 @@ impl MullvadVpnController {
             };
         }
 
+        let parsed = ParsedHost::parse(host);
+
         // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default)
-        if is_onion_host(host) {
+        if parsed.is_onion() {
             if self.tor_onion_config.enabled {
                 return RouteDecision::TorOnionSocks5h {
                     socks5h_host: self.tor_onion_config.socks5h_host.clone(),
@@ -402,7 +405,7 @@ impl MullvadVpnController {
 
         // 2. Domain-level split-tunnel rules (first matching enabled rule wins)
         for rule in &self.split_tunnel_domain_rules {
-            if rule.matches_host(host) {
+            if rule.enabled && parsed_host_matches_pattern(&parsed, &rule.pattern) {
                 return match &rule.target {
                     SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect {
                         reason: format!("Matched domain rule '{}'", rule.pattern),
