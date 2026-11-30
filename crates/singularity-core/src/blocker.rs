@@ -573,12 +573,13 @@ struct RuleOptions {
     first_party_only: bool,
     important: bool,
     badfilter: bool,
+    has_unsupported_option: bool,
     resource_type_mask: u8,
     excluded_resource_type_mask: u8,
     include_domains: Vec<String>,
     exclude_domains: Vec<String>,
     csp: Option<String>,
-    removeparam: Option<String>,
+    removeparam: Option<RemoveParamMatcher>,
     redirect: Option<String>,
     canonical_key: String,
 }
@@ -595,19 +596,25 @@ impl RuleOptions {
                 continue;
             }
             if let Some(dom_list) = strip_ascii_prefix_ci(trimmed, "domain=") {
+                let mut parsed_any = false;
                 for dom in dom_list.split('|') {
                     let d = to_ascii_lowercase_cow(dom.trim());
                     if let Some(exc) = d.strip_prefix('~') {
                         let clean = exc.trim_end_matches('.');
                         if !clean.is_empty() {
                             opts.exclude_domains.push(clean.to_string());
+                            parsed_any = true;
                         }
                     } else {
                         let clean = d.trim_end_matches('.');
                         if !clean.is_empty() {
                             opts.include_domains.push(clean.to_string());
+                            parsed_any = true;
                         }
                     }
+                }
+                if !parsed_any {
+                    opts.has_unsupported_option = true;
                 }
                 continue;
             }
@@ -615,11 +622,17 @@ impl RuleOptions {
                 let v = csp_val.trim();
                 if !v.is_empty() {
                     opts.csp = Some(v.to_string());
+                } else {
+                    opts.has_unsupported_option = true;
                 }
                 continue;
             }
             if let Some(rp_val) = strip_ascii_prefix_ci(trimmed, "removeparam=") {
-                opts.removeparam = Some(rp_val.trim().to_string());
+                if let Some(matcher) = parse_removeparam_matcher(rp_val.trim()) {
+                    opts.removeparam = Some(matcher);
+                } else {
+                    opts.has_unsupported_option = true;
+                }
                 continue;
             }
             if let Some(redir) = strip_ascii_prefix_ci(trimmed, "redirect=")
@@ -628,6 +641,8 @@ impl RuleOptions {
                 let v = redir.trim();
                 if !v.is_empty() {
                     opts.redirect = Some(v.to_string());
+                } else {
+                    opts.has_unsupported_option = true;
                 }
                 continue;
             }
@@ -638,7 +653,8 @@ impl RuleOptions {
                 "~third-party" | "first-party" | "1p" => opts.first_party_only = true,
                 "important" => opts.important = true,
                 "badfilter" => opts.badfilter = true,
-                "removeparam" => opts.removeparam = Some("*".to_string()),
+                "csp" => opts.csp = Some("*".to_string()),
+                "removeparam" => opts.removeparam = Some(RemoveParamMatcher::All),
                 "script" => opts.resource_type_mask |= NetworkResourceType::Script.bit(),
                 "~script" => opts.excluded_resource_type_mask |= NetworkResourceType::Script.bit(),
                 "stylesheet" | "css" => {
@@ -675,7 +691,12 @@ impl RuleOptions {
                 "document" | "doc" => {
                     opts.resource_type_mask |= NetworkResourceType::MainFrameDocument.bit()
                 }
-                _ => {}
+                "~document" | "~doc" => {
+                    opts.excluded_resource_type_mask |= NetworkResourceType::MainFrameDocument.bit()
+                }
+                _ => {
+                    opts.has_unsupported_option = true;
+                }
             }
         }
         opts
@@ -737,18 +758,31 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> 
 }
 
 /// Splits `$opt1,opt2,csp=script-src 'self',domain=a.com|b.com` on commas,
-/// while preserving commas inside `$csp=...` or `$removeparam=/.../` if present.
+/// while preserving commas inside regex option values like `$removeparam=/.../`.
 fn split_options_preserving_values(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = raw.as_bytes();
     let mut start = 0usize;
-    let mut in_regex = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'/' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_regex = !in_regex;
-        } else if b == b',' && !in_regex {
+        if b == b'=' {
+            let regex_start = if bytes.get(i + 1) == Some(&b'/') {
+                Some(i + 1)
+            } else if bytes.get(i + 1) == Some(&b'~') && bytes.get(i + 2) == Some(&b'/') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(open_slash) = regex_start {
+                if let Some(close_slash) = skip_regex_literal(bytes, open_slash) {
+                    i = close_slash + 1;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        } else if b == b',' {
             parts.push(&raw[start..i]);
             start = i + 1;
         }
@@ -795,8 +829,635 @@ struct CspRule {
 struct RemoveParamRule {
     domain_anchor: Option<String>,
     url_pattern: Option<String>,
-    param_spec: String,
+    matcher: RemoveParamMatcher,
     options: RuleOptions,
+    is_exception: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RemoveParamMatcher {
+    All,
+    Exact(String),
+    Prefix(String),
+    Regex(SimpleRegex),
+    Negated(Box<RemoveParamMatcher>),
+}
+
+impl RemoveParamMatcher {
+    fn is_wildcard(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    fn matches(&self, key: &str, pair: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exact(spec) => key.eq_ignore_ascii_case(spec),
+            Self::Prefix(prefix) => strip_ascii_prefix_ci(key, prefix).is_some(),
+            Self::Regex(re) => re.is_match(key) || re.is_match(pair),
+            Self::Negated(inner) => !inner.matches(key, pair),
+        }
+    }
+}
+
+fn parse_removeparam_matcher(spec: &str) -> Option<RemoveParamMatcher> {
+    if spec.is_empty() {
+        return None;
+    }
+    if spec == "*" {
+        return Some(RemoveParamMatcher::All);
+    }
+    if let Some(rest) = spec.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('~') {
+            return None;
+        }
+        return parse_removeparam_positive_matcher(rest)
+            .map(|inner| RemoveParamMatcher::Negated(Box::new(inner)));
+    }
+    parse_removeparam_positive_matcher(spec)
+}
+
+fn parse_removeparam_positive_matcher(spec: &str) -> Option<RemoveParamMatcher> {
+    if spec.is_empty() {
+        return None;
+    }
+    if spec.starts_with('/') {
+        let (pattern, case_insensitive) = parse_removeparam_regex_literal(spec)?;
+        let re = SimpleRegex::compile(pattern, case_insensitive)?;
+        return Some(RemoveParamMatcher::Regex(re));
+    }
+    if let Some(prefix) = spec.strip_suffix('*') {
+        if prefix.is_empty() {
+            return Some(RemoveParamMatcher::All);
+        }
+        return Some(RemoveParamMatcher::Prefix(prefix.to_string()));
+    }
+    Some(RemoveParamMatcher::Exact(spec.to_string()))
+}
+
+fn parse_removeparam_regex_literal(spec: &str) -> Option<(&str, bool)> {
+    let bytes = spec.as_bytes();
+    let close_slash = skip_regex_literal(bytes, 0)?;
+    let pattern = &spec[1..close_slash];
+    if pattern.is_empty() {
+        return None;
+    }
+    let flags = &spec[close_slash + 1..];
+    let mut case_insensitive = false;
+    for b in flags.bytes() {
+        match b {
+            b'i' => case_insensitive = true,
+            b'g' | b'm' | b's' | b'u' => {}
+            _ => return None,
+        }
+    }
+    Some((pattern, case_insensitive))
+}
+
+const MAX_REGEX_PATTERN_LEN: usize = 256;
+const MAX_REGEX_DEPTH: usize = 32;
+const MAX_NFA_STATES: usize = 512;
+const MAX_REPEAT_BOUND: usize = 32;
+
+#[derive(Debug, Clone)]
+enum CharClassItem {
+    Single(char),
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl CharClassItem {
+    fn matches(&self, ch: char, case_insensitive: bool) -> bool {
+        match *self {
+            Self::Single(c) => chars_match(ch, c, case_insensitive),
+            Self::Range(lo, hi) => {
+                (lo..=hi).contains(&ch)
+                    || (case_insensitive
+                        && ((lo..=hi).contains(&ch.to_ascii_lowercase())
+                            || (lo..=hi).contains(&ch.to_ascii_uppercase())))
+            }
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_ascii_whitespace(),
+            Self::NonSpace => !ch.is_ascii_whitespace(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RegexAtom {
+    Any,
+    Literal(char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+    CharClass {
+        negated: bool,
+        items: Vec<CharClassItem>,
+    },
+}
+
+impl RegexAtom {
+    fn matches(&self, ch: char, case_insensitive: bool) -> bool {
+        match self {
+            Self::Any => ch != '\n' && ch != '\r',
+            Self::Literal(c) => chars_match(ch, *c, case_insensitive),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_ascii_whitespace(),
+            Self::NonSpace => !ch.is_ascii_whitespace(),
+            Self::CharClass { negated, items } => {
+                let matched = items.iter().any(|item| item.matches(ch, case_insensitive));
+                if *negated { !matched } else { matched }
+            }
+        }
+    }
+}
+
+#[inline]
+fn chars_match(a: char, b: char, case_insensitive: bool) -> bool {
+    a == b || (case_insensitive && a.eq_ignore_ascii_case(&b))
+}
+
+#[derive(Debug, Clone)]
+enum RegexAst {
+    Empty,
+    StartAnchor,
+    EndAnchor,
+    Atom(RegexAtom),
+    Seq(Vec<RegexAst>),
+    Alt(Vec<RegexAst>),
+    ZeroOrOne(Box<RegexAst>),
+    ZeroOrMore(Box<RegexAst>),
+    OneOrMore(Box<RegexAst>),
+}
+
+#[derive(Debug, Clone)]
+enum NfaState {
+    Match,
+    Nop(usize),
+    Atom { atom: RegexAtom, next: usize },
+    Split(usize, usize),
+    StartAnchor(usize),
+    EndAnchor(usize),
+}
+
+/// Linear-time Thompson NFA regex matcher for `$removeparam=/.../` rules (immune to ReDoS).
+#[derive(Debug, Clone)]
+struct SimpleRegex {
+    states: Vec<NfaState>,
+    start: usize,
+    case_insensitive: bool,
+}
+
+struct RegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> RegexParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse_expr(&mut self) -> Option<RegexAst> {
+        let mut branches = vec![self.parse_branch()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_branch()?);
+        }
+        if branches.len() == 1 {
+            branches.pop()
+        } else {
+            Some(RegexAst::Alt(branches))
+        }
+    }
+
+    fn parse_branch(&mut self) -> Option<RegexAst> {
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == '|' || ch == ')' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let quantified = self.parse_quantifier(atom)?;
+            items.push(quantified);
+        }
+        match items.len() {
+            0 => Some(RegexAst::Empty),
+            1 => items.pop(),
+            _ => Some(RegexAst::Seq(items)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Option<RegexAst> {
+        let ch = self.next_char()?;
+        match ch {
+            '^' => Some(RegexAst::StartAnchor),
+            '$' => Some(RegexAst::EndAnchor),
+            '.' => Some(RegexAst::Atom(RegexAtom::Any)),
+            '(' => {
+                if self.depth >= MAX_REGEX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    // Only non-capturing groups `(?:...)` are supported
+                    if self.next_char() != Some(':') {
+                        return None;
+                    }
+                }
+                let inner = self.parse_expr()?;
+                if self.next_char() != Some(')') {
+                    return None;
+                }
+                self.depth -= 1;
+                Some(inner)
+            }
+            '[' => self.parse_char_class(),
+            '\\' => self.parse_escape_atom(),
+            '*' | '+' | '?' | ')' => None,
+            other => Some(RegexAst::Atom(RegexAtom::Literal(other))),
+        }
+    }
+
+    fn parse_escape_atom(&mut self) -> Option<RegexAst> {
+        let esc = self.next_char()?;
+        let atom = match esc {
+            'd' => RegexAtom::Digit,
+            'D' => RegexAtom::NonDigit,
+            'w' => RegexAtom::Word,
+            'W' => RegexAtom::NonWord,
+            's' => RegexAtom::Space,
+            'S' => RegexAtom::NonSpace,
+            't' => RegexAtom::Literal('\t'),
+            'n' => RegexAtom::Literal('\n'),
+            'r' => RegexAtom::Literal('\r'),
+            other => RegexAtom::Literal(other),
+        };
+        Some(RegexAst::Atom(atom))
+    }
+
+    fn parse_char_class_item(&mut self) -> Option<CharClassItem> {
+        let ch = self.next_char()?;
+        if ch == '\\' {
+            let esc = self.next_char()?;
+            return Some(match esc {
+                'd' => CharClassItem::Digit,
+                'D' => CharClassItem::NonDigit,
+                'w' => CharClassItem::Word,
+                'W' => CharClassItem::NonWord,
+                's' => CharClassItem::Space,
+                'S' => CharClassItem::NonSpace,
+                't' => CharClassItem::Single('\t'),
+                'n' => CharClassItem::Single('\n'),
+                'r' => CharClassItem::Single('\r'),
+                other => CharClassItem::Single(other),
+            });
+        }
+        Some(CharClassItem::Single(ch))
+    }
+
+    fn parse_char_class(&mut self) -> Option<RegexAst> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        loop {
+            let next = self.peek()?;
+            if next == ']' && !items.is_empty() {
+                self.pos += 1;
+                break;
+            }
+            let item = self.parse_char_class_item()?;
+            if let CharClassItem::Single(start) = item {
+                if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                    self.pos += 1;
+                    let end_item = self.parse_char_class_item()?;
+                    if let CharClassItem::Single(end) = end_item {
+                        if start > end {
+                            return None;
+                        }
+                        items.push(CharClassItem::Range(start, end));
+                        continue;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            items.push(item);
+        }
+        Some(RegexAst::Atom(RegexAtom::CharClass { negated, items }))
+    }
+
+    fn parse_quantifier(&mut self, atom: RegexAst) -> Option<RegexAst> {
+        let is_anchor = matches!(atom, RegexAst::StartAnchor | RegexAst::EndAnchor);
+        let result = match self.peek() {
+            Some('*') => {
+                if is_anchor {
+                    return None;
+                }
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                RegexAst::ZeroOrMore(Box::new(atom))
+            }
+            Some('+') => {
+                if is_anchor {
+                    return None;
+                }
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                RegexAst::OneOrMore(Box::new(atom))
+            }
+            Some('?') => {
+                if is_anchor {
+                    return None;
+                }
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                RegexAst::ZeroOrOne(Box::new(atom))
+            }
+            Some('{') => match self.try_parse_brace_quantifier() {
+                Err(()) => return None,
+                Ok(None) => atom,
+                Ok(Some((min, max_opt))) => {
+                    if is_anchor {
+                        return None;
+                    }
+                    if self.peek() == Some('?') {
+                        self.pos += 1;
+                    }
+                    let mut seq = Vec::new();
+                    for _ in 0..min {
+                        seq.push(atom.clone());
+                    }
+                    match max_opt {
+                        None => seq.push(RegexAst::ZeroOrMore(Box::new(atom))),
+                        Some(max) => {
+                            for _ in min..max {
+                                seq.push(RegexAst::ZeroOrOne(Box::new(atom.clone())));
+                            }
+                        }
+                    }
+                    match seq.len() {
+                        0 => RegexAst::Empty,
+                        1 => seq.pop().unwrap(),
+                        _ => RegexAst::Seq(seq),
+                    }
+                }
+            },
+            _ => atom,
+        };
+        Some(result)
+    }
+
+    fn try_parse_brace_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, ()> {
+        let saved = self.pos;
+        if self.next_char() != Some('{') {
+            return Ok(None);
+        }
+        let min = match self.parse_digits() {
+            Some(v) => v,
+            None => {
+                self.pos = saved;
+                return Ok(None);
+            }
+        };
+        match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                if min > MAX_REPEAT_BOUND {
+                    return Err(());
+                }
+                Ok(Some((min, Some(min))))
+            }
+            Some(',') => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    if min > MAX_REPEAT_BOUND {
+                        return Err(());
+                    }
+                    return Ok(Some((min, None)));
+                }
+                let max = match self.parse_digits() {
+                    Some(v) => v,
+                    None => {
+                        self.pos = saved;
+                        return Ok(None);
+                    }
+                };
+                if self.peek() != Some('}') {
+                    self.pos = saved;
+                    return Ok(None);
+                }
+                self.pos += 1;
+                if min > max || max > MAX_REPEAT_BOUND {
+                    return Err(());
+                }
+                Ok(Some((min, Some(max))))
+            }
+            _ => {
+                self.pos = saved;
+                Ok(None)
+            }
+        }
+    }
+
+    fn parse_digits(&mut self) -> Option<usize> {
+        let mut val = 0usize;
+        let mut count = 0usize;
+        while let Some(ch) = self.peek() {
+            if let Some(d) = ch.to_digit(10) {
+                self.pos += 1;
+                val = val.saturating_mul(10).saturating_add(d as usize);
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count > 0 { Some(val) } else { None }
+    }
+}
+
+impl SimpleRegex {
+    fn compile(pattern: &str, case_insensitive: bool) -> Option<Self> {
+        if pattern.is_empty() || pattern.len() > MAX_REGEX_PATTERN_LEN {
+            return None;
+        }
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut parser = RegexParser {
+            chars: &chars,
+            pos: 0,
+            depth: 0,
+        };
+        let ast = parser.parse_expr()?;
+        if parser.pos != chars.len() {
+            return None;
+        }
+        let mut states = vec![NfaState::Match];
+        let start = Self::compile_ast(&mut states, &ast, 0)?;
+        Some(Self {
+            states,
+            start,
+            case_insensitive,
+        })
+    }
+
+    fn push_state(states: &mut Vec<NfaState>, state: NfaState) -> Option<usize> {
+        if states.len() >= MAX_NFA_STATES {
+            return None;
+        }
+        let idx = states.len();
+        states.push(state);
+        Some(idx)
+    }
+
+    fn compile_ast(states: &mut Vec<NfaState>, node: &RegexAst, next: usize) -> Option<usize> {
+        match node {
+            RegexAst::Empty => Some(next),
+            RegexAst::StartAnchor => Self::push_state(states, NfaState::StartAnchor(next)),
+            RegexAst::EndAnchor => Self::push_state(states, NfaState::EndAnchor(next)),
+            RegexAst::Atom(atom) => Self::push_state(
+                states,
+                NfaState::Atom {
+                    atom: atom.clone(),
+                    next,
+                },
+            ),
+            RegexAst::Seq(items) => {
+                let mut cur = next;
+                for item in items.iter().rev() {
+                    cur = Self::compile_ast(states, item, cur)?;
+                }
+                Some(cur)
+            }
+            RegexAst::Alt(branches) => {
+                let mut iter = branches.iter().rev();
+                let last = iter.next()?;
+                let mut cur = Self::compile_ast(states, last, next)?;
+                for branch in iter {
+                    let branch_start = Self::compile_ast(states, branch, next)?;
+                    cur = Self::push_state(states, NfaState::Split(branch_start, cur))?;
+                }
+                Some(cur)
+            }
+            RegexAst::ZeroOrOne(inner) => {
+                let inner_start = Self::compile_ast(states, inner, next)?;
+                Self::push_state(states, NfaState::Split(inner_start, next))
+            }
+            RegexAst::ZeroOrMore(inner) => {
+                let split_idx = Self::push_state(states, NfaState::Nop(0))?;
+                let inner_start = Self::compile_ast(states, inner, split_idx)?;
+                states[split_idx] = NfaState::Split(inner_start, next);
+                Some(split_idx)
+            }
+            RegexAst::OneOrMore(inner) => {
+                let split_idx = Self::push_state(states, NfaState::Nop(0))?;
+                let inner_start = Self::compile_ast(states, inner, split_idx)?;
+                states[split_idx] = NfaState::Split(inner_start, next);
+                Some(inner_start)
+            }
+        }
+    }
+
+    fn is_match(&self, input: &str) -> bool {
+        let chars: Vec<char> = input.chars().collect();
+        let mut current = Vec::new();
+        let mut expanded = Vec::new();
+        let mut next = Vec::new();
+        let mut visited = vec![false; self.states.len()];
+
+        for pos in 0..=chars.len() {
+            current.push(self.start);
+            expanded.clear();
+            for &st in &current {
+                if !visited[st] {
+                    visited[st] = true;
+                    expanded.push(st);
+                }
+            }
+            let mut idx = 0usize;
+            while idx < expanded.len() {
+                let st = expanded[idx];
+                idx += 1;
+                match &self.states[st] {
+                    NfaState::Nop(target) if !visited[*target] => {
+                        visited[*target] = true;
+                        expanded.push(*target);
+                    }
+                    NfaState::Split(a, b) => {
+                        if !visited[*a] {
+                            visited[*a] = true;
+                            expanded.push(*a);
+                        }
+                        if !visited[*b] {
+                            visited[*b] = true;
+                            expanded.push(*b);
+                        }
+                    }
+                    NfaState::StartAnchor(target) if pos == 0 && !visited[*target] => {
+                        visited[*target] = true;
+                        expanded.push(*target);
+                    }
+                    NfaState::EndAnchor(target) if pos == chars.len() && !visited[*target] => {
+                        visited[*target] = true;
+                        expanded.push(*target);
+                    }
+                    _ => {}
+                }
+            }
+            if visited[0] {
+                return true;
+            }
+            for &st in &expanded {
+                visited[st] = false;
+            }
+            if pos == chars.len() {
+                break;
+            }
+            next.clear();
+            let ch = chars[pos];
+            for &st in &expanded {
+                if let NfaState::Atom { atom, next: target } = &self.states[st] {
+                    if atom.matches(ch, self.case_insensitive) {
+                        next.push(*target);
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+            next.clear();
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1256,7 +1917,7 @@ impl UBlockNetworkEngine {
             }
 
             // 4. Network filter rules
-            let (rule_body, options) = match split_network_rule_and_options(rule) {
+            let (rule_body, mut options) = match split_network_rule_and_options(rule) {
                 Some((body, opt_str)) => {
                     let key = canonical_network_rule_key(body);
                     (body, RuleOptions::parse(opt_str, key))
@@ -1273,6 +1934,10 @@ impl UBlockNetworkEngine {
                 }
             };
 
+            if options.has_unsupported_option {
+                continue;
+            }
+
             if options.badfilter {
                 self.badfilter_keys.insert(options.canonical_key);
                 stats.badfilter_rules_added += 1;
@@ -1281,8 +1946,11 @@ impl UBlockNetworkEngine {
             }
 
             // Handle `$csp=...` directives (document header injection, does not block request itself)
-            if let Some(directive) = options.csp.clone() {
+            if let Some(directive) = options.csp.take() {
                 let is_exception = rule_body.starts_with("@@");
+                if !is_exception && directive == "*" {
+                    continue;
+                }
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
                 let (domain_anchor, url_pattern) = if let Some(dom_part) =
                     cleaned_body.strip_prefix("||")
@@ -1312,7 +1980,8 @@ impl UBlockNetworkEngine {
             }
 
             // Handle `$removeparam=...` URL query parameter stripping rules
-            if let Some(param_spec) = options.removeparam.clone() {
+            if let Some(matcher) = options.removeparam.take() {
+                let is_exception = rule_body.starts_with("@@");
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
                 let (domain_anchor, url_pattern) = if let Some(dom_part) =
                     cleaned_body.strip_prefix("||")
@@ -1332,8 +2001,9 @@ impl UBlockNetworkEngine {
                 self.removeparam_rules.push(RemoveParamRule {
                     domain_anchor,
                     url_pattern,
-                    param_spec,
+                    matcher,
                     options,
+                    is_exception,
                 });
                 stats.removeparam_rules_added += 1;
                 stats.total_added += 1;
@@ -1444,23 +2114,7 @@ impl UBlockNetworkEngine {
         let fp_slice = fp_hierarchy.as_slice();
         let url_lower = to_ascii_lowercase_cow(request_url);
 
-        let csp_directives = self.csp_directives_for_request(
-            &url_lower,
-            hierarchy,
-            fp_slice,
-            is_third_party,
-            resource_type,
-        );
-        let rewritten_url = self.apply_removeparam_rules(
-            request_url,
-            &url_lower,
-            hierarchy,
-            fp_slice,
-            is_third_party,
-            resource_type,
-        );
-
-        // 1. Check Per-Site Shields Policy
+        // 1. Check Per-Site Shields Policy before evaluating `$csp=` / `$removeparam=`
         let site_policy = self.lookup_site_policy(fp_slice);
         if let Some(policy) = site_policy {
             if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
@@ -1477,11 +2131,30 @@ impl UBlockNetworkEngine {
                 return FilterEvaluationResult {
                     decision,
                     redirect_resource: None,
-                    csp_directives,
+                    csp_directives: Vec::new(),
                     dynamic_action: None,
-                    rewritten_url,
+                    rewritten_url: None,
                 };
             }
+        }
+
+        let csp_directives = self.csp_directives_for_request(
+            &url_lower,
+            hierarchy,
+            fp_slice,
+            is_third_party,
+            resource_type,
+        );
+        let rewritten_url = self.apply_removeparam_rules(
+            request_url,
+            &url_lower,
+            hierarchy,
+            fp_slice,
+            is_third_party,
+            resource_type,
+        );
+
+        if let Some(policy) = site_policy {
             if policy.block_all_scripts && resource_type == NetworkResourceType::Script {
                 let script_allowed = policy
                     .allowed_script_domains
@@ -1890,6 +2563,9 @@ impl UBlockNetworkEngine {
                 resource_type,
                 fp_hierarchy,
             ) {
+                if rule.directive == "*" {
+                    return Vec::new();
+                }
                 excluded_directives.insert(rule.directive.as_str());
             }
         }
@@ -1936,7 +2612,8 @@ impl UBlockNetworkEngine {
             return None;
         }
         let has_badfilter = !self.badfilter_keys.is_empty();
-        let mut specs_to_remove: Vec<&str> = Vec::new();
+        let mut excluded_matchers: Vec<&RemoveParamMatcher> = Vec::new();
+        let mut matchers_to_remove: Vec<&RemoveParamMatcher> = Vec::new();
         for rule in &self.removeparam_rules {
             if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
@@ -1951,10 +2628,17 @@ impl UBlockNetworkEngine {
                 resource_type,
                 fp_hierarchy,
             ) {
-                specs_to_remove.push(&rule.param_spec);
+                if rule.is_exception {
+                    if rule.matcher.is_wildcard() {
+                        return None;
+                    }
+                    excluded_matchers.push(&rule.matcher);
+                } else {
+                    matchers_to_remove.push(&rule.matcher);
+                }
             }
         }
-        if specs_to_remove.is_empty() {
+        if matchers_to_remove.is_empty() {
             return None;
         }
         let (base, query_and_frag) = request_url.split_once('?')?;
@@ -1969,17 +2653,9 @@ impl UBlockNetworkEngine {
                 continue;
             }
             let key = pair.split('=').next().unwrap_or("");
-            let should_drop = specs_to_remove.iter().any(|spec| {
-                if *spec == "*" {
-                    true
-                } else if let Some(neg) = spec.strip_prefix('~') {
-                    !key.eq_ignore_ascii_case(neg)
-                } else if let Some(prefix) = spec.strip_suffix('*') {
-                    strip_ascii_prefix_ci(key, prefix).is_some()
-                } else {
-                    key.eq_ignore_ascii_case(spec)
-                }
-            });
+            let is_exempted = excluded_matchers.iter().any(|m| m.matches(key, pair));
+            let should_drop = !is_exempted
+                && matchers_to_remove.iter().any(|m| m.matches(key, pair));
             if should_drop {
                 changed = true;
             } else {
@@ -2715,12 +3391,85 @@ fn canonical_network_rule_key(rule_body: &str) -> String {
     rule_body.trim().to_ascii_lowercase()
 }
 
-fn split_network_rule_and_options(rule: &str) -> Option<(&str, &str)> {
-    // Avoid splitting on `$` inside regex literals `/.../`
-    if rule.starts_with('/') && rule.ends_with('/') {
+fn skip_regex_literal(bytes: &[u8], open_slash: usize) -> Option<usize> {
+    if bytes.get(open_slash) != Some(&b'/') {
         return None;
     }
-    let idx = rule.rfind('$')?;
+    let mut i = open_slash + 1;
+    let mut escaped = false;
+    let mut in_char_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'[' if !in_char_class => in_char_class = true,
+            b']' if in_char_class => in_char_class = false,
+            b'/' if !in_char_class => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_network_rule_and_options(rule: &str) -> Option<(&str, &str)> {
+    let bytes = rule.as_bytes();
+    // Handle leading regex pattern rules `/.../` or `@@/.../` (with optional `$options`).
+    let pat_start = if rule.starts_with("@@") { 2 } else { 0 };
+    if bytes.get(pat_start) == Some(&b'/') {
+        if let Some(close_slash) = skip_regex_literal(bytes, pat_start) {
+            if close_slash + 1 == bytes.len() {
+                return None;
+            }
+            if bytes[close_slash + 1] == b'$' {
+                let body = &rule[..close_slash + 1];
+                let opts = &rule[close_slash + 2..];
+                return if opts.is_empty() {
+                    None
+                } else {
+                    Some((body, opts))
+                };
+            }
+        }
+    }
+
+    // Find the option separator `$`, skipping `$` inside regex option values (`=/.../` or `=~/.../`).
+    let mut last_sep: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            last_sep = Some(i);
+            i += 1;
+            continue;
+        }
+        if last_sep.is_some() && bytes[i] == b'=' {
+            let regex_start = if bytes.get(i + 1) == Some(&b'/') {
+                Some(i + 1)
+            } else if bytes.get(i + 1) == Some(&b'~') && bytes.get(i + 2) == Some(&b'/') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(open_slash) = regex_start {
+                if let Some(close_slash) = skip_regex_literal(bytes, open_slash) {
+                    i = close_slash + 1;
+                    continue;
+                } else {
+                    // Unclosed regex inside options: keep current `last_sep` so option parser
+                    // rejects the malformed rule rather than splitting on a `$` inside it.
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let idx = last_sep?;
     let body = &rule[..idx];
     let opts = &rule[idx + 1..];
     if opts.is_empty() {
@@ -3703,5 +4452,240 @@ mod tests {
         assert!(!xss_js.contains("</script>"));
         assert!(xss_js.contains("\\u003c\\/script\\u003e"));
         assert!(xss_js.contains("\\u2028"));
+    }
+
+    #[test]
+    fn test_removeparam_exceptions_wildcard_and_specific() {
+        let mut engine = UBlockNetworkEngine::new();
+        engine.load_filter_list_text(
+            r#"
+            ||shop.test^$removeparam=ref_code
+            @@||shop.test^$removeparam=ref_code
+            ||shop.test^$removeparam=utm_source
+            ||oauth.bank.test^$removeparam=state
+            @@||oauth.bank.test^$removeparam
+            "#,
+        );
+
+        // Specific `@@||shop.test^$removeparam=ref_code` must exempt `ref_code` instead of removing it
+        let shop_eval = engine.evaluate_request_detailed(
+            "https://shop.test/item?id=7&ref_code=abc123",
+            "shop.test",
+            "shop.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(shop_eval.decision, FilterDecision::Allow);
+        assert_eq!(shop_eval.rewritten_url, None);
+
+        // Non-exempted `utm_source` is still stripped while exempted `ref_code` is preserved
+        let shop_mixed = engine.evaluate_request_detailed(
+            "https://shop.test/item?id=7&ref_code=abc123&utm_source=newsletter",
+            "shop.test",
+            "shop.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(
+            shop_mixed.rewritten_url.as_deref(),
+            Some("https://shop.test/item?id=7&ref_code=abc123")
+        );
+
+        // Wildcard `@@||oauth.bank.test^$removeparam` must disable all param removal on oauth.bank.test
+        let oauth_eval = engine.evaluate_request_detailed(
+            "https://oauth.bank.test/authorize?state=xyz&client_id=42&code=secret",
+            "oauth.bank.test",
+            "oauth.bank.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(oauth_eval.decision, FilterDecision::Allow);
+        assert_eq!(oauth_eval.rewritten_url, None);
+    }
+
+    #[test]
+    fn test_unsupported_modifiers_ignored_and_regex_option_splitting() {
+        let mut engine = UBlockNetworkEngine::default();
+        engine.load_filter_list_text(
+            r#"
+            @@||doubleclick.net^$elemhide
+            @@||doubleclick.net^$generichide
+            @@||doubleclick.net^$specifichide
+            ||example.com^$popup
+            ||example.com^$popunder
+            ||example.com^$media
+            ||example.com^$font
+            ||example.com^$object
+            ||example.com^$denyallow=safe.test
+            ||example.com^$to=safe.test
+            ||example.com^$header=x-ad:1
+            ||example.org^$removeparam=/^utm_.*$/
+            ||path.test/a/b/c$removeparam=/^track_[0-9]+$/i,domain=path.test
+            ||malformed.test^$removeparam=/^unclosed$
+            ||csp-exempt.test^$csp=script-src 'none'
+            @@||csp-exempt.test^$csp
+            ||csp-bare-block.test^$csp
+            "#,
+        );
+
+        // Cosmetic exception modifiers (`$elemhide`, `$generichide`, `$specifichide`) must NOT become global network exceptions
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://doubleclick.net/ad.js",
+                "doubleclick.net",
+                "news.test",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByDomainRule(_)
+        ));
+
+        // Unsupported blocking modifiers (`$popup`, `$media`, etc.) must NOT widen into blocking MainFrameDocument
+        assert_eq!(
+            engine.evaluate_request(
+                "https://example.com/",
+                "example.com",
+                "example.com",
+                NetworkResourceType::MainFrameDocument,
+            ),
+            FilterDecision::Allow
+        );
+
+        // `$removeparam=/^utm_.*$/` must NOT split on the `$` inside the regex or block example.org
+        let regex_rp = engine.evaluate_request_detailed(
+            "https://example.org/article?utm_source=x&id=1",
+            "example.org",
+            "example.org",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(regex_rp.decision, FilterDecision::Allow);
+        assert_eq!(
+            regex_rp.rewritten_url.as_deref(),
+            Some("https://example.org/article?id=1")
+        );
+
+        // Odd number of slashes in URL path + case-insensitive regex + trailing `,domain=` option
+        let path_rp = engine.evaluate_request_detailed(
+            "https://path.test/a/b/c?TRACK_42=1&keep=yes",
+            "path.test",
+            "path.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(path_rp.decision, FilterDecision::Allow);
+        assert_eq!(
+            path_rp.rewritten_url.as_deref(),
+            Some("https://path.test/a/b/c?keep=yes")
+        );
+
+        // Unclosed regex inside `$removeparam` must be safely ignored, never blocking the whole domain
+        assert_eq!(
+            engine.evaluate_request(
+                "https://malformed.test/",
+                "malformed.test",
+                "malformed.test",
+                NetworkResourceType::MainFrameDocument,
+            ),
+            FilterDecision::Allow
+        );
+
+        // Bare `@@...$csp` exempts all CSP directives; bare blocking `$csp` is a safe no-op
+        let csp_exempt = engine.evaluate_request_detailed(
+            "https://csp-exempt.test/",
+            "csp-exempt.test",
+            "csp-exempt.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(csp_exempt.decision, FilterDecision::Allow);
+        assert!(csp_exempt.csp_directives.is_empty());
+
+        let csp_bare_block = engine.evaluate_request_detailed(
+            "https://csp-bare-block.test/",
+            "csp-bare-block.test",
+            "csp-bare-block.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(csp_bare_block.decision, FilterDecision::Allow);
+        assert!(csp_bare_block.csp_directives.is_empty());
+
+        // Direct checks on `split_network_rule_and_options`
+        assert_eq!(
+            split_network_rule_and_options("||example.org^$removeparam=/^utm_.*$/"),
+            Some(("||example.org^", "removeparam=/^utm_.*$/"))
+        );
+        assert_eq!(
+            split_network_rule_and_options("||example.org^$removeparam=/^a\\/b$/,domain=x.test"),
+            Some(("||example.org^", "removeparam=/^a\\/b$/,domain=x.test"))
+        );
+        assert_eq!(
+            split_network_rule_and_options("/^https?:\\/\\/ads\\.test\\/.*$/"),
+            None
+        );
+        assert_eq!(
+            split_network_rule_and_options("@@/^https?:\\/\\/ads\\.test\\/.*$/$script"),
+            Some(("@@/^https?:\\/\\/ads\\.test\\/.*$/", "script"))
+        );
+        assert_eq!(
+            split_network_rule_and_options("/pagead/js/adsbygoogle.js$script"),
+            Some(("/pagead/js/adsbygoogle.js", "script"))
+        );
+    }
+
+    #[test]
+    fn test_shields_off_disables_csp_and_removeparam() {
+        let mut engine = UBlockNetworkEngine::new();
+        engine.load_filter_list_text(
+            r#"
+            ||trusted.test^$csp=script-src 'none'
+            ||trusted.test^$removeparam=ref
+            ||offlevel.test^$csp=default-src 'self'
+            ||offlevel.test^$removeparam=utm_source
+            "#,
+        );
+
+        // Sanity check: active before disabling Shields
+        let before = engine.evaluate_request_detailed(
+            "https://trusted.test/page?id=1&ref=promo",
+            "trusted.test",
+            "trusted.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(before.csp_directives, vec!["script-src 'none'"]);
+        assert_eq!(
+            before.rewritten_url.as_deref(),
+            Some("https://trusted.test/page?id=1")
+        );
+
+        // Disable Shields (`enabled: false`) on trusted.test
+        engine.set_site_policy(
+            "trusted.test",
+            SiteShieldsPolicy {
+                enabled: false,
+                ..SiteShieldsPolicy::default()
+            },
+        );
+        let disabled = engine.evaluate_request_detailed(
+            "https://trusted.test/page?id=1&ref=promo",
+            "trusted.test",
+            "trusted.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(disabled.decision, FilterDecision::Allow);
+        assert!(disabled.csp_directives.is_empty());
+        assert!(disabled.rewritten_url.is_none());
+
+        // Set `adblock_level: AdblockLevel::Off` on offlevel.test
+        engine.set_site_policy(
+            "offlevel.test",
+            SiteShieldsPolicy {
+                enabled: true,
+                adblock_level: AdblockLevel::Off,
+                ..SiteShieldsPolicy::default()
+            },
+        );
+        let level_off = engine.evaluate_request_detailed(
+            "https://offlevel.test/page?id=2&utm_source=mail",
+            "offlevel.test",
+            "offlevel.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(level_off.decision, FilterDecision::Allow);
+        assert!(level_off.csp_directives.is_empty());
+        assert!(level_off.rewritten_url.is_none());
     }
 }
