@@ -1037,3 +1037,481 @@ fn test_omnibox_suggest_ntp_recent_history_record_and_bookmark_sync() {
         assert_eq!(s.history_store.url_count(), 0);
     }
 }
+
+#[test]
+fn test_vault_v2_new_vault_preserves_folders_cards_notes_and_logins_across_lock_unlock() {
+    use singularity_vault::{
+        detect_vault_schema_version, CardBrand, CardPayload, DekSlotKind, SecureNotePayload,
+        VaultFolder, VaultItem, VaultItemKind, VaultSchemaVersion,
+    };
+
+    let (shell, _guard) = isolated_test_shell("vault-v2-new");
+    let cfg = ServerConfig::new(54342);
+    let host = "127.0.0.1:54342";
+    let tok = Some(cfg.ipc_token.as_str());
+    let master = "SingularityV2#Master2026";
+    let now = unix_now();
+
+    // 1. Create a brand-new vault via POST /api/vault/unlock -> must be V2 with MasterPassword slot.
+    let create_req = make_req(
+        "POST",
+        "/api/vault/unlock",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "master": master }).to_string(),
+    );
+    let create_resp = dispatch_http_request(&create_req, &cfg, &shell);
+    assert_eq!(create_resp.status, "200 OK");
+    let create_json: serde_json::Value = serde_json::from_slice(&create_resp.body).unwrap();
+    assert_eq!(create_json["ok"], true);
+    assert_eq!(create_json["created"], true);
+    {
+        let s = shell.lock().unwrap();
+        assert!(
+            s.vault.dek_slots().iter().any(|slot| {
+                matches!(slot.kind, DekSlotKind::MasterPassword { .. }) && !slot.is_destroyed()
+            }),
+            "newly created vault must carry an active MasterPassword DEK slot"
+        );
+        let raw_on_disk = std::fs::read_to_string(s.roaming.vault_file_path()).unwrap();
+        assert_eq!(
+            detect_vault_schema_version(&raw_on_disk).unwrap(),
+            VaultSchemaVersion::V2
+        );
+    }
+
+    // 2. Insert a folder via POST /api/vault/folders/upsert.
+    let folder = VaultFolder {
+        id: "folder-finance".into(),
+        name: "Finance".into(),
+        parent_id: None,
+        icon: Some("wallet".into()),
+        color: Some("#22c55e".into()),
+        revision: 1,
+        updated_at_unix: now,
+    };
+    let folder_req = make_req(
+        "POST",
+        "/api/vault/folders/upsert",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::to_string(&folder).unwrap(),
+    );
+    assert_eq!(dispatch_http_request(&folder_req, &cfg, &shell).status, "200 OK");
+
+    // 3. Insert a payment card and a secure note via POST /api/vault/items/upsert.
+    let mut card = VaultItem::new(
+        "card-corp",
+        "Corporate Visa",
+        VaultItemKind::Card(CardPayload {
+            cardholder_name: "Alice Singularity".into(),
+            number: "4242 4242 4242 4242".into(),
+            brand: CardBrand::Visa,
+            exp_month: 11,
+            exp_year: 2029,
+            cvv: "789".into(),
+            pin: Some("4321".into()),
+            billing_address: Some("42 Rue Orbitale".into()),
+            notes: "Expense card".into(),
+        }),
+        now,
+    );
+    card.folder_id = Some("folder-finance".into());
+    let card_req = make_req(
+        "POST",
+        "/api/vault/items/upsert",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::to_string(&card).unwrap(),
+    );
+    assert_eq!(dispatch_http_request(&card_req, &cfg, &shell).status, "200 OK");
+
+    let note = VaultItem::new(
+        "note-seed",
+        "Hardware Backup Note",
+        VaultItemKind::SecureNote(SecureNotePayload {
+            body: "alpha bravo charlie delta echo foxtrot".into(),
+            markdown: true,
+        }),
+        now,
+    );
+    let note_req = make_req(
+        "POST",
+        "/api/vault/items/upsert",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::to_string(&note).unwrap(),
+    );
+    assert_eq!(dispatch_http_request(&note_req, &cfg, &shell).status, "200 OK");
+
+    // 4. Insert logins via POST /api/vault/add and remove one via POST /api/vault/delete.
+    let add_keep = make_req(
+        "POST",
+        "/api/vault/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"origin":"https://github.com","user":"alice","pass":"Gh#Secret2026!"}"#,
+    );
+    assert_eq!(dispatch_http_request(&add_keep, &cfg, &shell).status, "200 OK");
+
+    let add_temp = make_req(
+        "POST",
+        "/api/vault/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"origin":"https://temp.example","user":"tmp","pass":"Tmp#Secret2026!"}"#,
+    );
+    assert_eq!(dispatch_http_request(&add_temp, &cfg, &shell).status, "200 OK");
+
+    let temp_id = {
+        let s = shell.lock().unwrap();
+        s.vault
+            .credentials()
+            .unwrap()
+            .iter()
+            .find(|c| c.origin_url == "https://temp.example")
+            .expect("temp login present")
+            .id
+            .clone()
+    };
+    let del_temp = make_req(
+        "POST",
+        "/api/vault/delete",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "id": temp_id }).to_string(),
+    );
+    assert_eq!(dispatch_http_request(&del_temp, &cfg, &shell).status, "200 OK");
+
+    // 5. Lock and unlock via HTTP API.
+    let lock_req = make_req("POST", "/api/vault/lock", "", host, tok, None, "{}");
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    assert!(shell.lock().unwrap().vault.is_locked());
+
+    let unlock_req = make_req(
+        "POST",
+        "/api/vault/unlock",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "master": master }).to_string(),
+    );
+    let unlock_resp = dispatch_http_request(&unlock_req, &cfg, &shell);
+    assert_eq!(unlock_resp.status, "200 OK");
+
+    // 6. Verify folder, card, secure note, and login all survived intact.
+    let folders_req = make_req("GET", "/api/vault/folders", "", host, tok, None, "");
+    let folders_resp = dispatch_http_request(&folders_req, &cfg, &shell);
+    assert_eq!(folders_resp.status, "200 OK");
+    let folders_json: serde_json::Value = serde_json::from_slice(&folders_resp.body).unwrap();
+    let folders_arr = folders_json["folders"].as_array().unwrap();
+    assert_eq!(folders_arr.len(), 1);
+    assert_eq!(folders_arr[0]["id"], "folder-finance");
+    assert_eq!(folders_arr[0]["name"], "Finance");
+
+    let items_req = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let items_resp = dispatch_http_request(&items_req, &cfg, &shell);
+    assert_eq!(items_resp.status, "200 OK");
+    let items_json: serde_json::Value = serde_json::from_slice(&items_resp.body).unwrap();
+    let items: Vec<VaultItem> = serde_json::from_value(items_json["items"].clone()).unwrap();
+    assert_eq!(items.len(), 3, "card + secure note + kept login must all survive");
+
+    let restored_card = items.iter().find(|i| i.id == "card-corp").expect("card preserved");
+    assert_eq!(restored_card.folder_id.as_deref(), Some("folder-finance"));
+    match &restored_card.kind {
+        VaultItemKind::Card(c) => {
+            assert_eq!(c.cardholder_name, "Alice Singularity");
+            assert_eq!(c.number, "4242 4242 4242 4242");
+            assert_eq!(c.cvv, "789");
+        }
+        other => panic!("expected Card, got {:?}", other),
+    }
+
+    let restored_note = items.iter().find(|i| i.id == "note-seed").expect("secure note preserved");
+    match &restored_note.kind {
+        VaultItemKind::SecureNote(n) => {
+            assert_eq!(n.body, "alpha bravo charlie delta echo foxtrot");
+            assert!(n.markdown);
+        }
+        other => panic!("expected SecureNote, got {:?}", other),
+    }
+
+    let restored_login = items
+        .iter()
+        .find(|i| matches!(&i.kind, VaultItemKind::Login(l) if l.username == "alice"))
+        .expect("github login preserved");
+    match &restored_login.kind {
+        VaultItemKind::Login(l) => assert_eq!(l.password, "Gh#Secret2026!"),
+        other => panic!("expected Login, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_vault_legacy_v1_auto_promotes_to_v2_on_write_without_losing_secure_note() {
+    use singularity_vault::{
+        detect_vault_schema_version, DekSlotKind, SecureNotePayload, VaultItem, VaultItemKind,
+        VaultSchemaVersion,
+    };
+
+    let (shell, _guard) = isolated_test_shell("vault-v1-promote");
+    let cfg = ServerConfig::new(54343);
+    let host = "127.0.0.1:54343";
+    let tok = Some(cfg.ipc_token.as_str());
+    let master = "LegacyV1#Master2026";
+    let fast_kdf = Argon2idConfig {
+        memory_kib: 4_096,
+        iterations: 1,
+        parallelism: 1,
+    };
+
+    // 1. Seed a legacy V1 vault file directly on disk.
+    let v1_payload = VaultPlaintextPayload {
+        credentials: vec![VaultCredentialEntry {
+            id: "legacy-cred-1".into(),
+            origin_url: "https://legacy.example".into(),
+            username: "bob".into(),
+            password_secret: "OldV1Pass!99".into(),
+            totp_secret_base32: None,
+            totp_algorithm: TotpAlgorithm::Sha1,
+            totp_digits: 6,
+            totp_period_sec: 30,
+            notes: "migrated from v1".into(),
+        }],
+        passkeys: Vec::new(),
+    };
+    let v1_env =
+        EncryptedSingularityVaultEnvelope::seal(&v1_payload, master.as_bytes(), fast_kdf).unwrap();
+    assert_eq!(
+        detect_vault_schema_version(&v1_env).unwrap(),
+        VaultSchemaVersion::V1
+    );
+    {
+        let s = shell.lock().unwrap();
+        s.roaming.write_vault_envelope_to_disk(&v1_env).unwrap();
+    }
+
+    // 2. Unlock the legacy V1 vault -> dek_slots is initially empty.
+    let unlock_req = make_req(
+        "POST",
+        "/api/vault/unlock",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "master": master }).to_string(),
+    );
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+    assert!(shell.lock().unwrap().vault.dek_slots().is_empty());
+
+    // 3. Add a SecureNote via POST /api/vault/items/upsert -> must auto-promote to V2.
+    let note = VaultItem::new(
+        "note-after-v1",
+        "Promoted Secret Note",
+        VaultItemKind::SecureNote(SecureNotePayload {
+            body: "must survive v1->v2 promotion".into(),
+            markdown: false,
+        }),
+        unix_now(),
+    );
+    let upsert_req = make_req(
+        "POST",
+        "/api/vault/items/upsert",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::to_string(&note).unwrap(),
+    );
+    assert_eq!(dispatch_http_request(&upsert_req, &cfg, &shell).status, "200 OK");
+
+    {
+        let s = shell.lock().unwrap();
+        assert!(
+            s.vault.dek_slots().iter().any(|slot| {
+                matches!(slot.kind, DekSlotKind::MasterPassword { .. }) && !slot.is_destroyed()
+            }),
+            "in-memory vault must hold active MasterPassword slot after V1->V2 promotion"
+        );
+        let raw_on_disk = std::fs::read_to_string(s.roaming.vault_file_path()).unwrap();
+        assert_eq!(
+            detect_vault_schema_version(&raw_on_disk).unwrap(),
+            VaultSchemaVersion::V2
+        );
+    }
+
+    // 4. Lock and unlock again; both the legacy login and the new SecureNote must be preserved.
+    let lock_req = make_req("POST", "/api/vault/lock", "", host, tok, None, "{}");
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+
+    let items_req = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let items_resp = dispatch_http_request(&items_req, &cfg, &shell);
+    assert_eq!(items_resp.status, "200 OK");
+    let items_json: serde_json::Value = serde_json::from_slice(&items_resp.body).unwrap();
+    let items: Vec<VaultItem> = serde_json::from_value(items_json["items"].clone()).unwrap();
+    assert_eq!(items.len(), 2);
+
+    let restored_note = items
+        .iter()
+        .find(|i| i.id == "note-after-v1")
+        .expect("secure note preserved after V1->V2 promotion");
+    match &restored_note.kind {
+        VaultItemKind::SecureNote(n) => assert_eq!(n.body, "must survive v1->v2 promotion"),
+        other => panic!("expected SecureNote, got {:?}", other),
+    }
+    assert!(items.iter().any(|i| i.id == "legacy-cred-1"));
+}
+
+#[test]
+fn test_vault_recovery_key_slot_without_master_slot_preserves_master_unlock_on_add_and_delete() {
+    use singularity_vault::{
+        DekSlotKind, EncryptedSingularityVaultEnvelopeV2,
+    };
+
+    let (shell, _guard) = isolated_test_shell("vault-rk-no-master");
+    let cfg = ServerConfig::new(54344);
+    let host = "127.0.0.1:54344";
+    let tok = Some(cfg.ipc_token.as_str());
+    let master = "MasterUnlock#MustWork2026";
+    let fast_kdf = Argon2idConfig {
+        memory_kib: 4_096,
+        iterations: 1,
+        parallelism: 1,
+    };
+
+    // 1. Seed a legacy V1 vault on disk and unlock it (dek_slots starts empty).
+    let v1_env = EncryptedSingularityVaultEnvelope::seal(
+        &VaultPlaintextPayload::default(),
+        master.as_bytes(),
+        fast_kdf,
+    )
+    .unwrap();
+    {
+        let s = shell.lock().unwrap();
+        s.roaming.write_vault_envelope_to_disk(&v1_env).unwrap();
+    }
+    let unlock_req = make_req(
+        "POST",
+        "/api/vault/unlock",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "master": master }).to_string(),
+    );
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+
+    // 2. Bind ONLY a RecoveryKey256 slot (no MasterPassword slot in dek_slots yet).
+    let recovery_key = {
+        let mut s = shell.lock().unwrap();
+        let rk = s.vault.generate_and_bind_recovery_key(unix_now()).unwrap();
+        assert_eq!(s.vault.dek_slots().len(), 1);
+        assert!(!s.vault.dek_slots().iter().any(|slot| {
+            matches!(slot.kind, DekSlotKind::MasterPassword { .. }) && !slot.is_destroyed()
+        }));
+        rk
+    };
+
+    // 3. Call POST /api/vault/add -> must bind an active MasterPassword slot while keeping RecoveryKey256.
+    let add_req = make_req(
+        "POST",
+        "/api/vault/add",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"origin":"https://example.org","user":"carol","pass":"Carol#Pass2026!"}"#,
+    );
+    assert_eq!(dispatch_http_request(&add_req, &cfg, &shell).status, "200 OK");
+
+    let added_id = {
+        let s = shell.lock().unwrap();
+        assert!(s.vault.dek_slots().iter().any(|slot| {
+            matches!(slot.kind, DekSlotKind::MasterPassword { .. }) && !slot.is_destroyed()
+        }));
+        assert!(s.vault.dek_slots().iter().any(|slot| {
+            matches!(slot.kind, DekSlotKind::RecoveryKey256 { .. }) && !slot.is_destroyed()
+        }));
+        // Verify on-disk envelope is still unlockable with the recovery key (DEK preserved).
+        let raw = std::fs::read_to_string(s.roaming.vault_file_path()).unwrap();
+        let env = EncryptedSingularityVaultEnvelopeV2::from_json(&raw).unwrap();
+        let (rk_payload, _) = env.unseal_with_recovery_key(&recovery_key).unwrap();
+        assert_eq!(rk_payload.items.len(), 1);
+        s.vault.credentials().unwrap()[0].id.clone()
+    };
+
+    // 4. Lock and unlock with the master password -> MUST succeed (no permanent lockout).
+    let lock_req = make_req("POST", "/api/vault/lock", "", host, tok, None, "{}");
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    let relock_resp = dispatch_http_request(&unlock_req, &cfg, &shell);
+    assert_eq!(relock_resp.status, "200 OK");
+    assert_eq!(shell.lock().unwrap().vault.credentials().unwrap().len(), 1);
+
+    // 5. Also verify POST /api/vault/delete from a RecoveryKey256-only slot state preserves master unlock.
+    let v1_env_2 = EncryptedSingularityVaultEnvelope::seal(
+        &VaultPlaintextPayload {
+            credentials: vec![VaultCredentialEntry {
+                id: added_id.clone(),
+                origin_url: "https://example.org".into(),
+                username: "carol".into(),
+                password_secret: "Carol#Pass2026!".into(),
+                totp_secret_base32: None,
+                totp_algorithm: TotpAlgorithm::Sha1,
+                totp_digits: 6,
+                totp_period_sec: 30,
+                notes: String::new(),
+            }],
+            passkeys: Vec::new(),
+        },
+        master.as_bytes(),
+        fast_kdf,
+    )
+    .unwrap();
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    {
+        let s = shell.lock().unwrap();
+        s.roaming.write_vault_envelope_to_disk(&v1_env_2).unwrap();
+    }
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+    let recovery_key_2 = {
+        let mut s = shell.lock().unwrap();
+        let rk = s.vault.generate_and_bind_recovery_key(unix_now()).unwrap();
+        assert_eq!(s.vault.dek_slots().len(), 1);
+        rk
+    };
+    let del_req = make_req(
+        "POST",
+        "/api/vault/delete",
+        "",
+        host,
+        tok,
+        None,
+        &serde_json::json!({ "id": added_id }).to_string(),
+    );
+    assert_eq!(dispatch_http_request(&del_req, &cfg, &shell).status, "200 OK");
+    assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
+    assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
+    {
+        let s = shell.lock().unwrap();
+        assert!(s.vault.credentials().unwrap().is_empty());
+        let raw = std::fs::read_to_string(s.roaming.vault_file_path()).unwrap();
+        let env = EncryptedSingularityVaultEnvelopeV2::from_json(&raw).unwrap();
+        assert!(env.unseal_with_recovery_key(&recovery_key_2).is_ok());
+    }
+}
+

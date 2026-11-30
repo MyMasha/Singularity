@@ -3486,12 +3486,13 @@ pub(super) fn dispatch_http_request(
                     );
                 }
 
-                let empty_payload = VaultPlaintextPayload::default();
-                let sealed = match EncryptedSingularityVaultEnvelope::seal(
-                    &empty_payload,
-                    master.as_bytes(),
-                    kdf_cfg,
-                ) {
+                let now_unix = unix_now();
+                let mut candidate = SingularityVault::new(kdf_cfg);
+                let sealed = match candidate
+                    .setup_master_password_slot(master.as_bytes(), now_unix)
+                    .and_then(|()| candidate.seal_v2_envelope(now_unix))
+                    .and_then(|env| env.to_json_pretty())
+                {
                     Ok(s) => s,
                     Err(e) => {
                         return HttpResponse::json(
@@ -3508,7 +3509,7 @@ pub(super) fn dispatch_http_request(
                     } else {
                         match shell.roaming.write_vault_envelope_to_disk(&sealed) {
                             Ok(()) => {
-                                shell.vault.reset_unlocked_empty();
+                                shell.vault = candidate;
                                 shell.sync_runtime_from_settings();
                                 shell.set_verified_vault_master(master.as_bytes().to_vec());
                                 Ok(())
@@ -3683,7 +3684,7 @@ pub(super) fn dispatch_http_request(
             }
 
             let id = generate_unique_cred_id();
-            let (v2_sealed, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+            {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
@@ -3709,66 +3710,13 @@ pub(super) fn dispatch_http_request(
                     );
                 }
                 shell.touch_vault_activity();
-                let v2_env = if !shell.vault.dek_slots().is_empty() {
-                    shell
-                        .vault
-                        .seal_v2_envelope(unix_now())
-                        .and_then(|e| e.to_json_pretty())
-                        .ok()
-                } else {
-                    None
-                };
-                let creds = shell
-                    .vault
-                    .credentials()
-                    .map(|c| c.to_vec())
-                    .unwrap_or_default();
-                let passkeys = shell
-                    .vault
-                    .passkeys()
-                    .map(|p| p.to_vec())
-                    .unwrap_or_default();
-                let kdf = extract_vault_kdf_config(&shell);
-                (v2_env, creds, passkeys, kdf)
-            };
+            }
 
-            // Run Argon2id sealing outside `shell_mutex` whenever cached session key is available.
-            let cached_master = cfg.cached_vault_master();
-
-            let persist_res: Result<(), String> = if let Some(sealed) = v2_sealed {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if shell.vault.is_locked() {
-                    Err("Vault was locked before save completed.".to_string())
-                } else {
-                    shell
-                        .roaming
-                        .write_vault_envelope_to_disk(&sealed)
-                        .map(|()| shell.touch_vault_activity())
-                }
-            } else if let Some(master) = cached_master {
-                let payload = VaultPlaintextPayload {
-                    credentials: creds_snapshot,
-                    passkeys: passkeys_snapshot,
-                };
-                match EncryptedSingularityVaultEnvelope::seal(&payload, master.as_slice(), kdf_cfg)
-                {
-                    Ok(sealed) => {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        if shell.vault.is_locked() {
-                            Err("Vault was locked before save completed.".to_string())
-                        } else {
-                            shell
-                                .roaming
-                                .write_vault_envelope_to_disk(&sealed)
-                                .map(|()| shell.touch_vault_activity())
-                        }
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            } else {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.persist_unlocked_vault_to_disk()
-            };
+            let persist_res = crate::api_v3::persist_unlocked_vault_off_lock(
+                shell_mutex,
+                Some(cfg),
+                unix_now(),
+            );
 
             if let Err(e) = persist_res {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3792,7 +3740,7 @@ pub(super) fn dispatch_http_request(
                 .unwrap_or("")
                 .to_string();
 
-            let (removed_entry, v2_sealed, creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+            let removed_entry = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
@@ -3808,66 +3756,14 @@ pub(super) fn dispatch_http_request(
                     .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
                 let _ = shell.vault.remove_credential(&id);
                 shell.touch_vault_activity();
-                let v2_env = if !shell.vault.dek_slots().is_empty() {
-                    shell
-                        .vault
-                        .seal_v2_envelope(unix_now())
-                        .and_then(|e| e.to_json_pretty())
-                        .ok()
-                } else {
-                    None
-                };
-                let creds = shell
-                    .vault
-                    .credentials()
-                    .map(|c| c.to_vec())
-                    .unwrap_or_default();
-                let passkeys = shell
-                    .vault
-                    .passkeys()
-                    .map(|p| p.to_vec())
-                    .unwrap_or_default();
-                let kdf = extract_vault_kdf_config(&shell);
-                (removed, v2_env, creds, passkeys, kdf)
+                removed
             };
 
-            // Seal outside `shell_mutex` and restore the deleted entry in memory on any error.
-            let cached_master = cfg.cached_vault_master();
-
-            let persist_res: Result<(), String> = if let Some(sealed) = v2_sealed {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if shell.vault.is_locked() {
-                    Err("Vault was locked before save completed.".to_string())
-                } else {
-                    shell
-                        .roaming
-                        .write_vault_envelope_to_disk(&sealed)
-                        .map(|()| shell.touch_vault_activity())
-                }
-            } else if let Some(master) = cached_master {
-                let payload = VaultPlaintextPayload {
-                    credentials: creds_snapshot,
-                    passkeys: passkeys_snapshot,
-                };
-                match EncryptedSingularityVaultEnvelope::seal(&payload, master.as_slice(), kdf_cfg)
-                {
-                    Ok(sealed) => {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        if shell.vault.is_locked() {
-                            Err("Vault was locked before save completed.".to_string())
-                        } else {
-                            shell
-                                .roaming
-                                .write_vault_envelope_to_disk(&sealed)
-                                .map(|()| shell.touch_vault_activity())
-                        }
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            } else {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.persist_unlocked_vault_to_disk()
-            };
+            let persist_res = crate::api_v3::persist_unlocked_vault_off_lock(
+                shell_mutex,
+                Some(cfg),
+                unix_now(),
+            );
 
             if let Err(e) = persist_res {
                 if let Some(entry) = removed_entry {
