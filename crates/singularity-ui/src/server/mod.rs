@@ -104,6 +104,7 @@ const MAX_LOCAL_MEDIA_ENTRIES: usize = 16;
 const MAX_LOCAL_MEDIA_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 
 static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
+static VAULT_UNLOCKED_HINT: AtomicBool = AtomicBool::new(false);
 
 fn bump_state_revision() -> u64 {
     STATE_REVISION.fetch_add(1, Ordering::AcqRel) + 1
@@ -197,7 +198,9 @@ pub(crate) struct ServerConfig {
     private_mode_tx: PrivateModeCallback,
     pub(crate) vault_op_lock: Arc<Mutex<()>>,
     vault_session_cache: Arc<Mutex<Option<VaultSessionCache>>>,
+    vault_unlocked_hint: Arc<AtomicBool>,
     vault_rate_limiter: Arc<Mutex<VaultUnlockRateLimiter>>,
+    session_persist_lock: Arc<Mutex<()>>,
     local_media_store: Arc<Mutex<LocalMediaStore>>,
 }
 
@@ -241,7 +244,9 @@ impl ServerConfig {
             private_mode_tx: Arc::new(Mutex::new(None)),
             vault_op_lock: Arc::new(Mutex::new(())),
             vault_session_cache: Arc::new(Mutex::new(None)),
+            vault_unlocked_hint: Arc::new(AtomicBool::new(false)),
             vault_rate_limiter: Arc::new(Mutex::new(VaultUnlockRateLimiter::default())),
+            session_persist_lock: Arc::new(Mutex::new(())),
             local_media_store: Arc::new(Mutex::new(LocalMediaStore::default())),
         }
     }
@@ -267,6 +272,15 @@ impl ServerConfig {
         if let Ok(mut guard) = self.vault_session_cache.lock() {
             *guard = None;
         }
+    }
+
+    fn set_vault_unlocked_hint(&self, unlocked: bool) {
+        self.vault_unlocked_hint.store(unlocked, Ordering::Release);
+        VAULT_UNLOCKED_HINT.store(unlocked, Ordering::Release);
+    }
+
+    fn is_vault_unlocked_hint(&self) -> bool {
+        self.vault_unlocked_hint.load(Ordering::Acquire)
     }
 
     pub(crate) fn cached_vault_master(&self) -> Option<Zeroizing<Vec<u8>>> {
@@ -553,70 +567,347 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
 }
 
 /// Resolves the user's configured OS Downloads directory (Windows Known Folder / `$HOME/Downloads`).
+/// Cached in a `OnceLock` so hot routes like `/api/state` avoid repeated COM + `create_dir_all` calls.
 pub(crate) fn resolve_downloads_dir() -> PathBuf {
+    static DOWNLOADS_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+    DOWNLOADS_DIR_CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                #[repr(C)]
+                struct Guid {
+                    data1: u32,
+                    data2: u16,
+                    data3: u16,
+                    data4: [u8; 8],
+                }
+                const FOLDERID_DOWNLOADS: Guid = Guid {
+                    data1: 0x374D_E290,
+                    data2: 0x123F,
+                    data3: 0x4565,
+                    data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+                };
+                #[link(name = "shell32")]
+                extern "system" {
+                    fn SHGetKnownFolderPath(
+                        rfid: *const Guid,
+                        dw_flags: u32,
+                        h_token: *mut core::ffi::c_void,
+                        ppsz_path: *mut *mut u16,
+                    ) -> i32;
+                }
+                #[link(name = "ole32")]
+                extern "system" {
+                    fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+                }
+                unsafe {
+                    let mut ptr: *mut u16 = core::ptr::null_mut();
+                    let hr = SHGetKnownFolderPath(
+                        &FOLDERID_DOWNLOADS,
+                        0,
+                        core::ptr::null_mut(),
+                        &mut ptr,
+                    );
+                    if hr == 0 && !ptr.is_null() {
+                        let mut len = 0usize;
+                        while *ptr.add(len) != 0 && len < 4096 {
+                            len += 1;
+                        }
+                        let slice = core::slice::from_raw_parts(ptr, len);
+                        let s = String::from_utf16_lossy(slice);
+                        CoTaskMemFree(ptr as *mut core::ffi::c_void);
+                        if !s.trim().is_empty() {
+                            let p = PathBuf::from(s.trim());
+                            let _ = std::fs::create_dir_all(&p);
+                            return p;
+                        }
+                    }
+                }
+                let fallback = std::env::var("USERPROFILE")
+                    .map(|u| PathBuf::from(u).join("Downloads"))
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let _ = std::fs::create_dir_all(&fallback);
+                fallback
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let fallback = std::env::var("XDG_DOWNLOAD_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("HOME")
+                            .ok()
+                            .map(|h| PathBuf::from(h).join("Downloads"))
+                    })
+                    .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&fallback);
+                fallback
+            }
+        })
+        .clone()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalPathTarget {
+    /// Target path must exist; every ancestor (including target) is verified symlink/reparse-free, then canonicalized.
+    ExistingAny,
+    /// Target directory may not exist yet; existing ancestors must be symlink/reparse-free (and target if existing must be a dir), creates if needed, then canonicalizes.
+    DirCreateIfMissing,
+    /// Target file may not exist yet; parent and all its ancestors must exist, be directories, and be symlink/reparse-free; target if existing must not be a symlink/reparse/dir; returns `canon(parent).join(file_name)`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    OutputFile,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LocalPathPolicy {
+    pub(super) trim_whitespace: bool,
+    pub(super) strip_quotes: bool,
+    pub(super) reject_win_wildcards: bool,
+    pub(super) check_file_uri_host: bool,
+    pub(super) target: LocalPathTarget,
+}
+
+pub(super) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
         }
-        const FOLDERID_DOWNLOADS: Guid = Guid {
-            data1: 0x374D_E290,
-            data2: 0x123F,
-            data3: 0x4565,
-            data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
-        };
-        #[link(name = "shell32")]
-        extern "system" {
-            fn SHGetKnownFolderPath(
-                rfid: *const Guid,
-                dw_flags: u32,
-                h_token: *mut core::ffi::c_void,
-                ppsz_path: *mut *mut u16,
-            ) -> i32;
+    }
+    false
+}
+
+/// Shared cross-platform local filesystem path validator rejecting control characters, UNC shares,
+/// Windows device namespaces (`\\?\`, `\\.\`), relative/`..` traversal, non-disk prefixes,
+/// Alternate Data Streams (`:`), symlinks, Windows reparse points, and canonicalized UNC targets.
+pub(super) fn validate_safe_local_path(
+    raw: &str,
+    policy: LocalPathPolicy,
+) -> Result<PathBuf, &'static str> {
+    let trimmed = if policy.strip_quotes {
+        raw.trim().trim_matches(|c| c == '"' || c == '\'').trim()
+    } else if policy.trim_whitespace {
+        raw.trim()
+    } else {
+        raw
+    };
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| {
+            b <= 0x1f
+                || b == 0x7f
+                || (policy.reject_win_wildcards
+                    && matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
+        })
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return Err("Invalid or disallowed local path.");
+    }
+    if policy.check_file_uri_host {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("file://")
+            && (!lower.starts_with("file:///")
+                || lower.starts_with("file:////")
+                || trimmed.as_bytes().get(8) == Some(&b'\\'))
+        {
+            return Err("Remote file:// hosts are not permitted.");
         }
-        #[link(name = "ole32")]
-        extern "system" {
-            fn CoTaskMemFree(pv: *mut core::ffi::c_void);
-        }
-        unsafe {
-            let mut ptr: *mut u16 = core::ptr::null_mut();
-            let hr = SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, core::ptr::null_mut(), &mut ptr);
-            if hr == 0 && !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 4096 {
-                    len += 1;
-                }
-                let slice = core::slice::from_raw_parts(ptr, len);
-                let s = String::from_utf16_lossy(slice);
-                CoTaskMemFree(ptr as *mut core::ffi::c_void);
-                if !s.trim().is_empty() {
-                    let p = PathBuf::from(s.trim());
-                    let _ = std::fs::create_dir_all(&p);
-                    return p;
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err("Path traversal is not permitted.");
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err("Path must be an absolute local path.");
+    }
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::ParentDir => return Err("Path traversal is not permitted."),
+            std::path::Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Only local drive paths are permitted.");
                 }
             }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err("Alternate data streams are not permitted.");
+                }
+            }
+            _ => {}
         }
-        let fallback = std::env::var("USERPROFILE")
-            .map(|u| PathBuf::from(u).join("Downloads"))
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let _ = std::fs::create_dir_all(&fallback);
-        fallback
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let fallback = std::env::var("XDG_DOWNLOAD_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join("Downloads")))
-            .unwrap_or_else(std::env::temp_dir);
-        let _ = std::fs::create_dir_all(&fallback);
-        fallback
+
+    match policy.target {
+        LocalPathTarget::ExistingAny => {
+            for anc in candidate.ancestors() {
+                if anc.as_os_str().is_empty() || anc.parent().is_none() {
+                    break;
+                }
+                let meta = std::fs::symlink_metadata(anc).map_err(|_| "Local path not found.")?;
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err("Symbolic links and reparse points are not permitted.");
+                }
+            }
+            let canon =
+                std::fs::canonicalize(candidate).map_err(|_| "Unable to resolve local path.")?;
+            if canon
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("\\\\?\\UNC\\")
+            {
+                return Err("UNC network paths are not permitted.");
+            }
+            Ok(canon)
+        }
+        LocalPathTarget::DirCreateIfMissing => {
+            for anc in candidate.ancestors() {
+                if anc.as_os_str().is_empty() || anc.parent().is_none() {
+                    break;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(anc) {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err("Symbolic links and reparse points are not permitted.");
+                    }
+                    if anc == candidate && !meta.is_dir() {
+                        return Err("Target path exists and is not a directory.");
+                    }
+                }
+            }
+            if !candidate.exists() {
+                std::fs::create_dir_all(candidate)
+                    .map_err(|_| "Unable to create target directory.")?;
+            }
+            let canon = std::fs::canonicalize(candidate)
+                .map_err(|_| "Unable to resolve target directory.")?;
+            if canon
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("\\\\?\\UNC\\")
+            {
+                return Err("UNC network paths are not permitted.");
+            }
+            Ok(canon)
+        }
+        LocalPathTarget::OutputFile => {
+            let file_name = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .ok_or("Missing output filename.")?;
+            let parent = candidate
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or("Missing parent directory.")?;
+            for anc in parent.ancestors() {
+                if anc.as_os_str().is_empty() || anc.parent().is_none() {
+                    break;
+                }
+                let ameta =
+                    std::fs::symlink_metadata(anc).map_err(|_| "Parent directory not found.")?;
+                if is_symlink_or_reparse_point(&ameta) || !ameta.is_dir() {
+                    return Err("Parent directory is invalid or a symbolic link.");
+                }
+            }
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|_| "Unable to resolve parent directory.")?;
+            if canon_parent
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("\\\\?\\UNC\\")
+            {
+                return Err("UNC network paths are not permitted.");
+            }
+            let final_path = canon_parent.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+                if is_symlink_or_reparse_point(&meta) || meta.is_dir() {
+                    return Err("Target file is a symbolic link or directory.");
+                }
+            }
+            Ok(final_path)
+        }
     }
+}
+
+/// Atomically writes `bytes` to `target` using an exclusive random temporary file (`0o600` on Unix)
+/// + `sync_all` + rename, allowing off-lock session & checkpoint persistence without holding `shell_mutex`.
+pub(super) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("singularity");
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        hex::encode(rnd)
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {}", tmp.display(), e));
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..8 {
+        match std::fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                #[cfg(target_os = "windows")]
+                let retryable = matches!(e.raw_os_error(), Some(5 | 32 | 33 | 183));
+                #[cfg(not(target_os = "windows"))]
+                let retryable = false;
+                last_err = Some(e);
+                if retryable && attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(12 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "Failed committing {}: {}",
+        target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "rename failed".to_string())
+    ))
 }
 
 /// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, rejecting UNC shares,
@@ -626,94 +917,26 @@ pub(crate) fn resolve_downloads_dir() -> PathBuf {
 #[cfg(any(target_os = "windows", test))]
 fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 1024
-        || trimmed.bytes().any(|b| {
-            b <= 0x1f
-                || b == 0x7f
-                || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|')
-        })
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
-    {
-        return None;
-    }
-    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute() {
-        return None;
-    }
-    for comp in path.components() {
-        match comp {
-            std::path::Component::ParentDir => return None,
-            std::path::Component::Prefix(prefix) => {
-                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
-                    return None;
-                }
-            }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    let file_name = path.file_name()?.to_str()?;
-    let is_pdf = path
+    let candidate = Path::new(trimmed);
+    let file_name = candidate.file_name()?.to_str()?;
+    let is_pdf = candidate
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     if file_name.is_empty() || !is_pdf || is_windows_reserved_device_name(file_name) {
         return None;
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
-    for anc in parent.ancestors() {
-        if anc.as_os_str().is_empty() || anc.parent().is_none() {
-            break;
-        }
-        let ameta = std::fs::symlink_metadata(anc).ok()?;
-        if ameta.file_type().is_symlink() || !ameta.is_dir() {
-            return None;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (ameta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return None;
-            }
-        }
-    }
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
-    if canon_parent
-        .to_string_lossy()
-        .to_ascii_uppercase()
-        .starts_with("\\\\?\\UNC\\")
-    {
-        return None;
-    }
-    let final_path = canon_parent.join(file_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return None;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return None;
-            }
-        }
-    }
-    Some(final_path)
+    validate_safe_local_path(
+        trimmed,
+        LocalPathPolicy {
+            trim_whitespace: true,
+            strip_quotes: false,
+            reject_win_wildcards: true,
+            check_file_uri_host: false,
+            target: LocalPathTarget::OutputFile,
+        },
+    )
+    .ok()
 }
 
 /// Fail-closed check for global Mullvad Kill-Switch / Emergency Lockdown state.
@@ -833,6 +1056,9 @@ pub(crate) fn enforce_vault_auto_lock_and_sync(
         if !was_locked {
             bump_state_revision();
         }
+        cfg.set_vault_unlocked_hint(false);
+    } else {
+        cfg.set_vault_unlocked_hint(true);
     }
 }
 
