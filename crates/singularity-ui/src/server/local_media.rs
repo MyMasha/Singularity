@@ -147,34 +147,6 @@ pub(super) fn ingest_dropped_local_image(
     path: &Path,
     store: &Arc<Mutex<LocalMediaStore>>,
 ) -> Result<(String, String, &'static str, usize), String> {
-    let raw = path.to_string_lossy();
-    if raw.is_empty()
-        || raw.len() > 1024
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || raw.starts_with("\\\\")
-        || raw.starts_with("//")
-        || !path.is_absolute()
-    {
-        return Err("Invalid local image path".to_string());
-    }
-    for comp in path.components() {
-        match comp {
-            std::path::Component::ParentDir => {
-                return Err("Path traversal is not permitted".to_string());
-            }
-            std::path::Component::Prefix(pref) => {
-                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
-                    return Err("Only local drive paths are supported".to_string());
-                }
-            }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted".to_string());
-                }
-            }
-            _ => {}
-        }
-    }
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -185,33 +157,18 @@ pub(super) fn ingest_dropped_local_image(
     if is_windows_reserved_device_name(&filename) || !is_allowed_local_image_extension(path) {
         return Err("Unsupported image file type".to_string());
     }
-    for anc in path.ancestors() {
-        if anc.as_os_str().is_empty() || anc.parent().is_none() {
-            break;
-        }
-        let ameta = std::fs::symlink_metadata(anc)
-            .map_err(|_| "Unable to read dropped image metadata".to_string())?;
-        if ameta.file_type().is_symlink() {
-            return Err("Symbolic links are not permitted".to_string());
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (ameta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err("Reparse points are not permitted".to_string());
-            }
-        }
-    }
-    let canon = std::fs::canonicalize(path)
-        .map_err(|_| "Unable to resolve dropped image path".to_string())?;
-    if canon
-        .to_string_lossy()
-        .to_ascii_uppercase()
-        .starts_with("\\\\?\\UNC\\")
-    {
-        return Err("UNC network paths are not permitted".to_string());
-    }
+    let raw = path.to_string_lossy();
+    let canon = validate_safe_local_path(
+        &raw,
+        LocalPathPolicy {
+            trim_whitespace: false,
+            strip_quotes: false,
+            reject_win_wildcards: false,
+            check_file_uri_host: false,
+            target: LocalPathTarget::ExistingAny,
+        },
+    )
+    .map_err(str::to_string)?;
     let file =
         std::fs::File::open(&canon).map_err(|_| "Unable to open dropped image file".to_string())?;
     let meta = file
@@ -427,8 +384,16 @@ pub(super) fn compact_ascii_lower(s: &str) -> String {
 }
 
 pub(super) fn contains_forbidden_svg_uri(raw_val: &str, is_xmlns_attr: bool) -> bool {
-    if raw_val.contains('<') {
+    let bytes = raw_val.as_bytes();
+    if bytes.contains(&b'<') {
         return true;
+    }
+    if !is_xmlns_attr
+        && !bytes
+            .iter()
+            .any(|&b| matches!(b, b':' | b'/' | b'<' | b'\\' | b'&'))
+    {
+        return false;
     }
     let decoded_once = decode_html_entities_for_scan(raw_val);
     let decoded_twice = decode_html_entities_for_scan(&decoded_once);
@@ -854,6 +819,38 @@ mod tests {
         assert!(is_safe_svg(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><style>circle { fill: #f0b254; }</style><circle cx="8" cy="8" r="6"/></svg>"##
         ));
+    }
+
+    #[test]
+    fn test_opt09_is_safe_svg_2mib_fast_path_and_security_parity() {
+        let chunk = r##"<path d="M10 10 L20 20 L30 10 Z" fill="#112233" stroke="#445566" stroke-width="2"/>"##;
+        let repeats = (2 * 1024 * 1024) / chunk.len() + 1;
+        let mut big_svg = String::with_capacity(2 * 1024 * 1024 + 512);
+        big_svg.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000">"#);
+        for _ in 0..repeats {
+            big_svg.push_str(chunk);
+        }
+        big_svg.push_str("</svg>");
+        assert!(big_svg.len() >= 2 * 1024 * 1024);
+
+        assert!(
+            is_safe_svg(&big_svg),
+            "benign 2 MiB SVG must pass validation via zero-alloc fast-path"
+        );
+
+        // Injecting a forbidden URI or entity-obfuscated URI at the tail of a 2 MiB SVG must still fail
+        for bad_tail in [
+            r#"<use href="&#106;avascript:alert(1)"/></svg>"#,
+            r#"<image href="//evil.example/track.png"/></svg>"#,
+            r#"<use href="data:text/html,evil"/></svg>"#,
+        ] {
+            let mut poisoned = big_svg[..big_svg.len() - 6].to_string();
+            poisoned.push_str(bad_tail);
+            assert!(
+                !is_safe_svg(&poisoned),
+                "2 MiB SVG with forbidden tail `{bad_tail}` must be rejected"
+            );
+        }
     }
 }
 

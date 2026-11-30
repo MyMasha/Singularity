@@ -1424,9 +1424,11 @@ fn resolve_safe_child_path(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
-/// Lists all installed Chrome extensions (both enabled in `extensions/` and disabled in `extensions-disabled/`).
-pub fn list_extensions(roaming_root: &Path, pinned_ids: &[String]) -> Vec<ChromeExtensionInfo> {
-    let preferred_lang = read_configured_ui_language(roaming_root);
+fn list_extensions_with_lang(
+    roaming_root: &Path,
+    pinned_ids: &[String],
+    preferred_lang: Option<&str>,
+) -> Vec<ChromeExtensionInfo> {
     let mut out = Vec::new();
     for (dir, enabled) in [
         (enabled_extensions_dir(roaming_root), true),
@@ -1453,7 +1455,7 @@ pub fn list_extensions(roaming_root: &Path, pinned_ids: &[String]) -> Vec<Chrome
                 enabled,
                 pinned_ids,
                 meta,
-                preferred_lang.as_deref(),
+                preferred_lang,
             ) {
                 out.push(info);
             }
@@ -1463,6 +1465,12 @@ pub fn list_extensions(roaming_root: &Path, pinned_ids: &[String]) -> Vec<Chrome
     out
 }
 
+/// Lists all installed Chrome extensions (both enabled in `extensions/` and disabled in `extensions-disabled/`).
+pub fn list_extensions(roaming_root: &Path, pinned_ids: &[String]) -> Vec<ChromeExtensionInfo> {
+    let preferred_lang = read_configured_ui_language(roaming_root);
+    list_extensions_with_lang(roaming_root, pinned_ids, preferred_lang.as_deref())
+}
+
 type ExtensionsCacheEntry = (PathBuf, Option<String>, Vec<String>, Arc<[ChromeExtensionInfo]>);
 
 static EXTENSIONS_CACHE: OnceLock<RwLock<Option<ExtensionsCacheEntry>>> = OnceLock::new();
@@ -1470,29 +1478,45 @@ static EXTENSIONS_CACHE: OnceLock<RwLock<Option<ExtensionsCacheEntry>>> = OnceLo
 static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, Arc<[String]>)>>> =
     OnceLock::new();
 
+/// Returns installed extensions from RAM as a shared `Arc<[ChromeExtensionInfo]>` using the
+/// caller's already-known UI language (zero `profile.json` stat/read and zero Vec clone on `/api/state`).
+pub fn list_extensions_cached_shared_for_lang(
+    roaming_root: &Path,
+    pinned_ids: &[String],
+    preferred_lang: Option<&str>,
+) -> Arc<[ChromeExtensionInfo]> {
+    let normalized_lang = preferred_lang.filter(|l| crate::roaming_store::is_valid_language(l));
+    let lock = EXTENSIONS_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
+        if let Some((ref cached_root, ref cached_lang, ref cached_pinned, ref items)) = *guard {
+            if cached_root == roaming_root
+                && cached_lang.as_deref() == normalized_lang
+                && cached_pinned.as_slice() == pinned_ids
+            {
+                return Arc::clone(items);
+            }
+        }
+    }
+    let fresh = list_extensions_with_lang(roaming_root, pinned_ids, normalized_lang);
+    let shared: Arc<[ChromeExtensionInfo]> = Arc::from(fresh);
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((
+            roaming_root.to_path_buf(),
+            normalized_lang.map(str::to_string),
+            pinned_ids.to_vec(),
+            Arc::clone(&shared),
+        ));
+    }
+    shared
+}
+
 /// Returns installed extensions from RAM when unchanged (zero directory scans on `/api/state`).
 pub fn list_extensions_cached(
     roaming_root: &Path,
     pinned_ids: &[String],
 ) -> Vec<ChromeExtensionInfo> {
     let lang = read_configured_ui_language(roaming_root);
-    let lock = EXTENSIONS_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = lock.read() {
-        if let Some((ref cached_root, ref cached_lang, ref cached_pinned, ref items)) = *guard {
-            if cached_root == roaming_root
-                && *cached_lang == lang
-                && cached_pinned.as_slice() == pinned_ids
-            {
-                return items.to_vec();
-            }
-        }
-    }
-    let fresh = list_extensions(roaming_root, pinned_ids);
-    let shared: Arc<[ChromeExtensionInfo]> = Arc::from(fresh.as_slice());
-    if let Ok(mut guard) = lock.write() {
-        *guard = Some((roaming_root.to_path_buf(), lang, pinned_ids.to_vec(), shared));
-    }
-    fresh
+    list_extensions_cached_shared_for_lang(roaming_root, pinned_ids, lang.as_deref()).to_vec()
 }
 
 /// Returns `true` if `host` is a TLD, multi-label public suffix (eTLD like `co.uk`, `com.au`,
@@ -5384,6 +5408,38 @@ mod tests {
             .expect("same-source unsigned zip update");
         assert_eq!(info2.name, "Local Zip V2");
         assert_eq!(info2.version, "2.0.0");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_opt09_list_extensions_cached_shared_for_lang_zero_clone() {
+        let mut rnd = [0u8; 8];
+        rand_core::OsRng.fill_bytes(&mut rnd);
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity_opt09_ext_shared_{}_{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("extensions").join("opt09_demo_ext");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext_dir");
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"OPT09 Shared Cache Ext","version":"1.0.0"}"#,
+        )
+        .expect("write manifest");
+        // Intentionally NO profile.json on disk: shared_for_lang uses caller-supplied language directly
+        invalidate_extensions_cache();
+        let pinned: Vec<String> = Vec::new();
+        let first = list_extensions_cached_shared_for_lang(&tmp, &pinned, Some("en"));
+        let second = list_extensions_cached_shared_for_lang(&tmp, &pinned, Some("en"));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "OPT09 Shared Cache Ext");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated calls with same (root, pinned, lang) must return the exact same Arc without cloning"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,151 +1,30 @@
 use super::*;
 
 fn validate_safe_local_extension_path(raw: &str) -> Result<PathBuf, &'static str> {
-    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 1024
-        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
-    {
-        return Err("Invalid or disallowed extension path.");
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file://")
-        && (!lower.starts_with("file:///")
-            || lower.starts_with("file:////")
-            || trimmed.as_bytes().get(8) == Some(&b'\\'))
-    {
-        return Err("Remote file:// hosts are not permitted.");
-    }
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.is_absolute()
-        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err("Extension path must be a canonical local path without traversal.");
-    }
-    for comp in candidate.components() {
-        match comp {
-            std::path::Component::ParentDir => return Err("Path traversal is not permitted."),
-            std::path::Component::Prefix(pref) => {
-                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
-                    return Err("Only local drive paths are permitted.");
-                }
-            }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted.");
-                }
-            }
-            _ => {}
-        }
-    }
-    for anc in candidate.ancestors() {
-        if anc.as_os_str().is_empty() || anc.parent().is_none() {
-            break;
-        }
-        let meta = std::fs::symlink_metadata(anc).map_err(|_| "Extension path not found.")?;
-        if meta.file_type().is_symlink() {
-            return Err("Symbolic links are not permitted.");
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err("Reparse points are not permitted.");
-            }
-        }
-    }
-    let canon =
-        std::fs::canonicalize(&candidate).map_err(|_| "Unable to resolve extension path.")?;
-    if canon
-        .to_string_lossy()
-        .to_ascii_uppercase()
-        .starts_with("\\\\?\\UNC\\")
-    {
-        return Err("UNC network paths are not permitted.");
-    }
-    Ok(canon)
+    validate_safe_local_path(
+        raw,
+        LocalPathPolicy {
+            trim_whitespace: true,
+            strip_quotes: true,
+            reject_win_wildcards: false,
+            check_file_uri_host: true,
+            target: LocalPathTarget::ExistingAny,
+        },
+    )
 }
 
 fn validate_safe_download_dir(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 1024
-        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
-    {
-        return Err("Invalid or disallowed download directory path.");
-    }
-    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err("Path traversal is not permitted in download_dir.");
-    }
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.is_absolute() {
-        return Err("Download directory must be an absolute local path.");
-    }
-    for comp in candidate.components() {
-        match comp {
-            std::path::Component::ParentDir => {
-                return Err("Path traversal is not permitted in download_dir.");
-            }
-            std::path::Component::Prefix(pref) => {
-                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
-                    return Err("Only local drive paths are permitted for download_dir.");
-                }
-            }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted in download_dir.");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Verify existing ancestors are not symlinks or Windows reparse points
-    for anc in candidate.ancestors() {
-        if anc.as_os_str().is_empty() || anc.parent().is_none() {
-            break;
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(anc) {
-            if meta.file_type().is_symlink() {
-                return Err("Symbolic links are not permitted in download_dir.");
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return Err("Reparse points are not permitted in download_dir.");
-                }
-            }
-            if anc == candidate.as_path() && !meta.is_dir() {
-                return Err("Download path exists and is not a directory.");
-            }
-        }
-    }
-
-    if !candidate.exists() {
-        std::fs::create_dir_all(&candidate)
-            .map_err(|_| "Unable to create configured download directory.")?;
-    }
-    let canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| "Unable to resolve configured download directory.")?;
+    let canon = validate_safe_local_path(
+        raw,
+        LocalPathPolicy {
+            trim_whitespace: true,
+            strip_quotes: true,
+            reject_win_wildcards: false,
+            check_file_uri_host: false,
+            target: LocalPathTarget::DirCreateIfMissing,
+        },
+    )?;
     let canon_str = canon.to_string_lossy();
-    if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
-        return Err("UNC network paths are not permitted for download_dir.");
-    }
     let clean = canon_str.strip_prefix("\\\\?\\").unwrap_or(&canon_str);
     Ok(clean.to_string())
 }
@@ -477,6 +356,184 @@ fn detect_local_mullvad_vpn_cross_platform() -> (bool, Option<String>) {
             }
         }
         (false, None)
+    }
+}
+
+/// 30s TTL cache over `detect_local_mullvad_vpn_cross_platform()` so `/api/state` avoids
+/// repeated filesystem probes on every state revision.
+fn detect_local_mullvad_vpn_cached() -> (bool, Option<String>) {
+    const MULLVAD_DETECT_TTL: Duration = Duration::from_secs(30);
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool, Option<String>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, detected, ref path)) = *guard {
+            if ts.elapsed() < MULLVAD_DETECT_TTL {
+                return (detected, path.clone());
+            }
+        }
+    }
+    let (detected, path) = detect_local_mullvad_vpn_cross_platform();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), detected, path.clone()));
+    }
+    (detected, path)
+}
+
+/// O(N) bookmark importer shared by `/api/import/execute` and `/api/bookmarks/import-file`.
+/// Deduplicates against both `roaming.profile.bookmarks` and `bookmarks_store` via `HashSet`,
+/// and commits all new tree nodes in a single `import_tree_nodes` transaction (1 undo snapshot).
+fn import_bookmarks_into_shell(
+    shell: &mut SingularityBrowserShell,
+    incoming: Vec<browser_import::ImportedBookmark>,
+    id_prefix: &str,
+) -> (usize, usize) {
+    let mut existing_bms: HashSet<String> = shell
+        .roaming
+        .profile
+        .bookmarks
+        .iter()
+        .map(|b| crate::bookmarks_store::canonicalize_bookmark_url(&b.url))
+        .collect();
+    let mut existing_store_urls: HashSet<String> = shell
+        .bookmarks_store
+        .search("")
+        .into_iter()
+        .filter(|n| n.kind == crate::bookmarks_store::BookmarkNodeKind::Url)
+        .filter_map(|n| n.url.as_deref())
+        .map(crate::bookmarks_store::canonicalize_bookmark_url)
+        .filter(|c| !c.is_empty())
+        .collect();
+
+    let ts = unix_now();
+    let mut imported_count = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let remaining_cap = 2000usize.saturating_sub(shell.roaming.profile.bookmarks.len());
+    let mut tree_nodes: Vec<crate::bookmarks_store::BookmarkTreeNode> =
+        Vec::with_capacity(incoming.len().min(remaining_cap));
+
+    for (i, bm) in incoming.into_iter().enumerate() {
+        if shell.roaming.profile.bookmarks.len() >= 2000 {
+            break;
+        }
+        if parse_http_url_authority(&bm.url).is_err() {
+            continue;
+        }
+        let canon = crate::bookmarks_store::canonicalize_bookmark_url(&bm.url);
+        let display_title = if bm.title.trim().is_empty() {
+            bm.url.clone()
+        } else {
+            bm.title.trim().to_string()
+        };
+        if !canon.is_empty() && existing_store_urls.insert(canon.clone()) {
+            tree_nodes.push(crate::bookmarks_store::BookmarkTreeNode {
+                kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                title: display_title.clone(),
+                url: Some(bm.url.clone()),
+                nickname: None,
+                description: None,
+                tags: Vec::new(),
+                icon_only: false,
+                custom_icon: None,
+                created_unix: Some(ts),
+                updated_unix: Some(ts),
+                is_bookmark_bar: false,
+                children: Vec::new(),
+            });
+        }
+        if existing_bms.insert(canon) {
+            shell.roaming.profile.bookmarks.push(BookmarkEntry {
+                id: format!("{}-{}-{}", id_prefix, ts, i),
+                title: display_title,
+                url: bm.url,
+            });
+            imported_count += 1;
+        } else {
+            skipped_duplicates += 1;
+        }
+    }
+
+    if !tree_nodes.is_empty() {
+        if let Ok(added) = shell.bookmarks_store.import_tree_nodes(
+            &tree_nodes,
+            crate::bookmarks_store::ROOT_BOOKMARK_BAR,
+            ts,
+        ) {
+            if added > 0 {
+                let _ = shell.save_bookmarks_store();
+            }
+        }
+    }
+    (imported_count, skipped_duplicates)
+}
+
+/// Atomically persists `sessions/<wid>.json`, `sessions/<wid>.json.bak`, and
+/// `sessions/crash_checkpoint.json` outside `shell_mutex`, serialized per `ServerConfig` so
+/// concurrent `save_tabs` calls never overwrite newer snapshots with stale ones.
+fn persist_window_session_and_checkpoint_off_lock(
+    cfg: &ServerConfig,
+    sessions_dir: &Path,
+    wid: &str,
+) {
+    if !is_valid_window_id(wid) {
+        return;
+    }
+    let _persist_guard = cfg
+        .session_persist_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (target_file, all_live_sessions) = match cfg.window_sessions.lock() {
+        Ok(map) => {
+            let pid = std::process::id();
+            let now_ts = unix_now();
+            let target = map
+                .get(wid)
+                .map(|s| crate::roaming_store::WindowSessionFile {
+                    window_id: wid.to_string(),
+                    pid,
+                    updated_unix: now_ts,
+                    active_tab_index: s
+                        .active_tab_index
+                        .min(s.saved_tabs.len().saturating_sub(1)),
+                    tabs: s.saved_tabs.clone(),
+                    tab_groups: s.saved_tab_groups.clone(),
+                    geometry: s.geometry,
+                    closed_while_other_live: false,
+                });
+            let snap: Vec<crate::roaming_store::WindowSessionFile> = map
+                .iter()
+                .filter(|(_, s)| !s.saved_tabs.is_empty())
+                .map(|(id, s)| crate::roaming_store::WindowSessionFile {
+                    window_id: id.clone(),
+                    pid,
+                    updated_unix: now_ts,
+                    active_tab_index: s.active_tab_index,
+                    tabs: s.saved_tabs.clone(),
+                    tab_groups: s.saved_tab_groups.clone(),
+                    geometry: s.geometry,
+                    closed_while_other_live: false,
+                })
+                .collect();
+            (target, snap)
+        }
+        Err(_) => (None, Vec::new()),
+    };
+
+    let Some(sess) = target_file else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(sessions_dir);
+    let path = sessions_dir.join(format!("{}.json", wid));
+    let mut bytes = Vec::with_capacity(256 + sess.tabs.len() * 192 + sess.tab_groups.len() * 64);
+    if serde_json::to_writer(&mut bytes, &sess).is_ok() {
+        let _ = atomic_write_file_safe(&path, &bytes);
+        if !sess.tabs.is_empty() {
+            let _ = atomic_write_file_safe(&path.with_extension("json.bak"), &bytes);
+        }
+    }
+    if !all_live_sessions.is_empty() {
+        if let Ok(cp_bytes) = serde_json::to_vec(&all_live_sessions) {
+            let _ = atomic_write_file_safe(&sessions_dir.join("crash_checkpoint.json"), &cp_bytes);
+        }
     }
 }
 
@@ -1144,6 +1201,22 @@ pub(super) fn dispatch_http_request(
             };
             let client_rev = params.get("rev").and_then(|s| s.parse::<u64>().ok());
             let fast_rev = STATE_REVISION.load(Ordering::Acquire);
+            // Lock-free fast-path: when `rev` is unchanged and the Vault is locked, auto-lock
+            // cannot fire so we can respond without acquiring `shell_mutex` or `window_sessions`.
+            if client_rev == Some(fast_rev) && !cfg.is_vault_unlocked_hint() {
+                #[derive(Serialize)]
+                struct UnchangedStateResp {
+                    unchanged: bool,
+                    rev: u64,
+                }
+                return HttpResponse::json_serialize(
+                    "200 OK",
+                    &UnchangedStateResp {
+                        unchanged: true,
+                        rev: fast_rev,
+                    },
+                );
+            }
             let pre_win_sess = if client_rev != Some(fast_rev) {
                 validated_wid.as_deref().and_then(|wid| {
                     cfg.window_sessions
@@ -1364,8 +1437,12 @@ pub(super) fn dispatch_http_request(
                     partial.is_detached_handoff = sess.is_detached_handoff;
                 }
             }
-            let installed_exts = extensions::list_extensions_cached(&ext_root, &ext_pinned);
-            let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cross_platform();
+            let installed_exts = extensions::list_extensions_cached_shared_for_lang(
+                &ext_root,
+                &ext_pinned,
+                Some(partial.language.as_str()),
+            );
+            let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cached();
             let dto = StateResponseDto {
                 rev: partial.rev,
                 version: partial.version,
@@ -1385,7 +1462,7 @@ pub(super) fn dispatch_http_request(
                 tab_unload_mode: partial.tab_unload_mode,
                 tab_unload_custom_minutes: partial.tab_unload_custom_minutes,
                 tab_unload_effective_seconds: partial.tab_unload_effective_seconds,
-                extensions: installed_exts,
+                extensions: installed_exts.as_ref(),
                 saved_tabs: partial.saved_tabs,
                 saved_tab_groups: partial.saved_tab_groups,
                 merged_windows_count: partial.merged_windows_count,
@@ -1635,63 +1712,9 @@ pub(super) fn dispatch_http_request(
             }
 
             if import_bookmarks {
-                let mut existing_bms: std::collections::HashSet<String> = shell
-                    .roaming
-                    .profile
-                    .bookmarks
-                    .iter()
-                    .map(|b| crate::bookmarks_store::canonicalize_bookmark_url(&b.url))
-                    .collect();
-                let ts = unix_now();
-                let mut synced_store = false;
-                for (i, bm) in extracted.bookmarks.into_iter().enumerate() {
-                    if shell.roaming.profile.bookmarks.len() >= 2000 {
-                        break;
-                    }
-                    if parse_http_url_authority(&bm.url).is_err() {
-                        continue;
-                    }
-                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(&bm.url);
-                    let display_title = if bm.title.trim().is_empty() {
-                        bm.url.clone()
-                    } else {
-                        bm.title.trim().to_string()
-                    };
-                    if !shell.bookmarks_store.has_canonical_url(&bm.url)
-                        && shell
-                            .bookmarks_store
-                            .add_node(
-                                crate::bookmarks_store::NewBookmarkNode {
-                                    parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR
-                                        .to_string(),
-                                    position: None,
-                                    kind: crate::bookmarks_store::BookmarkNodeKind::Url,
-                                    title: display_title.clone(),
-                                    url: Some(bm.url.clone()),
-                                    nickname: None,
-                                    description: None,
-                                    tags: Vec::new(),
-                                    icon_only: false,
-                                    custom_icon: None,
-                                },
-                                ts,
-                            )
-                            .is_ok()
-                    {
-                        synced_store = true;
-                    }
-                    if existing_bms.insert(canon) {
-                        shell.roaming.profile.bookmarks.push(BookmarkEntry {
-                            id: format!("bm-imp-{}-{}", ts, i),
-                            title: display_title,
-                            url: bm.url,
-                        });
-                        imported_bm_count += 1;
-                    }
-                }
-                if synced_store {
-                    let _ = shell.save_bookmarks_store();
-                }
+                let (imported, _) =
+                    import_bookmarks_into_shell(&mut shell, extracted.bookmarks, "bm-imp");
+                imported_bm_count = imported;
             }
 
             let _ = shell.roaming.save_profile();
@@ -2225,55 +2248,24 @@ pub(super) fn dispatch_http_request(
                         .map(|i| i as usize)
                         .unwrap_or(0)
                         .min(clean_tabs.len().saturating_sub(1));
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(wid) = req_win_id {
-                        if !shell.private_browsing_active && shell.roaming.profile.restore_session {
-                            let (geom, all_live_sessions) = match cfg.window_sessions.lock() {
-                                Ok(mut map) => {
-                                    if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
-                                        return HttpResponse::json(
-                                            "400 Bad Request",
-                                            &serde_json::json!({
-                                                "error": "Maximum tracked window sessions exceeded."
-                                            }),
-                                        );
-                                    }
-                                    let entry = map.entry(wid.clone()).or_default();
-                                    entry.saved_tabs = clean_tabs.clone();
-                                    entry.saved_tab_groups = clean_groups.clone();
-                                    entry.active_tab_index = active_idx;
-                                    let g = entry.geometry;
-                                    let pid = std::process::id();
-                                    let now_ts = crate::roaming_store::unix_now();
-                                    let snap: Vec<crate::roaming_store::WindowSessionFile> = map
-                                        .iter()
-                                        .filter(|(_, s)| !s.saved_tabs.is_empty())
-                                        .map(|(id, s)| crate::roaming_store::WindowSessionFile {
-                                            window_id: id.clone(),
-                                            pid,
-                                            updated_unix: now_ts,
-                                            active_tab_index: s.active_tab_index,
-                                            tabs: s.saved_tabs.clone(),
-                                            tab_groups: s.saved_tab_groups.clone(),
-                                            geometry: s.geometry,
-                                            closed_while_other_live: false,
-                                        })
-                                        .collect();
-                                    (g, snap)
+                    let off_lock_persist: Option<(PathBuf, String)> = {
+                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if shell.private_browsing_active || !shell.roaming.profile.restore_session {
+                            None
+                        } else if let Some(wid) = req_win_id {
+                            if let Ok(mut map) = cfg.window_sessions.lock() {
+                                if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
+                                    return HttpResponse::json(
+                                        "400 Bad Request",
+                                        &serde_json::json!({
+                                            "error": "Maximum tracked window sessions exceeded."
+                                        }),
+                                    );
                                 }
-                                Err(_) => (WindowGeometry::default(), Vec::new()),
-                            };
-                            let _ = shell.roaming.save_window_session_for(
-                                &wid,
-                                &clean_tabs,
-                                &clean_groups,
-                                active_idx,
-                                geom,
-                                false,
-                                true,
-                            );
-                            if !all_live_sessions.is_empty() {
-                                shell.roaming.save_crash_checkpoint(&all_live_sessions);
+                                let entry = map.entry(wid.clone()).or_default();
+                                entry.saved_tabs = clean_tabs.clone();
+                                entry.saved_tab_groups = clean_groups.clone();
+                                entry.active_tab_index = active_idx;
                             }
                             if shell.roaming.window_id() == wid {
                                 shell.roaming.profile.saved_tabs = clean_tabs;
@@ -2281,13 +2273,17 @@ pub(super) fn dispatch_http_request(
                                 shell.roaming.profile.active_tab_index = active_idx;
                                 shell.roaming.schedule_save_profile();
                             }
+                            Some((shell.roaming.sessions_dir(), wid))
+                        } else {
+                            shell.roaming.profile.saved_tabs = clean_tabs;
+                            shell.roaming.profile.saved_tab_groups = clean_groups;
+                            shell.roaming.profile.active_tab_index = active_idx;
+                            shell.roaming.schedule_save_profile();
+                            None
                         }
-                    } else if !shell.private_browsing_active && shell.roaming.profile.restore_session
-                    {
-                        shell.roaming.profile.saved_tabs = clean_tabs;
-                        shell.roaming.profile.saved_tab_groups = clean_groups;
-                        shell.roaming.profile.active_tab_index = active_idx;
-                        shell.roaming.schedule_save_profile();
+                    };
+                    if let Some((sessions_dir, wid)) = off_lock_persist {
+                        persist_window_session_and_checkpoint_off_lock(cfg, &sessions_dir, &wid);
                     }
                 }
             }
@@ -2390,66 +2386,8 @@ pub(super) fn dispatch_http_request(
             }
             let parsed = browser_import::parse_exported_bookmarks_file(filename, content);
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let mut existing_bms: HashSet<String> = shell
-                .roaming
-                .profile
-                .bookmarks
-                .iter()
-                .map(|b| crate::bookmarks_store::canonicalize_bookmark_url(&b.url))
-                .collect();
-            let ts = unix_now();
-            let mut imported_count = 0usize;
-            let mut skipped_duplicates = 0usize;
-            let mut synced_store = false;
-            for (i, bm) in parsed.into_iter().enumerate() {
-                if shell.roaming.profile.bookmarks.len() >= 2000 {
-                    break;
-                }
-                if parse_http_url_authority(&bm.url).is_err() {
-                    continue;
-                }
-                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&bm.url);
-                let display_title = if bm.title.trim().is_empty() {
-                    bm.url.clone()
-                } else {
-                    bm.title.trim().to_string()
-                };
-                if !shell.bookmarks_store.has_canonical_url(&bm.url)
-                    && shell
-                        .bookmarks_store
-                        .add_node(
-                            crate::bookmarks_store::NewBookmarkNode {
-                                parent_id: crate::bookmarks_store::ROOT_BOOKMARK_BAR.to_string(),
-                                position: None,
-                                kind: crate::bookmarks_store::BookmarkNodeKind::Url,
-                                title: display_title.clone(),
-                                url: Some(bm.url.clone()),
-                                nickname: None,
-                                description: None,
-                                tags: Vec::new(),
-                                icon_only: false,
-                                custom_icon: None,
-                            },
-                            ts,
-                        )
-                        .is_ok()
-                {
-                    synced_store = true;
-                }
-                if existing_bms.insert(canon) {
-                    shell.roaming.profile.bookmarks.push(BookmarkEntry {
-                        id: format!("bm-file-{}-{}", ts, i),
-                        title: display_title,
-                        url: bm.url,
-                    });
-                    imported_count += 1;
-                } else {
-                    skipped_duplicates += 1;
-                }
-            }
-            if synced_store {
-                let _ = shell.save_bookmarks_store();
-            }
+            let (imported_count, skipped_duplicates) =
+                import_bookmarks_into_shell(&mut shell, parsed, "bm-file");
             let _ = shell.roaming.save_profile();
             let total_count = shell.roaming.profile.bookmarks.len();
             let bookmarks = shell.roaming.profile.bookmarks.clone();
@@ -3444,6 +3382,7 @@ pub(super) fn dispatch_http_request(
                             shell.vault = candidate;
                             shell.sync_runtime_from_settings();
                             shell.set_verified_vault_master(master.as_bytes().to_vec());
+                            cfg.set_vault_unlocked_hint(true);
                         }
                         if let Ok(mut cache) = cfg.vault_session_cache.lock() {
                             *cache = Some(VaultSessionCache {
@@ -3512,10 +3451,12 @@ pub(super) fn dispatch_http_request(
                                 shell.vault = candidate;
                                 shell.sync_runtime_from_settings();
                                 shell.set_verified_vault_master(master.as_bytes().to_vec());
+                                cfg.set_vault_unlocked_hint(true);
                                 Ok(())
                             }
                             Err(e) => {
                                 shell.lock_vault();
+                                cfg.set_vault_unlocked_hint(false);
                                 Err(e)
                             }
                         }
@@ -3538,6 +3479,7 @@ pub(super) fn dispatch_http_request(
                     }
                     Err(e) => {
                         cfg.clear_vault_session_cache();
+                        cfg.set_vault_unlocked_hint(false);
                         HttpResponse::json(
                             "500 Internal Server Error",
                             &serde_json::json!({ "error": e }),
@@ -3557,6 +3499,7 @@ pub(super) fn dispatch_http_request(
             }
             cfg.clear_vault_session_cache();
             bump_state_revision();
+            cfg.set_vault_unlocked_hint(false);
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/vault/list" => {
@@ -3802,34 +3745,28 @@ pub(super) fn dispatch_http_request(
                 return r;
             }
             let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
-                if shell.vault.is_locked() {
-                    return HttpResponse::text("400 Bad Request", "Vault is locked");
-                }
-                shell.touch_vault_activity();
-                let creds = shell
-                    .vault
-                    .credentials()
-                    .map(|c| c.to_vec())
-                    .unwrap_or_default();
-                let passkeys = shell
-                    .vault
-                    .passkeys()
-                    .map(|p| p.to_vec())
-                    .unwrap_or_default();
-                let kdf = extract_vault_kdf_config(&shell);
-                (creds, passkeys, kdf)
-            };
-
-            let cached_master = cfg
-                .vault_session_cache
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())));
-
+            let cached_master = cfg.cached_vault_master();
             let export_res = if let Some(master) = cached_master {
+                let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                    if shell.vault.is_locked() {
+                        return HttpResponse::text("400 Bad Request", "Vault is locked");
+                    }
+                    shell.touch_vault_activity();
+                    let creds = shell
+                        .vault
+                        .credentials()
+                        .map(|c| c.to_vec())
+                        .unwrap_or_default();
+                    let passkeys = shell
+                        .vault
+                        .passkeys()
+                        .map(|p| p.to_vec())
+                        .unwrap_or_default();
+                    let kdf = extract_vault_kdf_config(&shell);
+                    (creds, passkeys, kdf)
+                };
                 let payload = VaultPlaintextPayload {
                     credentials: creds_snapshot,
                     passkeys: passkeys_snapshot,
@@ -3839,6 +3776,10 @@ pub(super) fn dispatch_http_request(
                     .map_err(|e| e.to_string())
             } else {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return HttpResponse::text("400 Bad Request", "Vault is locked");
+                }
                 shell.export_verified_vault().map(Zeroizing::new)
             };
 
@@ -4168,4 +4109,284 @@ mod u1_server_security_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod opt09_routes_tests {
+    use super::*;
+
+    fn authed_headers(port: u16, cfg: &ServerConfig, window_id: Option<&str>) -> HashMap<String, String> {
+        let mut h = HashMap::from([
+            ("host".to_string(), format!("127.0.0.1:{port}")),
+            ("origin".to_string(), format!("http://127.0.0.1:{port}")),
+            ("sec-fetch-site".to_string(), "same-origin".to_string()),
+            ("x-singularity-token".to_string(), cfg.ipc_token.as_ref().clone()),
+        ]);
+        if let Some(wid) = window_id {
+            h.insert("x-singularity-window".to_string(), wid.to_string());
+        }
+        h
+    }
+
+    #[test]
+    fn test_opt09_save_tabs_releases_shell_mutex_and_state_lockfree_fast_path() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-opt09-savetabs-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.roaming.profile.restore_session = true;
+            sh.private_browsing_active = false;
+        }
+        let port = 54397u16;
+        let cfg = ServerConfig::new(port);
+
+        // Hold `session_persist_lock` while a worker invokes `/api/profile/save_tabs`.
+        // The worker must update in-memory state and DROP `shell_mutex` before waiting on
+        // `session_persist_lock` for disk persistence.
+        let persist_guard = cfg.session_persist_lock.lock().unwrap();
+        let worker_shell = Arc::clone(&shell);
+        let worker_cfg = cfg.clone();
+        let wid = "win-opt09-a";
+        let save_handle = std::thread::spawn(move || {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "tabs": [
+                    { "title": "Rust", "url": "https://www.rust-lang.org/" },
+                    { "title": "Example", "url": "https://example.com/" }
+                ],
+                "tab_groups": [],
+                "active_index": 1
+            }))
+            .unwrap();
+            let req = ParsedHttpRequest {
+                method: "POST".to_string(),
+                path: "/api/profile/save_tabs".to_string(),
+                query: String::new(),
+                headers: authed_headers(port, &worker_cfg, Some(wid)),
+                body: Zeroizing::new(body),
+            };
+            dispatch_http_request(&req, &worker_cfg, &worker_shell)
+        });
+
+        // Wait until the worker has updated `window_sessions` (so it is now paused on disk persistence)
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cfg.window_sessions.lock().unwrap().contains_key(wid) {
+            assert!(
+                Instant::now() < deadline,
+                "save_tabs worker did not update window_sessions in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // `shell_mutex` MUST be free while `save_tabs` is paused in off-lock disk persistence!
+        let try_shell = shell.try_lock();
+        assert!(
+            try_shell.is_ok(),
+            "shell_mutex must be released before off-lock window session / crash checkpoint persistence"
+        );
+        drop(try_shell);
+
+        // Unblock persistence and verify response + on-disk files
+        drop(persist_guard);
+        let save_resp = save_handle.join().expect("save_tabs join");
+        assert_eq!(save_resp.status, "200 OK");
+
+        let sessions_dir = shell.lock().unwrap().roaming.sessions_dir();
+        let sess_path = sessions_dir.join(format!("{wid}.json"));
+        let bak_path = sessions_dir.join(format!("{wid}.json.bak"));
+        let cp_path = sessions_dir.join("crash_checkpoint.json");
+        assert!(sess_path.is_file(), "expected window session json on disk");
+        assert!(bak_path.is_file(), "expected window session .bak on disk");
+        assert!(cp_path.is_file(), "expected crash_checkpoint.json on disk");
+        let parsed_sess: crate::roaming_store::WindowSessionFile =
+            serde_json::from_slice(&std::fs::read(&sess_path).unwrap()).expect("valid session json");
+        assert_eq!(parsed_sess.tabs.len(), 2);
+        assert_eq!(parsed_sess.active_tab_index, 1);
+
+        // Concurrent `save_tabs` burst across two windows must not corrupt session files
+        let mut burst = Vec::new();
+        for i in 0..6 {
+            let sh = Arc::clone(&shell);
+            let c = cfg.clone();
+            let w = if i % 2 == 0 { "win-opt09-a" } else { "win-opt09-b" };
+            burst.push(std::thread::spawn(move || {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "tabs": [
+                        { "title": format!("Tab {i}"), "url": format!("https://site{i}.example.com/") }
+                    ],
+                    "tab_groups": [],
+                    "active_index": 0
+                }))
+                .unwrap();
+                let req = ParsedHttpRequest {
+                    method: "POST".to_string(),
+                    path: "/api/profile/save_tabs".to_string(),
+                    query: String::new(),
+                    headers: authed_headers(port, &c, Some(w)),
+                    body: Zeroizing::new(body),
+                };
+                dispatch_http_request(&req, &c, &sh)
+            }));
+        }
+        for h in burst {
+            assert_eq!(h.join().expect("burst join").status, "200 OK");
+        }
+        let cp_sessions: Vec<crate::roaming_store::WindowSessionFile> =
+            serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).expect("valid checkpoint");
+        assert_eq!(cp_sessions.len(), 2);
+
+        // Verify `/api/state?rev=<cur>` lock-free fast-path when vault is locked:
+        // First fetch syncs `vault_unlocked_hint` (false) and gives current `rev`.
+        let initial_state_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/state".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let init_resp = dispatch_http_request(&initial_state_req, &cfg, &shell);
+        assert_eq!(init_resp.status, "200 OK");
+
+        // Hold `shell_mutex` exclusively on this thread while another thread calls `/api/state?rev=<rev>`.
+        // Retry if an unrelated parallel test bumps the global `STATE_REVISION` mid-check.
+        let mut verified_lockfree = false;
+        for _ in 0..5 {
+            let rev = STATE_REVISION.load(Ordering::Acquire);
+            let held_shell = shell.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fast_shell = Arc::clone(&shell);
+            let fast_cfg = cfg.clone();
+            let handle = std::thread::spawn(move || {
+                let fast_req = ParsedHttpRequest {
+                    method: "GET".to_string(),
+                    path: "/api/state".to_string(),
+                    query: format!("rev={rev}"),
+                    headers: authed_headers(port, &fast_cfg, Some(wid)),
+                    body: Zeroizing::new(Vec::new()),
+                };
+                let resp = dispatch_http_request(&fast_req, &fast_cfg, &fast_shell);
+                let _ = tx.send((resp.status, resp.body.as_slice().to_vec()));
+            });
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok((fast_status, fast_body)) => {
+                    assert_eq!(fast_status, "200 OK");
+                    let fast_json: serde_json::Value =
+                        serde_json::from_slice(&fast_body).expect("unchanged json");
+                    assert_eq!(fast_json.get("unchanged").and_then(|v| v.as_bool()), Some(true));
+                    assert_eq!(fast_json.get("rev").and_then(|v| v.as_u64()), Some(rev));
+                    drop(held_shell);
+                    let _ = handle.join();
+                    verified_lockfree = true;
+                    break;
+                }
+                Err(_) => {
+                    let changed = STATE_REVISION.load(Ordering::Acquire) != rev;
+                    drop(held_shell);
+                    let _ = handle.join();
+                    assert!(
+                        changed,
+                        "/api/state?rev=<cur> blocked on shell_mutex even though STATE_REVISION did not change"
+                    );
+                }
+            }
+        }
+        assert!(verified_lockfree, "failed to verify lock-free /api/state fast path");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt09_import_2000_bookmarks_single_undo_snapshot() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-opt09-bm2k-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.roaming.profile.bookmarks.clear();
+            sh.bookmarks_store = crate::bookmarks_store::BookmarksStore::new();
+            assert_eq!(sh.bookmarks_store.undo_len(), 0);
+        }
+        let port = 54396u16;
+        let cfg = ServerConfig::new(port);
+
+        // Build a Netscape HTML export with 2,000 unique URLs + 100 duplicates
+        let mut html = String::with_capacity(220_000);
+        html.push_str("<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>\n");
+        for i in 0..2000 {
+            html.push_str(&format!(
+                "<DT><A HREF=\"https://bm{i:04}.example.com/item\">Bookmark {i}</A>\n"
+            ));
+        }
+        for i in 0..100 {
+            html.push_str(&format!(
+                "<DT><A HREF=\"https://bm{i:04}.example.com/item\">Duplicate {i}</A>\n"
+            ));
+        }
+        html.push_str("</DL><p>\n");
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "filename": "bookmarks.html",
+            "content": html,
+        }))
+        .unwrap();
+        let req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/bookmarks/import-file".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(body),
+        };
+        let resp = dispatch_http_request(&req, &cfg, &shell);
+        assert_eq!(resp.status, "200 OK");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(resp.body.as_slice()).expect("import resp json");
+        assert_eq!(parsed.get("imported_count").and_then(|v| v.as_u64()), Some(2000));
+        assert_eq!(parsed.get("total_count").and_then(|v| v.as_u64()), Some(2000));
+
+        {
+            let sh = shell.lock().unwrap();
+            assert_eq!(sh.roaming.profile.bookmarks.len(), 2000);
+            assert_eq!(
+                sh.bookmarks_store.undo_len(),
+                1,
+                "importing 2,000 bookmarks must push exactly 1 undo snapshot via import_tree_nodes"
+            );
+        }
+
+        // Re-importing duplicates must not push another undo snapshot
+        let dup_body = serde_json::to_vec(&serde_json::json!({
+            "filename": "dups.html",
+            "content": "<DT><A HREF=\"https://bm0000.example.com/item\">Dup</A>"
+        }))
+        .unwrap();
+        let dup_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/bookmarks/import-file".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(dup_body),
+        };
+        let dup_resp = dispatch_http_request(&dup_req, &cfg, &shell);
+        assert_eq!(dup_resp.status, "200 OK");
+        assert_eq!(shell.lock().unwrap().bookmarks_store.undo_len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 

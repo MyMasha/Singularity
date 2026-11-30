@@ -213,11 +213,15 @@ pub(super) fn read_http_request(
     cfg: &ServerConfig,
     residual: &mut Zeroizing<Vec<u8>>,
 ) -> Result<Option<ParsedHttpRequest>, HttpResponse> {
-    let _ = stream.set_read_timeout(Some(idle_timeout));
+    const HTTP_BODY_READ_CHUNK_BYTES: usize = 32 * 1024;
+    const TIMEOUT_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
     let mut raw = Zeroizing::new(Vec::with_capacity(4096.max(residual.len())));
     let mut chunk = Zeroizing::new([0u8; 4096]);
     let mut header_end: Option<usize> = None;
     let mut request_deadline: Option<Instant> = None;
+    let mut idle_timeout_set = false;
+    let mut last_timeout_update: Option<Instant> = None;
 
     if !residual.is_empty() {
         raw.extend_from_slice(residual);
@@ -235,7 +239,8 @@ pub(super) fn read_http_request(
 
     while header_end.is_none() {
         if let Some(dl) = request_deadline {
-            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+            let now = Instant::now();
+            let Some(rem) = dl.checked_duration_since(now) else {
                 return Err(HttpResponse::text(
                     "408 Request Timeout",
                     "HTTP request timed out",
@@ -247,7 +252,19 @@ pub(super) fn read_http_request(
                     "HTTP request timed out",
                 ));
             }
-            let _ = stream.set_read_timeout(Some(rem));
+            let should_update = last_timeout_update
+                .map(|prev| {
+                    now.saturating_duration_since(prev) >= TIMEOUT_UPDATE_INTERVAL
+                        || rem <= TIMEOUT_UPDATE_INTERVAL
+                })
+                .unwrap_or(true);
+            if should_update {
+                let _ = stream.set_read_timeout(Some(rem));
+                last_timeout_update = Some(now);
+            }
+        } else if !idle_timeout_set {
+            let _ = stream.set_read_timeout(Some(idle_timeout));
+            idle_timeout_set = true;
         }
         let n = match stream.read(&mut chunk[..]) {
             Ok(0) => {
@@ -392,50 +409,65 @@ pub(super) fn read_http_request(
         None => 0,
     };
 
-    let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(64 * 1024)));
+    let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(256 * 1024)));
     body.extend_from_slice(&raw[hdr_end..]);
-    let body_deadline = request_deadline.unwrap_or_else(|| Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
-    while body.len() < content_length {
-        let Some(rem) = body_deadline.checked_duration_since(Instant::now()) else {
-            return Err(HttpResponse::text(
-                "408 Request Timeout",
-                "HTTP request body timed out",
-            ));
-        };
-        if rem.is_zero() {
-            return Err(HttpResponse::text(
-                "408 Request Timeout",
-                "HTTP request body timed out",
-            ));
-        }
-        let _ = stream.set_read_timeout(Some(rem));
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(chunk.len());
-        match stream.read(&mut chunk[..to_read]) {
-            Ok(0) => {
+    if body.len() < content_length {
+        let body_deadline =
+            request_deadline.unwrap_or_else(|| Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
+        let initial_buf_len = (content_length - body.len()).min(HTTP_BODY_READ_CHUNK_BYTES);
+        let mut body_chunk = Zeroizing::new(vec![0u8; initial_buf_len]);
+        while body.len() < content_length {
+            let now = Instant::now();
+            let Some(rem) = body_deadline.checked_duration_since(now) else {
                 return Err(HttpResponse::text(
-                    "400 Bad Request",
-                    "Truncated request body",
+                    "408 Request Timeout",
+                    "HTTP request body timed out",
                 ));
-            }
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
+            };
+            if rem.is_zero() {
                 return Err(HttpResponse::text(
                     "408 Request Timeout",
                     "HTTP request body timed out",
                 ));
             }
-            Err(_) => {
-                return Err(HttpResponse::text(
-                    "400 Bad Request",
-                    "Truncated request body",
-                ));
+            let should_update = last_timeout_update
+                .map(|prev| {
+                    now.saturating_duration_since(prev) >= TIMEOUT_UPDATE_INTERVAL
+                        || rem <= TIMEOUT_UPDATE_INTERVAL
+                })
+                .unwrap_or(true);
+            if should_update {
+                let _ = stream.set_read_timeout(Some(rem));
+                last_timeout_update = Some(now);
+            }
+            let remaining = content_length - body.len();
+            let to_read = remaining.min(body_chunk.len());
+            match stream.read(&mut body_chunk[..to_read]) {
+                Ok(0) => {
+                    return Err(HttpResponse::text(
+                        "400 Bad Request",
+                        "Truncated request body",
+                    ));
+                }
+                Ok(n) => body.extend_from_slice(&body_chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(HttpResponse::text(
+                        "408 Request Timeout",
+                        "HTTP request body timed out",
+                    ));
+                }
+                Err(_) => {
+                    return Err(HttpResponse::text(
+                        "400 Bad Request",
+                        "Truncated request body",
+                    ));
+                }
             }
         }
     }
@@ -470,7 +502,6 @@ pub(super) fn handle_ipc_connection(
     cfg: &ServerConfig,
     active_conns: &AtomicUsize,
 ) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut residual = Zeroizing::new(Vec::new());
     for req_idx in 0..MAX_KEEPALIVE_REQUESTS_PER_CONN {
@@ -752,5 +783,68 @@ pub(super) fn extract_origin_base(url: &str) -> String {
         return format!("{}/", &url[..scheme_idx + 3 + auth_end]);
     }
     url.to_string()
+}
+
+#[cfg(test)]
+mod opt09_http_tests {
+    use super::*;
+
+    #[test]
+    fn test_opt09_http_post_1mib_pipelined_with_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cfg = ServerConfig::new(addr.port());
+        let token = cfg.ipc_token.as_ref().clone();
+
+        const BODY_LEN: usize = 1024 * 1024;
+        let payload: Vec<u8> = (0..BODY_LEN).map(|i| b'A' + (i % 26) as u8).collect();
+        let expected_payload = payload.clone();
+
+        let client_handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).expect("connect");
+            let hdr = format!(
+                "POST /api/bookmarks/import-file HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 X-Singularity-Token: {}\r\n\
+                 Content-Length: {}\r\n\r\n",
+                addr.port(),
+                token,
+                BODY_LEN
+            );
+            client.write_all(hdr.as_bytes()).expect("write hdr1");
+            client.write_all(&payload).expect("write body1");
+            // Immediately pipeline a second request on the same TCP stream
+            let req2 = format!(
+                "GET /api/state?rev=1 HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 X-Singularity-Token: {}\r\n\r\n",
+                addr.port(),
+                token
+            );
+            client.write_all(req2.as_bytes()).expect("write req2");
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+
+        let (mut server_stream, _) = listener.accept().expect("accept");
+        let mut residual = Zeroizing::new(Vec::new());
+
+        let first = read_http_request(&mut server_stream, Duration::from_secs(3), &cfg, &mut residual)
+            .unwrap_or_else(|e| panic!("read req1 failed: {}", e.status))
+            .expect("req1 present");
+        assert_eq!(first.method, "POST");
+        assert_eq!(first.path, "/api/bookmarks/import-file");
+        assert_eq!(first.body.len(), BODY_LEN);
+        assert_eq!(first.body.as_slice(), expected_payload.as_slice());
+
+        let second = read_http_request(&mut server_stream, Duration::from_secs(3), &cfg, &mut residual)
+            .unwrap_or_else(|e| panic!("read req2 failed: {}", e.status))
+            .expect("req2 present");
+        assert_eq!(second.method, "GET");
+        assert_eq!(second.path, "/api/state");
+        assert_eq!(second.query, "rev=1");
+        assert!(second.body.is_empty());
+
+        client_handle.join().expect("client join");
+    }
 }
 
