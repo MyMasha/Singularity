@@ -145,18 +145,29 @@ fn is_ipv6_host(host: &str) -> bool {
 }
 
 /// Borrowed URI representation avoiding heap allocations on normalized ASCII URLs.
-struct ParsedUriRef<'a> {
-    scheme: Option<Cow<'a, str>>,
-    host: Cow<'a, str>,
-    port: Option<u16>,
-    path_and_query: Cow<'a, str>,
-    is_ip: bool,
-    is_secure: bool,
+pub(crate) struct ParsedUriRef<'a> {
+    pub(crate) scheme: Option<Cow<'a, str>>,
+    pub(crate) host: Cow<'a, str>,
+    pub(crate) port: Option<u16>,
+    pub(crate) path_and_query: Cow<'a, str>,
+    pub(crate) is_ip: bool,
+    pub(crate) is_secure: bool,
 }
 
 impl<'a> ParsedUriRef<'a> {
-    fn etld_plus_one(&self) -> Cow<'_, str> {
+    pub(crate) fn etld_plus_one(&self) -> Cow<'_, str> {
         compute_etld_plus_one_cow(self.host.as_ref(), self.is_ip)
+    }
+
+    pub(crate) fn into_etld_plus_one(self) -> Cow<'a, str> {
+        match self.host {
+            Cow::Borrowed(h) => compute_etld_plus_one_cow(h, self.is_ip),
+            Cow::Owned(h) => match compute_etld_plus_one_cow(&h, self.is_ip) {
+                Cow::Borrowed(s) if s.len() == h.len() => Cow::Owned(h),
+                Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
+                Cow::Owned(owned) => Cow::Owned(owned),
+            },
+        }
     }
 
     fn effective_port(&self) -> Option<u16> {
@@ -167,7 +178,7 @@ impl<'a> ParsedUriRef<'a> {
     }
 }
 
-fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
+pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -945,6 +956,88 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     levenshtein_slice(&ac, &bc)
 }
 
+fn levenshtein_bounded_dp<'a, T: PartialEq>(
+    a: &[T],
+    b: &[T],
+    max_dist: usize,
+    mut prev: &'a mut [usize],
+    mut curr: &'a mut [usize],
+) -> Option<usize> {
+    let (m, n) = (a.len(), b.len());
+    let inf = max_dist + 1;
+    for (j, slot) in prev[..=max_dist.min(n)].iter_mut().enumerate() {
+        *slot = j;
+    }
+    for i in 1..=m {
+        let j_min = i.saturating_sub(max_dist).max(1);
+        let j_max = (i + max_dist).min(n);
+        if i + max_dist <= n {
+            prev[j_max] = inf;
+        }
+        curr[j_min - 1] = if j_min == 1 { i } else { inf };
+        let ai = &a[i - 1];
+        let mut row_min = inf;
+        for j in j_min..=j_max {
+            let cost = usize::from(ai != &b[j - 1]);
+            let v = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+            curr[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[n] <= max_dist).then_some(prev[n])
+}
+
+fn levenshtein_bounded_slice<T: PartialEq>(a: &[T], b: &[T], max_dist: usize) -> Option<usize> {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let (m, n) = (a.len(), b.len());
+    if m - n > max_dist {
+        return None;
+    }
+    if n == 0 {
+        return Some(m);
+    }
+    if max_dist == 0 {
+        return (a == b).then_some(0);
+    }
+    if max_dist >= m {
+        return Some(levenshtein_slice(a, b));
+    }
+
+    let inf = max_dist + 1;
+    if n <= 64 {
+        let mut buf_a = [inf; 65];
+        let mut buf_b = [inf; 65];
+        return levenshtein_bounded_dp(a, b, max_dist, &mut buf_a[..=n], &mut buf_b[..=n]);
+    }
+
+    let mut prev = vec![inf; n + 1];
+    let mut curr = vec![inf; n + 1];
+    levenshtein_bounded_dp(a, b, max_dist, &mut prev, &mut curr)
+}
+
+/// Computes bounded Unicode character-level Levenshtein distance using Ukkonen's banded DP
+/// (band width `2 * max_dist + 1` with early exit when row minimum exceeds `max_dist`).
+/// Returns `Some(d)` iff `levenshtein_distance(a, b) == d <= max_dist`, otherwise `None`.
+pub(crate) fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    if max_dist == 0 {
+        return (a == b).then_some(0);
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return levenshtein_bounded_slice(a.as_bytes(), b.as_bytes(), max_dist);
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    levenshtein_bounded_slice(&ac, &bc, max_dist)
+}
+
 /// Pure-Rust RFC 3492 Punycode decoder for a single DNS label (e.g. `"xn--pple-43d"` -> `"аpple"`).
 pub fn decode_punycode_label(label: &str) -> Option<String> {
     let lower = label.to_ascii_lowercase();
@@ -1050,11 +1143,17 @@ fn classify_letter_script(ch: char) -> Option<CharScript> {
     }
 }
 
-/// Computes a confusable ASCII skeleton for homograph and visual lookalike comparison.
-pub fn confusable_skeleton(domain: &str) -> String {
-    let mut mapped = String::with_capacity(domain.len());
+/// Writes a confusable ASCII skeleton into reusable buffer `out`, folding `"rn" -> "m"`
+/// and `"vv" -> "w"` in a single pass without intermediate allocations.
+pub(crate) fn confusable_skeleton_into(domain: &str, out: &mut String) {
+    out.clear();
+    let mut pending: Option<char> = None;
     for ch in domain.chars() {
-        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let lower = if ch.is_ascii() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch.to_lowercase().next().unwrap_or(ch)
+        };
         let ascii = match lower {
             // Cyrillic lookalikes
             'а' | 'ӓ' => 'a',
@@ -1105,15 +1204,42 @@ pub fn confusable_skeleton(domain: &str) -> String {
             '5' => 's',
             other => other,
         };
-        mapped.push(ascii);
+        match (pending, ascii) {
+            (Some('r'), 'n') => {
+                out.push('m');
+                pending = None;
+            }
+            (Some('v'), 'v') => {
+                out.push('w');
+                pending = None;
+            }
+            (Some(p), 'r') => {
+                out.push(p);
+                pending = Some('r');
+            }
+            (Some(p), 'v') => {
+                out.push(p);
+                pending = Some('v');
+            }
+            (Some(p), other) => {
+                out.push(p);
+                out.push(other);
+                pending = None;
+            }
+            (None, 'r') => pending = Some('r'),
+            (None, 'v') => pending = Some('v'),
+            (None, other) => out.push(other),
+        }
     }
-    // Common multi-character visual spoofs (avoid extra allocations when absent)
-    if mapped.contains("rn") {
-        mapped = mapped.replace("rn", "m");
+    if let Some(p) = pending {
+        out.push(p);
     }
-    if mapped.contains("vv") {
-        mapped = mapped.replace("vv", "w");
-    }
+}
+
+/// Computes a confusable ASCII skeleton for homograph and visual lookalike comparison.
+pub fn confusable_skeleton(domain: &str) -> String {
+    let mut mapped = String::with_capacity(domain.len());
+    confusable_skeleton_into(domain, &mut mapped);
     mapped
 }
 
@@ -1243,67 +1369,85 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
     let decoded_etld = compute_etld_plus_one_cow(&decoded_unicode_host, parsed.is_ip);
     let cand_skeleton = confusable_skeleton(decoded_etld.as_ref());
     let cand_label = decoded_etld.split('.').next().unwrap_or(decoded_etld.as_ref());
-    let cand_etld_chars = decoded_etld.chars().count();
-    let cand_label_chars = cand_label.chars().count();
+    let cand_etld_chars = if decoded_etld.is_ascii() {
+        decoded_etld.len()
+    } else {
+        decoded_etld.chars().count()
+    };
+    let cand_label_chars = if cand_label.is_ascii() {
+        cand_label.len()
+    } else {
+        cand_label.chars().count()
+    };
 
-    // Compare against known vault domains with O(1) dedup via HashSet
-    let mut seen_known: HashSet<String> = HashSet::new();
+    // Compare against known vault domains with O(1) dedup via HashSet<Cow<'a, str>>
+    let mut seen_known: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut known_skeleton_buf = String::new();
     for raw_known in known_vault_domains {
         let Some(known_parsed) = parse_uri_ref(raw_known) else {
             continue;
         };
-        let known_etld_cow = known_parsed.etld_plus_one();
-        if seen_known.contains(known_etld_cow.as_ref()) {
+        let known_etld = known_parsed.into_etld_plus_one();
+        if seen_known.contains(known_etld.as_ref()) {
             continue;
         }
-        let known_etld = known_etld_cow.into_owned();
-        seen_known.insert(known_etld.clone());
+        let known_etld_str = known_etld.as_ref();
 
         // Exact same eTLD+1 is legitimate (not phishing)
-        if parsed_etld.as_ref() == known_etld || decoded_etld.as_ref() == known_etld {
-            continue;
-        }
-
-        let known_skeleton = confusable_skeleton(&known_etld);
-        if !cand_skeleton.is_empty() && cand_skeleton == known_skeleton {
-            risks.push(PhishingRiskKind::ConfusableSkeletonMatch {
-                legitimate_domain: known_etld,
-            });
-            risk_score = risk_score.saturating_add(80);
-            continue;
-        }
-
-        // Check Levenshtein typosquatting on the registrable label (before TLD) and full eTLD+1
-        let known_label = known_etld.split('.').next().unwrap_or(&known_etld);
-        let known_label_chars = known_label.chars().count();
-        let max_typo_dist = if known_label_chars >= 6 {
-            2
-        } else if known_label_chars >= 4 {
-            1
-        } else {
-            0
-        };
-        if max_typo_dist > 0 {
-            let known_etld_chars = known_etld.chars().count();
-            let full_dist = if cand_etld_chars.abs_diff(known_etld_chars) > max_typo_dist {
-                usize::MAX
-            } else {
-                levenshtein_distance(decoded_etld.as_ref(), &known_etld)
-            };
-            let label_dist = if cand_label_chars.abs_diff(known_label_chars) > max_typo_dist {
-                usize::MAX
-            } else {
-                levenshtein_distance(cand_label, known_label)
-            };
-            let best_dist = full_dist.min(label_dist);
-            if best_dist > 0 && best_dist <= max_typo_dist {
-                risks.push(PhishingRiskKind::Typosquatting {
-                    legitimate_domain: known_etld,
-                    distance: best_dist,
+        if parsed_etld.as_ref() != known_etld_str && decoded_etld.as_ref() != known_etld_str {
+            confusable_skeleton_into(known_etld_str, &mut known_skeleton_buf);
+            if !cand_skeleton.is_empty() && cand_skeleton == known_skeleton_buf {
+                risks.push(PhishingRiskKind::ConfusableSkeletonMatch {
+                    legitimate_domain: known_etld_str.to_owned(),
                 });
-                risk_score = risk_score.saturating_add(if best_dist == 1 { 60 } else { 40 });
+                risk_score = risk_score.saturating_add(80);
+            } else {
+                // Check Levenshtein typosquatting on the registrable label (before TLD) and full eTLD+1
+                let known_label = known_etld_str.split('.').next().unwrap_or(known_etld_str);
+                let known_label_chars = if known_label.is_ascii() {
+                    known_label.len()
+                } else {
+                    known_label.chars().count()
+                };
+                let max_typo_dist = if known_label_chars >= 6 {
+                    2
+                } else if known_label_chars >= 4 {
+                    1
+                } else {
+                    0
+                };
+                if max_typo_dist > 0 {
+                    let known_etld_chars = if known_etld_str.is_ascii() {
+                        known_etld_str.len()
+                    } else {
+                        known_etld_str.chars().count()
+                    };
+                    let full_dist = if cand_etld_chars.abs_diff(known_etld_chars) > max_typo_dist {
+                        usize::MAX
+                    } else {
+                        levenshtein_bounded(decoded_etld.as_ref(), known_etld_str, max_typo_dist)
+                            .unwrap_or(usize::MAX)
+                    };
+                    let label_dist = if cand_label_chars.abs_diff(known_label_chars) > max_typo_dist {
+                        usize::MAX
+                    } else {
+                        levenshtein_bounded(cand_label, known_label, max_typo_dist)
+                            .unwrap_or(usize::MAX)
+                    };
+                    let best_dist = full_dist.min(label_dist);
+                    if best_dist > 0 && best_dist <= max_typo_dist {
+                        risks.push(PhishingRiskKind::Typosquatting {
+                            legitimate_domain: known_etld_str.to_owned(),
+                            distance: best_dist,
+                        });
+                        risk_score =
+                            risk_score.saturating_add(if best_dist == 1 { 60 } else { 40 });
+                    }
+                }
             }
         }
+
+        seen_known.insert(known_etld);
     }
 
     let capped_score = risk_score.min(100);
@@ -1327,19 +1471,58 @@ pub struct FuzzySearchHit<'a> {
     pub matched_fields: Vec<&'static str>,
 }
 
-fn fuzzy_field_score(query_lower: &str, field_text: &str) -> i32 {
-    if query_lower.is_empty() || field_text.is_empty() {
+enum LowerFieldText<'a> {
+    Borrowed(&'a str),
+    Arena(std::ops::Range<usize>),
+}
+
+#[inline]
+fn is_ascii_already_lower(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+}
+
+#[inline]
+fn push_lowercased(arena: &mut String, raw: &str) {
+    if raw.is_ascii() {
+        arena.reserve(raw.len());
+        for b in raw.bytes() {
+            arena.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in raw.chars() {
+            for lc in ch.to_lowercase() {
+                arena.push(lc);
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_lower_field<'a>(
+    fields: &mut Vec<(&'static str, u8, LowerFieldText<'a>)>,
+    lower_arena: &mut String,
+    label: &'static str,
+    label_bit: u8,
+    raw: &'a str,
+) {
+    if raw.is_empty() {
+        return;
+    }
+    if is_ascii_already_lower(raw) {
+        fields.push((label, label_bit, LowerFieldText::Borrowed(raw)));
+    } else {
+        let start = lower_arena.len();
+        push_lowercased(lower_arena, raw);
+        let end = lower_arena.len();
+        fields.push((label, label_bit, LowerFieldText::Arena(start..end)));
+    }
+}
+
+fn fuzzy_field_score(query_lower: &str, q_len: usize, text_lower: &str) -> i32 {
+    if query_lower.is_empty() || text_lower.is_empty() {
         return 0;
     }
-    let text_lower: Cow<'_, str> = if field_text
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        Cow::Borrowed(field_text)
-    } else {
-        Cow::Owned(field_text.to_lowercase())
-    };
-    if text_lower.as_ref() == query_lower {
+    if text_lower == query_lower {
         return 120;
     }
     if text_lower.starts_with(query_lower) {
@@ -1350,33 +1533,59 @@ fn fuzzy_field_score(query_lower: &str, field_text: &str) -> i32 {
     }
 
     // Subsequence fuzzy match (e.g. "ghb" -> "github")
-    let mut q_chars = query_lower.chars().peekable();
-    let mut consecutive = 0i32;
-    let mut max_consecutive = 0i32;
-    for ch in text_lower.chars() {
-        if q_chars.peek() == Some(&ch) {
-            q_chars.next();
-            consecutive += 1;
-            max_consecutive = max_consecutive.max(consecutive);
-        } else {
-            consecutive = 0;
+    if query_lower.is_ascii() && text_lower.is_ascii() {
+        let qb = query_lower.as_bytes();
+        let mut qi = 0usize;
+        let mut consecutive = 0i32;
+        let mut max_consecutive = 0i32;
+        for &b in text_lower.as_bytes() {
+            if b == qb[qi] {
+                qi += 1;
+                consecutive += 1;
+                if consecutive > max_consecutive {
+                    max_consecutive = consecutive;
+                }
+                if qi == qb.len() {
+                    return 40 + (max_consecutive * 5).min(30);
+                }
+            } else {
+                consecutive = 0;
+            }
+        }
+    } else {
+        let mut q_chars = query_lower.chars().peekable();
+        let mut consecutive = 0i32;
+        let mut max_consecutive = 0i32;
+        for ch in text_lower.chars() {
+            if q_chars.peek() == Some(&ch) {
+                q_chars.next();
+                consecutive += 1;
+                max_consecutive = max_consecutive.max(consecutive);
+                if q_chars.peek().is_none() {
+                    return 40 + (max_consecutive * 5).min(30);
+                }
+            } else {
+                consecutive = 0;
+            }
         }
     }
-    if q_chars.peek().is_none() {
-        return 40 + (max_consecutive * 5).min(30);
-    }
 
-    // Token-level Levenshtein typo tolerance (distance <= 2 for tokens >= 4 chars)
-    let q_len = query_lower.chars().count();
+    // Token-level Levenshtein typo tolerance (distance <= 2 for tokens >= 5 chars, <= 1 for 4 chars)
     if q_len >= 4 {
+        let max_dist = if q_len >= 5 { 2 } else { 1 };
         for token in text_lower.split(|c: char| !c.is_alphanumeric()) {
-            let tok_len = token.chars().count();
-            if tok_len >= 3 && tok_len.abs_diff(q_len) <= 2 {
-                let d = levenshtein_distance(query_lower, token);
-                if d == 1 {
-                    return 55;
-                } else if d == 2 && q_len >= 5 {
-                    return 35;
+            let tok_len = if token.is_ascii() {
+                token.len()
+            } else {
+                token.chars().count()
+            };
+            if tok_len >= 3 && tok_len.abs_diff(q_len) <= max_dist {
+                if let Some(d) = levenshtein_bounded(query_lower, token, max_dist) {
+                    if d == 1 {
+                        return 55;
+                    } else if d == 2 && q_len >= 5 {
+                        return 35;
+                    }
                 }
             }
         }
@@ -1391,10 +1600,21 @@ pub fn fuzzy_search_items<'a>(
     include_trashed: bool,
 ) -> Vec<FuzzySearchHit<'a>> {
     let q = query.trim().to_lowercase();
-    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let tokens: Vec<(&str, usize)> = q
+        .split_whitespace()
+        .map(|tok| {
+            let len = if tok.is_ascii() {
+                tok.len()
+            } else {
+                tok.chars().count()
+            };
+            (tok, len)
+        })
+        .collect();
 
     let mut hits = Vec::new();
-    let mut fields: Vec<(&'static str, Cow<'a, str>)> = Vec::with_capacity(8);
+    let mut fields: Vec<(&'static str, u8, LowerFieldText<'a>)> = Vec::with_capacity(8);
+    let mut lower_arena = String::new();
 
     for item in items {
         if !include_trashed && item.is_trashed() {
@@ -1409,70 +1629,137 @@ pub fn fuzzy_search_items<'a>(
             continue;
         }
 
-        // Borrow non-secret searchable (field_label, text) pairs without cloning Strings
+        // Borrow already-lowercase ASCII fields or lowercase once into reusable `lower_arena`
         fields.clear();
-        fields.push(("name", Cow::Borrowed(item.name.as_str())));
+        lower_arena.clear();
+        push_lower_field(&mut fields, &mut lower_arena, "name", 0, item.name.as_str());
         for tag in &item.tags {
-            fields.push(("tag", Cow::Borrowed(tag.as_str())));
+            push_lower_field(&mut fields, &mut lower_arena, "tag", 1, tag.as_str());
         }
         match &item.kind {
             VaultItemKind::Login(l) => {
-                fields.push(("username", Cow::Borrowed(l.username.as_str())));
+                push_lower_field(&mut fields, &mut lower_arena, "username", 2, l.username.as_str());
                 for u in &l.uris {
-                    fields.push(("uri", Cow::Borrowed(u.uri.as_str())));
+                    push_lower_field(&mut fields, &mut lower_arena, "uri", 3, u.uri.as_str());
                 }
             }
             VaultItemKind::Card(c) => {
-                fields.push(("cardholder", Cow::Borrowed(c.cardholder_name.as_str())));
-                fields.push(("brand", Cow::Borrowed(c.brand.display_name())));
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "cardholder",
+                    2,
+                    c.cardholder_name.as_str(),
+                );
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "brand",
+                    3,
+                    c.brand.display_name(),
+                );
             }
             VaultItemKind::Identity(id) => {
                 if id.first_name.is_empty() {
-                    fields.push(("full_name", Cow::Borrowed(id.last_name.trim())));
-                } else if id.last_name.is_empty() {
-                    fields.push(("full_name", Cow::Borrowed(id.first_name.trim())));
-                } else {
-                    fields.push((
+                    push_lower_field(
+                        &mut fields,
+                        &mut lower_arena,
                         "full_name",
-                        Cow::Owned(format!("{} {}", id.first_name, id.last_name).trim().to_string()),
-                    ));
+                        2,
+                        id.last_name.trim(),
+                    );
+                } else if id.last_name.is_empty() {
+                    push_lower_field(
+                        &mut fields,
+                        &mut lower_arena,
+                        "full_name",
+                        2,
+                        id.first_name.trim(),
+                    );
+                } else {
+                    let fn_start = id.first_name.trim_start();
+                    let ln_end = id.last_name.trim_end();
+                    let start = lower_arena.len();
+                    if fn_start.is_empty() {
+                        push_lowercased(&mut lower_arena, ln_end.trim_start());
+                    } else if ln_end.is_empty() {
+                        push_lowercased(&mut lower_arena, fn_start.trim_end());
+                    } else {
+                        push_lowercased(&mut lower_arena, fn_start);
+                        lower_arena.push(' ');
+                        push_lowercased(&mut lower_arena, ln_end);
+                    }
+                    let end = lower_arena.len();
+                    if end > start {
+                        fields.push(("full_name", 2, LowerFieldText::Arena(start..end)));
+                    }
                 }
-                fields.push(("email", Cow::Borrowed(id.email.as_str())));
-                fields.push(("company", Cow::Borrowed(id.company.as_str())));
-                fields.push(("city", Cow::Borrowed(id.city.as_str())));
+                push_lower_field(&mut fields, &mut lower_arena, "email", 3, id.email.as_str());
+                push_lower_field(&mut fields, &mut lower_arena, "company", 4, id.company.as_str());
+                push_lower_field(&mut fields, &mut lower_arena, "city", 5, id.city.as_str());
             }
             VaultItemKind::SecureNote(_) => {}
             VaultItemKind::SshKey(s) => {
-                fields.push(("fingerprint", Cow::Borrowed(s.fingerprint_sha256.as_str())));
-                fields.push(("key_type", Cow::Borrowed(s.key_type.as_str())));
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "fingerprint",
+                    2,
+                    s.fingerprint_sha256.as_str(),
+                );
+                push_lower_field(&mut fields, &mut lower_arena, "key_type", 3, s.key_type.as_str());
             }
             VaultItemKind::ApiSecret(a) => {
-                fields.push(("service", Cow::Borrowed(a.service_name.as_str())));
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "service",
+                    2,
+                    a.service_name.as_str(),
+                );
                 if let Some(ref ep) = a.endpoint_url {
-                    fields.push(("endpoint", Cow::Borrowed(ep.as_str())));
+                    push_lower_field(&mut fields, &mut lower_arena, "endpoint", 3, ep.as_str());
                 }
             }
             VaultItemKind::License(lic) => {
-                fields.push(("product", Cow::Borrowed(lic.product_name.as_str())));
-                fields.push(("licensed_to", Cow::Borrowed(lic.licensed_to.as_str())));
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "product",
+                    2,
+                    lic.product_name.as_str(),
+                );
+                push_lower_field(
+                    &mut fields,
+                    &mut lower_arena,
+                    "licensed_to",
+                    3,
+                    lic.licensed_to.as_str(),
+                );
             }
             VaultItemKind::Wifi(w) => {
-                fields.push(("ssid", Cow::Borrowed(w.ssid.as_str())));
+                push_lower_field(&mut fields, &mut lower_arena, "ssid", 2, w.ssid.as_str());
             }
         }
 
         let mut total_score = 0i32;
-        let mut matched_fields = Vec::new();
+        let mut matched_mask: u16 = 0;
+        let mut matched_order: [&'static str; 6] = [""; 6];
+        let mut matched_count = 0usize;
         let mut all_tokens_matched = true;
 
-        for tok in &tokens {
+        for &(tok, q_len) in &tokens {
             let mut best_tok_score = 0i32;
-            let mut best_field: Option<&'static str> = None;
-            for (label, text) in &fields {
-                let s = fuzzy_field_score(tok, text.as_ref());
+            let mut best_field: Option<(&'static str, u8)> = None;
+            for (label, label_bit, field_text) in &fields {
+                let text_lower = match field_text {
+                    LowerFieldText::Borrowed(s) => *s,
+                    LowerFieldText::Arena(range) => &lower_arena[range.clone()],
+                };
+                let s = fuzzy_field_score(tok, q_len, text_lower);
                 if s > best_tok_score {
                     best_tok_score = s;
-                    best_field = Some(*label);
+                    best_field = Some((*label, *label_bit));
                 }
             }
             if best_tok_score == 0 {
@@ -1480,9 +1767,12 @@ pub fn fuzzy_search_items<'a>(
                 break;
             }
             total_score += best_tok_score;
-            if let Some(f) = best_field {
-                if !matched_fields.contains(&f) {
-                    matched_fields.push(f);
+            if let Some((label, bit)) = best_field {
+                let mask_bit = 1u16 << bit;
+                if (matched_mask & mask_bit) == 0 {
+                    matched_mask |= mask_bit;
+                    matched_order[matched_count] = label;
+                    matched_count += 1;
                 }
             }
         }
@@ -1494,7 +1784,7 @@ pub fn fuzzy_search_items<'a>(
             hits.push(FuzzySearchHit {
                 item,
                 score: total_score,
-                matched_fields,
+                matched_fields: matched_order[..matched_count].to_vec(),
             });
         }
     }
@@ -1827,5 +2117,251 @@ mod tests {
             UriMatchRule::GlobRegex,
             "https://example.com/login"
         ));
+    }
+
+    #[test]
+    fn test_levenshtein_bounded_exact_parity_ascii_and_unicode() {
+        let long_a = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+        let long_b_1 = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrsXuvwxyz0123456789";
+        let long_b_3 = "Xbcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrsXuvwxyz012345678Y";
+        let long_uni_a = "é".repeat(70);
+        let long_uni_b = format!("{}à{}", "é".repeat(34), "é".repeat(35));
+
+        let pairs: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "a"),
+            ("", "ab"),
+            ("", "abcde"),
+            ("a", "a"),
+            ("a", "b"),
+            ("github.com", "github.com"),
+            ("github.com", "githbu.com"),
+            ("paypal.com", "paypa1.com"),
+            ("kitten", "sitting"),
+            ("saturday", "sunday"),
+            ("abcdef", "abXYef"),
+            ("abcdef", "abcde"),
+            ("abcdef", "ab"),
+            ("abcdef", "ghijkl"),
+            ("café", "cafe"),
+            ("café", "cafés"),
+            ("münchen", "munchen"),
+            ("аpple", "apple"),
+            ("日本語テスト", "日本語テス"),
+            ("日本語テスト", "日本テスト語"),
+            ("日本語テスト", "英語テスト"),
+            (long_a, long_a),
+            (long_a, long_b_1),
+            (long_a, long_b_3),
+            (&long_uni_a, &long_uni_b),
+        ];
+
+        for &(a, b) in pairs {
+            let exact = levenshtein_distance(a, b);
+            for max_dist in 0..=4 {
+                let expected = (exact <= max_dist).then_some(exact);
+                assert_eq!(
+                    levenshtein_bounded(a, b, max_dist),
+                    expected,
+                    "parity mismatch for ({:?}, {:?}, max_dist={})",
+                    a,
+                    b,
+                    max_dist
+                );
+                assert_eq!(
+                    levenshtein_bounded(b, a, max_dist),
+                    expected,
+                    "symmetry mismatch for ({:?}, {:?}, max_dist={})",
+                    b,
+                    a,
+                    max_dist
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_confusable_skeleton_into_exact_parity_edge_cases() {
+        fn reference_confusable_skeleton(domain: &str) -> String {
+            let mut mapped = String::with_capacity(domain.len());
+            for ch in domain.chars() {
+                let lower = ch.to_lowercase().next().unwrap_or(ch);
+                let ascii = match lower {
+                    'а' | 'ӓ' => 'a',
+                    'в' => 'b',
+                    'с' | 'ҫ' => 'c',
+                    'ԁ' => 'd',
+                    'е' | 'ё' | 'є' => 'e',
+                    'ɡ' => 'g',
+                    'һ' | 'н' => 'h',
+                    'і' | 'ї' | 'ӏ' => 'i',
+                    'ј' => 'j',
+                    'к' | 'қ' => 'k',
+                    'м' => 'm',
+                    'о' | 'ө' => 'o',
+                    'р' => 'p',
+                    'ԛ' => 'q',
+                    'ѕ' => 's',
+                    'т' => 't',
+                    'у' | 'ү' => 'y',
+                    'ѵ' => 'v',
+                    'ԝ' => 'w',
+                    'х' => 'x',
+                    'α' => 'a',
+                    'β' => 'b',
+                    'ε' => 'e',
+                    'ι' => 'i',
+                    'κ' => 'k',
+                    'ν' => 'v',
+                    'ο' => 'o',
+                    'ρ' => 'p',
+                    'τ' => 't',
+                    'υ' => 'u',
+                    'χ' => 'x',
+                    'ı' | 'ł' => 'l',
+                    'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+                    'é' | 'è' | 'ê' | 'ë' => 'e',
+                    'í' | 'ì' | 'î' | 'ï' => 'i',
+                    'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+                    'ú' | 'ù' | 'û' | 'ü' => 'u',
+                    'ñ' => 'n',
+                    'ç' => 'c',
+                    '0' => 'o',
+                    '1' => 'l',
+                    '3' => 'e',
+                    '5' => 's',
+                    other => other,
+                };
+                mapped.push(ascii);
+            }
+            if mapped.contains("rn") {
+                mapped = mapped.replace("rn", "m");
+            }
+            if mapped.contains("vv") {
+                mapped = mapped.replace("vv", "w");
+            }
+            mapped
+        }
+
+        let cases = [
+            "",
+            "r",
+            "v",
+            "rn",
+            "vv",
+            "rnrn",
+            "rrn",
+            "rnn",
+            "vvv",
+            "vvvv",
+            "rnvv",
+            "rvv",
+            "vrn",
+            "vvrn",
+            "rnrvv",
+            "ѵv",
+            "ѵѵv",
+            "νv",
+            "rñ",
+            "RÑVV",
+            "m0rn1ng-vvv.example",
+            "аpple.com",
+            "paypa1.com",
+            "github.com",
+        ];
+
+        assert_eq!(confusable_skeleton("rnrn"), "mm");
+        assert_eq!(confusable_skeleton("vvv"), "wv");
+        assert_eq!(confusable_skeleton("rnvv"), "mw");
+        assert_eq!(confusable_skeleton("ѵv"), "w");
+
+        let mut reused_buf = String::from("stale-previous-content");
+        for &input in &cases {
+            let expected = reference_confusable_skeleton(input);
+            confusable_skeleton_into(input, &mut reused_buf);
+            assert_eq!(
+                reused_buf, expected,
+                "confusable_skeleton_into mismatch for {:?}",
+                input
+            );
+            assert_eq!(
+                confusable_skeleton(input),
+                expected,
+                "confusable_skeleton mismatch for {:?}",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn test_fuzzy_search_multi_token_arena_bitmask_and_phishing_dedup() {
+        use crate::format::{IdentityPayload, LoginPayload};
+
+        let mut login = LoginPayload::default();
+        login.username = "Alice.Dev@Corp.IO".into();
+        login.uris = vec![
+            VaultUriEntry::base_domain("https://Portal.GitHub.com/org"),
+            VaultUriEntry::base_domain("https://docs.github.com"),
+        ];
+        let mut it_login = VaultItem::new("l1", "GitHub Enterprise", VaultItemKind::Login(login), 100);
+        it_login.tags = vec!["Work".into(), "DevOps".into(), "SSO".into()];
+        it_login.favorite = true;
+
+        let mut ident = IdentityPayload::default();
+        ident.first_name = "  Élodie ".into();
+        ident.last_name = " DUPONT  ".into();
+        ident.email = "elodie.dupont@example.fr".into();
+        ident.company = "Singularity Labs".into();
+        ident.city = "Lyon".into();
+        let it_ident = VaultItem::new("id1", "Profil Pro", VaultItemKind::Identity(ident), 100);
+
+        let items = vec![it_login, it_ident];
+
+        // Multi-token across mixed-case name, tag, username, and typo (dist=1 on "githab" vs "github")
+        let hits = fuzzy_search_items(&items, "githab devops alice", false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.id, "l1");
+        assert_eq!(hits[0].matched_fields, vec!["name", "tag", "username"]);
+
+        // 4-char token allows dist=1 ("lyom" -> "lyon") but rejects dist=2 ("lyxx" -> "lyon")
+        let typo_4_ok = fuzzy_search_items(&items, "élodie dupont lyom", false);
+        assert_eq!(typo_4_ok.len(), 1);
+        assert_eq!(typo_4_ok[0].item.id, "id1");
+        assert_eq!(typo_4_ok[0].matched_fields, vec!["full_name", "city"]);
+
+        let typo_4_reject = fuzzy_search_items(&items, "élodie lyxx", false);
+        assert!(typo_4_reject.is_empty());
+
+        // 5+ char token allows dist=2 ("singu1ar1ty" -> "singularity")
+        let typo_5_ok = fuzzy_search_items(&items, "singu1ar1ty dupont", false);
+        assert_eq!(typo_5_ok.len(), 1);
+        assert_eq!(typo_5_ok[0].item.id, "id1");
+
+        // Deduplicated known domains (including uppercase & subdomains) emit only one risk per eTLD+1
+        let known_refs = [
+            "https://github.com",
+            "https://GIST.GITHUB.COM/user",
+            "https://docs.github.com",
+            "https://modern.com",
+        ];
+        let spoof = assess_phishing_risk_refs("https://rn0dern.com/login", known_refs);
+        assert!(spoof.is_suspicious);
+        assert_eq!(
+            spoof
+                .risks
+                .iter()
+                .filter(|r| matches!(r, PhishingRiskKind::ConfusableSkeletonMatch { legitimate_domain } if legitimate_domain == "modern.com"))
+                .count(),
+            1
+        );
+
+        let typo = assess_phishing_risk_refs("https://githbu.com/login", known_refs);
+        assert_eq!(
+            typo.risks
+                .iter()
+                .filter(|r| matches!(r, PhishingRiskKind::Typosquatting { legitimate_domain, distance: 2 } if legitimate_domain == "github.com"))
+                .count(),
+            1
+        );
     }
 }
