@@ -87,7 +87,7 @@ use rand_core::{OsRng, RngCore};
 pub struct SingularityVault {
     kdf_config: Argon2idConfig,
     vault_id: String,
-    unlocked_payload: Option<VaultPlaintextPayload>,
+    v1_projection_cache: std::sync::OnceLock<VaultPlaintextPayload>,
     unlocked_v2: Option<VaultPlaintextPayloadV2>,
     active_dek: Option<DataEncryptionKey>,
     dek_slots: Vec<WrappedDekSlot>,
@@ -121,7 +121,7 @@ impl SingularityVault {
         Self {
             kdf_config,
             vault_id: generate_random_hex_id("vault"),
-            unlocked_payload: Some(VaultPlaintextPayload::default()),
+            v1_projection_cache: std::sync::OnceLock::new(),
             unlocked_v2: Some(VaultPlaintextPayloadV2::default()),
             active_dek: Some(DataEncryptionKey::generate()),
             dek_slots: Vec::new(),
@@ -134,7 +134,7 @@ impl SingularityVault {
         Self {
             kdf_config,
             vault_id: generate_random_hex_id("vault"),
-            unlocked_payload: None,
+            v1_projection_cache: std::sync::OnceLock::new(),
             unlocked_v2: None,
             active_dek: None,
             dek_slots: Vec::new(),
@@ -152,13 +152,13 @@ impl SingularityVault {
     }
 
     pub fn is_locked(&self) -> bool {
-        self.unlocked_payload.is_none() || self.unlocked_v2.is_none()
+        self.unlocked_v2.is_none()
     }
 
     /// Immediately locks the vault and zeroizes all decrypted credentials, V2 items,
     /// active DEK, and step-up reauth tokens in memory.
     pub fn lock(&mut self) {
-        self.unlocked_payload = None;
+        let _ = self.v1_projection_cache.take();
         self.unlocked_v2 = None;
         self.active_dek = None;
         if let Some(ref mut g) = self.reauth_guard {
@@ -168,17 +168,15 @@ impl SingularityVault {
     }
 
     pub fn reset_unlocked_empty(&mut self) {
-        self.unlocked_payload = Some(VaultPlaintextPayload::default());
+        let _ = self.v1_projection_cache.take();
         self.unlocked_v2 = Some(VaultPlaintextPayloadV2::default());
         self.active_dek = Some(DataEncryptionKey::generate());
         self.dek_slots.clear();
         self.reauth_guard = None;
     }
 
-    fn sync_v1_projection(&mut self) {
-        if let Some(ref v2) = self.unlocked_v2 {
-            self.unlocked_payload = Some(v2.to_v1());
-        }
+    fn invalidate_v1_projection(&mut self) {
+        let _ = self.v1_projection_cache.take();
     }
 
     // ========================================================================
@@ -186,10 +184,11 @@ impl SingularityVault {
     // ========================================================================
 
     pub fn credentials(&self) -> Result<&[VaultCredentialEntry], String> {
-        let payload = self
-            .unlocked_payload
+        let v2 = self
+            .unlocked_v2
             .as_ref()
             .ok_or_else(|| "Vault is locked".to_string())?;
+        let payload = self.v1_projection_cache.get_or_init(|| v2.to_v1());
         Ok(&payload.credentials)
     }
 
@@ -221,7 +220,7 @@ impl SingularityVault {
             v2.items.push(v2_item);
         }
         v2.revision = v2.revision.saturating_add(1);
-        self.sync_v1_projection();
+        self.invalidate_v1_projection();
         Ok(())
     }
 
@@ -235,8 +234,8 @@ impl SingularityVault {
         let removed = v2.items.len() < before;
         if removed {
             v2.revision = v2.revision.saturating_add(1);
+            self.invalidate_v1_projection();
         }
-        self.sync_v1_projection();
         Ok(removed)
     }
 
@@ -252,7 +251,7 @@ impl SingularityVault {
         let pk = StoredPasskeyCredential::enroll_new(rp_id, user_display_name);
         v2.passkeys.push(pk.clone());
         v2.revision = v2.revision.saturating_add(1);
-        self.sync_v1_projection();
+        self.invalidate_v1_projection();
         Ok(pk)
     }
 
@@ -264,11 +263,16 @@ impl SingularityVault {
 
     /// Exports the current vault to a V1 Argon2id + XChaCha20-Poly1305 encrypted `.singularity-vault` string.
     pub fn export_encrypted_vault(&self, master_password: &[u8]) -> Result<String, VaultCryptoError> {
-        let payload = self
-            .unlocked_payload
+        let v2 = self
+            .unlocked_v2
             .as_ref()
             .ok_or(VaultCryptoError::EncryptionFailed)?;
-        EncryptedSingularityVaultEnvelope::seal(payload, master_password, self.kdf_config)
+        if let Some(cached) = self.v1_projection_cache.get() {
+            EncryptedSingularityVaultEnvelope::seal(cached, master_password, self.kdf_config)
+        } else {
+            let tmp = v2.to_v1();
+            EncryptedSingularityVaultEnvelope::seal(&tmp, master_password, self.kdf_config)
+        }
     }
 
     /// Unlocks and loads either a V1 or V2 `.singularity-vault` container into memory using `master_password`.
@@ -288,7 +292,8 @@ impl SingularityVault {
                     EncryptedSingularityVaultEnvelope::unseal(encrypted_vault_str, master_password)?;
                 let count = payload.credentials.len() + payload.passkeys.len();
                 let v2 = VaultPlaintextPayloadV2::from_v1(&payload, 0);
-                self.unlocked_payload = Some(payload);
+                drop(payload);
+                self.invalidate_v1_projection();
                 self.unlocked_v2 = Some(v2);
                 self.active_dek = Some(DataEncryptionKey::generate());
                 self.dek_slots.clear();
@@ -496,7 +501,7 @@ impl SingularityVault {
         self.vault_id = env.vault_id.clone();
         self.dek_slots = env.slots.clone();
         self.active_dek = Some(dek);
-        self.unlocked_payload = Some(payload.to_v1());
+        self.invalidate_v1_projection();
         self.unlocked_v2 = Some(payload);
         active_count
     }
@@ -628,7 +633,7 @@ impl SingularityVault {
             v2.items.push(item);
         }
         v2.bump_revision(now_unix);
-        self.sync_v1_projection();
+        self.invalidate_v1_projection();
         Ok(())
     }
 
@@ -640,7 +645,7 @@ impl SingularityVault {
         if let Some(item) = v2.items.iter_mut().find(|i| i.id == id) {
             item.move_to_trash(now_unix);
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
             return Ok(true);
         }
         Ok(false)
@@ -654,7 +659,7 @@ impl SingularityVault {
         if let Some(item) = v2.items.iter_mut().find(|i| i.id == id) {
             item.restore_from_trash(now_unix);
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
             return Ok(true);
         }
         Ok(false)
@@ -670,7 +675,7 @@ impl SingularityVault {
         let removed = v2.items.len() < before;
         if removed {
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
         }
         Ok(removed)
     }
@@ -682,7 +687,7 @@ impl SingularityVault {
             .ok_or_else(|| "Vault is locked".to_string())?;
         let purged = v2.purge_expired_trash(now_unix);
         if purged > 0 {
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
         }
         Ok(purged)
     }
@@ -980,7 +985,7 @@ impl SingularityVault {
         }
         v2.passkeys.push(pk.clone());
         v2.bump_revision(now_unix);
-        self.sync_v1_projection();
+        self.invalidate_v1_projection();
         Ok(pk)
     }
 
@@ -998,7 +1003,7 @@ impl SingularityVault {
             signal_unknown_credential(&mut v2.passkeys, rp_id, credential_id_hex, now_unix)?;
         if found {
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
         }
         Ok(found)
     }
@@ -1023,7 +1028,7 @@ impl SingularityVault {
         )?;
         if count > 0 {
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
         }
         Ok(count)
     }
@@ -1050,7 +1055,7 @@ impl SingularityVault {
         )?;
         if count > 0 {
             v2.bump_revision(now_unix);
-            self.sync_v1_projection();
+            self.invalidate_v1_projection();
         }
         Ok(count)
     }
@@ -1080,7 +1085,7 @@ impl SingularityVault {
             .as_mut()
             .ok_or_else(|| "Vault is locked".to_string())?;
         let res = apply_import_atomic(v2, preview, resolution, now_unix);
-        self.sync_v1_projection();
+        self.invalidate_v1_projection();
         Ok(res)
     }
 
@@ -1119,9 +1124,29 @@ impl SingularityVault {
         resolution: ConflictResolution,
         now_unix: u64,
     ) -> Result<ImportApplyResult, String> {
-        let json = serialize_cxf_json(doc).map_err(|e| e.to_string())?;
-        let preview = self.preview_import(&json, Some(ImportFormat::FidoCxf), now_unix)?;
-        self.apply_import(preview, resolution, now_unix)
+        if doc.version.major != 1 {
+            return Err(CxfError::UnsupportedVersion {
+                major: doc.version.major,
+                minor: doc.version.minor,
+            }
+            .to_string());
+        }
+        let v2 = self
+            .unlocked_v2
+            .as_mut()
+            .ok_or_else(|| "Vault is locked".to_string())?;
+        let (items, folders, passkeys) = import_cxf_to_vault_parts(doc, now_unix);
+        let preview = importers::preview_import_from_bundle(
+            &v2.items,
+            ImportFormat::FidoCxf,
+            items,
+            folders,
+            passkeys,
+            Vec::new(),
+        );
+        let res = apply_import_atomic(v2, preview, resolution, now_unix);
+        self.invalidate_v1_projection();
+        Ok(res)
     }
 }
 
@@ -1582,5 +1607,117 @@ mod tests {
         } else {
             panic!("expected login item");
         }
+    }
+
+    #[test]
+    fn test_lazy_v1_projection_500_mutations_export_lock_and_direct_cxf() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SingularityVault>();
+
+        let mut vault = SingularityVault::new(fast_kdf());
+        assert!(!vault.is_locked());
+        assert!(
+            vault.v1_projection_cache.get().is_none(),
+            "V1 cache must start empty"
+        );
+
+        // Perform 500 mixed V1 and V2 mutations
+        for i in 0..250u64 {
+            vault
+                .add_credential(VaultCredentialEntry {
+                    id: format!("v1-cred-{}", i),
+                    origin_url: format!("https://v1-{}.example.com", i),
+                    username: format!("u{}", i),
+                    password_secret: format!("PwV1#{}", i),
+                    totp_secret_base32: None,
+                    totp_algorithm: TotpAlgorithm::Sha1,
+                    totp_digits: 6,
+                    totp_period_sec: 30,
+                    notes: String::new(),
+                })
+                .unwrap();
+        }
+        for i in 0..250u64 {
+            let mut lp = LoginPayload::default();
+            lp.username = format!("v2user{}", i);
+            lp.password = format!("PwV2#{}", i);
+            lp.uris = vec![VaultUriEntry::base_domain(format!(
+                "https://v2-{}.example.com",
+                i
+            ))];
+            vault
+                .upsert_item(
+                    VaultItem::new(
+                        format!("v2-item-{}", i),
+                        format!("V2 Item {}", i),
+                        VaultItemKind::Login(lp),
+                        1_000 + i,
+                    ),
+                    1_000 + i,
+                )
+                .unwrap();
+        }
+        assert!(
+            vault.v1_projection_cache.get().is_none(),
+            "500 mutations must never eagerly populate v1_projection_cache"
+        );
+
+        // export_encrypted_vault projects locally without populating the resident cache
+        let v1_exported = vault.export_encrypted_vault(b"lazy-master-pw").unwrap();
+        assert!(
+            vault.v1_projection_cache.get().is_none(),
+            "export_encrypted_vault must not populate resident v1_projection_cache"
+        );
+
+        // credentials() populates the cache on demand and returns all 500 logins
+        assert_eq!(vault.credentials().unwrap().len(), 500);
+        assert!(vault.v1_projection_cache.get().is_some());
+
+        // Trash 1 item -> invalidates cache -> next credentials() reflects 499 active logins
+        assert!(vault.trash_item("v2-item-0", 2_000).unwrap());
+        assert!(vault.v1_projection_cache.get().is_none());
+        assert_eq!(vault.credentials().unwrap().len(), 499);
+        assert!(vault.v1_projection_cache.get().is_some());
+
+        // Restore 1 item and remove 1 credential -> cache invalidated and accurate
+        assert!(vault.restore_item("v2-item-0", 2_010).unwrap());
+        assert!(vault.remove_credential("v1-cred-0").unwrap());
+        assert!(vault.v1_projection_cache.get().is_none());
+        assert_eq!(vault.credentials().unwrap().len(), 499);
+
+        // lock() drops and clears cache + V2 payload
+        vault.lock();
+        assert!(vault.is_locked());
+        assert!(vault.v1_projection_cache.get().is_none());
+        assert!(vault.credentials().is_err());
+        assert!(vault.export_encrypted_vault(b"lazy-master-pw").is_err());
+
+        // Re-import V1 export: unlocks all 500 items without populating cache until credentials() is called
+        let restored_count = vault
+            .import_and_unlock_vault(&v1_exported, b"lazy-master-pw")
+            .unwrap();
+        assert_eq!(restored_count, 500);
+        assert!(vault.v1_projection_cache.get().is_none());
+        assert_eq!(vault.credentials().unwrap().len(), 500);
+
+        // Direct import_cxf (without JSON re-serialization) + unsupported version rejection
+        let mut cxf_doc = vault.export_cxf("alice@singularity.dev", 3_000).unwrap();
+        let mut target = SingularityVault::new(fast_kdf());
+        let imp_res = target
+            .import_cxf(&cxf_doc, ConflictResolution::Overwrite, 3_000)
+            .unwrap();
+        assert_eq!(imp_res.added, 500);
+        assert!(target.v1_projection_cache.get().is_none());
+        assert_eq!(target.credentials().unwrap().len(), 500);
+
+        cxf_doc.version.major = 2;
+        assert!(target
+            .import_cxf(&cxf_doc, ConflictResolution::Skip, 3_001)
+            .is_err());
+
+        // reset_unlocked_empty clears cache
+        target.reset_unlocked_empty();
+        assert!(target.v1_projection_cache.get().is_none());
+        assert!(target.credentials().unwrap().is_empty());
     }
 }

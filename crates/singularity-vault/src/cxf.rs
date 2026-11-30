@@ -2,7 +2,8 @@
 //! and Credential Exchange Protocol (CXP) Authenticated Encrypted Envelope.
 
 use crate::crypto::{
-    generate_salt_and_xnonce, hkdf_sha256, Argon2idConfig, DerivedVaultKey, VaultCryptoError,
+    decode_24_b64, decode_32_b64, decode_b64_zeroizing, generate_salt_and_xnonce, hkdf_sha256,
+    Argon2idConfig, DerivedVaultKey, VaultCryptoError,
 };
 use crate::format::{
     CardPayload, IdentityPayload, LoginPayload, SecureNotePayload, VaultFolder, VaultItem,
@@ -15,10 +16,11 @@ use crate::totp::{OtpKind, TotpAlgorithm};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const CXP_ENVELOPE_MAGIC: &str = "SINGULARITY-CXP-V1-XCHACHA20-POLY1305";
 
@@ -336,19 +338,72 @@ pub enum CxfCredential {
     Address(CxfAddressCredential),
 }
 
-/// Exports an unlocked V2 vault payload into a FIDO Alliance CXF v1.0 document.
+fn passkey_to_cxf(pk: &StoredPasskeyCredential) -> CxfPasskeyCredential {
+    CxfPasskeyCredential {
+        credential_id: pk.credential_id_hex.clone(),
+        rp_id: pk.rp_id.clone(),
+        user_name: pk.user_name.clone(),
+        user_display_name: pk.user_display_name.clone(),
+        user_handle: pk.user_handle_hex.clone(),
+        key: pk.secret_seed_hex.clone(),
+        public_key: Some(pk.public_key_hex.clone()),
+        algorithm: pk.algorithm.cose_alg_id(),
+        sign_count: pk.sign_count,
+    }
+}
+
+/// Exports an unlocked V2 vault payload into a FIDO Alliance CXF v1.0 document in O(N + P + F).
 pub fn export_vault_to_cxf(
     payload: &VaultPlaintextPayloadV2,
     account_email: &str,
     now_unix: u64,
 ) -> CxfExportDocument {
-    let mut cxf_items: Vec<CxfItem> = Vec::new();
-    let mut exported_passkey_ids: Vec<String> = Vec::new();
+    // Pre-index active passkeys by credential_id and linked_item_id -> O(P)
+    let mut passkey_by_cred_id: HashMap<&str, usize> =
+        HashMap::with_capacity(payload.passkeys.len());
+    let mut passkeys_by_linked_item: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, pk) in payload.passkeys.iter().enumerate() {
+        if pk.is_trashed() {
+            continue;
+        }
+        passkey_by_cred_id
+            .entry(pk.credential_id_hex.as_str())
+            .or_insert(idx);
+        if let Some(ref linked_id) = pk.linked_item_id {
+            passkeys_by_linked_item
+                .entry(linked_id.as_str())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut exported_pk = vec![false; payload.passkeys.len()];
+
+    // Pre-index folder hierarchy and folder->items membership -> O(F + N)
+    let mut sub_folders: HashMap<&str, Vec<String>> = HashMap::new();
+    for child in &payload.folders {
+        if let Some(ref pid) = child.parent_id {
+            sub_folders
+                .entry(pid.as_str())
+                .or_default()
+                .push(child.id.clone());
+        }
+    }
+    let mut folder_items: HashMap<&str, Vec<String>> = HashMap::new();
+
+    let mut cxf_items: Vec<CxfItem> = Vec::with_capacity(payload.items.len());
+    let mut matched_pk_indices: Vec<usize> = Vec::new();
 
     for item in &payload.items {
         if item.is_trashed() {
             continue;
         }
+        if let Some(ref fid) = item.folder_id {
+            folder_items
+                .entry(fid.as_str())
+                .or_default()
+                .push(item.id.clone());
+        }
+
         let mut creds = Vec::new();
         let mut urls = Vec::new();
 
@@ -376,24 +431,25 @@ pub fn export_vault_to_cxf(
                         content: l.notes.clone(),
                     }));
                 }
-                for pk in &payload.passkeys {
-                    if !pk.is_trashed()
-                        && (l.passkey_ids.contains(&pk.credential_id_hex)
-                            || pk.linked_item_id.as_deref() == Some(item.id.as_str()))
-                    {
-                        exported_passkey_ids.push(pk.credential_id_hex.clone());
-                        creds.push(CxfCredential::Passkey(CxfPasskeyCredential {
-                            credential_id: pk.credential_id_hex.clone(),
-                            rp_id: pk.rp_id.clone(),
-                            user_name: pk.user_name.clone(),
-                            user_display_name: pk.user_display_name.clone(),
-                            user_handle: pk.user_handle_hex.clone(),
-                            key: pk.secret_seed_hex.clone(),
-                            public_key: Some(pk.public_key_hex.clone()),
-                            algorithm: pk.algorithm.cose_alg_id(),
-                            sign_count: pk.sign_count,
-                        }));
+
+                matched_pk_indices.clear();
+                for cred_id in &l.passkey_ids {
+                    if let Some(&pk_idx) = passkey_by_cred_id.get(cred_id.as_str()) {
+                        matched_pk_indices.push(pk_idx);
                     }
+                }
+                if let Some(linked_indices) = passkeys_by_linked_item.get(item.id.as_str()) {
+                    matched_pk_indices.extend_from_slice(linked_indices);
+                }
+                if matched_pk_indices.len() > 1 {
+                    matched_pk_indices.sort_unstable();
+                    matched_pk_indices.dedup();
+                }
+                for &pk_idx in &matched_pk_indices {
+                    exported_pk[pk_idx] = true;
+                    creds.push(CxfCredential::Passkey(passkey_to_cxf(
+                        &payload.passkeys[pk_idx],
+                    )));
                 }
             }
             VaultItemKind::Card(c) => {
@@ -476,9 +532,9 @@ pub fn export_vault_to_cxf(
         });
     }
 
-    // Export standalone passkeys not linked to a Login item
-    for pk in &payload.passkeys {
-        if pk.is_trashed() || exported_passkey_ids.contains(&pk.credential_id_hex) {
+    // Export standalone passkeys not linked to a Login item -> O(P)
+    for (idx, pk) in payload.passkeys.iter().enumerate() {
+        if pk.is_trashed() || exported_pk[idx] {
             continue;
         }
         cxf_items.push(CxfItem {
@@ -495,44 +551,20 @@ pub fn export_vault_to_cxf(
             scope: Some(CxfScope {
                 urls: vec![format!("https://{}", pk.rp_id)],
             }),
-            credentials: vec![CxfCredential::Passkey(CxfPasskeyCredential {
-                credential_id: pk.credential_id_hex.clone(),
-                rp_id: pk.rp_id.clone(),
-                user_name: pk.user_name.clone(),
-                user_display_name: pk.user_display_name.clone(),
-                user_handle: pk.user_handle_hex.clone(),
-                key: pk.secret_seed_hex.clone(),
-                public_key: Some(pk.public_key_hex.clone()),
-                algorithm: pk.algorithm.cose_alg_id(),
-                sign_count: pk.sign_count,
-            })],
+            credentials: vec![CxfCredential::Passkey(passkey_to_cxf(pk))],
             tags: vec!["passkey".to_string()],
         });
     }
 
-    // Build collections from VaultFolders
+    // Build collections from pre-indexed VaultFolders -> O(F)
     let collections: Vec<CxfCollection> = payload
         .folders
         .iter()
-        .map(|f| {
-            let sub_collections: Vec<String> = payload
-                .folders
-                .iter()
-                .filter(|child| child.parent_id.as_deref() == Some(f.id.as_str()))
-                .map(|child| child.id.clone())
-                .collect();
-            let items: Vec<String> = payload
-                .items
-                .iter()
-                .filter(|it| !it.is_trashed() && it.folder_id.as_deref() == Some(f.id.as_str()))
-                .map(|it| it.id.clone())
-                .collect();
-            CxfCollection {
-                id: f.id.clone(),
-                title: f.name.clone(),
-                sub_collections,
-                items,
-            }
+        .map(|f| CxfCollection {
+            id: f.id.clone(),
+            title: f.name.clone(),
+            sub_collections: sub_folders.remove(f.id.as_str()).unwrap_or_default(),
+            items: folder_items.remove(f.id.as_str()).unwrap_or_default(),
         })
         .collect();
 
@@ -830,6 +862,44 @@ fn build_cxp_aad(
     aad
 }
 
+const CXP_X25519_INFO_PREFIX: &[u8; 26] = b"singularity-cxp-v1-x25519:";
+
+fn build_cxp_pwd_extra(kdf_config: Argon2idConfig, salt: &[u8; 32]) -> [u8; 47] {
+    let mut extra = [0u8; 47];
+    extra[0..3].copy_from_slice(b"pwd");
+    extra[3..7].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
+    extra[7..11].copy_from_slice(&kdf_config.iterations.to_le_bytes());
+    extra[11..15].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+    extra[15..47].copy_from_slice(salt);
+    extra
+}
+
+fn build_cxp_x25519_info(eph_pub: &[u8; 32], rec_pub: &[u8; 32]) -> [u8; 90] {
+    let mut info = [0u8; 90];
+    info[0..26].copy_from_slice(CXP_X25519_INFO_PREFIX);
+    info[26..58].copy_from_slice(eph_pub);
+    info[58..90].copy_from_slice(rec_pub);
+    info
+}
+
+fn build_cxp_x25519_extra(eph_pub: &[u8; 32], salt: &[u8; 32]) -> [u8; 70] {
+    let mut extra = [0u8; 70];
+    extra[0..6].copy_from_slice(b"x25519");
+    extra[6..38].copy_from_slice(eph_pub);
+    extra[38..70].copy_from_slice(salt);
+    extra
+}
+
+fn estimate_cxf_doc_json_capacity(doc: &CxfExportDocument) -> usize {
+    let items_count: usize = doc.accounts.iter().map(|a| a.items.len()).sum();
+    let cols_count: usize = doc.accounts.iter().map(|a| a.collections.len()).sum();
+    items_count
+        .saturating_mul(384)
+        .saturating_add(cols_count.saturating_mul(128))
+        .saturating_add(512)
+        .saturating_add(16)
+}
+
 impl CxpEncryptedEnvelope {
     /// Seals a `CxfExportDocument` into a password-protected CXP envelope (Argon2id + XChaCha20-Poly1305).
     pub fn seal_with_password(
@@ -841,13 +911,9 @@ impl CxpEncryptedEnvelope {
         let (salt, xnonce) = generate_salt_and_xnonce();
         let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
 
-        let mut pt = serde_json::to_vec(doc).map_err(|e| CxfError::Json(e.to_string()))?;
-        let mut extra = Vec::with_capacity(48);
-        extra.extend_from_slice(b"pwd");
-        extra.extend_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra.extend_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra.extend_from_slice(&kdf_config.parallelism.to_le_bytes());
-        extra.extend_from_slice(&salt);
+        let mut buf = Zeroizing::new(Vec::with_capacity(estimate_cxf_doc_json_capacity(doc)));
+        serde_json::to_writer(&mut *buf, doc).map_err(|e| CxfError::Json(e.to_string()))?;
+        let extra = build_cxp_pwd_extra(kdf_config, &salt);
 
         let aad = build_cxp_aad(
             CXP_ENVELOPE_MAGIC,
@@ -857,9 +923,7 @@ impl CxpEncryptedEnvelope {
             &extra,
             &xnonce,
         );
-        let enc = key.encrypt_xchacha20_poly1305(&pt, &xnonce, &aad);
-        pt.zeroize();
-        let ciphertext = enc?;
+        key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
 
         Ok(Self {
             magic: CXP_ENVELOPE_MAGIC.to_string(),
@@ -871,7 +935,7 @@ impl CxpEncryptedEnvelope {
                 salt_base64: BASE64.encode(salt),
             },
             xnonce_base64: BASE64.encode(xnonce),
-            ciphertext_base64: BASE64.encode(ciphertext),
+            ciphertext_base64: BASE64.encode(&*buf),
         })
     }
 
@@ -889,20 +953,14 @@ impl CxpEncryptedEnvelope {
             return Err(VaultCryptoError::InvalidKey("Non-contributory X25519 key".into()).into());
         }
 
-        let mut info = Vec::with_capacity(96);
-        info.extend_from_slice(b"singularity-cxp-v1-x25519:");
-        info.extend_from_slice(eph_pub.as_bytes());
-        info.extend_from_slice(rec_pub.as_bytes());
-        let mut key_bytes = [0u8; 32];
-        hkdf_sha256(&salt, shared.as_bytes(), &info, &mut key_bytes)?;
-        let key = DerivedVaultKey::from_bytes(key_bytes);
-        key_bytes.zeroize();
+        let info = build_cxp_x25519_info(eph_pub.as_bytes(), rec_pub.as_bytes());
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
+        let key = DerivedVaultKey::from_bytes(*key_bytes);
 
-        let mut pt = serde_json::to_vec(doc).map_err(|e| CxfError::Json(e.to_string()))?;
-        let mut extra = Vec::with_capacity(72);
-        extra.extend_from_slice(b"x25519");
-        extra.extend_from_slice(eph_pub.as_bytes());
-        extra.extend_from_slice(&salt);
+        let mut buf = Zeroizing::new(Vec::with_capacity(estimate_cxf_doc_json_capacity(doc)));
+        serde_json::to_writer(&mut *buf, doc).map_err(|e| CxfError::Json(e.to_string()))?;
+        let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
 
         let aad = build_cxp_aad(
             CXP_ENVELOPE_MAGIC,
@@ -912,9 +970,7 @@ impl CxpEncryptedEnvelope {
             &extra,
             &xnonce,
         );
-        let enc = key.encrypt_xchacha20_poly1305(&pt, &xnonce, &aad);
-        pt.zeroize();
-        let ciphertext = enc?;
+        key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
 
         Ok(Self {
             magic: CXP_ENVELOPE_MAGIC.to_string(),
@@ -926,7 +982,7 @@ impl CxpEncryptedEnvelope {
                 salt_base64: BASE64.encode(salt),
             },
             xnonce_base64: BASE64.encode(xnonce),
-            ciphertext_base64: BASE64.encode(ciphertext),
+            ciphertext_base64: BASE64.encode(&*buf),
         })
     }
 
@@ -943,27 +999,12 @@ impl CxpEncryptedEnvelope {
             return Err(VaultCryptoError::DecryptionFailed.into());
         };
         kdf_config.validate_bounds()?;
-        let salt: [u8; 32] = BASE64
-            .decode(salt_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let xnonce: [u8; 24] = BASE64
-            .decode(&self.xnonce_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let ct = BASE64
-            .decode(&self.ciphertext_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        let salt = decode_32_b64(salt_base64)?;
+        let xnonce = decode_24_b64(&self.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
-        let mut extra = Vec::with_capacity(48);
-        extra.extend_from_slice(b"pwd");
-        extra.extend_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra.extend_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra.extend_from_slice(&kdf_config.parallelism.to_le_bytes());
-        extra.extend_from_slice(&salt);
+        let extra = build_cxp_pwd_extra(kdf_config, &salt);
 
         let aad = build_cxp_aad(
             &self.magic,
@@ -973,11 +1014,9 @@ impl CxpEncryptedEnvelope {
             &extra,
             &xnonce,
         );
-        let mut pt = key.decrypt_xchacha20_poly1305(&ct, &xnonce, &aad)?;
-        let parsed = serde_json::from_slice::<CxfExportDocument>(&pt)
-            .map_err(|e| CxfError::Json(e.to_string()));
-        pt.zeroize();
-        parsed
+        key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
+        serde_json::from_slice::<CxfExportDocument>(&buf)
+            .map_err(|e| CxfError::Json(e.to_string()))
     }
 
     /// Unseals an X25519-protected CXP envelope using the recipient's 32-byte private key.
@@ -995,24 +1034,10 @@ impl CxpEncryptedEnvelope {
         else {
             return Err(VaultCryptoError::DecryptionFailed.into());
         };
-        let eph_pub_arr: [u8; 32] = BASE64
-            .decode(ephemeral_public_key_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let salt: [u8; 32] = BASE64
-            .decode(salt_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let xnonce: [u8; 24] = BASE64
-            .decode(&self.xnonce_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?
-            .try_into()
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-        let ct = BASE64
-            .decode(&self.ciphertext_base64)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        let eph_pub_arr = decode_32_b64(ephemeral_public_key_base64)?;
+        let salt = decode_32_b64(salt_base64)?;
+        let xnonce = decode_24_b64(&self.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let rec_secret = X25519StaticSecret::from(*recipient_secret_bytes);
         let rec_pub = X25519PublicKey::from(&rec_secret);
@@ -1022,19 +1047,12 @@ impl CxpEncryptedEnvelope {
             return Err(VaultCryptoError::DecryptionFailed.into());
         }
 
-        let mut info = Vec::with_capacity(96);
-        info.extend_from_slice(b"singularity-cxp-v1-x25519:");
-        info.extend_from_slice(eph_pub.as_bytes());
-        info.extend_from_slice(rec_pub.as_bytes());
-        let mut key_bytes = [0u8; 32];
-        hkdf_sha256(&salt, shared.as_bytes(), &info, &mut key_bytes)?;
-        let key = DerivedVaultKey::from_bytes(key_bytes);
-        key_bytes.zeroize();
+        let info = build_cxp_x25519_info(eph_pub.as_bytes(), rec_pub.as_bytes());
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
+        let key = DerivedVaultKey::from_bytes(*key_bytes);
 
-        let mut extra = Vec::with_capacity(72);
-        extra.extend_from_slice(b"x25519");
-        extra.extend_from_slice(eph_pub.as_bytes());
-        extra.extend_from_slice(&salt);
+        let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
 
         let aad = build_cxp_aad(
             &self.magic,
@@ -1044,11 +1062,9 @@ impl CxpEncryptedEnvelope {
             &extra,
             &xnonce,
         );
-        let mut pt = key.decrypt_xchacha20_poly1305(&ct, &xnonce, &aad)?;
-        let parsed = serde_json::from_slice::<CxfExportDocument>(&pt)
-            .map_err(|e| CxfError::Json(e.to_string()));
-        pt.zeroize();
-        parsed
+        key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
+        serde_json::from_slice::<CxfExportDocument>(&buf)
+            .map_err(|e| CxfError::Json(e.to_string()))
     }
 }
 
@@ -1146,5 +1162,151 @@ mod tests {
             &xnonce,
         );
         assert_ne!(aad_a, aad_b);
+    }
+
+    #[test]
+    fn test_cxf_hierarchical_export_with_linked_and_standalone_passkeys() {
+        let mut payload = VaultPlaintextPayloadV2::default();
+        // Hierarchical folders: root -> child-a -> grandchild, root -> child-b, standalone-folder
+        let folders = [
+            ("f-root", "Root", None),
+            ("f-child-a", "Child A", Some("f-root")),
+            ("f-grand", "Grandchild", Some("f-child-a")),
+            ("f-child-b", "Child B", Some("f-root")),
+            ("f-other", "Other", None),
+        ];
+        for (id, name, parent) in folders {
+            payload.folders.push(VaultFolder {
+                id: id.into(),
+                name: name.into(),
+                parent_id: parent.map(String::from),
+                icon: None,
+                color: None,
+                revision: 1,
+                updated_at_unix: 100,
+            });
+        }
+
+        // Passkeys:
+        // 1) linked via both passkey_ids AND linked_item_id -> must be emitted ONCE on login-0
+        // 2) linked via linked_item_id only -> must be emitted on login-1
+        // 3) linked via passkey_ids only -> must be emitted on login-2
+        // 4) standalone active passkey -> must become standalone CxfItem
+        // 5) trashed passkey -> must be excluded
+        let mut pk_dual = StoredPasskeyCredential::enroll_new("dual.example", "dual-user");
+        pk_dual.linked_item_id = Some("login-0".into());
+
+        let mut pk_by_link = StoredPasskeyCredential::enroll_new("link.example", "link-user");
+        pk_by_link.linked_item_id = Some("login-1".into());
+
+        let pk_by_id = StoredPasskeyCredential::enroll_new("id.example", "id-user");
+        let pk_standalone = StoredPasskeyCredential::enroll_new("solo.example", "solo-user");
+        let mut pk_trashed = StoredPasskeyCredential::enroll_new("trash.example", "trash-user");
+        pk_trashed.trashed_at = Some(500);
+
+        let dual_id = pk_dual.credential_id_hex.clone();
+        let by_id_hex = pk_by_id.credential_id_hex.clone();
+        let solo_hex = pk_standalone.credential_id_hex.clone();
+
+        payload.passkeys.push(pk_dual);
+        payload.passkeys.push(pk_by_link);
+        payload.passkeys.push(pk_by_id);
+        payload.passkeys.push(pk_standalone);
+        payload.passkeys.push(pk_trashed);
+
+        // Add 60 active login items across hierarchy + 1 trashed item
+        let folder_ids = ["f-root", "f-child-a", "f-grand", "f-child-b", "f-other"];
+        for i in 0..60 {
+            let mut lp = LoginPayload::default();
+            lp.username = format!("user{}@example.com", i);
+            lp.password = format!("Pass#{}", i);
+            lp.uris = vec![VaultUriEntry::base_domain(format!("https://site{}.example", i))];
+            if i == 0 {
+                lp.passkey_ids.push(dual_id.clone());
+            } else if i == 2 {
+                lp.passkey_ids.push(by_id_hex.clone());
+            }
+            let mut item = VaultItem::new(
+                format!("login-{}", i),
+                format!("Site {}", i),
+                VaultItemKind::Login(lp),
+                1_000,
+            );
+            item.folder_id = Some(folder_ids[i % folder_ids.len()].to_string());
+            payload.items.push(item);
+        }
+        let mut trashed_item = VaultItem::new(
+            "trashed-1",
+            "Trashed Note",
+            VaultItemKind::SecureNote(SecureNotePayload {
+                body: "gone".into(),
+                markdown: false,
+            }),
+            1_000,
+        );
+        trashed_item.folder_id = Some("f-root".into());
+        trashed_item.move_to_trash(1_100);
+        payload.items.push(trashed_item);
+
+        let doc = export_vault_to_cxf(&payload, "arch@singularity.dev", 2_000);
+        assert_eq!(doc.accounts.len(), 1);
+        let acc = &doc.accounts[0];
+
+        // 60 active logins + 1 standalone passkey = 61 CXF items (trashed item & trashed passkey excluded)
+        assert_eq!(acc.items.len(), 61);
+
+        let count_passkeys = |item_id: &str| -> usize {
+            acc.items
+                .iter()
+                .find(|it| it.id == item_id)
+                .unwrap()
+                .credentials
+                .iter()
+                .filter(|c| matches!(c, CxfCredential::Passkey(_)))
+                .count()
+        };
+        assert_eq!(count_passkeys("login-0"), 1, "dual-linked passkey must not duplicate");
+        assert_eq!(count_passkeys("login-1"), 1, "linked_item_id passkey must attach");
+        assert_eq!(count_passkeys("login-2"), 1, "passkey_ids passkey must attach");
+        assert!(
+            acc.items.iter().any(|it| it.id == format!("passkey-{}", solo_hex)),
+            "standalone passkey must export as standalone CXF item"
+        );
+
+        // Verify hierarchical collections and non-trashed item counts (60 / 5 = 12 per folder)
+        let root_col = acc.collections.iter().find(|c| c.id == "f-root").unwrap();
+        assert_eq!(root_col.sub_collections, vec!["f-child-a", "f-child-b"]);
+        assert_eq!(root_col.items.len(), 12);
+        let child_a = acc.collections.iter().find(|c| c.id == "f-child-a").unwrap();
+        assert_eq!(child_a.sub_collections, vec!["f-grand"]);
+        assert_eq!(child_a.items.len(), 12);
+
+        // Roundtrip through CXP Password and X25519 in-place AEAD envelopes
+        let fast_kdf = Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let cxp_pwd = CxpEncryptedEnvelope::seal_with_password(&doc, b"pw-secret", fast_kdf).unwrap();
+        let dec_pwd = cxp_pwd.unseal_with_password(b"pw-secret").unwrap();
+        assert_eq!(dec_pwd.accounts[0].items.len(), 61);
+        assert_eq!(dec_pwd.accounts[0].collections.len(), 5);
+
+        let recipient = SendX25519Keypair::generate();
+        let other = SendX25519Keypair::generate();
+        let cxp_x = CxpEncryptedEnvelope::seal_with_x25519(&doc, recipient.public_key_bytes()).unwrap();
+        assert!(cxp_x.unseal_with_x25519(other.secret_key_bytes()).is_err());
+        let dec_x = cxp_x.unseal_with_x25519(recipient.secret_key_bytes()).unwrap();
+        assert_eq!(dec_x.accounts[0].items.len(), 61);
+
+        // Import back into vault parts preserves parent_id hierarchy
+        let (re_items, re_folders, re_pks) = import_cxf_to_vault_parts(&dec_x, 3_000);
+        assert_eq!(re_items.len(), 60);
+        assert_eq!(re_folders.len(), 5);
+        assert_eq!(re_pks.len(), 4);
+        assert_eq!(
+            re_folders.iter().find(|f| f.id == "f-grand").unwrap().parent_id.as_deref(),
+            Some("f-child-a")
+        );
     }
 }

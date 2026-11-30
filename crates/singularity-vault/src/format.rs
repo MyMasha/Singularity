@@ -139,7 +139,8 @@ impl EncryptedSingularityVaultEnvelope {
             .len()
             .saturating_mul(256)
             .saturating_add(payload.passkeys.len().saturating_mul(256))
-            .saturating_add(256);
+            .saturating_add(256)
+            .saturating_add(16);
         let mut buf = Zeroizing::new(Vec::with_capacity(est_cap));
         serde_json::to_writer(&mut *buf, payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
 
@@ -1153,6 +1154,39 @@ pub fn detect_vault_schema_version(vault_json: &str) -> Result<VaultSchemaVersio
     }
 }
 
+/// Estimates the serialized JSON capacity of `payload` plus the 16-byte Poly1305 tag so
+/// in-place AEAD encryption avoids reallocating multi-megabyte buffers when attachments exist.
+pub(crate) fn estimate_v2_payload_json_capacity(payload: &VaultPlaintextPayloadV2) -> usize {
+    let attachments_est: usize = payload
+        .attachments
+        .iter()
+        .map(|a| {
+            let chunks_bytes: usize = a
+                .chunks_base64
+                .iter()
+                .map(|c| c.len().saturating_add(3))
+                .fold(0usize, |acc, n| acc.saturating_add(n));
+            chunks_bytes
+                .saturating_add(a.attachment_id.len())
+                .saturating_add(a.filename.len())
+                .saturating_add(a.mime_type.len())
+                .saturating_add(a.salt_base64.len())
+                .saturating_add(a.nonce_prefix_base64.len())
+                .saturating_add(256)
+        })
+        .fold(0usize, |acc, n| acc.saturating_add(n));
+
+    payload
+        .items
+        .len()
+        .saturating_mul(256)
+        .saturating_add(payload.passkeys.len().saturating_mul(256))
+        .saturating_add(payload.folders.len().saturating_mul(128))
+        .saturating_add(attachments_est)
+        .saturating_add(512)
+        .saturating_add(16)
+}
+
 impl EncryptedSingularityVaultEnvelopeV2 {
     /// Seals `payload` with an existing 256-bit `dek` and pre-wrapped `slots`.
     pub fn seal_with_dek(
@@ -1166,12 +1200,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         let mut payload_xnonce = [0u8; 24];
         OsRng.fill_bytes(&mut payload_xnonce);
 
-        let est_cap = payload
-            .items
-            .len()
-            .saturating_mul(256)
-            .saturating_add(payload.passkeys.len().saturating_mul(256))
-            .saturating_add(512);
+        let est_cap = estimate_v2_payload_json_capacity(payload);
         let mut buf = Zeroizing::new(Vec::with_capacity(est_cap));
         serde_json::to_writer(&mut *buf, payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
         let aad = build_v2_envelope_aad(
@@ -1622,5 +1651,50 @@ mod tests {
         } else {
             panic!("Expected login item");
         }
+    }
+
+    #[test]
+    fn test_v2_seal_capacity_includes_attachments_and_roundtrips() {
+        use crate::crypto::{seal_attachment_chunks, unseal_attachment_chunks};
+
+        let dek = DataEncryptionKey::generate();
+        let mut payload = VaultPlaintextPayloadV2::default();
+        let blob = vec![0x5Au8; 192 * 1024]; // 3 STREAM chunks (64 KiB each)
+        let sealed_att = seal_attachment_chunks(
+            &dek,
+            "att-big-1",
+            "archive.bin",
+            "application/octet-stream",
+            &blob,
+        )
+        .unwrap();
+        payload.attachments.push(sealed_att);
+
+        let serialized_len = serde_json::to_vec(&payload).unwrap().len();
+        let est_cap = estimate_v2_payload_json_capacity(&payload);
+        assert!(
+            est_cap >= serialized_len + 16,
+            "est_cap ({}) must cover serialized payload ({}) + 16-byte Poly1305 tag",
+            est_cap,
+            serialized_len
+        );
+
+        let slot =
+            WrappedDekSlot::wrap_master_password("m1", &dek, b"test-pw", fast_kdf(), 1_000)
+                .unwrap();
+        let env = EncryptedSingularityVaultEnvelopeV2::seal_with_dek(
+            &payload,
+            &dek,
+            vec![slot],
+            "vault-att-cap",
+            1_000,
+        )
+        .unwrap();
+        let unsealed = env.unseal_with_dek(&dek).unwrap();
+        assert_eq!(unsealed.attachments.len(), 1);
+        assert_eq!(
+            unseal_attachment_chunks(&dek, &unsealed.attachments[0]).unwrap(),
+            blob
+        );
     }
 }
