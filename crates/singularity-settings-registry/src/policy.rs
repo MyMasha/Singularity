@@ -20,6 +20,11 @@ const MAX_POLICY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of JSON policy files loaded from a single policy directory.
 const MAX_POLICY_DIR_FILES: usize = 128;
 
+/// Linux `aarch64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000` per
+/// `arch/arm64/include/uapi/asm/fcntl.h`; `0x10000` is `O_DIRECT` on arm64).
+#[allow(dead_code)]
+const O_NOFOLLOW_LINUX_AARCH64: i32 = 0o100000;
+
 fn read_regular_policy_file_bounded(path: &Path) -> Result<String, String> {
     let sym_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Failed to stat policy file '{}': {}", path.display(), e))?;
@@ -47,7 +52,7 @@ fn read_regular_policy_file_bounded(path: &Path) -> Result<String, String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+        opts.custom_flags(O_NOFOLLOW_LINUX_AARCH64);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1055,5 +1060,55 @@ mod tests {
                 .current_option(),
             "Default"
         );
+    }
+
+    #[test]
+    fn test_linux_aarch64_o_nofollow_constant_unaligned_policy_read_and_symlink_rejection() {
+        assert_eq!(O_NOFOLLOW_LINUX_AARCH64, 0x8000);
+        assert_eq!(O_NOFOLLOW_LINUX_AARCH64, 0o100000);
+        assert_ne!(O_NOFOLLOW_LINUX_AARCH64, 0x10000); // 0x10000 is O_DIRECT on Linux aarch64
+
+        let dir = unique_temp_policy_dir("o_nofollow_unaligned");
+        let policy_file = dir.join("unaligned.json");
+        // Exactly 53 bytes (unaligned length; fails with EINVAL if O_DIRECT is mistakenly set).
+        let json_payload = r#"{"security.sandbox.level":4,"ui.sidebar.width_px":28}"#;
+        assert_eq!(json_payload.len(), 53);
+        fs::write(&policy_file, json_payload).unwrap();
+
+        let mut engine = PolicyEngine::new();
+        let loaded = engine
+            .load_from_file(
+                &policy_file,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("unaligned 53-byte policy JSON file must load cleanly");
+        assert_eq!(loaded, 2);
+        assert_eq!(
+            engine.get("security.sandbox.level").unwrap().value,
+            SettingValue::Int(4)
+        );
+        assert!(engine.is_mandatory_locked("security.sandbox.level"));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink_policy.json");
+            std::os::unix::fs::symlink(&policy_file, &link_path).unwrap();
+            let err = engine
+                .load_from_file(
+                    &link_path,
+                    PolicySource::LinuxManagedJson,
+                    PolicyEnforcement::Mandatory,
+                    "machine",
+                )
+                .expect_err("symlinked policy file must be rejected");
+            assert!(
+                err.contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
