@@ -33,7 +33,7 @@ use singularity_settings_registry::{
 use singularity_sync::SingularitySyncEngine;
 use singularity_translate::{OfflineTranslationEngine, TranslationPrefs};
 use singularity_vault::{Argon2idConfig, SingularityVault};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -65,7 +65,7 @@ pub struct SingularityBrowserShell {
     pub flags: FlagsStore,
     pub policy: PolicyEngine,
     pub sync_engine: Option<SingularitySyncEngine>,
-    pub translate_engine: OfflineTranslationEngine,
+    pub translate_engine: Arc<RwLock<OfflineTranslationEngine>>,
     pub cast_controller: OptInCastController,
     pub omnibox: OmniboxEngine,
     pub history_store: HistoryStore,
@@ -129,14 +129,177 @@ impl SingularityBrowserShell {
     }
 
     fn launch_with_roaming(mut roaming: RoamingSingularityStore) -> Result<Self, String> {
-        let mut core = SingularityCoreOrchestrator::boot()?;
+        let root_dir = roaming.root_dir().to_path_buf();
+        let mut translate_prefs = TranslationPrefs::default();
+        let trimmed_lang = roaming.profile.language.trim();
+        if !trimmed_lang.is_empty() {
+            translate_prefs.target_lang = trimmed_lang.to_ascii_lowercase();
+        }
+
+        // Parallelize CPU-bound `SingularityCoreOrchestrator::boot()` with disk-bound store loads
+        // across 3 scoped I/O worker threads (zero external deps, deterministic join before return).
+        let (
+            mut core,
+            saved_toml,
+            policy,
+            persisted_downloads,
+            flags,
+            translate_engine,
+            mut history_store,
+            mut bookmarks_store,
+            collections,
+            notes,
+            reading_list,
+            keybinds,
+            command_chains,
+            profiles,
+            containers,
+            workspaces,
+            permissions,
+            customization,
+            userscripts,
+            pwas,
+        ) = {
+            let roaming_ref = &roaming;
+            let root_ref = root_dir.as_path();
+            std::thread::scope(|s| -> Result<_, String> {
+                let h_hist_bm = s.spawn(move || {
+                    let history_store = HistoryStore::load_from_dir(root_ref)
+                        .unwrap_or_else(|_| HistoryStore::new(100_000));
+                    let bookmarks_store = BookmarksStore::load_from_dir(root_ref)
+                        .unwrap_or_else(|_| BookmarksStore::new());
+                    (history_store, bookmarks_store)
+                });
+
+                let h_cfg_net = s.spawn(move || {
+                    let saved_toml = roaming_ref.load_settings_toml();
+                    let policy = PolicyEngine::load_default_linux_policies();
+                    let persisted_downloads = roaming_ref.load_downloads_history();
+                    let mut flags = FlagsStore::new();
+                    if let Ok(raw_flags) = std::fs::read_to_string(root_ref.join("flags.toml")) {
+                        let _ = flags.import_toml(&raw_flags);
+                    }
+                    let translate_engine =
+                        Arc::new(RwLock::new(OfflineTranslationEngine::new(translate_prefs)));
+                    (saved_toml, policy, persisted_downloads, flags, translate_engine)
+                });
+
+                let h_aux_stores = s.spawn(move || -> Result<_, String> {
+                    let collections =
+                        CollectionsStore::load_from_path(&root_ref.join("collections.json"))
+                            .unwrap_or_else(|_| CollectionsStore::new());
+                    let notes = NotesStore::load_from_path(&root_ref.join("notes.json"))
+                        .unwrap_or_else(|_| NotesStore::new());
+                    let reading_list =
+                        ReadingListStore::load_from_path(&root_ref.join("reading_list.json"))
+                            .unwrap_or_else(|_| ReadingListStore::new());
+                    let keybinds = KeymapTable::load_or_default(&root_ref.join("keybinds.json"));
+                    let command_chains =
+                        CommandChainStore::load_from_path(&root_ref.join("command_chains.json"))
+                            .unwrap_or_else(|_| CommandChainStore::new());
+                    let profiles = ProfileRegistry::load_from_path(&root_ref.join("profiles.json"))
+                        .unwrap_or_else(|_| ProfileRegistry::new_default());
+                    let containers =
+                        ContainerRegistry::load_from_path(&root_ref.join("containers.json"))
+                            .unwrap_or_else(|_| ContainerRegistry::new());
+                    let workspaces =
+                        WorkspaceSessionStore::load_from_path(&root_ref.join("workspaces.json"))
+                            .unwrap_or_default();
+                    let permissions =
+                        SitePermissionsStore::load_from_path(&root_ref.join("permissions.json"))
+                            .unwrap_or_else(|_| SitePermissionsStore::new_hardened());
+                    let customization =
+                        CustomizationStore::load_from_path(&root_ref.join("customization.json"))
+                            .unwrap_or_default();
+                    let userscripts = UserscriptManager::open_at(root_ref).or_else(|_| {
+                        quarantine_corrupt_store_file(
+                            &root_ref.join("userscripts").join("index.json"),
+                        );
+                        UserscriptManager::open_at(root_ref).or_else(|_| {
+                            UserscriptManager::open_at(&root_ref.join("recovery-userscripts"))
+                        })
+                    })?;
+                    let pwas = PwaRegistry::open_at(root_ref)
+                        .or_else(|_| {
+                            quarantine_corrupt_store_file(
+                                &root_ref.join("apps").join("registry.json"),
+                            );
+                            PwaRegistry::open_at(root_ref).or_else(|_| {
+                                PwaRegistry::open_at(&root_ref.join("recovery-pwas"))
+                            })
+                        })
+                        .map_err(|e| format!("Failed to initialize PWA registry: {e}"))?;
+                    Ok((
+                        collections,
+                        notes,
+                        reading_list,
+                        keybinds,
+                        command_chains,
+                        profiles,
+                        containers,
+                        workspaces,
+                        permissions,
+                        customization,
+                        userscripts,
+                        pwas,
+                    ))
+                });
+
+                let core = SingularityCoreOrchestrator::boot()?;
+                let (history_store, bookmarks_store) = h_hist_bm
+                    .join()
+                    .map_err(|_| "History/bookmarks boot thread panicked".to_string())?;
+                let (saved_toml, policy, persisted_downloads, flags, translate_engine) = h_cfg_net
+                    .join()
+                    .map_err(|_| "Config/flags boot thread panicked".to_string())?;
+                let (
+                    collections,
+                    notes,
+                    reading_list,
+                    keybinds,
+                    command_chains,
+                    profiles,
+                    containers,
+                    workspaces,
+                    permissions,
+                    customization,
+                    userscripts,
+                    pwas,
+                ) = h_aux_stores
+                    .join()
+                    .map_err(|_| "Aux stores boot thread panicked".to_string())??;
+
+                Ok((
+                    core,
+                    saved_toml,
+                    policy,
+                    persisted_downloads,
+                    flags,
+                    translate_engine,
+                    history_store,
+                    bookmarks_store,
+                    collections,
+                    notes,
+                    reading_list,
+                    keybinds,
+                    command_chains,
+                    profiles,
+                    containers,
+                    workspaces,
+                    permissions,
+                    customization,
+                    userscripts,
+                    pwas,
+                ))
+            })?
+        };
 
         // Restore persisted user overrides across the 2,500+ settings registry from `%APPDATA%\.singularity\settings.toml`
         // and inspect any explicit `mullvad.killswitch.*` entries with deterministic precedence:
         // canonical key > legacy alias > `roaming.profile.strict_mullvad_killswitch`.
         let mut toml_strict_override: Option<bool> = None;
         let mut toml_block_lan_override: Option<bool> = None;
-        if let Some(saved_toml) = roaming.load_settings_toml() {
+        if let Some(saved_toml) = saved_toml {
             if saved_toml.contains("mullvad.killswitch.") {
                 if let Ok(snap) = TomlSettingsSnapshot::from_toml_str(&saved_toml) {
                     toml_strict_override = resolve_bool_setting_override(
@@ -154,8 +317,7 @@ impl SingularityBrowserShell {
             let _ = core.settings.import_toml(&saved_toml);
         }
 
-        // Load enterprise/managed policy overlay (read-only if present)
-        let policy = PolicyEngine::load_default_linux_policies();
+        // Apply enterprise/managed policy overlay (read-only if present)
         let _ = core.settings.apply_policy_engine(&policy);
 
         // Reconcile download preferences between `roaming.profile` and `core.settings`
@@ -201,7 +363,6 @@ impl SingularityBrowserShell {
                 apply_download_dir_to_manager(&mut core.download_manager, trimmed);
             }
         }
-        let persisted_downloads = roaming.load_downloads_history();
         if !persisted_downloads.is_empty() {
             core.download_manager.import_records(persisted_downloads);
         }
@@ -266,16 +427,6 @@ impl SingularityBrowserShell {
             "singularity.internal",
             &core.chromium_bridge,
         );
-
-        let root_dir = roaming.root_dir().to_path_buf();
-        let mut flags = FlagsStore::new();
-        if let Ok(raw_flags) = std::fs::read_to_string(root_dir.join("flags.toml")) {
-            let _ = flags.import_toml(&raw_flags);
-        }
-        let mut history_store =
-            HistoryStore::load_from_dir(&root_dir).unwrap_or_else(|_| HistoryStore::new(100_000));
-        let mut bookmarks_store =
-            BookmarksStore::load_from_dir(&root_dir).unwrap_or_else(|_| BookmarksStore::new());
 
         // Reconcile existing roaming profile bookmarks & history into the structured v3 stores
         // so Omnibox ranking and NTP recent links see 100% of user data immediately after upgrade.
@@ -344,47 +495,6 @@ impl SingularityBrowserShell {
                 let _ = history_store.save_to_dir(&root_dir);
             }
         }
-        let collections = CollectionsStore::load_from_path(&root_dir.join("collections.json"))
-            .unwrap_or_else(|_| CollectionsStore::new());
-        let notes = NotesStore::load_from_path(&root_dir.join("notes.json"))
-            .unwrap_or_else(|_| NotesStore::new());
-        let reading_list = ReadingListStore::load_from_path(&root_dir.join("reading_list.json"))
-            .unwrap_or_else(|_| ReadingListStore::new());
-        let keybinds = KeymapTable::load_or_default(&root_dir.join("keybinds.json"));
-        let command_chains =
-            CommandChainStore::load_from_path(&root_dir.join("command_chains.json"))
-                .unwrap_or_else(|_| CommandChainStore::new());
-        let profiles = ProfileRegistry::load_from_path(&root_dir.join("profiles.json"))
-            .unwrap_or_else(|_| ProfileRegistry::new_default());
-        let containers = ContainerRegistry::load_from_path(&root_dir.join("containers.json"))
-            .unwrap_or_else(|_| ContainerRegistry::new());
-        let workspaces =
-            WorkspaceSessionStore::load_from_path(&root_dir.join("workspaces.json"))
-                .unwrap_or_default();
-        let permissions =
-            SitePermissionsStore::load_from_path(&root_dir.join("permissions.json"))
-                .unwrap_or_else(|_| SitePermissionsStore::new_hardened());
-        let customization =
-            CustomizationStore::load_from_path(&root_dir.join("customization.json"))
-                .unwrap_or_default();
-        let userscripts = UserscriptManager::open_at(&root_dir).or_else(|_| {
-            quarantine_corrupt_store_file(&root_dir.join("userscripts").join("index.json"));
-            UserscriptManager::open_at(&root_dir)
-                .or_else(|_| UserscriptManager::open_at(&root_dir.join("recovery-userscripts")))
-        })?;
-        let pwas = PwaRegistry::open_at(&root_dir)
-            .or_else(|_| {
-                quarantine_corrupt_store_file(&root_dir.join("apps").join("registry.json"));
-                PwaRegistry::open_at(&root_dir)
-                    .or_else(|_| PwaRegistry::open_at(&root_dir.join("recovery-pwas")))
-            })
-            .map_err(|e| format!("Failed to initialize PWA registry: {e}"))?;
-        let mut translate_prefs = TranslationPrefs::default();
-        let trimmed_lang = roaming.profile.language.trim();
-        if !trimmed_lang.is_empty() {
-            translate_prefs.target_lang = trimmed_lang.to_ascii_lowercase();
-        }
-        let translate_engine = OfflineTranslationEngine::new(translate_prefs);
 
         let mut shell = Self {
             core,
@@ -713,17 +823,61 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_history_store(&self) -> Result<(), String> {
+        let path = self
+            .roaming
+            .root_dir()
+            .join(crate::history_store::HISTORY_STORE_FILENAME);
+        self.roaming.invalidate_atomic_file_write(&path);
         self.history_store
             .save_to_dir(self.roaming.root_dir())
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
+    /// Coalesced off-lock persistence for `history_store.json` + `.bak` (drained on shutdown
+    /// and cancelled automatically before synchronous deletes via `save_history_store()`).
+    pub fn schedule_save_history_store(&self) {
+        let path = self
+            .roaming
+            .root_dir()
+            .join(crate::history_store::HISTORY_STORE_FILENAME);
+        let snapshot = self.history_store.clone();
+        let path_for_save = path.clone();
+        self.roaming.schedule_file_save_fn(
+            path,
+            Box::new(move || {
+                let _ = snapshot.save_to_path(&path_for_save);
+            }),
+        );
+    }
+
     pub fn save_bookmarks_store(&self) -> Result<(), String> {
+        let path = self
+            .roaming
+            .root_dir()
+            .join(crate::bookmarks_store::BOOKMARKS_STORE_FILENAME);
+        self.roaming.invalidate_atomic_file_write(&path);
         self.bookmarks_store
             .save_to_dir(self.roaming.root_dir())
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// Coalesced off-lock persistence for `bookmarks_store.json` + `.bak` (drained on shutdown
+    /// and cancelled automatically before synchronous writes via `save_bookmarks_store()`).
+    pub fn schedule_save_bookmarks_store(&self) {
+        let path = self
+            .roaming
+            .root_dir()
+            .join(crate::bookmarks_store::BOOKMARKS_STORE_FILENAME);
+        let snapshot = self.bookmarks_store.clone();
+        let path_for_save = path.clone();
+        self.roaming.schedule_file_save_fn(
+            path,
+            Box::new(move || {
+                let _ = snapshot.save_to_path(&path_for_save);
+            }),
+        );
     }
 
     pub fn save_collections(&self) -> Result<(), String> {
@@ -781,9 +935,19 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_customization(&self) -> Result<(), String> {
+        let path = self.roaming.root_dir().join("customization.json");
+        self.roaming.invalidate_atomic_file_write(&path);
         self.customization
-            .save_to_path(&self.roaming.root_dir().join("customization.json"))
+            .save_to_path(&path)
             .map_err(|e| e.to_string())
+    }
+
+    /// Coalesced off-lock persistence for `customization.json` (drained on shutdown).
+    pub fn schedule_save_customization(&self) {
+        if let Ok(bytes) = serde_json::to_vec(&self.customization) {
+            let path = self.roaming.root_dir().join("customization.json");
+            self.roaming.schedule_atomic_file_write(path, bytes, false);
+        }
     }
 
     pub fn verified_vault_master_bytes(&self) -> Option<&[u8]> {
