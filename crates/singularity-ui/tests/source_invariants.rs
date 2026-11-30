@@ -2123,3 +2123,176 @@ fn test_two_bar_classic_layout_and_visual_bug_fixes() {
     assert!(!SINGULARITY_UI_HTML.contains("max-width: 82px;"));
     assert!(!SINGULARITY_UI_HTML.contains("max-width: 132px;"));
 }
+
+#[test]
+fn test_linux_shell_updater_posix_awk_and_crlf_compatibility() {
+    let sh = sh_updater_src();
+
+    // 1. GNU-only awk IGNORECASE extension breaks mawk (default /usr/bin/awk on Debian/Ubuntu/Mint)
+    assert!(
+        !sh.contains("IGNORECASE=1") && !sh.contains("BEGIN{IGNORECASE"),
+        "dist/update-singularity.sh must not use GNU-only awk IGNORECASE extension"
+    );
+
+    let loc_awk_scripts: Vec<&str> = sh
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split_once("raw_loc=\"$(awk '")?.1;
+            let (script, _) = rest.split_once("' \"${hdr_file}\")\"")?;
+            Some(script)
+        })
+        .collect();
+    assert_eq!(
+        loc_awk_scripts.len(),
+        2,
+        "expected 2 raw_loc awk extractors (download_allowed_https and api_fetch) in dist/update-singularity.sh"
+    );
+    for script in &loc_awk_scripts {
+        assert!(
+            script.contains("tolower($0) ~ /^location:[[:space:]]*/"),
+            "Location awk script must use POSIX tolower($0) matching, got: {}",
+            script
+        );
+        assert!(
+            !script.contains("IGNORECASE"),
+            "Location awk script must not contain IGNORECASE, got: {}",
+            script
+        );
+    }
+
+    let sums_awk_scripts: Vec<&str> = sh
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split_once("EXPECTED=\"$(awk '")?.1;
+            let (script, _) = rest.split_once("' \"$SUMS_FILE\")\"")?;
+            Some(script)
+        })
+        .collect();
+    assert_eq!(
+        sums_awk_scripts.len(),
+        1,
+        "expected 1 SHA256SUMS.txt awk extractor in dist/update-singularity.sh"
+    );
+    assert!(
+        sums_awk_scripts[0].contains("sub(/\\r$/, \"\")"),
+        "SHA256SUMS.txt awk extractor must strip trailing CR before matching filename"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let sh_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/update-singularity.sh");
+        let syntax_status = Command::new("bash")
+            .arg("-n")
+            .arg(&sh_path)
+            .status()
+            .expect("failed to invoke bash -n on dist/update-singularity.sh");
+        assert!(
+            syntax_status.success(),
+            "bash -n failed on dist/update-singularity.sh"
+        );
+
+        let run_awk = |bin: &str, program: &str, input: &[u8]| -> Option<String> {
+            let mut child = match Command::new(bin)
+                .arg(program)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("failed to spawn {}: {}", bin, e),
+            };
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin pipe")
+                .write_all(input)
+                .expect("write stdin");
+            let out = child.wait_with_output().expect("wait awk");
+            assert!(
+                out.status.success(),
+                "{} exited with {:?}, stderr: {}",
+                bin,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Some(
+                String::from_utf8(out.stdout)
+                    .expect("utf8 stdout")
+                    .trim_end_matches('\n')
+                    .to_string(),
+            )
+        };
+
+        let loc_cases: &[(&[u8], &str)] = &[
+            (
+                b"HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/test\r\n\r\n",
+                "https://objects.githubusercontent.com/test",
+            ),
+            (
+                b"HTTP/2 302\r\nlocation: https://github.com/MyMasha/Singularity/releases\r\n\r\n",
+                "https://github.com/MyMasha/Singularity/releases",
+            ),
+            (
+                b"HTTP/1.1 302 Found\r\nLOCATION:   https://objects.githubusercontent.com/caps\r\n\r\n",
+                "https://objects.githubusercontent.com/caps",
+            ),
+            (
+                b"HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/CasePath?Sig=AbCdEf123\r\n\r\n",
+                "https://objects.githubusercontent.com/CasePath?Sig=AbCdEf123",
+            ),
+            (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", ""),
+        ];
+
+        let sums_cases: &[(&[u8], &str)] = &[
+            (
+                b"# Singularity-Release: 3.0.8\r\nABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  singularity-linux-x86_64\r\n",
+                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            ),
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *singularity-linux-x86_64\r\n",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            (
+                b"# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  singularity-linux-x86_64\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  singularity-linux-x86_64\n",
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            ),
+        ];
+
+        let mut tested_bins = 0usize;
+        for bin in ["awk", "mawk", "gawk", "nawk"] {
+            let Some(_) = run_awk(bin, "BEGIN{exit 0}", b"") else {
+                continue;
+            };
+            tested_bins += 1;
+            for script in &loc_awk_scripts {
+                for (input, expected) in loc_cases {
+                    let got = run_awk(bin, script, input).unwrap();
+                    assert_eq!(
+                        got, *expected,
+                        "{} failed Location extraction for {:?}",
+                        bin,
+                        String::from_utf8_lossy(input)
+                    );
+                }
+            }
+            for (input, expected) in sums_cases {
+                let got = run_awk(bin, sums_awk_scripts[0], input).unwrap();
+                assert_eq!(
+                    got, *expected,
+                    "{} failed SHA256SUMS.txt extraction for {:?}",
+                    bin,
+                    String::from_utf8_lossy(input)
+                );
+            }
+        }
+        assert!(
+            tested_bins >= 1,
+            "expected at least one POSIX awk binary on Unix PATH"
+        );
+    }
+}
