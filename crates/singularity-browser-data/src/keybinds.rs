@@ -713,7 +713,10 @@ fn canonicalize_key_name(raw: &str) -> Result<String, KeybindError> {
         "comma" => ",".into(),
         "period" => ".".into(),
         "slash" => "/".into(),
-        _ if lower.starts_with('f') && lower.len() <= 3 && lower[1..].chars().all(|c| c.is_ascii_digit()) => {
+        _ if lower.starts_with('f')
+            && (2..=3).contains(&lower.len())
+            && lower[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
             let num: u8 = lower[1..]
                 .parse()
                 .map_err(|_| KeybindError::InvalidChord(raw.into()))?;
@@ -1173,7 +1176,8 @@ impl CommandChainStore {
     pub fn expand_chain(&self, chain_id: &str) -> Result<Vec<ChainStep>, KeybindError> {
         let mut out = Vec::new();
         let mut visiting = HashSet::new();
-        self.expand_recursive(chain_id, 0, &mut visiting, &mut out)?;
+        let mut expanded_ops = 0usize;
+        self.expand_recursive(chain_id, 0, &mut visiting, &mut out, &mut expanded_ops)?;
         Ok(out)
     }
 
@@ -1183,7 +1187,9 @@ impl CommandChainStore {
         depth: usize,
         visiting: &mut HashSet<String>,
         out: &mut Vec<ChainStep>,
+        expanded_ops: &mut usize,
     ) -> Result<(), KeybindError> {
+        const MAX_EXPANDED_OPS: usize = MAX_CHAIN_STEPS * 4;
         if depth >= MAX_CHAIN_RECURSION_DEPTH {
             return Err(KeybindError::RecursionDepthExceeded(
                 MAX_CHAIN_RECURSION_DEPTH,
@@ -1193,18 +1199,43 @@ impl CommandChainStore {
             return Err(KeybindError::CyclicChain(chain_id.to_string()));
         }
 
-        let chain = self
-            .chains
-            .get(chain_id)
-            .ok_or_else(|| KeybindError::ChainNotFound(chain_id.to_string()))?;
+        *expanded_ops += 1;
+        if *expanded_ops > MAX_EXPANDED_OPS {
+            visiting.remove(chain_id);
+            return Err(KeybindError::TooManySteps(
+                chain_id.to_string(),
+                MAX_EXPANDED_OPS,
+            ));
+        }
+
+        let chain = match self.chains.get(chain_id) {
+            Some(chain) => chain,
+            None => {
+                visiting.remove(chain_id);
+                return Err(KeybindError::ChainNotFound(chain_id.to_string()));
+            }
+        };
 
         for step in &chain.steps {
+            *expanded_ops += 1;
+            if *expanded_ops > MAX_EXPANDED_OPS {
+                visiting.remove(chain_id);
+                return Err(KeybindError::TooManySteps(
+                    chain_id.to_string(),
+                    MAX_EXPANDED_OPS,
+                ));
+            }
             match step {
                 ChainStep::ExecuteCommand { command_id, .. }
                     if command_id.starts_with("chain:") =>
                 {
                     let nested_id = &command_id["chain:".len()..];
-                    self.expand_recursive(nested_id, depth + 1, visiting, out)?;
+                    if let Err(err) =
+                        self.expand_recursive(nested_id, depth + 1, visiting, out, expanded_ops)
+                    {
+                        visiting.remove(chain_id);
+                        return Err(err);
+                    }
                 }
                 other => {
                     if out.len() >= MAX_CHAIN_STEPS {
@@ -1884,5 +1915,88 @@ mod tests {
         let committed = rec.on_mouse_up(MouseButton::Right);
         assert_eq!(committed.as_deref(), Some("tab-a"));
         assert_eq!(rec.mru_cycler.mru_order(), &["tab-a", "tab-c", "tab-b"]);
+    }
+
+    #[test]
+    fn test_f_key_and_ctrl_f_preset_parsing() {
+        assert_eq!(
+            KeyChord::parse("Ctrl+F").expect("Ctrl+F").to_canonical_string(),
+            "Ctrl+F"
+        );
+        assert_eq!(
+            KeyChord::parse("f").expect("f").to_canonical_string(),
+            "F"
+        );
+        assert_eq!(
+            KeyChord::parse("F").expect("F").to_canonical_string(),
+            "F"
+        );
+        assert_eq!(
+            KeyChord::parse("F12").expect("F12").to_canonical_string(),
+            "F12"
+        );
+        assert_eq!(
+            KeyChord::parse("f1").expect("f1").to_canonical_string(),
+            "F1"
+        );
+        assert!(KeyChord::parse("F0").is_err());
+        assert!(KeyChord::parse("F25").is_err());
+
+        for preset in [
+            KeymapPreset::ChromeEdge,
+            KeymapPreset::Vivaldi,
+            KeymapPreset::Arc,
+            KeymapPreset::VimModal,
+        ] {
+            let table = KeymapTable::from_preset(preset);
+            assert_eq!(
+                table
+                    .binding_for("page.find_in_page")
+                    .expect("page.find_in_page must be bound")
+                    .to_canonical_string(),
+                "Ctrl+F",
+                "Preset {:?} must bind page.find_in_page to Ctrl+F",
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn test_command_chain_empty_dag_exponential_expansion_rejected() {
+        let mut chains = BTreeMap::new();
+        chains.insert(
+            "c0".to_string(),
+            CommandChain {
+                id: "c0".into(),
+                name: "c0".into(),
+                icon: "dot".into(),
+                steps: vec![],
+            },
+        );
+        for k in 1..16 {
+            let steps = (0..4)
+                .map(|_| ChainStep::ExecuteCommand {
+                    command_id: format!("chain:c{}", k - 1),
+                    arg: None,
+                })
+                .collect();
+            chains.insert(
+                format!("c{}", k),
+                CommandChain {
+                    id: format!("c{}", k),
+                    name: format!("c{}", k),
+                    icon: "dot".into(),
+                    steps,
+                },
+            );
+        }
+        let store = CommandChainStore { chains };
+        let json = store.to_json().expect("serialize malicious DAG");
+        let err = CommandChainStore::from_json(&json);
+        assert!(
+            matches!(err, Err(KeybindError::TooManySteps(_, _))),
+            "expected TooManySteps for exponential empty-chain DAG, got: {:?}",
+            err
+        );
     }
 }

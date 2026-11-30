@@ -234,13 +234,34 @@ impl ParsedOriginUrl {
             let end = authority
                 .find(']')
                 .ok_or_else(|| PwaError::InvalidUrl(raw.into(), "unclosed IPv6 literal".into()))?;
+            let inner = &authority[1..end];
+            if inner.is_empty()
+                || !inner.contains(':')
+                || !inner
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                return Err(PwaError::InvalidUrl(
+                    raw.into(),
+                    "invalid IPv6 literal".into(),
+                ));
+            }
             let h = authority[..=end].to_ascii_lowercase();
-            let p = if let Some(port_s) = authority[end + 1..].strip_prefix(':') {
+            let after = &authority[end + 1..];
+            let p = if after.is_empty() {
+                default_port
+            } else if let Some(port_s) = after.strip_prefix(':') {
+                if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
+                }
                 port_s
                     .parse::<u16>()
                     .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid port".into()))?
             } else {
-                default_port
+                return Err(PwaError::InvalidUrl(
+                    raw.into(),
+                    "unexpected suffix after IPv6 literal".into(),
+                ));
             };
             (h, p)
         } else if let Some((h, p_s)) = authority.rsplit_once(':') {
@@ -648,10 +669,24 @@ pub fn validate_file_handler(
 
     for (mime, exts) in &handler.accept {
         let mime_low = mime.trim().to_ascii_lowercase();
-        if !mime_low.contains('/')
-            || mime_low.contains('*')
-            || mime_low.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        let is_valid_mime_token = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'+' | b'-')
+                })
+        };
+        let valid_mime = match mime_low.split_once('/') {
+            Some((media_type, subtype)) => {
+                !subtype.contains('/')
+                    && media_type != "x-scheme-handler"
+                    && is_valid_mime_token(media_type)
+                    && is_valid_mime_token(subtype)
+            }
+            None => false,
+        };
+        if !valid_mime {
             return Err(PwaError::InvalidFileHandler(format!(
                 "invalid or wildcard MIME type '{}'",
                 mime
@@ -1578,5 +1613,64 @@ mod tests {
             &resolved_backslash_proto,
             "https://notes.example.com/app/"
         ));
+    }
+
+    #[test]
+    fn test_file_handler_mime_injection_and_ipv6_suffix_rejected() {
+        let origin = "https://safe.example.org/app";
+        for bad_mime in [
+            "text/plain;x-scheme-handler/https;application/x-executable",
+            "text/plain;charset=utf-8",
+            "text/a/b",
+            "text/",
+            "/plain",
+            "x-scheme-handler/https",
+            "text/plain=bad",
+            "text/\"plain\"",
+        ] {
+            let fh = ManifestFileHandler {
+                action: "https://safe.example.org/open".into(),
+                name: None,
+                accept: BTreeMap::from([(bad_mime.into(), vec![".txt".into()])]),
+                icons: vec![],
+            };
+            assert!(
+                validate_file_handler(&fh, origin).is_err(),
+                "malformed or injected MIME '{}' must be rejected",
+                bad_mime
+            );
+        }
+
+        // Valid structured MIME types continue to pass
+        let ok_fh = ManifestFileHandler {
+            action: "https://safe.example.org/open".into(),
+            name: None,
+            accept: BTreeMap::from([("application/vnd.singularity+json".into(), vec![".sng".into()])]),
+            icons: vec![],
+        };
+        assert!(validate_file_handler(&ok_fh, origin).is_ok());
+
+        // IPv6 trailing suffix and malformed brackets must be rejected
+        assert!(!is_url_within_scope(
+            "http://[::1]evil.example/app",
+            "http://[::1]/"
+        ));
+        assert!(resolve_manifest_url(
+            "https://example.com/",
+            "https://[::1]evil.example/x"
+        )
+        .is_err());
+        assert!(resolve_manifest_url("https://example.com/", "https://[not-ipv6]/x").is_err());
+        assert!(resolve_manifest_url("https://example.com/", "https://[]/x").is_err());
+
+        // Valid IPv6 URLs with or without port still work
+        assert!(is_url_within_scope(
+            "http://[::1]:8080/app/page",
+            "http://[::1]:8080/app/"
+        ));
+        assert_eq!(
+            resolve_manifest_url("https://example.com/", "http://[::1]/app").unwrap(),
+            "http://[::1]/app"
+        );
     }
 }
