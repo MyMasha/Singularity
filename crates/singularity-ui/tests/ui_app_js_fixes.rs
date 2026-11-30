@@ -12,6 +12,7 @@ fn read_ui_asset(rel: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     std::fs::read_to_string(&full)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", full.display(), e))
+        .replace("\r\n", "\n")
 }
 
 fn app_js() -> String {
