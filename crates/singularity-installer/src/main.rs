@@ -1178,10 +1178,54 @@ fn open_self_sfx_zip(
     open_verified_sfx_zip(buffered, embedded_release_pubkey_hex())
 }
 
+/// Fast O(1) metadata peek reading only the trailing 116-byte `SGX1` SFX trailer
+/// to obtain the ZIP payload byte length for UI display and `--version`, without
+/// reading, hashing, or parsing the full ~100-150 MiB SFX archive.
+///
+/// Full SHA-256 + Ed25519 verification remains unconditionally enforced by
+/// `open_verified_sfx_zip()` for `--verify-only` and `perform_installation()`.
+fn peek_sfx_payload_size_from_reader<R: Read + Seek>(mut reader: R) -> Option<u64> {
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    if file_len < SFX_TRAILER_LEN as u64 {
+        return None;
+    }
+    reader
+        .seek(SeekFrom::End(-(SFX_TRAILER_LEN as i64)))
+        .ok()?;
+    let mut trailer = [0u8; SFX_TRAILER_LEN];
+    reader.read_exact(&mut trailer).ok()?;
+
+    if &trailer[0..4] != SFX_TRAILER_MAGIC
+        || &trailer[SFX_TRAILER_LEN - 4..SFX_TRAILER_LEN] != SFX_TRAILER_MAGIC
+    {
+        return None;
+    }
+
+    let zip_len = u64::from_le_bytes(trailer[4..12].try_into().ok()?);
+    let flags = trailer[44];
+    let reserved = &trailer[45..48];
+    if (flags & !SFX_FLAG_ED25519_SIGNED) != 0 || reserved != [0u8; 3] {
+        return None;
+    }
+
+    let trailer_offset = file_len - SFX_TRAILER_LEN as u64;
+    if zip_len < 22 || zip_len >= trailer_offset {
+        return None;
+    }
+
+    Some(zip_len)
+}
+
+fn peek_self_sfx_payload_size_bytes() -> Option<u64> {
+    let exe_path = std::env::current_exe().ok()?;
+    let file = std::fs::File::open(exe_path).ok()?;
+    peek_sfx_payload_size_from_reader(file)
+}
+
 fn detect_payload_size_bytes() -> u64 {
     static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        if let Ok(Some((_, sz))) = open_self_sfx_zip() {
+        if let Some(sz) = peek_self_sfx_payload_size_bytes() {
             return sz;
         }
         EMBEDDED_SINGULARITY_EXE.len() as u64
@@ -5125,5 +5169,219 @@ mod tests {
             dir_prefix,
             expected_exe
         ));
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn test_peek_sfx_payload_size_reads_only_trailer_without_scanning_zip_body() {
+        let stub_prefix = vec![0x4Du8; 65_536];
+        let zip_bytes = make_synthetic_zip();
+
+        for flags in [0x00u8, SFX_FLAG_ED25519_SIGNED] {
+            let trailer = build_sgx1_trailer(&zip_bytes, flags, [0x22u8; 64]);
+            let mut sfx_bytes = stub_prefix.clone();
+            sfx_bytes.extend_from_slice(&zip_bytes);
+            sfx_bytes.extend_from_slice(&trailer);
+
+            let mut reader = CountingReader {
+                inner: std::io::Cursor::new(&sfx_bytes),
+                bytes_read: 0,
+            };
+            let peeked = peek_sfx_payload_size_from_reader(&mut reader);
+            assert_eq!(peeked, Some(zip_bytes.len() as u64));
+            assert_eq!(
+                reader.bytes_read, SFX_TRAILER_LEN,
+                "peek must read only the 116-byte SGX1 trailer and never scan the stub or ZIP body"
+            );
+        }
+
+        // Minimum valid boundary: 1-byte stub + 22-byte ZIP + 116-byte trailer
+        let min_zip = vec![0u8; 22];
+        let min_trailer = build_sgx1_trailer(&min_zip, 0x00, [0u8; 64]);
+        let mut min_sfx = vec![0x4Du8; 1];
+        min_sfx.extend_from_slice(&min_zip);
+        min_sfx.extend_from_slice(&min_trailer);
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&min_sfx)),
+            Some(22)
+        );
+    }
+
+    #[test]
+    fn test_peek_sfx_payload_size_returns_none_without_sgx1_trailer() {
+        // Empty input
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&[][..])),
+            None
+        );
+
+        // Input shorter than SFX_TRAILER_LEN
+        let short = vec![0x4Du8; SFX_TRAILER_LEN - 1];
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&short)),
+            None
+        );
+
+        // Plain binary without trailer
+        let plain = vec![0x4Du8; 8192];
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&plain)),
+            None
+        );
+
+        // Stub + unsealed raw ZIP without SGX1 trailer
+        let mut unsealed = vec![0x4Du8; 4096];
+        unsealed.extend_from_slice(&make_synthetic_zip());
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&unsealed)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_peek_sfx_payload_size_rejects_corrupted_trailer_fields_and_bounds() {
+        let stub_prefix = vec![0x4Du8; 4096];
+        let zip_bytes = make_synthetic_zip();
+        let valid_trailer = build_sgx1_trailer(&zip_bytes, 0x00, [0u8; 64]);
+
+        let build_with_trailer = |trailer: [u8; SFX_TRAILER_LEN]| {
+            let mut buf = stub_prefix.clone();
+            buf.extend_from_slice(&zip_bytes);
+            buf.extend_from_slice(&trailer);
+            buf
+        };
+
+        // 1. Corrupted start magic
+        let mut bad_start_magic = valid_trailer;
+        bad_start_magic[0] = b'X';
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(build_with_trailer(
+                bad_start_magic
+            ))),
+            None
+        );
+
+        // 2. Corrupted end magic
+        let mut bad_end_magic = valid_trailer;
+        bad_end_magic[SFX_TRAILER_LEN - 1] = b'X';
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(build_with_trailer(
+                bad_end_magic
+            ))),
+            None
+        );
+
+        // 3. Invalid flags bits
+        for bad_flags in [0x02u8, 0x03u8, 0x80u8, 0xFFu8] {
+            let mut t = valid_trailer;
+            t[44] = bad_flags;
+            assert_eq!(
+                peek_sfx_payload_size_from_reader(std::io::Cursor::new(build_with_trailer(t))),
+                None
+            );
+        }
+
+        // 4. Non-zero reserved bytes
+        for idx in 45..48 {
+            let mut t = valid_trailer;
+            t[idx] = 0x01;
+            assert_eq!(
+                peek_sfx_payload_size_from_reader(std::io::Cursor::new(build_with_trailer(t))),
+                None
+            );
+        }
+
+        // 5. Out-of-bounds zip_len (< 22, == trailer_offset, > trailer_offset, u64::MAX)
+        let trailer_offset = (stub_prefix.len() + zip_bytes.len()) as u64;
+        for bad_len in [0u64, 1, 21, trailer_offset, trailer_offset + 1, u64::MAX] {
+            let mut t = valid_trailer;
+            t[4..12].copy_from_slice(&bad_len.to_le_bytes());
+            assert_eq!(
+                peek_sfx_payload_size_from_reader(std::io::Cursor::new(build_with_trailer(t))),
+                None,
+                "zip_len={bad_len} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_peek_fast_path_preserves_full_sha256_and_ed25519_verification_in_open_verified_sfx_zip() {
+        let stub_prefix = vec![0x4Du8; 16_384];
+        let pubkey_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+        // 1. Valid Ed25519-signed SGX1 SFX: peek and open_verified_sfx_zip agree on exact size
+        let signed_zip = hex_to_bytes(
+            "504b0304140000000000000021002b5463af0e0000000e0000000f00000073696e67756c61726974792e6578654d5a2d7369676e65642d74657374504b01021403140000000000000021002b5463af0e0000000e0000000f000000000000000000000080010000000073696e67756c61726974792e657865504b050600000000010001003d0000003b0000000000",
+        );
+        let valid_sig: [u8; 64] = hex_to_bytes(
+            "393f885c9414b25ccb7acc3596eb6a50ae76eb2104215a8f43be678f948fc1f9\
+             ef8da186a56b6449dd3c3d9a4b9b3429e9e727bd7ab964db29579a8623e7390f",
+        )
+        .try_into()
+        .unwrap();
+        let signed_trailer = build_sgx1_trailer(&signed_zip, SFX_FLAG_ED25519_SIGNED, valid_sig);
+        let mut valid_sfx = stub_prefix.clone();
+        valid_sfx.extend_from_slice(&signed_zip);
+        valid_sfx.extend_from_slice(&signed_trailer);
+
+        let mut counting = CountingReader {
+            inner: std::io::Cursor::new(&valid_sfx),
+            bytes_read: 0,
+        };
+        let peeked_len = peek_sfx_payload_size_from_reader(&mut counting)
+            .expect("peek must return size for valid signed SGX1 SFX");
+        assert_eq!(counting.bytes_read, SFX_TRAILER_LEN);
+
+        let (_, verified_len) =
+            open_verified_sfx_zip(std::io::Cursor::new(&valid_sfx), Some(pubkey_hex))
+                .expect("valid signed SGX1 SFX must verify")
+                .expect("SFX archive present");
+        assert_eq!(peeked_len, verified_len);
+
+        // 2. Tampered ZIP body: peek still only inspects trailer, while open_verified_sfx_zip rejects SHA-256
+        let mut tampered_body = valid_sfx.clone();
+        tampered_body[stub_prefix.len() + 4] ^= 0xFF;
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&tampered_body)),
+            Some(signed_zip.len() as u64)
+        );
+        let err = open_verified_sfx_zip(std::io::Cursor::new(&tampered_body), Some(pubkey_hex))
+            .err()
+            .expect("open_verified_sfx_zip must reject tampered ZIP body via SHA-256");
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+
+        // 3. Forged Ed25519 signature: open_verified_sfx_zip still strictly rejects signature
+        let mut bad_sig = valid_sig;
+        bad_sig[0] ^= 0x01;
+        let forged_trailer = build_sgx1_trailer(&signed_zip, SFX_FLAG_ED25519_SIGNED, bad_sig);
+        let mut forged_sfx = stub_prefix;
+        forged_sfx.extend_from_slice(&signed_zip);
+        forged_sfx.extend_from_slice(&forged_trailer);
+        assert_eq!(
+            peek_sfx_payload_size_from_reader(std::io::Cursor::new(&forged_sfx)),
+            Some(signed_zip.len() as u64)
+        );
+        let err = open_verified_sfx_zip(std::io::Cursor::new(&forged_sfx), Some(pubkey_hex))
+            .err()
+            .expect("open_verified_sfx_zip must reject forged Ed25519 signature");
+        assert!(err.contains("Ed25519"), "unexpected error: {err}");
     }
 }
