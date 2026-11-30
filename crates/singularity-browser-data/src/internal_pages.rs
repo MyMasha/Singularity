@@ -3026,8 +3026,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   async function purgeLastMinutes(minutes) {
     const nowUnix = Math.floor(Date.now() / 1000);
     const cutoffUnix = Math.max(0, nowUnix - minutes * 60);
-    let res = await sgInternalApi("POST", "/api/history/delete_batch", {
-      since_unix: cutoffUnix,
+    let res = await sgInternalApi("POST", "/api/history/delete_range", {
       minutes,
     });
     if (res && !res.ok && res.status === 404) {
@@ -3984,7 +3983,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
           actions.appendChild(
             makeActionBtn(
               autoOpenOn ? T.autoOpenOn : T.autoOpen,
-              "auto_open",
+              "toggle_auto_open",
               rec.id,
               autoOpenOn ? "is-active" : ""
             )
@@ -4077,12 +4076,15 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       return;
     }}
     const payload = {{ id, action }};
-    if (action === "auto_open") {{
+    if (action === "toggle_auto_open") {{
       const nextVal = !(rec && Boolean(rec.auto_open));
       payload.auto_open = nextVal;
       payload.enabled = nextVal;
     }}
-    await sgInternalApi("POST", "/api/downloads/action", payload);
+    const res = await sgInternalApi("POST", "/api/downloads/action", payload);
+    if (res && res.ok && res.data && res.data.ok === false) {{
+      showToast(String(res.data.error || (IS_FR ? "Action impossible" : "Action failed")));
+    }}
     await loadDownloads(true);
   }});
 
@@ -4540,5 +4542,46 @@ mod tests {
         assert!(en_html.contains("Search by keyword or site..."));
         assert!(en_html.contains("Delete filtered results"));
         assert!(en_html.contains("Delete selected"));
+    }
+
+    #[test]
+    fn test_fix18_history_purge_uses_delete_range_and_downloads_uses_toggle_auto_open() {
+        let mut ctx = InternalPageContext::default();
+        ctx.language = "en".into();
+        ctx.api_token = "tok_fix18".into();
+
+        let hist_html = render_internal_page_html("browser://history", &ctx)
+            .expect("browser://history must render");
+        let purge_start = hist_html
+            .find("async function purgeLastMinutes(minutes)")
+            .expect("purgeLastMinutes function must exist");
+        let purge_body = &hist_html[purge_start..purge_start + 500];
+        assert!(
+            purge_body.contains("sgInternalApi(\"POST\", \"/api/history/delete_range\""),
+            "purgeLastMinutes must call /api/history/delete_range"
+        );
+        assert!(
+            !purge_body.contains("/api/history/delete_batch"),
+            "purgeLastMinutes must not call /api/history/delete_batch"
+        );
+        assert!(
+            purge_body.contains("sgInternalApi(\"POST\", \"/api/history/delete\""),
+            "purgeLastMinutes must keep 404 fallback to /api/history/delete"
+        );
+
+        let dl_html = render_internal_page_html("browser://downloads", &ctx)
+            .expect("browser://downloads must render");
+        assert!(
+            dl_html.contains("\"toggle_auto_open\""),
+            "browser://downloads must use toggle_auto_open action"
+        );
+        assert!(
+            !dl_html.contains("action === \"auto_open\""),
+            "browser://downloads must not check legacy action === \"auto_open\""
+        );
+        assert!(
+            dl_html.contains("res.data.ok === false"),
+            "browser://downloads must handle ok === false responses"
+        );
     }
 }
