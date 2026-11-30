@@ -399,17 +399,19 @@ impl BTreeRamAssetCache {
         let digest = Sha256::digest(&payload);
         let sha256_hex = format!("{:x}", digest);
 
-        let (stored_bytes, compressed) =
-            if is_compressible_mime(mime_type) && payload.len() >= MIN_COMPRESS_PAYLOAD_BYTES {
-                let candidate = compress_lossless(&payload);
-                if candidate.len() < payload.len() {
-                    (candidate, true)
-                } else {
-                    (payload, false)
-                }
+        let (stored_bytes, compressed) = if is_compressible_mime(mime_type)
+            && payload.len() >= MIN_COMPRESS_PAYLOAD_BYTES
+            && payload.len() <= MAX_DECOMPRESSED_BYTES
+        {
+            let candidate = compress_lossless(&payload);
+            if candidate.len() < payload.len() {
+                (candidate, true)
             } else {
                 (payload, false)
-            };
+            }
+        } else {
+            (payload, false)
+        };
 
         let entry_size = accounted_entry_bytes(first_party_etld, url, stored_bytes.len());
         if entry_size > self.max_capacity_bytes {
@@ -488,13 +490,28 @@ impl BTreeRamAssetCache {
             self.misses += 1;
             return None;
         }
-        if let Some(entry) = self.index.get_mut(&key) {
-            self.access_seq = self.access_seq.wrapping_add(1);
-            entry.access_seq = self.access_seq;
-            if let Some(materialized) = entry.materialize() {
-                self.hits += 1;
-                return Some(materialized);
+        let materialized = if let Some(entry) = self.index.get_mut(&key) {
+            if let Some(asset) = entry.materialize() {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                entry.access_seq = self.access_seq;
+                Some(asset)
+            } else {
+                None
             }
+        } else {
+            self.misses += 1;
+            return None;
+        };
+
+        if let Some(asset) = materialized {
+            self.hits += 1;
+            return Some(asset);
+        }
+
+        if let Some(removed) = self.index.remove(&key) {
+            self.current_size_bytes = self
+                .current_size_bytes
+                .saturating_sub(removed.accounted_bytes());
         }
         self.misses += 1;
         None
@@ -676,5 +693,72 @@ mod tests {
         lit_overflow.extend_from_slice(b"abcde");
         let err = decompress_lossless(&lit_overflow).unwrap_err();
         assert!(err.contains("exceeds declared output size"));
+    }
+
+    #[test]
+    fn test_compressible_payload_above_max_decompressed_bytes_is_stored_uncompressed_and_retrievable()
+    {
+        let mut cache = BTreeRamAssetCache::new(300 * 1024 * 1024);
+        let payload_len = MAX_DECOMPRESSED_BYTES + 1;
+        let payload = vec![b'a'; payload_len];
+
+        assert!(cache.put(
+            "example.com",
+            "https://example.com/huge.txt",
+            "text/plain",
+            payload,
+            9999,
+        ));
+        assert_eq!(cache.compression_stats(), (0, 0));
+
+        let asset = cache
+            .get("example.com", "https://example.com/huge.txt", 100)
+            .expect("payload > MAX_DECOMPRESSED_BYTES must be retrievable");
+        assert_eq!(asset.payload.len(), payload_len);
+        assert_eq!(asset.payload[0], b'a');
+        assert_eq!(asset.payload[payload_len - 1], b'a');
+        assert_eq!(cache.stats().0, 1);
+        assert_eq!(cache.len(), 1);
+
+        drop(asset);
+        drop(cache);
+    }
+
+    #[test]
+    fn test_corrupted_compressed_entry_is_evicted_on_get_without_mru_promotion() {
+        let mut cache = BTreeRamAssetCache::new(1024 * 1024);
+        let html = "<html><body>Singularity Cache Entry</body></html>"
+            .repeat(10)
+            .into_bytes();
+        assert!(cache.put(
+            "example.com",
+            "https://example.com/corrupt.html",
+            "text/html",
+            html,
+            9999,
+        ));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.stats().2 > 0);
+
+        // Corrupt the stored SLZ1 header in place (preserving payload byte length so accounting stays exact)
+        let key = (
+            "example.com".to_string(),
+            "https://example.com/corrupt.html".to_string(),
+        );
+        let entry = cache.index.get_mut(&key).expect("entry present");
+        assert!(entry.compressed);
+        let mut bad_bytes = (*entry.asset.payload).clone();
+        bad_bytes[0..4].copy_from_slice(b"XXXX");
+        entry.asset.payload = Arc::new(bad_bytes);
+
+        let seq_before = cache.access_seq;
+        assert!(cache
+            .get("example.com", "https://example.com/corrupt.html", 100)
+            .is_none());
+        assert_eq!(cache.stats().0, 0);
+        assert_eq!(cache.stats().1, 1);
+        assert_eq!(cache.stats().2, 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.access_seq, seq_before);
     }
 }

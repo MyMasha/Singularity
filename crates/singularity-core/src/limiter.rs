@@ -184,16 +184,24 @@ impl BandwidthTokenBucket {
             self.rate_bytes_per_sec.store(0, Ordering::Release);
             self.burst_capacity_scaled.store(0, Ordering::Release);
             self.tokens_scaled.store(0, Ordering::Release);
+            self.last_refill_ms.store(0, Ordering::Release);
             return;
         }
         let bytes_per_sec = ((u64::from(kbps)) * 1_000 / 8).max(1);
         let burst_bytes = ((bytes_per_sec.saturating_mul(burst_ms.max(100))) / 1_000).max(1024);
         let cap_scaled = burst_bytes.saturating_mul(TOKEN_SCALE);
-        self.rate_bytes_per_sec.store(bytes_per_sec, Ordering::Release);
-        self.burst_capacity_scaled.store(cap_scaled, Ordering::Release);
-        let _ = self
-            .tokens_scaled
-            .fetch_min(cap_scaled, Ordering::AcqRel);
+        self.burst_capacity_scaled
+            .store(cap_scaled, Ordering::Release);
+        let prev_rate = self
+            .rate_bytes_per_sec
+            .swap(bytes_per_sec, Ordering::AcqRel);
+        if prev_rate == 0 {
+            self.tokens_scaled.store(cap_scaled, Ordering::Release);
+        } else {
+            let _ = self
+                .tokens_scaled
+                .fetch_min(cap_scaled, Ordering::AcqRel);
+        }
     }
 
     fn refill(&self, now_ms: u64) {
@@ -328,14 +336,18 @@ impl Default for ResourceLimiterManager {
 
 impl ResourceLimiterManager {
     pub fn new(config: ResourceLimiterConfig) -> Self {
-        let dl = config
-            .net_download_kbps
-            .map(|k| BandwidthTokenBucket::new(k, 1_000, 0))
-            .unwrap_or_else(BandwidthTokenBucket::unlimited);
-        let ul = config
-            .net_upload_kbps
-            .map(|k| BandwidthTokenBucket::new(k, 1_000, 0))
-            .unwrap_or_else(BandwidthTokenBucket::unlimited);
+        let dl_kbps = if config.enabled {
+            config.net_download_kbps.unwrap_or(0)
+        } else {
+            0
+        };
+        let ul_kbps = if config.enabled {
+            config.net_upload_kbps.unwrap_or(0)
+        } else {
+            0
+        };
+        let dl = BandwidthTokenBucket::new(dl_kbps, 1_000, 0);
+        let ul = BandwidthTokenBucket::new(ul_kbps, 1_000, 0);
         Self {
             config,
             download_bucket: dl,
@@ -355,10 +367,18 @@ impl ResourceLimiterManager {
 
     pub fn set_config(&mut self, config: ResourceLimiterConfig) -> Result<(), String> {
         config.validate()?;
-        self.download_bucket
-            .set_rate_kbps(config.net_download_kbps.unwrap_or(0), 1_000);
-        self.upload_bucket
-            .set_rate_kbps(config.net_upload_kbps.unwrap_or(0), 1_000);
+        let dl_kbps = if config.enabled {
+            config.net_download_kbps.unwrap_or(0)
+        } else {
+            0
+        };
+        let ul_kbps = if config.enabled {
+            config.net_upload_kbps.unwrap_or(0)
+        } else {
+            0
+        };
+        self.download_bucket.set_rate_kbps(dl_kbps, 1_000);
+        self.upload_bucket.set_rate_kbps(ul_kbps, 1_000);
         self.config = config;
         Ok(())
     }
@@ -440,5 +460,62 @@ mod tests {
         let matched = mgr.policy_for_host("app.figma.com").expect("figma policy");
         assert!(matched.priority_boost);
         assert_eq!(matched.max_fps, Some(200));
+    }
+
+    #[test]
+    fn test_disabled_config_keeps_buckets_unlimited_and_toggle_updates_buckets() {
+        let disabled_cfg = ResourceLimiterConfig {
+            enabled: false,
+            net_download_kbps: Some(1_000),
+            net_upload_kbps: Some(500),
+            ..Default::default()
+        };
+        let mut mgr = ResourceLimiterManager::new(disabled_cfg.clone());
+        assert!(mgr.download_bucket().is_unlimited());
+        assert!(mgr.upload_bucket().is_unlimited());
+
+        // Toggle enabled: false -> true
+        let mut enabled_cfg = disabled_cfg.clone();
+        enabled_cfg.enabled = true;
+        mgr.set_config(enabled_cfg.clone()).expect("valid config");
+        assert!(!mgr.download_bucket().is_unlimited());
+        assert!(!mgr.upload_bucket().is_unlimited());
+        assert!(mgr.download_bucket().try_consume(1024, 0));
+        assert!(mgr.upload_bucket().try_consume(1024, 0));
+
+        // Toggle enabled: true -> false
+        mgr.set_config(disabled_cfg).expect("valid config");
+        assert!(mgr.download_bucket().is_unlimited());
+        assert!(mgr.upload_bucket().is_unlimited());
+
+        // Toggle enabled: false -> true again restores initial burst
+        mgr.set_config(enabled_cfg).expect("valid config");
+        assert!(!mgr.download_bucket().is_unlimited());
+        assert!(!mgr.upload_bucket().is_unlimited());
+        assert!(mgr.download_bucket().try_consume(1024, 0));
+        assert!(mgr.upload_bucket().try_consume(1024, 0));
+    }
+
+    #[test]
+    fn test_apply_preset_gaming_mode_initializes_burst_and_rate_change_clamps() {
+        let mut mgr = ResourceLimiterManager::default();
+        assert!(mgr.download_bucket().is_unlimited());
+        assert!(mgr.upload_bucket().is_unlimited());
+
+        mgr.apply_preset(PerformanceProfilePreset::GamingMode);
+        assert!(!mgr.download_bucket().is_unlimited());
+        assert!(!mgr.upload_bucket().is_unlimited());
+        assert!(mgr.download_bucket().try_consume(1024, 0));
+        assert!(mgr.upload_bucket().try_consume(1024, 0));
+
+        // Drain the download bucket completely, then change rate while still limited:
+        // must clamp existing tokens (stay 0), not grant a fresh unearned burst.
+        let remaining = mgr.download_bucket().available_bytes(0);
+        assert!(mgr.download_bucket().try_consume(remaining, 0));
+        assert_eq!(mgr.download_bucket().available_bytes(0), 0);
+
+        mgr.download_bucket().set_rate_kbps(2_000, 1_000);
+        assert_eq!(mgr.download_bucket().available_bytes(0), 0);
+        assert!(!mgr.download_bucket().try_consume(1024, 0));
     }
 }
