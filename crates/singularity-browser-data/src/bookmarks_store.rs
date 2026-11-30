@@ -1575,8 +1575,12 @@ impl BookmarksStore {
         now_unix: u64,
     ) -> Result<usize, BookmarkError> {
         let trees = parse_netscape_html_tree(html)?;
-        if !self.nodes.contains_key(target_parent_id) {
-            return Err(BookmarkError::NotFound(target_parent_id.to_string()));
+        let parent = self
+            .nodes
+            .get(target_parent_id)
+            .ok_or_else(|| BookmarkError::NotFound(target_parent_id.to_string()))?;
+        if parent.kind != BookmarkNodeKind::Folder {
+            return Err(BookmarkError::ParentNotFolder(target_parent_id.to_string()));
         }
         self.push_undo_snapshot();
         let mut count = 0usize;
@@ -3099,5 +3103,64 @@ mod tests {
         let safari = parse_safari_bookmarks_plist_xml(bad_safari).expect("parse safari");
         assert_eq!(safari.len(), 1);
         assert_eq!(safari[0].url.as_deref(), Some("https://valid.example/"));
+    }
+
+    #[test]
+    fn test_import_netscape_html_rejects_non_folder_parent() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000;
+        let url_id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Leaf Bookmark".into(),
+                    url: Some("https://example.com/".into()),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+        let sep_id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Separator,
+                    title: String::new(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<DL><p>
+    <DT><A HREF="https://imported.example/">Imported</A>
+</DL><p>"#;
+
+        let err_url = store.import_netscape_html(html, &url_id, false, now + 1);
+        assert!(
+            matches!(err_url, Err(BookmarkError::ParentNotFolder(ref id)) if id == &url_id),
+            "expected ParentNotFolder for Url parent, got: {:?}",
+            err_url
+        );
+
+        let err_sep = store.import_netscape_html(html, &sep_id, false, now + 2);
+        assert!(
+            matches!(err_sep, Err(BookmarkError::ParentNotFolder(ref id)) if id == &sep_id),
+            "expected ParentNotFolder for Separator parent, got: {:?}",
+            err_sep
+        );
     }
 }
