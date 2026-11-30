@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -426,16 +427,11 @@ fn host_matches_wildcard_base(u_host: &str, base: &str) -> bool {
         && u_host[dot_idx + 1..].eq_ignore_ascii_case(base)
 }
 
-/// Evaluates a Chromium match pattern such as `*://*.example.com/*`, `<all_urls>`,
-/// `https://example.com/docs/*`, or `file:///home/*`.
-pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
+fn match_chromium_pattern_parts(pattern: &str, u: &ParsedUrlParts<'_>) -> bool {
     let pat = pattern.trim();
     if pat.is_empty() {
         return false;
     }
-    let Some(u) = split_url_parts(url) else {
-        return false;
-    };
 
     if pat == "<all_urls>" {
         return u.scheme.eq_ignore_ascii_case("http")
@@ -492,6 +488,19 @@ pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
         .next()
         .unwrap_or(u.path_and_query.as_ref());
     glob_match(p_path, url_path_no_hash)
+}
+
+/// Evaluates a Chromium match pattern such as `*://*.example.com/*`, `<all_urls>`,
+/// `https://example.com/docs/*`, or `file:///home/*`.
+pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    let Some(u) = split_url_parts(url) else {
+        return false;
+    };
+    match_chromium_pattern_parts(pat, &u)
 }
 
 fn normalize_scheme_host_ascii_lowercase(input: &str) -> Cow<'_, str> {
@@ -570,6 +579,24 @@ fn normalize_url_for_glob(url: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn match_glob_normalized(pattern: &str, norm_url: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" || pat == "<all_urls>" {
+        return true;
+    }
+    let norm_pat = normalize_scheme_host_ascii_lowercase(pat);
+    // Support Greasemonkey `.tld/` magic TLD by expanding to `.*` without allocating if absent
+    if norm_pat.contains(".tld/") || norm_pat.contains(".tld:") {
+        let expanded = norm_pat.replace(".tld/", ".*/").replace(".tld:", ".*:");
+        glob_match(&expanded, norm_url)
+    } else {
+        glob_match(&norm_pat, norm_url)
+    }
+}
+
 /// Evaluates a `@include` / `@exclude` wildcard glob pattern (supports `*` and `.tld`).
 pub fn match_glob_url(pattern: &str, url: &str) -> bool {
     let pat = pattern.trim();
@@ -579,15 +606,8 @@ pub fn match_glob_url(pattern: &str, url: &str) -> bool {
     if pat == "*" || pat == "<all_urls>" {
         return true;
     }
-    let norm_pat = normalize_scheme_host_ascii_lowercase(pat);
     let norm_url = normalize_url_for_glob(url);
-    // Support Greasemonkey `.tld/` magic TLD by expanding to `.*` without allocating if absent
-    if norm_pat.contains(".tld/") || norm_pat.contains(".tld:") {
-        let expanded = norm_pat.replace(".tld/", ".*/").replace(".tld:", ".*:");
-        glob_match(&expanded, &norm_url)
-    } else {
-        glob_match(&norm_pat, &norm_url)
-    }
+    match_glob_normalized(pat, &norm_url)
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -648,24 +668,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn extract_url_host(url: &str) -> Option<&str> {
-    let sep = url.find("://")?;
-    let after_scheme = &url[sep + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#', '\\'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.starts_with('[') {
-        let host = host_port
-            .find(']')
-            .map(|end| &host_port[..=end])
-            .unwrap_or(host_port);
-        Some(host)
-    } else {
-        Some(host_port.split(':').next().unwrap_or(host_port))
-    }
-}
 
 fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     let mut vals = [0u32; 4];
@@ -743,44 +745,94 @@ fn is_loopback_or_local_host(raw_host: &str) -> bool {
     false
 }
 
+/// Pre-validated and pre-split public `http://` or `https://` URL so
+/// [`UserscriptManager::scripts_for_url`] parses, validates, and normalizes the URL once
+/// instead of repeating the work for every installed userscript and pattern.
+struct PreparedWebUrl<'a> {
+    trimmed: &'a str,
+    parts: ParsedUrlParts<'a>,
+    norm_glob: OnceCell<Cow<'a, str>>,
+}
+
+impl<'a> PreparedWebUrl<'a> {
+    fn parse(url: &'a str) -> Option<Self> {
+        // Strict allow-list: only public http:// and https:// URLs without control characters are eligible.
+        let trimmed = url.trim();
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || (!trimmed.is_ascii() && trimmed.chars().any(|c| c.is_control()))
+        {
+            return None;
+        }
+        if !(starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://"))
+        {
+            return None;
+        }
+        let parts = split_url_parts(trimmed)?;
+        if parts.host.is_empty() || is_loopback_or_local_host(parts.host) {
+            return None;
+        }
+        Some(Self {
+            trimmed,
+            parts,
+            norm_glob: OnceCell::new(),
+        })
+    }
+
+    #[inline]
+    fn glob_url(&self) -> &str {
+        self.norm_glob
+            .get_or_init(|| normalize_url_for_glob(self.trimmed))
+            .as_ref()
+    }
+
+    fn matches_meta(&self, meta: &UserScriptMeta, is_main_frame: bool) -> bool {
+        if meta.noframes && !is_main_frame {
+            return false;
+        }
+        // Exclusions take absolute precedence
+        for ex in &meta.exclude_matches {
+            if match_chromium_pattern_parts(ex, &self.parts) {
+                return false;
+            }
+        }
+        if !meta.excludes.is_empty() {
+            let norm_url = self.glob_url();
+            for ex in &meta.excludes {
+                if match_glob_normalized(ex, norm_url) {
+                    return false;
+                }
+            }
+        }
+
+        // Must satisfy at least one @match or @include rule
+        if meta
+            .matches
+            .iter()
+            .any(|m| match_chromium_pattern_parts(m, &self.parts))
+        {
+            return true;
+        }
+        if !meta.includes.is_empty() {
+            let norm_url = self.glob_url();
+            return meta
+                .includes
+                .iter()
+                .any(|inc| match_glob_normalized(inc, norm_url));
+        }
+        false
+    }
+}
+
 /// Determines whether a userscript should run on `url` (respecting `@noframes`,
 /// `@exclude`, `@exclude-match`, `@match`, and `@include`).
 pub fn matches_url(meta: &UserScriptMeta, url: &str, is_main_frame: bool) -> bool {
     if meta.noframes && !is_main_frame {
         return false;
     }
-    // Strict allow-list: only public http:// and https:// URLs without control characters are eligible.
-    let trimmed = url.trim();
-    if trimmed.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    if !(starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://")) {
-        return false;
-    }
-    let Some(host) = extract_url_host(trimmed) else {
+    let Some(prepared) = PreparedWebUrl::parse(url) else {
         return false;
     };
-    if host.is_empty() || is_loopback_or_local_host(host) {
-        return false;
-    }
-
-    // Exclusions take absolute precedence
-    for ex in &meta.exclude_matches {
-        if match_chromium_pattern(ex, trimmed) {
-            return false;
-        }
-    }
-    for ex in &meta.excludes {
-        if match_glob_url(ex, trimmed) {
-            return false;
-        }
-    }
-
-    // Must satisfy at least one @match or @include rule
-    if meta.matches.iter().any(|m| match_chromium_pattern(m, trimmed)) {
-        return true;
-    }
-    meta.includes.iter().any(|inc| match_glob_url(inc, trimmed))
+    prepared.matches_meta(meta, is_main_frame)
 }
 
 // ============================================================================
@@ -1030,59 +1082,87 @@ pub fn analyze_script_risks(meta: &UserScriptMeta, source: &str) -> Vec<ScriptRi
 // 5. Isolated-World JS Wrapper Generator (`GM_*` / `GM.*`)
 // ============================================================================
 
-fn escape_json_for_js_embed(json: &str) -> String {
-    json.replace('<', "\\u003C")
-        .replace('>', "\\u003E")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+fn escape_json_for_js_embed(json: &str) -> Cow<'_, str> {
+    let bytes = json.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let replacement: Option<(&str, usize)> = match bytes[i] {
+            b'<' => Some(("\\u003C", 1)),
+            b'>' => Some(("\\u003E", 1)),
+            b'&' => Some(("\\u0026", 1)),
+            // UTF-8 encodings of U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
+            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 => match bytes[i + 2] {
+                0xA8 => Some(("\\u2028", 3)),
+                0xA9 => Some(("\\u2029", 3)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((esc, skip)) = replacement {
+            let buf = out.get_or_insert_with(|| String::with_capacity(json.len() + 32));
+            buf.push_str(&json[last..i]);
+            buf.push_str(esc);
+            i += skip;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&json[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(json),
+    }
 }
 
 /// Generates an isolated-world IIFE JavaScript wrapper that exposes the requested
 /// `GM_*` and Promise-based `GM.*` APIs strictly gated by `@grant` and `@connect`.
 pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
-    let kv_json = escape_json_for_js_embed(
-        &serde_json::to_string(&record.kv_storage).unwrap_or_else(|_| "{}".into()),
+    let kv_raw = serde_json::to_string(&record.kv_storage).unwrap_or_else(|_| "{}".into());
+    let kv_json = escape_json_for_js_embed(&kv_raw);
+    let grants_raw = serde_json::to_string(&record.meta.grants).unwrap_or_else(|_| "[]".into());
+    let grants_json = escape_json_for_js_embed(&grants_raw);
+    let mut allowed_hosts: Vec<&str> = Vec::with_capacity(
+        record.meta.connects.len() + record.granted_connect_hosts.len(),
     );
-    let grants_json = escape_json_for_js_embed(
-        &serde_json::to_string(&record.meta.grants).unwrap_or_else(|_| "[]".into()),
-    );
-    let mut allowed_hosts = record.meta.connects.clone();
+    for h in &record.meta.connects {
+        allowed_hosts.push(h.as_str());
+    }
     for h in &record.granted_connect_hosts {
-        if !allowed_hosts.iter().any(|x| x == h) {
-            allowed_hosts.push(h.clone());
+        if !allowed_hosts.iter().any(|&x| x == h.as_str()) {
+            allowed_hosts.push(h.as_str());
         }
     }
-    let connects_json = escape_json_for_js_embed(
-        &serde_json::to_string(&allowed_hosts).unwrap_or_else(|_| "[]".into()),
-    );
-    let gm_info_json = escape_json_for_js_embed(
-        &serde_json::json!({
-            "scriptHandler": "Singularity",
-            "version": env!("CARGO_PKG_VERSION"),
-            "scriptMetaStr": record.meta.raw_meta_block,
-            "script": {
-                "id": record.id,
-                "name": record.meta.name,
-                "namespace": record.meta.namespace,
-                "version": record.meta.version,
-                "description": record.meta.description,
-                "author": record.meta.author,
-                "matches": record.meta.matches,
-                "includes": record.meta.includes,
-                "excludes": record.meta.excludes,
-                "grants": record.meta.grants,
-                "run-at": record.meta.run_at.as_str(),
-            }
-        })
-        .to_string(),
-    );
-    let script_id_json = escape_json_for_js_embed(
-        &serde_json::to_string(&record.id).unwrap_or_else(|_| "\"\"".into()),
-    );
-    let source_json = escape_json_for_js_embed(
-        &serde_json::to_string(&record.source).unwrap_or_else(|_| "\"\"".into()),
-    );
+    let connects_raw = serde_json::to_string(&allowed_hosts).unwrap_or_else(|_| "[]".into());
+    let connects_json = escape_json_for_js_embed(&connects_raw);
+    let gm_info_raw = serde_json::json!({
+        "scriptHandler": "Singularity",
+        "version": env!("CARGO_PKG_VERSION"),
+        "scriptMetaStr": record.meta.raw_meta_block,
+        "script": {
+            "id": record.id,
+            "name": record.meta.name,
+            "namespace": record.meta.namespace,
+            "version": record.meta.version,
+            "description": record.meta.description,
+            "author": record.meta.author,
+            "matches": record.meta.matches,
+            "includes": record.meta.includes,
+            "excludes": record.meta.excludes,
+            "grants": record.meta.grants,
+            "run-at": record.meta.run_at.as_str(),
+        }
+    })
+    .to_string();
+    let gm_info_json = escape_json_for_js_embed(&gm_info_raw);
+    let script_id_raw = serde_json::to_string(&record.id).unwrap_or_else(|_| "\"\"".into());
+    let script_id_json = escape_json_for_js_embed(&script_id_raw);
+    let source_raw = serde_json::to_string(&record.source).unwrap_or_else(|_| "\"\"".into());
+    let source_json = escape_json_for_js_embed(&source_raw);
 
     format!(
         r#"/* Singularity Isolated-World Userscript Runtime */
@@ -1458,7 +1538,7 @@ pub struct UserScriptRecord {
     pub updated_unix: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct UserscriptIndexEntry {
     id: String,
     meta: UserScriptMeta,
@@ -1469,11 +1549,31 @@ struct UserscriptIndexEntry {
     updated_unix: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
+struct UserscriptIndexEntryRef<'a> {
+    id: &'a str,
+    meta: &'a UserScriptMeta,
+    enabled: bool,
+    kv_storage: &'a BTreeMap<String, String>,
+    granted_connect_hosts: &'a [String],
+    installed_unix: u64,
+    updated_unix: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct UserscriptExportBundle {
+    #[allow(dead_code)]
     format: String,
+    #[allow(dead_code)]
     exported_unix: u64,
     scripts: Vec<UserScriptRecord>,
+}
+
+#[derive(Serialize)]
+struct UserscriptExportBundleRef<'a> {
+    format: &'static str,
+    exported_unix: u64,
+    scripts: Vec<&'a UserScriptRecord>,
 }
 
 /// Manages installed userscripts under `<root>/userscripts/`.
@@ -1534,37 +1634,66 @@ impl UserscriptManager {
         &self.root_dir
     }
 
+    /// Inserts or updates a parsed userscript in memory (preserving local enabled/KV/connect state on update)
+    /// without performing any disk I/O.
+    fn upsert_script_in_memory(&mut self, source: &str) -> Result<String, String> {
+        let meta = parse_userscript_metadata(source)?;
+        let id = meta.compute_id();
+        if !is_valid_userscript_id(&id) {
+            return Err(format!("Invalid userscript id '{}'", id));
+        }
+        let now = unix_now();
+        if let Some(prev) = self.scripts.get_mut(&id) {
+            prev.meta = meta;
+            prev.source.clear();
+            prev.source.push_str(source);
+            prev.updated_unix = now;
+        } else {
+            self.scripts.insert(
+                id.clone(),
+                UserScriptRecord {
+                    id: id.clone(),
+                    meta,
+                    source: source.to_string(),
+                    enabled: true,
+                    kv_storage: BTreeMap::new(),
+                    granted_connect_hosts: Vec::new(),
+                    installed_unix: now,
+                    updated_unix: now,
+                },
+            );
+        }
+        Ok(id)
+    }
+
     /// Installs or updates a userscript from source text, preserving existing KV storage on update.
     pub fn install_source(&mut self, source: &str) -> Result<UserScriptRecord, String> {
         let meta = parse_userscript_metadata(source)?;
         let id = meta.compute_id();
+        self.write_script_source(&id, source)?;
         let now = unix_now();
-
-        let (enabled, kv_storage, granted_connect_hosts, installed_unix) =
-            if let Some(prev) = self.scripts.get(&id) {
-                (
-                    prev.enabled,
-                    prev.kv_storage.clone(),
-                    prev.granted_connect_hosts.clone(),
-                    prev.installed_unix,
-                )
-            } else {
-                (true, BTreeMap::new(), Vec::new(), now)
-            };
-
-        let rec = UserScriptRecord {
-            id: id.clone(),
-            meta,
-            source: source.to_string(),
-            enabled,
-            kv_storage,
-            granted_connect_hosts,
-            installed_unix,
-            updated_unix: now,
-        };
-        self.scripts.insert(id, rec.clone());
-        self.save()?;
-        Ok(rec)
+        if let Some(prev) = self.scripts.get_mut(&id) {
+            prev.meta = meta;
+            prev.source.clear();
+            prev.source.push_str(source);
+            prev.updated_unix = now;
+        } else {
+            self.scripts.insert(
+                id.clone(),
+                UserScriptRecord {
+                    id: id.clone(),
+                    meta,
+                    source: source.to_string(),
+                    enabled: true,
+                    kv_storage: BTreeMap::new(),
+                    granted_connect_hosts: Vec::new(),
+                    installed_unix: now,
+                    updated_unix: now,
+                },
+            );
+        }
+        self.save_index()?;
+        Ok(self.scripts[&id].clone())
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
@@ -1574,7 +1703,7 @@ impl UserscriptManager {
         let existed = self.scripts.remove(id).is_some();
         if existed {
             let _ = fs::remove_file(self.root_dir.join(format!("{}.user.js", id)));
-            self.save()?;
+            self.save_index()?;
         }
         Ok(existed)
     }
@@ -1586,7 +1715,7 @@ impl UserscriptManager {
             .ok_or_else(|| format!("Userscript '{}' not found", id))?;
         rec.enabled = enabled;
         rec.updated_unix = unix_now();
-        self.save()
+        self.save_index()
     }
 
     pub fn grant_connect_host(&mut self, id: &str, host: &str) -> Result<(), String> {
@@ -1600,7 +1729,7 @@ impl UserscriptManager {
             .ok_or_else(|| format!("Userscript '{}' not found", id))?;
         if !rec.granted_connect_hosts.iter().any(|h| h == &clean) {
             rec.granted_connect_hosts.push(clean);
-            self.save()?;
+            self.save_index()?;
         }
         Ok(())
     }
@@ -1620,7 +1749,7 @@ impl UserscriptManager {
             .get_mut(script_id)
             .ok_or_else(|| format!("Userscript '{}' not found", script_id))?;
         rec.kv_storage.insert(key.to_string(), value);
-        self.save()
+        self.save_index()
     }
 
     /// Persistent `GM_deleteValue` backend.
@@ -1631,7 +1760,7 @@ impl UserscriptManager {
             .ok_or_else(|| format!("Userscript '{}' not found", script_id))?;
         let removed = rec.kv_storage.remove(key).is_some();
         if removed {
-            self.save()?;
+            self.save_index()?;
         }
         Ok(removed)
     }
@@ -1659,22 +1788,25 @@ impl UserscriptManager {
         is_main_frame: bool,
         run_at: Option<RunAt>,
     ) -> Vec<&UserScriptRecord> {
+        let Some(prepared) = PreparedWebUrl::parse(url) else {
+            return Vec::new();
+        };
         self.scripts
             .values()
             .filter(|rec| {
                 rec.enabled
                     && run_at.map_or(true, |r| rec.meta.run_at == r)
-                    && matches_url(&rec.meta, url, is_main_frame)
+                    && prepared.matches_meta(&rec.meta, is_main_frame)
             })
             .collect()
     }
 
     /// Exports all installed scripts + KV storage as portable JSON.
     pub fn export_json(&self) -> Result<String, String> {
-        let bundle = UserscriptExportBundle {
-            format: "singularity-userscripts-v1".into(),
+        let bundle = UserscriptExportBundleRef {
+            format: "singularity-userscripts-v1",
             exported_unix: unix_now(),
-            scripts: self.scripts.values().cloned().collect(),
+            scripts: self.scripts.values().collect(),
         };
         serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("Failed to serialize userscripts JSON: {}", e))
@@ -1685,23 +1817,20 @@ impl UserscriptManager {
         if let Ok(bundle) = serde_json::from_str::<UserscriptExportBundle>(raw_json) {
             let mut imported = 0usize;
             for rec in bundle.scripts {
-                let meta = parse_userscript_metadata(&rec.source)?;
-                let existing_grants = self
-                    .scripts
-                    .get(&meta.compute_id())
-                    .map(|prev| prev.granted_connect_hosts.clone())
-                    .unwrap_or_default();
-                let installed = self.install_source(&rec.source)?;
-                if let Some(entry) = self.scripts.get_mut(&installed.id) {
+                let id = self.upsert_script_in_memory(&rec.source)?;
+                if let Some(entry) = self.scripts.get_mut(&id) {
                     entry.enabled = rec.enabled;
                     entry.kv_storage.extend(rec.kv_storage);
                     // Never trust `granted_connect_hosts` from an imported JSON export;
-                    // preserve only hosts already granted locally on this device.
-                    entry.granted_connect_hosts = existing_grants;
+                    // `upsert_script_in_memory` already preserves only hosts granted locally
+                    // on this device.
+                }
+                if let Some(entry) = self.scripts.get(&id) {
+                    self.write_script_source(&entry.id, &entry.source)?;
                 }
                 imported += 1;
             }
-            self.save()?;
+            self.save_index()?;
             return Ok(imported);
         }
 
@@ -1719,18 +1848,25 @@ impl UserscriptManager {
                 .or_else(|| item.get("code"))
                 .and_then(|v| v.as_str());
             if let Some(code) = src {
-                let rec = self.install_source(code)?;
-                if let Some(storage) = item.get("storage").and_then(|s| s.get("data")).and_then(|d| d.as_object()) {
-                    if let Some(entry) = self.scripts.get_mut(&rec.id) {
+                let id = self.upsert_script_in_memory(code)?;
+                if let Some(storage) = item
+                    .get("storage")
+                    .and_then(|s| s.get("data"))
+                    .and_then(|d| d.as_object())
+                {
+                    if let Some(entry) = self.scripts.get_mut(&id) {
                         for (k, v) in storage {
                             entry.kv_storage.insert(k.clone(), v.to_string());
                         }
                     }
                 }
+                if let Some(entry) = self.scripts.get(&id) {
+                    self.write_script_source(&entry.id, &entry.source)?;
+                }
                 count += 1;
             }
         }
-        self.save()?;
+        self.save_index()?;
         Ok(count)
     }
 
@@ -1860,8 +1996,8 @@ impl UserscriptManager {
 
         let mut imported = 0usize;
         for (stem, src) in user_js_files {
-            let rec = self.install_source(&src)?;
-            if let Some(entry) = self.scripts.get_mut(&rec.id) {
+            let id = self.upsert_script_in_memory(&src)?;
+            if let Some(entry) = self.scripts.get_mut(&id) {
                 if let Some(kv) = storage_files.remove(&stem) {
                     entry.kv_storage.extend(kv);
                 }
@@ -1869,26 +2005,35 @@ impl UserscriptManager {
                     entry.enabled = en;
                 }
             }
+            if let Some(entry) = self.scripts.get(&id) {
+                self.write_script_source(&entry.id, &entry.source)?;
+            }
             imported += 1;
         }
-        self.save()?;
+        self.save_index()?;
         Ok(imported)
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn write_script_source(&self, id: &str, source: &str) -> Result<(), String> {
+        if !is_valid_userscript_id(id) {
+            return Err(format!("Invalid userscript id '{}'", id));
+        }
+        let src_path = self.root_dir.join(format!("{}.user.js", id));
+        atomic_write_file(&src_path, source.as_bytes())
+    }
+
+    fn save_index(&self) -> Result<(), String> {
         let mut index = Vec::with_capacity(self.scripts.len());
         for rec in self.scripts.values() {
             if !is_valid_userscript_id(&rec.id) {
                 return Err(format!("Invalid userscript id '{}'", rec.id));
             }
-            let src_path = self.root_dir.join(format!("{}.user.js", rec.id));
-            atomic_write_file(&src_path, rec.source.as_bytes())?;
-            index.push(UserscriptIndexEntry {
-                id: rec.id.clone(),
-                meta: rec.meta.clone(),
+            index.push(UserscriptIndexEntryRef {
+                id: &rec.id,
+                meta: &rec.meta,
                 enabled: rec.enabled,
-                kv_storage: rec.kv_storage.clone(),
-                granted_connect_hosts: rec.granted_connect_hosts.clone(),
+                kv_storage: &rec.kv_storage,
+                granted_connect_hosts: &rec.granted_connect_hosts,
                 installed_unix: rec.installed_unix,
                 updated_unix: rec.updated_unix,
             });
@@ -2611,5 +2756,149 @@ console.log("VM_TESTS_OK");
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_opt06_kv_set_and_metadata_ops_do_not_touch_existing_user_js_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_us_opt06_notouch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = UserscriptManager::open_at(&dir).expect("open mgr");
+
+        let s1 = mgr.install_source(SAMPLE_SCRIPT).expect("install s1");
+        let s1_path = mgr.storage_dir().join(format!("{}.user.js", s1.id));
+        let s1_meta_before = fs::metadata(&s1_path).expect("stat s1");
+
+        // Install a second script -> s1's .user.js must NOT be rewritten
+        let script2 = r#"// ==UserScript==
+// @name         Second Script
+// @namespace    https://singularity.browser/scripts
+// @match        https://example.org/*
+// ==/UserScript==
+console.log("two");
+"#;
+        let s2 = mgr.install_source(script2).expect("install s2");
+        let s2_path = mgr.storage_dir().join(format!("{}.user.js", s2.id));
+        let s2_meta_before = fs::metadata(&s2_path).expect("stat s2");
+
+        // Perform kv_set, kv_delete, set_enabled, grant_connect_host -> neither .user.js is rewritten
+        mgr.kv_set(&s1.id, "theme", "\"oled\"".into()).expect("kv_set");
+        mgr.kv_set(&s1.id, "temp", "1".into()).expect("kv_set 2");
+        assert!(mgr.kv_delete(&s1.id, "temp").expect("kv_delete"));
+        mgr.set_enabled(&s1.id, false).expect("set_enabled false");
+        mgr.set_enabled(&s1.id, true).expect("set_enabled true");
+        mgr.grant_connect_host(&s1.id, "extra.example.com")
+            .expect("grant_connect_host");
+
+        let s1_meta_after = fs::metadata(&s1_path).expect("stat s1 after");
+        let s2_meta_after = fs::metadata(&s2_path).expect("stat s2 after");
+
+        assert_eq!(
+            s1_meta_before.modified().ok(),
+            s1_meta_after.modified().ok(),
+            "kv_set/set_enabled/grant_connect_host/install of another script must not rewrite s1 .user.js"
+        );
+        assert_eq!(
+            s2_meta_before.modified().ok(),
+            s2_meta_after.modified().ok(),
+            "kv_set/set_enabled/grant_connect_host must not rewrite s2 .user.js"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                s1_meta_before.ino(),
+                s1_meta_after.ino(),
+                "s1 .user.js inode changed, indicating unnecessary atomic rewrite"
+            );
+            assert_eq!(
+                s2_meta_before.ino(),
+                s2_meta_after.ino(),
+                "s2 .user.js inode changed, indicating unnecessary atomic rewrite"
+            );
+        }
+
+        // Reopen from disk to confirm index.json persisted all metadata/KV changes cleanly
+        let reopened = UserscriptManager::open_at(&dir).expect("reopen");
+        assert_eq!(reopened.list().len(), 2);
+        assert_eq!(reopened.kv_get(&s1.id, "theme"), Some("\"oled\""));
+        assert_eq!(reopened.kv_get(&s1.id, "temp"), None);
+        assert!(reopened.get(&s1.id).unwrap().enabled);
+        assert_eq!(
+            reopened.get(&s1.id).unwrap().granted_connect_hosts,
+            vec!["extra.example.com".to_string()]
+        );
+
+        // Removing s2 must not touch s1's .user.js either
+        assert!(mgr.remove(&s2.id).expect("remove s2"));
+        assert!(!s2_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                s1_meta_before.ino(),
+                fs::metadata(&s1_path).unwrap().ino(),
+                "removing s2 must not rewrite s1 .user.js"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt06_escape_json_single_pass_cow_and_scripts_for_url() {
+        // Clean JSON borrows without allocation
+        let clean = r#"{"ok":true,"arr":["a","b","é"]}"#;
+        let escaped_clean = escape_json_for_js_embed(clean);
+        assert!(matches!(escaped_clean, Cow::Borrowed(_)));
+        assert_eq!(escaped_clean, clean);
+
+        // Special characters escaped in a single pass identically to chained replace
+        let dirty = "a<b&c>d\u{2028}e\u{2029}f";
+        let escaped_dirty = escape_json_for_js_embed(dirty);
+        assert!(matches!(escaped_dirty, Cow::Owned(_)));
+        assert_eq!(
+            escaped_dirty,
+            "a\\u003Cb\\u0026c\\u003Ed\\u2028e\\u2029f"
+        );
+
+        // scripts_for_url uses PreparedWebUrl once and matches/excludes accurately
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_us_opt06_url_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = UserscriptManager::open_at(&dir).expect("open mgr");
+        let rec = mgr.install_source(SAMPLE_SCRIPT).expect("install");
+
+        assert_eq!(
+            mgr.scripts_for_url("https://sub.example.com/path", true, Some(RunAt::DocumentStart))
+                .len(),
+            1
+        );
+        assert_eq!(
+            mgr.scripts_for_url("https://sub.example.com/path", true, Some(RunAt::DocumentEnd))
+                .len(),
+            0
+        );
+        // Loopback & non-web schemes short-circuit to empty
+        assert!(mgr.scripts_for_url("http://127.0.0.1:8080/", true, None).is_empty());
+        assert!(mgr.scripts_for_url("about:blank", true, None).is_empty());
+        // @exclude still respected via lazy PreparedWebUrl::glob_url
+        assert!(mgr
+            .scripts_for_url("https://ADMIN.EXAMPLE.COM/panel", true, None)
+            .is_empty());
+        // @include still matched
+        assert_eq!(
+            mgr.scripts_for_url("https://docs.rs/tokio/latest", true, None)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![rec.id.as_str()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

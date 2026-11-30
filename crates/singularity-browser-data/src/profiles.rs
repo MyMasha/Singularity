@@ -6,6 +6,7 @@
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -68,59 +69,117 @@ pub fn validate_safe_id(id: &str) -> Result<(), ProfileError> {
     Ok(())
 }
 
-/// Matches a domain/host pattern (`example.com`, `*.example.com`, `*bank*`) against a hostname.
-pub fn domain_pattern_matches(pattern: &str, host: &str) -> bool {
-    let p = pattern.trim().trim_start_matches('.').to_ascii_lowercase();
-    let h = host
-        .trim()
+#[inline]
+fn normalize_host_slice(host: &str) -> &str {
+    host.trim()
         .split(':')
         .next()
         .unwrap_or("")
         .trim_end_matches('.')
-        .to_ascii_lowercase();
+}
 
-    if p.is_empty() || h.is_empty() {
+#[inline]
+fn host_matches_domain_ascii_ci(host: &str, domain: &str) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let Some(dot_idx) = host.len().checked_sub(domain.len() + 1) else {
+        return false;
+    };
+    host.as_bytes()[dot_idx] == b'.'
+        && host.is_char_boundary(dot_idx + 1)
+        && host[dot_idx + 1..].eq_ignore_ascii_case(domain)
+}
+
+#[inline]
+fn domain_pattern_matches_clean_host(pattern: &str, clean_host: &str) -> bool {
+    let p = pattern.trim().trim_start_matches('.');
+    if p.is_empty() || clean_host.is_empty() {
         return false;
     }
     if p == "*" {
         return true;
     }
     if let Some(base) = p.strip_prefix("*.") {
-        return h == base || h.ends_with(&format!(".{}", base));
+        return host_matches_domain_ascii_ci(clean_host, base);
     }
     if p.contains('*') {
-        return wildcard_glob_match(&p, &h);
+        return wildcard_glob_match(p, clean_host);
     }
-    h == p || h.ends_with(&format!(".{}", p))
+    host_matches_domain_ascii_ci(clean_host, p)
+}
+
+/// Matches a domain/host pattern (`example.com`, `*.example.com`, `*bank*`) against a hostname.
+pub fn domain_pattern_matches(pattern: &str, host: &str) -> bool {
+    domain_pattern_matches_clean_host(pattern, normalize_host_slice(host))
 }
 
 fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
+
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+
+    let mut pi = 0usize;
+    let mut ti = 0usize;
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
+    while ti < text.len() {
+        let tc = text[ti..].chars().next().unwrap();
+        if let Some(pc) = pattern[pi..].chars().next() {
+            if pc == '?' || pc.eq_ignore_ascii_case(&tc) {
+                pi += pc.len_utf8();
+                ti += tc.len_utf8();
+                continue;
+            }
+            if pc == '*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            let skipped = text[star_ti..].chars().next().unwrap();
+            star_ti += skipped.len_utf8();
             ti = star_ti;
+            pi = sp + 1;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pattern.as_bytes().get(pi) == Some(&b'*') {
         pi += 1;
     }
-    pi == p.len()
+    pi == pattern.len()
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
@@ -380,10 +439,14 @@ impl ProfileRegistry {
 
     /// Resolves the most specific profile routing rule matching `host`.
     pub fn resolve_route_for_host(&self, host: &str) -> Option<&ProfileRoutingRule> {
+        let clean_host = normalize_host_slice(host);
+        if clean_host.is_empty() {
+            return None;
+        }
         self.routing_rules
             .iter()
             .filter(|r| {
-                domain_pattern_matches(&r.domain_pattern, host)
+                domain_pattern_matches_clean_host(&r.domain_pattern, clean_host)
                     && self.get(&r.target_profile_id).is_some()
             })
             .max_by_key(|r| r.domain_pattern.len())
@@ -630,10 +693,14 @@ impl ContainerRegistry {
     /// Resolves the assigned container and `ask_before_switch` preference for `host`,
     /// preferring the longest/most specific matching pattern.
     pub fn resolve_container_for_host(&self, host: &str) -> Option<(&ContainerTabProfile, bool)> {
+        let clean_host = normalize_host_slice(host);
+        if clean_host.is_empty() {
+            return None;
+        }
         let rule = self
             .domain_rules
             .iter()
-            .filter(|r| domain_pattern_matches(&r.domain_pattern, host))
+            .filter(|r| domain_pattern_matches_clean_host(&r.domain_pattern, clean_host))
             .max_by_key(|r| r.domain_pattern.len())?;
         let container = self.get(&rule.container_id)?;
         Some((container, rule.ask_before_switch))
@@ -910,12 +977,16 @@ impl WorkspaceSessionStore {
     }
 
     pub fn resolve_workspace_for_host(&self, host: &str) -> Option<&WorkspaceRecord> {
+        let clean_host = normalize_host_slice(host);
+        if clean_host.is_empty() {
+            return None;
+        }
         self.workspaces
             .iter()
             .filter_map(|ws| {
                 ws.routing_domains
                     .iter()
-                    .filter(|pat| domain_pattern_matches(pat, host))
+                    .filter(|pat| domain_pattern_matches_clean_host(pat, clean_host))
                     .map(|pat| (ws, pat.len()))
                     .max_by_key(|(_, len)| *len)
             })
@@ -1867,13 +1938,18 @@ impl PerOriginZoomStore {
         4.00, 5.00,
     ];
 
-    fn norm(origin: &str) -> String {
-        origin.trim().trim_end_matches('/').to_ascii_lowercase()
+    fn norm(origin: &str) -> Cow<'_, str> {
+        let trimmed = origin.trim().trim_end_matches('/');
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        }
     }
 
     pub fn get(&self, origin: &str) -> f64 {
         self.per_origin
-            .get(&Self::norm(origin))
+            .get(Self::norm(origin).as_ref())
             .copied()
             .unwrap_or(self.default_zoom)
     }
@@ -1882,9 +1958,11 @@ impl PerOriginZoomStore {
         let clamped = factor.clamp(0.25, 5.0);
         let key = Self::norm(origin);
         if (clamped - self.default_zoom).abs() < 1e-4 {
-            self.per_origin.remove(&key);
+            self.per_origin.remove(key.as_ref());
+        } else if let Some(slot) = self.per_origin.get_mut(key.as_ref()) {
+            *slot = clamped;
         } else {
-            self.per_origin.insert(key, clamped);
+            self.per_origin.insert(key.into_owned(), clamped);
         }
         clamped
     }
@@ -1911,7 +1989,7 @@ impl PerOriginZoomStore {
     }
 
     pub fn reset(&mut self, origin: &str) -> f64 {
-        self.per_origin.remove(&Self::norm(origin));
+        self.per_origin.remove(Self::norm(origin).as_ref());
         self.default_zoom
     }
 }
@@ -1958,17 +2036,25 @@ impl Default for CustomizationStore {
 impl CustomizationStore {
     /// Returns all active [`SiteBoostRule`]s matching `host`.
     pub fn boosts_for_host(&self, host: &str) -> Vec<&SiteBoostRule> {
+        let clean_host = normalize_host_slice(host);
+        if clean_host.is_empty() {
+            return Vec::new();
+        }
         self.site_boosts
             .iter()
-            .filter(|b| b.enabled && domain_pattern_matches(&b.domain_pattern, host))
+            .filter(|b| b.enabled && domain_pattern_matches_clean_host(&b.domain_pattern, clean_host))
             .collect()
     }
 
     /// Resolves effective OLED Dark Reader policy for `host` (domain override or global policy).
     pub fn dark_mode_for_host(&self, host: &str) -> &SiteDarkModePolicy {
+        let clean_host = normalize_host_slice(host);
+        if clean_host.is_empty() {
+            return &self.global_dark_mode;
+        }
         self.per_domain_dark_mode
             .iter()
-            .filter(|(pat, _)| domain_pattern_matches(pat, host))
+            .filter(|(pat, _)| domain_pattern_matches_clean_host(pat, clean_host))
             .max_by_key(|(pat, _)| pat.len())
             .map(|(_, policy)| policy)
             .unwrap_or(&self.global_dark_mode)
@@ -2312,5 +2398,59 @@ mod tests {
             .generate_linux_desktop_entry("sec", r#"/opt/bin/$HOME/`id`/"app"%f\"#)
             .expect("desktop entry");
         assert!(desktop.contains(r#"Exec="/opt/bin/\\$HOME/\\`id\\`/\\"app\\"%%f\\\\" --profile=sec %U"#));
+    }
+
+    #[test]
+    fn test_opt06_domain_pattern_matches_and_zoom_cow_norm() {
+        // Exact, subdomain, case-insensitivity, port stripping, trailing/leading dots
+        assert!(domain_pattern_matches("example.com", "example.com"));
+        assert!(domain_pattern_matches("example.com", "SUB.EXAMPLE.COM:8443"));
+        assert!(domain_pattern_matches(".Example.COM", "api.example.com."));
+        assert!(domain_pattern_matches("*.example.com", "example.com"));
+        assert!(domain_pattern_matches("*.example.com", "a.b.EXAMPLE.com:443"));
+        assert!(domain_pattern_matches("*", "anything.test"));
+
+        // Negative cases: partial label suffix must NOT match
+        assert!(!domain_pattern_matches("example.com", "notexample.com"));
+        assert!(!domain_pattern_matches("*.example.com", "evil-example.com"));
+        assert!(!domain_pattern_matches("", "example.com"));
+        assert!(!domain_pattern_matches("example.com", ""));
+        assert!(!domain_pattern_matches("*.", "example.com"));
+        assert!(!domain_pattern_matches("example.com", ":8080"));
+
+        // Wildcard glob matching (ASCII fast-path + '?' + multiple '*')
+        assert!(domain_pattern_matches("*bank*", "my.online-BANK.fr"));
+        assert!(domain_pattern_matches("api-?.example.*", "API-7.example.co.uk"));
+        assert!(!domain_pattern_matches("api-?.example.*", "api-12.example.com"));
+        assert!(domain_pattern_matches("foo*bar*baz", "FOO123BAR456BAZ"));
+        assert!(!domain_pattern_matches("foo*bar*baz", "foo123bar456qux"));
+
+        // Non-ASCII / IDN glob fallback (ASCII case-insensitive, exact Unicode)
+        assert!(domain_pattern_matches("*café*", "sub.CAFé.fr"));
+        assert!(domain_pattern_matches("*café.?", "SUB.café.é"));
+        assert!(!domain_pattern_matches("*café*", "sub.tea.fr"));
+
+        // PerOriginZoomStore::norm returns Cow::Borrowed for lowercase origins, Cow::Owned for uppercase
+        assert!(matches!(
+            PerOriginZoomStore::norm("https://docs.rs/"),
+            Cow::Borrowed("https://docs.rs")
+        ));
+        assert!(matches!(
+            PerOriginZoomStore::norm("  https://docs.rs/// "),
+            Cow::Borrowed("https://docs.rs")
+        ));
+        assert!(matches!(
+            PerOriginZoomStore::norm("https://DOCS.RS/"),
+            Cow::Owned(ref s) if s == "https://docs.rs"
+        ));
+
+        let mut zoom = PerOriginZoomStore::default();
+        assert_eq!(zoom.get("https://docs.rs"), 1.0);
+        assert_eq!(zoom.set("https://DOCS.RS/", 1.5), 1.5);
+        assert_eq!(zoom.get("https://docs.rs"), 1.5);
+        assert_eq!(zoom.set("https://docs.rs", 1.25), 1.25);
+        assert_eq!(zoom.get("https://DOCS.RS"), 1.25);
+        assert_eq!(zoom.set("https://docs.rs", 1.0), 1.0);
+        assert!(zoom.per_origin.is_empty());
     }
 }

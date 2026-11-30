@@ -6,6 +6,7 @@
 //! and bookmarks purely locally in safe Rust (zero external dependencies, strictly read-only).
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -574,6 +575,20 @@ fn collect_chromium_profile_dirs(data_dir: &Path, include_root: bool) -> Vec<Pat
     dirs
 }
 
+fn decode_utf16le_lossy(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let iter = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(iter) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
+}
+
 /// Pure-Rust, zero-unsafe Chromium SNSS (`Session_*` / `Current Session` / `Last Session`)
 /// binary session parser. Extracts currently open tabs in exact window & tab order,
 /// respecting `kCommandSetSelectedNavigationIndex`, `kCommandTabClosed`, and `kCommandWindowClosed`.
@@ -598,7 +613,9 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
     let mut tab_window: HashMap<i32, i32> = HashMap::new();
     let mut tab_index_in_win: HashMap<i32, i32> = HashMap::new();
     let mut tab_selected_nav: HashMap<i32, i32> = HashMap::new();
-    let mut tab_navs: HashMap<i32, HashMap<i32, (String, String)>> = HashMap::new();
+    // Borrow raw (url_utf8_bytes, title_utf16le_bytes) slices during scan; decode lazily
+    // only for tabs that remain open in open windows at the end of the stream.
+    let mut tab_navs: HashMap<i32, HashMap<i32, (&[u8], &[u8])>> = HashMap::new();
     let mut closed_tabs: HashSet<i32> = HashSet::new();
     let mut closed_windows: HashSet<i32> = HashSet::new();
 
@@ -653,21 +670,17 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
                 if url_end > payload.len() {
                     continue;
                 }
-                let url = String::from_utf8_lossy(&payload[url_start..url_end]).into_owned();
+                let url_bytes = &payload[url_start..url_end];
                 let url_padded = (url_len + 3) & !3;
                 let title_len_off = url_start.saturating_add(url_padded);
 
-                let mut title = String::new();
+                let mut title_bytes: &[u8] = &[];
                 if let Some(title_chars_u32) = read_u32(payload, title_len_off) {
                     let title_bytes_len = (title_chars_u32 as usize).saturating_mul(2);
                     let title_start = title_len_off + 4;
                     if let Some(title_end) = title_start.checked_add(title_bytes_len) {
                         if title_end <= payload.len() {
-                            let utf16: Vec<u16> = payload[title_start..title_end]
-                                .chunks_exact(2)
-                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            title = String::from_utf16_lossy(&utf16);
+                            title_bytes = &payload[title_start..title_end];
                         }
                     }
                 }
@@ -676,7 +689,7 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
                 tab_navs
                     .entry(tab_id)
                     .or_default()
-                    .insert(nav_idx, (url, title));
+                    .insert(nav_idx, (url_bytes, title_bytes));
             }
             // kCommandSetSelectedNavigationIndex = 7 (tab_id: i32, selected_nav_idx: i32)
             7 => {
@@ -714,19 +727,21 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
             .get(&tab_id)
             .and_then(|sel| nav_map.get(sel))
             .or_else(|| nav_map.iter().max_by_key(|(&k, _)| k).map(|(_, v)| v));
-        let Some((url, title)) = chosen else {
+        let Some(&(url_bytes, title_bytes)) = chosen else {
             continue;
         };
-        if !is_importable_http_url(url) {
+        let url = String::from_utf8_lossy(url_bytes);
+        if !is_importable_http_url(&url) {
             continue;
         }
+        let title = decode_utf16le_lossy(title_bytes);
         let idx = tab_index_in_win.get(&tab_id).copied().unwrap_or(i32::MAX);
         ordered_open.push((
             win_id,
             idx,
             tab_id,
             ImportedTab {
-                title: clean_title(title, url),
+                title: clean_title(&title, &url),
                 url: url.trim().to_string(),
             },
         ));
@@ -736,20 +751,165 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
     ordered_open.into_iter().map(|(_, _, _, t)| t).collect()
 }
 
+fn deserialize_opt_cow_str_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStrVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptStrVisitor)
+}
+
+fn deserialize_opt_u64_lossy<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64Visitor;
+    impl<'de> serde::de::Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional integer")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptU64Visitor)
+}
+
+#[derive(Deserialize)]
+struct ChromiumBookmarksFile<'a> {
+    #[serde(default, borrow)]
+    roots: Option<ChromiumBookmarkRoots<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ChromiumBookmarkRoots<'a> {
+    #[serde(default, borrow)]
+    bookmark_bar: Option<ChromiumBookmarkNode<'a>>,
+    #[serde(default, borrow)]
+    other: Option<ChromiumBookmarkNode<'a>>,
+    #[serde(default, borrow)]
+    synced: Option<ChromiumBookmarkNode<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ChromiumBookmarkNode<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow_str_lossy"
+    )]
+    node_type: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    url: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    children: Option<Vec<ChromiumBookmarkNode<'a>>>,
+}
+
 /// Parses Chromium's `Bookmarks` JSON file (`roots.bookmark_bar`, `roots.other`, `roots.synced`).
 pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(file) = serde_json::from_slice::<ChromiumBookmarksFile<'_>>(bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(node: &serde_json::Value, out: &mut Vec<ImportedBookmark>) {
+    fn walk(node: &ChromiumBookmarkNode<'_>, out: &mut Vec<ImportedBookmark>) {
         if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
             return;
         }
-        if node.get("type").and_then(|v| v.as_str()) == Some("url") {
-            if let Some(url) = node.get("url").and_then(|v| v.as_str()) {
+        if node.node_type.as_deref() == Some("url") {
+            if let Some(url) = node.url.as_deref() {
                 if is_importable_http_url(url) {
-                    let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = node.name.as_deref().unwrap_or("");
                     out.push(ImportedBookmark {
                         title: clean_title(name, url),
                         url: url.trim().to_string(),
@@ -758,7 +918,7 @@ pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
             }
             return;
         }
-        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        if let Some(children) = node.children.as_deref() {
             for child in children {
                 walk(child, out);
                 if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
@@ -767,11 +927,16 @@ pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
             }
         }
     }
-    if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
-        for key in ["bookmark_bar", "other", "synced"] {
-            if let Some(branch) = roots.get(key) {
-                walk(branch, &mut out);
-            }
+    if let Some(roots) = file.roots.as_ref() {
+        for branch in [
+            roots.bookmark_bar.as_ref(),
+            roots.other.as_ref(),
+            roots.synced.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            walk(branch, &mut out);
         }
     }
     out
@@ -845,48 +1010,96 @@ pub fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         if out.len().saturating_add(match_len) > MAX_LZ4_DECOMPRESSED_BYTES {
             return Err("LZ4 match output exceeds limit".into());
         }
-        // Byte-by-byte copy preserves overlapping RLE patterns cleanly
-        for _ in 0..match_len {
-            let b = out[out.len() - offset];
-            out.push(b);
+        let start = out.len() - offset;
+        if offset == 1 {
+            // Single-byte RLE fill via memset
+            let byte = out[start];
+            out.resize(out.len() + match_len, byte);
+        } else if offset >= match_len {
+            // Non-overlapping match copy via single memcpy
+            out.extend_from_within(start..start + match_len);
+        } else {
+            // Overlapping periodic copy via exponential doubling memcpy
+            out.reserve(match_len);
+            let mut remaining = match_len;
+            while remaining > 0 {
+                let avail = out.len() - start;
+                let chunk = remaining.min(avail);
+                out.extend_from_within(start..start + chunk);
+                remaining -= chunk;
+            }
         }
     }
 
     Ok(out)
 }
 
-/// Decompresses a Mozilla `mozLz40\0` payload (or returns plain JSON bytes as-is).
-pub fn decode_mozlz4_or_json(bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_mozlz4_or_json_cow(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     if bytes.len() >= 12 && &bytes[0..8] == b"mozLz40\0" {
         let expected = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        decompress_lz4_block(&bytes[12..], expected).ok()
+        decompress_lz4_block(&bytes[12..], expected)
+            .ok()
+            .map(Cow::Owned)
     } else if bytes.first() == Some(&b'{') {
-        Some(bytes.to_vec())
+        Some(Cow::Borrowed(bytes))
     } else {
         None
     }
 }
 
+/// Decompresses a Mozilla `mozLz40\0` payload (or returns plain JSON bytes as-is).
+pub fn decode_mozlz4_or_json(bytes: &[u8]) -> Option<Vec<u8>> {
+    decode_mozlz4_or_json_cow(bytes).map(Cow::into_owned)
+}
+
+#[derive(Deserialize)]
+struct FirefoxSessionRoot<'a> {
+    #[serde(default, borrow)]
+    windows: Option<Vec<FirefoxSessionWindow<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct FirefoxSessionWindow<'a> {
+    #[serde(default, borrow)]
+    tabs: Option<Vec<FirefoxSessionTab<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct FirefoxSessionTab<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lossy")]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    entries: Option<Vec<FirefoxSessionEntry<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct FirefoxSessionEntry<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    url: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    title: Option<Cow<'a, str>>,
+}
+
 /// Parses a Firefox / Gecko `recovery.jsonlz4` or `sessionstore.jsonlz4` file and extracts
 /// every open tab's active history entry across all open `windows` (ignoring `_closedWindows`).
 pub fn parse_firefox_session(bytes: &[u8]) -> Vec<ImportedTab> {
-    let Some(json_bytes) = decode_mozlz4_or_json(bytes) else {
+    let Some(json_bytes) = decode_mozlz4_or_json_cow(bytes) else {
         return Vec::new();
     };
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_bytes) else {
+    let Ok(root) = serde_json::from_slice::<FirefoxSessionRoot<'_>>(&json_bytes) else {
         return Vec::new();
     };
-    let Some(windows) = root.get("windows").and_then(|v| v.as_array()) else {
+    let Some(windows) = root.windows else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     for win in windows {
-        let Some(tabs) = win.get("tabs").and_then(|v| v.as_array()) else {
+        let Some(tabs) = win.tabs else {
             continue;
         };
         for tab in tabs {
-            let Some(entries) = tab.get("entries").and_then(|v| v.as_array()) else {
+            let Some(entries) = tab.entries else {
                 continue;
             };
             if entries.is_empty() {
@@ -894,19 +1107,18 @@ pub fn parse_firefox_session(bytes: &[u8]) -> Vec<ImportedTab> {
             }
             // Firefox `tab.index` is 1-based; clamp safely to 1..=entries.len()
             let idx_1based = tab
-                .get("index")
-                .and_then(|v| v.as_u64())
+                .index
                 .map(|i| i as usize)
                 .unwrap_or(entries.len())
                 .clamp(1, entries.len());
             let entry = &entries[idx_1based - 1];
-            let Some(url) = entry.get("url").and_then(|v| v.as_str()) else {
+            let Some(url) = entry.url.as_deref() else {
                 continue;
             };
             if !is_importable_http_url(url) {
                 continue;
             }
-            let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let title = entry.title.as_deref().unwrap_or("");
             out.push(ImportedTab {
                 title: clean_title(title, url),
                 url: url.trim().to_string(),
@@ -919,29 +1131,39 @@ pub fn parse_firefox_session(bytes: &[u8]) -> Vec<ImportedTab> {
     out
 }
 
+#[derive(Deserialize)]
+struct FirefoxBookmarkNode<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    uri: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    title: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    children: Option<Vec<FirefoxBookmarkNode<'a>>>,
+}
+
 /// Parses a Firefox `bookmarkbackups/*.jsonlz4` snapshot to extract bookmarks without SQLite.
 pub fn parse_firefox_bookmarks_lz4(bytes: &[u8]) -> Vec<ImportedBookmark> {
-    let Some(json_bytes) = decode_mozlz4_or_json(bytes) else {
+    let Some(json_bytes) = decode_mozlz4_or_json_cow(bytes) else {
         return Vec::new();
     };
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_bytes) else {
+    let Ok(root) = serde_json::from_slice::<FirefoxBookmarkNode<'_>>(&json_bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(node: &serde_json::Value, out: &mut Vec<ImportedBookmark>) {
+    fn walk(node: &FirefoxBookmarkNode<'_>, out: &mut Vec<ImportedBookmark>) {
         if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
             return;
         }
-        if let Some(uri) = node.get("uri").and_then(|v| v.as_str()) {
+        if let Some(uri) = node.uri.as_deref() {
             if is_importable_http_url(uri) {
-                let title = node.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let title = node.title.as_deref().unwrap_or("");
                 out.push(ImportedBookmark {
                     title: clean_title(title, uri),
                     url: uri.trim().to_string(),
                 });
             }
         }
-        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        if let Some(children) = node.children.as_deref() {
             for child in children {
                 walk(child, out);
                 if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
@@ -1440,52 +1662,136 @@ pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<ImportedBookmark> {
     out
 }
 
-fn collect_generic_json_bookmarks(
-    val: &serde_json::Value,
+#[derive(Default, Deserialize)]
+struct ExportedBookmarkRoots<'a> {
+    #[serde(default, borrow)]
+    bookmark_bar: Option<Box<ExportedBookmarkNode<'a>>>,
+    #[serde(default, borrow)]
+    other: Option<Box<ExportedBookmarkNode<'a>>>,
+    #[serde(default, borrow)]
+    synced: Option<Box<ExportedBookmarkNode<'a>>>,
+}
+
+#[derive(Default, Deserialize)]
+struct ExportedBookmarkNode<'a> {
+    #[serde(
+        default,
+        rename = "type",
+        borrow,
+        deserialize_with = "deserialize_opt_cow_str_lossy"
+    )]
+    node_type: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    url: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    uri: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    href: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    title: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str_lossy")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    bookmarks: Option<Vec<ExportedBookmarkNode<'a>>>,
+    #[serde(default, borrow)]
+    children: Option<Vec<ExportedBookmarkNode<'a>>>,
+    #[serde(default, borrow)]
+    items: Option<Vec<ExportedBookmarkNode<'a>>>,
+    #[serde(default, borrow)]
+    roots: Option<ExportedBookmarkRoots<'a>>,
+}
+
+fn collect_chromium_exported_node(
+    node: &ExportedBookmarkNode<'_>,
     out: &mut Vec<ImportedBookmark>,
     seen: &mut HashSet<String>,
 ) {
     if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
         return;
     }
-    match val {
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_generic_json_bookmarks(item, out, seen);
-                if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
-                    break;
-                }
+    if node.node_type.as_deref() == Some("url") {
+        if let Some(url) = node.url.as_deref() {
+            let url_trimmed = url.trim();
+            if is_importable_http_url(url_trimmed) && !seen.contains(url_trimmed) {
+                let owned_url = url_trimmed.to_string();
+                seen.insert(owned_url.clone());
+                let name = node.name.as_deref().unwrap_or("");
+                out.push(ImportedBookmark {
+                    title: clean_title(name, &owned_url),
+                    url: owned_url,
+                });
             }
         }
-        serde_json::Value::Object(map) => {
-            let url_opt = map
-                .get("url")
-                .and_then(|v| v.as_str())
-                .or_else(|| map.get("uri").and_then(|v| v.as_str()))
-                .or_else(|| map.get("href").and_then(|v| v.as_str()));
-            if let Some(u) = url_opt {
-                let url_trimmed = u.trim();
-                if is_importable_http_url(url_trimmed) && !seen.contains(url_trimmed) {
-                    let url = url_trimmed.to_string();
-                    seen.insert(url.clone());
-                    let raw_title = map
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| map.get("name").and_then(|v| v.as_str()))
-                        .unwrap_or("");
-                    out.push(ImportedBookmark {
-                        title: clean_title(raw_title, &url),
-                        url,
-                    });
-                }
-            }
-            for child_key in ["bookmarks", "children", "items", "roots"] {
-                if let Some(sub) = map.get(child_key) {
-                    collect_generic_json_bookmarks(sub, out, seen);
-                }
+        return;
+    }
+    if let Some(children) = node.children.as_deref() {
+        for child in children {
+            collect_chromium_exported_node(child, out, seen);
+            if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+                break;
             }
         }
-        _ => {}
+    }
+}
+
+fn collect_generic_exported_node(
+    node: &ExportedBookmarkNode<'_>,
+    out: &mut Vec<ImportedBookmark>,
+    seen: &mut HashSet<String>,
+) {
+    if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+        return;
+    }
+    let url_opt = node
+        .url
+        .as_deref()
+        .or(node.uri.as_deref())
+        .or(node.href.as_deref());
+    if let Some(u) = url_opt {
+        let url_trimmed = u.trim();
+        if is_importable_http_url(url_trimmed) && !seen.contains(url_trimmed) {
+            let url = url_trimmed.to_string();
+            seen.insert(url.clone());
+            let raw_title = node
+                .title
+                .as_deref()
+                .or(node.name.as_deref())
+                .unwrap_or("");
+            out.push(ImportedBookmark {
+                title: clean_title(raw_title, &url),
+                url,
+            });
+        }
+    }
+    for list in [
+        node.bookmarks.as_deref(),
+        node.children.as_deref(),
+        node.items.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for child in list {
+            collect_generic_exported_node(child, out, seen);
+            if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+                return;
+            }
+        }
+    }
+    if let Some(roots) = node.roots.as_ref() {
+        for branch in [
+            roots.bookmark_bar.as_deref(),
+            roots.other.as_deref(),
+            roots.synced.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_generic_exported_node(branch, out, seen);
+            if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+                return;
+            }
+        }
     }
 }
 
@@ -1505,19 +1811,44 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
     let looks_json = trimmed.starts_with('{') || trimmed.starts_with('[') || has_json_ext;
 
     if looks_json {
-        // 1. Chromium native `Bookmarks` JSON structure first
-        let mut from_chromium = parse_chromium_bookmarks(trimmed.as_bytes());
-        if !from_chromium.is_empty() {
-            let mut seen = HashSet::with_capacity(from_chromium.len());
-            from_chromium.retain(|b| seen.insert(b.url.clone()));
-            from_chromium.truncate(MAX_BOOKMARKS_PER_BROWSER);
-            return from_chromium;
-        }
-        // 2. Firefox JSON backup / Singularity JSON / generic array
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        // Single typed JSON parse covering Chromium `roots`, Firefox JSON backup,
+        // Singularity JSON, and generic bookmark arrays without `serde_json::Value`.
+        if trimmed.starts_with('[') {
+            if let Ok(nodes) = serde_json::from_str::<Vec<ExportedBookmarkNode<'_>>>(trimmed) {
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for node in &nodes {
+                    collect_generic_exported_node(node, &mut out, &mut seen);
+                    if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+                        break;
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        } else if let Ok(root) = serde_json::from_str::<ExportedBookmarkNode<'_>>(trimmed) {
             let mut out = Vec::new();
             let mut seen = HashSet::new();
-            collect_generic_json_bookmarks(&val, &mut out, &mut seen);
+            if let Some(roots) = root.roots.as_ref() {
+                for branch in [
+                    roots.bookmark_bar.as_deref(),
+                    roots.other.as_deref(),
+                    roots.synced.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    collect_chromium_exported_node(branch, &mut out, &mut seen);
+                    if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+                        break;
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            collect_generic_exported_node(&root, &mut out, &mut seen);
             if !out.is_empty() {
                 return out;
             }
@@ -1858,5 +2189,177 @@ mod tests {
         assert!(read_bounded_file(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn push_lz4_seq(
+        buf: &mut Vec<u8>,
+        literals: &[u8],
+        match_offset_and_len: Option<(u16, usize)>,
+    ) {
+        let lit_nibble = literals.len().min(15) as u8;
+        let match_nibble = match match_offset_and_len {
+            Some((_, mlen)) => {
+                assert!(mlen >= 4);
+                (mlen - 4).min(15) as u8
+            }
+            None => 0,
+        };
+        buf.push((lit_nibble << 4) | match_nibble);
+        if literals.len() >= 15 {
+            let mut rem = literals.len() - 15;
+            while rem >= 255 {
+                buf.push(255);
+                rem -= 255;
+            }
+            buf.push(rem as u8);
+        }
+        buf.extend_from_slice(literals);
+        if let Some((offset, mlen)) = match_offset_and_len {
+            buf.extend_from_slice(&offset.to_le_bytes());
+            if mlen - 4 >= 15 {
+                let mut rem = (mlen - 4) - 15;
+                while rem >= 255 {
+                    buf.push(255);
+                    rem -= 255;
+                }
+                buf.push(rem as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn test_opt06_lz4_long_rle_overlapping_and_non_overlapping_blocks() {
+        // 1. Long single-byte RLE (offset=1, match_len=4096 -> multi-byte extended match length)
+        let mut rle_block = Vec::new();
+        push_lz4_seq(&mut rle_block, b"X", Some((1, 4096)));
+        let dec_rle = decompress_lz4_block(&rle_block, 4097).expect("long RLE");
+        assert_eq!(dec_rle.len(), 4097);
+        assert!(dec_rle.iter().all(|&b| b == b'X'));
+
+        // 2. Overlapping periodic patterns of various periods (offset = 2, 3, 7) with long match_len
+        for (seed, match_len) in [
+            (&b"AB"[..], 333usize),
+            (&b"XYZ"[..], 1000usize),
+            (&b"0123456"[..], 2048usize),
+        ] {
+            let mut block = Vec::new();
+            push_lz4_seq(&mut block, seed, Some((seed.len() as u16, match_len)));
+            let dec = decompress_lz4_block(&block, seed.len() + match_len)
+                .expect("overlapping periodic match");
+            assert_eq!(dec.len(), seed.len() + match_len);
+            for (i, &b) in dec.iter().enumerate() {
+                assert_eq!(b, seed[i % seed.len()], "mismatch at index {}", i);
+            }
+        }
+
+        // 3. Long non-overlapping match copy (offset >= match_len) + chained sequences
+        let prefix: Vec<u8> = (0..600usize).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut chained = Vec::new();
+        // Emit 600-byte literal, then copy 512 bytes from offset=600 (non-overlapping)
+        push_lz4_seq(&mut chained, &prefix, Some((600, 512)));
+        // Then emit "1234", overlap-copy 50 bytes with offset=4, then trailing literal "END"
+        push_lz4_seq(&mut chained, b"1234", Some((4, 50)));
+        push_lz4_seq(&mut chained, b"END", None);
+
+        let mut expected = prefix.clone();
+        expected.extend_from_slice(&prefix[..512]);
+        for i in 0..54 {
+            expected.push(b"1234"[i % 4]);
+        }
+        expected.extend_from_slice(b"END");
+
+        let dec_chained = decompress_lz4_block(&chained, expected.len()).expect("chained block");
+        assert_eq!(dec_chained, expected);
+
+        // 4. Invalid offsets rejected cleanly
+        let bad_zero_offset = [0x10u8, b'A', 0x00, 0x00];
+        assert!(decompress_lz4_block(&bad_zero_offset, 10).is_err());
+        let bad_oob_offset = [0x10u8, b'A', 0x05, 0x00];
+        assert!(decompress_lz4_block(&bad_oob_offset, 10).is_err());
+    }
+
+    #[test]
+    fn test_opt06_typed_serde_parsers_and_lazy_snss_decoding() {
+        // Firefox session JSON with heavy unknown fields, null/non-string titles, and negative/missing index
+        let ff_session = br#"{
+            "windows": [{
+                "extData": {"huge": [1, 2, 3, {"nested": true}]},
+                "tabs": [
+                    {
+                        "index": 2,
+                        "entries": [
+                            {"url": "https://first.example.com", "title": "First"},
+                            {"url": "https://second.example.com/a?x=1", "title": null}
+                        ],
+                        "image": "data:image/png;base64,AAAA"
+                    },
+                    {
+                        "index": -5,
+                        "entries": [
+                            {"url": "https://fallback.example.org/", "title": 12345}
+                        ]
+                    }
+                ]
+            }],
+            "_closedWindows": [{"tabs": [{"index": 1, "entries": [{"url": "https://closed.example.com", "title": "Closed"}]}]}],
+            "cookies": [{"host": "example.com", "value": "secret"}]
+        }"#;
+        let ff_tabs = parse_firefox_session(ff_session);
+        assert_eq!(ff_tabs.len(), 2);
+        assert_eq!(ff_tabs[0].url, "https://second.example.com/a?x=1");
+        assert_eq!(ff_tabs[1].url, "https://fallback.example.org/");
+
+        // Exported bookmarks single-parse covering Chromium roots with duplicates & non-string fields
+        let chromium_export = r#"{
+            "version": 1,
+            "checksum": "abc",
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [
+                        {"type": "url", "name": "Rust", "url": "https://www.rust-lang.org/"},
+                        {"type": "url", "name": "Dup Rust", "url": "https://www.rust-lang.org/"}
+                    ]
+                },
+                "other": {
+                    "type": "folder",
+                    "children": [
+                        {"type": "url", "name": "Crates", "url": "https://crates.io/"}
+                    ]
+                }
+            }
+        }"#;
+        let parsed_cr = parse_exported_bookmarks_file("Bookmarks.json", chromium_export);
+        assert_eq!(parsed_cr.len(), 2);
+        assert_eq!(parsed_cr[0].url, "https://www.rust-lang.org/");
+        assert_eq!(parsed_cr[1].url, "https://crates.io/");
+
+        // Firefox bookmarks with integer `type` & nested folders parsed cleanly via single pass
+        let ff_bm_json = r#"{"type": 2, "children": [{"type": 1, "title": "MDN", "uri": "https://developer.mozilla.org/"}]}"#;
+        let parsed_ff_bm = parse_exported_bookmarks_file("ff.json", ff_bm_json);
+        assert_eq!(parsed_ff_bm.len(), 1);
+        assert_eq!(parsed_ff_bm[0].title, "MDN");
+        assert_eq!(parsed_ff_bm[0].url, "https://developer.mozilla.org/");
+
+        // SNSS lazy UTF-16LE decoding handles surrogate-pair emoji on open tab while ignoring closed tabs
+        let mut snss = Vec::new();
+        snss.extend_from_slice(b"SNSS");
+        snss.extend_from_slice(&3u32.to_le_bytes());
+        push_snss_cmd(
+            &mut snss,
+            6,
+            &build_nav_pickle(1, 0, "https://singularity.example/", "Café 🚀"),
+        );
+        push_snss_cmd(
+            &mut snss,
+            6,
+            &build_nav_pickle(2, 0, "https://closed.example/", "Closed Tab"),
+        );
+        push_snss_cmd(&mut snss, 16, &2i32.to_le_bytes());
+
+        let snss_tabs = parse_chromium_snss_session(&snss);
+        assert_eq!(snss_tabs.len(), 1);
+        assert_eq!(snss_tabs[0].url, "https://singularity.example/");
+        assert_eq!(snss_tabs[0].title, "Café 🚀");
     }
 }

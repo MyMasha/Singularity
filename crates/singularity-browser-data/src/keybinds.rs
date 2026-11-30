@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::ops::Bound;
 use std::path::Path;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 /// Maximum number of steps permitted in a single expanded command chain.
@@ -869,8 +871,7 @@ impl KeymapTable {
         }
     }
 
-    /// Returns the base bindings for a preset before `user_overrides` are layered.
-    pub fn preset_bindings(preset: KeymapPreset) -> BTreeMap<String, KeySequence> {
+    fn build_preset_bindings(preset: KeymapPreset) -> BTreeMap<String, KeySequence> {
         let mut map = BTreeMap::new();
         let mut add = |cmd: &str, seq: &str| {
             if let Ok(parsed) = KeySequence::parse(seq) {
@@ -986,9 +987,30 @@ impl KeymapTable {
         map
     }
 
+    /// Returns a lazily cached static reference to the base bindings for `preset`
+    /// before `user_overrides` are layered.
+    pub fn preset_bindings_ref(preset: KeymapPreset) -> &'static BTreeMap<String, KeySequence> {
+        static CHROME_EDGE: OnceLock<BTreeMap<String, KeySequence>> = OnceLock::new();
+        static VIVALDI: OnceLock<BTreeMap<String, KeySequence>> = OnceLock::new();
+        static ARC: OnceLock<BTreeMap<String, KeySequence>> = OnceLock::new();
+        static VIM_MODAL: OnceLock<BTreeMap<String, KeySequence>> = OnceLock::new();
+
+        match preset {
+            KeymapPreset::ChromeEdge => CHROME_EDGE.get_or_init(|| Self::build_preset_bindings(preset)),
+            KeymapPreset::Vivaldi => VIVALDI.get_or_init(|| Self::build_preset_bindings(preset)),
+            KeymapPreset::Arc => ARC.get_or_init(|| Self::build_preset_bindings(preset)),
+            KeymapPreset::VimModal => VIM_MODAL.get_or_init(|| Self::build_preset_bindings(preset)),
+        }
+    }
+
+    /// Returns the base bindings for a preset before `user_overrides` are layered.
+    pub fn preset_bindings(preset: KeymapPreset) -> BTreeMap<String, KeySequence> {
+        Self::preset_bindings_ref(preset).clone()
+    }
+
     /// Computes effective command -> sequence map after applying `user_overrides`.
     pub fn effective_bindings(&self) -> BTreeMap<String, KeySequence> {
-        let mut effective = Self::preset_bindings(self.preset);
+        let mut effective = Self::preset_bindings_ref(self.preset).clone();
         for (cmd_id, override_seq) in &self.user_overrides {
             match override_seq {
                 Some(seq) => {
@@ -1026,7 +1048,12 @@ impl KeymapTable {
     }
 
     pub fn binding_for(&self, command_id: &str) -> Option<KeySequence> {
-        self.effective_bindings().remove(command_id)
+        if let Some(override_opt) = self.user_overrides.get(command_id) {
+            return override_opt.clone();
+        }
+        Self::preset_bindings_ref(self.preset)
+            .get(command_id)
+            .cloned()
     }
 
     /// Resolves an active multi-chord key buffer into an exact match, pending prefix, or no match.
@@ -1034,18 +1061,62 @@ impl KeymapTable {
         if buffer.is_empty() {
             return ChordResolution::NoMatch;
         }
-        let effective = self.effective_bindings();
-        let mut prefix_candidates = Vec::new();
-        for (cmd_id, seq) in &effective {
-            if seq.0 == buffer {
-                return ChordResolution::Matched(cmd_id.clone());
+        let preset = Self::preset_bindings_ref(self.preset);
+        if self.user_overrides.is_empty() {
+            let mut prefix_candidates: Vec<&str> = Vec::new();
+            for (cmd_id, seq) in preset {
+                if seq.0 == buffer {
+                    return ChordResolution::Matched(cmd_id.clone());
+                }
+                if seq.len() > buffer.len() && seq.starts_with(buffer) {
+                    prefix_candidates.push(cmd_id.as_str());
+                }
             }
-            if seq.len() > buffer.len() && seq.starts_with(buffer) {
-                prefix_candidates.push(cmd_id.clone());
+            return if !prefix_candidates.is_empty() {
+                ChordResolution::PendingPrefix(
+                    prefix_candidates.into_iter().map(str::to_string).collect(),
+                )
+            } else {
+                ChordResolution::NoMatch
+            };
+        }
+
+        let mut exact_match: Option<&str> = None;
+        let mut prefix_candidates: Vec<&str> = Vec::new();
+        for (cmd_id, seq) in preset {
+            if self.user_overrides.contains_key(cmd_id) {
+                continue;
+            }
+            if seq.0 == buffer {
+                exact_match = Some(match exact_match {
+                    Some(prev) if prev < cmd_id.as_str() => prev,
+                    _ => cmd_id.as_str(),
+                });
+            } else if exact_match.is_none() && seq.len() > buffer.len() && seq.starts_with(buffer) {
+                prefix_candidates.push(cmd_id.as_str());
             }
         }
-        if !prefix_candidates.is_empty() {
-            ChordResolution::PendingPrefix(prefix_candidates)
+        for (cmd_id, override_seq) in &self.user_overrides {
+            let Some(seq) = override_seq else {
+                continue;
+            };
+            if seq.0 == buffer {
+                exact_match = Some(match exact_match {
+                    Some(prev) if prev < cmd_id.as_str() => prev,
+                    _ => cmd_id.as_str(),
+                });
+            } else if exact_match.is_none() && seq.len() > buffer.len() && seq.starts_with(buffer) {
+                prefix_candidates.push(cmd_id.as_str());
+            }
+        }
+
+        if let Some(cmd_id) = exact_match {
+            ChordResolution::Matched(cmd_id.to_string())
+        } else if !prefix_candidates.is_empty() {
+            prefix_candidates.sort_unstable();
+            ChordResolution::PendingPrefix(
+                prefix_candidates.into_iter().map(str::to_string).collect(),
+            )
         } else {
             ChordResolution::NoMatch
         }
@@ -1054,29 +1125,44 @@ impl KeymapTable {
     /// Detects both exact duplicate shortcuts and prefix-shadowing conflicts
     /// (e.g., `Ctrl+K` shadowing `Ctrl+K, Ctrl+S`).
     pub fn find_conflicts(&self) -> Vec<KeyConflict> {
-        let effective = self.effective_bindings();
-        let mut by_seq: BTreeMap<KeySequence, Vec<String>> = BTreeMap::new();
-        for (cmd_id, seq) in &effective {
-            by_seq.entry(seq.clone()).or_default().push(cmd_id.clone());
+        let preset = Self::preset_bindings_ref(self.preset);
+        let mut by_seq: BTreeMap<&KeySequence, Vec<&str>> = BTreeMap::new();
+        for (cmd_id, seq) in preset {
+            if !self.user_overrides.contains_key(cmd_id) {
+                by_seq.entry(seq).or_default().push(cmd_id.as_str());
+            }
+        }
+        for (cmd_id, override_seq) in &self.user_overrides {
+            if let Some(seq) = override_seq {
+                by_seq.entry(seq).or_default().push(cmd_id.as_str());
+            }
         }
 
         let mut conflicts = Vec::new();
-        for (seq, cmds) in &by_seq {
-            let mut shadowed = Vec::new();
-            for (other_seq, other_cmds) in &by_seq {
-                if other_seq.len() > seq.len() && other_seq.starts_with(&seq.0) {
-                    shadowed.extend(other_cmds.iter().cloned());
+        for (&seq, cmds) in &by_seq {
+            let mut shadowed: Vec<&str> = Vec::new();
+            for (&other_seq, other_cmds) in
+                by_seq.range::<KeySequence, _>((Bound::Excluded(seq), Bound::Unbounded))
+            {
+                if other_seq.starts_with(&seq.0) {
+                    shadowed.extend(other_cmds.iter().copied());
+                } else {
+                    break;
                 }
             }
-            shadowed.sort();
-            shadowed.dedup();
 
             if cmds.len() > 1 || !shadowed.is_empty() {
+                let mut command_ids: Vec<String> = cmds.iter().map(|s| (*s).to_string()).collect();
+                command_ids.sort();
+                shadowed.sort_unstable();
+                shadowed.dedup();
+                let shadowed_command_ids: Vec<String> =
+                    shadowed.into_iter().map(str::to_string).collect();
                 conflicts.push(KeyConflict {
                     sequence: seq.clone(),
-                    command_ids: cmds.clone(),
-                    is_prefix_shadow: !shadowed.is_empty(),
-                    shadowed_command_ids: shadowed,
+                    command_ids,
+                    is_prefix_shadow: !shadowed_command_ids.is_empty(),
+                    shadowed_command_ids,
                 });
             }
         }
@@ -1998,5 +2084,90 @@ mod tests {
             "expected TooManySteps for exponential empty-chain DAG, got: {:?}",
             err
         );
+    }
+
+    #[test]
+    fn test_opt06_preset_oncelock_direct_resolution_and_range_conflicts() {
+        for preset in [
+            KeymapPreset::ChromeEdge,
+            KeymapPreset::Vivaldi,
+            KeymapPreset::Arc,
+            KeymapPreset::VimModal,
+        ] {
+            let r1 = KeymapTable::preset_bindings_ref(preset);
+            let r2 = KeymapTable::preset_bindings_ref(preset);
+            assert!(
+                std::ptr::eq(r1, r2),
+                "preset_bindings_ref({:?}) must return the same OnceLock static map",
+                preset
+            );
+            assert_eq!(KeymapTable::preset_bindings(preset), *r1);
+        }
+
+        // Test resolve_input & binding_for with overrides, unbinds, and deterministic tie-breaking
+        let mut table = KeymapTable::from_preset(KeymapPreset::VimModal);
+        table.unbind("split.vertical");
+        assert!(table.binding_for("split.vertical").is_none());
+
+        let sp = KeyChord::parse("Space").unwrap();
+        let w = KeyChord::parse("W").unwrap();
+        let v = KeyChord::parse("V").unwrap();
+        let s = KeyChord::parse("S").unwrap();
+        assert_eq!(table.resolve_input(&[sp.clone(), w.clone(), v.clone()]), ChordResolution::NoMatch);
+        assert_eq!(
+            table.resolve_input(&[sp.clone(), w.clone(), s]),
+            ChordResolution::Matched("split.horizontal".into())
+        );
+
+        // Multi-level prefix shadow: bind a command directly to `Space` and another to `Space, W`
+        table.bind_override_str("aaa.space_shadow", "Space").unwrap();
+        table.bind_override_str("zzz.space_w_shadow", "Space, W").unwrap();
+        // Exact duplicate on `Ctrl+T` -> lexicographically smallest command wins in resolve_input
+        table.bind_override_str("aaa.dup_new_tab", "Ctrl+T").unwrap();
+
+        let ctrl_t = KeyChord::parse("Ctrl+T").unwrap();
+        assert_eq!(
+            table.resolve_input(&[ctrl_t]),
+            ChordResolution::Matched("aaa.dup_new_tab".into())
+        );
+
+        let conflicts = table.find_conflicts();
+        let space_conflict = conflicts
+            .iter()
+            .find(|c| c.sequence.to_canonical_string() == "Space")
+            .expect("Space must be flagged as prefix shadow");
+        assert!(space_conflict.is_prefix_shadow);
+        assert!(space_conflict
+            .shadowed_command_ids
+            .contains(&"split.horizontal".to_string()));
+        assert!(space_conflict
+            .shadowed_command_ids
+            .contains(&"zzz.space_w_shadow".to_string()));
+        assert!(
+            !space_conflict
+                .shadowed_command_ids
+                .contains(&"split.vertical".to_string()),
+            "unbound command must not appear in shadowed_command_ids"
+        );
+
+        let space_w_conflict = conflicts
+            .iter()
+            .find(|c| c.sequence.to_canonical_string() == "Space, W")
+            .expect("Space, W must be flagged as prefix shadow");
+        assert!(space_w_conflict.is_prefix_shadow);
+        assert_eq!(
+            space_w_conflict.shadowed_command_ids,
+            vec!["split.close".to_string(), "split.horizontal".to_string()]
+        );
+
+        let dup_conflict = conflicts
+            .iter()
+            .find(|c| c.sequence.to_canonical_string() == "Ctrl+T")
+            .expect("Ctrl+T duplicate conflict");
+        assert_eq!(
+            dup_conflict.command_ids,
+            vec!["aaa.dup_new_tab".to_string(), "tab.new".to_string()]
+        );
+        assert!(!dup_conflict.is_prefix_shadow);
     }
 }
