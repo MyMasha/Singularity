@@ -7,7 +7,8 @@ use crate::blocker::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 /// Source feed classification for local threat ingestion (zero remote lookups at browse time).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,11 +80,14 @@ pub struct LocalBloomFilter {
 
 impl LocalBloomFilter {
     pub fn with_bit_count(bit_count: usize) -> Self {
-        let clamped_bits = bit_count.max(1024);
-        let words = clamped_bits.div_ceil(64);
+        let clamped_bits = bit_count
+            .max(1024)
+            .checked_next_power_of_two()
+            .unwrap_or(1usize << (usize::BITS - 1));
+        let words = clamped_bits / 64;
         Self {
             bits: vec![0u64; words],
-            bit_count: words * 64,
+            bit_count: clamped_bits,
             item_count: 0,
         }
     }
@@ -105,19 +109,20 @@ impl LocalBloomFilter {
         self.item_count
     }
 
+    #[inline]
     fn positions(&self, digest: &[u8; 32]) -> [usize; 5] {
         let h1 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
         let h2 = u64::from_le_bytes(digest[8..16].try_into().unwrap());
         let h3 = u64::from_le_bytes(digest[16..24].try_into().unwrap());
         let h4 = u64::from_le_bytes(digest[24..32].try_into().unwrap());
         let h5 = h1.wrapping_add(h2.rotate_left(17)) ^ h3.rotate_right(11);
-        let m = self.bit_count as u64;
+        let mask = (self.bit_count - 1) as u64;
         [
-            (h1 % m) as usize,
-            (h2 % m) as usize,
-            (h3 % m) as usize,
-            (h4 % m) as usize,
-            (h5 % m) as usize,
+            (h1 & mask) as usize,
+            (h2 & mask) as usize,
+            (h3 & mask) as usize,
+            (h4 & mask) as usize,
+            (h5 & mask) as usize,
         ]
     }
 }
@@ -127,6 +132,59 @@ struct ThreatIndicatorRecord {
     full_sha256: [u8; 32],
     canonical_indicator: String,
     source: ThreatFeedKind,
+}
+
+#[derive(Debug, Clone)]
+enum PrefixSlot {
+    One(ThreatIndicatorRecord),
+    Many(Vec<ThreatIndicatorRecord>),
+}
+
+impl PrefixSlot {
+    fn insert_unique(&mut self, record: ThreatIndicatorRecord) -> bool {
+        match self {
+            PrefixSlot::One(existing) => {
+                if existing.full_sha256 == record.full_sha256 {
+                    return false;
+                }
+                let prev = std::mem::replace(
+                    existing,
+                    ThreatIndicatorRecord {
+                        full_sha256: [0u8; 32],
+                        canonical_indicator: String::new(),
+                        source: ThreatFeedKind::Badware,
+                    },
+                );
+                *self = PrefixSlot::Many(vec![prev, record]);
+                true
+            }
+            PrefixSlot::Many(vec) => {
+                if vec.iter().any(|r| r.full_sha256 == record.full_sha256) {
+                    return false;
+                }
+                vec.push(record);
+                true
+            }
+        }
+    }
+
+    fn find(&self, digest: &[u8; 32]) -> Option<&ThreatIndicatorRecord> {
+        match self {
+            PrefixSlot::One(rec) => (rec.full_sha256 == *digest).then_some(rec),
+            PrefixSlot::Many(vec) => vec.iter().find(|r| r.full_sha256 == *digest),
+        }
+    }
+
+    fn for_each_hash<F: FnMut(&[u8; 32])>(&self, mut f: F) {
+        match self {
+            PrefixSlot::One(rec) => f(&rec.full_sha256),
+            PrefixSlot::Many(vec) => {
+                for rec in vec {
+                    f(&rec.full_sha256);
+                }
+            }
+        }
+    }
 }
 
 const DEFAULT_PROTECTED_DOMAINS: &[&str] = &[
@@ -185,8 +243,9 @@ trojan-installer.badware.test
 /// databases, Bloom filter, RFC 3492 IDN homograph checks, and Levenshtein typosquatting.
 pub struct ThreatGuard {
     bloom: LocalBloomFilter,
-    prefix_table: HashMap<[u8; 8], Vec<ThreatIndicatorRecord>>,
+    prefix_table: HashMap<[u8; 8], PrefixSlot>,
     protected_domains: Vec<String>,
+    protected_domains_set: HashSet<String>,
     session_exceptions: HashSet<String>,
 }
 
@@ -208,13 +267,16 @@ impl ThreatGuard {
 
     /// Creates an empty guard with default protected brand domains but no preloaded threat feeds.
     pub fn empty() -> Self {
+        let protected_domains: Vec<String> = DEFAULT_PROTECTED_DOMAINS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let protected_domains_set: HashSet<String> = protected_domains.iter().cloned().collect();
         Self {
             bloom: LocalBloomFilter::with_bit_count(65_536),
             prefix_table: HashMap::new(),
-            protected_domains: DEFAULT_PROTECTED_DOMAINS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            protected_domains,
+            protected_domains_set,
             session_exceptions: HashSet::new(),
         }
     }
@@ -223,6 +285,9 @@ impl ThreatGuard {
     /// (URLHaus, PhishTank, OpenPhish, Badware) into the local Bloom filter and SHA-256 prefix table.
     pub fn ingest_threat_feed(&mut self, kind: ThreatFeedKind, raw_entries: &str) -> usize {
         let mut added = 0usize;
+        let base_count = self.bloom.item_count();
+        let mut needs_rebuild = false;
+
         for line in raw_entries.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
@@ -236,23 +301,49 @@ impl ThreatGuard {
             let mut prefix = [0u8; 8];
             prefix.copy_from_slice(&digest[..8]);
 
-            let bucket = self.prefix_table.entry(prefix).or_default();
-            if !bucket.iter().any(|r| r.full_sha256 == digest) {
-                self.bloom.insert_hash(&digest);
-                bucket.push(ThreatIndicatorRecord {
-                    full_sha256: digest,
-                    canonical_indicator: canonical,
-                    source: kind.clone(),
-                });
+            let record = ThreatIndicatorRecord {
+                full_sha256: digest,
+                canonical_indicator: canonical,
+                source: kind.clone(),
+            };
+            let inserted = match self.prefix_table.entry(prefix) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(PrefixSlot::One(record));
+                    true
+                }
+                Entry::Occupied(mut occupied) => occupied.get_mut().insert_unique(record),
+            };
+
+            if inserted {
                 added += 1;
+                let new_total = base_count.saturating_add(added);
+                if needs_rebuild || new_total.saturating_mul(10) > self.bloom.bit_count {
+                    needs_rebuild = true;
+                } else {
+                    self.bloom.insert_hash(&digest);
+                }
             }
         }
+
+        if needs_rebuild {
+            let new_total = base_count.saturating_add(added);
+            let target_bits = new_total
+                .saturating_mul(10)
+                .checked_next_power_of_two()
+                .unwrap_or(1usize << (usize::BITS - 1));
+            let mut rebuilt = LocalBloomFilter::with_bit_count(target_bits);
+            for slot in self.prefix_table.values() {
+                slot.for_each_hash(|hash| rebuilt.insert_hash(hash));
+            }
+            self.bloom = rebuilt;
+        }
+
         added
     }
 
     pub fn add_protected_domain(&mut self, domain: &str) {
         let norm = extract_etld_plus_one(domain);
-        if !norm.is_empty() && !self.protected_domains.contains(&norm) {
+        if !norm.is_empty() && self.protected_domains_set.insert(norm.clone()) {
             self.protected_domains.push(norm);
         }
     }
@@ -327,13 +418,18 @@ impl ThreatGuard {
         }
 
         // 2. Bloom filter + SHA-256 prefix verification (full canonical URL, then host labels)
-        if let Some(rec) = self.lookup_indicator(&canonical_url) {
-            return record_to_verdict(rec);
-        }
-        let host_hierarchy = DomainHierarchy::from_host(&host);
-        for &candidate_host in host_hierarchy.as_slice() {
-            if let Some(rec) = self.lookup_indicator(candidate_host) {
+        if self.bloom.item_count() > 0 {
+            if let Some(rec) = self.lookup_indicator(&canonical_url) {
                 return record_to_verdict(rec);
+            }
+            let host_hierarchy = DomainHierarchy::from_host(&host);
+            for &candidate_host in host_hierarchy.as_slice() {
+                if candidate_host == canonical_url {
+                    continue;
+                }
+                if let Some(rec) = self.lookup_indicator(candidate_host) {
+                    return record_to_verdict(rec);
+                }
             }
         }
 
@@ -360,8 +456,8 @@ impl ThreatGuard {
         }
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&digest[..8]);
-        let bucket = self.prefix_table.get(&prefix)?;
-        bucket.iter().find(|r| r.full_sha256 == digest)
+        let slot = self.prefix_table.get(&prefix)?;
+        slot.find(&digest)
     }
 
     fn check_idn_homograph(&self, raw_host: &str) -> Option<ThreatVerdict> {
@@ -414,10 +510,8 @@ impl ThreatGuard {
 
         let skeleton = confusable_ascii_skeleton(&decoded_host);
         let skeleton_etld = registrable_suffix(&skeleton);
-        let impersonates_protected = self
-            .protected_domains
-            .iter()
-            .any(|p| p == skeleton_etld || p == &skeleton);
+        let impersonates_protected = self.protected_domains_set.contains(skeleton_etld)
+            || self.protected_domains_set.contains(&skeleton);
 
         if mixed_scripts || impersonates_protected {
             return Some(ThreatVerdict::IdnHomograph {
@@ -437,19 +531,16 @@ impl ThreatGuard {
         if etld.is_empty() || etld.len() > MAX_DNS_HOSTNAME_BYTES {
             return None;
         }
-        // Legitimate exact domain or subdomain of a protected domain is safe.
-        if self.protected_domains.iter().any(|p| p == etld) {
+        // Legitimate exact domain or subdomain of a protected domain is safe (O(1) fast-path).
+        if self.protected_domains_set.contains(etld) {
             return None;
         }
 
+        // Visual ASCII lookalike match (e.g. `paypa1.com`, `g00gle.com`, `arnazon.com`).
+        // Zero heap allocation when `etld` contains no ASCII lookalike patterns.
         let ascii_lookalike = ascii_homoglyph_skeleton(etld);
-        let cand_stem = etld.split('.').next().unwrap_or(etld);
-
-        for protected in &self.protected_domains {
-            let prot_stem = protected.split('.').next().unwrap_or(protected);
-
-            // Visual ASCII lookalike match (e.g. `paypa1.com`, `g00gle.com`, `arnazon.com`)
-            if ascii_lookalike == *protected {
+        if let Cow::Owned(ref skel) = ascii_lookalike {
+            if let Some(protected) = self.protected_domains_set.get(skel.as_str()) {
                 let dist = levenshtein_distance(etld, protected).max(1);
                 return Some(ThreatVerdict::Typosquat {
                     suspicious_host: host.to_string(),
@@ -457,8 +548,16 @@ impl ThreatGuard {
                     edit_distance: dist,
                 });
             }
+        }
 
-            if cand_stem.len() < 4 || prot_stem.len() < 4 {
+        let cand_stem = etld.split('.').next().unwrap_or(etld);
+        if cand_stem.len() < 4 {
+            return None;
+        }
+
+        for protected in &self.protected_domains {
+            let prot_stem = protected.split('.').next().unwrap_or(protected);
+            if prot_stem.len() < 4 {
                 continue;
             }
             let max_allowed_dist = if protected.len() >= 11 { 2 } else { 1 };
@@ -466,13 +565,14 @@ impl ThreatGuard {
             if etld.len().abs_diff(protected.len()) > max_allowed_dist {
                 continue;
             }
-            let dist = levenshtein_distance(etld, protected);
-            if dist > 0 && dist <= max_allowed_dist {
-                return Some(ThreatVerdict::Typosquat {
-                    suspicious_host: host.to_string(),
-                    impersonated_domain: protected.clone(),
-                    edit_distance: dist,
-                });
+            if let Some(dist) = levenshtein_bounded_ascii(etld, protected, max_allowed_dist) {
+                if dist > 0 {
+                    return Some(ThreatVerdict::Typosquat {
+                        suspicious_host: host.to_string(),
+                        impersonated_domain: protected.clone(),
+                        edit_distance: dist,
+                    });
+                }
             }
         }
         None
@@ -659,6 +759,102 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
         prev[..=b_len].copy_from_slice(&curr[..=b_len]);
     }
     prev[b_len]
+}
+
+/// Computes exact Levenshtein distance up to `max_dist` (returns `None` when distance > `max_dist`)
+/// using Ukkonen's banded DP algorithm with band width `2 * max_dist + 1 <= 5` (zero heap allocs,
+/// zero 4 KiB stack memset) and immediate row-minimum cutoff.
+fn levenshtein_bounded_ascii(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    if a == b {
+        return Some(0);
+    }
+    if !a.is_ascii() || !b.is_ascii() || max_dist > 2 {
+        let d = levenshtein_distance(a, b);
+        return (d <= max_dist).then_some(d);
+    }
+    if a.len() > MAX_DNS_HOSTNAME_BYTES || b.len() > MAX_DNS_HOSTNAME_BYTES {
+        return None;
+    }
+
+    let mut ab = a.as_bytes();
+    let mut bb = b.as_bytes();
+    while !ab.is_empty() && !bb.is_empty() && ab[0] == bb[0] {
+        ab = &ab[1..];
+        bb = &bb[1..];
+    }
+    while !ab.is_empty() && !bb.is_empty() && ab[ab.len() - 1] == bb[bb.len() - 1] {
+        ab = &ab[..ab.len() - 1];
+        bb = &bb[..bb.len() - 1];
+    }
+
+    let m = ab.len();
+    let n = bb.len();
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_dist).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_dist).then_some(m);
+    }
+    if max_dist == 0 {
+        return None;
+    }
+
+    let k = max_dist;
+    let band_width = 2 * k + 1;
+    let inf = max_dist + 1;
+    let mut prev = [inf; 5];
+    let mut curr = [inf; 5];
+
+    // Base row i = 0: column j = d - k for d in k..band_width
+    for (d, slot) in prev.iter_mut().enumerate().take(band_width).skip(k) {
+        let j = d - k;
+        if j <= n {
+            *slot = j;
+        }
+    }
+
+    for i in 1..=m {
+        let d_start = k.saturating_sub(i);
+        let d_end = (n + k - i).min(2 * k);
+        for slot in curr.iter_mut().take(band_width) {
+            *slot = inf;
+        }
+
+        let mut row_min = inf;
+        let ca = ab[i - 1];
+        for d in d_start..=d_end {
+            let j = i + d - k;
+            let val = if j == 0 {
+                i
+            } else {
+                let cost = usize::from(ca != bb[j - 1]);
+                let sub = prev[d] + cost;
+                let del = if d + 1 < band_width {
+                    prev[d + 1] + 1
+                } else {
+                    inf
+                };
+                let ins = if d > 0 { curr[d - 1] + 1 } else { inf };
+                sub.min(del).min(ins)
+            };
+            curr[d] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+
+        if row_min > max_dist {
+            return None;
+        }
+        prev = curr;
+    }
+
+    let final_d = n + k - m;
+    let dist = prev[final_d];
+    (dist <= max_dist).then_some(dist)
 }
 
 /// Decodes any `xn--` Punycode labels in `hostname` into Unicode per RFC 3492.
@@ -849,7 +1045,17 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
     out
 }
 
-fn ascii_homoglyph_skeleton(domain: &str) -> String {
+fn ascii_homoglyph_skeleton(domain: &str) -> Cow<'_, str> {
+    let bytes = domain.as_bytes();
+    let has_lookalike = bytes.iter().enumerate().any(|(i, &b)| {
+        matches!(b, b'0' | b'1' | b'3' | b'5')
+            || (b == b'r' && bytes.get(i + 1) == Some(&b'n'))
+            || (b == b'v' && bytes.get(i + 1) == Some(&b'v'))
+    });
+    if !has_lookalike {
+        return Cow::Borrowed(domain);
+    }
+
     let mut out = String::with_capacity(domain.len());
     let mut chars = domain.chars().peekable();
     while let Some(c) = chars.next() {
@@ -869,7 +1075,7 @@ fn ascii_homoglyph_skeleton(domain: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -996,5 +1202,199 @@ mod tests {
         let huge_a = "a".repeat(300);
         let huge_b = "b".repeat(300);
         assert!(levenshtein_distance(&huge_a, &huge_b) >= 253);
+    }
+
+    #[test]
+    fn test_bloom_auto_resize_20k_signatures_low_fpr_and_prefix_slot() {
+        let mut guard = ThreatGuard::empty();
+        assert_eq!(guard.signature_count(), 0);
+        assert!(guard.bloom.bit_count.is_power_of_two());
+
+        // Short-circuit when empty still detects typosquat & IDN homograph without panicking
+        assert_eq!(guard.evaluate_url("https://example.com/"), ThreatVerdict::Safe);
+        assert!(matches!(
+            guard.evaluate_url("https://g00gle.com/"),
+            ThreatVerdict::Typosquat {
+                impersonated_domain,
+                ..
+            } if impersonated_domain == "google.com"
+        ));
+
+        // Build a 20,000-entry threat feed
+        let mut feed = String::with_capacity(20_000 * 32);
+        for i in 0..20_000usize {
+            use std::fmt::Write;
+            let _ = writeln!(feed, "malicious-host-{i}.threat-feed.test");
+        }
+        let added = guard.ingest_threat_feed(ThreatFeedKind::UrlHaus, &feed);
+        assert_eq!(added, 20_000);
+        assert_eq!(guard.signature_count(), 20_000);
+        assert!(guard.bloom.bit_count.is_power_of_two());
+        assert!(
+            guard.bloom.bit_count >= 20_000 * 10,
+            "bloom bit_count {} must be >= 10x items",
+            guard.bloom.bit_count
+        );
+
+        // Zero false negatives on ingested entries (including bare host where candidate_host == canonical_url)
+        for i in [0usize, 1, 42, 6_553, 13_107, 19_999] {
+            let url = format!("https://malicious-host-{i}.threat-feed.test/");
+            assert!(
+                matches!(guard.evaluate_url(&url), ThreatVerdict::Malware { .. }),
+                "missing ingested signature {i}"
+            );
+            let sub_url = format!("https://sub.malicious-host-{i}.threat-feed.test/payload.exe");
+            assert!(
+                matches!(guard.evaluate_url(&sub_url), ThreatVerdict::Malware { .. }),
+                "missing subdomain match for signature {i}"
+            );
+        }
+
+        // Measure Bloom filter false positive rate across 10,000 non-member domains (< 2%)
+        let probe_count = 10_000usize;
+        let mut false_positives = 0usize;
+        for i in 0..probe_count {
+            let probe = format!("benign-probe-{i}.clean-domain.test");
+            let digest = sha256_bytes(probe.as_bytes());
+            if guard.bloom.might_contain_hash(&digest) {
+                false_positives += 1;
+            }
+        }
+        let fpr = (false_positives as f64) / (probe_count as f64);
+        assert!(
+            fpr < 0.02,
+            "Bloom FPR {:.4} ({}/{}) exceeded 2% threshold",
+            fpr,
+            false_positives,
+            probe_count
+        );
+
+        // Verify PrefixSlot::One -> PrefixSlot::Many upgrade works on forced 8-byte prefix collision
+        let mut slot = PrefixSlot::One(ThreatIndicatorRecord {
+            full_sha256: [1u8; 32],
+            canonical_indicator: "a.test".into(),
+            source: ThreatFeedKind::PhishTank,
+        });
+        assert!(!slot.insert_unique(ThreatIndicatorRecord {
+            full_sha256: [1u8; 32],
+            canonical_indicator: "a.test".into(),
+            source: ThreatFeedKind::PhishTank,
+        }));
+        let mut second_hash = [1u8; 32];
+        second_hash[31] = 2;
+        assert!(slot.insert_unique(ThreatIndicatorRecord {
+            full_sha256: second_hash,
+            canonical_indicator: "b.test".into(),
+            source: ThreatFeedKind::UrlHaus,
+        }));
+        assert!(matches!(slot, PrefixSlot::Many(ref v) if v.len() == 2));
+        assert_eq!(slot.find(&[1u8; 32]).unwrap().canonical_indicator, "a.test");
+        assert_eq!(slot.find(&second_hash).unwrap().canonical_indicator, "b.test");
+    }
+
+    #[test]
+    fn test_levenshtein_bounded_ascii_parity_and_cow_homoglyph_skeleton() {
+        // Zero-allocation Cow::Borrowed when no ASCII lookalike patterns exist
+        assert!(matches!(
+            ascii_homoglyph_skeleton("example.com"),
+            Cow::Borrowed("example.com")
+        ));
+        assert!(matches!(
+            ascii_homoglyph_skeleton("google.com"),
+            Cow::Borrowed("google.com")
+        ));
+        assert!(matches!(
+            ascii_homoglyph_skeleton("arnazon.com"),
+            Cow::Owned(ref s) if s == "amazon.com"
+        ));
+        assert!(matches!(
+            ascii_homoglyph_skeleton("vvikipedia.org"),
+            Cow::Owned(ref s) if s == "wikipedia.org"
+        ));
+        assert!(matches!(
+            ascii_homoglyph_skeleton("paypa1.com"),
+            Cow::Owned(ref s) if s == "paypal.com"
+        ));
+
+        // Exhaustive parity between levenshtein_bounded_ascii and levenshtein_distance for k in {1, 2}
+        let corpus = [
+            "",
+            "a",
+            "ab",
+            "ba",
+            "abc",
+            "acb",
+            "abcd",
+            "google.com",
+            "goggle.com",
+            "googel.com",
+            "gooogle.com",
+            "gogle.com",
+            "ggoogle.com",
+            "googl.com",
+            "g00gle.com",
+            "facebook.com",
+            "facebok.com",
+            "faceboook.com",
+            "faecbook.com",
+            "faceb00k.com",
+            "microsoft.com",
+            "microsft.com",
+            "rnicrosoft.com",
+            "micr0s0ft.com",
+            "bankofamerica.com",
+            "bankofmerica.com",
+            "bnkofamerica.com",
+            "completely-unrelated.org",
+            "abcdef",
+            "bcdefg",
+            "xabcdef",
+            "abcdefy",
+            "abxdef",
+            "axbxcx",
+        ];
+
+        for &a in &corpus {
+            for &b in &corpus {
+                let exact = levenshtein_distance(a, b);
+                for k in [1usize, 2usize] {
+                    let expected = (exact <= k).then_some(exact);
+                    let got = levenshtein_bounded_ascii(a, b, k);
+                    assert_eq!(
+                        got, expected,
+                        "parity mismatch for ({:?}, {:?}, k={}): exact={}",
+                        a, b, k, exact
+                    );
+                }
+            }
+        }
+
+        // Verify typosquat/homograph/malware verdicts remain intact
+        let guard = ThreatGuard::default();
+        assert!(matches!(
+            guard.evaluate_url("https://arnazon.com/login"),
+            ThreatVerdict::Typosquat {
+                impersonated_domain,
+                ..
+            } if impersonated_domain == "amazon.com"
+        ));
+        assert!(matches!(
+            guard.evaluate_url("https://bankofmerica.com/"),
+            ThreatVerdict::Typosquat {
+                impersonated_domain,
+                edit_distance: 1,
+                ..
+            } if impersonated_domain == "bankofamerica.com"
+        ));
+        assert!(matches!(
+            guard.evaluate_url("https://bnkofmerica.com/"),
+            ThreatVerdict::Typosquat {
+                impersonated_domain,
+                edit_distance: 2,
+                ..
+            } if impersonated_domain == "bankofamerica.com"
+        ));
+        assert_eq!(guard.evaluate_url("https://amazon.com/"), ThreatVerdict::Safe);
+        assert_eq!(guard.evaluate_url("https://aws.amazon.com/"), ThreatVerdict::Safe);
     }
 }
