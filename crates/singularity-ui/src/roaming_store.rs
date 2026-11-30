@@ -269,6 +269,61 @@ struct WindowSessionFileRef<'a> {
     closed_while_other_live: bool,
 }
 
+/// Lightweight header deserialized by `has_other_live_windows_at` so checking for sibling live
+/// windows never allocates or parses `tabs`/`tab_groups`/`geometry`.
+#[derive(Deserialize)]
+struct WindowSessionHeader {
+    window_id: String,
+    pid: u32,
+}
+
+/// Borrowing view of the session-relevant subset of a window snapshot used to compute a separate
+/// digest for `sessions/<window_id>.json` (excluding `history`, `theme_id`, `bookmarks`, etc.).
+#[derive(Serialize)]
+struct WindowSessionDigestView<'a> {
+    active_tab_index: usize,
+    tabs: &'a [SavedTabEntry],
+    tab_groups: &'a [SavedTabGroup],
+    geometry: WindowGeometry,
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compute_window_session_digest(
+    profile: &UserProfile,
+    geometry: WindowGeometry,
+) -> Option<[u8; 32]> {
+    let view = WindowSessionDigestView {
+        active_tab_index: profile.active_tab_index,
+        tabs: &profile.saved_tabs,
+        tab_groups: &profile.saved_tab_groups,
+        geometry,
+    };
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &view).ok()?;
+    Some(writer.0.finalize().into())
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowSessionFile {
     pub window_id: String,
@@ -788,6 +843,30 @@ fn load_window_session_file(path: &Path) -> Option<WindowSessionFile> {
         }
     }
     None
+}
+
+fn load_window_session_header(path: &Path) -> Option<WindowSessionHeader> {
+    if let Ok(raw) = std::fs::read(path) {
+        if let Ok(parsed) = serde_json::from_slice::<WindowSessionHeader>(&raw) {
+            return Some(parsed);
+        }
+    }
+    let bak = path.with_extension("json.bak");
+    if let Ok(raw) = std::fs::read(&bak) {
+        if let Ok(parsed) = serde_json::from_slice::<WindowSessionHeader>(&raw) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Atomically writes an encrypted vault envelope directly to `path` so callers can persist
+/// sealed vault envelopes without holding `shell_mutex`.
+pub(crate) fn write_vault_envelope_at_path(
+    path: &Path,
+    encrypted_envelope: &str,
+) -> Result<(), String> {
+    atomic_write(path, encrypted_envelope.as_bytes())
 }
 
 /// High-level manager for `%APPDATA%\.singularity` encrypted tokens, user profile, settings, and vault.
@@ -1540,7 +1619,12 @@ impl RoamingSingularityStore {
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Some(sess) = load_window_session_file(&p) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if stem == "crash_checkpoint" || stem == own_window_id {
+                    continue;
+                }
+            }
+            if let Some(sess) = load_window_session_header(&p) {
                 if sess.window_id != own_window_id
                     && sess.pid != current_pid
                     && is_process_alive(sess.pid)
@@ -1591,19 +1675,22 @@ impl RoamingSingularityStore {
         profile: &UserProfile,
         geometry: WindowGeometry,
         write_backup: bool,
+        write_session: bool,
         pre_serialized_json: Option<Vec<u8>>,
     ) -> Result<(), String> {
         if !is_valid_window_id(window_id) {
             return Err("Invalid window_id".into());
         }
-        let _ = Self::write_window_session_snapshot(
-            root_dir,
-            window_id,
-            profile,
-            geometry,
-            false,
-            write_backup,
-        );
+        if write_session {
+            let _ = Self::write_window_session_snapshot(
+                root_dir,
+                window_id,
+                profile,
+                geometry,
+                false,
+                write_backup,
+            );
+        }
         // Pre-serialize BEFORE acquiring `.profile.lock` so CPU serialization runs off-lock and
         // avoids cloning `UserProfile` on the common single-window path.
         let mut json = match pre_serialized_json {
@@ -1653,6 +1740,7 @@ impl RoamingSingularityStore {
             profile,
             geometry,
             write_backup,
+            true,
             None,
         )
     }
@@ -1661,14 +1749,25 @@ impl RoamingSingularityStore {
     /// `sessions/<window_id>.json` + `.bak` so multiple simultaneous windows never clash.
     pub fn save_window_session(&self) -> Result<(), String> {
         profile_persist_worker().invalidate_profile_key(&self.root_dir, &self.window_id);
-        Self::write_window_session_snapshot(
+        let res = Self::write_window_session_snapshot(
             &self.root_dir,
             &self.window_id,
             &self.profile,
             self.window_geometry,
             false,
             true,
-        )
+        );
+        if res.is_ok() {
+            if let Some(sdig) = compute_window_session_digest(&self.profile, self.window_geometry) {
+                profile_persist_worker().record_written_session_state(
+                    &self.root_dir,
+                    &self.window_id,
+                    sdig,
+                    true,
+                );
+            }
+        }
+        res
     }
 
     /// Persists or cleans up THIS window's session on clean exit:
@@ -1695,13 +1794,24 @@ impl RoamingSingularityStore {
 
     pub fn save_profile(&self) -> Result<(), String> {
         profile_persist_worker().invalidate_profile_key(&self.root_dir, &self.window_id);
-        Self::write_profile_snapshot(
+        let res = Self::write_profile_snapshot(
             &self.root_dir,
             &self.window_id,
             &self.profile,
             self.window_geometry,
             true,
-        )
+        );
+        if res.is_ok() {
+            if let Some(sdig) = compute_window_session_digest(&self.profile, self.window_geometry) {
+                profile_persist_worker().record_written_session_state(
+                    &self.root_dir,
+                    &self.window_id,
+                    sdig,
+                    true,
+                );
+            }
+        }
+        res
     }
 
     /// Zero-stall non-blocking persistence for hot UI / HTTP paths: clones the in-memory profile
@@ -1716,7 +1826,7 @@ impl RoamingSingularityStore {
         );
     }
 
-    /// Synchronously drains any pending background profile/settings/tokens writes (called on clean shutdown).
+    /// Synchronously drains any pending background profile/settings/tokens/file writes (called on clean shutdown).
     pub fn flush_async_persistence(&self) {
         profile_persist_worker().flush_now();
     }
@@ -1735,6 +1845,24 @@ impl RoamingSingularityStore {
             self.tokens.clone(),
             Zeroizing::new(self.master_key),
         );
+    }
+
+    /// Zero-stall non-blocking coalesced atomic file write (drained by [`flush_async_persistence`]).
+    /// When `write_backup` is `true`, a crash-safe `<file>.bak` mirror is also updated atomically.
+    pub fn schedule_atomic_file_write(&self, path: PathBuf, bytes: Vec<u8>, write_backup: bool) {
+        profile_persist_worker().enqueue_atomic_file(path, bytes, write_backup);
+    }
+
+    /// Zero-stall coalesced custom store persistence callback keyed by `path` (drained by
+    /// [`flush_async_persistence`] and cancelled by [`invalidate_atomic_file_write`]).
+    pub(crate) fn schedule_file_save_fn(&self, path: PathBuf, save_fn: Box<dyn FnOnce() + Send>) {
+        profile_persist_worker().enqueue_file_save_fn(path, save_fn);
+    }
+
+    /// Per-path synchronous barrier: cancels any queued async write for `path` and waits for
+    /// any in-flight worker write targeting `path` to complete before a synchronous write/delete.
+    pub fn invalidate_atomic_file_write(&self, path: &Path) {
+        profile_persist_worker().invalidate_file_path(path);
     }
 
     /// Updates the saved video playback timestamp & scroll offset of the matching saved tab
@@ -1956,6 +2084,8 @@ impl RoamingSingularityStore {
         records: &[singularity_core::DownloadRecord],
     ) -> Result<(), String> {
         const MAX_PERSISTED_DOWNLOADS: usize = 500;
+        let path = self.downloads_history_file_path();
+        self.invalidate_atomic_file_write(&path);
         let slice = if records.len() > MAX_PERSISTED_DOWNLOADS {
             &records[records.len() - MAX_PERSISTED_DOWNLOADS..]
         } else {
@@ -1963,13 +2093,26 @@ impl RoamingSingularityStore {
         };
         let bytes = serde_json::to_vec(slice)
             .map_err(|e| format!("Failed serializing downloads history: {}", e))?;
-        let path = self.downloads_history_file_path();
         if file_bytes_equal(&path, &bytes) {
             return Ok(());
         }
         atomic_write(&path, &bytes)?;
         let _ = atomic_write(&self.root_dir.join("downloads_history.json.bak"), &bytes);
         Ok(())
+    }
+
+    /// Zero-stall coalesced persistence for `downloads_history.json` + `.bak` on the background
+    /// persistence worker (drained by [`flush_async_persistence`]).
+    pub fn schedule_save_downloads_history(&self, records: &[singularity_core::DownloadRecord]) {
+        const MAX_PERSISTED_DOWNLOADS: usize = 500;
+        let slice = if records.len() > MAX_PERSISTED_DOWNLOADS {
+            &records[records.len() - MAX_PERSISTED_DOWNLOADS..]
+        } else {
+            records
+        };
+        if let Ok(bytes) = serde_json::to_vec(slice) {
+            self.schedule_atomic_file_write(self.downloads_history_file_path(), bytes, true);
+        }
     }
 
     fn merge_disk_tokens_unlocked(&mut self) -> bool {
@@ -4709,6 +4852,11 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
+enum PendingFileWrite {
+    AtomicBytes { bytes: Vec<u8>, write_backup: bool },
+    CustomSave(Box<dyn FnOnce() + Send>),
+}
+
 struct PersistQueueState {
     /// Per-`(root_dir, window_id)` dirty profile snapshots so concurrent saves from multiple
     /// windows or during active disk I/O are never overwritten or dropped.
@@ -4717,20 +4865,27 @@ struct PersistQueueState {
     dirty_settings: HashMap<PathBuf, (String, u64)>,
     /// Per-`root_dir` coalesced encrypted `tokens.enc` payloads (encrypted off-lock on worker).
     dirty_tokens: HashMap<PathBuf, (RoamingTokensPlaintext, Zeroizing<[u8; 32]>, u64)>,
+    /// Per-`PathBuf` coalesced generic atomic file writes / custom store snapshots.
+    dirty_files: HashMap<PathBuf, (PendingFileWrite, u64)>,
     /// Keys currently drained by the worker thread and actively being persisted off-lock.
     in_flight_profiles: HashSet<(PathBuf, String)>,
     in_flight_settings: HashSet<PathBuf>,
     in_flight_tokens: HashSet<PathBuf>,
+    in_flight_files: HashSet<PathBuf>,
     /// Cached `(sha256(profile_json), geometry, has_backup)` per `(root_dir, window_id)` so
     /// unchanged snapshots skip redundant disk I/O while synchronous writes/deletes can
     /// invalidate cached entries atomically under `state`.
     last_written_state_by_key: HashMap<(PathBuf, String), ([u8; 32], WindowGeometry, bool)>,
+    /// Separate cached `(sha256(window_session_view), has_backup)` per `(root_dir, window_id)` so
+    /// edits to `history`, `theme_id`, `bookmarks`, etc. do NOT rewrite + fsync `sessions/<wid>.json`.
+    last_written_session_state_by_key: HashMap<(PathBuf, String), ([u8; 32], bool)>,
     /// Monotonic invalidation generations so an in-flight worker write started before a
     /// synchronous barrier never commits stale data or repopulates a stale digest cache entry.
     profile_invalidation_gen_by_key: HashMap<(PathBuf, String), u64>,
     profile_invalidation_gen_by_root: HashMap<PathBuf, u64>,
     settings_invalidation_gen: HashMap<PathBuf, u64>,
     tokens_invalidation_gen: HashMap<PathBuf, u64>,
+    file_invalidation_gen: HashMap<PathBuf, u64>,
     in_flight: usize,
     flush_requested: bool,
     generation: u64,
@@ -4739,7 +4894,10 @@ struct PersistQueueState {
 
 impl PersistQueueState {
     fn is_queues_empty(&self) -> bool {
-        self.dirty.is_empty() && self.dirty_settings.is_empty() && self.dirty_tokens.is_empty()
+        self.dirty.is_empty()
+            && self.dirty_settings.is_empty()
+            && self.dirty_tokens.is_empty()
+            && self.dirty_files.is_empty()
     }
 }
 
@@ -4776,14 +4934,18 @@ impl ProfilePersistWorker {
                     dirty: HashMap::new(),
                     dirty_settings: HashMap::new(),
                     dirty_tokens: HashMap::new(),
+                    dirty_files: HashMap::new(),
                     in_flight_profiles: HashSet::new(),
                     in_flight_settings: HashSet::new(),
                     in_flight_tokens: HashSet::new(),
+                    in_flight_files: HashSet::new(),
                     last_written_state_by_key: HashMap::new(),
+                    last_written_session_state_by_key: HashMap::new(),
                     profile_invalidation_gen_by_key: HashMap::new(),
                     profile_invalidation_gen_by_root: HashMap::new(),
                     settings_invalidation_gen: HashMap::new(),
                     tokens_invalidation_gen: HashMap::new(),
+                    file_invalidation_gen: HashMap::new(),
                     in_flight: 0,
                     flush_requested: false,
                     generation: 0,
@@ -4804,7 +4966,14 @@ impl ProfilePersistWorker {
                     let mut last_written_gen_by_key: HashMap<(PathBuf, String), u64> =
                         HashMap::new();
                     loop {
-                        let (batch, settings_batch, tokens_batch, batch_max_gen, force_bak) = {
+                        let (
+                            batch,
+                            settings_batch,
+                            tokens_batch,
+                            files_batch,
+                            batch_max_gen,
+                            force_bak,
+                        ) = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 while st.is_queues_empty() {
@@ -4872,25 +5041,47 @@ impl ProfilePersistWorker {
                             for (root_dir, _, _, _) in &tokens_batch {
                                 st.in_flight_tokens.insert(root_dir.clone());
                             }
+                            let files_batch: Vec<(PathBuf, PendingFileWrite, u64)> = st
+                                .dirty_files
+                                .drain()
+                                .map(|(path, (payload, gen_id))| (path, payload, gen_id))
+                                .collect();
+                            for (path, _, _) in &files_batch {
+                                st.in_flight_files.insert(path.clone());
+                            }
 
                             let max_profile_gen = batch.iter().map(|e| e.4).max().unwrap_or(0);
                             let max_settings_gen =
                                 settings_batch.iter().map(|e| e.2).max().unwrap_or(0);
                             let max_tokens_gen =
                                 tokens_batch.iter().map(|e| e.3).max().unwrap_or(0);
+                            let max_files_gen =
+                                files_batch.iter().map(|e| e.2).max().unwrap_or(0);
                             let batch_max_gen = max_profile_gen
                                 .max(max_settings_gen)
                                 .max(max_tokens_gen)
+                                .max(max_files_gen)
                                 .max(st.flushed_generation);
                             let force_bak = st.flush_requested;
-                            let total_items =
-                                batch.len() + settings_batch.len() + tokens_batch.len();
+                            let total_items = batch.len()
+                                + settings_batch.len()
+                                + tokens_batch.len()
+                                + files_batch.len();
                             st.in_flight += total_items;
-                            (batch, settings_batch, tokens_batch, batch_max_gen, force_bak)
+                            (
+                                batch,
+                                settings_batch,
+                                tokens_batch,
+                                files_batch,
+                                batch_max_gen,
+                                force_bak,
+                            )
                         };
 
-                        let batch_len =
-                            batch.len() + settings_batch.len() + tokens_batch.len();
+                        let batch_len = batch.len()
+                            + settings_batch.len()
+                            + tokens_batch.len()
+                            + files_batch.len();
                         let ordered_batch =
                             sort_and_filter_persist_batch(batch, &last_written_gen_by_key);
                         let mut wrote_backup = false;
@@ -4898,7 +5089,7 @@ impl ProfilePersistWorker {
                             let write_backup =
                                 force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
                             let key = (root_dir.clone(), window_id.clone());
-                            let (key_superseded, cached_state) = {
+                            let (key_superseded, cached_state, cached_session_state) = {
                                 let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                                 let superseded = st
                                     .profile_invalidation_gen_by_key
@@ -4913,7 +5104,12 @@ impl ProfilePersistWorker {
                                 } else {
                                     st.last_written_state_by_key.get(&key).copied()
                                 };
-                                (superseded, cached)
+                                let cached_sess = if superseded || root_invalidated {
+                                    None
+                                } else {
+                                    st.last_written_session_state_by_key.get(&key).copied()
+                                };
+                                (superseded, cached, cached_sess)
                             };
                             if key_superseded {
                                 last_written_gen_by_key.insert(key, gen_id);
@@ -4922,21 +5118,36 @@ impl ProfilePersistWorker {
                             let pre_json = serialize_user_profile_prealloc(&profile).ok();
                             let digest_opt: Option<[u8; 32]> =
                                 pre_json.as_deref().map(|b| Sha256::digest(b).into());
+                            let session_digest_opt: Option<[u8; 32]> =
+                                compute_window_session_digest(&profile, geometry);
+                            let session_exists =
+                                RoamingSingularityStore::window_session_path_checked(
+                                    &root_dir.join("sessions"),
+                                    &window_id,
+                                )
+                                .is_ok_and(|p| p.is_file());
+                            let skip_session_write = match (session_digest_opt, cached_session_state)
+                            {
+                                (Some(sdig), Some((prev_sdig, prev_shas_bak))) => {
+                                    let sess_bak_satisfied = !write_backup
+                                        || prev_shas_bak
+                                        || profile.saved_tabs.is_empty();
+                                    prev_sdig == sdig && sess_bak_satisfied && session_exists
+                                }
+                                _ => false,
+                            };
+                            let write_session = !skip_session_write;
+
                             if let (Some(digest), Some((prev_digest, prev_geom, prev_has_bak))) =
                                 (digest_opt, cached_state)
                             {
                                 let bak_satisfied = !write_backup
                                     || prev_has_bak
                                     || profile.saved_tabs.is_empty();
-                                let session_exists =
-                                    RoamingSingularityStore::window_session_path_checked(
-                                        &root_dir.join("sessions"),
-                                        &window_id,
-                                    )
-                                    .is_ok_and(|p| p.is_file());
                                 if prev_digest == digest
                                     && prev_geom == geometry
                                     && bak_satisfied
+                                    && !write_session
                                     && root_dir.join("profile.json").is_file()
                                     && session_exists
                                 {
@@ -4950,11 +5161,14 @@ impl ProfilePersistWorker {
                                 &profile,
                                 geometry,
                                 write_backup,
+                                write_session,
                                 pre_json,
                             )
                             .is_ok()
                             {
-                                if let Some(digest) = digest_opt {
+                                if digest_opt.is_some()
+                                    || (write_session && session_digest_opt.is_some())
+                                {
                                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                                     let invalidated_since = st
                                         .profile_invalidation_gen_by_key
@@ -4965,18 +5179,33 @@ impl ProfilePersistWorker {
                                             .get(&root_dir)
                                             .is_some_and(|&inv_gen| inv_gen >= gen_id);
                                     if !invalidated_since {
-                                        st.last_written_state_by_key
-                                            .retain(|(r, w_id), _| r != &root_dir || w_id == &window_id);
-                                        let prev_has_bak = st
-                                            .last_written_state_by_key
-                                            .get(&key)
-                                            .is_some_and(|&(d, g, hb)| {
-                                                d == digest && g == geometry && hb
+                                        if let Some(digest) = digest_opt {
+                                            st.last_written_state_by_key.retain(|(r, w_id), _| {
+                                                r != &root_dir || w_id == &window_id
                                             });
-                                        st.last_written_state_by_key.insert(
-                                            key.clone(),
-                                            (digest, geometry, write_backup || prev_has_bak),
-                                        );
+                                            let prev_has_bak = st
+                                                .last_written_state_by_key
+                                                .get(&key)
+                                                .is_some_and(|&(d, g, hb)| {
+                                                    d == digest && g == geometry && hb
+                                                });
+                                            st.last_written_state_by_key.insert(
+                                                key.clone(),
+                                                (digest, geometry, write_backup || prev_has_bak),
+                                            );
+                                        }
+                                        if write_session {
+                                            if let Some(sdig) = session_digest_opt {
+                                                let prev_shas_bak = st
+                                                    .last_written_session_state_by_key
+                                                    .get(&key)
+                                                    .is_some_and(|&(d, hb)| d == sdig && hb);
+                                                st.last_written_session_state_by_key.insert(
+                                                    key.clone(),
+                                                    (sdig, write_backup || prev_shas_bak),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 last_written_gen_by_key.insert(key, gen_id);
@@ -5024,10 +5253,45 @@ impl ProfilePersistWorker {
                             }
                         }
 
+                        for (path, payload, gen_id) in files_batch {
+                            let superseded = {
+                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.file_invalidation_gen
+                                    .get(&path)
+                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                            };
+                            if superseded {
+                                continue;
+                            }
+                            match payload {
+                                PendingFileWrite::AtomicBytes {
+                                    bytes,
+                                    write_backup,
+                                } => {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    if !file_bytes_equal(&path, &bytes) {
+                                        let _ = atomic_write(&path, &bytes);
+                                    }
+                                    if write_backup {
+                                        let bak = backup_path_for(&path);
+                                        if !file_bytes_equal(&bak, &bytes) {
+                                            let _ = atomic_write(&bak, &bytes);
+                                        }
+                                    }
+                                }
+                                PendingFileWrite::CustomSave(save_fn) => {
+                                    save_fn();
+                                }
+                            }
+                        }
+
                         let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight_profiles.clear();
                         st.in_flight_settings.clear();
                         st.in_flight_tokens.clear();
+                        st.in_flight_files.clear();
                         st.in_flight = st.in_flight.saturating_sub(batch_len);
                         if batch_max_gen > st.flushed_generation {
                             st.flushed_generation = batch_max_gen;
@@ -5082,11 +5346,60 @@ impl ProfilePersistWorker {
         self.wake_cond.notify_one();
     }
 
+    fn enqueue_atomic_file(&self, path: PathBuf, bytes: Vec<u8>, write_backup: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let gen_id = st.generation;
+        let effective_backup = match st.dirty_files.get(&path) {
+            Some((
+                PendingFileWrite::AtomicBytes {
+                    write_backup: prev, ..
+                },
+                _,
+            )) => *prev || write_backup,
+            _ => write_backup,
+        };
+        st.dirty_files.insert(
+            path,
+            (
+                PendingFileWrite::AtomicBytes {
+                    bytes,
+                    write_backup: effective_backup,
+                },
+                gen_id,
+            ),
+        );
+        self.wake_cond.notify_one();
+    }
+
+    fn enqueue_file_save_fn(&self, path: PathBuf, save_fn: Box<dyn FnOnce() + Send>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let gen_id = st.generation;
+        st.dirty_files
+            .insert(path, (PendingFileWrite::CustomSave(save_fn), gen_id));
+        self.wake_cond.notify_one();
+    }
+
+    fn record_written_session_state(
+        &self,
+        root_dir: &Path,
+        window_id: &str,
+        session_digest: [u8; 32],
+        has_backup: bool,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_written_session_state_by_key.insert(
+            (root_dir.to_path_buf(), window_id.to_string()),
+            (session_digest, has_backup),
+        );
+    }
+
     /// Lightweight per-key barrier invoked BEFORE any synchronous write or deletion of
     /// `profile.json` or `sessions/<window_id>.json`:
     /// 1. Cancels any queued stale snapshot for `(root_dir, window_id)`.
-    /// 2. Invalidates `last_written_state_by_key` for `root_dir` so future async writes never
-    ///    skip persisting a reverted snapshot due to a stale digest.
+    /// 2. Invalidates `last_written_state_by_key` & `last_written_session_state_by_key` for `root_dir`
+    ///    so future async writes never skip persisting a reverted snapshot due to a stale digest.
     /// 3. Waits for any already-drained in-flight profile write on `root_dir` to finish so it can
     ///    never commit after the synchronous write/delete.
     fn invalidate_profile_key(&self, root_dir: &Path, window_id: &str) {
@@ -5100,6 +5413,8 @@ impl ProfilePersistWorker {
         st.profile_invalidation_gen_by_root
             .insert(root_dir.to_path_buf(), inv_gen);
         st.last_written_state_by_key
+            .retain(|(r, _), _| r != root_dir);
+        st.last_written_session_state_by_key
             .retain(|(r, _), _| r != root_dir);
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5119,6 +5434,8 @@ impl ProfilePersistWorker {
             st.dirty.remove(&key);
         }
         st.last_written_state_by_key
+            .retain(|(r, _), _| r != root_dir);
+        st.last_written_session_state_by_key
             .retain(|(r, _), _| r != root_dir);
         if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
             st.flushed_generation = st.generation;
@@ -5200,6 +5517,37 @@ impl ProfilePersistWorker {
             self.done_cond.notify_all();
         }
         had_pending
+    }
+
+    /// Lightweight per-`Path` barrier invoked BEFORE any synchronous write/delete of a file
+    /// persisted via `schedule_atomic_file_write` / `schedule_file_save_fn`.
+    fn invalidate_file_path(&self, path: &Path) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        let inv_gen = st.generation;
+        st.dirty_files.remove(path);
+        st.file_invalidation_gen.insert(path.to_path_buf(), inv_gen);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.in_flight_files.contains(path) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .done_cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+
+        if st.dirty_files.get(path).is_some_and(|e| e.1 <= inv_gen) {
+            st.dirty_files.remove(path);
+        }
+        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
+            st.flushed_generation = st.generation;
+            self.done_cond.notify_all();
+        }
     }
 
     fn flush_now(&self) {
@@ -6360,6 +6708,94 @@ mod tests {
             reopened2.tokens.sessions.iter().any(|t| t.id == tok2.id),
             "superseding a pending async token save with an idempotent upsert_token must still persist it"
         );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_opt08_session_digest_skips_session_rewrite_on_history_only_edit() {
+        let test_dir = unique_test_dir("singularity_opt08_session_digest");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store.profile.saved_tabs = vec![SavedTabEntry {
+            title: "Singularity".into(),
+            url: "https://singularity.example/home".into(),
+            media_time_sec: None,
+            scroll_y: Some(100),
+            group_id: None,
+            favicon_url: None,
+        }];
+        store.save_profile().unwrap();
+
+        let session_path = test_dir
+            .join("sessions")
+            .join(format!("{}.json", store.window_id()));
+        assert!(session_path.is_file(), "window session file must exist after save_profile");
+        let mtime_before = std::fs::metadata(&session_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Wait briefly so any rewrite would produce a distinct filesystem mtime
+        std::thread::sleep(Duration::from_millis(35));
+
+        // Mutate ONLY profile.history (session tabs/groups/geometry unchanged)
+        store.record_history_in_memory("Rust Docs", "https://doc.rust-lang.org/std/");
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let mtime_after_history = std::fs::metadata(&session_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_before, mtime_after_history,
+            "history-only async save must NOT rewrite/fsync sessions/<wid>.json"
+        );
+        let profile_raw = std::fs::read_to_string(store.profile_file_path()).unwrap();
+        assert!(
+            profile_raw.contains("https://doc.rust-lang.org/std/"),
+            "profile.json must still persist the updated history entry"
+        );
+
+        // Now mutate saved_tabs -> sessions/<wid>.json MUST be updated
+        std::thread::sleep(Duration::from_millis(35));
+        store.profile.saved_tabs.push(SavedTabEntry {
+            title: "Second Tab".into(),
+            url: "https://example.org/second".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let session_raw = std::fs::read_to_string(&session_path).unwrap();
+        assert!(
+            session_raw.contains("https://example.org/second"),
+            "session file must update when saved_tabs changes"
+        );
+
+        // Verify schedule_atomic_file_write + backup mirror + flush_async_persistence
+        let custom_file = test_dir.join("opt08_custom.json");
+        let custom_bak = test_dir.join("opt08_custom.json.bak");
+        store.schedule_atomic_file_write(custom_file.clone(), b"{\"ok\":true}".to_vec(), true);
+        store.flush_async_persistence();
+        assert_eq!(std::fs::read(&custom_file).unwrap(), b"{\"ok\":true}");
+        assert_eq!(std::fs::read(&custom_bak).unwrap(), b"{\"ok\":true}");
+
+        // Verify has_other_live_windows_at skips crash_checkpoint.json and own window_id
+        std::fs::write(
+            test_dir.join("sessions").join("crash_checkpoint.json"),
+            b"{\"window_id\":\"crash_checkpoint\",\"pid\":1}",
+        )
+        .unwrap();
+        assert!(!RoamingSingularityStore::has_other_live_windows_at(
+            &test_dir,
+            store.window_id()
+        ));
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

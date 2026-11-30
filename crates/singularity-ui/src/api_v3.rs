@@ -17,9 +17,9 @@ use crate::extensions::{
 };
 use crate::history_store::{HistoryQueryParams, VisitTransitionType};
 use crate::internal_pages::{
-    render_internal_page_html, ComponentEntry, CrashReportEntry, FlagEntry, InternalPageContext,
-    PolicyEntry, ProcessEntry, PwaSummaryEntry, SettingDiffEntry, UserscriptSummaryEntry,
-    INTERNAL_PAGE_REGISTRY,
+    find_internal_page, render_internal_page_html, ComponentEntry, CrashReportEntry, FlagEntry,
+    InternalPageContext, PolicyEntry, ProcessEntry, PwaSummaryEntry, SettingDiffEntry,
+    UserscriptSummaryEntry, INTERNAL_PAGE_REGISTRY,
 };
 use crate::keybinds::{CommandChain, KeymapPreset};
 use crate::omnibox::{
@@ -42,9 +42,10 @@ use singularity_cast::CastPlaybackCommand;
 use singularity_core::{
     classify_download_danger, classify_download_danger_for_paths, is_blocked_open_download_path,
     is_safe_auto_open_filename, verify_file_sha256, AdblockLevel, CookieBlockingLevel,
-    DnsProviderPreset, DownloadRoutingRule, EnergySaverActivationPolicy,
-    FingerprintProtectionLevel, PerformanceProfilePreset, ResourceLimiterConfig, SiteShieldsPolicy,
-    SystemMemorySnapshot, TabLifecycleState, UBlockNetworkEngine,
+    DnsProviderPreset, DownloadCategory, DownloadDangerLevel, DownloadRoutingRule,
+    DownloadSegmentPlan, DownloadState, EnergySaverActivationPolicy, FingerprintProtectionLevel,
+    PerformanceProfilePreset, ResourceLimiterConfig, SiteShieldsPolicy, SystemMemorySnapshot,
+    TabLifecycleState, UBlockNetworkEngine,
 };
 use singularity_media::{
     format_as_webvtt, parse_ass, parse_srt, parse_vtt, probe_platform_capabilities,
@@ -59,13 +60,14 @@ use singularity_sync::{SingularitySyncEngine, SyncCollectionKind};
 use singularity_translate::TranslationPrefs;
 use singularity_vault::{
     serialize_cxf_json, ConflictResolution, PasskeyAlgorithm, PassphraseConfig,
-    PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, VaultFolder, VaultItem,
-    WordCapitalization, WordlistLanguage,
+    PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, StoredPasskeyCredential,
+    VaultFolder, VaultItem, WordCapitalization, WordlistLanguage,
 };
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
@@ -188,17 +190,65 @@ fn take_pending_password_prompt(prompt_id: &str) -> Option<PendingPasswordPrompt
     map.remove(trimmed)
 }
 
-fn verify_fallback_path_no_symlinks_or_reparse(
+const DOWNLOAD_FILE_EXISTS_CACHE_TTL: Duration = Duration::from_secs(2);
+const DOWNLOAD_FILE_EXISTS_CACHE_MAX_ENTRIES: usize = 1024;
+
+static DOWNLOAD_FILE_EXISTS_CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> =
+    OnceLock::new();
+
+fn cached_download_file_exists(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let cache = DOWNLOAD_FILE_EXISTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(exists, ts)) = guard.get(trimmed) {
+            if now.saturating_duration_since(ts) < DOWNLOAD_FILE_EXISTS_CACHE_TTL {
+                return exists;
+            }
+        }
+    }
+    let exists = Path::new(trimmed).is_file();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= DOWNLOAD_FILE_EXISTS_CACHE_MAX_ENTRIES {
+        guard.retain(|_, &mut (_, ts)| {
+            now.saturating_duration_since(ts) < DOWNLOAD_FILE_EXISTS_CACHE_TTL
+        });
+        if guard.len() >= DOWNLOAD_FILE_EXISTS_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(trimmed.to_string(), (exists, now));
+    exists
+}
+
+/// Unified hardened local path verification shared across download open/reveal fallback,
+/// `/api/downloads/verify_sha256`, and `/api/extensions/stage_review`:
+/// - Rejects UNC/device paths, traversal (`..`), non-disk prefixes, relative paths, and NTFS ADS (`:`).
+/// - Verifies leaf metadata (regular file or directory, no symlink/reparse point) and optional max byte size.
+/// - Walks every ancestor directory via `symlink_metadata` to reject symlink/junction/reparse traversal.
+/// - Canonicalizes and rejects resolved `\\?\UNC\` network paths.
+fn verify_safe_local_path(
     raw_path: &str,
     expect_file: bool,
+    max_len: Option<usize>,
+    max_file_bytes: Option<u64>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
+    if let Some(limit) = max_len {
+        if trimmed.len() > limit {
+            return Err("Path exceeds maximum allowed length.".to_string());
+        }
+    }
     if is_unc_or_device_path(trimmed) || has_parent_dir_component(trimmed) {
-        return Err("Invalid or disallowed download path.".to_string());
+        return Err("Invalid or disallowed local path.".to_string());
     }
     let target = Path::new(trimmed);
     if !target.is_absolute() {
-        return Err("Download path must be absolute.".to_string());
+        return Err("Path must be absolute.".to_string());
     }
     for comp in target.components() {
         match comp {
@@ -217,7 +267,7 @@ fn verify_fallback_path_no_symlinks_or_reparse(
         }
     }
     let meta = std::fs::symlink_metadata(target)
-        .map_err(|_| "Downloaded file no longer exists on disk.".to_string())?;
+        .map_err(|_| "Target path does not exist or is not accessible.".to_string())?;
     let expected_kind_ok = if expect_file {
         meta.file_type().is_file()
     } else {
@@ -225,23 +275,31 @@ fn verify_fallback_path_no_symlinks_or_reparse(
     };
     if is_symlink_or_reparse_meta(&meta) || !expected_kind_ok {
         return Err(if expect_file {
-            "Download target must be an existing regular file.".to_string()
+            "Target must be an existing regular file.".to_string()
         } else {
-            "Allowed download root must be an existing directory.".to_string()
+            "Target must be an existing directory.".to_string()
         });
+    }
+    if let Some(max_bytes) = max_file_bytes {
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "Target file exceeds maximum size limit ({} bytes).",
+                max_bytes
+            ));
+        }
     }
     for anc in target.ancestors().skip(1) {
         if anc.as_os_str().is_empty() || anc.parent().is_none() {
             break;
         }
         let ameta = std::fs::symlink_metadata(anc)
-            .map_err(|_| "Download parent directory not accessible.".to_string())?;
+            .map_err(|_| "Parent directory is not accessible.".to_string())?;
         if is_symlink_or_reparse_meta(&ameta) {
-            return Err("Symbolic links or reparse points in download path are not permitted.".to_string());
+            return Err("Symbolic links or reparse points in path are not permitted.".to_string());
         }
     }
     let canon = std::fs::canonicalize(target)
-        .map_err(|_| "Unable to resolve canonical download path.".to_string())?;
+        .map_err(|_| "Unable to resolve canonical path.".to_string())?;
     if canon
         .to_string_lossy()
         .to_ascii_uppercase()
@@ -256,9 +314,27 @@ fn validate_fallback_download_target(
     raw_path: &str,
     tracked_paths: &[String],
 ) -> Result<PathBuf, String> {
-    let canon_target = verify_fallback_path_no_symlinks_or_reparse(raw_path, true)?;
+    let canon_target = verify_safe_local_path(raw_path, true, None, None)?;
+    let target_name = canon_target.file_name();
     for tracked in tracked_paths {
-        if let Ok(ct) = verify_fallback_path_no_symlinks_or_reparse(tracked, true) {
+        let tracked_trimmed = tracked.trim();
+        if tracked_trimmed.is_empty() {
+            continue;
+        }
+        // Fast O(1) filename pre-filter: since `verify_safe_local_path` rejects symlinks/reparse
+        // points on both leaf and ancestors, any matching tracked path must share the leaf filename.
+        if let (Some(tn), Some(cand_name)) = (target_name, Path::new(tracked_trimmed).file_name()) {
+            #[cfg(target_os = "windows")]
+            let name_eq = tn
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&cand_name.to_string_lossy());
+            #[cfg(not(target_os = "windows"))]
+            let name_eq = tn == cand_name;
+            if !name_eq {
+                continue;
+            }
+        }
+        if let Ok(ct) = verify_safe_local_path(tracked_trimmed, true, None, None) {
             if ct == canon_target {
                 return Ok(canon_target);
             }
@@ -591,8 +667,102 @@ struct RecentLinkDto {
     favicon: Option<String>,
 }
 
+/// Zero-allocation case-insensitive subsequence pre-filter matching `omnibox.rs`'s exact
+/// fuzzy subsequence semantics so non-matching bookmarks and `profile.history` entries are
+/// rejected before cloning strings or allocating `OmniboxBookmarkCandidate` structs.
+struct OmniboxSubseqFilter {
+    ascii: Option<Vec<u8>>,
+    chars: Vec<char>,
+}
+
+impl OmniboxSubseqFilter {
+    fn new(pattern: &str) -> Self {
+        let trimmed = pattern.trim();
+        if trimmed.is_ascii() {
+            let ascii = trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            Self {
+                ascii: Some(ascii),
+                chars: Vec::new(),
+            }
+        } else {
+            let chars = trimmed.chars().flat_map(|c| c.to_lowercase()).collect();
+            Self { ascii: None, chars }
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        if let Some(ref pat) = self.ascii {
+            if pat.is_empty() {
+                return true;
+            }
+            if text.is_ascii() {
+                let mut pi = 0usize;
+                for &b in text.as_bytes() {
+                    if b.to_ascii_lowercase() == pat[pi] {
+                        pi += 1;
+                        if pi == pat.len() {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            let mut pi = 0usize;
+            for ch in text.chars() {
+                for lc in ch.to_lowercase() {
+                    if lc as u32 == pat[pi] as u32 {
+                        pi += 1;
+                        if pi == pat.len() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if self.chars.is_empty() {
+            return true;
+        }
+        let mut pi = 0usize;
+        for ch in text.chars() {
+            for lc in ch.to_lowercase() {
+                if lc == self.chars[pi] {
+                    pi += 1;
+                    if pi == self.chars.len() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Zero-allocation host slice extractor for fast pre-filtering of URL hostnames.
+fn extract_raw_host_slice(raw_url: &str) -> &str {
+    let trimmed = raw_url.trim();
+    let rest = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let after_auth = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(rest);
+    let host_port = after_auth.rsplit('@').next().unwrap_or(after_auth);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.trim_end_matches('.')
+}
+
 fn build_omnibox_response_and_recent_links(
-    shell: &SingularityBrowserShell,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     q: &str,
     max_results: usize,
     exclude_tabs: bool,
@@ -605,148 +775,209 @@ fn build_omnibox_response_and_recent_links(
         Some((_, rest)) => std::borrow::Cow::Owned(rest),
         None => std::borrow::Cow::Borrowed(trimmed_q),
     };
-    let effective_q = effective_q_cow.as_ref();
-
-    let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs
-        || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Tabs)
-    {
-        Vec::new()
+    let effective_q = effective_q_cow.as_ref().trim();
+    let subseq_filter = if !effective_q.is_empty() {
+        Some(OmniboxSubseqFilter::new(effective_q))
     } else {
-        let saved = &shell.roaming.profile.saved_tabs;
-        let mut out = Vec::with_capacity(saved.len());
-        for (idx, t) in saved.iter().enumerate() {
-            out.push(OmniboxOpenTab {
-                tab_id: (idx + 1).to_string(),
-                title: t.title.clone(),
-                url: t.url.clone(),
-                favicon_url: t.favicon_url.clone(),
-            });
-        }
-        out
+        None
     };
 
-    let mut visit_count_by_canon: HashMap<String, u32> = if include_recent_links {
-        HashMap::with_capacity(64)
-    } else {
-        HashMap::new()
-    };
+    let (result, visit_count_by_canon) = {
+        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
-    let history: Vec<OmniboxHistoryCandidate> = if active_scope
-        .is_some_and(|s| s != crate::omnibox::OmniboxScope::History)
-    {
-        Vec::new()
-    } else {
-        let raw_items = shell
-            .history_store
-            .query(&HistoryQueryParams {
-                query: effective_q.to_string(),
-                limit: 128,
-                deduplicate_urls: true,
-                ..Default::default()
-            })
-            .items;
-        let will_merge_profile_hist = raw_items.is_empty() || effective_q.is_empty();
-        let mut seen_hist_canon: std::collections::HashSet<String> = if will_merge_profile_hist {
-            std::collections::HashSet::with_capacity(raw_items.len())
+        let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs
+            || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Tabs)
+        {
+            Vec::new()
         } else {
-            std::collections::HashSet::new()
-        };
-        let mut history = Vec::with_capacity(
-            raw_items.len()
-                + if will_merge_profile_hist {
-                    shell.roaming.profile.history.len()
-                } else {
-                    0
-                },
-        );
-        for h in raw_items {
-            if will_merge_profile_hist || include_recent_links {
-                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
-                if !canon.is_empty() {
-                    if will_merge_profile_hist && include_recent_links {
-                        visit_count_by_canon
-                            .entry(canon.clone())
-                            .and_modify(|v| *v = v.saturating_add(h.visit_count))
-                            .or_insert(h.visit_count);
-                        seen_hist_canon.insert(canon);
-                    } else if include_recent_links {
-                        visit_count_by_canon
-                            .entry(canon)
-                            .and_modify(|v| *v = v.saturating_add(h.visit_count))
-                            .or_insert(h.visit_count);
-                    } else if will_merge_profile_hist {
-                        seen_hist_canon.insert(canon);
-                    }
-                }
-            }
-            history.push(OmniboxHistoryCandidate {
-                url: h.url,
-                title: h.title,
-                visit_count: h.visit_count,
-                typed_count: h.typed_count,
-                last_visit_unix: h.visit_time_unix,
-                favicon_url: h.favicon_url,
-            });
-        }
-
-        if will_merge_profile_hist {
-            for h in &shell.roaming.profile.history {
-                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
-                if canon.is_empty() || !seen_hist_canon.insert(canon.clone()) {
-                    continue;
-                }
-                if include_recent_links {
-                    visit_count_by_canon
-                        .entry(canon)
-                        .and_modify(|v| *v = v.saturating_add(1))
-                        .or_insert(1);
-                }
-                history.push(OmniboxHistoryCandidate {
-                    url: h.url.clone(),
-                    title: h.title.clone(),
-                    visit_count: 1,
-                    typed_count: 0,
-                    last_visit_unix: h.visited_unix,
-                    favicon_url: None,
+            let saved = &shell.roaming.profile.saved_tabs;
+            let mut out = Vec::with_capacity(saved.len());
+            for (idx, t) in saved.iter().enumerate() {
+                out.push(OmniboxOpenTab {
+                    tab_id: (idx + 1).to_string(),
+                    title: t.title.clone(),
+                    url: t.url.clone(),
+                    favicon_url: t.favicon_url.clone(),
                 });
             }
-        }
-        history
-    };
-
-    let bookmarks: Vec<OmniboxBookmarkCandidate> = if active_scope
-        .is_some_and(|s| s != crate::omnibox::OmniboxScope::Bookmarks)
-    {
-        Vec::new()
-    } else {
-        let store_nodes = shell.bookmarks_store.search("");
-        let has_profile_bms = !shell.roaming.profile.bookmarks.is_empty();
-        let mut seen_bm_canon: std::collections::HashSet<String> = if has_profile_bms {
-            std::collections::HashSet::with_capacity(store_nodes.len())
-        } else {
-            std::collections::HashSet::new()
+            out
         };
-        let mut bookmarks =
-            Vec::with_capacity(store_nodes.len() + shell.roaming.profile.bookmarks.len());
-        for b in store_nodes {
-            if let Some(u) = b.url.as_ref() {
-                if has_profile_bms || include_recent_links {
-                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
+
+        let mut visit_count_by_canon: HashMap<String, u32> = if include_recent_links {
+            HashMap::with_capacity(64)
+        } else {
+            HashMap::new()
+        };
+
+        let history: Vec<OmniboxHistoryCandidate> = if active_scope
+            .is_some_and(|s| s != crate::omnibox::OmniboxScope::History)
+        {
+            Vec::new()
+        } else {
+            let raw_items = shell
+                .history_store
+                .query(&HistoryQueryParams {
+                    query: effective_q.to_string(),
+                    limit: 128,
+                    deduplicate_urls: true,
+                    ..Default::default()
+                })
+                .items;
+            let will_merge_profile_hist = raw_items.is_empty() || effective_q.is_empty();
+            let mut seen_hist_canon: std::collections::HashSet<String> = if will_merge_profile_hist
+            {
+                std::collections::HashSet::with_capacity(raw_items.len())
+            } else {
+                std::collections::HashSet::new()
+            };
+            let mut history = Vec::with_capacity(
+                raw_items.len()
+                    + if will_merge_profile_hist && subseq_filter.is_none() {
+                        shell.roaming.profile.history.len()
+                    } else {
+                        0
+                    },
+            );
+            for h in raw_items {
+                if will_merge_profile_hist || include_recent_links {
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
                     if !canon.is_empty() {
-                        if has_profile_bms && include_recent_links {
+                        if will_merge_profile_hist && include_recent_links {
                             visit_count_by_canon
                                 .entry(canon.clone())
-                                .and_modify(|v| *v = (*v).max(b.visit_count))
-                                .or_insert(b.visit_count);
-                            seen_bm_canon.insert(canon);
+                                .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                                .or_insert(h.visit_count);
+                            seen_hist_canon.insert(canon);
                         } else if include_recent_links {
                             visit_count_by_canon
                                 .entry(canon)
-                                .and_modify(|v| *v = (*v).max(b.visit_count))
-                                .or_insert(b.visit_count);
-                        } else if has_profile_bms {
-                            seen_bm_canon.insert(canon);
+                                .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                                .or_insert(h.visit_count);
+                        } else if will_merge_profile_hist {
+                            seen_hist_canon.insert(canon);
                         }
+                    }
+                }
+                history.push(OmniboxHistoryCandidate {
+                    url: h.url,
+                    title: h.title,
+                    visit_count: h.visit_count,
+                    typed_count: h.typed_count,
+                    last_visit_unix: h.visit_time_unix,
+                    favicon_url: h.favicon_url,
+                });
+            }
+
+            if will_merge_profile_hist {
+                for h in &shell.roaming.profile.history {
+                    if let Some(ref f) = subseq_filter {
+                        if !f.matches(&h.title) && !f.matches(&h.url) {
+                            continue;
+                        }
+                    }
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+                    if canon.is_empty() || !seen_hist_canon.insert(canon.clone()) {
+                        continue;
+                    }
+                    if include_recent_links {
+                        visit_count_by_canon
+                            .entry(canon)
+                            .and_modify(|v| *v = v.saturating_add(1))
+                            .or_insert(1);
+                    }
+                    history.push(OmniboxHistoryCandidate {
+                        url: h.url.clone(),
+                        title: h.title.clone(),
+                        visit_count: 1,
+                        typed_count: 0,
+                        last_visit_unix: h.visited_unix,
+                        favicon_url: None,
+                    });
+                }
+            }
+            history
+        };
+
+        let bookmarks: Vec<OmniboxBookmarkCandidate> = if active_scope
+            .is_some_and(|s| s != crate::omnibox::OmniboxScope::Bookmarks)
+        {
+            Vec::new()
+        } else {
+            let has_profile_bms = !shell.roaming.profile.bookmarks.is_empty();
+
+            // When `effective_q` is non-empty in global scope, collect the canonical URLs of the
+            // <=128 history items and open tabs that are bookmarked so `is_bookmark` stays 100%
+            // accurate even when a history/tab matched on title while its bookmark has another title.
+            let mut preserve_store_bm_canons: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut preserve_store_bm_hosts: Vec<String> = Vec::new();
+            let mut preserve_prof_bm_canons: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if subseq_filter.is_some() && active_scope.is_none() {
+                for url in history
+                    .iter()
+                    .map(|h| h.url.as_str())
+                    .chain(open_tabs.iter().map(|t| t.url.as_str()))
+                {
+                    if shell.bookmarks_store.has_canonical_url(url) {
+                        let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+                        if !canon.is_empty() && preserve_store_bm_canons.insert(canon) {
+                            let host = extract_raw_host_slice(url);
+                            if !host.is_empty()
+                                && !preserve_store_bm_hosts
+                                    .iter()
+                                    .any(|h| h.eq_ignore_ascii_case(host))
+                            {
+                                preserve_store_bm_hosts.push(host.to_ascii_lowercase());
+                            }
+                        }
+                    } else if has_profile_bms {
+                        let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+                        if !canon.is_empty() {
+                            preserve_prof_bm_canons.insert(canon);
+                        }
+                    }
+                }
+            }
+
+            let store_nodes = shell.bookmarks_store.search("");
+            let mut bookmarks = Vec::with_capacity(if subseq_filter.is_some() {
+                32
+            } else {
+                store_nodes.len() + shell.roaming.profile.bookmarks.len()
+            });
+
+            for b in store_nodes {
+                let Some(u) = b.url.as_ref() else {
+                    continue;
+                };
+                if let Some(ref f) = subseq_filter {
+                    let nickname_exact = b
+                        .nickname
+                        .as_deref()
+                        .is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(effective_q));
+                    let matched_query = nickname_exact || f.matches(&b.title) || f.matches(u);
+                    if !matched_query {
+                        let keep_for_is_bookmark = !preserve_store_bm_canons.is_empty() && {
+                            let host = extract_raw_host_slice(u);
+                            preserve_store_bm_hosts
+                                .iter()
+                                .any(|h| h.eq_ignore_ascii_case(host))
+                                && preserve_store_bm_canons
+                                    .contains(&crate::bookmarks_store::canonicalize_bookmark_url(u))
+                        };
+                        if !keep_for_is_bookmark {
+                            continue;
+                        }
+                    }
+                }
+                if include_recent_links {
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
+                    if !canon.is_empty() {
+                        visit_count_by_canon
+                            .entry(canon)
+                            .and_modify(|v| *v = (*v).max(b.visit_count))
+                            .or_insert(b.visit_count);
                     }
                 }
                 bookmarks.push(OmniboxBookmarkCandidate {
@@ -754,90 +985,123 @@ fn build_omnibox_response_and_recent_links(
                     url: u.clone(),
                     title: b.title.clone(),
                     nickname: b.nickname.clone(),
-                    tags: b.tags.clone(),
+                    tags: Vec::new(),
                     visit_count: b.visit_count,
                     last_visited_unix: b.last_visited_unix,
                 });
             }
-        }
 
-        // Merge any residual roaming profile bookmarks missing from bookmarks_store
-        for b in &shell.roaming.profile.bookmarks {
-            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
-            if canon.is_empty() || !seen_bm_canon.insert(canon.clone()) {
-                continue;
+            // Inverted deduplication: query `bookmarks_store.has_canonical_url` in O(1) for each
+            // residual roaming profile bookmark instead of hashing all `store_nodes` upfront.
+            if has_profile_bms {
+                let mut seen_prof_bm: std::collections::HashSet<String> =
+                    if shell.roaming.profile.bookmarks.len() > 1 {
+                        std::collections::HashSet::with_capacity(
+                            shell.roaming.profile.bookmarks.len(),
+                        )
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                for b in &shell.roaming.profile.bookmarks {
+                    if let Some(ref f) = subseq_filter {
+                        let matched_query = f.matches(&b.title) || f.matches(&b.url);
+                        if !matched_query {
+                            let keep_for_is_bookmark = !preserve_prof_bm_canons.is_empty()
+                                && preserve_prof_bm_canons.contains(
+                                    &crate::bookmarks_store::canonicalize_bookmark_url(&b.url),
+                                );
+                            if !keep_for_is_bookmark {
+                                continue;
+                            }
+                        }
+                    }
+                    if shell.bookmarks_store.has_canonical_url(&b.url) {
+                        continue;
+                    }
+                    let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
+                    if canon.is_empty() {
+                        continue;
+                    }
+                    if shell.roaming.profile.bookmarks.len() > 1
+                        && !seen_prof_bm.insert(canon.clone())
+                    {
+                        continue;
+                    }
+                    if include_recent_links {
+                        visit_count_by_canon.entry(canon).or_insert(0);
+                    }
+                    bookmarks.push(OmniboxBookmarkCandidate {
+                        id: b.id.clone(),
+                        url: b.url.clone(),
+                        title: b.title.clone(),
+                        nickname: None,
+                        tags: Vec::new(),
+                        visit_count: 0,
+                        last_visited_unix: None,
+                    });
+                }
             }
-            if include_recent_links {
-                visit_count_by_canon.entry(canon).or_insert(0);
-            }
-            bookmarks.push(OmniboxBookmarkCandidate {
-                id: b.id.clone(),
-                url: b.url.clone(),
-                title: b.title.clone(),
-                nickname: None,
-                tags: Vec::new(),
-                visit_count: 0,
-                last_visited_unix: None,
-            });
-        }
-        bookmarks
-    };
-
-    // Only scan the 2,500+ settings registry when the user explicitly targets Settings (`@settings` / `>`).
-    let settings: Vec<OmniboxSettingCandidate> =
-        if active_scope == Some(crate::omnibox::OmniboxScope::Settings)
-            || trimmed_q.starts_with('>')
-        {
-            let settings_q = effective_q.strip_prefix('>').unwrap_or(effective_q).trim();
-            shell
-                .core
-                .settings
-                .query_virtualized(None, settings_q, 0, 400, 50)
-                .visible_slice
-                .into_iter()
-                .take(8)
-                .map(|s| OmniboxSettingCandidate {
-                    key: s.key.clone(),
-                    label: s.description.clone(),
-                    category: s.category.display_name().to_string(),
-                })
-                .collect()
-        } else {
-            Vec::new()
+            bookmarks
         };
 
-    let extensions: Vec<OmniboxExtensionCandidate> = if trimmed_q.is_empty()
-        || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Extensions)
-    {
-        Vec::new()
-    } else {
-        crate::extensions::list_extensions_cached(
-            shell.roaming.root_dir(),
-            &shell.roaming.profile.pinned_extensions,
-        )
-        .into_iter()
-        .map(|e| OmniboxExtensionCandidate {
-            id: e.id,
-            name: e.name,
-            description: e.description,
-            enabled: e.enabled,
-        })
-        .collect()
+        // Only scan the 2,500+ settings registry when the user explicitly targets Settings (`@settings` / `>`).
+        let settings: Vec<OmniboxSettingCandidate> =
+            if active_scope == Some(crate::omnibox::OmniboxScope::Settings)
+                || trimmed_q.starts_with('>')
+            {
+                let settings_q = effective_q.strip_prefix('>').unwrap_or(effective_q).trim();
+                shell
+                    .core
+                    .settings
+                    .query_virtualized(None, settings_q, 0, 400, 50)
+                    .visible_slice
+                    .into_iter()
+                    .take(8)
+                    .map(|s| OmniboxSettingCandidate {
+                        key: s.key.clone(),
+                        label: s.description.clone(),
+                        category: s.category.display_name().to_string(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        // Only load extensions when the user explicitly targets `@extensions` scope.
+        let extensions: Vec<OmniboxExtensionCandidate> =
+            if active_scope == Some(crate::omnibox::OmniboxScope::Extensions) {
+                crate::extensions::list_extensions_cached(
+                    shell.roaming.root_dir(),
+                    &shell.roaming.profile.pinned_extensions,
+                )
+                .into_iter()
+                .map(|e| OmniboxExtensionCandidate {
+                    id: e.id,
+                    name: e.name,
+                    description: e.description,
+                    enabled: e.enabled,
+                })
+                .collect()
+            } else {
+                Vec::new()
+            };
+
+        let ctx = OmniboxQueryContext {
+            open_tabs,
+            history,
+            bookmarks,
+            settings,
+            extensions,
+            remote_suggestions: Vec::new(),
+            is_private: shell.private_browsing_active,
+            now_unix: unix_now(),
+            max_results,
+        };
+        let result = shell.omnibox.query(q, &ctx);
+        (result, visit_count_by_canon)
     };
 
-    let ctx = OmniboxQueryContext {
-        open_tabs,
-        history,
-        bookmarks,
-        settings,
-        extensions,
-        remote_suggestions: Vec::new(),
-        is_private: shell.private_browsing_active,
-        now_unix: unix_now(),
-        max_results,
-    };
-    let result = shell.omnibox.query(q, &ctx);
-
+    // Build `recent_links` outside `shell_mutex` to minimize lock hold time.
     let recent_links: Vec<RecentLinkDto> = if include_recent_links {
         let mut links = Vec::with_capacity(result.items.len());
         for it in &result.items {
@@ -871,17 +1135,40 @@ fn build_omnibox_response_and_recent_links(
     (result, recent_links)
 }
 
-fn build_internal_page_context_in_memory(
-    shell: &SingularityBrowserShell,
-    api_token: &str,
-) -> (InternalPageContext, PathBuf, PathBuf) {
-    let mut ctx = InternalPageContext::default();
-    let roaming_root = shell.roaming.root_dir().to_path_buf();
-    let cef_profile_dir = shell.roaming.chromium_profile_dir();
-    ctx.language = shell.roaming.profile.language.clone();
-    ctx.api_token = api_token.to_string();
-    ctx.profile_path = roaming_root.to_string_lossy().to_string();
+fn is_renderable_internal_page_slug(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "urls"
+            | "version"
+            | "flags"
+            | "gpu"
+            | "process-manager"
+            | "net-internals"
+            | "crashes"
+            | "components"
+            | "sandbox"
+            | "media-internals"
+            | "policy"
+            | "tracing"
+            | "histograms"
+            | "discards"
+            | "system"
+            | "credits"
+            | "omnibox"
+            | "inspect"
+            | "performance"
+            | "logger"
+            | "diff"
+            | "apps"
+            | "userscripts"
+            | "history"
+            | "downloads"
+            | "cert-error"
+            | "https-warning"
+    )
+}
 
+fn populate_internal_flags(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.flags = shell
         .flags
         .all_flags()
@@ -895,7 +1182,9 @@ fn build_internal_page_context_in_memory(
             category: f.origin.label().to_string(),
         })
         .collect();
+}
 
+fn populate_internal_processes(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.processes = shell
         .core
         .tab_manager
@@ -924,7 +1213,9 @@ fn build_internal_page_context_in_memory(
             }
         })
         .collect();
+}
 
+fn populate_internal_policies(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     let policies = shell.policy.list_policies();
     ctx.policies.reserve(policies.len());
     for entry in policies {
@@ -936,7 +1227,9 @@ fn build_internal_page_context_in_memory(
                 == singularity_settings_registry::PolicyEnforcement::Mandatory,
         });
     }
+}
 
+fn populate_internal_diff_entries(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.diff_entries = shell
         .core
         .settings
@@ -948,7 +1241,9 @@ fn build_internal_page_context_in_memory(
             current_value: format!("{:?}", d.current_value),
         })
         .collect();
+}
 
+fn populate_internal_pwa_apps(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.pwa_apps = shell
         .pwas
         .list()
@@ -962,7 +1257,9 @@ fn build_internal_page_context_in_memory(
             is_synthetic: p.is_synthetic,
         })
         .collect();
+}
 
+fn populate_internal_userscripts(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.userscripts = shell
         .userscripts
         .list()
@@ -984,19 +1281,9 @@ fn build_internal_page_context_in_memory(
             },
         })
         .collect();
-
-    (ctx, roaming_root, cef_profile_dir)
 }
 
-fn populate_internal_page_disk_fields(
-    ctx: &mut InternalPageContext,
-    roaming_root: &Path,
-    cef_profile_dir: &Path,
-) {
-    ctx.executable_path = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "singularity".to_string());
-
+fn populate_internal_crashes_from_disk(ctx: &mut InternalPageContext, roaming_root: &Path) {
     ctx.crashes = list_crash_reports(roaming_root)
         .into_iter()
         .map(|c| CrashReportEntry {
@@ -1007,7 +1294,9 @@ fn populate_internal_page_disk_fields(
             recovered_tabs: 0,
         })
         .collect();
+}
 
+fn populate_internal_components_from_disk(ctx: &mut InternalPageContext, cef_profile_dir: &Path) {
     let wv = inspect_widevine_status(cef_profile_dir);
     ctx.components.push(ComponentEntry {
         id: "widevine-cdm".to_string(),
@@ -1022,6 +1311,39 @@ fn populate_internal_page_disk_fields(
         },
         signature_verified: wv.cef_widevine_ready,
     });
+}
+
+#[allow(dead_code)]
+fn build_internal_page_context_in_memory(
+    shell: &SingularityBrowserShell,
+    api_token: &str,
+) -> (InternalPageContext, PathBuf, PathBuf) {
+    let mut ctx = InternalPageContext::default();
+    let roaming_root = shell.roaming.root_dir().to_path_buf();
+    let cef_profile_dir = shell.roaming.chromium_profile_dir();
+    ctx.language = shell.roaming.profile.language.clone();
+    ctx.api_token = api_token.to_string();
+    ctx.profile_path = roaming_root.to_string_lossy().to_string();
+    populate_internal_flags(shell, &mut ctx);
+    populate_internal_processes(shell, &mut ctx);
+    populate_internal_policies(shell, &mut ctx);
+    populate_internal_diff_entries(shell, &mut ctx);
+    populate_internal_pwa_apps(shell, &mut ctx);
+    populate_internal_userscripts(shell, &mut ctx);
+    (ctx, roaming_root, cef_profile_dir)
+}
+
+#[allow(dead_code)]
+fn populate_internal_page_disk_fields(
+    ctx: &mut InternalPageContext,
+    roaming_root: &Path,
+    cef_profile_dir: &Path,
+) {
+    ctx.executable_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "singularity".to_string());
+    populate_internal_crashes_from_disk(ctx, roaming_root);
+    populate_internal_components_from_disk(ctx, cef_profile_dir);
 }
 
 /// Builds a live [`InternalPageContext`] snapshot from `shell` for `browser://*` OLED HTML pages.
@@ -1042,24 +1364,67 @@ pub(crate) fn handle_browser_internal_page(
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     _api_token: &str,
 ) -> HttpResponse {
-    let (mut ctx, roaming_root, cef_profile_dir) = {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        build_internal_page_context_in_memory(&shell, "")
-    };
-    populate_internal_page_disk_fields(&mut ctx, &roaming_root, &cef_profile_dir);
-    let mut csp_nonce_raw = [0u8; 16];
-    OsRng.fill_bytes(&mut csp_nonce_raw);
-    let csp_nonce = hex::encode(csp_nonce_raw);
-    ctx.sandboxed_iframe_relay = true;
-    ctx.api_token.clear();
-    ctx.csp_nonce = Some(csp_nonce.clone());
+    // Resolve and validate the slug BEFORE acquiring `shell_mutex` or performing any disk I/O
+    // so unknown/non-renderable routes return 404 in O(1) with zero lock or filesystem work.
     let normalized_slug = slug.trim().trim_start_matches('/').to_ascii_lowercase();
     let target = if normalized_slug.is_empty() {
         "urls"
     } else {
         normalized_slug.as_str()
     };
-    match render_internal_page_html(target, &ctx) {
+    let Some(spec) = find_internal_page(target) else {
+        return HttpResponse::text("404 Not Found", "Unknown browser:// internal page");
+    };
+    let canonical = spec.slug;
+    if !is_renderable_internal_page_slug(canonical) {
+        return HttpResponse::text("404 Not Found", "Unknown browser:// internal page");
+    }
+
+    let mut ctx = InternalPageContext::default();
+    let mut roaming_root_opt: Option<PathBuf> = None;
+    let mut cef_profile_dir_opt: Option<PathBuf> = None;
+    {
+        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.language = shell.roaming.profile.language.clone();
+        match canonical {
+            "version" => {
+                ctx.profile_path = shell.roaming.root_dir().to_string_lossy().to_string();
+            }
+            "flags" => populate_internal_flags(&shell, &mut ctx),
+            "process-manager" => populate_internal_processes(&shell, &mut ctx),
+            "policy" => populate_internal_policies(&shell, &mut ctx),
+            "diff" => populate_internal_diff_entries(&shell, &mut ctx),
+            "apps" => populate_internal_pwa_apps(&shell, &mut ctx),
+            "userscripts" => populate_internal_userscripts(&shell, &mut ctx),
+            "crashes" => {
+                roaming_root_opt = Some(shell.roaming.root_dir().to_path_buf());
+            }
+            "components" => {
+                cef_profile_dir_opt = Some(shell.roaming.chromium_profile_dir());
+            }
+            _ => {}
+        }
+    }
+
+    if canonical == "version" {
+        ctx.executable_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "singularity".to_string());
+    }
+    if let Some(ref roaming_root) = roaming_root_opt {
+        populate_internal_crashes_from_disk(&mut ctx, roaming_root);
+    }
+    if let Some(ref cef_profile_dir) = cef_profile_dir_opt {
+        populate_internal_components_from_disk(&mut ctx, cef_profile_dir);
+    }
+
+    let mut csp_nonce_raw = [0u8; 16];
+    OsRng.fill_bytes(&mut csp_nonce_raw);
+    let csp_nonce = hex::encode(csp_nonce_raw);
+    ctx.sandboxed_iframe_relay = true;
+    ctx.api_token.clear();
+    ctx.csp_nonce = Some(csp_nonce.clone());
+    match render_internal_page_html(canonical, &ctx) {
         Some(html) => {
             let csp_header = format!(
                 "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-{}'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self';",
@@ -1133,6 +1498,7 @@ pub(crate) fn persist_unlocked_vault_off_lock(
 ) -> Result<(), String> {
     let cached_master = cfg.and_then(|c| c.cached_vault_master());
     enum SealPlan {
+        SealedEnv(singularity_vault::EncryptedSingularityVaultEnvelopeV2),
         AlreadySealedV2(String),
         PromoteV2OffLock {
             payload: singularity_vault::VaultPlaintextPayloadV2,
@@ -1142,24 +1508,26 @@ pub(crate) fn persist_unlocked_vault_off_lock(
         },
     }
 
-    let plan = {
+    let (vault_path, plan) = {
         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if shell.vault.is_locked() {
             return Err("Vault is locked.".to_string());
         }
+        let vault_path = shell.roaming.vault_file_path();
         let has_active_master_slot = shell.vault.dek_slots().iter().any(|s| {
             matches!(s.kind, singularity_vault::DekSlotKind::MasterPassword { .. })
                 && !s.is_destroyed()
         });
-        if has_active_master_slot {
+        let plan = if has_active_master_slot {
             // Fast path: DEK is already wrapped by an active MasterPassword slot — seal with
-            // in-memory XChaCha20-Poly1305 directly without re-running Argon2id under lock.
-            let sealed = shell
+            // in-memory XChaCha20-Poly1305 directly without re-running Argon2id under lock,
+            // and serialize JSON + fsync completely off `shell_mutex`.
+            let env = shell
                 .vault
                 .seal_v2_envelope(now_unix)
-                .and_then(|env| env.to_json_pretty())
                 .map_err(|e| e.to_string())?;
-            SealPlan::AlreadySealedV2(sealed)
+            shell.touch_vault_activity();
+            SealPlan::SealedEnv(env)
         } else {
             let master = cached_master
                 .or_else(|| {
@@ -1186,6 +1554,7 @@ pub(crate) fn persist_unlocked_vault_off_lock(
                     .vault
                     .export_encrypted_vault_v2(master.as_slice(), now_unix)
                     .map_err(|e| e.to_string())?;
+                shell.touch_vault_activity();
                 SealPlan::AlreadySealedV2(sealed)
             } else {
                 // Promote a legacy V1 unlocked vault (empty dek_slots, no attachments) to V2
@@ -1199,10 +1568,12 @@ pub(crate) fn persist_unlocked_vault_off_lock(
                     kdf_cfg,
                 }
             }
-        }
+        };
+        (vault_path, plan)
     };
 
     let (sealed, promoted_vault) = match plan {
+        SealPlan::SealedEnv(env) => (env.to_json_pretty().map_err(|e| e.to_string())?, None),
         SealPlan::AlreadySealedV2(s) => (s, None),
         SealPlan::PromoteV2OffLock {
             payload,
@@ -1228,11 +1599,22 @@ pub(crate) fn persist_unlocked_vault_off_lock(
         }
     };
 
+    // If off-lock Argon2id ran, verify the vault was not locked while KDF executed before writing.
+    if promoted_vault.is_some() {
+        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if shell.vault.is_locked() {
+            return Err("Vault was locked before save completed.".to_string());
+        }
+        shell.touch_vault_activity();
+    }
+
+    // Perform atomic disk write + fsync completely OFF `shell_mutex` (still serialized under caller's `vault_op_lock`).
+    crate::roaming_store::write_vault_envelope_at_path(&vault_path, &sealed)?;
+
     let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
     if shell.vault.is_locked() {
         return Err("Vault was locked before save completed.".to_string());
     }
-    shell.roaming.write_vault_envelope_to_disk(&sealed)?;
     if let Some(promoted) = promoted_vault {
         shell.vault = promoted;
         shell.sync_runtime_from_settings();
@@ -1526,16 +1908,20 @@ pub(crate) fn try_handle_v3_route_with_config(
             ok_json(&serde_json::json!({ "histograms": items }))
         }
         "/api/internal/components" => {
-            let (cef_profile_dir, filter_lists, threat_signatures, translate_pairs) = {
+            let (cef_profile_dir, filter_lists, threat_signatures, translate_engine) = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     shell.roaming.chromium_profile_dir(),
                     serde_json::to_value(shell.core.adblocker.subscriptions())
                         .unwrap_or(serde_json::Value::Array(Vec::new())),
                     shell.core.threat_guard.signature_count(),
-                    serde_json::to_value(shell.translate_engine.available_pairs())
-                        .unwrap_or(serde_json::Value::Array(Vec::new())),
+                    Arc::clone(&shell.translate_engine),
                 )
+            };
+            let translate_pairs = {
+                let engine = translate_engine.read().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_value(engine.available_pairs())
+                    .unwrap_or(serde_json::Value::Array(Vec::new()))
             };
             let wv = inspect_widevine_status(&cef_profile_dir);
             ok_json(&serde_json::json!({
@@ -1558,16 +1944,22 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.core.settings.reset_to_default(key) {
-                Ok(_) => {
-                    shell.sync_runtime_from_settings();
-                    if let Ok(toml) = shell.core.settings.export_toml(true) {
-                        let _ = shell.roaming.save_settings_toml(&toml);
+            let res = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                match shell.core.settings.reset_to_default(key) {
+                    Ok(_) => {
+                        shell.sync_runtime_from_settings();
+                        if let Ok(toml) = shell.core.settings.export_toml(true) {
+                            shell.roaming.schedule_save_settings_toml(toml);
+                        }
+                        Ok(())
                     }
-                    ok_json(&serde_json::json!({ "ok": true }))
+                    Err(e) => Err(e.to_string()),
                 }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
+            };
+            match res {
+                Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
+                Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/settings/reset_category" => {
@@ -1582,12 +1974,15 @@ pub(crate) fn try_handle_v3_route_with_config(
             let Ok(category) = cat else {
                 return Some(err_json("400 Bad Request", "Unknown settings category"));
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let count = shell.core.settings.reset_category(category);
-            shell.sync_runtime_from_settings();
-            if let Ok(toml) = shell.core.settings.export_toml(true) {
-                let _ = shell.roaming.save_settings_toml(&toml);
-            }
+            let count = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let count = shell.core.settings.reset_category(category);
+                shell.sync_runtime_from_settings();
+                if let Ok(toml) = shell.core.settings.export_toml(true) {
+                    shell.roaming.schedule_save_settings_toml(toml);
+                }
+                count
+            };
             ok_json(&serde_json::json!({ "ok": true, "reset_count": count }))
         }
         "/api/settings/export_json" => {
@@ -1610,15 +2005,21 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let raw = body.get("json").and_then(|v| v.as_str()).unwrap_or("");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.core.settings.import_json(raw) {
-                Ok(applied) => {
-                    shell.sync_runtime_from_settings();
-                    if let Ok(toml) = shell.core.settings.export_toml(true) {
-                        let _ = shell.roaming.save_settings_toml(&toml);
+            let res = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                match shell.core.settings.import_json(raw) {
+                    Ok(applied) => {
+                        shell.sync_runtime_from_settings();
+                        if let Ok(toml) = shell.core.settings.export_toml(true) {
+                            shell.roaming.schedule_save_settings_toml(toml);
+                        }
+                        Ok(applied)
                     }
-                    ok_json(&serde_json::json!({ "ok": true, "applied": applied }))
+                    Err(e) => Err(e),
                 }
+            };
+            match res {
+                Ok(applied) => ok_json(&serde_json::json!({ "ok": true, "applied": applied })),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
@@ -1640,16 +2041,13 @@ pub(crate) fn try_handle_v3_route_with_config(
                     .get("mode")
                     .is_some_and(|v| v.eq_ignore_ascii_case("ntp"));
             let include_recent = q.trim().is_empty() || exclude_tabs;
-            let (result, recent_links) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                build_omnibox_response_and_recent_links(
-                    &shell,
-                    q,
-                    max_results,
-                    exclude_tabs,
-                    include_recent,
-                )
-            };
+            let (result, recent_links) = build_omnibox_response_and_recent_links(
+                shell_mutex,
+                q,
+                max_results,
+                exclude_tabs,
+                include_recent,
+            );
             if include_recent {
                 #[derive(serde::Serialize)]
                 struct OmniboxSuggestWithRecent<'a> {
@@ -1671,10 +2069,8 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(8)
                 .clamp(1, 30);
-            let (result, recent_links) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                build_omnibox_response_and_recent_links(&shell, "", max_results, true, true)
-            };
+            let (result, recent_links) =
+                build_omnibox_response_and_recent_links(shell_mutex, "", max_results, true, true);
             #[derive(serde::Serialize)]
             struct NtpRecentResp<'a, I: serde::Serialize> {
                 ok: bool,
@@ -1791,42 +2187,48 @@ pub(crate) fn try_handle_v3_route_with_config(
             let title = body.get("title").and_then(|v| v.as_str()).unwrap_or(url);
             let typed = body.get("typed").and_then(|v| v.as_bool()).unwrap_or(false);
             let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("link");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            if shell.private_browsing_active {
-                return Some(ok_json(&serde_json::json!({
-                    "ok": true,
-                    "skipped_private": true
-                })));
-            }
-            let transition = if source.eq_ignore_ascii_case("bookmark") {
-                VisitTransitionType::Bookmark
-            } else if typed
-                || source.eq_ignore_ascii_case("typed")
-                || source.eq_ignore_ascii_case("autocomplete")
-            {
-                VisitTransitionType::Typed
-            } else {
-                VisitTransitionType::Link
-            };
-            let now = unix_now();
-            match shell.history_store.record_visit(
-                url,
-                title,
-                transition,
-                None,
-                None,
-                None,
-                now,
-            ) {
-                Some(vid) => {
-                    let _ = shell.save_history_store();
+            let visit_opt = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if shell.private_browsing_active {
+                    return Some(ok_json(&serde_json::json!({
+                        "ok": true,
+                        "skipped_private": true
+                    })));
+                }
+                let transition = if source.eq_ignore_ascii_case("bookmark") {
+                    VisitTransitionType::Bookmark
+                } else if typed
+                    || source.eq_ignore_ascii_case("typed")
+                    || source.eq_ignore_ascii_case("autocomplete")
+                {
+                    VisitTransitionType::Typed
+                } else {
+                    VisitTransitionType::Link
+                };
+                let now = unix_now();
+                let res = shell.history_store.record_visit(
+                    url,
+                    title,
+                    transition,
+                    None,
+                    None,
+                    None,
+                    now,
+                );
+                if res.is_some() {
+                    // Coalesced off-lock persistence (cancelled automatically before synchronous
+                    // `/api/history/delete*` writes and drained cleanly on shutdown).
+                    shell.schedule_save_history_store();
                     if shell.bookmarks_store.record_visit_by_url(url, now) {
-                        let _ = shell.save_bookmarks_store();
+                        shell.schedule_save_bookmarks_store();
                     }
                     shell.roaming.record_history_in_memory(title, url);
                     shell.roaming.schedule_save_profile();
-                    ok_json(&serde_json::json!({ "ok": true, "visit_id": vid }))
                 }
+                res
+            };
+            match visit_opt {
+                Some(vid) => ok_json(&serde_json::json!({ "ok": true, "visit_id": vid })),
                 None => err_json("400 Bad Request", "Invalid URL or excluded domain"),
             }
         }
@@ -2776,7 +3178,7 @@ pub(crate) fn try_handle_v3_route_with_config(
                                 .profile
                                 .password_dismiss_counts
                                 .remove(&norm_domain);
-                            let _ = shell.roaming.save_profile();
+                            shell.roaming.schedule_save_profile();
                             (
                                 false,
                                 shell.roaming.profile.password_never_save_domains.clone(),
@@ -2808,7 +3210,7 @@ pub(crate) fn try_handle_v3_route_with_config(
                                 .or_insert(0);
                             *entry = entry.saturating_add(1);
                             let count = *entry;
-                            let _ = shell.roaming.save_profile();
+                            shell.roaming.schedule_save_profile();
                             (false, count, count >= 6)
                         }
                     };
@@ -2923,7 +3325,7 @@ pub(crate) fn try_handle_v3_route_with_config(
                                 normalize_vault_domain(d).as_deref() != Some(norm_domain.as_str())
                                     && !d.eq_ignore_ascii_case(&norm_domain)
                             });
-                        let _ = shell.roaming.save_profile();
+                        shell.roaming.schedule_save_profile();
                     }
                     ok_json(&serde_json::json!({
                         "ok": true,
@@ -2963,7 +3365,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                     .password_never_save_domains
                     .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
                 let removed = shell.roaming.profile.password_never_save_domains.len() < before;
-                let _ = shell.roaming.save_profile();
+                if removed {
+                    shell.roaming.schedule_save_profile();
+                }
                 (
                     removed,
                     shell.roaming.profile.password_never_save_domains.clone(),
@@ -2977,27 +3381,39 @@ pub(crate) fn try_handle_v3_route_with_config(
             }))
         }
         "/api/vault/items" => {
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
             let q = params.get("q").map(String::as_str).unwrap_or("");
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            shell.touch_vault_activity();
-            let items = if q.is_empty() {
-                match shell.vault.active_items() {
-                    Ok(list) => list.into_iter().cloned().collect::<Vec<_>>(),
-                    Err(e) => return Some(err_json("423 Locked", e)),
+            let (items, trashed) = {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
                 }
-            } else {
-                match shell.vault.search_items(q, false) {
-                    Ok(hits) => hits.into_iter().take(50).map(|h| h.item.clone()).collect(),
-                    Err(e) => return Some(err_json("423 Locked", e)),
-                }
+                shell.touch_vault_activity();
+                let items = if q.is_empty() {
+                    match shell.vault.active_items() {
+                        Ok(list) => list.into_iter().cloned().collect::<Vec<_>>(),
+                        Err(e) => return Some(err_json("423 Locked", e)),
+                    }
+                } else {
+                    match shell.vault.search_items(q, false) {
+                        Ok(hits) => hits.into_iter().take(50).map(|h| h.item.clone()).collect(),
+                        Err(e) => return Some(err_json("423 Locked", e)),
+                    }
+                };
+                let trashed = shell.vault.trashed_items().map(|v| v.len()).unwrap_or(0);
+                (items, trashed)
             };
-            let trashed = shell.vault.trashed_items().map(|v| v.len()).unwrap_or(0);
-            ok_json(&serde_json::json!({ "items": items, "trashed_count": trashed }))
+            #[derive(serde::Serialize)]
+            struct VaultItemsResp {
+                items: Vec<VaultItem>,
+                trashed_count: usize,
+            }
+            ok_json(&VaultItemsResp {
+                items,
+                trashed_count: trashed,
+            })
         }
         "/api/vault/items/upsert" => {
             let body = match require_post(req) {
@@ -3123,17 +3539,25 @@ pub(crate) fn try_handle_v3_route_with_config(
             ok_json(&serde_json::json!({ "ok": restored }))
         }
         "/api/vault/folders" => {
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
+            let folders: Vec<VaultFolder> = {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
+                }
+                shell.touch_vault_activity();
+                match shell.vault.folders() {
+                    Ok(f) => f.to_vec(),
+                    Err(e) => return Some(err_json("423 Locked", e)),
+                }
+            };
+            #[derive(serde::Serialize)]
+            struct VaultFoldersResp {
+                folders: Vec<VaultFolder>,
             }
-            shell.touch_vault_activity();
-            match shell.vault.folders() {
-                Ok(f) => ok_json(&serde_json::json!({ "folders": f })),
-                Err(e) => err_json("423 Locked", e),
-            }
+            ok_json(&VaultFoldersResp { folders })
         }
         "/api/vault/folders/upsert" => {
             let body = match require_post(req) {
@@ -3279,30 +3703,42 @@ pub(crate) fn try_handle_v3_route_with_config(
             }
         }
         "/api/vault/health" => {
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
-            }
-            shell.touch_vault_activity();
-            match shell.vault.generate_health_report(unix_now()) {
-                Ok(report) => ok_json(&report),
-                Err(e) => err_json("423 Locked", e),
-            }
+            let report = {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
+                }
+                shell.touch_vault_activity();
+                match shell.vault.generate_health_report(unix_now()) {
+                    Ok(report) => report,
+                    Err(e) => return Some(err_json("423 Locked", e)),
+                }
+            };
+            ok_json(&report)
         }
         "/api/vault/passkeys" => {
-            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            enforce_v3_vault_auto_lock(&mut shell, cfg);
-            if shell.vault.is_locked() {
-                return Some(err_json("423 Locked", "Vault is locked"));
+            let passkeys: Vec<StoredPasskeyCredential> = {
+                let _vault_op =
+                    cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    return Some(err_json("423 Locked", "Vault is locked"));
+                }
+                shell.touch_vault_activity();
+                match shell.vault.passkeys() {
+                    Ok(list) => list.to_vec(),
+                    Err(e) => return Some(err_json("423 Locked", e)),
+                }
+            };
+            #[derive(serde::Serialize)]
+            struct VaultPasskeysResp {
+                passkeys: Vec<StoredPasskeyCredential>,
             }
-            shell.touch_vault_activity();
-            match shell.vault.passkeys() {
-                Ok(list) => ok_json(&serde_json::json!({ "passkeys": list })),
-                Err(e) => err_json("423 Locked", e),
-            }
+            ok_json(&VaultPasskeysResp { passkeys })
         }
         "/api/vault/passkeys/enroll" => {
             let body = match require_post(req) {
@@ -3662,45 +4098,75 @@ pub(crate) fn try_handle_v3_route_with_config(
                     shell.core.download_manager.routing_rules().to_vec(),
                 )
             };
-            let enriched: Vec<serde_json::Value> = raw_records
+            #[derive(serde::Serialize)]
+            struct EnrichedDownloadRecord<'a> {
+                id: u64,
+                url: &'a str,
+                referring_page_url: Option<&'a str>,
+                filename: &'a str,
+                destination_path: &'a str,
+                mime_type: Option<&'a str>,
+                category: &'a DownloadCategory,
+                danger_level: &'a DownloadDangerLevel,
+                state: &'a DownloadState,
+                total_bytes: Option<u64>,
+                received_bytes: u64,
+                bytes_downloaded: u64,
+                expected_sha256: Option<&'a str>,
+                segments: &'a [DownloadSegmentPlan],
+                created_at_unix: u64,
+                started_at_unix: u64,
+                updated_at_unix: u64,
+                retry_count: u32,
+                cef_download_id: Option<u32>,
+                speed_bps: u64,
+                percent: i32,
+                auto_open: bool,
+                file_exists: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct DownloadsListResp<'a> {
+                records: Vec<EnrichedDownloadRecord<'a>>,
+                active_count: usize,
+                queued_count: usize,
+                max_concurrent: usize,
+                rules: &'a [DownloadRoutingRule],
+            }
+            let enriched: Vec<EnrichedDownloadRecord<'_>> = raw_records
                 .iter()
-                .map(|r| {
-                    let file_exists = !r.destination_path.trim().is_empty()
-                        && std::path::Path::new(&r.destination_path).is_file();
-                    serde_json::json!({
-                        "id": r.id,
-                        "url": r.url,
-                        "referring_page_url": r.referring_page_url,
-                        "filename": r.filename,
-                        "destination_path": r.destination_path,
-                        "mime_type": r.mime_type,
-                        "category": r.category,
-                        "danger_level": r.danger_level,
-                        "state": r.state,
-                        "total_bytes": r.total_bytes,
-                        "received_bytes": r.received_bytes,
-                        "bytes_downloaded": r.received_bytes,
-                        "expected_sha256": r.expected_sha256,
-                        "segments": r.segments,
-                        "created_at_unix": r.created_at_unix,
-                        "started_at_unix": r.created_at_unix,
-                        "updated_at_unix": r.updated_at_unix,
-                        "retry_count": r.retry_count,
-                        "cef_download_id": r.cef_download_id,
-                        "speed_bps": r.speed_bps,
-                        "percent": r.percent,
-                        "auto_open": r.auto_open,
-                        "file_exists": file_exists,
-                    })
+                .map(|r| EnrichedDownloadRecord {
+                    id: r.id,
+                    url: &r.url,
+                    referring_page_url: r.referring_page_url.as_deref(),
+                    filename: &r.filename,
+                    destination_path: &r.destination_path,
+                    mime_type: r.mime_type.as_deref(),
+                    category: &r.category,
+                    danger_level: &r.danger_level,
+                    state: &r.state,
+                    total_bytes: r.total_bytes,
+                    received_bytes: r.received_bytes,
+                    bytes_downloaded: r.received_bytes,
+                    expected_sha256: r.expected_sha256.as_deref(),
+                    segments: &r.segments,
+                    created_at_unix: r.created_at_unix,
+                    started_at_unix: r.created_at_unix,
+                    updated_at_unix: r.updated_at_unix,
+                    retry_count: r.retry_count,
+                    cef_download_id: r.cef_download_id,
+                    speed_bps: r.speed_bps,
+                    percent: r.percent,
+                    auto_open: r.auto_open,
+                    file_exists: cached_download_file_exists(&r.destination_path),
                 })
                 .collect();
-            ok_json(&serde_json::json!({
-                "records": enriched,
-                "active_count": active_count,
-                "queued_count": queued_count,
-                "max_concurrent": max_concurrent,
-                "rules": rules,
-            }))
+            ok_json(&DownloadsListResp {
+                records: enriched,
+                active_count,
+                queued_count,
+                max_concurrent,
+                rules: &rules,
+            })
         }
         "/api/downloads/enqueue" => {
             let body = match require_post(req) {
@@ -3808,9 +4274,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                         let removed = shell.core.download_manager.remove_record(id);
                         if removed {
-                            let _ = shell
+                            shell
                                 .roaming
-                                .save_downloads_history(shell.core.download_manager.records());
+                                .schedule_save_downloads_history(shell.core.download_manager.records());
                         }
                         removed
                     };
@@ -3820,9 +4286,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                     let cleared = {
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                         let n = shell.core.download_manager.clear_completed();
-                        let _ = shell
+                        shell
                             .roaming
-                            .save_downloads_history(shell.core.download_manager.records());
+                            .schedule_save_downloads_history(shell.core.download_manager.records());
                         n
                     };
                     ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
@@ -3858,9 +4324,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                         }
                         let ok = shell.core.download_manager.set_auto_open(id, next);
                         if ok {
-                            let _ = shell
+                            shell
                                 .roaming
-                                .save_downloads_history(shell.core.download_manager.records());
+                                .schedule_save_downloads_history(shell.core.download_manager.records());
                         }
                         (ok, next)
                     };
@@ -3883,9 +4349,9 @@ pub(crate) fn try_handle_v3_route_with_config(
                             _ => false,
                         };
                         if ok {
-                            let _ = shell
+                            shell
                                 .roaming
-                                .save_downloads_history(shell.core.download_manager.records());
+                                .schedule_save_downloads_history(shell.core.download_manager.records());
                         }
                         (ok, cef_id)
                     };
@@ -3916,42 +4382,10 @@ pub(crate) fn try_handle_v3_route_with_config(
                 .get("expected_sha256")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let trimmed = raw_path.trim();
-            if is_unc_or_device_path(trimmed) || has_parent_dir_component(trimmed) {
-                return Some(err_json(
-                    "400 Bad Request",
-                    "Invalid or disallowed download path",
-                ));
-            }
-            let target = Path::new(trimmed);
-            let meta = match std::fs::symlink_metadata(target) {
-                Ok(m) => m,
-                Err(e) => {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        format!("Cannot inspect download file: {}", e),
-                    ))
-                }
+            let canon_target = match verify_safe_local_path(raw_path, true, None, None) {
+                Ok(c) => c,
+                Err(e) => return Some(err_json("400 Bad Request", e)),
             };
-            if is_symlink_or_reparse_meta(&meta) || !meta.file_type().is_file() {
-                return Some(err_json(
-                    "400 Bad Request",
-                    "Download verification target must be a regular file",
-                ));
-            }
-            let Ok(canon_target) = std::fs::canonicalize(target) else {
-                return Some(err_json("400 Bad Request", "Unable to resolve download path"));
-            };
-            if canon_target
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-            {
-                return Some(err_json(
-                    "400 Bad Request",
-                    "UNC network paths are not permitted",
-                ));
-            }
             let mut allowed_roots = Vec::with_capacity(3);
             if let Ok(canon_dl) = std::fs::canonicalize(crate::server::resolve_downloads_dir()) {
                 if !canon_dl
@@ -4378,102 +4812,15 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             if let Some(p) = body.get("path").and_then(|v| v.as_str()) {
-                let trimmed = p.trim();
-                if trimmed.len() > 1024
-                    || is_unc_or_device_path(trimmed)
-                    || has_parent_dir_component(trimmed)
-                {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Invalid or disallowed extension package path",
-                    ));
-                }
-                let target = Path::new(trimmed);
-                if !target.is_absolute() {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Invalid or disallowed extension package path",
-                    ));
-                }
-                for comp in target.components() {
-                    match comp {
-                        Component::ParentDir => {
-                            return Some(err_json(
-                                "400 Bad Request",
-                                "Invalid or disallowed extension package path",
-                            ));
-                        }
-                        Component::Prefix(pref) => {
-                            if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
-                                return Some(err_json(
-                                    "400 Bad Request",
-                                    "Invalid or disallowed extension package path",
-                                ));
-                            }
-                        }
-                        Component::Normal(seg) => {
-                            if seg.to_string_lossy().contains(':') {
-                                return Some(err_json(
-                                    "400 Bad Request",
-                                    "Alternate data streams are not permitted",
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                // Inspect every ancestor directory and leaf for symlinks / NTFS reparse points
-                for anc in target.ancestors() {
-                    if anc.as_os_str().is_empty() || anc.parent().is_none() {
-                        break;
-                    }
-                    let Ok(ameta) = std::fs::symlink_metadata(anc) else {
-                        return Some(err_json(
-                            "400 Bad Request",
-                            "Extension package path is not accessible",
-                        ));
-                    };
-                    if is_symlink_or_reparse_meta(&ameta) {
-                        return Some(err_json(
-                            "400 Bad Request",
-                            "Symbolic links and reparse points are not permitted",
-                        ));
-                    }
-                }
-                let Ok(meta) = std::fs::symlink_metadata(target) else {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Extension package path is not accessible",
-                    ));
+                let canon_target = match verify_safe_local_path(
+                    p,
+                    true,
+                    Some(1024),
+                    Some(MAX_STAGE_REVIEW_CRX_BYTES),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
                 };
-                if is_symlink_or_reparse_meta(&meta) || !meta.file_type().is_file() {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Extension review target must be a regular local file",
-                    ));
-                }
-                if meta.len() > MAX_STAGE_REVIEW_CRX_BYTES {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Extension package exceeds 32 MiB limit",
-                    ));
-                }
-                let Ok(canon_target) = std::fs::canonicalize(target) else {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "Unable to resolve extension package path",
-                    ));
-                };
-                if canon_target
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("\\\\?\\UNC\\")
-                {
-                    return Some(err_json(
-                        "400 Bad Request",
-                        "UNC network paths are not permitted",
-                    ));
-                }
                 let roaming_root = {
                     let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                     shell.roaming.root_dir().to_path_buf()
@@ -5427,18 +5774,23 @@ pub(crate) fn try_handle_v3_route_with_config(
             };
             let origin = body.get("origin").and_then(|v| v.as_str()).unwrap_or("");
             let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("get");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let factor = match action {
-                "in" => shell.customization.zoom.zoom_in(origin),
-                "out" => shell.customization.zoom.zoom_out(origin),
-                "reset" => shell.customization.zoom.reset(origin),
-                "set" => {
-                    let f = body.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    shell.customization.zoom.set(origin, f)
+            let factor = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let (factor, mutated) = match action {
+                    "in" => (shell.customization.zoom.zoom_in(origin), true),
+                    "out" => (shell.customization.zoom.zoom_out(origin), true),
+                    "reset" => (shell.customization.zoom.reset(origin), true),
+                    "set" => {
+                        let f = body.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        (shell.customization.zoom.set(origin, f), true)
+                    }
+                    _ => (shell.customization.zoom.get(origin), false),
+                };
+                if mutated {
+                    shell.schedule_save_customization();
                 }
-                _ => shell.customization.zoom.get(origin),
+                factor
             };
-            let _ = shell.save_customization();
             ok_json(&serde_json::json!({ "ok": true, "origin": origin, "factor": factor }))
         }
         "/api/translate/detect" => {
@@ -5447,8 +5799,15 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&shell.translate_engine.detect_language(text))
+            let translate_engine = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&shell.translate_engine)
+            };
+            let detected = translate_engine
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .detect_language(text);
+            ok_json(&detected)
         }
         "/api/translate/batch" => {
             let body = match require_post(req) {
@@ -5472,11 +5831,15 @@ pub(crate) fn try_handle_v3_route_with_config(
                         .collect()
                 })
                 .unwrap_or_default();
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell
-                .translate_engine
-                .translate_batch(source, target, &segments)
-            {
+            let translate_engine = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&shell.translate_engine)
+            };
+            let translated_res = translate_engine
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .translate_batch(source, target, &segments);
+            match translated_res {
                 Ok(translated) => {
                     ok_json(&serde_json::json!({ "ok": true, "segments": translated }))
                 }
@@ -5484,20 +5847,26 @@ pub(crate) fn try_handle_v3_route_with_config(
             }
         }
         "/api/translate/prefs" => {
+            let translate_engine = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&shell.translate_engine)
+            };
             if req.method == "POST" {
                 let body = parse_body(req);
                 let Ok(prefs) = serde_json::from_value::<TranslationPrefs>(body) else {
                     return Some(err_json("400 Bad Request", "Invalid TranslationPrefs"));
                 };
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                *shell.translate_engine.prefs_mut() = prefs;
+                *translate_engine
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefs_mut() = prefs;
                 ok_json(&serde_json::json!({ "ok": true }))
             } else {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let engine = translate_engine.read().unwrap_or_else(|e| e.into_inner());
                 ok_json(&serde_json::json!({
-                    "prefs": shell.translate_engine.prefs(),
-                    "available_pairs": shell.translate_engine.available_pairs(),
-                    "installed_packs": shell.translate_engine.installed_packs(),
+                    "prefs": engine.prefs(),
+                    "available_pairs": engine.available_pairs(),
+                    "installed_packs": engine.installed_packs(),
                 }))
             }
         }
@@ -6450,6 +6819,464 @@ mod fix04_security_tests {
 
         let _ = std::fs::remove_dir_all(&profile_dir);
         let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn test_opt08_customization_zoom_get_zero_writes_and_set_flushes() {
+        let dir = temp_test_dir("opt08-zoom-get");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let custom_path = dir.join("customization.json");
+        assert!(!custom_path.exists());
+
+        // action == "get" must perform ZERO disk writes
+        let get_req = make_post_json(
+            "/api/customization/zoom",
+            serde_json::json!({ "origin": "https://example.com", "action": "get" }),
+        );
+        let get_resp = try_handle_v3_route(&get_req, &HashMap::new(), &shell).expect("zoom get");
+        assert_eq!(get_resp.status, "200 OK");
+        let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["ok"], true);
+        assert_eq!(get_json["factor"], 1.0);
+        shell.lock().unwrap().roaming.flush_async_persistence();
+        assert!(
+            !custom_path.exists(),
+            "zoom get must not create or write customization.json"
+        );
+
+        // action == "set" must persist asynchronously and flush cleanly
+        let set_req = make_post_json(
+            "/api/customization/zoom",
+            serde_json::json!({ "origin": "https://example.com", "action": "set", "factor": 1.25 }),
+        );
+        let set_resp = try_handle_v3_route(&set_req, &HashMap::new(), &shell).expect("zoom set");
+        assert_eq!(set_resp.status, "200 OK");
+        let set_json: serde_json::Value = serde_json::from_slice(&set_resp.body).unwrap();
+        assert_eq!(set_json["factor"], 1.25);
+        shell.lock().unwrap().roaming.flush_async_persistence();
+        assert!(
+            custom_path.is_file(),
+            "zoom set must persist customization.json after flush"
+        );
+
+        let restarted = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch");
+        assert_eq!(restarted.customization.zoom.get("https://example.com"), 1.25);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt08_history_record_coalesced_flush_and_delete_barrier() {
+        let dir = temp_test_dir("opt08-hist-flush");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        for (url, title) in [
+            ("https://rust-lang.org/", "Rust Programming Language"),
+            ("https://crates.io/crates/serde", "serde crate"),
+        ] {
+            let rec = make_post_json(
+                "/api/history/record",
+                serde_json::json!({ "url": url, "title": title, "typed": true }),
+            );
+            let resp = try_handle_v3_route(&rec, &HashMap::new(), &shell).expect("record routed");
+            assert_eq!(resp.status, "200 OK");
+        }
+        shell.lock().unwrap().roaming.flush_async_persistence();
+
+        // Relaunch and verify coalesced writes persisted both history_store and roaming profile
+        {
+            let restarted = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch");
+            assert!(restarted.history_store.url_count() >= 2);
+            assert!(restarted
+                .roaming
+                .profile
+                .history
+                .iter()
+                .any(|h| h.url == "https://rust-lang.org/"));
+            assert!(restarted
+                .roaming
+                .profile
+                .history
+                .iter()
+                .any(|h| h.url == "https://crates.io/crates/serde"));
+        }
+
+        // Queue an async record and immediately delete the domain synchronously -> must not resurrect
+        let rec3 = make_post_json(
+            "/api/history/record",
+            serde_json::json!({ "url": "https://ephemeral.example.org/a", "title": "Ephemeral" }),
+        );
+        let resp3 = try_handle_v3_route(&rec3, &HashMap::new(), &shell).expect("record 3");
+        assert_eq!(resp3.status, "200 OK");
+        let del = make_post_json(
+            "/api/history/delete",
+            serde_json::json!({ "domain": "ephemeral.example.org" }),
+        );
+        let del_resp = try_handle_v3_route(&del, &HashMap::new(), &shell).expect("delete");
+        assert_eq!(del_resp.status, "200 OK");
+        shell.lock().unwrap().roaming.flush_async_persistence();
+
+        let restarted2 = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch 2");
+        assert!(
+            !restarted2
+                .roaming
+                .profile
+                .history
+                .iter()
+                .any(|h| h.url.contains("ephemeral.example.org")),
+            "deleted history URL must not resurrect after async flush"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt08_omnibox_2000_bookmarks_prefilter_and_is_bookmark_parity() {
+        let dir = temp_test_dir("opt08-omnibox-2000");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let now = unix_now();
+        {
+            let mut s = shell.lock().unwrap();
+            for i in 0..2000usize {
+                let input = crate::bookmarks_store::NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.to_string(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: format!("Bookmark Entry #{i}"),
+                    url: Some(format!("https://site-{i}.example.test/page/{i}")),
+                    nickname: if i == 1337 {
+                        Some("rsdoc".to_string())
+                    } else {
+                        None
+                    },
+                    description: None,
+                    tags: vec!["bulk".to_string(), format!("tag-{i}")],
+                    icon_only: false,
+                    custom_icon: None,
+                };
+                let _ = s.bookmarks_store.add_node(input, now);
+            }
+            // Bookmark with unrelated title whose URL is also in history with a searchable title
+            let bm_special = crate::bookmarks_store::NewBookmarkNode {
+                parent_id: ROOT_BOOKMARK_BAR.to_string(),
+                position: None,
+                kind: BookmarkNodeKind::Url,
+                title: "Saved Reading".to_string(),
+                url: Some("https://lab.example.test/paper-42".to_string()),
+                nickname: None,
+                description: None,
+                tags: Vec::new(),
+                icon_only: false,
+                custom_icon: None,
+            };
+            let _ = s.bookmarks_store.add_node(bm_special, now);
+            let _ = s.history_store.record_visit(
+                "https://lab.example.test/paper-42",
+                "Quantum Entanglement Primer",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                now,
+            );
+            // Residual roaming profile bookmark not present in bookmarks_store
+            s.roaming.profile.bookmarks.push(crate::roaming_store::BookmarkEntry {
+                id: "prof-bm-1".to_string(),
+                title: "Residual Profile Star".to_string(),
+                url: "https://residual-profile.example.test/".to_string(),
+            });
+        }
+
+        // 1. Pre-filtered query matches bookmark #1999 cleanly across 2,000 bookmarks
+        let mut params = HashMap::new();
+        params.insert("q".to_string(), "site-1999".to_string());
+        params.insert("limit".to_string(), "10".to_string());
+        let req1 = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/omnibox/suggest".to_string(),
+            query: "q=site-1999&limit=10".to_string(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp1 = try_handle_v3_route(&req1, &params, &shell).expect("omnibox 1999");
+        assert_eq!(resp1.status, "200 OK");
+        let j1: serde_json::Value = serde_json::from_slice(&resp1.body).unwrap();
+        let items1 = j1["items"].as_array().expect("items array");
+        assert!(
+            items1.iter().any(|it| it["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("site-1999.example.test"))),
+            "omnibox must find bookmark #1999 among 2,000 bookmarks"
+        );
+
+        // 2. Exact nickname match works with pre-filtering
+        let mut p_nick = HashMap::new();
+        p_nick.insert("q".to_string(), "rsdoc".to_string());
+        let req_nick = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/omnibox/suggest".to_string(),
+            query: "q=rsdoc".to_string(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp_nick = try_handle_v3_route(&req_nick, &p_nick, &shell).expect("omnibox nick");
+        let j_nick: serde_json::Value = serde_json::from_slice(&resp_nick.body).unwrap();
+        assert!(j_nick["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("site-1337.example.test"))));
+
+        // 3. History match preserves `is_bookmark: true` even when bookmark title differs
+        let mut p_hist = HashMap::new();
+        p_hist.insert("q".to_string(), "quantum".to_string());
+        let req_hist = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/omnibox/suggest".to_string(),
+            query: "q=quantum".to_string(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp_hist = try_handle_v3_route(&req_hist, &p_hist, &shell).expect("omnibox hist");
+        let j_hist: serde_json::Value = serde_json::from_slice(&resp_hist.body).unwrap();
+        let q_hit = j_hist["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| {
+                it["url"]
+                    .as_str()
+                    .is_some_and(|u| u.contains("lab.example.test/paper-42"))
+            })
+            .expect("quantum history item must be returned");
+        assert_eq!(
+            q_hit["is_bookmark"], true,
+            "history item whose URL is bookmarked must retain is_bookmark=true"
+        );
+
+        // 4. Residual roaming profile bookmark is surfaced via inverted dedup
+        let mut p_prof = HashMap::new();
+        p_prof.insert("q".to_string(), "residual".to_string());
+        let req_prof = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/omnibox/suggest".to_string(),
+            query: "q=residual".to_string(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp_prof = try_handle_v3_route(&req_prof, &p_prof, &shell).expect("omnibox prof");
+        let j_prof: serde_json::Value = serde_json::from_slice(&resp_prof.body).unwrap();
+        assert!(j_prof["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("residual-profile.example.test"))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt08_downloads_list_23_field_schema_and_file_exists_cache() {
+        let dir = temp_test_dir("opt08-dl-schema");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let sample_file = dir.join("archive.zip");
+        std::fs::write(&sample_file, b"PK\x03\x04payload").expect("write sample file");
+
+        {
+            let mut s = shell.lock().unwrap();
+            let now = unix_now();
+            let id = s.core.download_manager.enqueue_download(
+                "https://cdn.example.test/archive.zip",
+                "archive.zip",
+                Some("https://example.test/downloads"),
+                Some("application/zip"),
+                Some(128),
+                false,
+                None,
+                now,
+            );
+            let mut rec = s
+                .core
+                .download_manager
+                .get(id)
+                .cloned()
+                .expect("enqueued download");
+            rec.destination_path = sample_file.to_string_lossy().into_owned();
+            rec.received_bytes = 64;
+            rec.speed_bps = 1024;
+            rec.percent = 50;
+            s.core.download_manager.remove_record(id);
+            s.core.download_manager.import_records(vec![rec]);
+        }
+
+        let req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/downloads/list".to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let resp = try_handle_v3_route(&req, &HashMap::new(), &shell).expect("downloads list");
+        assert_eq!(resp.status, "200 OK");
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let records = json["records"].as_array().expect("records array");
+        assert_eq!(records.len(), 1);
+        let obj = records[0].as_object().expect("record object");
+
+        const EXPECTED_23_FIELDS: &[&str] = &[
+            "id",
+            "url",
+            "referring_page_url",
+            "filename",
+            "destination_path",
+            "mime_type",
+            "category",
+            "danger_level",
+            "state",
+            "total_bytes",
+            "received_bytes",
+            "bytes_downloaded",
+            "expected_sha256",
+            "segments",
+            "created_at_unix",
+            "started_at_unix",
+            "updated_at_unix",
+            "retry_count",
+            "cef_download_id",
+            "speed_bps",
+            "percent",
+            "auto_open",
+            "file_exists",
+        ];
+        assert_eq!(
+            obj.len(),
+            EXPECTED_23_FIELDS.len(),
+            "EnrichedDownloadRecord must emit strictly 23 JSON fields"
+        );
+        for key in EXPECTED_23_FIELDS {
+            assert!(
+                obj.contains_key(*key),
+                "missing expected download schema key: {}",
+                key
+            );
+        }
+        assert_eq!(obj["file_exists"], true);
+        assert_eq!(obj["bytes_downloaded"], obj["received_bytes"]);
+        assert_eq!(obj["started_at_unix"], obj["created_at_unix"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt08_translate_batch_concurrent_off_shell_mutex() {
+        let dir = temp_test_dir("opt08-translate-conc");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        // 1. Run 4 parallel /api/translate/batch requests concurrently
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let shell_clone = Arc::clone(&shell);
+            handles.push(std::thread::spawn(move || {
+                let req = make_post_json(
+                    "/api/translate/batch",
+                    serde_json::json!({
+                        "source_lang": "en",
+                        "target_lang": "fr",
+                        "segments": [format!("Hello world {idx}"), "Settings"],
+                    }),
+                );
+                let resp = try_handle_v3_route(&req, &HashMap::new(), &shell_clone)
+                    .expect("translate batch routed");
+                assert_eq!(resp.status, "200 OK");
+                let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(json["ok"], true);
+                assert_eq!(json["segments"].as_array().unwrap().len(), 2);
+            }));
+        }
+        for h in handles {
+            h.join().expect("translate worker thread");
+        }
+
+        // 2. Verify translate_engine RwLock is independent of shell_mutex
+        let engine_arc = {
+            let s = shell.lock().unwrap();
+            Arc::clone(&s.translate_engine)
+        };
+        let _shell_hold = shell.lock().unwrap();
+        let translated = engine_arc
+            .read()
+            .unwrap()
+            .translate_batch("en", "fr", &["Hello".to_string()])
+            .expect("translate_batch must execute while shell_mutex is held");
+        assert_eq!(translated.len(), 1);
+        drop(_shell_hold);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt08_browser_internal_page_slugs_and_fast_404() {
+        let dir = temp_test_dir("opt08-browser-slugs");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        // 1. Valid canonical slugs & aliases render 200 OK with CSP nonce and zero token leak
+        for slug in [
+            "",
+            "urls",
+            "about",
+            "version",
+            "flags",
+            "task-manager",
+            "crashes",
+            "components",
+            "diff",
+            "downloads",
+            "history",
+        ] {
+            let resp = handle_browser_internal_page(slug, &shell, "secret-token-never-in-html");
+            assert_eq!(resp.status, "200 OK", "slug '{}' must return 200 OK", slug);
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(
+                !body.contains("secret-token-never-in-html"),
+                "slug '{}' must never embed API token in HTML",
+                slug
+            );
+            let has_csp_nonce = resp
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("Content-Security-Policy") && v.contains("'nonce-"));
+            assert!(has_csp_nonce, "slug '{}' must emit CSP nonce header", slug);
+        }
+
+        // 2. Unknown and non-renderable slugs return 404 WITHOUT even acquiring `shell_mutex`!
+        let _hold_shell_mutex = shell.lock().unwrap();
+        for bad_slug in ["nonexistent-opt08-page", "settings", "../../etc/passwd"] {
+            let resp = handle_browser_internal_page(bad_slug, &shell, "secret-token");
+            assert_eq!(
+                resp.status, "404 Not Found",
+                "unknown/non-renderable slug '{}' must return 404 without locking shell_mutex",
+                bad_slug
+            );
+        }
+        drop(_hold_shell_mutex);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
