@@ -20,7 +20,7 @@
 //!     and `WebBookmarkTypeLeaf`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,40 @@ fn domain_matches_ascii_ci(domain: &str, filter_lower: &str) -> bool {
     domain.as_bytes()[prefix_len] == b'.'
         && domain.is_char_boundary(prefix_len + 1)
         && domain[prefix_len + 1..].eq_ignore_ascii_case(filter_lower)
+}
+
+#[inline]
+fn eq_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        haystack.eq_ignore_ascii_case(needle_lower)
+    } else {
+        haystack.to_lowercase() == needle_lower
+    }
+}
+
+#[inline]
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0];
+        let limit = h.len() - n.len();
+        let mut i = 0usize;
+        while i <= limit {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn is_safe_bookmark_url(raw: &str) -> bool {
@@ -253,13 +287,101 @@ struct BookmarksDiskFormatRef<'a> {
     smart_folders: &'a [SmartFolderRule],
 }
 
+#[derive(Debug, Clone, Default)]
+struct UndoTransaction {
+    /// Differential entries `(node_id, before_state, after_state)` for nodes created,
+    /// modified, or deleted within a single undoable operation.
+    entries: Vec<(String, Option<BookmarkNode>, Option<BookmarkNode>)>,
+}
+
+fn index_nick_only(
+    nickname_index: &mut HashMap<String, Vec<String>>,
+    node_id: &str,
+    nickname: Option<&str>,
+) {
+    if let Some(nick) = nickname {
+        if !nick.is_empty() {
+            let key = nick.to_lowercase();
+            let entry = nickname_index.entry(key).or_default();
+            if !entry.iter().any(|x| x == node_id) {
+                entry.push(node_id.to_string());
+            }
+        }
+    }
+}
+
+fn unindex_nick_only(
+    nickname_index: &mut HashMap<String, Vec<String>>,
+    node_id: &str,
+    nickname: Option<&str>,
+) {
+    if let Some(nick) = nickname {
+        if !nick.is_empty() {
+            let key = nick.to_lowercase();
+            if let Some(vec) = nickname_index.get_mut(&key) {
+                if let Some(pos) = vec.iter().position(|x| x == node_id) {
+                    vec.swap_remove(pos);
+                }
+                if vec.is_empty() {
+                    nickname_index.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+fn index_url_and_nick(
+    canon_url_index: &mut HashMap<String, Vec<String>>,
+    nickname_index: &mut HashMap<String, Vec<String>>,
+    node: &BookmarkNode,
+) {
+    if node.kind == BookmarkNodeKind::Url {
+        if let Some(ref url) = node.url {
+            let canon = canonicalize_bookmark_url(url);
+            if !canon.is_empty() {
+                let entry = canon_url_index.entry(canon).or_default();
+                if !entry.iter().any(|x| x == &node.id) {
+                    entry.push(node.id.clone());
+                }
+            }
+        }
+        index_nick_only(nickname_index, &node.id, node.nickname.as_deref());
+    }
+}
+
+fn unindex_url_and_nick(
+    canon_url_index: &mut HashMap<String, Vec<String>>,
+    nickname_index: &mut HashMap<String, Vec<String>>,
+    node: &BookmarkNode,
+) {
+    if node.kind == BookmarkNodeKind::Url {
+        if let Some(ref url) = node.url {
+            let canon = canonicalize_bookmark_url(url);
+            if !canon.is_empty() {
+                if let Some(vec) = canon_url_index.get_mut(&canon) {
+                    if let Some(pos) = vec.iter().position(|x| x == &node.id) {
+                        vec.swap_remove(pos);
+                    }
+                    if vec.is_empty() {
+                        canon_url_index.remove(&canon);
+                    }
+                }
+            }
+        }
+        unindex_nick_only(nickname_index, &node.id, node.nickname.as_deref());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BookmarksStore {
     nodes: HashMap<String, BookmarkNode>,
     next_id: u64,
     pub smart_folders: Vec<SmartFolderRule>,
-    undo_stack: VecDeque<HashMap<String, BookmarkNode>>,
-    redo_stack: Vec<HashMap<String, BookmarkNode>>,
+    children_by_parent: HashMap<String, Vec<String>>,
+    canon_url_index: HashMap<String, Vec<String>>,
+    nickname_index: HashMap<String, Vec<String>>,
+    undo_stack: VecDeque<UndoTransaction>,
+    redo_stack: Vec<UndoTransaction>,
 }
 
 impl Default for BookmarksStore {
@@ -274,6 +396,9 @@ impl BookmarksStore {
             nodes: HashMap::new(),
             next_id: 1,
             smart_folders: Vec::new(),
+            children_by_parent: HashMap::new(),
+            canon_url_index: HashMap::new(),
+            nickname_index: HashMap::new(),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         };
@@ -318,8 +443,52 @@ impl BookmarksStore {
         }
     }
 
+    fn rebuild_indexes(&mut self) {
+        self.children_by_parent.clear();
+        self.canon_url_index.clear();
+        self.nickname_index.clear();
+
+        for node in self.nodes.values() {
+            if let Some(ref pid) = node.parent_id {
+                self.children_by_parent
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(node.id.clone());
+            }
+            index_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, node);
+        }
+
+        for children in self.children_by_parent.values_mut() {
+            children.sort_by(|a, b| {
+                let pa = self.nodes.get(a).map_or(usize::MAX, |n| n.position);
+                let pb = self.nodes.get(b).map_or(usize::MAX, |n| n.position);
+                pa.cmp(&pb).then_with(|| a.cmp(b))
+            });
+        }
+    }
+
+    #[inline]
+    fn trash_has_items(&self) -> bool {
+        self.children_by_parent
+            .get(ROOT_TRASH)
+            .map_or(false, |v| !v.is_empty())
+    }
+
+    fn remove_child_from_parent_index(&mut self, parent_id: &str, child_id: &str) {
+        if let Some(children) = self.children_by_parent.get_mut(parent_id) {
+            if children.last().map(String::as_str) == Some(child_id) {
+                children.pop();
+            } else if let Some(pos) = children.iter().position(|id| id == child_id) {
+                children.remove(pos);
+            }
+            if children.is_empty() {
+                self.children_by_parent.remove(parent_id);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
-    // Persistence (Atomic write + .bak fallback)
+    // Persistence (Atomic streaming write + hardlink .bak fallback)
     // ------------------------------------------------------------------------
 
     pub fn load_from_dir(dir: &Path) -> Result<Self, BookmarkError> {
@@ -352,10 +521,14 @@ impl BookmarksStore {
             nodes,
             next_id: disk.next_id.max(1),
             smart_folders: disk.smart_folders,
+            children_by_parent: HashMap::new(),
+            canon_url_index: HashMap::new(),
+            nickname_index: HashMap::new(),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         };
         store.ensure_system_roots(now_unix_secs());
+        store.rebuild_indexes();
         Ok(store)
     }
 
@@ -378,13 +551,12 @@ impl BookmarksStore {
             nodes: nodes_sorted,
             smart_folders: &self.smart_folders,
         };
-        let bytes = serde_json::to_vec_pretty(&disk)?;
-        atomic_write_with_backup(path, &bytes)?;
+        atomic_write_json_with_backup(path, &disk)?;
         Ok(())
     }
 
     // ------------------------------------------------------------------------
-    // Accessors & Undo / Redo (100 operations)
+    // Accessors & Differential Undo / Redo (100 operations)
     // ------------------------------------------------------------------------
 
     pub fn get_node(&self, id: &str) -> Option<&BookmarkNode> {
@@ -396,13 +568,10 @@ impl BookmarksStore {
     }
 
     pub fn children_of(&self, parent_id: &str) -> Vec<&BookmarkNode> {
-        let mut children: Vec<&BookmarkNode> = self
-            .nodes
-            .values()
-            .filter(|n| n.parent_id.as_deref() == Some(parent_id))
-            .collect();
-        children.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
-        children
+        match self.children_by_parent.get(parent_id) {
+            Some(ids) => ids.iter().filter_map(|id| self.nodes.get(id)).collect(),
+            None => Vec::new(),
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -421,35 +590,200 @@ impl BookmarksStore {
         self.redo_stack.len()
     }
 
-    fn push_undo_snapshot(&mut self) {
+    fn push_undo_transaction(&mut self, tx: UndoTransaction) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(self.nodes.clone());
+        self.undo_stack.push_back(tx);
         self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self) -> bool {
-        if let Some(prev) = self.undo_stack.pop_back() {
-            self.redo_stack.push(self.nodes.clone());
-            self.nodes = prev;
-            true
+    fn apply_transaction(&mut self, tx: &mut UndoTransaction, is_undo: bool) {
+        let mut removed_from_parents: HashMap<String, Vec<String>> = HashMap::new();
+        let mut added_to_parents: HashMap<String, Vec<String>> = HashMap::new();
+        let mut dirty_sort_parents: HashSet<String> = HashSet::new();
+
+        let apply_entry = |store: &mut Self,
+                           id: &str,
+                           target: Option<BookmarkNode>,
+                           removed_from_parents: &mut HashMap<String, Vec<String>>,
+                           added_to_parents: &mut HashMap<String, Vec<String>>,
+                           dirty_sort_parents: &mut HashSet<String>|
+         -> Option<BookmarkNode> {
+            let prev = match target {
+                Some(node) => store.nodes.insert(id.to_string(), node),
+                None => store.nodes.remove(id),
+            };
+
+            let idx_changed = match (&prev, store.nodes.get(id)) {
+                (Some(old), Some(new)) => {
+                    old.kind != new.kind || old.url != new.url || old.nickname != new.nickname
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if idx_changed {
+                if let Some(ref old) = prev {
+                    unindex_url_and_nick(
+                        &mut store.canon_url_index,
+                        &mut store.nickname_index,
+                        old,
+                    );
+                }
+                if let Some(new) = store.nodes.get(id) {
+                    index_url_and_nick(
+                        &mut store.canon_url_index,
+                        &mut store.nickname_index,
+                        new,
+                    );
+                }
+            }
+
+            let old_parent = prev.as_ref().and_then(|n| n.parent_id.as_deref());
+            let new_parent = store.nodes.get(id).and_then(|n| n.parent_id.as_deref());
+            if old_parent == new_parent {
+                if let Some(pid) = new_parent {
+                    let old_pos = prev.as_ref().map(|n| n.position);
+                    let new_pos = store.nodes.get(id).map(|n| n.position);
+                    if old_pos != new_pos {
+                        dirty_sort_parents.insert(pid.to_string());
+                    }
+                }
+            } else {
+                if let Some(old_p) = old_parent {
+                    removed_from_parents
+                        .entry(old_p.to_string())
+                        .or_default()
+                        .push(id.to_string());
+                }
+                if let Some(new_p) = new_parent {
+                    added_to_parents
+                        .entry(new_p.to_string())
+                        .or_default()
+                        .push(id.to_string());
+                }
+            }
+
+            prev
+        };
+
+        if is_undo {
+            for (id, before, after) in tx.entries.iter_mut().rev() {
+                let target = before.take();
+                let prev = apply_entry(
+                    self,
+                    id,
+                    target,
+                    &mut removed_from_parents,
+                    &mut added_to_parents,
+                    &mut dirty_sort_parents,
+                );
+                *after = prev;
+            }
         } else {
-            false
+            for (id, before, after) in tx.entries.iter_mut() {
+                let target = after.take();
+                let prev = apply_entry(
+                    self,
+                    id,
+                    target,
+                    &mut removed_from_parents,
+                    &mut added_to_parents,
+                    &mut dirty_sort_parents,
+                );
+                *before = prev;
+            }
+        }
+
+        let parents_with_removals: HashSet<String> = removed_from_parents.keys().cloned().collect();
+        for (pid, removed_ids) in removed_from_parents {
+            if let Some(children) = self.children_by_parent.get_mut(&pid) {
+                if removed_ids.len() == 1
+                    && children.last().map(String::as_str) == Some(removed_ids[0].as_str())
+                    && self
+                        .nodes
+                        .get(&removed_ids[0])
+                        .and_then(|n| n.parent_id.as_deref())
+                        != Some(pid.as_str())
+                {
+                    children.pop();
+                } else {
+                    children.retain(|cid| {
+                        self.nodes
+                            .get(cid)
+                            .and_then(|n| n.parent_id.as_deref())
+                            == Some(pid.as_str())
+                    });
+                }
+                if children.is_empty() {
+                    self.children_by_parent.remove(&pid);
+                }
+            }
+        }
+
+        for (pid, added_ids) in added_to_parents {
+            let valid_ids: Vec<String> = added_ids
+                .into_iter()
+                .filter(|cid| {
+                    self.nodes
+                        .get(cid)
+                        .and_then(|n| n.parent_id.as_deref())
+                        == Some(pid.as_str())
+                })
+                .collect();
+            if !valid_ids.is_empty() {
+                let children = self.children_by_parent.entry(pid.clone()).or_default();
+                if valid_ids.len() == 1
+                    && !parents_with_removals.contains(&pid)
+                    && !dirty_sort_parents.contains(&pid)
+                {
+                    let cid = &valid_ids[0];
+                    let new_pos = self.nodes.get(cid).map_or(usize::MAX, |n| n.position);
+                    let last_ok = children.last().map_or(true, |last_id| {
+                        let lp = self.nodes.get(last_id).map_or(usize::MAX, |n| n.position);
+                        lp < new_pos || (lp == new_pos && last_id.as_str() < cid.as_str())
+                    });
+                    if last_ok {
+                        children.push(valid_ids.into_iter().next().unwrap());
+                        continue;
+                    }
+                }
+                children.extend(valid_ids);
+                dirty_sort_parents.insert(pid);
+            }
+        }
+
+        for pid in dirty_sort_parents {
+            if let Some(children) = self.children_by_parent.get_mut(&pid) {
+                children.sort_by(|a, b| {
+                    let pa = self.nodes.get(a).map_or(usize::MAX, |n| n.position);
+                    let pb = self.nodes.get(b).map_or(usize::MAX, |n| n.position);
+                    pa.cmp(&pb).then_with(|| a.cmp(b))
+                });
+                children.dedup();
+            }
         }
     }
 
+    pub fn undo(&mut self) -> bool {
+        let Some(mut tx) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        self.apply_transaction(&mut tx, true);
+        self.redo_stack.push(tx);
+        true
+    }
+
     pub fn redo(&mut self) -> bool {
-        if let Some(next) = self.redo_stack.pop() {
-            if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-                self.undo_stack.pop_front();
-            }
-            self.undo_stack.push_back(self.nodes.clone());
-            self.nodes = next;
-            true
-        } else {
-            false
+        let Some(mut tx) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.apply_transaction(&mut tx, false);
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
         }
+        self.undo_stack.push_back(tx);
+        true
     }
 
     fn alloc_id(&mut self) -> String {
@@ -462,17 +796,21 @@ impl BookmarksStore {
         }
     }
 
-    fn normalize_sibling_positions(&mut self, parent_id: &str) {
-        let mut child_ids: Vec<(usize, String)> = self
-            .nodes
-            .values()
-            .filter(|n| n.parent_id.as_deref() == Some(parent_id))
-            .map(|n| (n.position, n.id.clone()))
-            .collect();
-        child_ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (idx, (_, cid)) in child_ids.into_iter().enumerate() {
-            if let Some(node) = self.nodes.get_mut(&cid) {
-                node.position = idx;
+    fn normalize_sibling_positions_tx(&mut self, parent_id: &str, tx: &mut UndoTransaction) {
+        let Some(children) = self.children_by_parent.get_mut(parent_id) else {
+            return;
+        };
+        children.sort_by(|a, b| {
+            let pa = self.nodes.get(a).map_or(usize::MAX, |n| n.position);
+            let pb = self.nodes.get(b).map_or(usize::MAX, |n| n.position);
+            pa.cmp(&pb).then_with(|| a.cmp(b))
+        });
+        for (idx, cid) in children.iter().enumerate() {
+            if let Some(node) = self.nodes.get_mut(cid) {
+                if node.position != idx {
+                    tx.entries.push((cid.clone(), Some(node.clone()), None));
+                    node.position = idx;
+                }
             }
         }
     }
@@ -495,7 +833,9 @@ impl BookmarksStore {
     }
 
     pub fn is_in_trash(&self, node_id: &str) -> bool {
-        node_id != ROOT_TRASH && self.is_descendant_or_self(ROOT_TRASH, node_id)
+        node_id != ROOT_TRASH
+            && self.trash_has_items()
+            && self.is_descendant_or_self(ROOT_TRASH, node_id)
     }
 
     // ------------------------------------------------------------------------
@@ -511,25 +851,43 @@ impl BookmarksStore {
             return Err(BookmarkError::ParentNotFolder(input.parent_id));
         }
 
-        self.push_undo_snapshot();
-        let id = self.insert_node_unchecked(input, now_unix);
+        let mut tx = UndoTransaction::default();
+        let id = self.insert_node_unchecked(input, now_unix, None, &mut tx);
+        self.push_undo_transaction(tx);
         Ok(id)
     }
 
-    fn insert_node_unchecked(&mut self, input: NewBookmarkNode, now_unix: u64) -> String {
+    fn insert_node_unchecked(
+        &mut self,
+        input: NewBookmarkNode,
+        now_unix: u64,
+        updated_override: Option<u64>,
+        tx: &mut UndoTransaction,
+    ) -> String {
         let existing_count = self
-            .nodes
-            .values()
-            .filter(|n| n.parent_id.as_deref() == Some(input.parent_id.as_str()))
-            .count();
+            .children_by_parent
+            .get(&input.parent_id)
+            .map_or(0, Vec::len);
         let target_pos = input.position.unwrap_or(existing_count).min(existing_count);
 
-        // Shift siblings at >= target_pos
-        for node in self.nodes.values_mut() {
-            if node.parent_id.as_deref() == Some(input.parent_id.as_str())
-                && node.position >= target_pos
-            {
-                node.position += 1;
+        let is_clean_append = target_pos == existing_count
+            && self
+                .children_by_parent
+                .get(&input.parent_id)
+                .and_then(|v| v.last())
+                .and_then(|last_id| self.nodes.get(last_id))
+                .map_or(true, |last| last.position + 1 == existing_count);
+
+        if !is_clean_append {
+            if let Some(sibling_ids) = self.children_by_parent.get(&input.parent_id).cloned() {
+                for cid in sibling_ids {
+                    if let Some(node) = self.nodes.get_mut(&cid) {
+                        if node.position >= target_pos {
+                            tx.entries.push((cid.clone(), Some(node.clone()), None));
+                            node.position += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -553,14 +911,29 @@ impl BookmarksStore {
             icon_only: input.icon_only,
             custom_icon: input.custom_icon,
             created_unix: now_unix,
-            updated_unix: now_unix,
+            updated_unix: updated_override.unwrap_or(now_unix),
             last_visited_unix: None,
             visit_count: 0,
             trashed_from: None,
             trashed_unix: None,
         };
+
+        index_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &node);
         self.nodes.insert(id.clone(), node);
-        self.normalize_sibling_positions(&input.parent_id);
+        tx.entries.push((id.clone(), None, None));
+
+        if is_clean_append {
+            self.children_by_parent
+                .entry(input.parent_id)
+                .or_default()
+                .push(id.clone());
+        } else {
+            self.children_by_parent
+                .entry(input.parent_id.clone())
+                .or_default()
+                .push(id.clone());
+            self.normalize_sibling_positions_tx(&input.parent_id, tx);
+        }
         id
     }
 
@@ -573,11 +946,18 @@ impl BookmarksStore {
         if Self::is_system_root(node_id) {
             return Err(BookmarkError::ProtectedSystemRoot(node_id.to_string()));
         }
-        if !self.nodes.contains_key(node_id) {
-            return Err(BookmarkError::NotFound(node_id.to_string()));
+        let before = self
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| BookmarkError::NotFound(node_id.to_string()))?
+            .clone();
+
+        let reindex_url_nick = before.kind == BookmarkNodeKind::Url
+            && (patch.url.is_some() || patch.nickname.is_some());
+        if reindex_url_nick {
+            unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &before);
         }
 
-        self.push_undo_snapshot();
         let node = self.nodes.get_mut(node_id).unwrap();
         if let Some(title) = patch.title {
             node.title = title;
@@ -601,6 +981,16 @@ impl BookmarksStore {
             node.custom_icon = custom_icon;
         }
         node.updated_unix = now_unix;
+
+        if reindex_url_nick {
+            if let Some(updated) = self.nodes.get(node_id) {
+                index_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, updated);
+            }
+        }
+
+        self.push_undo_transaction(UndoTransaction {
+            entries: vec![(node_id.to_string(), Some(before), None)],
+        });
         Ok(())
     }
 
@@ -640,25 +1030,28 @@ impl BookmarksStore {
             ));
         }
 
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
 
-        // Reorder target siblings excluding `node_id`
-        let mut target_siblings: Vec<(usize, String)> = self
-            .nodes
-            .values()
-            .filter(|n| n.parent_id.as_deref() == Some(new_parent_id) && n.id != node_id)
-            .map(|n| (n.position, n.id.clone()))
-            .collect();
-        target_siblings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let insert_idx = new_position.min(target_siblings.len());
-
-        let mut ordered_ids: Vec<String> = target_siblings.into_iter().map(|(_, id)| id).collect();
+        // Reorder target siblings excluding `node_id` using `children_by_parent`
+        let mut ordered_ids: Vec<String> = self
+            .children_by_parent
+            .get(new_parent_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|id| id.as_str() != node_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let insert_idx = new_position.min(ordered_ids.len());
         ordered_ids.insert(insert_idx, node_id.to_string());
 
         let target_in_trash =
-            new_parent_id == ROOT_TRASH || self.is_descendant_or_self(ROOT_TRASH, new_parent_id);
+            new_parent_id == ROOT_TRASH || self.is_in_trash(new_parent_id);
         if let Some(n) = self.nodes.get_mut(node_id) {
+            tx.entries.push((node_id.to_string(), Some(n.clone()), None));
             n.parent_id = Some(new_parent_id.to_string());
+            n.position = insert_idx;
             n.updated_unix = now_unix;
             if !target_in_trash {
                 n.trashed_from = None;
@@ -666,17 +1059,28 @@ impl BookmarksStore {
             }
         }
 
-        for (pos, cid) in ordered_ids.into_iter().enumerate() {
-            if let Some(c) = self.nodes.get_mut(&cid) {
-                c.position = pos;
+        for (pos, cid) in ordered_ids.iter().enumerate() {
+            if cid == node_id {
+                continue;
+            }
+            if let Some(c) = self.nodes.get_mut(cid) {
+                if c.position != pos {
+                    tx.entries.push((cid.clone(), Some(c.clone()), None));
+                    c.position = pos;
+                }
             }
         }
+        self.children_by_parent
+            .insert(new_parent_id.to_string(), ordered_ids);
 
         if let Some(old_p) = old_parent_id {
             if old_p != new_parent_id {
-                self.normalize_sibling_positions(&old_p);
+                self.remove_child_from_parent_index(&old_p, node_id);
+                self.normalize_sibling_positions_tx(&old_p, &mut tx);
             }
         }
+
+        self.push_undo_transaction(tx);
         Ok(())
     }
 
@@ -696,9 +1100,20 @@ impl BookmarksStore {
             return Ok(());
         }
 
-        self.push_undo_snapshot();
-        let trash_len = self.children_of(ROOT_TRASH).len();
+        let mut tx = UndoTransaction::default();
+        let trash_len = self
+            .children_by_parent
+            .get(ROOT_TRASH)
+            .map_or(0, Vec::len);
+        let trash_clean_append = self
+            .children_by_parent
+            .get(ROOT_TRASH)
+            .and_then(|v| v.last())
+            .and_then(|last_id| self.nodes.get(last_id))
+            .map_or(true, |last| last.position + 1 == trash_len);
+
         if let Some(n) = self.nodes.get_mut(node_id) {
+            tx.entries.push((node_id.to_string(), Some(n.clone()), None));
             n.trashed_from = old_parent.clone();
             n.trashed_unix = Some(now_unix);
             n.parent_id = Some(ROOT_TRASH.to_string());
@@ -706,9 +1121,17 @@ impl BookmarksStore {
             n.updated_unix = now_unix;
         }
         if let Some(old_p) = old_parent {
-            self.normalize_sibling_positions(&old_p);
+            self.remove_child_from_parent_index(&old_p, node_id);
+            self.normalize_sibling_positions_tx(&old_p, &mut tx);
         }
-        self.normalize_sibling_positions(ROOT_TRASH);
+        self.children_by_parent
+            .entry(ROOT_TRASH.to_string())
+            .or_default()
+            .push(node_id.to_string());
+        if !trash_clean_append {
+            self.normalize_sibling_positions_tx(ROOT_TRASH, &mut tx);
+        }
+        self.push_undo_transaction(tx);
         Ok(())
     }
 
@@ -740,10 +1163,21 @@ impl BookmarksStore {
             .to_string();
 
         let old_parent = node.parent_id.clone();
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
 
-        let pos = self.children_of(&target_parent).len();
+        let pos = self
+            .children_by_parent
+            .get(&target_parent)
+            .map_or(0, Vec::len);
+        let target_clean_append = self
+            .children_by_parent
+            .get(&target_parent)
+            .and_then(|v| v.last())
+            .and_then(|last_id| self.nodes.get(last_id))
+            .map_or(true, |last| last.position + 1 == pos);
+
         if let Some(n) = self.nodes.get_mut(node_id) {
+            tx.entries.push((node_id.to_string(), Some(n.clone()), None));
             n.parent_id = Some(target_parent.clone());
             n.position = pos;
             n.trashed_from = None;
@@ -751,9 +1185,17 @@ impl BookmarksStore {
             n.updated_unix = now_unix;
         }
         if let Some(old_p) = old_parent {
-            self.normalize_sibling_positions(&old_p);
+            self.remove_child_from_parent_index(&old_p, node_id);
+            self.normalize_sibling_positions_tx(&old_p, &mut tx);
         }
-        self.normalize_sibling_positions(&target_parent);
+        self.children_by_parent
+            .entry(target_parent.clone())
+            .or_default()
+            .push(node_id.to_string());
+        if !target_clean_append {
+            self.normalize_sibling_positions_tx(&target_parent, &mut tx);
+        }
+        self.push_undo_transaction(tx);
         Ok(target_parent)
     }
 
@@ -763,44 +1205,77 @@ impl BookmarksStore {
         if doomed.is_empty() {
             return 0;
         }
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction {
+            entries: Vec::with_capacity(doomed.len()),
+        };
+        self.children_by_parent.remove(ROOT_TRASH);
         for id in &doomed {
-            self.nodes.remove(id);
+            self.children_by_parent.remove(id);
+            if let Some(node) = self.nodes.remove(id) {
+                unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &node);
+                tx.entries.push((id.clone(), Some(node), None));
+            }
         }
-        doomed.len()
+        let count = doomed.len();
+        self.push_undo_transaction(tx);
+        count
     }
 
     /// Permanently removes top-level trashed nodes (and their subtrees) older than `max_age_days`.
     pub fn purge_expired_trash(&mut self, max_age_days: u32, now_unix: u64) -> usize {
         let cutoff = now_unix.saturating_sub((max_age_days as u64) * 86_400);
         let expired_roots: Vec<String> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                n.parent_id.as_deref() == Some(ROOT_TRASH)
-                    && n.trashed_unix.unwrap_or(n.updated_unix) < cutoff
+            .children_by_parent
+            .get(ROOT_TRASH)
+            .map(|ids| {
+                ids.iter()
+                    .filter(|id| {
+                        self.nodes
+                            .get(id.as_str())
+                            .map_or(false, |n| n.trashed_unix.unwrap_or(n.updated_unix) < cutoff)
+                    })
+                    .cloned()
+                    .collect()
             })
-            .map(|n| n.id.clone())
-            .collect();
+            .unwrap_or_default();
 
         if expired_roots.is_empty() {
             return 0;
         }
 
-        let mut doomed = HashSet::new();
+        let mut doomed_list = Vec::new();
+        let mut doomed_set = HashSet::new();
         for root_id in expired_roots {
-            doomed.insert(root_id.clone());
+            if doomed_set.insert(root_id.clone()) {
+                doomed_list.push(root_id.clone());
+            }
             for sub in self.collect_subtree_ids_under(&root_id) {
-                doomed.insert(sub);
+                if doomed_set.insert(sub.clone()) {
+                    doomed_list.push(sub);
+                }
             }
         }
 
-        self.push_undo_snapshot();
-        for id in &doomed {
-            self.nodes.remove(id);
+        let mut tx = UndoTransaction {
+            entries: Vec::with_capacity(doomed_list.len()),
+        };
+        for id in &doomed_list {
+            self.children_by_parent.remove(id);
+            if let Some(node) = self.nodes.remove(id) {
+                unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &node);
+                tx.entries.push((id.clone(), Some(node), None));
+            }
         }
-        self.normalize_sibling_positions(ROOT_TRASH);
-        doomed.len()
+        if let Some(trash_children) = self.children_by_parent.get_mut(ROOT_TRASH) {
+            trash_children.retain(|cid| !doomed_set.contains(cid));
+            if trash_children.is_empty() {
+                self.children_by_parent.remove(ROOT_TRASH);
+            }
+        }
+        self.normalize_sibling_positions_tx(ROOT_TRASH, &mut tx);
+        let count = doomed_list.len();
+        self.push_undo_transaction(tx);
+        count
     }
 
     fn collect_subtree_ids_under(&self, folder_id: &str) -> Vec<String> {
@@ -811,11 +1286,15 @@ impl BookmarksStore {
             if !visited.insert(curr.clone()) {
                 continue;
             }
-            for node in self.nodes.values() {
-                if node.parent_id.as_deref() == Some(curr.as_str()) {
-                    out.push(node.id.clone());
-                    if node.kind == BookmarkNodeKind::Folder {
-                        stack.push(node.id.clone());
+            if let Some(children) = self.children_by_parent.get(&curr) {
+                for cid in children {
+                    out.push(cid.clone());
+                    if self
+                        .nodes
+                        .get(cid)
+                        .map_or(false, |n| n.kind == BookmarkNodeKind::Folder)
+                    {
+                        stack.push(cid.clone());
                     }
                 }
             }
@@ -837,13 +1316,20 @@ impl BookmarksStore {
             return Err(BookmarkError::ParentNotFolder(folder_id.to_string()));
         }
 
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
         let mut children: Vec<(BookmarkNodeKind, String, String)> = self
-            .nodes
-            .values()
-            .filter(|n| n.parent_id.as_deref() == Some(folder_id))
-            .map(|n| (n.kind, n.title.to_lowercase(), n.id.clone()))
-            .collect();
+            .children_by_parent
+            .get(folder_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| {
+                        self.nodes
+                            .get(id)
+                            .map(|n| (n.kind, n.title.to_lowercase(), n.id.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         children.sort_by(|a, b| {
             if folders_first {
@@ -861,11 +1347,21 @@ impl BookmarksStore {
             }
         });
 
+        let mut ordered_ids = Vec::with_capacity(children.len());
         for (pos, (_, _, cid)) in children.into_iter().enumerate() {
             if let Some(n) = self.nodes.get_mut(&cid) {
-                n.position = pos;
+                if n.position != pos {
+                    tx.entries.push((cid.clone(), Some(n.clone()), None));
+                    n.position = pos;
+                }
             }
+            ordered_ids.push(cid);
         }
+        if !ordered_ids.is_empty() {
+            self.children_by_parent
+                .insert(folder_id.to_string(), ordered_ids);
+        }
+        self.push_undo_transaction(tx);
         Ok(())
     }
 
@@ -886,7 +1382,9 @@ impl BookmarksStore {
             return Err(BookmarkError::ParentNotFolder(parent_id.to_string()));
         }
 
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction {
+            entries: Vec::with_capacity(tabs.len() + 1),
+        };
         let folder_id = self.insert_node_unchecked(
             NewBookmarkNode {
                 parent_id: parent_id.to_string(),
@@ -901,16 +1399,18 @@ impl BookmarksStore {
                 custom_icon: None,
             },
             now_unix,
+            None,
+            &mut tx,
         );
 
-        for (idx, (title, url)) in tabs.iter().enumerate() {
+        for (title, url) in tabs {
             if url.trim().is_empty() {
                 continue;
             }
             self.insert_node_unchecked(
                 NewBookmarkNode {
                     parent_id: folder_id.clone(),
-                    position: Some(idx),
+                    position: None,
                     kind: BookmarkNodeKind::Url,
                     title: if title.trim().is_empty() {
                         url.clone()
@@ -925,8 +1425,11 @@ impl BookmarksStore {
                     custom_icon: None,
                 },
                 now_unix,
+                None,
+                &mut tx,
             );
         }
+        self.push_undo_transaction(tx);
         Ok(folder_id)
     }
 
@@ -948,18 +1451,19 @@ impl BookmarksStore {
         if target_canon.is_empty() {
             return false;
         }
-        let matching_ids: Vec<String> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                n.kind == BookmarkNodeKind::Url
-                    && !self.is_in_trash(&n.id)
-                    && n.url
-                        .as_deref()
-                        .map_or(false, |u| canonicalize_bookmark_url(u) == target_canon)
-            })
-            .map(|n| n.id.clone())
-            .collect();
+        let matching_ids: Vec<String> = match self.canon_url_index.get(&target_canon) {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| {
+                    self.nodes
+                        .get(id.as_str())
+                        .map_or(false, |n| n.kind == BookmarkNodeKind::Url)
+                        && !self.is_in_trash(id)
+                })
+                .cloned()
+                .collect(),
+            None => return false,
+        };
         if matching_ids.is_empty() {
             return false;
         }
@@ -981,13 +1485,15 @@ impl BookmarksStore {
         if target_canon.is_empty() {
             return false;
         }
-        self.nodes.values().any(|n| {
-            n.kind == BookmarkNodeKind::Url
-                && !self.is_in_trash(&n.id)
-                && n.url
-                    .as_deref()
-                    .map_or(false, |u| canonicalize_bookmark_url(u) == target_canon)
-        })
+        match self.canon_url_index.get(&target_canon) {
+            Some(ids) => ids.iter().any(|id| {
+                self.nodes
+                    .get(id.as_str())
+                    .map_or(false, |n| n.kind == BookmarkNodeKind::Url)
+                    && !self.is_in_trash(id)
+            }),
+            None => false,
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1005,7 +1511,11 @@ impl BookmarksStore {
         let mut terms: Vec<String> = Vec::new();
 
         for tok in query.split_whitespace() {
-            let lower = tok.to_ascii_lowercase();
+            let lower = if tok.is_ascii() {
+                tok.to_ascii_lowercase()
+            } else {
+                tok.to_lowercase()
+            };
             if let Some(t) = lower.strip_prefix("tag:") {
                 if !t.is_empty() {
                     req_tags.push(t.to_string());
@@ -1029,17 +1539,14 @@ impl BookmarksStore {
 
         let mut results: Vec<(i64, &BookmarkNode)> =
             Vec::with_capacity(if terms.is_empty() { self.nodes.len() } else { 32 });
-        let trash_has_items = self
-            .nodes
-            .values()
-            .any(|n| n.parent_id.as_deref() == Some(ROOT_TRASH));
+        let trash_has_items = self.trash_has_items();
 
         for node in self.nodes.values() {
             if Self::is_system_root(&node.id) || node.kind == BookmarkNodeKind::Separator {
                 continue;
             }
             let in_trash = if trash_has_items {
-                self.is_in_trash(&node.id)
+                self.is_descendant_or_self(ROOT_TRASH, &node.id)
             } else {
                 false
             };
@@ -1061,7 +1568,7 @@ impl BookmarksStore {
 
             if !req_tags.is_empty() {
                 let ok = req_tags.iter().all(|rt| {
-                    node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(rt))
+                    node.tags.iter().any(|nt| eq_case_insensitive(nt, rt))
                 });
                 if !ok {
                     continue;
@@ -1088,37 +1595,31 @@ impl BookmarksStore {
             let mut score = (node.visit_count as i64) * 5;
             if !terms.is_empty() {
                 let nick = node.nickname.as_deref().unwrap_or("");
-                let mut title_l: Option<String> = None;
-                let mut url_l: Option<String> = None;
-                let mut desc_l: Option<String> = None;
 
                 let mut matched_all = true;
                 for term in &terms {
-                    if !nick.is_empty() && nick.eq_ignore_ascii_case(term) {
+                    if !nick.is_empty() && eq_case_insensitive(nick, term) {
                         score += 200;
                         continue;
                     }
-                    let tl = title_l.get_or_insert_with(|| node.title.to_lowercase());
-                    if tl.contains(term) {
+                    if contains_case_insensitive(&node.title, term) {
                         score += 100;
                         continue;
                     }
                     if let Some(u) = node.url.as_deref() {
-                        let ul = url_l.get_or_insert_with(|| u.to_lowercase());
-                        if ul.contains(term) {
+                        if contains_case_insensitive(u, term) {
                             score += 65;
                             continue;
                         }
                     }
                     if !node.tags.is_empty()
-                        && node.tags.iter().any(|t| t.to_lowercase().contains(term))
+                        && node.tags.iter().any(|t| contains_case_insensitive(t, term))
                     {
                         score += 55;
                         continue;
                     }
                     if let Some(d) = node.description.as_deref() {
-                        let dl = desc_l.get_or_insert_with(|| d.to_lowercase());
-                        if dl.contains(term) {
+                        if contains_case_insensitive(d, term) {
                             score += 40;
                             continue;
                         }
@@ -1148,7 +1649,7 @@ impl BookmarksStore {
         while let Some(pid) = cursor {
             if let Some(folder) = self.nodes.get(pid) {
                 if folder.id.eq_ignore_ascii_case(filter_lower)
-                    || folder.title.to_lowercase().contains(filter_lower)
+                    || contains_case_insensitive(&folder.title, filter_lower)
                 {
                     return true;
                 }
@@ -1185,7 +1686,13 @@ impl BookmarksStore {
         let rule_tags_lower: Vec<String> = rule
             .tags
             .iter()
-            .map(|rt| rt.to_ascii_lowercase())
+            .map(|rt| {
+                if rt.is_ascii() {
+                    rt.to_ascii_lowercase()
+                } else {
+                    rt.to_lowercase()
+                }
+            })
             .collect();
 
         let mut filtered: Vec<&BookmarkNode> = base
@@ -1209,15 +1716,19 @@ impl BookmarksStore {
                     }
                 }
                 if let Some(ref dom_sub) = dom_sub_lower {
-                    let dom = n.url.as_deref().map(extract_url_host).unwrap_or_default();
-                    if !dom.contains(dom_sub.as_str()) {
+                    let dom = n
+                        .url
+                        .as_deref()
+                        .map(extract_url_host_slice)
+                        .unwrap_or("");
+                    if !contains_case_insensitive(dom, dom_sub.as_str()) {
                         return false;
                     }
                 }
                 if !rule_tags_lower.is_empty() {
                     let ok = rule_tags_lower
                         .iter()
-                        .all(|rtl| n.tags.iter().any(|t| t.eq_ignore_ascii_case(rtl)));
+                        .all(|rtl| n.tags.iter().any(|t| eq_case_insensitive(t, rtl)));
                     if !ok {
                         return false;
                     }
@@ -1248,28 +1759,28 @@ impl BookmarksStore {
             Some((k, rest)) => (k.trim(), Some(rest.trim())),
             None => (trimmed, None),
         };
+        let key = nick_token.to_lowercase();
+        let ids = self.nickname_index.get(&key)?;
 
-        for node in self.nodes.values() {
+        for id in ids {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
             if node.kind != BookmarkNodeKind::Url || self.is_in_trash(&node.id) {
                 continue;
             }
-            let Some(ref nick) = node.nickname else {
-                continue;
-            };
-            if nick.eq_ignore_ascii_case(nick_token) {
-                let url = node.url.as_deref()?;
-                if let Some(arg_str) = arg {
-                    let encoded = percent_encode_arg(arg_str);
-                    if url.contains("%s") {
-                        return Some(url.replace("%s", &encoded));
-                    } else if url.contains("{searchTerms}") {
-                        return Some(url.replace("{searchTerms}", &encoded));
-                    }
-                    // Bookmark has no placeholder; only match if no extra argument was provided
-                    return None;
-                } else {
-                    return Some(url.to_string());
+            let url = node.url.as_deref()?;
+            if let Some(arg_str) = arg {
+                let encoded = percent_encode_arg(arg_str);
+                if url.contains("%s") {
+                    return Some(url.replace("%s", &encoded));
+                } else if url.contains("{searchTerms}") {
+                    return Some(url.replace("{searchTerms}", &encoded));
                 }
+                // Bookmark has no placeholder; only match if no extra argument was provided
+                return None;
+            } else {
+                return Some(url.to_string());
             }
         }
         None
@@ -1281,33 +1792,30 @@ impl BookmarksStore {
 
     /// Finds groups of 2+ non-trashed URL bookmarks sharing the same canonical URL.
     pub fn find_duplicate_groups(&self) -> Vec<DuplicateGroup> {
-        let mut by_canon: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for node in self.nodes.values() {
-            if node.kind != BookmarkNodeKind::Url || self.is_in_trash(&node.id) {
+        let trash_has = self.trash_has_items();
+        let mut groups = Vec::new();
+        for (canonical_url, ids) in &self.canon_url_index {
+            if ids.len() < 2 {
                 continue;
             }
-            if let Some(ref url) = node.url {
-                let canon = canonicalize_bookmark_url(url);
-                if !canon.is_empty() {
-                    by_canon.entry(canon).or_default().push(node.id.clone());
-                }
+            let mut active_ids: Vec<String> = if trash_has {
+                ids.iter()
+                    .filter(|id| !self.is_in_trash(id))
+                    .cloned()
+                    .collect()
+            } else {
+                ids.clone()
+            };
+            if active_ids.len() >= 2 {
+                active_ids.sort();
+                groups.push(DuplicateGroup {
+                    canonical_url: canonical_url.clone(),
+                    node_ids: active_ids,
+                });
             }
         }
-
-        by_canon
-            .into_iter()
-            .filter_map(|(canonical_url, mut node_ids)| {
-                if node_ids.len() >= 2 {
-                    node_ids.sort();
-                    Some(DuplicateGroup {
-                        canonical_url,
-                        node_ids,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        groups.sort_by(|a, b| a.canonical_url.cmp(&b.canonical_url));
+        groups
     }
 
     /// Merges all duplicate bookmark groups in a single undoable transaction, preserving tags,
@@ -1319,7 +1827,7 @@ impl BookmarksStore {
             return 0;
         }
 
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
         let mut affected_parents: HashSet<String> = HashSet::new();
         let mut removed_count = 0usize;
 
@@ -1354,38 +1862,64 @@ impl BookmarksStore {
 
             for dup_id in &dup_ids {
                 if let Some(dup) = self.nodes.remove(dup_id) {
-                    if let Some(pid) = dup.parent_id {
-                        affected_parents.insert(pid);
+                    unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &dup);
+                    if let Some(ref pid) = dup.parent_id {
+                        affected_parents.insert(pid.clone());
                     }
-                    merged_tags.extend(dup.tags);
+                    merged_tags.extend(dup.tags.iter().cloned());
                     if merged_nick.is_none() && dup.nickname.is_some() {
-                        merged_nick = dup.nickname;
+                        merged_nick = dup.nickname.clone();
                     }
                     if merged_desc.is_none() && dup.description.is_some() {
-                        merged_desc = dup.description;
+                        merged_desc = dup.description.clone();
                     }
                     merged_visits = merged_visits.saturating_add(dup.visit_count);
                     merged_last_visit = match (merged_last_visit, dup.last_visited_unix) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     };
+                    tx.entries.push((dup_id.clone(), Some(dup), None));
                     removed_count += 1;
                 }
             }
 
             if let Some(keeper) = self.nodes.get_mut(&keeper_id) {
+                let nick_changed = keeper.nickname != merged_nick;
+                tx.entries
+                    .push((keeper_id.clone(), Some(keeper.clone()), None));
+                if nick_changed {
+                    unindex_nick_only(
+                        &mut self.nickname_index,
+                        &keeper_id,
+                        keeper.nickname.as_deref(),
+                    );
+                }
                 keeper.tags = normalize_tags(&merged_tags);
                 keeper.nickname = merged_nick;
                 keeper.description = merged_desc;
                 keeper.visit_count = merged_visits;
                 keeper.last_visited_unix = merged_last_visit;
                 keeper.updated_unix = now_unix;
+                if nick_changed {
+                    index_nick_only(
+                        &mut self.nickname_index,
+                        &keeper_id,
+                        keeper.nickname.as_deref(),
+                    );
+                }
             }
         }
 
         for pid in affected_parents {
-            self.normalize_sibling_positions(&pid);
+            if let Some(children) = self.children_by_parent.get_mut(&pid) {
+                children.retain(|cid| self.nodes.contains_key(cid));
+                if children.is_empty() {
+                    self.children_by_parent.remove(&pid);
+                }
+            }
+            self.normalize_sibling_positions_tx(&pid, &mut tx);
         }
+        self.push_undo_transaction(tx);
         removed_count
     }
 
@@ -1425,7 +1959,11 @@ impl BookmarksStore {
         self.write_netscape_children(ROOT_OTHER_BOOKMARKS, 1, &mut out);
 
         // Export Mobile Bookmarks folder if non-empty
-        if !self.children_of(ROOT_MOBILE_BOOKMARKS).is_empty() {
+        if self
+            .children_by_parent
+            .get(ROOT_MOBILE_BOOKMARKS)
+            .map_or(false, |v| !v.is_empty())
+        {
             if let Some(mob) = self.nodes.get(ROOT_MOBILE_BOOKMARKS) {
                 let _ = writeln!(
                     out,
@@ -1448,8 +1986,14 @@ impl BookmarksStore {
         if depth > MAX_BOOKMARK_TREE_DEPTH {
             return;
         }
+        let Some(child_ids) = self.children_by_parent.get(parent_id) else {
+            return;
+        };
         let indent = "    ".repeat(depth);
-        for child in self.children_of(parent_id) {
+        for cid in child_ids {
+            let Some(child) = self.nodes.get(cid) else {
+                continue;
+            };
             match child.kind {
                 BookmarkNodeKind::Separator => {
                     let _ = writeln!(out, "{}<HR>", indent);
@@ -1531,10 +2075,15 @@ impl BookmarksStore {
         depth: usize,
     ) -> BookmarkTreeNode {
         let children = if node.kind == BookmarkNodeKind::Folder && depth < MAX_BOOKMARK_TREE_DEPTH {
-            self.children_of(&node.id)
-                .into_iter()
-                .map(|c| self.build_tree_node_bounded(c, false, depth + 1))
-                .collect()
+            self.children_by_parent
+                .get(&node.id)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|cid| self.nodes.get(cid))
+                        .map(|c| self.build_tree_node_bounded(c, false, depth + 1))
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1582,17 +2131,20 @@ impl BookmarksStore {
         if parent.kind != BookmarkNodeKind::Folder {
             return Err(BookmarkError::ParentNotFolder(target_parent_id.to_string()));
         }
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
         let mut count = 0usize;
         for node in &trees {
             if route_toolbar && node.is_bookmark_bar && node.kind == BookmarkNodeKind::Folder {
                 for child in &node.children {
-                    count += self.insert_tree_recursive(child, ROOT_BOOKMARK_BAR, now_unix, 0);
+                    count +=
+                        self.insert_tree_recursive(child, ROOT_BOOKMARK_BAR, now_unix, 0, &mut tx);
                 }
             } else {
-                count += self.insert_tree_recursive(node, target_parent_id, now_unix, 0);
+                count +=
+                    self.insert_tree_recursive(node, target_parent_id, now_unix, 0, &mut tx);
             }
         }
+        self.push_undo_transaction(tx);
         Ok(count)
     }
 
@@ -1621,11 +2173,12 @@ impl BookmarksStore {
             return Err(BookmarkError::ParentNotFolder(target_parent_id.to_string()));
         }
 
-        self.push_undo_snapshot();
+        let mut tx = UndoTransaction::default();
         let mut count = 0usize;
         for tree in trees {
-            count += self.insert_tree_recursive(tree, target_parent_id, now_unix, 0);
+            count += self.insert_tree_recursive(tree, target_parent_id, now_unix, 0, &mut tx);
         }
+        self.push_undo_transaction(tx);
         Ok(count)
     }
 
@@ -1635,6 +2188,7 @@ impl BookmarksStore {
         parent_id: &str,
         now_unix: u64,
         depth: usize,
+        tx: &mut UndoTransaction,
     ) -> usize {
         if depth > MAX_BOOKMARK_TREE_DEPTH {
             return 0;
@@ -1665,14 +2219,13 @@ impl BookmarksStore {
                 custom_icon: safe_icon,
             },
             created,
+            Some(updated),
+            tx,
         );
-        if let Some(n) = self.nodes.get_mut(&id) {
-            n.updated_unix = updated;
-        }
         let mut total = 1usize;
         if tree.kind == BookmarkNodeKind::Folder {
             for child in &tree.children {
-                total += self.insert_tree_recursive(child, &id, now_unix, depth + 1);
+                total += self.insert_tree_recursive(child, &id, now_unix, depth + 1, tx);
             }
         }
         total
@@ -2211,7 +2764,11 @@ pub fn parse_safari_bookmarks_plist_xml(xml: &str) -> Result<Vec<BookmarkTreeNod
             "Safari plist XML exceeds 32 MiB limit".into(),
         ));
     }
-    if xml.to_ascii_uppercase().contains("<!ENTITY") {
+    if xml
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"))
+    {
         return Err(BookmarkError::InvalidImport(
             "XML ENTITY declarations are rejected for security".into(),
         ));
@@ -2524,10 +3081,6 @@ fn extract_url_host_slice(url: &str) -> &str {
     host
 }
 
-fn extract_url_host(url: &str) -> String {
-    extract_url_host_slice(url).to_ascii_lowercase()
-}
-
 fn percent_encode_arg(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for b in input.bytes() {
@@ -2664,22 +3217,51 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
-    let mut tmp_name = path
+fn atomic_write_json_with_backup<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), BookmarkError> {
+    let base_name = path
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_default();
+
+    let mut tmp_name = base_name.clone();
     tmp_name.push(".tmp");
     let tmp_path = path.with_file_name(tmp_name);
-    let bak_path = backup_path_for(path);
 
-    {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let bak_path = backup_path_for(path);
+    let mut bak_tmp_name = base_name;
+    bak_tmp_name.push(".bak.tmp");
+    let bak_tmp_path = path.with_file_name(bak_tmp_name);
+
+    let write_res: Result<(), BookmarkError> = (|| {
+        let tmp_file = std::fs::File::create(&tmp_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+        writer
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
+
     if path.exists() {
-        let _ = std::fs::copy(path, &bak_path);
+        let _ = std::fs::remove_file(&bak_tmp_path);
+        let link_res = std::fs::hard_link(path, &bak_tmp_path)
+            .or_else(|_| std::fs::copy(path, &bak_tmp_path).map(|_| ()));
+        if link_res.is_ok() {
+            if std::fs::rename(&bak_tmp_path, &bak_path).is_err() {
+                let _ = std::fs::remove_file(&bak_tmp_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&bak_tmp_path);
+        }
     }
     std::fs::rename(&tmp_path, path)?;
     Ok(())
@@ -3162,5 +3744,625 @@ mod tests {
             "expected ParentNotFolder for Separator parent, got: {:?}",
             err_sep
         );
+    }
+
+    fn assert_indexes_consistent(store: &BookmarksStore) {
+        let mut rebuilt = store.clone();
+        rebuilt.rebuild_indexes();
+
+        assert_eq!(
+            store.children_by_parent, rebuilt.children_by_parent,
+            "children_by_parent drifted out of sync"
+        );
+
+        let normalize_map = |m: &HashMap<String, Vec<String>>| -> HashMap<String, Vec<String>> {
+            m.iter()
+                .map(|(k, v)| {
+                    let mut sorted = v.clone();
+                    sorted.sort();
+                    (k.clone(), sorted)
+                })
+                .collect()
+        };
+        assert_eq!(
+            normalize_map(&store.canon_url_index),
+            normalize_map(&rebuilt.canon_url_index),
+            "canon_url_index drifted out of sync"
+        );
+        assert_eq!(
+            normalize_map(&store.nickname_index),
+            normalize_map(&rebuilt.nickname_index),
+            "nickname_index drifted out of sync"
+        );
+    }
+
+    #[test]
+    fn test_differential_undo_redo_full_roundtrip_1000_plus_nodes() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000u64;
+        let mut snapshots: Vec<HashMap<String, BookmarkNode>> = Vec::new();
+        snapshots.push(store.nodes.clone());
+        assert_indexes_consistent(&store);
+
+        // 1. import_tree_nodes: 20 folders x 50 URLs = 1,020 nodes (+ 1 extra dup folder)
+        let mut trees = Vec::with_capacity(20);
+        for f in 0..20usize {
+            let mut children = Vec::with_capacity(50);
+            for i in 0..50usize {
+                children.push(BookmarkTreeNode {
+                    kind: BookmarkNodeKind::Url,
+                    title: format!("Item {:02}-{:02}", f, i),
+                    url: Some(format!("https://site{}.example.org/page/{}", f, i)),
+                    nickname: if i == 0 {
+                        Some(format!("nk{}", f))
+                    } else {
+                        None
+                    },
+                    description: if i % 10 == 0 {
+                        Some(format!("Note for {}-{}", f, i))
+                    } else {
+                        None
+                    },
+                    tags: vec![format!("grp{}", f % 5)],
+                    icon_only: false,
+                    custom_icon: None,
+                    created_unix: Some(now + (f * 50 + i) as u64),
+                    updated_unix: Some(now + (f * 50 + i) as u64),
+                    is_bookmark_bar: false,
+                    children: Vec::new(),
+                });
+            }
+            trees.push(BookmarkTreeNode {
+                kind: BookmarkNodeKind::Folder,
+                title: format!("Folder {:02}", f),
+                url: None,
+                nickname: None,
+                description: None,
+                tags: Vec::new(),
+                icon_only: false,
+                custom_icon: None,
+                created_unix: Some(now + f as u64),
+                updated_unix: Some(now + f as u64),
+                is_bookmark_bar: false,
+                children,
+            });
+        }
+        let imported = store
+            .import_tree_nodes(&trees, ROOT_OTHER_BOOKMARKS, now)
+            .unwrap();
+        assert_eq!(imported, 1020);
+        assert!(store.node_count() >= 1024);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        let folders: Vec<String> = store
+            .children_of(ROOT_OTHER_BOOKMARKS)
+            .into_iter()
+            .map(|n| n.id.clone())
+            .collect();
+        let f0 = folders[0].clone();
+        let f1 = folders[1].clone();
+        let f2 = folders[2].clone();
+
+        // 2. add_node (append) — also create a duplicate of site0/page/1 with a nickname
+        let dup_id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Dup Survivor Target".into(),
+                    url: Some("http://www.site0.example.org/page/1/?utm_source=test".into()),
+                    nickname: None,
+                    description: None,
+                    tags: vec!["extra_tag".into()],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 2000,
+            )
+            .unwrap();
+        // Verify differential transaction only recorded the 1 newly inserted node
+        assert_eq!(store.undo_stack.back().unwrap().entries.len(), 1);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 3. add_node (insert at position 0 in f0, shifting 50 siblings)
+        let inserted_front = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: f0.clone(),
+                    position: Some(0),
+                    kind: BookmarkNodeKind::Url,
+                    title: "Front Item".into(),
+                    url: Some("https://front.example.org/".into()),
+                    nickname: Some("front".into()),
+                    description: None,
+                    tags: vec!["pinned".into()],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 2001,
+            )
+            .unwrap();
+        assert_eq!(store.children_of(&f0)[0].id, inserted_front);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 4. update_node (title, url, nickname, tags) on an item in f0
+        let f0_second = store.children_of(&f0)[2].id.clone(); // site0/page/1
+        store
+            .update_node(
+                &f0_second,
+                BookmarkNodeUpdate {
+                    title: Some("Updated Item".into()),
+                    url: None,
+                    nickname: Some(Some("mergednick".into())),
+                    description: Some(Some("Merged note".into())),
+                    tags: Some(vec!["updated".into()]),
+                    icon_only: None,
+                    custom_icon: None,
+                },
+                now + 2002,
+            )
+            .unwrap();
+        assert_eq!(store.undo_stack.back().unwrap().entries.len(), 1);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 5. move_node across folders (front item from f0 -> f1 at position 5)
+        store.move_node(&inserted_front, &f1, 5, now + 2003).unwrap();
+        assert_eq!(store.children_of(&f1)[5].id, inserted_front);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 6. move_node within same folder (f1 position 5 -> position 0)
+        store.move_node(&inserted_front, &f1, 0, now + 2004).unwrap();
+        assert_eq!(store.children_of(&f1)[0].id, inserted_front);
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 7. sort_folder_by_name
+        store.sort_folder_by_name(&f1, true).unwrap();
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 8. soft_delete folder f2 (with 50 nested URLs) + single URL
+        store.soft_delete(&f2, now + 2005).unwrap();
+        assert!(store.is_in_trash(&f2));
+        assert!(!store.has_canonical_url("https://site2.example.org/page/0"));
+        assert!(store.resolve_nickname("nk2").is_none());
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        store.soft_delete(&inserted_front, now + 2006).unwrap();
+        assert!(store.is_in_trash(&inserted_front));
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 9. restore_from_trash (restore inserted_front, leave f2 in trash)
+        let restored_parent = store
+            .restore_from_trash(&inserted_front, now + 2007)
+            .unwrap();
+        assert_eq!(restored_parent, f1);
+        assert!(!store.is_in_trash(&inserted_front));
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 10. empty_trash (permanently deletes f2 and its 50 children)
+        let emptied = store.empty_trash();
+        assert_eq!(emptied, 51);
+        assert!(store.get_node(&f2).is_none());
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // 11. merge_duplicates (merges f0_second into dup_id on bookmark_bar, transferring nickname)
+        let merged = store.merge_duplicates(now + 2008);
+        assert_eq!(merged, 1);
+        assert!(store.get_node(&dup_id).is_some());
+        assert!(store.get_node(&f0_second).is_none());
+        assert_eq!(
+            store.resolve_nickname("mergednick").as_deref(),
+            Some("http://www.site0.example.org/page/1/?utm_source=test")
+        );
+        assert_indexes_consistent(&store);
+        snapshots.push(store.nodes.clone());
+
+        // Full undo round-trip (twice to verify exact involution of zero-clone swap)
+        let steps = snapshots.len() - 1;
+        assert_eq!(store.undo_len(), steps);
+        for _cycle in 0..2 {
+            for step in (0..steps).rev() {
+                assert!(store.undo(), "undo failed at step {}", step);
+                assert_eq!(
+                    store.nodes, snapshots[step],
+                    "node state mismatch after undo to step {}",
+                    step
+                );
+                assert_indexes_consistent(&store);
+            }
+            assert!(!store.can_undo());
+            assert_eq!(store.redo_len(), steps);
+
+            for step in 1..=steps {
+                assert!(store.redo(), "redo failed at step {}", step);
+                assert_eq!(
+                    store.nodes, snapshots[step],
+                    "node state mismatch after redo to step {}",
+                    step
+                );
+                assert_indexes_consistent(&store);
+            }
+            assert!(!store.can_redo());
+            assert_eq!(store.undo_len(), steps);
+        }
+    }
+
+    #[test]
+    fn test_netscape_html_import_export_3000_bookmarks() {
+        let mut html = String::with_capacity(512 * 1024);
+        html.push_str(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+        );
+        html.push_str(
+            "    <DT><H3 ADD_DATE=\"1700000000\" PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks Bar</H3>\n\
+             \x20   <DL><p>\n",
+        );
+        for f in 0..30usize {
+            let _ = writeln!(
+                html,
+                "        <DT><H3 ADD_DATE=\"{}\">Category {:02}</H3>\n        <DL><p>",
+                1_700_000_000 + f,
+                f
+            );
+            for i in 0..100usize {
+                let idx = f * 100 + i;
+                let nick_attr = if i == 0 {
+                    format!(" SHORTCUTURL=\"cat{}\"", f)
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    html,
+                    "            <DT><A HREF=\"https://bulk{}.example.net/item/{}\" ADD_DATE=\"{}\" TAGS=\"bulk,cat{}\"{}>Bookmark #{:04}</A>",
+                    f,
+                    i,
+                    1_700_001_000 + idx,
+                    f,
+                    nick_attr,
+                    idx
+                );
+            }
+            html.push_str("            <HR>\n        </DL><p>\n");
+        }
+        html.push_str("    </DL><p>\n</DL><p>\n");
+
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000u64;
+        let imported = store
+            .import_netscape_html(&html, ROOT_OTHER_BOOKMARKS, true, now)
+            .expect("import 3000 netscape bookmarks");
+        // 30 folders + 3000 URLs + 30 separators = 3060 nodes
+        assert_eq!(imported, 3060);
+        assert_eq!(store.node_count(), 3064); // + 4 system roots
+        assert_eq!(store.children_of(ROOT_BOOKMARK_BAR).len(), 30);
+        assert_indexes_consistent(&store);
+
+        assert!(store.has_canonical_url("http://www.bulk17.example.net/item/42/"));
+        assert_eq!(
+            store.resolve_nickname("cat29").as_deref(),
+            Some("https://bulk29.example.net/item/0")
+        );
+
+        // Export Netscape HTML & re-import into a fresh store
+        let exported = store.export_netscape_html_tree();
+        let mut store2 = BookmarksStore::new();
+        let reimported = store2
+            .import_netscape_html(&exported, ROOT_OTHER_BOOKMARKS, true, now + 10)
+            .expect("re-import exported 3000 netscape bookmarks");
+        assert_eq!(reimported, 3060);
+        assert_eq!(store2.node_count(), 3064);
+        assert!(store2.has_canonical_url("https://bulk0.example.net/item/99"));
+        assert_eq!(
+            store2.resolve_nickname("cat15").as_deref(),
+            Some("https://bulk15.example.net/item/0")
+        );
+        assert_indexes_consistent(&store2);
+
+        // Export JSON tree & verify structure
+        let json_tree = store.export_json_tree().expect("export json tree");
+        let parsed_tree: Vec<BookmarkTreeNode> = serde_json::from_str(&json_tree).unwrap();
+        assert_eq!(parsed_tree[0].children.len(), 30);
+        assert_eq!(parsed_tree[0].children[0].children.len(), 101); // 100 URLs + 1 HR
+
+        // Streaming persistence + hardlink .bak rotation & fallback recovery
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_bm_bulk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = store.save_to_dir(&dir).expect("first save");
+        store.save_to_dir(&dir).expect("second save rotating .bak");
+        assert!(backup_path_for(&path).exists());
+        // Corrupt primary file and ensure .bak (distinct inode via hardlink rotation) recovers
+        std::fs::write(&path, b"{corrupted").unwrap();
+        let recovered = BookmarksStore::load_from_dir(&dir).expect("recover from .bak");
+        assert_eq!(recovered.node_count(), 3064);
+        assert!(recovered.has_canonical_url("https://bulk29.example.net/item/99"));
+        assert_eq!(
+            recovered.resolve_nickname("cat0").as_deref(),
+            Some("https://bulk0.example.net/item/0")
+        );
+        assert_indexes_consistent(&recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Undo & Redo the entire 3,060-node import cleanly
+        assert!(store.undo());
+        assert_eq!(store.node_count(), 4);
+        assert!(!store.has_canonical_url("https://bulk0.example.net/item/0"));
+        assert!(store.resolve_nickname("cat0").is_none());
+        assert_indexes_consistent(&store);
+
+        assert!(store.redo());
+        assert_eq!(store.node_count(), 3064);
+        assert!(store.has_canonical_url("https://bulk0.example.net/item/0"));
+        assert_eq!(
+            store.resolve_nickname("cat0").as_deref(),
+            Some("https://bulk0.example.net/item/0")
+        );
+        assert_indexes_consistent(&store);
+    }
+
+    #[test]
+    fn test_secondary_indexes_coherence_across_mutations_trash_and_undo_redo() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000u64;
+
+        let folder = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "Work".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let a = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: folder.clone(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Docs A".into(),
+                    url: Some("https://docs.example.com/guide/?search=%s".into()),
+                    nickname: Some("dg".into()),
+                    description: None,
+                    tags: vec!["docs".into()],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 1,
+            )
+            .unwrap();
+
+        let b = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_OTHER_BOOKMARKS.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Docs B".into(),
+                    url: Some("http://www.docs.example.com/guide/?utm_medium=email&search=%s".into()),
+                    nickname: Some("alt".into()),
+                    description: None,
+                    tags: vec!["mirror".into()],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 2,
+            )
+            .unwrap();
+
+        assert!(store.has_canonical_url("https://docs.example.com/guide?search=%s"));
+        assert_eq!(
+            store.resolve_nickname("DG rust").as_deref(),
+            Some("https://docs.example.com/guide/?search=rust")
+        );
+        assert_eq!(store.find_duplicate_groups().len(), 1);
+        assert_indexes_consistent(&store);
+
+        // Trash parent folder containing `a`: `b` still matches canonical URL, duplicates drop to 0, `dg` hidden
+        store.soft_delete(&folder, now + 3).unwrap();
+        assert!(store.has_canonical_url("https://docs.example.com/guide?search=%s"));
+        assert!(store.resolve_nickname("dg").is_none());
+        assert_eq!(store.find_duplicate_groups().len(), 0);
+        assert!(store.record_visit_by_url("https://docs.example.com/guide?search=%s", now + 4));
+        assert_eq!(store.get_node(&a).unwrap().visit_count, 0);
+        assert_eq!(store.get_node(&b).unwrap().visit_count, 1);
+        assert_indexes_consistent(&store);
+
+        // Trash `b` as well: neither URL nor nicknames active
+        store.soft_delete(&b, now + 5).unwrap();
+        assert!(!store.has_canonical_url("https://docs.example.com/guide?search=%s"));
+        assert!(store.resolve_nickname("alt").is_none());
+        assert!(!store.record_visit_by_url("https://docs.example.com/guide?search=%s", now + 6));
+        assert_indexes_consistent(&store);
+
+        // Undo trashing `b`, then undo trashing `folder`: duplicates & nicknames come back
+        assert!(store.undo());
+        assert!(store.has_canonical_url("https://docs.example.com/guide?search=%s"));
+        assert!(store.resolve_nickname("alt").is_some());
+        assert_eq!(store.find_duplicate_groups().len(), 0);
+        assert_indexes_consistent(&store);
+
+        assert!(store.undo());
+        assert_eq!(store.find_duplicate_groups().len(), 1);
+        assert!(store.resolve_nickname("dg").is_some());
+        assert_indexes_consistent(&store);
+
+        // Update URL & nickname of `b` so it is no longer a duplicate
+        store
+            .update_node(
+                &b,
+                BookmarkNodeUpdate {
+                    title: None,
+                    url: Some(Some("https://other.example.com/page".into())),
+                    nickname: Some(Some("other".into())),
+                    description: None,
+                    tags: None,
+                    icon_only: None,
+                    custom_icon: None,
+                },
+                now + 7,
+            )
+            .unwrap();
+        assert_eq!(store.find_duplicate_groups().len(), 0);
+        assert!(store.has_canonical_url("https://other.example.com/page"));
+        assert!(store.resolve_nickname("alt").is_none());
+        assert_eq!(
+            store.resolve_nickname("other").as_deref(),
+            Some("https://other.example.com/page")
+        );
+        assert_indexes_consistent(&store);
+
+        // Undo update: old URL & nickname restored, duplicate group reappears
+        assert!(store.undo());
+        assert_eq!(store.find_duplicate_groups().len(), 1);
+        assert!(!store.has_canonical_url("https://other.example.com/page"));
+        assert!(store.resolve_nickname("other").is_none());
+        assert!(store.resolve_nickname("alt").is_some());
+        assert_indexes_consistent(&store);
+
+        // Redo update
+        assert!(store.redo());
+        assert_eq!(store.find_duplicate_groups().len(), 0);
+        assert!(store.has_canonical_url("https://other.example.com/page"));
+        assert_eq!(
+            store.resolve_nickname("other").as_deref(),
+            Some("https://other.example.com/page")
+        );
+        assert_indexes_consistent(&store);
+
+        // Purge expired trash & undo/redo
+        store.soft_delete(&b, now + 8).unwrap();
+        assert_eq!(store.purge_expired_trash(1, now + 8 + 3 * 86_400), 1);
+        assert!(!store.has_canonical_url("https://other.example.com/page"));
+        assert!(store.resolve_nickname("other").is_none());
+        assert_indexes_consistent(&store);
+
+        assert!(store.undo()); // restores `b` into trash
+        assert!(store.is_in_trash(&b));
+        assert_indexes_consistent(&store);
+        assert!(store.undo()); // restores `b` out of trash
+        assert!(store.has_canonical_url("https://other.example.com/page"));
+        assert_eq!(
+            store.resolve_nickname("other").as_deref(),
+            Some("https://other.example.com/page")
+        );
+        assert_indexes_consistent(&store);
+    }
+
+    #[test]
+    fn test_unicode_accented_search_and_safari_plist_xxe_rejection() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000u64;
+
+        let folder_id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "Astronomie Étoilée".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let bm_id = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: folder_id,
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Étoile du Nord".into(),
+                    url: Some("https://Astronomie.Example.FR/catalogue".into()),
+                    nickname: Some("Éto".into()),
+                    description: Some("Observation d'une étoile brillante".into()),
+                    tags: vec!["Étoile".into(), "Ciel".into()],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 1,
+            )
+            .unwrap();
+
+        // Unicode accented case-insensitive search (title, folder:, tag:)
+        for q in ["Étoile", "étoile", "ÉTOILE", "tag:Étoile", "tag:étoile"] {
+            let res = store.search(q);
+            assert!(
+                res.iter().any(|n| n.id == bm_id),
+                "expected query {:?} to match Unicode bookmark",
+                q
+            );
+        }
+        let folder_res = store.search("folder:Étoilée nord");
+        assert_eq!(folder_res.len(), 1);
+        assert_eq!(folder_res[0].id, bm_id);
+
+        let folder_res_lower = store.search("folder:étoilée brill");
+        assert_eq!(folder_res_lower.len(), 1);
+        assert_eq!(folder_res_lower[0].id, bm_id);
+
+        // SmartFolderRule with mixed-case domain_contains (ASCII zero-alloc slice) & Unicode tag
+        let rule = SmartFolderRule {
+            id: "sf-astro".into(),
+            name: "Astro".into(),
+            query: String::new(),
+            tags: vec!["étoile".into()],
+            domain_contains: Some("EXAMPLE.FR".into()),
+            min_visits: None,
+            created_after_unix: None,
+            has_note: true,
+            limit: None,
+        };
+        let sf_res = store.evaluate_smart_folder(&rule);
+        assert_eq!(sf_res.len(), 1);
+        assert_eq!(sf_res[0].id, bm_id);
+
+        // Safari plist XXE rejection across lowercase, uppercase, and mixed-case <!entity>
+        for decl in ["<!ENTITY", "<!entity", "<!EnTiTy"] {
+            let xxe_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [
+  {} xxe SYSTEM "file:///etc/passwd">
+]>
+<plist version="1.0"><dict></dict></plist>"#,
+                decl
+            );
+            let res = parse_safari_bookmarks_plist_xml(&xxe_xml);
+            assert!(
+                matches!(res, Err(BookmarkError::InvalidImport(_))),
+                "expected InvalidImport for Safari plist containing {}",
+                decl
+            );
+        }
     }
 }
