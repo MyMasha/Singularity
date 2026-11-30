@@ -723,7 +723,14 @@ fn classify_omnibox_input_with_fx(
     }
 
     // 2. Internal URLs
-    for scheme in ["singularity://", "about:", "chrome://", "file://", "edge://"] {
+    for scheme in [
+        "browser://",
+        "singularity://",
+        "about:",
+        "chrome://",
+        "file://",
+        "edge://",
+    ] {
         if let Some(target) = strip_ascii_prefix_ci(trimmed, scheme) {
             return (
                 OmniboxInputKind::InternalUrl {
@@ -1162,21 +1169,22 @@ fn classify_char_script(c: char) -> CharScript {
 }
 
 fn is_invisible_or_bidi(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x034F
-            | 0x061C
-            | 0x115F
-            | 0x1160
-            | 0x17B4
-            | 0x17B5
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-    )
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F
+                | 0x1160
+                | 0x17B4
+                | 0x17B5
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+        )
 }
 
 /// Checks if a Cyrillic/Greek character is a high-risk Latin homoglyph (skeleton confusable).
@@ -1223,6 +1231,10 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
         }
     }
 
+    if encoded.is_empty() {
+        return None;
+    }
+
     let bytes = encoded.as_bytes();
     let mut output: Vec<char> = Vec::new();
     let delim_pos = bytes.iter().rposition(|&b| b == b'-');
@@ -1238,9 +1250,14 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
         0
     };
 
+    if idx >= bytes.len() {
+        return None;
+    }
+
     let mut n = INITIAL_N;
     let mut i: u32 = 0;
     let mut bias = INITIAL_BIAS;
+    let mut decoded_non_ascii = false;
 
     while idx < bytes.len() {
         let old_i = i;
@@ -1273,7 +1290,12 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
         i %= out_len;
         let ch = char::from_u32(n)?;
         output.insert(i as usize, ch);
+        decoded_non_ascii = true;
         i += 1;
+    }
+
+    if !decoded_non_ascii {
+        return None;
     }
 
     Some(output.into_iter().collect())
@@ -2969,7 +2991,7 @@ fn try_unix_timestamp(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
             copy_value: now_unix.to_string(),
             details: vec![
                 ("ISO-8601 UTC".into(), iso),
-                ("Milliseconds".into(), (now_unix * 1000).to_string()),
+                ("Milliseconds".into(), now_unix.saturating_mul(1000).to_string()),
             ],
             color_preview_hex: None,
         });
@@ -2980,7 +3002,7 @@ fn try_unix_timestamp(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
             let num_str = rest.trim();
             if let Ok(raw_num) = num_str.parse::<i64>() {
                 // Auto-detect milliseconds if >= 1e12
-                let (secs, unit_label) = if raw_num.abs() >= 1_000_000_000_000 {
+                let (secs, unit_label) = if raw_num.unsigned_abs() >= 1_000_000_000_000 {
                     (raw_num / 1000, "milliseconds")
                 } else {
                     (raw_num, "seconds")
@@ -5174,6 +5196,25 @@ impl OmniboxEngine {
                             match_indices: Vec::new(),
                             is_bookmark: false,
                         });
+                    } else {
+                        let engine_name = self
+                            .search_engines
+                            .default_engine(ctx.is_private)
+                            .map(|e| e.name.as_str())
+                            .unwrap_or("Search");
+                        let url = self.search_engines.build_search_url(trimmed, ctx.is_private);
+                        items.push(OmniboxItem {
+                            kind: OmniboxItemKind::Search,
+                            title: trimmed.to_string(),
+                            subtitle: format!("Search with {}", engine_name),
+                            url: Some(url),
+                            tab_id: None,
+                            quick_action: None,
+                            favicon_url: None,
+                            score: 2_000.0,
+                            match_indices: Vec::new(),
+                            is_bookmark: false,
+                        });
                     }
                 }
                 OmniboxInputKind::SearchQuery { query } => {
@@ -6338,5 +6379,74 @@ mod tests {
             assert!(entry.enabled);
             assert_eq!(entry.build_search_url("rust lang"), expected_url);
         }
+    }
+
+    #[test]
+    fn test_fix18_timestamp_i64_min_no_panic() {
+        let ans = evaluate_instant_answer("ts -9223372036854775808");
+        assert!(ans.is_some());
+        let ans = ans.unwrap();
+        assert_eq!(ans.kind, InstantAnswerKind::UnixTimestamp);
+        assert!(ans.headline.contains("milliseconds"));
+
+        // Large now_unix should not overflow when computing milliseconds
+        let now_ans = evaluate_instant_answer_with_fx("ts now", &FxRatesCache::default(), u64::MAX);
+        assert!(now_ans.is_some());
+    }
+
+    #[test]
+    fn test_fix18_browser_scheme_classified_as_internal_url() {
+        assert_eq!(
+            classify_omnibox_input("browser://gpu"),
+            OmniboxInputKind::InternalUrl {
+                scheme: "browser".into(),
+                target: "gpu".into(),
+            }
+        );
+        let engine = OmniboxEngine::default();
+        let resp = engine.query("browser://gpu", &OmniboxQueryContext::default());
+        assert_eq!(resp.items[0].kind, OmniboxItemKind::NavigateUrl);
+        assert_eq!(resp.items[0].url.as_deref(), Some("browser://gpu"));
+    }
+
+    #[test]
+    fn test_fix18_unknown_bang_falls_back_to_default_search() {
+        let engine = OmniboxEngine::default();
+        let resp = engine.query("css !important", &OmniboxQueryContext::default());
+        let search_item = resp
+            .items
+            .iter()
+            .find(|item| item.kind == OmniboxItemKind::Search)
+            .expect("unknown bang query must fall back to a Search item");
+        assert_eq!(search_item.title, "css !important");
+        assert!(search_item
+            .url
+            .as_deref()
+            .is_some_and(|u| u.contains("css%20%21important") || u.contains("css%20!important")));
+
+        let resp_rust = engine.query("rust !Send", &OmniboxQueryContext::default());
+        assert!(resp_rust
+            .items
+            .iter()
+            .any(|item| item.kind == OmniboxItemKind::Search && item.title == "rust !Send"));
+    }
+
+    #[test]
+    fn test_fix18_punycode_invalid_and_c1_control_spoofing() {
+        assert!(decode_punycode_label("paypal-").is_none());
+        assert!(decode_punycode_label("").is_none());
+        assert!(decode_punycode_label("-").is_none());
+
+        let paypal_spoof = segment_url_for_display("https://xn--paypal-.com/login");
+        assert!(paypal_spoof.is_idn_suspicious);
+        assert_eq!(paypal_spoof.display_host, "xn--paypal-.com");
+
+        let empty_puny = segment_url_for_display("https://xn--.com/");
+        assert!(empty_puny.is_idn_suspicious);
+        assert_eq!(empty_puny.display_host, "xn--.com");
+
+        let c1_spoof = segment_url_for_display("https://xn--123-a.com/");
+        assert!(c1_spoof.is_idn_suspicious);
+        assert_eq!(c1_spoof.display_host, "xn--123-a.com");
     }
 }
