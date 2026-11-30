@@ -503,22 +503,24 @@ impl ReadAloudSession {
         let words_len = self.segments[self.current_sentence_index].word_ranges.len();
         if self.current_word_index + 1 < words_len {
             self.current_word_index += 1;
-            self.segments[self.current_sentence_index]
+            return self.segments[self.current_sentence_index]
                 .word_ranges
                 .get(self.current_word_index)
-                .copied()
-        } else if self.current_sentence_index + 1 < self.segments.len() {
+                .copied();
+        }
+        while self.current_sentence_index + 1 < self.segments.len() {
             self.current_sentence_index += 1;
             self.current_word_index = 0;
-            self.segments[self.current_sentence_index]
+            if let Some(&range) = self.segments[self.current_sentence_index]
                 .word_ranges
                 .first()
-                .copied()
-        } else {
-            self.current_word_index = words_len;
-            self.state = ReadAloudState::Finished;
-            None
+            {
+                return Some(range);
+            }
         }
+        self.current_word_index = self.segments[self.current_sentence_index].word_ranges.len();
+        self.state = ReadAloudState::Finished;
+        None
     }
 
     pub fn state(&self) -> ReadAloudState {
@@ -734,5 +736,32 @@ mod tests {
         assert_eq!(session.state(), ReadAloudState::Idle);
         assert_eq!(session.progress().current_sentence_index, 0);
         assert!(!ReadAloudSession::builtin_voices().is_empty());
+    }
+
+    #[test]
+    fn test_advance_word_skips_wordless_segments_and_finishes() {
+        let doc = "Bonjour.\n\n---\n\nAu revoir.";
+        let chars: Vec<char> = doc.chars().collect();
+        let mut session = ReadAloudSession::from_text(doc, TtsConfig::default());
+
+        assert_eq!(session.segments().len(), 3);
+        assert!(session.segments()[1].word_ranges.is_empty());
+        assert!(session.play());
+
+        let mut spoken_words = Vec::new();
+        while let Some((ws, we)) = session.advance_word() {
+            let word: String = chars[ws..we].iter().collect();
+            spoken_words.push(word);
+        }
+
+        assert_eq!(spoken_words, vec!["Au", "revoir"]);
+        assert_eq!(session.state(), ReadAloudState::Finished);
+        assert_eq!(session.progress().progress_ratio, 1.0);
+
+        // Trailing punctuation-only segment must also reach Finished cleanly
+        let mut trailing = ReadAloudSession::from_text("Bonjour.\n\n---", TtsConfig::default());
+        assert!(trailing.play());
+        assert_eq!(trailing.advance_word(), None);
+        assert_eq!(trailing.state(), ReadAloudState::Finished);
     }
 }

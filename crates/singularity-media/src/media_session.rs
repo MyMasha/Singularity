@@ -96,7 +96,7 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed.len() <= 8 || !trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
         return None;
     }
     let rest = &trimmed[8..];
@@ -793,5 +793,24 @@ mod tests {
             reg.register_or_update(TabMediaSession::new(id, "Song", "https://music.example"));
         }
         assert_eq!(reg.session_count(), MAX_MEDIA_SESSIONS);
+    }
+
+    #[test]
+    fn test_artwork_url_multibyte_utf8_no_panic() {
+        for utf8_input in [
+            "€€€",
+            "aéééé",
+            "日本語テスト",
+            "🚀https://example.org/a.png",
+        ] {
+            let mut s = TabMediaSession::new(42, "Track", "https://music.example");
+            s.artwork_url = Some(utf8_input.to_string());
+            let meta = s.to_os_transport_metadata(false, false);
+            assert!(
+                meta.artwork_url.is_none(),
+                "Expected non-HTTPS multibyte UTF-8 artwork_url to return None without panicking: {}",
+                utf8_input
+            );
+        }
     }
 }
