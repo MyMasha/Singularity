@@ -1,10 +1,16 @@
 use super::win32_native::*;
 use super::*;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use tao::dpi::{LogicalSize, PhysicalPosition as TaoPhysicalPosition, PhysicalSize as TaoPhysicalSize, Size};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
+
+/// Maximum number of recently active CEF web tabs kept GPU-warm behind the active tab
+/// via Win32 Z-order (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) instead of `SW_HIDE`, eliminating
+/// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
+pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 6;
 
 #[derive(Debug)]
 pub(super) enum WinEvent {
@@ -883,9 +889,25 @@ pub(super) struct BrowserWindowState {
     pub(super) right_sidebar_logical_px: u32,
     pub(super) bottom_bar_logical_px: u32,
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
+    pub(super) recent_hot_tabs: VecDeque<u64>,
 }
 
 impl BrowserWindowState {
+    pub(super) fn touch_hot_tab(&mut self, tab_id: u64) {
+        if tab_id == 0 {
+            return;
+        }
+        self.recent_hot_tabs.retain(|&id| id != tab_id);
+        self.recent_hot_tabs.push_front(tab_id);
+        while self.recent_hot_tabs.len() > HOT_TAB_ZORDER_POOL_LIMIT {
+            self.recent_hot_tabs.pop_back();
+        }
+    }
+
+    pub(super) fn remove_hot_tab(&mut self, tab_id: u64) {
+        self.recent_hot_tabs.retain(|&id| id != tab_id);
+    }
+
     pub(super) fn close_ext_popup(&mut self) {
         if let Some(p) = self.ext_popup.take() {
             self.last_ext_popup_closed = Some((p.ext_id, std::time::Instant::now()));
@@ -1029,6 +1051,8 @@ impl BrowserWindowState {
         self.layout_cache
             .tab_bounds
             .retain(|tid, _| self.tab_browsers.contains_key(tid));
+        self.recent_hot_tabs
+            .retain(|tid| self.tab_browsers.contains_key(tid));
 
         fn apply_ui(
             cache: &mut WebViewLayoutCache,
@@ -1066,10 +1090,20 @@ impl BrowserWindowState {
         }
 
         if show_active_web && in_fs {
+            // Pass 1: reveal & raise active fullscreen tab FIRST (zero transition gap)
+            if let Some(active_b) = self.tab_browsers.get(&self.active_tab_id) {
+                apply_tab(
+                    &mut self.layout_cache,
+                    self.active_tab_id,
+                    active_b,
+                    true,
+                    Some((0, 0, w, h)),
+                );
+                set_child_hwnd_zorder(active_b.hwnd(), true);
+            }
+            // Pass 2: hide inactive tabs & chrome AFTER active tab covers the viewport
             for (&tid, b) in &self.tab_browsers {
-                if tid == self.active_tab_id {
-                    apply_tab(&mut self.layout_cache, tid, b, true, Some((0, 0, w, h)));
-                } else {
+                if tid != self.active_tab_id {
                     apply_tab(&mut self.layout_cache, tid, b, false, None);
                 }
             }
@@ -1089,34 +1123,64 @@ impl BrowserWindowState {
                 set_child_hwnd_zorder(self.ui_browser.hwnd(), false);
             }
 
-            for (&tid, b) in &self.tab_browsers {
-                if let Some(ref rects) = split_rects {
-                    if let Some(&(_, rect)) = rects.iter().find(|&&(id, _)| id == tid) {
+            if let Some(ref rects) = split_rects {
+                // Pass 1: reveal all split-view panes FIRST
+                for &(tid, rect) in rects {
+                    if let Some(b) = self.tab_browsers.get(&tid) {
                         apply_tab(&mut self.layout_cache, tid, b, true, Some(rect));
                         if ui_full_bg {
                             set_child_hwnd_zorder(b.hwnd(), true);
                         }
+                    }
+                }
+                // Pass 2: hide all non-split tabs AFTER panes are visible
+                for (&tid, b) in &self.tab_browsers {
+                    if !rects.iter().any(|&(id, _)| id == tid) {
+                        apply_tab(&mut self.layout_cache, tid, b, false, None);
+                    }
+                }
+            } else {
+                let content_rect = (content_x, content_y, content_w, content_h);
+                let active_is_cef = self
+                    .tab_browsers
+                    .get(&self.active_tab_id)
+                    .is_some_and(|b| !b.is_drm());
+
+                // Pass 1: position, reveal, and raise the active tab to HWND_TOP FIRST so
+                // switching between already-loaded tabs is an instant <0.2ms Z-order swap.
+                if let Some(active_b) = self.tab_browsers.get(&self.active_tab_id) {
+                    apply_tab(
+                        &mut self.layout_cache,
+                        self.active_tab_id,
+                        active_b,
+                        true,
+                        Some(content_rect),
+                    );
+                    set_child_hwnd_zorder(active_b.hwnd(), true);
+                }
+
+                // Pass 2: keep the 6 most recently used CEF tabs live behind the active tab
+                // (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) so Chromium never invokes `WasHidden()`
+                // or evicts their GPU Viz surfaces (zero black-screen re-rasterization!).
+                // Cold tabs beyond the hot pool and DRM tabs still use `SW_HIDE`.
+                for (&tid, b) in &self.tab_browsers {
+                    if tid == self.active_tab_id {
+                        continue;
+                    }
+                    let keep_hot =
+                        active_is_cef && !b.is_drm() && self.recent_hot_tabs.contains(&tid);
+                    if keep_hot {
+                        apply_tab(&mut self.layout_cache, tid, b, true, Some(content_rect));
+                        set_child_hwnd_zorder(b.hwnd(), false);
                     } else {
                         apply_tab(&mut self.layout_cache, tid, b, false, None);
                     }
-                } else if tid == self.active_tab_id {
-                    apply_tab(
-                        &mut self.layout_cache,
-                        tid,
-                        b,
-                        true,
-                        Some((content_x, content_y, content_w, content_h)),
-                    );
-                    if ui_full_bg {
-                        set_child_hwnd_zorder(b.hwnd(), true);
-                    }
-                } else {
-                    apply_tab(&mut self.layout_cache, tid, b, false, None);
                 }
             }
         } else {
-            // Show & expand dark OLED UI browser BEFORE hiding content tabs (zero white flash).
+            // Show & expand dark OLED UI browser on top BEFORE hiding content tabs (zero flash).
             apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some((0, 0, w, h)));
+            set_child_hwnd_zorder(self.ui_browser.hwnd(), true);
             for (&tid, b) in &self.tab_browsers {
                 apply_tab(&mut self.layout_cache, tid, b, false, None);
             }
@@ -1913,6 +1977,7 @@ pub(super) fn create_browser_window(
         right_sidebar_logical_px: 0,
         bottom_bar_logical_px: 0,
         split_layout: None,
+        recent_hot_tabs: VecDeque::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
     };
     st.capture_geometry(server_cfg, shared_shell);
     st.sync_layout();

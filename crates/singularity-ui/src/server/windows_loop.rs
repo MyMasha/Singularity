@@ -717,6 +717,17 @@ pub(super) fn run_windows_frameless_browser(
         );
     }
     windows.insert(primary_win_id, primary_state);
+    {
+        let sw_proxy = proxy.clone();
+        let sw_sink: CefEventSink = Arc::new(move |evt| {
+            let _ = sw_proxy.send_event(WinEvent::CefCallback(primary_win_id, evt));
+        });
+        let sw_ks = {
+            let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(shell.core.mullvad_vpn.kill_switch())
+        };
+        cef_runtime::register_ext_worker_sink_cef(bind_port, sw_sink, sw_ks);
+    }
 
     // Multi-window restart: open EVERY restored sibling window separately right inside this
     // SAME single low-RAM Chromium process (zero duplicate Chromium Browser/GPU/Network trees!)
@@ -2728,6 +2739,16 @@ pub(super) fn run_windows_frameless_browser(
                                 );
                                 if tab_id == st.active_tab_id {
                                     emit_tab_nav_state(st, tab_id);
+                                    if !cef_runtime::is_blocked_local_ipc_url(&url, bind_port) {
+                                        let title = st
+                                            .tab_last_titles
+                                            .get(&tab_id)
+                                            .map(String::as_str)
+                                            .unwrap_or("");
+                                        cef_runtime::sync_extension_workers_active_tab_cef(
+                                            tab_id, &url, title,
+                                        );
+                                    }
                                 }
                             }
                             maybe_upgrade_tab_to_drm(
@@ -2871,6 +2892,13 @@ pub(super) fn run_windows_frameless_browser(
                             if let Some(ref u) = live_url {
                                 if st.tab_last_urls.get(&tab_id).map(String::as_str) != Some(u.as_str()) {
                                     st.tab_last_urls.insert(tab_id, u.clone());
+                                }
+                                if tab_id == st.active_tab_id
+                                    && !cef_runtime::is_blocked_local_ipc_url(u, bind_port)
+                                {
+                                    cef_runtime::sync_extension_workers_active_tab_cef(
+                                        tab_id, u, &title,
+                                    );
                                 }
                                 let mut shell =
                                     shared_shell.lock().unwrap_or_else(|e| e.into_inner());
@@ -3715,6 +3743,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.active_tab_id = tid;
                                     st.web_visible = true;
                                     st.overlay_open = ov;
+                                    st.touch_hot_tab(tid);
                                     st.tab_last_urls.insert(tid, scrubbed_url.clone());
                                     st.tab_nav_history
                                         .entry(tid)
@@ -3776,6 +3805,28 @@ pub(super) fn run_windows_frameless_browser(
                                         );
                                     }
                                     st.sync_layout();
+                                    last_activity_at = std::time::Instant::now();
+                                    let soon = last_activity_at
+                                        + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
+                                    if next_cef_pump > soon {
+                                        next_cef_pump = soon;
+                                    }
+                                    cef_runtime::pump_cef_message_loop();
+                                    if !cef_runtime::is_blocked_local_ipc_url(
+                                        &scrubbed_url,
+                                        bind_port,
+                                    ) {
+                                        let title = st
+                                            .tab_last_titles
+                                            .get(&tid)
+                                            .map(String::as_str)
+                                            .unwrap_or("");
+                                        cef_runtime::sync_extension_workers_active_tab_cef(
+                                            tid,
+                                            &scrubbed_url,
+                                            title,
+                                        );
+                                    }
                                     if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                             b.focus();
@@ -3831,6 +3882,9 @@ pub(super) fn run_windows_frameless_browser(
                                     st.active_tab_id = tab_id;
                                     st.web_visible = wv_vis;
                                     st.overlay_open = ov;
+                                    if st.web_visible {
+                                        st.touch_hot_tab(tab_id);
+                                    }
 
                                     if st.web_visible {
                                         if let Some(existing) = st.tab_browsers.get(&tab_id) {
@@ -3959,6 +4013,39 @@ pub(super) fn run_windows_frameless_browser(
                                             .or_insert_with(TabNavHistory::new_with_home);
                                     }
                                     st.sync_layout();
+                                    last_activity_at = std::time::Instant::now();
+                                    let soon = last_activity_at
+                                        + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
+                                    if next_cef_pump > soon {
+                                        next_cef_pump = soon;
+                                    }
+                                    cef_runtime::pump_cef_message_loop();
+                                    {
+                                        let eff_url = if st.web_visible {
+                                            st.tab_last_urls
+                                                .get(&tab_id)
+                                                .map(String::as_str)
+                                                .filter(|u| {
+                                                    !cef_runtime::is_blocked_local_ipc_url(
+                                                        u, bind_port,
+                                                    )
+                                                })
+                                                .unwrap_or("")
+                                        } else {
+                                            ""
+                                        };
+                                        let eff_title = if st.web_visible {
+                                            st.tab_last_titles
+                                                .get(&tab_id)
+                                                .map(String::as_str)
+                                                .unwrap_or("")
+                                        } else {
+                                            ""
+                                        };
+                                        cef_runtime::sync_extension_workers_active_tab_cef(
+                                            tab_id, eff_url, eff_title,
+                                        );
+                                    }
                                     emit_tab_nav_state(st, tab_id);
                                     if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
@@ -3994,6 +4081,7 @@ pub(super) fn run_windows_frameless_browser(
                                         drop(old);
                                     }
                                     st.layout_cache.invalidate_tab(Some(tab_id));
+                                    st.remove_hot_tab(tab_id);
                                     st.tab_last_urls.remove(&tab_id);
                                     st.tab_last_titles.remove(&tab_id);
                                     st.blocked_ads_by_tab.remove(&tab_id);
@@ -4043,6 +4131,7 @@ pub(super) fn run_windows_frameless_browser(
                                         }
                                         drop(b); // Force-closes tab browser & reclaims 100% renderer RAM!
                                         st.layout_cache.invalidate_tab(Some(tab_id));
+                                        st.remove_hot_tab(tab_id);
                                         let mut payload = serde_json::json!({
                                             "tab_id": tab_id,
                                             "unloaded": true,
@@ -4422,6 +4511,11 @@ pub(super) fn run_windows_frameless_browser(
                                         .cloned()
                                         .unwrap_or_default();
                                     if !active_url.is_empty() {
+                                        cef_runtime::sync_extension_workers_active_tab_cef(
+                                            st.active_tab_id,
+                                            &active_url,
+                                            &active_title,
+                                        );
                                         Some(ActiveTabMeta {
                                             tab_id: st.active_tab_id,
                                             url: active_url,
@@ -5353,7 +5447,7 @@ pub(super) fn run_windows_frameless_browser(
                                     let phys_w =
                                         ((width.clamp(160, 1200) as f64) * scale).round() as i32;
                                     let phys_h =
-                                        ((height.clamp(80, 1000) as f64) * scale).round() as i32;
+                                        ((height.clamp(80, 1100) as f64) * scale).round() as i32;
                                     let margin = (6.0 * scale).round() as i32;
                                     let mut px = win_inner_pos.x
                                         + ((anchor_x as f64) * scale).round() as i32;
@@ -5371,7 +5465,15 @@ pub(super) fn run_windows_frameless_browser(
                                             - margin)
                                             .max(mpos.y + margin);
                                         px = px.clamp(mpos.x + margin, mon_max_x);
-                                        py = py.clamp(mpos.y + margin, mon_max_y);
+                                        let mut min_y = mpos.y + margin;
+                                        if anchor_y >= 72 {
+                                            let bar_floor = win_inner_pos.y
+                                                + ((76.0 * scale).round() as i32);
+                                            if bar_floor <= mon_max_y {
+                                                min_y = min_y.max(bar_floor);
+                                            }
+                                        }
+                                        py = py.clamp(min_y, mon_max_y);
                                     }
                                     let want_auto_dismiss = auto_dismiss.unwrap_or(true);
 

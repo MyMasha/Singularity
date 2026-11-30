@@ -2149,8 +2149,8 @@
 
   .glass-sheet {
     width: 100%;
-    max-width: min(1320px, 94vw);
-    margin: 0 auto;
+    max-width: none;
+    margin: 0;
     height: 100%;
     background: var(--page-bg);
     display: flex;
@@ -2159,10 +2159,10 @@
   }
 
   .settings-sidebar {
-    width: 248px;
-    min-width: 248px;
+    width: 256px;
+    min-width: 256px;
     background: var(--page-sidebar);
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    border-right: 1px solid var(--border-hairline);
     display: flex;
     flex-direction: column;
     padding: 18px 12px 14px;
@@ -4256,6 +4256,16 @@ body.popover-mode #floating-popover-root {
 }
 
 /* Shared Popover UI Primitives (works identically in native popup & DOM fallback) */
+@keyframes sgPopDrop {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scaleY(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scaleY(1);
+  }
+}
 .sg-pop-shell {
   display: flex;
   flex-direction: column;
@@ -4263,6 +4273,11 @@ body.popover-mode #floating-popover-root {
   height: 100%;
   min-height: 0;
   color: var(--text-primary);
+  transform-origin: top right;
+  animation: sgPopDrop 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sg-pop-shell { animation: none; }
 }
 .sg-pop-header {
   display: flex;
@@ -4367,6 +4382,176 @@ body.popover-mode #floating-popover-root {
   border-left: 2px solid var(--border-warm);
 }
 .sg-pop-submenu.open { display: flex; }
+
+/* Brave-style Main Menu (`≡`) */
+.sg-brave-menu .sg-pop-body {
+  padding: 6px 0;
+  gap: 0;
+}
+.sg-bm-row {
+  width: 100%;
+  min-height: 31px;
+  padding: 5px 14px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s ease;
+}
+.sg-bm-row:hover { background: var(--glass-hover); }
+.sg-bm-row.active-sub { background: var(--glass-hover); }
+.sg-bm-row.danger { color: #f87171; }
+.sg-bm-row.danger:hover { background: rgba(248, 113, 113, 0.14); }
+.sg-bm-row.static { cursor: default; }
+.sg-bm-row.static:hover { background: transparent; }
+.sg-bm-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+.sg-bm-ico {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.sg-bm-ico svg { width: 15px; height: 15px; display: block; }
+.sg-bm-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-bm-kbd {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.sg-bm-chev {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+.sg-bm-row.active-sub .sg-bm-chev { transform: rotate(90deg); color: var(--gold-bright); }
+.sg-bm-sep {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 5px 0;
+  flex-shrink: 0;
+}
+.sg-bm-sidebar-row {
+  padding: 0 0 0 14px;
+  min-height: 34px;
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+  margin: 5px 0;
+}
+.sg-bm-seg {
+  display: inline-flex;
+  align-items: stretch;
+  height: 34px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-hairline);
+}
+.sg-bm-seg button {
+  border: none;
+  border-right: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 0 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.sg-bm-seg button:last-child { border-right: none; }
+.sg-bm-seg button:hover { background: var(--glass-hover); color: var(--text-primary); }
+.sg-bm-seg button.active {
+  background: var(--gold-soft-bg);
+  color: var(--gold-bright);
+  font-weight: 600;
+}
+.sg-bm-zoom-ctrls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.sg-bm-zoom-btn {
+  width: 28px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.sg-bm-zoom-btn:hover { background: var(--glass-hover); }
+.sg-bm-zoom-val {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.sg-bm-zoom-div {
+  width: 1px;
+  height: 18px;
+  background: var(--border-hairline);
+  margin: 0 4px;
+}
+.sg-bm-subpanel {
+  display: none;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.025);
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+  padding: 4px 0;
+  max-height: 250px;
+  overflow-y: auto;
+}
+.sg-bm-subpanel.open { display: flex; }
+.sg-bm-subpanel .sg-bm-row {
+  padding-left: 34px;
+  min-height: 28px;
+  font-size: 12px;
+}
+.sg-bm-subhdr {
+  padding: 6px 14px 3px 34px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+.sg-bm-fav-ico {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
 
 /* Password Save Popover Split Button (No + Dropdown -> Never) */
 .sg-split-btn-wrap {

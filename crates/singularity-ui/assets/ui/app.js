@@ -3114,6 +3114,35 @@
     tab.lastActiveAt = Date.now();
     const grp = findTabGroup(tab.groupId);
     if (grp && grp.collapsed) grp.collapsed = false;
+    const tutorialOpen = anyModalOpen();
+    const overlayOpen = anyOverlayActive();
+
+    // Zero-latency desktop fast-path: fire native `activate_tab` IPC BEFORE any UI DOM rebuild
+    // (`renderTabs`, omnibar badges, session persistence) so Win32 raises the live hot-pool HWND
+    // on frame 0 in parallel with JS bar updates. Rust's `UiIpcCmd::ActivateTab` enforces
+    // `check_navigation_policy` synchronously for unloaded tabs and CEF enforces kill-switch/adblock
+    // on loaded tabs, so no blocking loopback `/api/nav/check` HTTP round-trip is needed.
+    const isInstantNativeActivate =
+      actionMode === "activate" &&
+      hasNativeIpc() &&
+      !!tab.url &&
+      !isInternalUiUrl(tab.url);
+    if (isInstantNativeActivate) {
+      const shouldStartPaused = !!tab.startPaused;
+      tab.unloaded = false;
+      tab.startPaused = false;
+      sendNativeIpc({
+        cmd: "activate_tab",
+        tab_id: tab.id,
+        url: tab.url,
+        web_visible: true,
+        overlay_open: overlayOpen,
+        resume_time_sec: tab.mediaTimeSec >= 3 ? Math.floor(tab.mediaTimeSec) : null,
+        resume_scroll_y: tab.scrollY >= 40 ? Math.floor(tab.scrollY) : null,
+        start_paused: shouldStartPaused
+      });
+    }
+
     const omni = document.getElementById("omnibar-input");
     omni.value = tab.url || "";
     renderTabs(true);
@@ -3123,8 +3152,6 @@
     if (typeof window.__sgSyncOmnibarRightIndicators === "function") window.__sgSyncOmnibarRightIndicators();
     persistOpenTabsIfEnabled(false);
 
-    const tutorialOpen = anyModalOpen();
-    const overlayOpen = anyOverlayActive();
     const settingsPageEl = document.getElementById("settings-modal");
     const imgStageEl = document.getElementById("image-viewer-stage");
 
@@ -3186,7 +3213,7 @@
         overlay_open: overlayOpen
       });
     } else {
-      const commitWebViewport = (targetTab, checkedUrl) => {
+      const commitWebViewport = (targetTab, checkedUrl, skipActivateIpc) => {
         if (imgStageEl) imgStageEl.classList.remove("open");
         if (checkedUrl && targetTab.url !== checkedUrl) {
           targetTab.url = checkedUrl;
@@ -3201,8 +3228,6 @@
         if (hasNativeIpc()) {
           document.body.classList.toggle("bar-only", !modalNow);
           setBlackHoleSuspended(!modalNow);
-          if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-          if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
           if (actionMode === "navigate") {
             targetTab.unloaded = false;
             targetTab.startPaused = false;
@@ -3212,7 +3237,7 @@
               url: targetTab.url,
               overlay_open: overlayNow
             });
-          } else {
+          } else if (!skipActivateIpc) {
             const shouldStartPaused = !!targetTab.startPaused;
             targetTab.unloaded = false;
             targetTab.startPaused = false;
@@ -3227,7 +3252,9 @@
               start_paused: shouldStartPaused
             });
           }
-          sweepInactiveTabsForRam();
+          if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+          if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+          setTimeout(() => sweepInactiveTabsForRam(), 150);
         } else {
           document.body.classList.remove("bar-only");
           setBlackHoleSuspended(true);
@@ -3239,8 +3266,12 @@
         }
       };
 
+      if (isInstantNativeActivate) {
+        commitWebViewport(tab, tab.url, true);
+        return;
+      }
       if (opts && opts.prechecked) {
-        commitWebViewport(tab, tab.url);
+        commitWebViewport(tab, tab.url, false);
         return;
       }
 
@@ -12076,12 +12107,19 @@
       const w = Math.max(220, Math.round(Number(width || 340)));
       const h = Math.max(120, Math.round(Number(height || 360)));
       const options = opts || {};
+      const nativeMode = hasNativeIpc();
       let ax = typeof options.anchorX === "number" ? options.anchorX : 12;
       let ay = typeof options.anchorY === "number" ? options.anchorY : 82;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const r = anchorEl.getBoundingClientRect();
-        ax = Math.round(Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w)));
-        ay = Math.round(Math.max(8, Math.min(window.innerHeight - h - 8, r.bottom + 6)));
+        ax = Math.round(Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), r.right - w)));
+        if (nativeMode) {
+          // Native WS_POPUP floating popover is a separate Win32 window clamped to the full monitor
+          // in `windows_loop.rs`: NEVER clamp against `window.innerHeight` (only 80px in bar-only)!
+          ay = Math.round(Math.max(r.bottom + 4, 80));
+        } else {
+          ay = Math.round(Math.max(8, Math.min(Math.max(8, window.innerHeight - h - 8), r.bottom + 6)));
+        }
       }
       const enrichedPayload = Object.assign({
         lang: currentLang,
@@ -12089,7 +12127,7 @@
         theme_id: activeThemeId
       }, payload || {});
 
-      if (hasNativeIpc()) {
+      if (nativeMode) {
         // NEVER calls set_overlay(true): web page stays 100% visible behind the floating popup!
         sendNativeIpc({
           cmd: "open_floating_popover",
@@ -12522,9 +12560,11 @@
       else if (kind === "extensions") {
         header.appendChild(el("div", "sg-pop-title", L("Extensions", "Extensions")));
         header.appendChild(closeBtn);
+        const seedList = Array.isArray(p.installed) ? p.installed : [];
         const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ installed: [] }));
         if (mySeq !== popoverRenderSeq) return;
-        const list = Array.isArray(resp.installed) ? resp.installed : (Array.isArray(resp.extensions) ? resp.extensions : []);
+        const fetched = Array.isArray(resp.installed) ? resp.installed : (Array.isArray(resp.extensions) ? resp.extensions : []);
+        const list = fetched.length > 0 ? fetched : seedList;
         if (!list.length) {
           body.appendChild(el("div", "sg-pop-sub", L("No extensions installed yet.", "Aucune extension installée.")));
         } else {
@@ -12540,6 +12580,10 @@
               im.src = "/api/extensions/icon?id=" + encodeURIComponent(ext.id);
               im.style.cssText = "width:18px;height:18px;border-radius:4px;object-fit:contain;flex-shrink:0;";
               ic.appendChild(im);
+            } else {
+              const ph = el("span", "", "🧩");
+              ph.style.cssText = "width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;";
+              ic.appendChild(ph);
             }
             ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
             left.appendChild(ic);
@@ -12552,9 +12596,11 @@
             pinBtn.type = "button";
             pinBtn.title = ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre");
             pinBtn.addEventListener("click", async () => {
-              await apiPost("/api/extensions/pin", { id: ext.id, pinned: !ext.pinned }).catch(() => {});
-              sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: !ext.pinned }, false);
-              renderPopoverContent(root, "extensions", p);
+              const nextPinned = !ext.pinned;
+              ext.pinned = nextPinned;
+              await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
+              sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
+              renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
             });
 
             const moreBtn = el("button", "sg-dl-act", "⋮");
@@ -12915,31 +12961,138 @@
         footer.appendChild(mCfg);
       }
 
-      // --- POPOVER 9: MAIN MENU `≡` (BRAVE / CHROME STYLE) ---
+      // --- POPOVER 9: MAIN MENU `≡` (BRAVE STYLE — FULL SECTIONS, ICONS & SUBPANELS) ---
       else if (kind === "main_menu") {
-        header.appendChild(el("div", "sg-pop-title", "Singularity"));
-        header.appendChild(closeBtn);
+        shell.classList.add("sg-brave-menu");
 
-        const addMenuRow = (label, kbd, action, actPayload, opts) => {
-          const b = el("button", "sg-pop-item" + (opts && opts.danger ? " danger" : ""));
+        const mkIcon = (paths) => {
+          const wrap = el("span", "sg-bm-ico");
+          const ns = "http://www.w3.org/2000/svg";
+          const svg = document.createElementNS(ns, "svg");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "1.8");
+          svg.setAttribute("stroke-linecap", "round");
+          svg.setAttribute("stroke-linejoin", "round");
+          paths.forEach((d) => {
+            const path = document.createElementNS(ns, "path");
+            path.setAttribute("d", d);
+            svg.appendChild(path);
+          });
+          wrap.appendChild(svg);
+          return wrap;
+        };
+
+        const ICONS = {
+          newTab: ["M12 5v14", "M5 12h14", "M4 4h16v16H4z"],
+          newWin: ["M3 5h18v14H3z", "M3 9h18", "M12 12v4", "M10 14h4"],
+          privWin: ["M3 5h18v14H3z", "M7 13a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "M13 13a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "M5 9h14"],
+          shield: ["M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"],
+          vault: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v9H5z", "M12 15v2"],
+          vpn: ["M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20", "M2 12h20", "M12 2a15 15 0 0 1 0 20", "M12 2a15 15 0 0 0 0 20"],
+          sidebar: ["M3 4h18v16H3z", "M9 4v16"],
+          key: ["M7 14a4 4 0 1 1 3.4-6.1L21 8v3h-2v2h-2v2h-3l-2.6-2.1A4 4 0 0 1 7 14z"],
+          history: ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 7v5l3 2"],
+          bookmarks: ["M6 3h12v18l-6-4-6 4V3z"],
+          downloads: ["M12 3v12", "M7 10l5 5 5-5", "M4 19h16"],
+          extensions: ["M14 4a2 2 0 1 1 4 0v2h2v5h-2a2 2 0 1 0 0 4h2v5h-5v-2a2 2 0 1 0-4 0v2H6v-5H4a2 2 0 1 1 0-4h2V6h8V4z"],
+          trash: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13"],
+          zoom: ["M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14", "M21 21l-4.35-4.35", "M11 8v6", "M8 11h6"],
+          print: ["M6 9V3h12v6", "M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2", "M6 14h12v7H6z"],
+          find: ["M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14", "M21 21l-4.35-4.35"],
+          reader: ["M4 5h6a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4V5z", "M20 5h-6a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h7V5z"],
+          tools: ["M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 1.3-3.3z"],
+          help: ["M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20", "M9.5 9a2.5 2.5 0 0 1 5 .5c0 2-2.5 2-2.5 4", "M12 17h.01"],
+          settings: ["M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8", "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2 3.46-.08-.03a1.65 1.65 0 0 0-1.82.33l-.06.06h-4l-.06-.06a1.65 1.65 0 0 0-1.82-.33l-.08.03-2-3.46.06-.06a1.65 1.65 0 0 0 .33-1.82V13l-2-1 2-1v-2a1.65 1.65 0 0 0-.33-1.82l-.06-.06 2-3.46.08.03a1.65 1.65 0 0 0 1.82-.33L10 3h4l.06.06a1.65 1.65 0 0 0 1.82.33l.08-.03 2 3.46-.06.06a1.65 1.65 0 0 0-.33 1.82V11l2 1-2 1v2z"],
+          quit: ["M18 6L6 18", "M6 6l12 12"],
+          plus: ["M12 5v14", "M5 12h14"]
+        };
+
+        const openSubPanels = [];
+        const addSep = () => body.appendChild(el("div", "sg-bm-sep"));
+
+        const addRow = (iconKey, label, kbd, action, actPayload, opts) => {
+          const b = el("button", "sg-bm-row" + (opts && opts.danger ? " danger" : ""));
           b.type = "button";
-          b.appendChild(el("span", "sg-pop-item-label", label));
-          if (kbd) b.appendChild(el("span", "sg-pop-kbd", kbd));
+          const left = el("span", "sg-bm-left");
+          if (iconKey && ICONS[iconKey]) left.appendChild(mkIcon(ICONS[iconKey]));
+          left.appendChild(el("span", "sg-bm-label", label));
+          b.appendChild(left);
+          if (kbd) b.appendChild(el("span", "sg-bm-kbd", kbd));
           b.addEventListener("click", () => sendPopoverAction(action, actPayload || {}, opts ? opts.close !== false : true));
           body.appendChild(b);
           return b;
         };
 
-        addMenuRow(L("New tab", "Nouvel onglet"), "Ctrl+T", "new_tab");
-        addMenuRow(L("New window", "Nouvelle fenêtre"), "Ctrl+N", "new_window");
-        addMenuRow(L("New Private Window", "Nouvelle fenêtre de navigation privée"), "Ctrl+Shift+N", "open_private_window");
-        body.appendChild(el("div", "sg-pop-sep"));
+        const addExpandRow = (iconKey, label, buildSub) => {
+          const b = el("button", "sg-bm-row");
+          b.type = "button";
+          const left = el("span", "sg-bm-left");
+          if (iconKey && ICONS[iconKey]) left.appendChild(mkIcon(ICONS[iconKey]));
+          left.appendChild(el("span", "sg-bm-label", label));
+          b.appendChild(left);
+          b.appendChild(el("span", "sg-bm-chev", "›"));
+          const sub = el("div", "sg-bm-subpanel");
+          let built = false;
+          b.addEventListener("click", () => {
+            const willOpen = !sub.classList.contains("open");
+            openSubPanels.forEach(([ob, os]) => {
+              if (os !== sub) {
+                os.classList.remove("open");
+                ob.classList.remove("active-sub");
+              }
+            });
+            if (willOpen && !built) {
+              built = true;
+              buildSub(sub);
+            }
+            sub.classList.toggle("open", willOpen);
+            b.classList.toggle("active-sub", willOpen);
+          });
+          openSubPanels.push([b, sub]);
+          body.appendChild(b);
+          body.appendChild(sub);
+          return b;
+        };
 
-        // Sidebar mode segmented control (On / Auto / Off)
-        const sbRow = el("div", "sg-pop-item");
-        sbRow.style.cursor = "default";
-        sbRow.appendChild(el("span", "sg-pop-item-label", L("Sidebar", "Barre latérale")));
-        const seg = el("div", "sg-pop-seg");
+        const addSubRow = (sub, label, kbd, onClick, opts) => {
+          const b = el("button", "sg-bm-row" + (opts && opts.danger ? " danger" : ""));
+          b.type = "button";
+          const left = el("span", "sg-bm-left");
+          if (opts && opts.faviconUrl) {
+            const im = el("img", "sg-bm-fav-ico");
+            im.src = opts.faviconUrl;
+            im.onerror = () => { im.style.display = "none"; };
+            left.appendChild(im);
+          } else if (opts && opts.iconKey && ICONS[opts.iconKey]) {
+            left.appendChild(mkIcon(ICONS[opts.iconKey]));
+          }
+          left.appendChild(el("span", "sg-bm-label", label));
+          b.appendChild(left);
+          if (kbd) b.appendChild(el("span", "sg-bm-kbd", kbd));
+          b.addEventListener("click", onClick);
+          sub.appendChild(b);
+        };
+
+        // Section 1 — Tabs & Windows
+        addRow("newTab", L("New tab", "Nouvel onglet"), "Ctrl+T", "new_tab");
+        addRow("newWin", L("New window", "Nouvelle fenêtre"), "Ctrl+N", "new_window");
+        addRow("privWin", L("New Private Window", "Nouvelle fenêtre de navigation privée"), L("Ctrl+Shift+N", "Ctrl+Maj+N"), "open_private_window");
+        addSep();
+
+        // Section 2 — Singularity Core Tools (mirrors Brave's top 3 tools)
+        addRow("shield", L("Singularity Shield", "Bouclier Singularity"), "", "open_adblock_popover");
+        addRow("vault", L("Vault & 2FA", "Coffre-fort & 2FA"), "", "open_settings", { section: "vault" });
+        addRow("vpn", L("Mullvad VPN", "Mullvad VPN"), "", "open_mullvad_popover");
+
+        // Section 3 — Sidebar segmented control (Brave style inline bar)
+        const sbRow = el("div", "sg-bm-row static sg-bm-sidebar-row");
+        const sbLeft = el("span", "sg-bm-left");
+        sbLeft.appendChild(mkIcon(ICONS.sidebar));
+        sbLeft.appendChild(el("span", "sg-bm-label", L("Sidebar", "Barre latérale")));
+        sbRow.appendChild(sbLeft);
+        const seg = el("div", "sg-bm-seg");
         [
           { id: "on", lbl: L("On", "Activé") },
           { id: "auto", lbl: "Auto" },
@@ -12957,82 +13110,102 @@
         sbRow.appendChild(seg);
         body.appendChild(sbRow);
 
-        addMenuRow(L("Passwords & Vault", "Mots de passe / Coffre-fort"), "", "open_settings", { section: "vault" });
+        // Section 4 — Passwords, History, Bookmarks, Downloads, Extensions, Clear data
+        addExpandRow("key", L("Passwords and autofill", "Mots de passe et saisie automatique"), (sub) => {
+          addSubRow(sub, L("Singularity Vault & Passkeys", "Coffre-fort Singularity & Passkeys"), "", () => sendPopoverAction("open_settings", { section: "vault" }, true), { iconKey: "vault" });
+          addSubRow(sub, L("Import passwords...", "Importer des mots de passe..."), "", () => sendPopoverAction("open_settings", { section: "vault" }, true), { iconKey: "downloads" });
+        });
 
-        // History expandable submenu (Open Ctrl+H, Delete 5m, Delete 15m, Recent Tabs)
-        const histBtn = el("button", "sg-pop-item");
-        histBtn.type = "button";
-        histBtn.appendChild(el("span", "sg-pop-item-label", L("History", "Historique")));
-        histBtn.appendChild(el("span", "sg-pop-kbd", "▸"));
-        const histSub = el("div", "sg-pop-submenu");
-        histBtn.addEventListener("click", () => histSub.classList.toggle("open"));
-        body.appendChild(histBtn);
+        addExpandRow("history", L("History", "Historique"), (sub) => {
+          addSubRow(sub, L("Open History", "Ouvrir l'historique"), "Ctrl+H", () => sendPopoverAction("open_history_page", {}, true), { iconKey: "history" });
+          addSubRow(sub, L("Delete last 5 minutes", "Supprimer les 5 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 5 }, true), { iconKey: "trash", danger: true });
+          addSubRow(sub, L("Delete last 15 minutes", "Supprimer les 15 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 15 }, true), { iconKey: "trash", danger: true });
+          const closedList = Array.isArray(p.recent_closed) ? p.recent_closed : [];
+          if (closedList.length > 0) {
+            sub.appendChild(el("div", "sg-bm-subhdr", L("Recently closed", "Onglets récents")));
+            closedList.slice(0, 8).forEach((ct, idx) => {
+              const fav = ct.faviconUrl || (ct.url ? "/api/favicon?url=" + encodeURIComponent(ct.url) : "");
+              addSubRow(sub, ct.title || ct.url, idx === 0 ? L("Ctrl+Shift+T", "Ctrl+Maj+T") : "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true), { faviconUrl: fav });
+            });
+          }
+        });
 
-        const mkSub = (label, kbd, fn, danger) => {
-          const b = el("button", "sg-pop-item" + (danger ? " danger" : ""));
-          b.type = "button";
-          b.appendChild(el("span", "sg-pop-item-label", label));
-          if (kbd) b.appendChild(el("span", "sg-pop-kbd", kbd));
-          b.addEventListener("click", fn);
-          histSub.appendChild(b);
-        };
-        mkSub(L("Open History", "Ouvrir l'historique"), "Ctrl+H", () => sendPopoverAction("open_history_page", {}, true));
-        mkSub(L("Delete last 5 minutes", "Supprimer les 5 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 5 }, true), true);
-        mkSub(L("Delete last 15 minutes", "Supprimer les 15 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 15 }, true), true);
-        const closedList = Array.isArray(p.recent_closed) ? p.recent_closed : [];
-        if (closedList.length > 0) {
-          histSub.appendChild(el("div", "sg-pop-sub", L("Recently closed tabs:", "Onglets récents :")));
-          closedList.slice(0, 5).forEach((ct, idx) => {
-            mkSub(ct.title || ct.url, "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true));
-          });
-        }
-        body.appendChild(histSub);
+        addExpandRow("bookmarks", L("Bookmarks and lists", "Favoris et listes"), (sub) => {
+          addSubRow(sub, L("Bookmark this tab...", "Ajouter cet onglet aux favoris..."), "Ctrl+D", () => sendPopoverAction("add_current_bookmark", {}, true), { iconKey: "bookmarks" });
+          addSubRow(sub, p.bookmarks_bar_visible === false ? L("Show bookmarks bar", "Afficher la barre de favoris") : L("Hide bookmarks bar", "Masquer la barre de favoris"), "", () => sendPopoverAction("toggle_bookmarks_bar", {}, true), { iconKey: "sidebar" });
+          addSubRow(sub, L("Bookmark Manager", "Ouvrir le gestionnaire de favoris"), L("Ctrl+Shift+O", "Ctrl+Maj+O"), () => sendPopoverAction("open_settings", { section: "bookmarks" }, true), { iconKey: "bookmarks" });
+          addSubRow(sub, L("Import bookmarks and settings...", "Importer les favoris et les paramètres..."), "", () => sendPopoverAction("open_settings", { section: "general" }, true), { iconKey: "downloads" });
+          const bmList = Array.isArray(p.bookmarks) ? p.bookmarks : [];
+          if (bmList.length > 0) {
+            sub.appendChild(el("div", "sg-bm-subhdr", L("Bookmarks", "Favoris")));
+            bmList.slice(0, 18).forEach((bm) => {
+              if (!bm || !bm.url) return;
+              const fav = "/api/favicon?url=" + encodeURIComponent(bm.url);
+              addSubRow(sub, bm.title || bm.url, "", () => sendPopoverAction("navigate", { url: bm.url, title: bm.title || "" }, true), { faviconUrl: fav });
+            });
+          }
+        });
 
-        addMenuRow(L("Bookmarks", "Favoris"), "", "open_settings", { section: "bookmarks" });
-        addMenuRow(L("Downloads", "Téléchargements"), "Ctrl+J", "open_downloads_page");
-        addMenuRow(L("Extensions", "Extensions"), "", "open_settings", { section: "extensions" });
-        addMenuRow(L("Delete browsing data...", "Supprimer les données de navigation"), "", "clear_browsing_data", { clear_tokens: false });
-        body.appendChild(el("div", "sg-pop-sep"));
+        addRow("downloads", L("Downloads", "Téléchargements"), "Ctrl+J", "open_downloads_page");
+        addRow("extensions", L("Extensions", "Extensions"), "", "open_settings", { section: "extensions" });
+        addRow("trash", L("Delete browsing data...", "Supprimer les données de navigation..."), L("Ctrl+Shift+Del", "Ctrl+Maj+Suppr"), "clear_browsing_data", { clear_tokens: false });
+        addSep();
 
-        // Zoom row (- 100% + and Fullscreen)
-        const zRow = el("div", "sg-pop-item");
-        zRow.style.cursor = "default";
-        zRow.appendChild(el("span", "sg-pop-item-label", L("Zoom", "Zoom")));
-        const zCtrls = el("div", "sg-dl-actions");
-        const zVal = el("span", "sg-dl-meta", (p.zoom_pct || currentZoomPct) + "%");
-        const zOut = el("button", "sg-dl-act", "−");
+        // Section 5 — Zoom (- 100 % + | ⛶)
+        const zRow = el("div", "sg-bm-row static");
+        const zLeft = el("span", "sg-bm-left");
+        zLeft.appendChild(mkIcon(ICONS.zoom));
+        zLeft.appendChild(el("span", "sg-bm-label", L("Zoom", "Zoom")));
+        zRow.appendChild(zLeft);
+        const zCtrls = el("div", "sg-bm-zoom-ctrls");
+        const zVal = el("span", "sg-bm-zoom-val", (p.zoom_pct || currentZoomPct) + " %");
+        const zOut = el("button", "sg-bm-zoom-btn", "−");
         zOut.type = "button";
+        zOut.title = L("Zoom out", "Zoom arrière");
         zOut.addEventListener("click", () => {
           currentZoomPct = Math.max(25, (p.zoom_pct || currentZoomPct) - 10);
           p.zoom_pct = currentZoomPct;
-          zVal.textContent = currentZoomPct + "%";
+          zVal.textContent = currentZoomPct + " %";
           sendPopoverAction("zoom_out", {}, false);
         });
-        const zIn = el("button", "sg-dl-act", "+");
+        const zIn = el("button", "sg-bm-zoom-btn", "+");
         zIn.type = "button";
+        zIn.title = L("Zoom in", "Zoom avant");
         zIn.addEventListener("click", () => {
           currentZoomPct = Math.min(300, (p.zoom_pct || currentZoomPct) + 10);
           p.zoom_pct = currentZoomPct;
-          zVal.textContent = currentZoomPct + "%";
+          zVal.textContent = currentZoomPct + " %";
           sendPopoverAction("zoom_in", {}, false);
         });
-        const zFs = el("button", "sg-dl-act", "⛶");
+        const zFs = el("button", "sg-bm-zoom-btn", "⛶");
         zFs.type = "button";
         zFs.title = L("Fullscreen (F11)", "Plein écran (F11)");
         zFs.addEventListener("click", () => sendPopoverAction("toggle_fullscreen", {}, true));
         zCtrls.appendChild(zOut);
         zCtrls.appendChild(zVal);
         zCtrls.appendChild(zIn);
+        zCtrls.appendChild(el("span", "sg-bm-zoom-div"));
         zCtrls.appendChild(zFs);
         zRow.appendChild(zCtrls);
         body.appendChild(zRow);
+        addSep();
 
-        addMenuRow(L("Print...", "Imprimer"), "Ctrl+P", "print_page");
-        addMenuRow(L("Find in page...", "Rechercher"), "Ctrl+F", "find_in_page");
-        addMenuRow(L("Developer Tools", "DevTools"), "F12", "devtools_toggle");
-        body.appendChild(el("div", "sg-pop-sep"));
-        addMenuRow(L("Settings", "Paramètres"), "Ctrl+,", "open_settings", { section: "general" });
-        addMenuRow(L("Quit Singularity", "Quitter"), "", "quit_app", {}, { danger: true });
+        // Section 6 — Print, Find, Reader, More tools
+        addRow("print", L("Print...", "Imprimer..."), "Ctrl+P", "print_page");
+        addRow("find", L("Find in page...", "Rechercher dans la page"), "Ctrl+F", "find_in_page");
+        addRow("reader", L("Reader Mode", "Mode Lecture"), "", "open_reader_mode");
+        addExpandRow("tools", L("More tools", "Plus d'outils"), (sub) => {
+          addSubRow(sub, L("Developer Tools", "Outils de développement"), "F12", () => sendPopoverAction("devtools_toggle", {}, true), { iconKey: "tools" });
+          addSubRow(sub, L("Command Palette", "Palette de commandes"), "Ctrl+K", () => sendPopoverAction("open_command_palette", {}, true), { iconKey: "find" });
+          addSubRow(sub, L("Sync & Devices", "Synchronisation"), "", () => sendPopoverAction("open_settings", { section: "sync" }, true), { iconKey: "vpn" });
+          addSubRow(sub, L("Performance & RAM", "Performances & RAM"), "", () => sendPopoverAction("open_settings", { section: "performance" }, true), { iconKey: "shield" });
+        });
+        addSep();
+
+        // Section 7 — Help, Settings, Quit
+        addRow("help", L("About Singularity", "À propos / Aide"), "", "open_about_modal");
+        addRow("settings", L("Settings", "Paramètres"), "Ctrl+,", "open_settings", { section: "general" });
+        addRow("quit", L("Exit", "Quitter"), "", "quit_app", {}, { danger: true });
       }
 
       // --- POPOVER 10: QR SHARE ---
@@ -13052,7 +13225,7 @@
       }
 
       if (mySeq !== popoverRenderSeq) return;
-      shell.appendChild(header);
+      if (header.childNodes.length > 0) shell.appendChild(header);
       shell.appendChild(body);
       if (hasFooter) shell.appendChild(footer);
       closeAllCustomSelectMenus();
@@ -13152,6 +13325,40 @@
           break;
         case "devtools_toggle":
           sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
+          break;
+        case "open_adblock_popover": {
+          const btn = byId("btn-addr-adblock") || byId("btn-main-menu");
+          if (btn) btn.click();
+          break;
+        }
+        case "open_mullvad_popover": {
+          const btn = byId("btn-v3-vpn-shield") || byId("btn-main-menu");
+          if (btn) btn.click();
+          break;
+        }
+        case "add_current_bookmark": {
+          const star = byId("btn-bookmark-star");
+          if (star) star.click();
+          break;
+        }
+        case "toggle_bookmarks_bar": {
+          const bar = byId("bookmarks-bar-strip");
+          if (bar) {
+            const nextHidden = !bar.classList.contains("hidden");
+            bar.classList.toggle("hidden", nextHidden);
+            if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+          }
+          break;
+        }
+        case "open_reader_mode":
+          if (window.__v3 && window.__v3.openReaderPreview) window.__v3.openReaderPreview();
+          else openSheet("ecosystem");
+          break;
+        case "open_command_palette":
+          if (window.__v3 && window.__v3.openCommandPalette) window.__v3.openCommandPalette();
+          break;
+        case "open_about_modal":
+          byId("sg-sidebar-about-btn")?.click();
           break;
         case "quit_app":
           winAction("close");
@@ -13689,7 +13896,9 @@
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {
-        openFloatingPopover(e.currentTarget, "extensions", 330, 390, {});
+        openFloatingPopover(e.currentTarget, "extensions", 350, 440, {
+          installed: Array.isArray(installedExtensions) ? installedExtensions.slice() : []
+        });
       });
 
       byId("btn-v3-power-saver")?.addEventListener("click", togglePowerSaverMode);
@@ -13700,10 +13909,28 @@
       });
 
       byId("btn-main-menu")?.addEventListener("click", (e) => {
-        openFloatingPopover(e.currentTarget, "main_menu", 308, 520, {
+        const flatBms = [];
+        const walkBm = (nodes) => {
+          if (!Array.isArray(nodes) || flatBms.length >= 24) return;
+          for (const n of nodes) {
+            if (!n || flatBms.length >= 24) break;
+            if (n.kind === "folder" && Array.isArray(n.children)) walkBm(n.children);
+            else if (n.url) flatBms.push({ title: n.title || n.url, url: n.url });
+          }
+        };
+        walkBm(bookmarksBarTree);
+        if (!flatBms.length && Array.isArray(bookmarks)) {
+          bookmarks.slice(0, 24).forEach((b) => {
+            if (b && b.url) flatBms.push({ title: b.title || b.url, url: b.url });
+          });
+        }
+        const bmBarEl = byId("bookmarks-bar-strip");
+        openFloatingPopover(e.currentTarget, "main_menu", 368, 744, {
           zoom_pct: currentZoomPct,
           sidebar_mode: sidebarMode,
-          recent_closed: closedTabsStack.slice(-6).reverse()
+          recent_closed: closedTabsStack.slice(-8).reverse(),
+          bookmarks: flatBms,
+          bookmarks_bar_visible: bmBarEl ? !bmBarEl.classList.contains("hidden") : true
         });
       });
 

@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use zeroize::Zeroizing;
 
 const WINDOWS_TO_UNIX_EPOCH_US: i64 = 11_644_473_600_000_000;
@@ -66,7 +66,6 @@ extern "system" {
         lp_rect: *const core::ffi::c_void,
         b_erase: i32,
     ) -> i32;
-    fn UpdateWindow(hwnd: *mut core::ffi::c_void) -> i32;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetAsyncKeyState(vkey: i32) -> i16;
 }
@@ -1691,6 +1690,10 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         r#"(function(){{
   'use strict';
   if (globalThis.__sgExtPopupShimInstalled) return;
+  try {{
+    const href = String((globalThis.location && globalThis.location.href) || '');
+    if (href && href !== 'about:blank' && !href.toLowerCase().startsWith('chrome-extension://')) return;
+  }} catch (_) {{}}
   try {{ Object.defineProperty(globalThis, '__sgExtPopupShimInstalled', {{ value: true, configurable: false }}); }} catch (_) {{}}
   const postBridge = globalThis.__sg_ext_bridge_post;
   try {{ delete globalThis.__sg_ext_bridge_post; }} catch (_) {{}}
@@ -1738,16 +1741,70 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     return Promise.resolve(value);
   }};
 
+  const patchObject = (parent, propName, overrides) => {{
+    let target = null;
+    try {{ target = parent[propName]; }} catch (_) {{ target = null; }}
+    if (!target || typeof target !== 'object') {{
+      target = {{}};
+      try {{
+        Object.defineProperty(parent, propName, {{ value: target, writable: true, configurable: true, enumerable: true }});
+      }} catch (_) {{
+        try {{ parent[propName] = target; }} catch (_) {{ return; }}
+      }}
+    }}
+    let allPatched = true;
+    for (const key of Object.keys(overrides)) {{
+      const fn = overrides[key];
+      let ok = false;
+      try {{
+        Object.defineProperty(target, key, {{ value: fn, writable: true, configurable: true, enumerable: true }});
+        ok = target[key] === fn;
+      }} catch (_) {{}}
+      if (!ok) {{
+        try {{ target[key] = fn; ok = target[key] === fn; }} catch (_) {{}}
+      }}
+      if (!ok) allPatched = false;
+    }}
+    if (!allPatched && typeof Proxy === 'function') {{
+      try {{
+        const proxied = new Proxy(Object.create(null), {{
+          get(_t, prop) {{
+            if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) {{
+              return overrides[prop];
+            }}
+            const val = target[prop];
+            return typeof val === 'function' ? val.bind(target) : val;
+          }},
+          has(_t, prop) {{
+            return (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) || (prop in target);
+          }},
+          ownKeys() {{
+            return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(overrides)]));
+          }},
+          getOwnPropertyDescriptor(_t, prop) {{
+            if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) {{
+              return {{ value: overrides[prop], writable: true, enumerable: true, configurable: true }};
+            }}
+            const d = Reflect.getOwnPropertyDescriptor(target, prop);
+            if (!d) return undefined;
+            const val = target[prop];
+            return {{ value: typeof val === 'function' ? val.bind(target) : val, writable: true, enumerable: !!d.enumerable, configurable: true }};
+          }}
+        }});
+        Object.defineProperty(parent, propName, {{ value: proxied, writable: true, configurable: true, enumerable: true }});
+      }} catch (_) {{}}
+    }}
+  }};
+
   const installOn = (ns) => {{
     if (!ns || typeof ns !== 'object') return;
-    if (!ns.tabs || typeof ns.tabs !== 'object') {{
-      try {{ ns.tabs = {{}}; }} catch (_) {{}}
-    }}
-    if (ns.tabs) {{
-      const origQuery = typeof ns.tabs.query === 'function' ? ns.tabs.query.bind(ns.tabs) : null;
-      const origGet = typeof ns.tabs.get === 'function' ? ns.tabs.get.bind(ns.tabs) : null;
+    let rawTabs = null;
+    try {{ rawTabs = ns.tabs; }} catch (_) {{}}
+    const origQuery = (rawTabs && typeof rawTabs.query === 'function') ? rawTabs.query.bind(rawTabs) : null;
+    const origGet = (rawTabs && typeof rawTabs.get === 'function') ? rawTabs.get.bind(rawTabs) : null;
 
-      ns.tabs.query = function(queryInfo, cb) {{
+    patchObject(ns, 'tabs', {{
+      query: function(queryInfo, cb) {{
         const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
         const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
         const wantsActive = q.active === true || q.currentWindow === true || q.lastFocusedWindow === true || Object.keys(q).length === 0;
@@ -1772,9 +1829,9 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           }} catch (_) {{}}
         }}
         return settle(hasRealTab ? [makeActiveTab()] : [], cb);
-      }};
+      }},
 
-      ns.tabs.get = function(tabId, cb) {{
+      get: function(tabId, cb) {{
         const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
         if (hasRealTab && (!origGet || tabId === ACTIVE_TAB.id || tabId === 1)) {{
           return settle(makeActiveTab(), cb);
@@ -1792,9 +1849,9 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           }} catch (_) {{}}
         }}
         return settle(hasRealTab ? makeActiveTab() : undefined, cb);
-      }};
+      }},
 
-      ns.tabs.create = function(createProps, cb) {{
+      create: function(createProps, cb) {{
         const props = (createProps && typeof createProps === 'object') ? createProps : {{}};
         const url = resolveUrl(props.url || '');
         const active = props.active !== false;
@@ -1815,9 +1872,9 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           title: '',
         }};
         return settle(stub, cb);
-      }};
+      }},
 
-      ns.tabs.update = function(tabIdOrProps, maybeProps, maybeCb) {{
+      update: function(tabIdOrProps, maybeProps, maybeCb) {{
         let props = null;
         let cb = null;
         if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
@@ -1834,9 +1891,13 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         const tab = makeActiveTab();
         if (url) tab.url = url;
         return settle(tab, cb);
-      }};
+      }},
 
-      ns.tabs.reload = function(tabIdOrProps, maybeProps, maybeCb) {{
+      remove: function(_tabIds, cb) {{
+        return settle(undefined, cb);
+      }},
+
+      reload: function(tabIdOrProps, maybeProps, maybeCb) {{
         let props = null;
         let cb = null;
         if (typeof tabIdOrProps === 'function') {{
@@ -1852,14 +1913,21 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         }}
         sendOp({{ op: 'tabs_reload', bypassCache: Boolean(props && props.bypassCache) }});
         return settle(undefined, cb);
-      }};
-    }}
+      }},
+    }});
 
-    if (!ns.windows || typeof ns.windows !== 'object') {{
-      try {{ ns.windows = {{}}; }} catch (_) {{}}
-    }}
-    if (ns.windows) {{
-      ns.windows.create = function(createData, cb) {{
+    const makeWinObj = (id, state) => ({{
+      id: typeof id === 'number' ? id : 1,
+      focused: true,
+      incognito: false,
+      alwaysOnTop: false,
+      type: 'normal',
+      state: state || 'normal',
+      tabs: (typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0) ? [makeActiveTab()] : [],
+    }});
+
+    patchObject(ns, 'windows', {{
+      create: function(createData, cb) {{
         const data = (createData && typeof createData === 'object') ? createData : {{}};
         let rawUrl = '';
         if (typeof data.url === 'string') rawUrl = data.url;
@@ -1878,55 +1946,47 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           tabs: url ? [{{ id: (ACTIVE_TAB.id || 1) + 1, windowId: 1, active: true, url }}] : [],
         }};
         return settle(win, cb);
-      }};
+      }},
 
-      ns.windows.update = function(windowId, updateInfo, cb) {{
-        const win = {{
-          id: typeof windowId === 'number' ? windowId : 1,
-          focused: true,
-          incognito: false,
-          type: 'normal',
-          state: (updateInfo && updateInfo.state) || 'normal',
-        }};
-        return settle(win, cb);
-      }};
+      update: function(windowId, updateInfo, cb) {{
+        return settle(makeWinObj(windowId, updateInfo && updateInfo.state), cb);
+      }},
 
-      ns.windows.getCurrent = function(getInfoOrCb, maybeCb) {{
+      getCurrent: function(getInfoOrCb, maybeCb) {{
         const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
-        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
-        const win = {{
-          id: 1,
-          focused: true,
-          incognito: false,
-          alwaysOnTop: false,
-          type: 'normal',
-          state: 'normal',
-          tabs: hasRealTab ? [makeActiveTab()] : [],
-        }};
-        return settle(win, cb);
-      }};
-    }}
+        return settle(makeWinObj(1, 'normal'), cb);
+      }},
 
-    if (ns.runtime && typeof ns.runtime === 'object') {{
-      const origOpenOptions = typeof ns.runtime.openOptionsPage === 'function' ? ns.runtime.openOptionsPage.bind(ns.runtime) : null;
-      ns.runtime.openOptionsPage = function(cb) {{
-        let optUrl = '';
-        try {{
-          const m = typeof ns.runtime.getManifest === 'function' ? ns.runtime.getManifest() : null;
-          const page = (m && m.options_ui && m.options_ui.page) || (m && m.options_page) || '';
-          if (page) {{
-            optUrl = typeof ns.runtime.getURL === 'function' ? ns.runtime.getURL(page) : resolveUrl(page);
+      getLastFocused: function(getInfoOrCb, maybeCb) {{
+        const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+        return settle(makeWinObj(1, 'normal'), cb);
+      }},
+    }});
+
+    let rawRuntime = null;
+    try {{ rawRuntime = ns.runtime; }} catch (_) {{}}
+    if (rawRuntime && typeof rawRuntime === 'object') {{
+      const origOpenOptions = typeof rawRuntime.openOptionsPage === 'function' ? rawRuntime.openOptionsPage.bind(rawRuntime) : null;
+      patchObject(ns, 'runtime', {{
+        openOptionsPage: function(cb) {{
+          let optUrl = '';
+          try {{
+            const m = typeof rawRuntime.getManifest === 'function' ? rawRuntime.getManifest() : null;
+            const page = (m && m.options_ui && m.options_ui.page) || (m && m.options_page) || '';
+            if (page) {{
+              optUrl = typeof rawRuntime.getURL === 'function' ? rawRuntime.getURL(page) : resolveUrl(page);
+            }}
+          }} catch (_) {{}}
+          if (optUrl) {{
+            sendOp({{ op: 'open_options', url: optUrl }});
+            return settle(undefined, cb);
           }}
-        }} catch (_) {{}}
-        if (optUrl) {{
-          sendOp({{ op: 'open_options', url: optUrl }});
+          if (origOpenOptions) {{
+            try {{ return origOpenOptions(cb); }} catch (_) {{}}
+          }}
           return settle(undefined, cb);
-        }}
-        if (origOpenOptions) {{
-          try {{ return origOpenOptions(cb); }} catch (_) {{}}
-        }}
-        return settle(undefined, cb);
-      }};
+        }},
+      }});
     }}
   }};
 
@@ -2217,9 +2277,15 @@ wrap_render_process_handler! {
 
             // Extension popup bridge (`sg_ext_bridge`): STRICTLY for `is_ext_popup && !is_ui && is_main`
             // on `chrome-extension://` documents. ZERO `window.ipc` exposure!
+            // Note: CEF may fire `on_context_created` before `frame.url()` commits (empty/`about:blank`);
+            // both the injected JS guard (`location.href`) and `SingularityExtBridgeV8Handler` still
+            // strictly enforce `chrome-extension://`.
             if cfg.is_ext_popup && !cfg.is_ui && is_main {
                 let frame_url = cef_str_userfree(frame.url());
-                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://")
+                    || frame_url.is_empty()
+                    || frame_url.eq_ignore_ascii_case("about:blank")
+                {
                     if let Some(global) = context.global() {
                         let mut handler = SingularityExtBridgeV8Handler::new();
                         let fn_name = CefString::from("__sg_ext_bridge_post");
@@ -3218,7 +3284,9 @@ pub(crate) fn is_legitimate_oauth_popup_url(url: &str) -> bool {
         | "login.microsoftonline.com"
         | "login.live.com"
         | "appleid.apple.com"
-        | "idmsa.apple.com" => true,
+        | "idmsa.apple.com"
+        | "account.proton.me"
+        | "pass.proton.me" => true,
         "github.com" => path_lower == "/login/oauth" || path_lower.starts_with("/login/oauth/"),
         "discord.com" => path_lower == "/oauth2" || path_lower.starts_with("/oauth2/"),
         _ => false,
@@ -3981,6 +4049,14 @@ fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
         ],
         &["x.com", "twitter.com", "twimg.com", "t.co"],
         &["discord.com", "discordapp.com", "discordapp.net", "discord.gg"],
+        &[
+            "proton.me",
+            "protonmail.com",
+            "protonmail.ch",
+            "proton.ch",
+            "protonvpn.com",
+            "protonstatus.com",
+        ],
     ];
     ECOSYSTEMS
         .iter()
@@ -5510,8 +5586,9 @@ impl CefBrowserHandle {
         unsafe {
             let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             if visible {
+                // Non-blocking invalidate only — avoid synchronous GDI `UpdateWindow` stall
+                // on the UI thread while Chromium's GPU Viz compositor presents the frame.
                 let _ = InvalidateRect(hwnd, core::ptr::null(), 0);
-                let _ = UpdateWindow(hwnd);
             }
         }
         true
@@ -5776,6 +5853,9 @@ fn spawn_cef_child_browser_inner(
         ..Default::default()
     }
     .set_as_child(parent_handle, &rect);
+    // Always clip sibling child HWNDs so hot MRU web tabs stacked behind the active tab
+    // never bleed through or overdraw each other during instant Z-order tab switches.
+    window_info.style |= 0x0400_0000u32; // WS_CLIPSIBLINGS
     if !is_ui && !is_ext_popup {
         // Start hidden so layout cache reveals it smoothly once bounds match (zero flicker!)
         window_info.style &= !0x1000_0000u32; // Clear WS_VISIBLE
@@ -7351,6 +7431,102 @@ impl Drop for OwnedHandle {
     }
 }
 
+struct ExtWorkerSinkConfig {
+    bind_port: u16,
+    sink: CefEventSink,
+    kill_switch: Arc<AtomicSocketKillSwitch>,
+}
+
+static EXT_WORKER_SINK: OnceLock<Mutex<Option<ExtWorkerSinkConfig>>> = OnceLock::new();
+static EXT_WORKER_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn ext_worker_sessions_set() -> &'static Mutex<HashSet<String>> {
+    EXT_WORKER_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Registers the active browser window sink used by the Chromium CDP extension
+/// Service Worker / Background Page bridge (`__sgSwBridge`).
+pub fn register_ext_worker_sink_cef(
+    bind_port: u16,
+    sink: CefEventSink,
+    kill_switch: Arc<AtomicSocketKillSwitch>,
+) {
+    let lock = EXT_WORKER_SINK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(ExtWorkerSinkConfig {
+            bind_port,
+            sink,
+            kill_switch,
+        });
+    }
+}
+
+fn handle_ext_worker_binding_payload(raw_payload: &str) {
+    if raw_payload.is_empty() || raw_payload.len() > 65_536 {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_payload) else {
+        return;
+    };
+    let (bind_port, sink, kill_switch) = {
+        let Some(lock) = EXT_WORKER_SINK.get() else {
+            return;
+        };
+        let Ok(guard) = lock.lock() else {
+            return;
+        };
+        let Some(ref cfg) = *guard else {
+            return;
+        };
+        (cfg.bind_port, Arc::clone(&cfg.sink), Arc::clone(&cfg.kill_switch))
+    };
+
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    match op {
+        "tabs_create" | "tabs_update" | "windows_create" | "open_options" => {
+            let raw_url = val
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_url.is_empty()
+                || raw_url.len() > 4096
+                || raw_url.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return;
+            }
+            if starts_with_ignore_ascii_case(raw_url, "chrome-extension://") {
+                if !is_blocked_local_ipc_url(raw_url, bind_port) {
+                    (sink)(CefCallbackEvent::OpenExtensionUrl {
+                        url: raw_url.to_string(),
+                    });
+                }
+            } else if parse_http_host_port(raw_url).is_some()
+                && !is_blocked_local_ipc_url(raw_url, bind_port)
+                && !is_url_blocked_by_kill_switch(false, raw_url, &kill_switch)
+            {
+                let active = val
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                (sink)(CefCallbackEvent::OpenNewTab {
+                    url: raw_url.to_string(),
+                    background: !active,
+                    from_ui: false,
+                });
+            }
+        }
+        "tabs_reload" => {
+            let bypass_cache = val
+                .get("bypassCache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
+        }
+        _ => {}
+    }
+}
+
 fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
     if body.is_empty() {
         return;
@@ -7373,6 +7549,24 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
             if let Ok(mut map) = pending.lock() {
                 if let Some(tx) = map.remove(&id) {
                     let _ = tx.send(reply);
+                }
+            }
+            return;
+        }
+        if val.get("method").and_then(|v| v.as_str()) == Some("Runtime.bindingCalled") {
+            let sid = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let is_known_ext_session = !sid.is_empty()
+                && ext_worker_sessions_set()
+                    .lock()
+                    .map(|s| s.contains(sid))
+                    .unwrap_or(false);
+            if is_known_ext_session {
+                if let Some(params) = val.get("params") {
+                    if params.get("name").and_then(|v| v.as_str()) == Some("__sgSwBridge") {
+                        if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
+                            handle_ext_worker_binding_payload(payload);
+                        }
+                    }
                 }
             }
         }
@@ -7588,6 +7782,16 @@ fn cdp_call(
     timeout: std::time::Duration,
     pump_ui: bool,
 ) -> Result<serde_json::Value, String> {
+    cdp_call_session(None, method, params, timeout, pump_ui)
+}
+
+fn cdp_call_session(
+    session_id: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+    timeout: std::time::Duration,
+    pump_ui: bool,
+) -> Result<serde_json::Value, String> {
     let bridge = CDP_PIPE_BRIDGE
         .get()
         .and_then(|opt| opt.as_ref())
@@ -7606,11 +7810,20 @@ fn cdp_call(
         map.insert(id, tx);
     }
 
-    let payload = serde_json::json!({
-        "id": id,
-        "method": method,
-        "params": params,
-    });
+    let payload = if let Some(sid) = session_id {
+        serde_json::json!({
+            "id": id,
+            "sessionId": sid,
+            "method": method,
+            "params": params,
+        })
+    } else {
+        serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+    };
     let mut bytes = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(e) => {
@@ -7819,7 +8032,570 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
 
     invalidate_extension_host_domains_cache();
     DYNAMIC_EXTENSIONS_ACTIVE.store(true, Ordering::Release);
+    nudge_ext_worker_sync_cef();
     true
+}
+
+#[derive(Clone)]
+struct ExtWorkerActiveTabState {
+    tab_id: u64,
+    url: String,
+    title: String,
+    seq: u64,
+}
+
+struct ExtWorkerSyncShared {
+    state: Mutex<ExtWorkerActiveTabState>,
+    cvar: Condvar,
+}
+
+static EXT_WORKER_SYNC: OnceLock<Arc<ExtWorkerSyncShared>> = OnceLock::new();
+
+fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String {
+    let tid = if tab_id == 0 { 1 } else { tab_id.min(i32::MAX as u64) };
+    let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+    let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+  'use strict';
+  try {{
+    const activeUrl = {url_json};
+    const activeTitle = {title_json};
+    const activeTabId = {tid};
+    globalThis.__sgActiveTab = activeUrl ? {{
+      id: activeTabId,
+      windowId: 1,
+      index: 0,
+      active: true,
+      highlighted: true,
+      selected: true,
+      incognito: false,
+      status: 'complete',
+      url: activeUrl,
+      pendingUrl: '',
+      title: activeTitle || activeUrl,
+      audible: false,
+      pinned: false,
+      discarded: false,
+      width: 1280,
+      height: 800
+    }} : null;
+
+    if (globalThis.__sgSwShimInstalled) return;
+    globalThis.__sgSwShimInstalled = true;
+
+    const sendSwBridge = (payload) => {{
+      try {{
+        if (typeof globalThis.__sgSwBridge === 'function') {{
+          globalThis.__sgSwBridge(JSON.stringify(payload));
+        }}
+      }} catch (_) {{}}
+    }};
+
+    const resolveExtUrl = (u) => {{
+      if (!u || typeof u !== 'string') return '';
+      const t = u.trim();
+      if (!t) return '';
+      if (/^(https?|chrome-extension):\/\//i.test(t)) return t;
+      try {{ return new URL(t, self.location && self.location.href ? self.location.href : 'chrome-extension://invalid/').href; }} catch (_) {{ return t; }}
+    }};
+
+    const cloneActiveTab = () => globalThis.__sgActiveTab ? Object.assign({{}}, globalThis.__sgActiveTab) : null;
+
+    const matchesUrlPattern = (url, pattern) => {{
+      if (!url || !pattern) return true;
+      if (pattern === '<all_urls>' || pattern === '*://*/*' || pattern === 'http://*/*' || pattern === 'https://*/*') {{
+        return /^https?:\/\//i.test(url);
+      }}
+      if (Array.isArray(pattern)) return pattern.some((p) => matchesUrlPattern(url, p));
+      if (typeof pattern !== 'string') return true;
+      try {{
+        const escaped = pattern.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+        return new RegExp('^' + escaped + '$', 'i').test(url);
+      }} catch (_) {{
+        return true;
+      }}
+    }};
+
+    const finishApi = (cb, value) => {{
+      if (typeof cb === 'function') {{
+        try {{ cb(value); }} catch (_) {{}}
+        return undefined;
+      }}
+      return Promise.resolve(value);
+    }};
+
+    const patchObject = (ns, propName, patch) => {{
+      const orig = ns && ns[propName];
+      if (!orig) return;
+      let allWritten = true;
+      for (const [k, v] of Object.entries(patch)) {{
+        let written = false;
+        try {{
+          Object.defineProperty(orig, k, {{ value: v, writable: true, configurable: true, enumerable: true }});
+          written = true;
+        }} catch (_) {{}}
+        if (!written) {{
+          try {{ orig[k] = v; written = (orig[k] === v); }} catch (_) {{}}
+        }}
+        if (!written) allWritten = false;
+      }}
+      if (!allWritten && typeof Proxy === 'function') {{
+        try {{
+          const proxy = new Proxy(Object.create(null), {{
+            get(_t, prop) {{
+              if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) return patch[prop];
+              const val = orig[prop];
+              return typeof val === 'function' ? val.bind(orig) : val;
+            }},
+            has(_t, prop) {{
+              return (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) || (prop in orig);
+            }},
+            ownKeys() {{
+              return Array.from(new Set([...Reflect.ownKeys(orig), ...Object.keys(patch)]));
+            }},
+            getOwnPropertyDescriptor(_t, prop) {{
+              if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) {{
+                return {{ value: patch[prop], writable: true, enumerable: true, configurable: true }};
+              }}
+              const d = Reflect.getOwnPropertyDescriptor(orig, prop);
+              if (!d) return undefined;
+              const val = orig[prop];
+              return {{ value: typeof val === 'function' ? val.bind(orig) : val, writable: true, enumerable: !!d.enumerable, configurable: true }};
+            }}
+          }});
+          Object.defineProperty(ns, propName, {{ value: proxy, writable: true, configurable: true, enumerable: true }});
+        }} catch (_) {{}}
+      }}
+    }};
+
+    const wrapEventSenderTab = (evObj) => {{
+      if (!evObj || typeof evObj.addListener !== 'function') return;
+      const origAdd = evObj.addListener.bind(evObj);
+      const origRem = typeof evObj.removeListener === 'function' ? evObj.removeListener.bind(evObj) : null;
+      const origHas = typeof evObj.hasListener === 'function' ? evObj.hasListener.bind(evObj) : null;
+      const map = new WeakMap();
+      const patch = {{
+        addListener(fn) {{
+          if (typeof fn !== 'function') return origAdd(fn);
+          let wrapped = map.get(fn);
+          if (!wrapped) {{
+            wrapped = function(message, sender, sendResponse) {{
+              let effSender = sender;
+              try {{
+                if (sender && typeof sender === 'object' && (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0)) {{
+                  const baseTab = cloneActiveTab() || {{
+                    id: 1,
+                    windowId: 1,
+                    index: 0,
+                    active: true,
+                    highlighted: true,
+                    incognito: false,
+                    status: 'complete',
+                    url: '',
+                    title: ''
+                  }};
+                  if (typeof sender.url === 'string' && sender.url) {{
+                    baseTab.url = sender.url;
+                  }}
+                  effSender = Object.assign({{}}, sender, {{ tab: baseTab }});
+                }}
+              }} catch (_) {{}}
+              return fn.call(this, message, effSender, sendResponse);
+            }};
+            map.set(fn, wrapped);
+          }}
+          return origAdd(wrapped);
+        }}
+      }};
+      if (origRem) {{
+        patch.removeListener = function(fn) {{
+          const wrapped = (typeof fn === 'function' && map.get(fn)) || fn;
+          return origRem(wrapped);
+        }};
+      }}
+      if (origHas) {{
+        patch.hasListener = function(fn) {{
+          const wrapped = (typeof fn === 'function' && map.get(fn)) || fn;
+          return origHas(wrapped);
+        }};
+      }}
+      for (const [k, v] of Object.entries(patch)) {{
+        try {{ Object.defineProperty(evObj, k, {{ value: v, writable: true, configurable: true }}); }}
+        catch (_) {{ try {{ evObj[k] = v; }} catch (__) {{}} }}
+      }}
+    }};
+
+    const installNs = (ns) => {{
+      if (!ns) return;
+      if (ns.tabs) {{
+        const origTabs = ns.tabs;
+        const origQuery = typeof origTabs.query === 'function' ? origTabs.query.bind(origTabs) : null;
+        const origGet = typeof origTabs.get === 'function' ? origTabs.get.bind(origTabs) : null;
+        const origRemove = typeof origTabs.remove === 'function' ? origTabs.remove.bind(origTabs) : null;
+        const tabsPatch = {{
+          query(queryInfo, cb) {{
+            const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
+            const fallback = () => {{
+              const t = cloneActiveTab();
+              if (!t) return [];
+              if (q.url && !matchesUrlPattern(t.url, q.url)) return [];
+              if (q.active === false) return [];
+              return [t];
+            }};
+            if (typeof cb === 'function') {{
+              if (!origQuery) {{ try {{ cb(fallback()); }} catch (_) {{}} return; }}
+              try {{
+                origQuery(q, (res) => {{
+                  const lastErr = ns.runtime && ns.runtime.lastError;
+                  if (!lastErr && Array.isArray(res) && res.length > 0) {{
+                    try {{ cb(res); }} catch (_) {{}}
+                  }} else {{
+                    try {{ cb(fallback()); }} catch (_) {{}}
+                  }}
+                }});
+              }} catch (_) {{
+                try {{ cb(fallback()); }} catch (__) {{}}
+              }}
+              return;
+            }}
+            if (!origQuery) return Promise.resolve(fallback());
+            try {{
+              return Promise.resolve(origQuery(q)).then((res) => {{
+                if (Array.isArray(res) && res.length > 0) return res;
+                return fallback();
+              }}, () => fallback());
+            }} catch (_) {{
+              return Promise.resolve(fallback());
+            }}
+          }},
+          get(tabId, cb) {{
+            const t = cloneActiveTab();
+            const fallback = t && (tabId == null || Number(tabId) === t.id) ? t : t;
+            if (typeof cb === 'function') {{
+              if (!origGet) {{ try {{ cb(fallback); }} catch (_) {{}} return; }}
+              try {{
+                origGet(tabId, (res) => {{
+                  const lastErr = ns.runtime && ns.runtime.lastError;
+                  try {{ cb((!lastErr && res) ? res : fallback); }} catch (_) {{}}
+                }});
+              }} catch (_) {{
+                try {{ cb(fallback); }} catch (__) {{}}
+              }}
+              return;
+            }}
+            if (!origGet) return Promise.resolve(fallback);
+            try {{
+              return Promise.resolve(origGet(tabId)).then((res) => res || fallback, () => fallback);
+            }} catch (_) {{
+              return Promise.resolve(fallback);
+            }}
+          }},
+          create(props, cb) {{
+            const rawUrl = (props && typeof props.url === 'string') ? props.url : '';
+            const resolved = resolveExtUrl(rawUrl);
+            const active = !props || props.active !== false;
+            if (resolved) sendSwBridge({{ op: 'tabs_create', url: resolved, active }});
+            const baseId = (globalThis.__sgActiveTab && globalThis.__sgActiveTab.id) ? globalThis.__sgActiveTab.id + 1 : 2;
+            const fake = {{
+              id: baseId,
+              windowId: 1,
+              index: 1,
+              active,
+              url: resolved || rawUrl,
+              status: 'loading'
+            }};
+            return finishApi(cb, fake);
+          }},
+          update(tabId, props, cb) {{
+            let realProps = props;
+            let realCb = cb;
+            if (typeof tabId === 'object' && tabId !== null) {{
+              realProps = tabId;
+              realCb = props;
+            }}
+            const rawUrl = (realProps && typeof realProps.url === 'string') ? realProps.url : '';
+            const resolved = resolveExtUrl(rawUrl);
+            if (resolved) sendSwBridge({{ op: 'tabs_update', url: resolved, active: true }});
+            const t = cloneActiveTab() || {{ id: 1, windowId: 1, active: true, status: 'complete' }};
+            if (resolved) t.url = resolved;
+            return finishApi(realCb, t);
+          }},
+          remove(tabIds, cb) {{
+            if (typeof cb === 'function') {{
+              if (!origRemove) {{ try {{ cb(); }} catch (_) {{}} return; }}
+              try {{
+                origRemove(tabIds, () => {{
+                  void (ns.runtime && ns.runtime.lastError);
+                  try {{ cb(); }} catch (_) {{}}
+                }});
+              }} catch (_) {{
+                try {{ cb(); }} catch (__) {{}}
+              }}
+              return;
+            }}
+            if (!origRemove) return Promise.resolve();
+            try {{
+              return Promise.resolve(origRemove(tabIds)).catch(() => undefined);
+            }} catch (_) {{
+              return Promise.resolve();
+            }}
+          }},
+          reload(tabId, props, cb) {{
+            let realProps = props;
+            let realCb = cb;
+            if (typeof tabId === 'object' && tabId !== null) {{
+              realProps = tabId;
+              realCb = props;
+            }} else if (typeof tabId === 'function') {{
+              realCb = tabId;
+              realProps = null;
+            }} else if (typeof props === 'function') {{
+              realCb = props;
+              realProps = null;
+            }}
+            sendSwBridge({{ op: 'tabs_reload', bypassCache: !!(realProps && realProps.bypassCache) }});
+            return finishApi(realCb, undefined);
+          }}
+        }};
+        patchObject(ns, 'tabs', tabsPatch);
+      }}
+
+      if (ns.windows) {{
+        const fakeWin = () => {{
+          const t = cloneActiveTab();
+          return {{ id: 1, focused: true, alwaysOnTop: false, incognito: false, type: 'normal', state: 'normal', tabs: t ? [t] : [] }};
+        }};
+        const winPatch = {{
+          create(props, cb) {{
+            let raw = '';
+            if (props && typeof props.url === 'string') raw = props.url;
+            else if (props && Array.isArray(props.url) && props.url.length) raw = String(props.url[0] || '');
+            const resolved = resolveExtUrl(raw);
+            if (resolved) sendSwBridge({{ op: 'windows_create', url: resolved, active: true }});
+            return finishApi(cb, fakeWin());
+          }},
+          update(winId, props, cb) {{
+            const realCb = typeof props === 'function' ? props : cb;
+            return finishApi(realCb, fakeWin());
+          }},
+          getCurrent(opts, cb) {{
+            const realCb = typeof opts === 'function' ? opts : cb;
+            return finishApi(realCb, fakeWin());
+          }},
+          getLastFocused(opts, cb) {{
+            const realCb = typeof opts === 'function' ? opts : cb;
+            return finishApi(realCb, fakeWin());
+          }}
+        }};
+        patchObject(ns, 'windows', winPatch);
+      }}
+
+      if (ns.runtime) {{
+        if (ns.runtime.onMessageExternal) wrapEventSenderTab(ns.runtime.onMessageExternal);
+        if (ns.runtime.onMessage) wrapEventSenderTab(ns.runtime.onMessage);
+      }}
+    }};
+
+    if (typeof chrome !== 'undefined') installNs(chrome);
+    if (typeof browser !== 'undefined' && browser !== chrome) installNs(browser);
+  }} catch (_) {{}}
+}})();"#,
+        url_json = url_json,
+        title_json = title_json,
+        tid = tid
+    )
+}
+
+fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
+    EXT_WORKER_SYNC.get_or_init(|| {
+        let shared = Arc::new(ExtWorkerSyncShared {
+            state: Mutex::new(ExtWorkerActiveTabState {
+                tab_id: 1,
+                url: String::new(),
+                title: String::new(),
+                seq: 0,
+            }),
+            cvar: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("singularity-ext-sw-sync".into())
+            .spawn(move || {
+                let mut sessions: HashMap<String, String> = HashMap::new();
+                let mut installed_sessions: HashSet<String> = HashSet::new();
+                let mut last_seq = 0u64;
+                loop {
+                    let snapshot = {
+                        let Ok(mut guard) = worker_shared.state.lock() else {
+                            return;
+                        };
+                        while guard.seq == last_seq {
+                            match worker_shared.cvar.wait(guard) {
+                                Ok(g) => guard = g,
+                                Err(_) => return,
+                            }
+                        }
+                        last_seq = guard.seq;
+                        guard.clone()
+                    };
+
+                    if !is_dynamic_extensions_active() {
+                        continue;
+                    }
+                    let Ok(targets_val) = cdp_call_session(
+                        None,
+                        "Target.getTargets",
+                        serde_json::json!({}),
+                        std::time::Duration::from_millis(1200),
+                        false,
+                    ) else {
+                        continue;
+                    };
+                    let Some(infos) = targets_val.get("targetInfos").and_then(|v| v.as_array())
+                    else {
+                        continue;
+                    };
+
+                    let mut live_ext_targets: Vec<String> = Vec::new();
+                    for info in infos {
+                        let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind != "service_worker"
+                            && kind != "background_page"
+                            && kind != "worker"
+                        {
+                            continue;
+                        }
+                        let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        if !starts_with_ignore_ascii_case(url, "chrome-extension://") {
+                            continue;
+                        }
+                        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                            if !tid.is_empty() {
+                                live_ext_targets.push(tid.to_string());
+                            }
+                        }
+                    }
+
+                    {
+                        let live_set: HashSet<&str> =
+                            live_ext_targets.iter().map(String::as_str).collect();
+                        sessions.retain(|tid, sid| {
+                            let keep = live_set.contains(tid.as_str());
+                            if !keep {
+                                installed_sessions.remove(sid.as_str());
+                                if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                                    reg.remove(sid.as_str());
+                                }
+                            }
+                            keep
+                        });
+                    }
+
+                    if live_ext_targets.is_empty() {
+                        continue;
+                    }
+
+                    let js = build_extension_worker_shim_js(
+                        snapshot.tab_id,
+                        &snapshot.url,
+                        &snapshot.title,
+                    );
+
+                    for tid in live_ext_targets {
+                        let sid = if let Some(existing) = sessions.get(&tid) {
+                            existing.clone()
+                        } else {
+                            let Ok(attached) = cdp_call_session(
+                                None,
+                                "Target.attachToTarget",
+                                serde_json::json!({
+                                    "targetId": tid,
+                                    "flatten": true
+                                }),
+                                std::time::Duration::from_millis(1200),
+                                false,
+                            ) else {
+                                continue;
+                            };
+                            let Some(new_sid) = attached
+                                .get("sessionId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                            else {
+                                continue;
+                            };
+                            if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                                reg.insert(new_sid.clone());
+                            }
+                            sessions.insert(tid.clone(), new_sid.clone());
+                            new_sid
+                        };
+
+                        if !installed_sessions.contains(&sid) {
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Runtime.addBinding",
+                                serde_json::json!({ "name": "__sgSwBridge" }),
+                                std::time::Duration::from_millis(1000),
+                                false,
+                            );
+                        }
+
+                        match cdp_call_session(
+                            Some(&sid),
+                            "Runtime.evaluate",
+                            serde_json::json!({
+                                "expression": js,
+                                "silent": true,
+                                "returnByValue": false
+                            }),
+                            std::time::Duration::from_millis(1200),
+                            false,
+                        ) {
+                            Ok(_) => {
+                                installed_sessions.insert(sid);
+                            }
+                            Err(_) => {
+                                sessions.remove(&tid);
+                                installed_sessions.remove(&sid);
+                                if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                                    reg.remove(&sid);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        shared
+    })
+}
+
+fn nudge_ext_worker_sync_cef() {
+    if let Some(shared) = EXT_WORKER_SYNC.get() {
+        if let Ok(mut guard) = shared.state.lock() {
+            guard.seq = guard.seq.wrapping_add(1);
+            shared.cvar.notify_one();
+        }
+    }
+}
+
+/// Non-blockingly updates every running `chrome-extension://` Service Worker and Background Page
+/// with the active Alloy tab metadata and installs the `chrome.tabs` / `chrome.windows` /
+/// `chrome.runtime.onMessageExternal` compatibility shim so extensions like uBlock Origin Lite
+/// and Proton Pass see the active website and receive external OAuth fork handoffs.
+pub fn sync_extension_workers_active_tab_cef(tab_id: u64, url: &str, title: &str) {
+    let shared = ensure_ext_worker_sync_thread();
+    if let Ok(mut guard) = shared.state.lock() {
+        guard.tab_id = tab_id;
+        guard.url.clear();
+        guard.url.push_str(url);
+        guard.title.clear();
+        guard.title.push_str(title);
+        guard.seq = guard.seq.wrapping_add(1);
+        shared.cvar.notify_one();
+    }
 }
 
 /// Loads (or reloads) an unpacked extension directory LIVE into Chromium with zero restart.
@@ -7846,6 +8622,7 @@ pub fn dynamic_load_extension_cef(
         .ok_or_else(|| "Chromium did not return an extension ID from Extensions.loadUnpacked".to_string())?;
     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, &rt_id);
     invalidate_extension_host_domains_cache();
+    nudge_ext_worker_sync_cef();
     Ok(rt_id)
 }
 

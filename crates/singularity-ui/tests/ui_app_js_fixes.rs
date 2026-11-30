@@ -414,3 +414,129 @@ fn test_bug_z10_08_programmatic_select_updates_refresh_custom_triggers() {
         "loadMullvadPanel must refresh both #mv-entry-sel and #mv-exit-sel custom triggers"
     );
 }
+
+#[test]
+fn test_v3_0_10_popover_downward_drop_brave_menu_and_settings_docked_sidebar() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. Native WS_POPUP popovers must NOT clamp Y against bar-only 80px innerHeight
+    let open_pop = slice_between(&js, "function openFloatingPopover(", "// Non-native fallback:");
+    assert!(
+        open_pop.contains("Math.round(Math.max(r.bottom + 4, 80))"),
+        "openFloatingPopover must place native WS_POPUP popovers below the 80px toolbar"
+    );
+    assert!(
+        css.contains("@keyframes sgPopDrop"),
+        "styles.css must define downward deployment animation @keyframes sgPopDrop"
+    );
+    assert!(
+        loop_src.contains("if anchor_y >= 72"),
+        "windows_loop.rs must keep toolbar-anchored floating popovers below the top bar"
+    );
+
+    // 2. Brave-style hamburger menu + toolbar extensions seed fallback
+    assert!(
+        js.contains("sg-brave-menu") && css.contains(".sg-brave-menu"),
+        "Brave-style main menu classes must exist in app.js and styles.css"
+    );
+    assert!(
+        js.contains("const seedList = Array.isArray(p.installed) ? p.installed : [];"),
+        "extensions popover must accept toolbar installed seed list fallback"
+    );
+
+    // 3. Settings page left sidebar docked flush left with zero floating margin bands
+    let glass_sheet = slice_between(&css, ".glass-sheet {", ".settings-sidebar {");
+    assert!(
+        glass_sheet.contains("width: 100%;")
+            && glass_sheet.contains("max-width: none;")
+            && glass_sheet.contains("margin: 0;"),
+        ".glass-sheet must span full viewport width with zero centering bands"
+    );
+}
+
+#[test]
+fn test_v3_0_10_extension_shims_for_ublock_and_proton_pass() {
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // Proton Pass OAuth popup allowlist + first-party ecosystem
+    assert!(
+        cef_src.contains("\"account.proton.me\"") && cef_src.contains("\"pass.proton.me\""),
+        "is_legitimate_oauth_popup_url must allow account.proton.me and pass.proton.me"
+    );
+    assert!(
+        cef_src.contains("\"proton.me\"") && cef_src.contains("\"protonmail.com\""),
+        "is_same_platform_ecosystem must include Proton domains"
+    );
+
+    // Safe empty-target Proxy (never violates ES Proxy invariant on read-only Chromium bindings)
+    assert!(
+        cef_src.matches("new Proxy(Object.create(null),").count() >= 2,
+        "both popup and Service Worker shims must use Proxy(Object.create(null), ...)"
+    );
+
+    // CDP Service Worker / Background Page bridge + onMessageExternal sender.tab synthesis
+    assert!(
+        cef_src.contains("pub fn sync_extension_workers_active_tab_cef(")
+            && cef_src.contains("Runtime.bindingCalled")
+            && cef_src.contains("__sgSwBridge")
+            && cef_src.contains("onMessageExternal"),
+        "cef_runtime.rs must provide CDP extension Service Worker bridge and onMessageExternal sender.tab shim"
+    );
+    assert!(
+        loop_src.contains("cef_runtime::register_ext_worker_sink_cef(")
+            && loop_src.contains("cef_runtime::sync_extension_workers_active_tab_cef("),
+        "windows_loop.rs must register the worker sink and sync active tabs to extension workers"
+    );
+}
+
+#[test]
+fn test_v3_0_10_instant_zero_black_screen_tab_switching() {
+    let js = app_js();
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. JS fast-path fires activate_tab IPC BEFORE renderTabs DOM rebuild (zero /api/nav/check stall)
+    let sync_vp = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "function openBackgroundLazyTab(",
+    );
+    let ipc_pos = sync_vp
+        .find("const isInstantNativeActivate =")
+        .expect("isInstantNativeActivate fast-path missing");
+    let render_pos = sync_vp
+        .find("renderTabs(true);")
+        .expect("renderTabs(true) missing");
+    assert!(
+        ipc_pos < render_pos,
+        "native activate_tab IPC must fire BEFORE renderTabs(true) for frame-0 switching"
+    );
+
+    // 2. CEF child HWNDs use WS_CLIPSIBLINGS and no blocking UpdateWindow GDI stall
+    assert!(
+        cef_src.contains("window_info.style |= 0x0400_0000u32; // WS_CLIPSIBLINGS"),
+        "child CEF HWNDs must enable WS_CLIPSIBLINGS for Z-order hot pool"
+    );
+    assert!(
+        !cef_src.contains("UpdateWindow("),
+        "CefBrowserHandle::set_visible must not call blocking GDI UpdateWindow"
+    );
+
+    // 3. Hot MRU Z-order pool keeps top 6 CEF tabs GPU-warm behind active tab (zero WasHidden black screen)
+    assert!(
+        state_src.contains("HOT_TAB_ZORDER_POOL_LIMIT: usize = 6")
+            && state_src.contains("pub(super) recent_hot_tabs: VecDeque<u64>")
+            && state_src.contains("let keep_hot ="),
+        "windows_state.rs must keep recent hot CEF tabs GPU-warm via Z-order pool"
+    );
+    assert!(
+        loop_src.contains("st.touch_hot_tab(tab_id)")
+            && loop_src.contains("st.remove_hot_tab(tab_id)"),
+        "windows_loop.rs must maintain recent_hot_tabs on activate/close/unload"
+    );
+}
+
