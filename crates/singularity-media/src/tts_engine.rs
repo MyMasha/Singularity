@@ -141,15 +141,25 @@ fn is_abbreviation_before_dot(chars: &[char], dot_idx: usize) -> bool {
     if start == dot_idx {
         return false;
     }
-    let token: String = chars[start..dot_idx]
-        .iter()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if COMMON_ABBREVIATIONS.contains(&token.as_str()) {
+    let slice = &chars[start..dot_idx];
+    // Single initial letter like "J." in "J. K. Rowling" or "U.S.A."
+    if slice.len() == 1 && slice[0].is_ascii_uppercase() {
         return true;
     }
-    // Single initial letter like "J." in "J. K. Rowling" or "U.S.A."
-    if token.chars().count() == 1 && chars[start].is_ascii_uppercase() {
+    if slice.len() > 8 {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    for (i, &c) in slice.iter().enumerate() {
+        if !c.is_ascii() {
+            return false;
+        }
+        buf[i] = (c as u8).to_ascii_lowercase();
+    }
+    let Ok(token) = std::str::from_utf8(&buf[..slice.len()]) else {
+        return false;
+    };
+    if COMMON_ABBREVIATIONS.contains(&token) {
         return true;
     }
     // Multi-initial acronym like "U.S" when followed by another dot-letter
@@ -371,6 +381,8 @@ pub struct ReadAloudProgress {
 pub struct ReadAloudSession {
     config: TtsConfig,
     segments: Vec<TextSentenceSegment>,
+    weighted_word_prefix: Vec<usize>,
+    raw_word_prefix: Vec<usize>,
     state: ReadAloudState,
     current_sentence_index: usize,
     current_word_index: usize,
@@ -381,6 +393,8 @@ impl ReadAloudSession {
         Self {
             config: config.sanitized(),
             segments: Vec::new(),
+            weighted_word_prefix: Vec::new(),
+            raw_word_prefix: Vec::new(),
             state: ReadAloudState::Idle,
             current_sentence_index: 0,
             current_word_index: 0,
@@ -396,6 +410,24 @@ impl ReadAloudSession {
     /// Loads and segments document text, resetting playback cursors to the beginning.
     pub fn load_text(&mut self, text: &str) {
         self.segments = segment_text_for_read_aloud(text);
+        let seg_count = self.segments.len();
+        self.weighted_word_prefix.clear();
+        self.weighted_word_prefix.reserve(seg_count + 1);
+        self.weighted_word_prefix.push(0);
+        self.raw_word_prefix.clear();
+        self.raw_word_prefix.reserve(seg_count + 1);
+        self.raw_word_prefix.push(0);
+
+        let mut weighted_acc = 0usize;
+        let mut raw_acc = 0usize;
+        for seg in &self.segments {
+            let w = seg.word_ranges.len();
+            weighted_acc = weighted_acc.saturating_add(w.max(1));
+            raw_acc = raw_acc.saturating_add(w);
+            self.weighted_word_prefix.push(weighted_acc);
+            self.raw_word_prefix.push(raw_acc);
+        }
+
         self.state = ReadAloudState::Idle;
         self.current_sentence_index = 0;
         self.current_word_index = 0;
@@ -566,14 +598,11 @@ impl ReadAloudSession {
         let seg = &self.segments[self.current_sentence_index.min(total_sentences - 1)];
         let total_words_in_sentence = seg.word_ranges.len();
 
-        let total_words: usize = self.segments.iter().map(|s| s.word_ranges.len().max(1)).sum();
+        let total_words = *self.weighted_word_prefix.last().unwrap_or(&0);
         let spoken_words: usize = if self.state == ReadAloudState::Finished {
             total_words
         } else {
-            let prior: usize = self.segments[..self.current_sentence_index]
-                .iter()
-                .map(|s| s.word_ranges.len().max(1))
-                .sum();
+            let prior = self.weighted_word_prefix[self.current_sentence_index.min(total_sentences)];
             prior + self.current_word_index.min(total_words_in_sentence)
         };
         let progress_ratio = if total_words == 0 {
@@ -611,14 +640,13 @@ impl ReadAloudSession {
         if self.segments.is_empty() || self.state == ReadAloudState::Finished {
             return 0.0;
         }
-        let current_rem = self.segments[self.current_sentence_index]
+        let cur_idx = self.current_sentence_index.min(self.segments.len() - 1);
+        let current_rem = self.segments[cur_idx]
             .word_ranges
             .len()
             .saturating_sub(self.current_word_index);
-        let future_words: usize = self.segments[self.current_sentence_index + 1..]
-            .iter()
-            .map(|s| s.word_ranges.len())
-            .sum();
+        let total_raw_words = *self.raw_word_prefix.last().unwrap_or(&0);
+        let future_words = total_raw_words.saturating_sub(self.raw_word_prefix[cur_idx + 1]);
         let total_rem_words = (current_rem + future_words) as f64;
         let words_per_sec = (160.0 / 60.0) * (self.config.rate.clamp(TTS_MIN_RATE, TTS_MAX_RATE) as f64);
         total_rem_words / words_per_sec
@@ -763,5 +791,103 @@ mod tests {
         assert!(trailing.play());
         assert_eq!(trailing.advance_word(), None);
         assert_eq!(trailing.state(), ReadAloudState::Finished);
+    }
+
+    #[test]
+    fn test_read_aloud_1000_sentences_prefix_sums_seek_wordless_and_finished() {
+        let mut doc = String::with_capacity(48 * 1000);
+        for i in 0..1000usize {
+            if i > 0 {
+                doc.push_str("\n\n");
+            }
+            if i % 50 == 25 {
+                // Wordless punctuation-only segment
+                doc.push_str("---");
+            } else {
+                doc.push_str(&format!(
+                    "Sentence number {} has Dr. Smith and U.S. news.",
+                    i
+                ));
+            }
+        }
+
+        let cfg = TtsConfig {
+            rate: 1.25,
+            ..Default::default()
+        };
+        let mut session = ReadAloudSession::from_text(&doc, cfg);
+        assert_eq!(session.segments().len(), 1000);
+        assert!(session.segments()[25].word_ranges.is_empty());
+
+        let reference_check = |s: &ReadAloudSession| {
+            let p = s.progress();
+            let segs = s.segments();
+            let total_w: usize = segs.iter().map(|seg| seg.word_ranges.len().max(1)).sum();
+            let expected_ratio = if s.state() == ReadAloudState::Finished {
+                1.0
+            } else {
+                let prior: usize = segs[..p.current_sentence_index]
+                    .iter()
+                    .map(|seg| seg.word_ranges.len().max(1))
+                    .sum();
+                let spoken = prior + p.current_word_index.min(p.total_words_in_sentence);
+                (spoken as f32 / total_w as f32).clamp(0.0, 1.0)
+            };
+            assert!(
+                (p.progress_ratio - expected_ratio).abs() < 1e-6,
+                "progress_ratio mismatch at s={}, w={}: {} vs {}",
+                p.current_sentence_index,
+                p.current_word_index,
+                p.progress_ratio,
+                expected_ratio
+            );
+
+            let expected_rem_sec = if s.state() == ReadAloudState::Finished {
+                0.0
+            } else {
+                let cur_rem = segs[p.current_sentence_index]
+                    .word_ranges
+                    .len()
+                    .saturating_sub(p.current_word_index);
+                let fut: usize = segs[p.current_sentence_index + 1..]
+                    .iter()
+                    .map(|seg| seg.word_ranges.len())
+                    .sum();
+                let wps = (160.0 / 60.0) * (s.config().rate as f64);
+                ((cur_rem + fut) as f64) / wps
+            };
+            assert!(
+                (s.estimated_remaining_seconds() - expected_rem_sec).abs() < 1e-9,
+                "remaining_seconds mismatch at s={}, w={}: {} vs {}",
+                p.current_sentence_index,
+                p.current_word_index,
+                s.estimated_remaining_seconds(),
+                expected_rem_sec
+            );
+        };
+
+        assert!(session.play());
+        reference_check(&session);
+
+        // Seek across start, wordless sentence (25), middle (500), and final sentence (999)
+        for target in [0, 24, 25, 26, 500, 999] {
+            assert!(session.seek_sentence(target));
+            reference_check(&session);
+            if !session.segments()[target].word_ranges.is_empty() {
+                let _ = session.advance_word();
+                reference_check(&session);
+            }
+        }
+        assert!(!session.seek_sentence(1000));
+
+        // Seek to final sentence and advance until Finished
+        assert!(session.seek_sentence(999));
+        while session.advance_word().is_some() {
+            reference_check(&session);
+        }
+        assert_eq!(session.state(), ReadAloudState::Finished);
+        assert_eq!(session.progress().progress_ratio, 1.0);
+        assert_eq!(session.estimated_remaining_seconds(), 0.0);
+        reference_check(&session);
     }
 }
