@@ -10,10 +10,12 @@ pub(super) struct LocalMediaEntry {
 #[derive(Default)]
 pub(super) struct LocalMediaStore {
     pub(super) entries: VecDeque<(String, LocalMediaEntry)>,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(super) total_bytes: usize,
 }
 
 impl LocalMediaStore {
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(super) fn insert(&mut self, bytes: Vec<u8>, mime: &'static str, _name: String) -> Option<String> {
         let len = bytes.len();
         if len == 0 || len > MAX_LOCAL_IMAGE_BYTES {

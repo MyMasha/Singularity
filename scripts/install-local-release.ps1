@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Installs the locally built Singularity release bundle into %LOCALAPPDATA%\Programs\Singularity and launches it.
 .PARAMETER Build
@@ -22,7 +22,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
 
         $env:CEF_PATH = Join-Path $repoRoot ".cef-sdk"
-        & python (Join-Path $repoRoot "scripts\package-windows-cef.py")
+        & python (Join-Path $repoRoot "scripts\package-windows-cef.py") --fast
         if ($LASTEXITCODE -ne 0) { throw "package-windows-cef.py failed ($LASTEXITCODE)" }
     }
 

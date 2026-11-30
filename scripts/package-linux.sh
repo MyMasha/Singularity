@@ -141,7 +141,20 @@ EOF
   echo "[OK] Built ${out_file}"
 }
 
-build_deb "Debian" "${OUT_DIR}/Singularity-Debian.deb"
-build_deb "Ubuntu" "${OUT_DIR}/Singularity-Ubuntu.deb"
-build_deb "Mint"   "${OUT_DIR}/Singularity-Mint.deb"
-build_rpm          "${OUT_DIR}/Singularity-Bazzite.rpm"
+pids=()
+build_deb "Debian" "${OUT_DIR}/Singularity-Debian.deb" &
+pids+=("$!")
+build_deb "Ubuntu" "${OUT_DIR}/Singularity-Ubuntu.deb" &
+pids+=("$!")
+build_deb "Mint"   "${OUT_DIR}/Singularity-Mint.deb" &
+pids+=("$!")
+build_rpm          "${OUT_DIR}/Singularity-Bazzite.rpm" &
+pids+=("$!")
+
+pkg_failed=0
+for pid in "${pids[@]}"; do
+  if ! wait "${pid}"; then
+    pkg_failed=1
+  fi
+done
+exit "${pkg_failed}"

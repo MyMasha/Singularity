@@ -98,9 +98,13 @@ const MAX_HTTP_REQUEST_READ_DURATION: Duration = Duration::from_secs(5);
 const MAX_WINDOW_SESSIONS: usize = 64;
 const MAX_PROXY_REDIRECTS: usize = 5;
 const MAX_PROXY_BODY_BYTES: usize = 5 * 1024 * 1024;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const MAX_LOCAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const MAX_LOCAL_SVG_BYTES: usize = 8 * 1024 * 1024;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const MAX_LOCAL_MEDIA_ENTRIES: usize = 16;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const MAX_LOCAL_MEDIA_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 
 static STATE_REVISION: AtomicU64 = AtomicU64::new(1);

@@ -292,6 +292,32 @@ def main() -> int:
             return 2
         return attach_sfx(sys.argv[2], sys.argv[3], sys.argv[4], signing_key_file)
 
+    compress_level = 9
+    args = sys.argv[1:]
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--fast":
+            compress_level = 1
+            idx += 1
+        elif arg == "--compress-level" and idx + 1 < len(args):
+            try:
+                compress_level = int(args[idx + 1])
+            except ValueError:
+                print(f"ERROR: Invalid --compress-level value: {args[idx + 1]}", file=sys.stderr)
+                return 2
+            if not (0 <= compress_level <= 9):
+                print("ERROR: --compress-level must be between 0 and 9", file=sys.stderr)
+                return 2
+            idx += 2
+        else:
+            print(
+                "Usage: package-windows-cef.py [--fast | --compress-level <0-9>] | "
+                "--attach-sfx <stub_exe> <bundle_zip> <output_exe> [--signing-key-file <pem>]",
+                file=sys.stderr,
+            )
+            return 2
+
     release_dir = os.path.join("target", "release")
     stage_dir = os.path.join("dist", "stage")
     locales_dst = os.path.join(stage_dir, "locales")
@@ -354,7 +380,10 @@ def main() -> int:
 
     raw_bytes = 0
     file_count = 0
-    with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    zip_compression = zipfile.ZIP_STORED if compress_level == 0 else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(
+        bundle_zip, "w", compression=zip_compression, compresslevel=compress_level
+    ) as zf:
         for dp, _, fns in os.walk(stage_dir):
             for fn in sorted(fns):
                 full = os.path.join(dp, fn)

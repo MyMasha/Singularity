@@ -7,7 +7,9 @@
 //! enforcing post-connect remote IP verification (`WINHTTP_OPTION_CONNECTION_INFO`) against
 //! DNS rebinding TOCTOU attacks.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
+#[cfg(any(target_os = "windows", test))]
+use std::net::Ipv6Addr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpUrl {
@@ -114,6 +116,7 @@ pub fn is_same_origin(a: &ParsedHttpUrl, b: &ParsedHttpUrl) -> bool {
 
 /// Returns `true` for sensitive credential/session headers that MUST be stripped when redirecting
 /// to a different `(scheme, host, port)` origin.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn is_sensitive_cross_origin_header(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("authorization")

@@ -30,10 +30,9 @@ from pathlib import Path
 OBS_CEF_URL = "https://cdn-fastly.obsproject.com/downloads/cef_binary_7871_windows_x64.zip"
 OBS_CEF_SHA256 = "54cd191a3f56bb1f05be22b95e1fa8041061b38bd5fe94e0776fb34dd599f341"
 # Pinned deterministic SHA-256 over the ENTIRE staged CEF directory tree (libcef_dll/, include/,
-# cmake/, locales/, root binaries/resources) produced from the OBS_CEF_SHA256-verified archive.
-# When empty, `is_already_staged()` fails closed and forces a clean re-stage from the verified zip
-# so an untrusted/poisoned cache can never self-attest its own file hashes.
-OBS_CEF_STAGED_TREE_SHA256 = ""
+# cmake/, locales/, root binaries/resources) produced from the OBS_CEF_SHA256-verified archive
+# (verified identically across v3.0.7 and v3.0.8 Windows CI builds).
+OBS_CEF_STAGED_TREE_SHA256 = "eff019bdde05a72dcb605d193c51aca69baad1a6bed78af65e3b35a473eac5ea"
 EXPECTED_CEF_MAJOR = 150
 # `download-cef` validates `archive <= expected` where `cef-dll-sys = 150.2.1+150.0.14`
 # expects `<= 150.0.14`. Keeping `150.0.14` here guarantees `cef-dll-sys` uses our

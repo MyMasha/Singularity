@@ -10,6 +10,7 @@
 //!    hardened child WebView2 inside `tao` with **zero `window.ipc` exposure**, fail-closed
 //!    local-IPC/file/policy navigation filtering, and native fullscreen + history COM callbacks.
 
+#[cfg(target_os = "windows")]
 use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
