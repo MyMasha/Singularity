@@ -605,12 +605,22 @@ impl SingularityVault {
             if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
                 (&mut existing.kind, &mut item.kind)
             {
-                if ex_l.password != new_l.password && !ex_l.password.is_empty() {
-                    let new_pw = std::mem::take(&mut new_l.password);
-                    new_l.password_history = std::mem::take(&mut ex_l.password_history);
-                    new_l.password = std::mem::take(&mut ex_l.password);
-                    new_l.update_password(new_pw, now_unix);
+                if ex_l.password != new_l.password {
+                    if !ex_l.password.is_empty() {
+                        let new_pw = std::mem::take(&mut new_l.password);
+                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
+                        new_l.password = std::mem::take(&mut ex_l.password);
+                        new_l.update_password(new_pw, now_unix);
+                    } else if new_l.password_history.is_empty() && !ex_l.password_history.is_empty()
+                    {
+                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
+                    }
                     item.password_updated_at_unix = Some(now_unix);
+                } else {
+                    if new_l.password_history.is_empty() && !ex_l.password_history.is_empty() {
+                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
+                    }
+                    item.password_updated_at_unix = existing.password_updated_at_unix;
                 }
             }
             *existing = item;
@@ -939,6 +949,12 @@ impl SingularityVault {
         linked_item_id: Option<String>,
         now_unix: u64,
     ) -> Result<StoredPasskeyCredential, String> {
+        if algorithm != PasskeyAlgorithm::Ed25519 {
+            return Err(format!(
+                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) is currently supported",
+                algorithm
+            ));
+        }
         let normalized_rp = validate_rp_id(rp_id)?;
         let v2 = self
             .unlocked_v2
@@ -952,7 +968,7 @@ impl SingularityVault {
             algorithm,
             linked_item_id.clone(),
             now_unix,
-        );
+        )?;
         if let Some(ref item_id) = linked_item_id {
             if let Some(item) = v2.items.iter_mut().find(|i| &i.id == item_id) {
                 if let VaultItemKind::Login(ref mut l) = item.kind {
@@ -1470,5 +1486,101 @@ mod tests {
         assert!(restored
             .import_and_unlock_vault(&exported, b"CorrectMaster!2026")
             .is_ok());
+    }
+
+    #[test]
+    fn test_enroll_passkey_v2_rejects_unsupported_algorithms() {
+        let now = 1_750_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+
+        let mut lp = LoginPayload::default();
+        lp.username = "alice@example.com".into();
+        lp.password = "StrongPass!2026".into();
+        vault
+            .upsert_item(
+                VaultItem::new("login-1", "GitHub", VaultItemKind::Login(lp), now),
+                now,
+            )
+            .unwrap();
+
+        for alg in [PasskeyAlgorithm::Es256, PasskeyAlgorithm::Rs256] {
+            assert!(vault
+                .enroll_passkey_v2(
+                    "github.com",
+                    "GitHub",
+                    "alice@example.com",
+                    "Alice",
+                    alg,
+                    Some("login-1".into()),
+                    now + 10,
+                )
+                .is_err());
+        }
+
+        // Neither passkeys nor linked login item should have been mutated
+        assert!(vault.passkeys().unwrap().is_empty());
+        let item = vault.get_item("login-1").unwrap().unwrap();
+        if let VaultItemKind::Login(ref l) = item.kind {
+            assert!(l.passkey_ids.is_empty());
+        } else {
+            panic!("expected login item");
+        }
+    }
+
+    #[test]
+    fn test_upsert_item_preserves_password_history_and_timestamp_on_metadata_edit() {
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + 1_000;
+        let t2 = t0 + 2_000;
+        let mut vault = SingularityVault::new(fast_kdf());
+
+        // Create login item with initial password
+        let mut lp0 = LoginPayload::default();
+        lp0.username = "alice@example.com".into();
+        lp0.password = "OldSecret!111".into();
+        lp0.notes = "initial note".into();
+        vault
+            .upsert_item(
+                VaultItem::new("item-1", "Example", VaultItemKind::Login(lp0), t0),
+                t0,
+            )
+            .unwrap();
+
+        // Rotate password at t1 -> records OldSecret!111 in password_history & sets password_updated_at_unix = Some(t1)
+        let mut lp1 = LoginPayload::default();
+        lp1.username = "alice@example.com".into();
+        lp1.password = "NewSecret!222".into();
+        lp1.notes = "initial note".into();
+        vault
+            .upsert_item(
+                VaultItem::new("item-1", "Example", VaultItemKind::Login(lp1), t1),
+                t1,
+            )
+            .unwrap();
+
+        // Edit only notes at t2 with a fresh VaultItem (empty password_history, password_updated_at_unix = Some(t2))
+        let mut lp2 = LoginPayload::default();
+        lp2.username = "alice@example.com".into();
+        lp2.password = "NewSecret!222".into();
+        lp2.notes = "updated note only".into();
+        vault
+            .upsert_item(
+                VaultItem::new("item-1", "Example", VaultItemKind::Login(lp2), t2),
+                t2,
+            )
+            .unwrap();
+
+        let stored = vault.get_item("item-1").unwrap().unwrap();
+        assert_eq!(stored.updated_at_unix, t2);
+        assert_eq!(stored.password_updated_at_unix, Some(t1));
+        if let VaultItemKind::Login(ref l) = stored.kind {
+            assert_eq!(l.notes, "updated note only");
+            assert_eq!(l.password, "NewSecret!222");
+            assert_eq!(l.password_history.len(), 1);
+            assert_eq!(l.password_history[0].password, "OldSecret!111");
+            assert_eq!(l.password_history[0].changed_at_unix, t1);
+        } else {
+            panic!("expected login item");
+        }
     }
 }

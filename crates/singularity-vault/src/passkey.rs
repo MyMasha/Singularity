@@ -392,9 +392,11 @@ impl StoredPasskeyCredential {
             None,
             0,
         )
+        .expect("Ed25519 passkey enrollment is always supported")
     }
 
     /// Enrolls a new resident passkey with full V2 metadata and initial audit event.
+    /// Currently supports only [`PasskeyAlgorithm::Ed25519`] and fails closed for unsupported algorithms.
     pub fn enroll_new_with_metadata(
         rp_id: &str,
         rp_name: &str,
@@ -403,7 +405,14 @@ impl StoredPasskeyCredential {
         algorithm: PasskeyAlgorithm,
         linked_item_id: Option<String>,
         now_unix: u64,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        if algorithm != PasskeyAlgorithm::Ed25519 {
+            return Err(format!(
+                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) is currently supported",
+                algorithm
+            ));
+        }
+
         let mut cred_id = [0u8; 16];
         let mut user_handle = [0u8; 16];
         let mut secret_seed = [0u8; 32];
@@ -418,7 +427,7 @@ impl StoredPasskeyCredential {
 
         let normalized_rp = validate_rp_id(rp_id).unwrap_or_else(|_| rp_id.trim().to_ascii_lowercase());
 
-        Self {
+        Ok(Self {
             credential_id_hex: hex::encode(cred_id),
             rp_id: normalized_rp.clone(),
             user_handle_hex: hex::encode(user_handle),
@@ -440,7 +449,7 @@ impl StoredPasskeyCredential {
                 origin: None,
                 user_verified: true,
             }],
-        }
+        })
     }
 
     /// Returns `true` if this passkey has been moved to trash or revoked via Signal API.
@@ -454,6 +463,12 @@ impl StoredPasskeyCredential {
         &self,
         user_verified: bool,
     ) -> Result<PasskeyAttestationObject, String> {
+        if self.algorithm != PasskeyAlgorithm::Ed25519 {
+            return Err(format!(
+                "Unsupported passkey algorithm {:?}: attestation currently supports Ed25519 (COSE -8) only",
+                self.algorithm
+            ));
+        }
         let mut pub_arr = [0u8; 32];
         hex::decode_to_slice(&self.public_key_hex, &mut pub_arr)
             .map_err(|_| "Invalid Ed25519 public key length (expected 32 bytes)".to_string())?;
@@ -564,6 +579,12 @@ impl StoredPasskeyCredential {
     ) -> Result<PasskeyAssertionResponse, String> {
         if self.is_trashed() {
             return Err("Cannot assert with a trashed or revoked passkey".into());
+        }
+        if self.algorithm != PasskeyAlgorithm::Ed25519 {
+            return Err(format!(
+                "Unsupported passkey algorithm {:?}: assertion signing currently supports Ed25519 (COSE -8) only",
+                self.algorithm
+            ));
         }
         let normalized_req = validate_rp_id(requesting_rp_id)?;
         let normalized_self = validate_rp_id(&self.rp_id)?;
@@ -1201,7 +1222,8 @@ mod tests {
             PasskeyAlgorithm::Ed25519,
             Some("item-1".into()),
             10_000,
-        );
+        )
+        .expect("enroll Ed25519 passkey");
         let att = pk1.build_attestation_object(true).expect("build attestation");
         // Ed25519 COSE key is exact 42 bytes starting with 0xA4 0x01 0x01 0x03 0x27 0x20 0x06 0x21 0x58 0x20
         assert_eq!(att.cose_public_key_cbor.len(), 42);
@@ -1300,5 +1322,40 @@ mod tests {
         let rs256 = encode_cose_rs256_public_key(&[0xAAu8; 32], &[0x01, 0x00, 0x01]);
         assert_eq!(rs256[0], 0xA4); // map(4)
         assert_eq!(PasskeyAlgorithm::from_cose_alg_id(-257), Some(PasskeyAlgorithm::Rs256));
+    }
+
+    #[test]
+    fn test_unsupported_passkey_algorithms_fail_closed_without_mutating_sign_count() {
+        let client_data =
+            br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl","origin":"https://github.com"}"#;
+
+        for alg in [PasskeyAlgorithm::Es256, PasskeyAlgorithm::Rs256] {
+            // Enrollment must fail closed
+            assert!(StoredPasskeyCredential::enroll_new_with_metadata(
+                "github.com",
+                "GitHub",
+                "alice@example.com",
+                "Alice",
+                alg,
+                None,
+                1_000,
+            )
+            .is_err());
+
+            // Pre-existing / imported credential with non-Ed25519 algorithm must fail closed
+            // in attestation and assertion without incrementing sign_count or appending audit_log
+            let mut cred = StoredPasskeyCredential::enroll_new("github.com", "Alice");
+            cred.algorithm = alg;
+            cred.sign_count = 7;
+            let audit_len_before = cred.audit_log.len();
+
+            assert!(cred.build_attestation_object(true).is_err());
+            assert!(cred
+                .sign_webauthn_assertion_audited("github.com", client_data, true, 2_000)
+                .is_err());
+            assert_eq!(cred.sign_count, 7);
+            assert_eq!(cred.last_used_at_unix, None);
+            assert_eq!(cred.audit_log.len(), audit_len_before);
+        }
     }
 }

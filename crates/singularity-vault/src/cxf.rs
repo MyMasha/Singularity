@@ -806,6 +806,11 @@ pub struct CxpEncryptedEnvelope {
     pub ciphertext_base64: String,
 }
 
+fn push_cxp_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
 fn build_cxp_aad(
     magic: &str,
     version: CxfVersion,
@@ -814,13 +819,13 @@ fn build_cxp_aad(
     extra: &[u8],
     xnonce: &[u8; 24],
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(64 + magic.len() + exporter.len() + extra.len());
-    aad.extend_from_slice(magic.as_bytes());
+    let mut aad = Vec::with_capacity(76 + magic.len() + exporter.len() + extra.len());
+    push_cxp_len_prefixed(&mut aad, magic.as_bytes());
     aad.extend_from_slice(&version.major.to_le_bytes());
     aad.extend_from_slice(&version.minor.to_le_bytes());
-    aad.extend_from_slice(exporter.as_bytes());
+    push_cxp_len_prefixed(&mut aad, exporter.as_bytes());
     aad.extend_from_slice(&timestamp.to_le_bytes());
-    aad.extend_from_slice(extra);
+    push_cxp_len_prefixed(&mut aad, extra);
     aad.extend_from_slice(xnonce);
     aad
 }
@@ -1117,5 +1122,29 @@ mod tests {
             .expect("seal CXP x25519");
         let unsealed_x = cxp_x.unseal_with_x25519(recipient.secret_key_bytes()).unwrap();
         assert_eq!(unsealed_x.accounts[0].items.len(), 2);
+    }
+
+    #[test]
+    fn test_cxp_aad_is_length_prefixed_and_rejects_field_boundary_shifts() {
+        let ver = CxfVersion::default();
+        let xnonce = [0x42u8; 24];
+        let ts: u64 = 0x65646362; // LE: b"bcde\0\0\0\0"
+        let extra = b"x25519extra";
+
+        // Shifting exporter boundary into timestamp must produce a different AAD
+        let aad_a = build_cxp_aad(CXP_ENVELOPE_MAGIC, ver, "exp", ts, extra, &xnonce);
+        let mut shifted_exporter = b"exp".to_vec();
+        shifted_exporter.extend_from_slice(&ts.to_le_bytes());
+        let shifted_exporter_str = String::from_utf8(shifted_exporter).unwrap();
+        let shifted_ts = u64::from_le_bytes(extra[..8].try_into().unwrap());
+        let aad_b = build_cxp_aad(
+            CXP_ENVELOPE_MAGIC,
+            ver,
+            &shifted_exporter_str,
+            shifted_ts,
+            &extra[8..],
+            &xnonce,
+        );
+        assert_ne!(aad_a, aad_b);
     }
 }
