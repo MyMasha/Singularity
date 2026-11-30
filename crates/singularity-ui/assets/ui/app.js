@@ -576,7 +576,10 @@
     });
 
     const langSel = document.getElementById("gen-language-select");
-    if (langSel) langSel.value = currentLang;
+    if (langSel) {
+      langSel.value = currentLang;
+      if (window.__sgRefreshSelect) window.__sgRefreshSelect(langSel);
+    }
 
     // Retranslate blank default tabs & settings tabs smoothly
     for (const t of tabs) {
@@ -605,6 +608,9 @@
     }
     if (typeof refreshHeaderState === "function" && bootInitialized) {
       refreshHeaderState();
+    }
+    if (window.__sgRefreshSelect) {
+      document.querySelectorAll("select.sg-select-native").forEach(s => window.__sgRefreshSelect(s));
     }
   }
 
@@ -3294,18 +3300,21 @@
     }
   }
 
-  async function reopenLastClosedTab() {
+  async function reopenLastClosedTab(recentIdx) {
     if (closedTabsStack.length === 0) {
       showToast(L("No recently closed tabs", "Aucun onglet fermé récemment"));
       return;
     }
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
-    const item = closedTabsStack.pop();
+    const useIndexed = Number.isInteger(recentIdx) && recentIdx >= 0 && recentIdx < closedTabsStack.length;
+    const stackPos = useIndexed ? (closedTabsStack.length - 1 - recentIdx) : (closedTabsStack.length - 1);
+    const item = useIndexed ? closedTabsStack.splice(stackPos, 1)[0] : closedTabsStack.pop();
+    if (!item) return;
     let finalUrl = item.url;
     if (item.url && !isInternalUiUrl(item.url)) {
       const verdict = await checkNavigationAllowed(item.url);
       if (!verdict.allowed) {
-        closedTabsStack.push(item);
+        closedTabsStack.splice(Math.min(stackPos, closedTabsStack.length), 0, item);
         showBlockedNavigationState(item.url, verdict.reason);
         return;
       }
@@ -3739,8 +3748,24 @@
       if (!tab || !tab.url) openSheet("bookmarks");
       return;
     }
+    const findInBookmarkTree = (nodes, targetUrl, parentId) => {
+      if (!Array.isArray(nodes)) return null;
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.kind === "url" && n.url === targetUrl) {
+          return { id: n.id || "", title: n.title || "", url: n.url, parent_id: parentId };
+        }
+        if (n.kind === "folder" && Array.isArray(n.children)) {
+          const found = findInBookmarkTree(n.children, targetUrl, n.id || parentId);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
     const starBtn = document.getElementById("btn-bookmark-star");
-    const existing = (currentBookmarks || []).find(b => b && b.url === tab.url);
+    const treeExisting = findInBookmarkTree(bookmarksBarTree, tab.url, "bookmark_bar");
+    const flatExisting = (currentBookmarks || []).find(b => b && b.url === tab.url);
+    const existing = treeExisting || flatExisting;
     if (typeof window.__sgOpenFloatingPopover === "function" && starBtn) {
       let bmEntry = existing;
       if (!bmEntry) {
@@ -3752,20 +3777,29 @@
           });
           const d = await res.json();
           if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
-          bmEntry = (currentBookmarks || []).find(b => b && b.url === tab.url) || {
-            id: (d.node && d.node.id) || "",
-            title: tab.title || tab.url,
-            url: tab.url
-          };
+          const addedId = (d && (d.id || (d.node && d.node.id))) || "";
           await refreshHeaderState(true);
+          bmEntry = findInBookmarkTree(bookmarksBarTree, tab.url, "bookmark_bar")
+            || (addedId ? { id: addedId, title: tab.title || tab.url, url: tab.url, parent_id: "bookmark_bar" } : null)
+            || (currentBookmarks || []).find(b => b && b.url === tab.url)
+            || { id: "", title: tab.title || tab.url, url: tab.url, parent_id: "bookmark_bar" };
         } catch (_) {}
       }
-      const folders = (bookmarksBarTree || []).filter(n => n && n.kind === "folder").map(f => ({
-        id: f.id,
-        title: f.title
-      }));
+      const folders = [];
+      const collectFolders = (nodes, prefix) => {
+        if (!Array.isArray(nodes)) return;
+        for (const n of nodes) {
+          if (n && n.kind === "folder") {
+            const label = prefix ? (prefix + " / " + n.title) : n.title;
+            folders.push({ id: n.id, title: label });
+            if (Array.isArray(n.children)) collectFolders(n.children, label);
+          }
+        }
+      };
+      collectFolders(bookmarksBarTree, "");
       window.__sgOpenFloatingPopover(starBtn, "bookmark_editor", 340, 290, {
         id: bmEntry ? bmEntry.id : "",
+        parent_id: (bmEntry && bmEntry.parent_id) || "bookmark_bar",
         title: (bmEntry && bmEntry.title) || tab.title || tab.url,
         url: tab.url,
         folders,
@@ -3890,6 +3924,7 @@
         unitSel.value = "minutes";
         valInp.value = String(tabUnloadCustomMinutes);
       }
+      if (window.__sgRefreshSelect) window.__sgRefreshSelect(unitSel);
     }
     const lbl = document.getElementById("ram-effective-label");
     if (lbl) {
@@ -6130,6 +6165,7 @@
     const strVal = String(rawVal);
     if (el.tagName === "SELECT") {
       el.value = strVal;
+      if (window.__sgRefreshSelect) window.__sgRefreshSelect(el);
     } else if (el.type === "checkbox") {
       el.checked = strVal === "true";
     } else if (el.classList.contains("toggle-pill")) {
@@ -7383,6 +7419,10 @@
       }
       if (d.entry_hostname) enSel.value = d.entry_hostname;
       if (d.exit_hostname) exSel.value = d.exit_hostname;
+      if (window.__sgRefreshSelect) {
+        window.__sgRefreshSelect(enSel);
+        window.__sgRefreshSelect(exSel);
+      }
     } catch (_) {}
   }
 
@@ -8539,6 +8579,7 @@
     };
     const onClick = (id, fn) => onId(id, "click", fn);
     const onEnter = (id, fn) => onId(id, "keydown", (e) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Enter") fn(e.currentTarget, e);
     });
 
@@ -9399,7 +9440,7 @@
           if (k === "bookmark" && omniPrefs.include_bookmarks === false) return false;
           if ((k === "switch_to_tab" || k === "open_tab") && omniPrefs.include_open_tabs === false) return false;
           if (k === "instant_answer" && omniPrefs.calculator === false) return false;
-          if (k === "bang" && omniPrefs.bangs === false) return false;
+          if ((k === "bang_search" || k === "bang") && omniPrefs.bangs === false) return false;
           return true;
         });
         state.idx = -1;
@@ -9531,7 +9572,7 @@
         if (e.key === "Enter") {
           if (ddOpen && state.idx >= 0 && state.idx < state.items.length) {
             e.preventDefault();
-            e.stopPropagation();
+            e.stopImmediatePropagation();
             activateOmniboxSuggestion(state.items[state.idx], { inputEl, isTopBar, closeDropdown });
             return;
           }
@@ -9541,7 +9582,7 @@
           closeDropdown();
           if (/^(browser|chrome):\/\//i.test(raw)) {
             e.preventDefault();
-            e.stopPropagation();
+            e.stopImmediatePropagation();
             openInternalPage(raw);
           }
         } else if (e.key === "Escape") {
@@ -11929,6 +11970,11 @@
           o.textContent = f.title;
           folderSel.appendChild(o);
         });
+        if (p.parent_id && Array.from(folderSel.options).some(o => o.value === p.parent_id)) {
+          folderSel.value = p.parent_id;
+        } else {
+          folderSel.value = "bookmark_bar";
+        }
         body.appendChild(folderSel);
 
         const newFolderRow = el("div", "");
@@ -11942,7 +11988,7 @@
           const fn = (newFolderInp.value || "").trim();
           if (!fn) return;
           const res = await apiPost("/api/bookmarks/add", { kind: "folder", parent_id: "bookmark_bar", title: fn }).then(x => x.json()).catch(() => null);
-          const fid = res && res.node ? res.node.id : "";
+          const fid = (res && (res.id || (res.node && res.node.id))) || "";
           if (fid) {
             const o = document.createElement("option");
             o.value = fid;
@@ -11972,7 +12018,7 @@
           const targetFolder = folderSel.value || "bookmark_bar";
           if (p.id) {
             await apiPost("/api/bookmarks/update", { id: p.id, title: newTitle, url: p.url }).catch(() => {});
-            if (targetFolder !== "bookmark_bar") {
+            if (targetFolder && targetFolder !== (p.parent_id || "")) {
               await apiPost("/api/bookmarks/move", { id: p.id, parent_id: targetFolder }).catch(() => {});
             }
           } else {
@@ -12022,8 +12068,8 @@
       else if (kind === "extensions") {
         header.appendChild(el("div", "sg-pop-title", L("Extensions", "Extensions")));
         header.appendChild(closeBtn);
-        const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ extensions: [] }));
-        const list = Array.isArray(resp.extensions) ? resp.extensions : [];
+        const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ installed: [] }));
+        const list = Array.isArray(resp.installed) ? resp.installed : (Array.isArray(resp.extensions) ? resp.extensions : []);
         if (!list.length) {
           body.appendChild(el("div", "sg-pop-sub", L("No extensions installed yet.", "Aucune extension installée.")));
         } else {
@@ -12618,7 +12664,7 @@
           break;
         }
         case "reopen_closed_tab":
-          reopenLastClosedTab();
+          reopenLastClosedTab(p.index);
           break;
         case "clear_browsing_data":
           clearBrowsingDataUI(!!p.clear_tokens);
@@ -12839,7 +12885,11 @@
 
       cmds.forEach(c => {
         const id = typeof c === "string" ? c : c.id;
-        const lbl = typeof c === "string" ? c : (currentLang === "fr" ? (c.label_fr || c.label_en || id) : (c.label_en || id));
+        const lbl = typeof c === "string"
+          ? c
+          : (currentLang === "fr"
+            ? (c.title_fr || c.label_fr || c.title_en || c.label_en || id)
+            : (c.title_en || c.label_en || id));
         const curShortcut = (overrides[id] !== undefined ? overrides[id] : bindings[id]) || "";
         if (q && !id.toLowerCase().includes(q) && !lbl.toLowerCase().includes(q) && !curShortcut.toLowerCase().includes(q)) return;
 
@@ -12866,7 +12916,7 @@
             const combo = normalizeEventToCombo(ev);
             if (!combo) return;
             cleanup();
-            const res = await apiPost("/api/keybinds/set", { command_id: id, shortcut: combo }).then(r => r.json()).catch(() => ({}));
+            const res = await apiPost("/api/keybinds/set", { command_id: id, sequence: combo }).then(r => r.json()).catch(() => ({}));
             if (res && res.ok !== false) {
               showToast(L(`Shortcut saved: ${combo}`, `Raccourci enregistré : ${combo}`));
               if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
@@ -12920,11 +12970,25 @@
       triggerLabel.textContent = opt ? opt.textContent : "";
     }
 
+    function cleanupRemovedSelect(sel) {
+      if (!sel || sel.isConnected) return;
+      const menu = sel._sgSelectMenu || (sel.__sgSelectUi && sel.__sgSelectUi.menu);
+      if (!menu) return;
+      if (activeOpenSelectMenu && activeOpenSelectMenu.menu === menu) {
+        closeAllCustomSelectMenus();
+      }
+      menu.remove();
+    }
+
     function upgradeSingleSelect(sel) {
       if (!sel || sel.tagName !== "SELECT" || sel.dataset.sgUpgraded === "1") {
+        if (sel && sel._sgSelectMenu && !sel._sgSelectMenu.isConnected && sel.isConnected) {
+          document.body.appendChild(sel._sgSelectMenu);
+        }
         syncCustomSelectLabel(sel);
         return;
       }
+      if (!sel.parentNode) return;
       sel.dataset.sgUpgraded = "1";
       sel.classList.add("sg-select-native");
 
@@ -12957,6 +13021,7 @@
       wrap.appendChild(trigger);
       document.body.appendChild(menu);
 
+      sel._sgSelectMenu = menu;
       sel.__sgSelectUi = { wrap, trigger, triggerLabel, menu };
       syncCustomSelectLabel(sel);
 
@@ -13241,6 +13306,12 @@
       const selObs = new MutationObserver((muts) => {
         for (const m of muts) {
           if (m.type === "childList") {
+            m.removedNodes.forEach(n => {
+              if (n && n.nodeType === 1) {
+                if (n.tagName === "SELECT") cleanupRemovedSelect(n);
+                else if (n.querySelectorAll) n.querySelectorAll("select").forEach(cleanupRemovedSelect);
+              }
+            });
             m.addedNodes.forEach(n => {
               if (n && n.nodeType === 1) {
                 if (n.tagName === "SELECT") upgradeSingleSelect(n);
