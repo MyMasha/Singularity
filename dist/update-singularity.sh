@@ -254,7 +254,7 @@ download_allowed_https() {
         ;;
       301|302|303|307|308)
         local raw_loc
-        raw_loc="$(awk 'BEGIN{IGNORECASE=1} /^location:[[:space:]]*/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); loc=$0} END{print loc}' "${hdr_file}")"
+        raw_loc="$(awk 'tolower($0) ~ /^location:[[:space:]]*/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); loc=$0} END{print loc}' "${hdr_file}")"
         rm -f -- "${hdr_file}"
         rm -f -- "${out_file}"
         if [ -z "${raw_loc}" ]; then
@@ -436,7 +436,7 @@ api_fetch() {
         ;;
       301|302|303|307|308)
         local raw_loc
-        raw_loc="$(awk 'BEGIN{IGNORECASE=1} /^location:[[:space:]]*/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); loc=$0} END{print loc}' "${hdr_file}")"
+        raw_loc="$(awk 'tolower($0) ~ /^location:[[:space:]]*/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); loc=$0} END{print loc}' "${hdr_file}")"
         rm -f -- "${hdr_file}" "${body_file}"
         if [ -z "${raw_loc}" ]; then
           echo "[ERROR] Redirect response (${http_code}) missing Location header for GitHub Releases API." >&2
@@ -707,7 +707,7 @@ then
 fi
 
 echo "[4/5] Verifying SHA-256 cryptographic integrity..."
-EXPECTED="$(awk '!/^[[:space:]]*#/ && ($2 == "singularity-linux-x86_64" || $2 == "*singularity-linux-x86_64") {print tolower($1); exit}' "$SUMS_FILE")"
+EXPECTED="$(awk '{sub(/\r$/, "")} !/^[[:space:]]*#/ && ($2 == "singularity-linux-x86_64" || $2 == "*singularity-linux-x86_64") {print tolower($1); exit}' "$SUMS_FILE")"
 if [ -z "$EXPECTED" ] || [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
   echo "[ERROR] SHA-256 checksum for singularity-linux-x86_64 not found in SHA256SUMS.txt." >&2
   exit 1
