@@ -210,6 +210,19 @@ fn encode_csv_row_rfc4180(fields: &[String]) -> String {
 // FORMAT AUTO-DETECTION
 // ============================================================================
 
+fn is_encrypted_singularity_json(val: &Value) -> bool {
+    if val.get("ciphertext_base64").is_some() {
+        return true;
+    }
+    val.get("magic")
+        .and_then(|v| v.as_str())
+        .map(|m| {
+            m.starts_with("SINGULARITY-EXPORT-ENCRYPTED-")
+                || m.starts_with("SINGULARITY-VAULT-")
+        })
+        .unwrap_or(false)
+}
+
 /// Auto-detects the source password manager format from raw CSV or JSON content.
 pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
@@ -220,6 +233,12 @@ pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
     if trimmed.starts_with('{') {
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        if is_encrypted_singularity_json(&val) {
+            return Err(ImportError::InvalidJson(
+                "Encrypted Singularity vault or export must be decrypted before plaintext import"
+                    .into(),
+            ));
+        }
         if val.get("accounts").and_then(|v| v.as_array()).is_some()
             && val.get("version").is_some()
         {
@@ -1065,8 +1084,27 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
 }
 
 fn parse_singularity_json(input: &str) -> Result<ParsedBundle, ImportError> {
+    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+    if is_encrypted_singularity_json(&val) {
+        return Err(ImportError::InvalidJson(
+            "Encrypted Singularity vault or export must be decrypted before plaintext import"
+                .into(),
+        ));
+    }
+    let has_plaintext_key = val.get("items").is_some()
+        || val.get("folders").is_some()
+        || val.get("passkeys").is_some()
+        || val.get("credentials").is_some();
+    if !has_plaintext_key {
+        return Err(ImportError::InvalidJson(
+            "Singularity plaintext JSON must contain at least one of: items, folders, passkeys, credentials"
+                .into(),
+        ));
+    }
     let payload: VaultPlaintextPayloadV2 =
-        serde_json::from_str(input).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        serde_json::from_value(val).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     Ok(ParsedBundle {
         items: payload.items,
         folders: payload.folders,
@@ -1220,9 +1258,30 @@ pub fn apply_import_atomic(
     let mut staged = payload.clone();
     let mut result = ImportApplyResult::default();
 
-    // 1. Merge folders (remapping folder IDs by case-insensitive name if already present)
+    // 1. Merge folders (remapping folder IDs by case-insensitive name if already present,
+    //    and assigning collision-free IDs for newly added folders)
+    let ensure_unique_folder_id = |folders: &[VaultFolder], base_id: &str| -> String {
+        let base = if base_id.trim().is_empty() {
+            "folder-imp"
+        } else {
+            base_id
+        };
+        if !folders.iter().any(|f| f.id == base) {
+            return base.to_string();
+        }
+        let mut n = 1usize;
+        loop {
+            let cand = format!("{}-copy-{}", base, n);
+            if !folders.iter().any(|f| f.id == cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    };
+
     let mut folder_id_remap: HashMap<String, String> = HashMap::new();
-    for folder in preview.folders {
+    let added_folders_start = staged.folders.len();
+    for mut folder in preview.folders {
         if let Some(existing) = staged
             .folders
             .iter()
@@ -1230,9 +1289,25 @@ pub fn apply_import_atomic(
         {
             folder_id_remap.insert(folder.id.clone(), existing.id.clone());
         } else {
-            folder_id_remap.insert(folder.id.clone(), folder.id.clone());
+            let old_id = folder.id.clone();
+            let unique_id = ensure_unique_folder_id(&staged.folders, &old_id);
+            folder.id = unique_id.clone();
+            folder_id_remap.insert(old_id, unique_id);
             staged.folders.push(folder);
             result.folders_added += 1;
+        }
+    }
+
+    // Second pass: remap parent_id for newly added hierarchical folders (e.g. CXF collections)
+    for folder in &mut staged.folders[added_folders_start..] {
+        if let Some(ref pid) = folder.parent_id {
+            if let Some(mapped) = folder_id_remap.get(pid) {
+                if mapped != &folder.id {
+                    folder.parent_id = Some(mapped.clone());
+                } else {
+                    folder.parent_id = None;
+                }
+            }
         }
     }
 
@@ -1738,5 +1813,146 @@ Proton,https://proton.me,alice@proton.me,proton-secret,mail";
             apply_import_atomic(&mut target, c_prev_both, ConflictResolution::KeepBoth, 2_100);
         assert_eq!(both_res.kept_both, 1);
         assert_eq!(target.items.len(), 5);
+    }
+
+    #[test]
+    fn test_successive_csv_imports_assign_unique_folder_ids_and_remap_parent_id() {
+        let mut vault = VaultPlaintextPayloadV2::default();
+
+        // First CSV import creates folder "Work" (gets folder-imp-1)
+        let csv_work = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nWork,0,login,Jira,,,,https://jira.work.example,alice,pw1,";
+        let prev1 = preview_import(&vault.items, csv_work, None, 1_000).unwrap();
+        assert_eq!(prev1.folders.len(), 1);
+        assert_eq!(prev1.folders[0].id, "folder-imp-1");
+        let res1 = apply_import_atomic(&mut vault, prev1, ConflictResolution::Skip, 1_000);
+        assert_eq!(res1.folders_added, 1);
+        assert_eq!(res1.added, 1);
+
+        // Second CSV import creates folder "Personal" (also parsed as folder-imp-1 -> must get unique ID!)
+        let csv_personal = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nPersonal,0,login,Blog,,,,https://blog.personal.example,bob,pw2,";
+        let prev2 = preview_import(&vault.items, csv_personal, None, 2_000).unwrap();
+        assert_eq!(prev2.folders.len(), 1);
+        assert_eq!(prev2.folders[0].id, "folder-imp-1");
+        let res2 = apply_import_atomic(&mut vault, prev2, ConflictResolution::Skip, 2_000);
+        assert_eq!(res2.folders_added, 1);
+        assert_eq!(res2.added, 1);
+
+        assert_eq!(vault.folders.len(), 2);
+        let work_folder = vault.folders.iter().find(|f| f.name == "Work").unwrap();
+        let personal_folder = vault.folders.iter().find(|f| f.name == "Personal").unwrap();
+        assert_ne!(
+            work_folder.id, personal_folder.id,
+            "Distinct folders imported across runs must never collide on ID"
+        );
+
+        let jira = vault.items.iter().find(|i| i.name == "Jira").unwrap();
+        let blog = vault.items.iter().find(|i| i.name == "Blog").unwrap();
+        assert_eq!(jira.folder_id.as_deref(), Some(work_folder.id.as_str()));
+        assert_eq!(blog.folder_id.as_deref(), Some(personal_folder.id.as_str()));
+
+        // Hierarchical import where parent folder "Work" already exists under work_folder.id
+        // and incoming bundle uses a different ID ("cxf-parent-1") for "Work" + child "Engineering"
+        let child_preview = ImportPreview {
+            format: ImportFormat::FidoCxf,
+            new_items: Vec::new(),
+            duplicates: Vec::new(),
+            conflicts: Vec::new(),
+            folders: vec![
+                VaultFolder {
+                    id: "cxf-parent-1".into(),
+                    name: "Work".into(),
+                    parent_id: None,
+                    icon: None,
+                    color: None,
+                    revision: 1,
+                    updated_at_unix: 3_000,
+                },
+                VaultFolder {
+                    id: "folder-imp-1".into(), // also collides with existing work_folder.id!
+                    name: "Engineering".into(),
+                    parent_id: Some("cxf-parent-1".into()),
+                    icon: None,
+                    color: None,
+                    revision: 1,
+                    updated_at_unix: 3_000,
+                },
+            ],
+            passkeys: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let work_id_before = work_folder.id.clone();
+        let res3 = apply_import_atomic(&mut vault, child_preview, ConflictResolution::Skip, 3_000);
+        assert_eq!(res3.folders_added, 1);
+        let eng_folder = vault
+            .folders
+            .iter()
+            .find(|f| f.name == "Engineering")
+            .expect("Engineering sub-folder added");
+        assert_ne!(eng_folder.id, work_id_before);
+        assert_eq!(
+            eng_folder.parent_id.as_deref(),
+            Some(work_id_before.as_str()),
+            "Sub-folder parent_id must be remapped to existing parent folder ID"
+        );
+    }
+
+    #[test]
+    fn test_preview_import_rejects_encrypted_singularity_exports_and_vaults() {
+        use crate::format::EncryptedSingularityVaultEnvelopeV2;
+
+        let mut vault = VaultPlaintextPayloadV2::default();
+        let mut login = LoginPayload::default();
+        login.username = "alice".into();
+        login.password = "Secret#123".into();
+        login.uris = vec![VaultUriEntry::base_domain("https://example.com")];
+        vault.items.push(VaultItem::new(
+            "item-1",
+            "Example",
+            VaultItemKind::Login(login),
+            1_000,
+        ));
+
+        let fast_kdf = Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        };
+
+        // 1. Encrypted JSON export must be rejected by both auto-detect and explicit SingularityJson
+        let encrypted_export =
+            export_to_encrypted_json(&vault, b"export-pw", fast_kdf, 1_000).unwrap();
+        assert!(matches!(
+            preview_import(&[], &encrypted_export, None, 2_000),
+            Err(ImportError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            preview_import(&[], &encrypted_export, Some(ImportFormat::SingularityJson), 2_000),
+            Err(ImportError::InvalidJson(_))
+        ));
+
+        // 2. Sealed V2 vault envelope must be rejected by both auto-detect and explicit SingularityJson
+        let (env_v2, _dek) = EncryptedSingularityVaultEnvelopeV2::seal_with_master_password(
+            &vault,
+            b"master-pw",
+            fast_kdf,
+            "vault-1",
+            1_000,
+        )
+        .unwrap();
+        let v2_json = env_v2.to_json_pretty().unwrap();
+        assert!(matches!(
+            preview_import(&[], &v2_json, None, 2_000),
+            Err(ImportError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            preview_import(&[], &v2_json, Some(ImportFormat::SingularityJson), 2_000),
+            Err(ImportError::InvalidJson(_))
+        ));
+
+        // 3. JSON with schema_version but no plaintext payload keys must be rejected
+        assert!(matches!(
+            preview_import(&[], r#"{"schema_version":"V2"}"#, None, 2_000),
+            Err(ImportError::InvalidJson(_))
+        ));
     }
 }

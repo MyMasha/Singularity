@@ -393,7 +393,20 @@ pub fn verify_totp_code_with_skew(
     Ok(matched)
 }
 
-fn percent_decode(input: &str) -> Result<String, TotpError> {
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    if input
+        .as_bytes()
+        .get(..n)
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
+        Some(&input[n..])
+    } else {
+        None
+    }
+}
+
+fn percent_decode_raw(input: &str, plus_as_space: bool) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -401,13 +414,13 @@ fn percent_decode(input: &str) -> Result<String, TotpError> {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
                 let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3])
-                    .map_err(|_| TotpError::InvalidOtpAuthUri("Invalid UTF-8 in percent escape".into()))?;
+                    .map_err(|_| "Invalid UTF-8 in percent escape".to_string())?;
                 let val = u8::from_str_radix(hex_str, 16)
-                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid percent escape %{}", hex_str)))?;
+                    .map_err(|_| format!("Invalid percent escape %{}", hex_str))?;
                 out.push(val);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -417,8 +430,15 @@ fn percent_decode(input: &str) -> Result<String, TotpError> {
             }
         }
     }
-    String::from_utf8(out)
-        .map_err(|_| TotpError::InvalidOtpAuthUri("Invalid UTF-8 in decoded URI".into()))
+    String::from_utf8(out).map_err(|_| "Invalid UTF-8 in decoded URI".to_string())
+}
+
+fn percent_decode(input: &str) -> Result<String, TotpError> {
+    percent_decode_raw(input, true).map_err(TotpError::InvalidOtpAuthUri)
+}
+
+fn percent_decode_path(input: &str) -> Result<String, TotpError> {
+    percent_decode_raw(input, false).map_err(TotpError::InvalidOtpAuthUri)
 }
 
 fn percent_encode(input: &str) -> String {
@@ -436,8 +456,7 @@ fn percent_encode(input: &str) -> String {
 /// Parses a complete `otpauth://totp/...`, `otpauth://hotp/...`, or `otpauth://steam/...` URI.
 pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
     let trimmed = uri.trim();
-    let rest = trimmed
-        .strip_prefix("otpauth://")
+    let rest = strip_prefix_ignore_ascii_case(trimmed, "otpauth://")
         .ok_or_else(|| TotpError::InvalidOtpAuthUri("URI must start with otpauth://".into()))?;
 
     let (otp_type_raw, after_type) = rest
@@ -449,7 +468,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
         .split_once('?')
         .ok_or_else(|| TotpError::InvalidOtpAuthUri("Missing query parameters".into()))?;
 
-    let label_decoded = percent_decode(label_raw)?;
+    let label_decoded = percent_decode_path(label_raw)?;
     let (label_issuer, account_name) = if let Some((iss, acc)) = label_decoded.split_once(':') {
         (Some(iss.trim().to_string()), acc.trim().to_string())
     } else {
@@ -811,13 +830,9 @@ fn decode_migration_otp_parameters(buf: &[u8]) -> Result<OtpAuthConfig, TotpErro
 /// pure-Rust minimal protobuf wire decoder.
 pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, TotpError> {
     let trimmed = uri.trim();
-    let rest = trimmed
-        .strip_prefix("otpauth-migration://")
-        .ok_or_else(|| {
-            TotpError::InvalidMigrationPayload(
-                "URI must start with otpauth-migration://".into(),
-            )
-        })?;
+    let rest = strip_prefix_ignore_ascii_case(trimmed, "otpauth-migration://").ok_or_else(|| {
+        TotpError::InvalidMigrationPayload("URI must start with otpauth-migration://".into())
+    })?;
 
     let (_, query) = rest.split_once('?').ok_or_else(|| {
         TotpError::InvalidMigrationPayload("Missing query string in migration URI".into())
@@ -1125,5 +1140,39 @@ mod tests {
             parse_otpauth_migration_uri(&inner_uri),
             Err(TotpError::InvalidMigrationPayload(_))
         ));
+    }
+
+    #[test]
+    fn test_uppercase_otpauth_scheme_and_literal_plus_in_label() {
+        let uri = "OTPAUTH://totp/GitHub:alice+dev@example.com?secret=JBSWY3DPEHPK3PXP";
+        let cfg = parse_otpauth_uri(uri).expect("uppercase otpauth scheme should parse");
+        assert_eq!(cfg.issuer.as_deref(), Some("GitHub"));
+        assert_eq!(cfg.account_name, "alice+dev@example.com");
+        assert_eq!(cfg.secret_base32, "JBSWY3DPEHPK3PXP");
+
+        // Mixed-case scheme with percent-encoded space and literal '+'
+        let mixed = "OtpAuth://TOTP/Acme%20Corp:bob+ops%40acme.test?secret=JBSWY3DPEHPK3PXP";
+        let cfg_mixed = parse_otpauth_uri(mixed).expect("mixed-case otpauth scheme should parse");
+        assert_eq!(cfg_mixed.issuer.as_deref(), Some("Acme Corp"));
+        assert_eq!(cfg_mixed.account_name, "bob+ops@acme.test");
+
+        // Uppercase OTPAUTH-MIGRATION:// scheme
+        let mut entry = Vec::new();
+        encode_len_delim(1, b"12345678901234567890", &mut entry);
+        encode_len_delim(2, b"GitHub:alice+dev@example.com", &mut entry);
+        encode_len_delim(3, b"GitHub", &mut entry);
+        encode_varint_field(4, 1, &mut entry); // SHA1
+        encode_varint_field(5, 1, &mut entry); // 6 digits
+        encode_varint_field(6, 2, &mut entry); // TOTP
+        let mut payload = Vec::new();
+        encode_len_delim(1, &entry, &mut payload);
+        let b64 = percent_encode(&BASE64_STD.encode(&payload));
+        let migration_uri = format!("OTPAUTH-MIGRATION://offline?data={}", b64);
+
+        let imported = parse_otpauth_migration_uri(&migration_uri)
+            .expect("uppercase otpauth-migration scheme should parse");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].issuer.as_deref(), Some("GitHub"));
+        assert_eq!(imported[0].account_name, "alice+dev@example.com");
     }
 }

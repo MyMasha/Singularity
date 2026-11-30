@@ -1036,8 +1036,26 @@ impl VaultPlaintextPayloadV2 {
         });
         let purged_pks = before_pks - self.passkeys.len();
 
+        let remaining_pk_ids: std::collections::HashSet<&str> = self
+            .passkeys
+            .iter()
+            .map(|pk| pk.credential_id_hex.as_str())
+            .collect();
+        let mut cleaned_passkey_refs = false;
+        for item in &mut self.items {
+            if let VaultItemKind::Login(ref mut login) = item.kind {
+                let before_len = login.passkey_ids.len();
+                login
+                    .passkey_ids
+                    .retain(|id| remaining_pk_ids.contains(id.as_str()));
+                if login.passkey_ids.len() != before_len {
+                    cleaned_passkey_refs = true;
+                }
+            }
+        }
+
         let total = purged_items + purged_pks;
-        if total > 0 {
+        if total > 0 || cleaned_passkey_refs {
             self.bump_revision(now_unix);
         }
         total
@@ -1546,5 +1564,63 @@ mod tests {
             detect_vault_schema_version(&json).unwrap(),
             VaultSchemaVersion::V2
         );
+    }
+
+    #[test]
+    fn test_purge_expired_trash_cleans_orphaned_login_passkey_ids() {
+        use crate::passkey::PasskeyAlgorithm;
+
+        let mut payload = VaultPlaintextPayloadV2::default();
+        let mut login = LoginPayload::default();
+        login.username = "alice".into();
+        login.password = "Secret#123".into();
+        login.uris = vec![VaultUriEntry::base_domain("https://github.com")];
+        login.passkey_ids = vec![
+            "pk-active".into(),
+            "pk-expired".into(),
+            "pk-already-missing".into(),
+        ];
+        payload.items.push(VaultItem::new(
+            "login-1",
+            "GitHub",
+            VaultItemKind::Login(login),
+            1_000,
+        ));
+
+        let make_pk = |id: &str, trashed_at: Option<u64>| StoredPasskeyCredential {
+            credential_id_hex: id.into(),
+            rp_id: "github.com".into(),
+            user_handle_hex: "01".into(),
+            user_display_name: "Alice".into(),
+            public_key_hex: "aa".into(),
+            secret_seed_hex: "bb".into(),
+            sign_count: 1,
+            algorithm: PasskeyAlgorithm::Ed25519,
+            rp_name: "GitHub".into(),
+            user_name: "alice".into(),
+            created_at_unix: 1_000,
+            last_used_at_unix: None,
+            linked_item_id: Some("login-1".into()),
+            trashed_at,
+            audit_log: Vec::new(),
+        };
+
+        payload.passkeys.push(make_pk("pk-active", None));
+        payload.passkeys.push(make_pk("pk-expired", Some(1_000)));
+
+        let purged = payload.purge_expired_trash(1_000 + TRASH_RETENTION_SECONDS);
+        assert_eq!(purged, 1);
+        assert_eq!(payload.passkeys.len(), 1);
+        assert_eq!(payload.passkeys[0].credential_id_hex, "pk-active");
+
+        if let VaultItemKind::Login(ref l) = payload.items[0].kind {
+            assert_eq!(
+                l.passkey_ids,
+                vec!["pk-active".to_string()],
+                "Purged and already-missing passkey IDs must be removed from login.passkey_ids"
+            );
+        } else {
+            panic!("Expected login item");
+        }
     }
 }
