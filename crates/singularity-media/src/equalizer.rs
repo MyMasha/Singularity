@@ -38,6 +38,27 @@ fn db_to_linear(db: f64) -> f64 {
 /// ITU-R BS.1770-4 absolute silence gate threshold (`-70.0 LUFS`).
 const EBU_R128_ABSOLUTE_GATE_LUFS: f64 = -70.0;
 
+/// Fixed number of inline energy sub-buckets spanning the 400 ms momentary loudness window.
+const LOUDNESS_WINDOW_BUCKETS: usize = 64;
+
+#[inline]
+fn compute_smoothing_coeffs(
+    attack_ms: f64,
+    release_ms: f64,
+    sample_rate_hz: f64,
+) -> (f64, f64, f64, f64) {
+    let attack_coeff_sample = (-1.0 / ((attack_ms / 1000.0) * sample_rate_hz)).exp();
+    let release_coeff_sample = (-1.0 / ((release_ms / 1000.0) * sample_rate_hz)).exp();
+    let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
+    let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
+    (
+        attack_coeff_sample,
+        release_coeff_sample,
+        attack_coeff_full,
+        release_coeff_full,
+    )
+}
+
 /// Configuration for a single parametric equalizer band.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ParametricBandConfig {
@@ -546,10 +567,18 @@ pub struct LoudnessNormalizer {
     min_gain_db: f64,
     attack_ms: f64,
     release_ms: f64,
+    attack_coeff_sample: f64,
+    release_coeff_sample: f64,
+    attack_coeff_full: f64,
+    release_coeff_full: f64,
     stage1_pre: BiquadFilter,
     stage2_rlb: BiquadFilter,
-    energy_window: Vec<f64>,
-    window_pos: usize,
+    bucket_energies: [f64; LOUDNESS_WINDOW_BUCKETS],
+    bucket_frames: [u32; LOUDNESS_WINDOW_BUCKETS],
+    frames_per_bucket: u32,
+    bucket_pos: usize,
+    partial_energy: f64,
+    partial_frames: u32,
     filled_frames: usize,
     running_energy_sum: f64,
     current_loudness_lufs: f64,
@@ -572,6 +601,11 @@ impl LoudnessNormalizer {
             LUFS_TARGET_STREAMING
         };
         let window_frames = ((safe_sr * 0.400).round() as usize).max(1);
+        let frames_per_bucket = (window_frames / LOUDNESS_WINDOW_BUCKETS).max(1) as u32;
+        let attack_ms = 40.0;
+        let release_ms = 250.0;
+        let (attack_coeff_sample, release_coeff_sample, attack_coeff_full, release_coeff_full) =
+            compute_smoothing_coeffs(attack_ms, release_ms, safe_sr);
 
         Self {
             sample_rate_hz: safe_sr,
@@ -579,12 +613,20 @@ impl LoudnessNormalizer {
             target_lufs: safe_target,
             max_gain_db: 18.0,
             min_gain_db: -24.0,
-            attack_ms: 40.0,
-            release_ms: 250.0,
+            attack_ms,
+            release_ms,
+            attack_coeff_sample,
+            release_coeff_sample,
+            attack_coeff_full,
+            release_coeff_full,
             stage1_pre: BiquadFilter::k_weighting_stage1(safe_sr),
             stage2_rlb: BiquadFilter::k_weighting_stage2(safe_sr),
-            energy_window: vec![0.0; window_frames],
-            window_pos: 0,
+            bucket_energies: [0.0; LOUDNESS_WINDOW_BUCKETS],
+            bucket_frames: [0; LOUDNESS_WINDOW_BUCKETS],
+            frames_per_bucket,
+            bucket_pos: 0,
+            partial_energy: 0.0,
+            partial_frames: 0,
             filled_frames: 0,
             running_energy_sum: 0.0,
             current_loudness_lufs: -120.0,
@@ -622,7 +664,8 @@ impl LoudnessNormalizer {
         self.max_gain_db
     }
 
-    /// Updates sample rate, recomputes K-weighting biquads, and resizes the 400 ms sliding window.
+    /// Updates sample rate, recomputes K-weighting biquads, and retunes the 400 ms sliding window
+    /// without heap allocation.
     pub fn set_sample_rate(&mut self, sample_rate_hz: u32) {
         let safe_sr = sanitize_sample_rate(sample_rate_hz as f64);
         if (self.sample_rate_hz - safe_sr).abs() < f64::EPSILON {
@@ -632,7 +675,13 @@ impl LoudnessNormalizer {
         self.stage1_pre = BiquadFilter::k_weighting_stage1(safe_sr);
         self.stage2_rlb = BiquadFilter::k_weighting_stage2(safe_sr);
         let window_frames = ((safe_sr * 0.400).round() as usize).max(1);
-        self.energy_window = vec![0.0; window_frames];
+        self.frames_per_bucket = (window_frames / LOUDNESS_WINDOW_BUCKETS).max(1) as u32;
+        let (attack_coeff_sample, release_coeff_sample, attack_coeff_full, release_coeff_full) =
+            compute_smoothing_coeffs(self.attack_ms, self.release_ms, safe_sr);
+        self.attack_coeff_sample = attack_coeff_sample;
+        self.release_coeff_sample = release_coeff_sample;
+        self.attack_coeff_full = attack_coeff_full;
+        self.release_coeff_full = release_coeff_full;
         self.reset();
     }
 
@@ -644,8 +693,11 @@ impl LoudnessNormalizer {
     pub fn reset(&mut self) {
         self.stage1_pre.reset();
         self.stage2_rlb.reset();
-        self.energy_window.fill(0.0);
-        self.window_pos = 0;
+        self.bucket_energies.fill(0.0);
+        self.bucket_frames.fill(0);
+        self.bucket_pos = 0;
+        self.partial_energy = 0.0;
+        self.partial_frames = 0;
         self.filled_frames = 0;
         self.running_energy_sum = 0.0;
         self.current_loudness_lufs = -120.0;
@@ -669,12 +721,11 @@ impl LoudnessNormalizer {
             return;
         }
 
-        let attack_coeff_sample = (-1.0 / ((self.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let release_coeff_sample =
-            (-1.0 / ((self.release_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
-        let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
-        let window_len = self.energy_window.len().max(1);
+        let attack_coeff_sample = self.attack_coeff_sample;
+        let release_coeff_sample = self.release_coeff_sample;
+        let attack_coeff_full = self.attack_coeff_full;
+        let release_coeff_full = self.release_coeff_full;
+        let frames_per_bucket = self.frames_per_bucket.max(1);
 
         let mut orig_l = [0.0f64; DSP_BLOCK_FRAMES];
         let mut orig_r = [0.0f64; DSP_BLOCK_FRAMES];
@@ -707,26 +758,43 @@ impl LoudnessNormalizer {
             self.stage2_rlb
                 .process_stereo_block(&mut kw_l[..n], &mut kw_r[..n]);
 
-            // 2. Sliding 400 ms mean-square energy window with periodic exact resummation
+            // 2. Fixed 64-bucket inline 400 ms mean-square energy ring buffer with exact resummation
             for i in 0..n {
                 let frame_energy = kw_l[i] * kw_l[i] + kw_r[i] * kw_r[i];
-                let evicted = self.energy_window[self.window_pos];
-                self.energy_window[self.window_pos] = frame_energy;
-                self.window_pos += 1;
-                if self.filled_frames < window_len {
-                    self.filled_frames += 1;
-                }
-                if self.window_pos >= window_len {
-                    self.window_pos = 0;
-                    self.running_energy_sum = self.energy_window.iter().sum::<f64>().max(0.0);
-                } else {
-                    self.running_energy_sum =
-                        (self.running_energy_sum - evicted + frame_energy).max(0.0);
+                self.partial_energy += frame_energy;
+                self.partial_frames += 1;
+                if self.partial_frames >= frames_per_bucket {
+                    let committed_energy = self.partial_energy;
+                    let committed_frames = self.partial_frames;
+                    let evicted_energy = self.bucket_energies[self.bucket_pos];
+                    let evicted_frames = self.bucket_frames[self.bucket_pos] as usize;
+                    self.bucket_energies[self.bucket_pos] = committed_energy;
+                    self.bucket_frames[self.bucket_pos] = committed_frames;
+                    self.filled_frames = self
+                        .filled_frames
+                        .saturating_sub(evicted_frames)
+                        .saturating_add(committed_frames as usize);
+                    self.partial_energy = 0.0;
+                    self.partial_frames = 0;
+                    self.bucket_pos += 1;
+                    if self.bucket_pos >= LOUDNESS_WINDOW_BUCKETS {
+                        self.bucket_pos = 0;
+                        self.running_energy_sum =
+                            self.bucket_energies.iter().sum::<f64>().max(0.0);
+                    } else {
+                        self.running_energy_sum =
+                            (self.running_energy_sum - evicted_energy + committed_energy).max(0.0);
+                    }
                 }
             }
 
             // 3. Decimated control-rate loudness + smoothed makeup gain (1x per 32 frames)
-            let mean_square = self.running_energy_sum / (self.filled_frames as f64);
+            let total_frames = self.filled_frames + (self.partial_frames as usize);
+            let mean_square = if total_frames > 0 {
+                (self.running_energy_sum + self.partial_energy).max(0.0) / (total_frames as f64)
+            } else {
+                0.0
+            };
             let measured_lufs = if mean_square > 1e-12 {
                 -0.691 + 10.0 * mean_square.log10()
             } else {
@@ -873,6 +941,10 @@ impl CompressorConfig {
 pub struct DynamicRangeCompressor {
     sample_rate_hz: f64,
     config: CompressorConfig,
+    attack_coeff_sample: f64,
+    release_coeff_sample: f64,
+    attack_coeff_full: f64,
+    release_coeff_full: f64,
     smoothed_gain_reduction_db: f64,
 }
 
@@ -888,11 +960,33 @@ impl DynamicRangeCompressor {
     }
 
     pub fn with_config(sample_rate_hz: f64, config: CompressorConfig) -> Self {
+        let safe_sr = sanitize_sample_rate(sample_rate_hz);
+        let safe_cfg = config.sanitized();
+        let (attack_coeff_sample, release_coeff_sample, attack_coeff_full, release_coeff_full) =
+            compute_smoothing_coeffs(safe_cfg.attack_ms, safe_cfg.release_ms, safe_sr);
         Self {
-            sample_rate_hz: sanitize_sample_rate(sample_rate_hz),
-            config: config.sanitized(),
+            sample_rate_hz: safe_sr,
+            config: safe_cfg,
+            attack_coeff_sample,
+            release_coeff_sample,
+            attack_coeff_full,
+            release_coeff_full,
             smoothed_gain_reduction_db: 0.0,
         }
+    }
+
+    #[inline]
+    fn recompute_smoothing_coeffs(&mut self) {
+        let (attack_coeff_sample, release_coeff_sample, attack_coeff_full, release_coeff_full) =
+            compute_smoothing_coeffs(
+                self.config.attack_ms,
+                self.config.release_ms,
+                self.sample_rate_hz,
+            );
+        self.attack_coeff_sample = attack_coeff_sample;
+        self.release_coeff_sample = release_coeff_sample;
+        self.attack_coeff_full = attack_coeff_full;
+        self.release_coeff_full = release_coeff_full;
     }
 
     /// Creates a pre-configured Night Mode compressor.
@@ -911,6 +1005,7 @@ impl DynamicRangeCompressor {
 
     pub fn apply_config(&mut self, config: CompressorConfig) {
         self.config = config.sanitized();
+        self.recompute_smoothing_coeffs();
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -936,12 +1031,14 @@ impl DynamicRangeCompressor {
     pub fn set_attack_ms(&mut self, attack_ms: f64) {
         if attack_ms.is_finite() {
             self.config.attack_ms = attack_ms.clamp(0.5, 200.0);
+            self.recompute_smoothing_coeffs();
         }
     }
 
     pub fn set_release_ms(&mut self, release_ms: f64) {
         if release_ms.is_finite() {
             self.config.release_ms = release_ms.clamp(10.0, 2000.0);
+            self.recompute_smoothing_coeffs();
         }
     }
 
@@ -953,6 +1050,7 @@ impl DynamicRangeCompressor {
 
     pub fn set_sample_rate(&mut self, sample_rate_hz: u32) {
         self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz as f64);
+        self.recompute_smoothing_coeffs();
     }
 
     pub fn sample_rate_hz(&self) -> f64 {
@@ -974,12 +1072,10 @@ impl DynamicRangeCompressor {
             return;
         }
 
-        let attack_coeff_sample =
-            (-1.0 / ((self.config.attack_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let release_coeff_sample =
-            (-1.0 / ((self.config.release_ms / 1000.0) * self.sample_rate_hz)).exp();
-        let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
-        let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
+        let attack_coeff_sample = self.attack_coeff_sample;
+        let release_coeff_sample = self.release_coeff_sample;
+        let attack_coeff_full = self.attack_coeff_full;
+        let release_coeff_full = self.release_coeff_full;
         let threshold = self.config.threshold_db;
         let inv_ratio_minus_one = (1.0 / self.config.ratio) - 1.0;
         let knee = self.config.knee_db;
@@ -1407,5 +1503,89 @@ mod tests {
         mgr.process_tab_pcm(10, &mut tab10_pcm);
         mgr.process_tab_pcm(99, &mut tab99_pcm);
         assert!(tab10_pcm[0].abs() > tab99_pcm[0].abs() * 2.0);
+    }
+
+    #[test]
+    fn test_loudness_normalizer_inline_size_fragmented_buffers_and_sample_rate_switches() {
+        assert!(
+            std::mem::size_of::<LoudnessNormalizer>() < 2048,
+            "LoudnessNormalizer inline size too large: {} bytes",
+            std::mem::size_of::<LoudnessNormalizer>()
+        );
+
+        let mut norm = LoudnessNormalizer::new(48000.0, LUFS_TARGET_STREAMING);
+        // Process 1.0s of 1 kHz sine in tiny fragmented 7-frame callbacks (14 f32 samples/call)
+        let sr = 48000.0;
+        let total_frames = 48_000usize;
+        let mut frame_idx = 0usize;
+        let mut chunk = [0.0f32; 14];
+        while frame_idx < total_frames {
+            let n = (total_frames - frame_idx).min(7);
+            for i in 0..n {
+                let s = (0.04 * (2.0 * PI * 1000.0 * ((frame_idx + i) as f64) / sr).sin()) as f32;
+                chunk[i * 2] = s;
+                chunk[i * 2 + 1] = s;
+            }
+            norm.process_interleaved_stereo_pcm(&mut chunk[..n * 2]);
+            for &s in &chunk[..n * 2] {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+            }
+            frame_idx += n;
+        }
+        assert!(
+            norm.current_loudness_lufs() > -31.0 && norm.current_loudness_lufs() < -25.0,
+            "Fragmented 48 kHz measured LUFS out of range: {}",
+            norm.current_loudness_lufs()
+        );
+        assert!(
+            norm.current_gain_db() > 10.0,
+            "Fragmented 48 kHz expected positive gain, got {} dB",
+            norm.current_gain_db()
+        );
+
+        // Switch sample rates dynamically: 48000 -> 96000 -> 384000 (0 heap allocations)
+        for next_sr in [96_000u32, 384_000u32] {
+            norm.set_sample_rate(next_sr);
+            assert_eq!(norm.sample_rate_hz(), next_sr as f64);
+            let expected_fpb =
+                ((((next_sr as f64) * 0.400).round() as usize).max(1) / LOUDNESS_WINDOW_BUCKETS)
+                    .max(1) as u32;
+            assert_eq!(norm.frames_per_bucket, expected_fpb);
+
+            // Feed 0.6s of steady -28 dBFS 1 kHz sine at the new sample rate and check convergence
+            let sr_f = next_sr as f64;
+            let frames = (sr_f * 0.6) as usize;
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (0.04 * (2.0 * PI * 1000.0 * (i as f64) / sr_f).sin()) as f32;
+                buf.push(s);
+                buf.push(s);
+            }
+            norm.process_interleaved_stereo_pcm(&mut buf);
+            assert!(
+                norm.current_loudness_lufs() > -31.0 && norm.current_loudness_lufs() < -25.0,
+                "Measured LUFS at {} Hz out of range: {}",
+                next_sr,
+                norm.current_loudness_lufs()
+            );
+            assert!(
+                norm.current_gain_db() > 8.0,
+                "Expected positive makeup gain at {} Hz, got {} dB",
+                next_sr,
+                norm.current_gain_db()
+            );
+        }
+
+        // Verify cached smoothing coefficients update on DynamicRangeCompressor parameter mutations
+        let mut comp = DynamicRangeCompressor::night_mode(48000.0);
+        let c_orig = (comp.attack_coeff_full, comp.release_coeff_full);
+        comp.set_attack_ms(50.0);
+        comp.set_release_ms(500.0);
+        assert_ne!(comp.attack_coeff_full, c_orig.0);
+        assert_ne!(comp.release_coeff_full, c_orig.1);
+        let c_48k = (comp.attack_coeff_full, comp.release_coeff_full);
+        comp.set_sample_rate(96_000);
+        assert_ne!(comp.attack_coeff_full, c_48k.0);
+        assert_ne!(comp.release_coeff_full, c_48k.1);
     }
 }

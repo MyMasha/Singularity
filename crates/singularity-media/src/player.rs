@@ -3,6 +3,8 @@
 //! Local Media Track Metadata, and Pure-Rust SRT / ASS / WebVTT Subtitle Parsing & Conversion.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Safe fallback viewport dimensions when physical screen/viewport geometry is not supplied.
 pub const DEFAULT_VIEWPORT_WIDTH_PX: u32 = 1280;
@@ -521,9 +523,31 @@ impl SubtitleCue {
     }
 }
 
-fn strip_bom_and_normalize_newlines(input: &str) -> String {
+fn strip_bom_and_normalize_newlines(input: &str) -> Cow<'_, str> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    trimmed.replace("\r\n", "\n").replace('\r', "\n")
+    if !trimmed.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&trimmed[chunk_start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&trimmed[chunk_start..]);
+    Cow::Owned(out)
 }
 
 /// Parses `HH:MM:SS,mmm`, `HH:MM:SS.mmm`, `MM:SS.mmm`, or `H:MM:SS.cc` (ASS centiseconds) into ms.
@@ -539,17 +563,19 @@ fn parse_subtitle_timestamp_ms(token: &str) -> Option<u64> {
         (clean, None)
     };
 
-    let parts: Vec<&str> = hms_part.split(':').collect();
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [h, m, s] => (
-            h.trim().parse::<u64>().ok()?,
-            m.trim().parse::<u64>().ok()?,
-            s.trim().parse::<u64>().ok()?,
+    let mut parts = hms_part.split(':');
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let (hours, minutes, seconds) = match (parts.next(), parts.next()) {
+        (Some(p3), None) => (
+            p1.trim().parse::<u64>().ok()?,
+            p2.trim().parse::<u64>().ok()?,
+            p3.trim().parse::<u64>().ok()?,
         ),
-        [m, s] => (
+        (None, None) => (
             0u64,
-            m.trim().parse::<u64>().ok()?,
-            s.trim().parse::<u64>().ok()?,
+            p1.trim().parse::<u64>().ok()?,
+            p2.trim().parse::<u64>().ok()?,
         ),
         _ => return None,
     };
@@ -557,16 +583,23 @@ fn parse_subtitle_timestamp_ms(token: &str) -> Option<u64> {
     let ms = match frac_part {
         None => 0u64,
         Some(f) => {
-            let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
-            if digits.is_empty() {
-                0
-            } else {
-                let raw = digits.parse::<u64>().ok()?;
-                match digits.len() {
-                    1 => raw * 100,
-                    2 => raw * 10,
-                    _ => raw,
+            let mut raw = 0u64;
+            let mut count = 0u8;
+            for &b in f.as_bytes() {
+                if !b.is_ascii_digit() {
+                    break;
                 }
+                raw = raw * 10 + (b - b'0') as u64;
+                count += 1;
+                if count == 3 {
+                    break;
+                }
+            }
+            match count {
+                0 => 0,
+                1 => raw * 100,
+                2 => raw * 10,
+                _ => raw,
             }
         }
     };
@@ -589,26 +622,41 @@ fn parse_cue_timing_line(line: &str) -> Option<(u64, u64)> {
     Some((start_ms, end_ms.max(start_ms)))
 }
 
+fn collect_trimmed_cue_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let trimmed_end = line.trim_end();
+        if text.is_empty() {
+            let first = trimmed_end.trim_start();
+            if first.is_empty() {
+                continue;
+            }
+            text.push_str(first);
+        } else {
+            text.push('\n');
+            text.push_str(trimmed_end);
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
 /// Parses SubRip (`.srt`) subtitle content into [`SubtitleCue`] entries.
 pub fn parse_srt(input: &str) -> Vec<SubtitleCue> {
     let normalized = strip_bom_and_normalize_newlines(input);
     let mut cues = Vec::new();
 
     for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block.lines().collect();
-        let Some(timing_idx) = lines.iter().position(|l| l.contains("-->")) else {
+        let mut lines = block.lines();
+        let Some(timing_line) = lines.find(|l| l.contains("-->")) else {
             continue;
         };
-        let Some((start_ms, end_ms)) = parse_cue_timing_line(lines[timing_idx]) else {
+        let Some((start_ms, end_ms)) = parse_cue_timing_line(timing_line) else {
             continue;
         };
-        let text = lines[timing_idx + 1..]
-            .iter()
-            .map(|l| l.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
+        let text = collect_trimmed_cue_lines(lines);
         if !text.is_empty() {
             cues.push(SubtitleCue {
                 start_ms,
@@ -624,64 +672,78 @@ pub fn parse_srt(input: &str) -> Vec<SubtitleCue> {
 
 /// Strips ASS/SSA `{...}` override blocks and translates `\N`, `\n`, and `\h` escape sequences.
 fn clean_ass_dialogue_text(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let mut stripped = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    let mut no_more_closing_brace = false;
 
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == '}') {
-                i = i + 1 + rel_close + 1;
-                continue;
-            }
-            // No closing '}' remains anywhere: consume the remainder in a single O(N) pass.
-            while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    match chars[i + 1] {
-                        'N' | 'n' => {
-                            stripped.push('\n');
-                            i += 2;
-                            continue;
-                        }
-                        'h' => {
-                            stripped.push(' ');
-                            i += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if !no_more_closing_brace => {
+                stripped.push_str(&raw[chunk_start..i]);
+                if let Some(rel_close) = raw[i + 1..].find('}') {
+                    i = i + 1 + rel_close + 1;
+                    chunk_start = i;
+                } else {
+                    // No closing '}' remains anywhere: consume the remainder linearly in O(N).
+                    no_more_closing_brace = true;
+                    chunk_start = i;
+                    i += 1;
                 }
-                stripped.push(chars[i]);
-                i += 1;
             }
-            break;
-        }
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'N' | 'n' => {
+            b'\\' if i + 1 < bytes.len() => match bytes[i + 1] {
+                b'N' | b'n' => {
+                    stripped.push_str(&raw[chunk_start..i]);
                     stripped.push('\n');
                     i += 2;
-                    continue;
+                    chunk_start = i;
                 }
-                'h' => {
+                b'h' => {
+                    stripped.push_str(&raw[chunk_start..i]);
                     stripped.push(' ');
                     i += 2;
-                    continue;
+                    chunk_start = i;
                 }
-                _ => {}
+                _ => {
+                    i += 1;
+                }
+            },
+            _ => {
+                i += 1;
             }
         }
-        stripped.push(chars[i]);
-        i += 1;
+    }
+    stripped.push_str(&raw[chunk_start..]);
+
+    if !stripped.as_bytes().contains(&b'\n') {
+        let trimmed = stripped.trim();
+        return if trimmed.len() == stripped.len() {
+            stripped
+        } else {
+            trimmed.to_string()
+        };
     }
 
-    stripped
-        .lines()
-        .map(|l| l.trim())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(stripped.len());
+    let mut started = false;
+    for line in stripped.lines() {
+        let t = line.trim();
+        if !started {
+            if t.is_empty() {
+                continue;
+            }
+            started = true;
+            out.push_str(t);
+        } else {
+            out.push('\n');
+            out.push_str(t);
+        }
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 /// Parses SubStation Alpha / Advanced SubStation Alpha (`.ssa` / `.ass`) subtitle content
@@ -715,44 +777,73 @@ pub fn parse_ass(input: &str) -> Vec<SubtitleCue> {
         }
 
         if let Some(rest) = strip_ascii_prefix_ignore_case(line, "format:") {
-            let cols: Vec<String> = rest
-                .split(',')
-                .map(|c| c.trim().to_ascii_lowercase())
-                .collect();
-            if cols.len() >= 3 {
-                total_cols = cols.len();
-                if let Some(pos) = cols.iter().position(|c| c == "start") {
+            let mut col_count = 0usize;
+            let mut found_start = None;
+            let mut found_end = None;
+            let mut found_style = None;
+            let mut found_text = None;
+            for (idx, col) in rest.split(',').enumerate() {
+                col_count = idx + 1;
+                let name = col.trim();
+                if found_start.is_none() && name.eq_ignore_ascii_case("start") {
+                    found_start = Some(idx);
+                } else if found_end.is_none() && name.eq_ignore_ascii_case("end") {
+                    found_end = Some(idx);
+                } else if found_style.is_none() && name.eq_ignore_ascii_case("style") {
+                    found_style = Some(idx);
+                } else if found_text.is_none() && name.eq_ignore_ascii_case("text") {
+                    found_text = Some(idx);
+                }
+            }
+            if col_count >= 3 {
+                total_cols = col_count;
+                if let Some(pos) = found_start {
                     start_col = pos;
                 }
-                if let Some(pos) = cols.iter().position(|c| c == "end") {
+                if let Some(pos) = found_end {
                     end_col = pos;
                 }
-                style_col = cols.iter().position(|c| c == "style");
-                if let Some(pos) = cols.iter().position(|c| c == "text") {
-                    text_col = pos;
-                } else {
-                    text_col = total_cols - 1;
-                }
+                style_col = found_style;
+                text_col = found_text.unwrap_or(total_cols - 1);
             }
             continue;
         }
 
         if let Some(rest) = strip_ascii_prefix_ignore_case(line, "dialogue:") {
-            let fields: Vec<&str> = rest.trim_start().splitn(total_cols, ',').collect();
-            if fields.len() <= start_col || fields.len() <= end_col || fields.len() <= text_col {
-                continue;
+            let mut start_field = None;
+            let mut end_field = None;
+            let mut style_field = None;
+            let mut text_field = None;
+            for (idx, field) in rest.trim_start().splitn(total_cols, ',').enumerate() {
+                if idx == start_col {
+                    start_field = Some(field);
+                }
+                if idx == end_col {
+                    end_field = Some(field);
+                }
+                if style_col == Some(idx) {
+                    style_field = Some(field);
+                }
+                if idx == text_col {
+                    text_field = Some(field);
+                }
             }
-            let Some(start_ms) = parse_subtitle_timestamp_ms(fields[start_col]) else {
+            let (Some(start_str), Some(end_str), Some(text_str)) =
+                (start_field, end_field, text_field)
+            else {
                 continue;
             };
-            let Some(end_ms) = parse_subtitle_timestamp_ms(fields[end_col]) else {
+            let Some(start_ms) = parse_subtitle_timestamp_ms(start_str) else {
                 continue;
             };
-            let style_name = style_col
-                .and_then(|idx| fields.get(idx))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let text = clean_ass_dialogue_text(fields[text_col]);
+            let Some(end_ms) = parse_subtitle_timestamp_ms(end_str) else {
+                continue;
+            };
+            let style_name = style_field
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let text = clean_ass_dialogue_text(text_str);
             if !text.is_empty() {
                 cues.push(SubtitleCue {
                     start_ms,
@@ -795,20 +886,14 @@ pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
             continue;
         }
 
-        let lines: Vec<&str> = block.lines().collect();
-        let Some(timing_idx) = lines.iter().position(|l| l.contains("-->")) else {
+        let mut lines = block.lines();
+        let Some(timing_line) = lines.find(|l| l.contains("-->")) else {
             continue;
         };
-        let Some((start_ms, end_ms)) = parse_cue_timing_line(lines[timing_idx]) else {
+        let Some((start_ms, end_ms)) = parse_cue_timing_line(timing_line) else {
             continue;
         };
-        let text = lines[timing_idx + 1..]
-            .iter()
-            .map(|l| l.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
+        let text = collect_trimmed_cue_lines(lines);
         if !text.is_empty() {
             cues.push(SubtitleCue {
                 start_ms,
@@ -822,19 +907,25 @@ pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
     cues
 }
 
-/// Formats millisecond duration as a WebVTT timestamp (`HH:MM:SS.mmm`).
-fn format_webvtt_timestamp(ms: u64) -> String {
+/// Writes millisecond duration as a WebVTT timestamp (`HH:MM:SS.mmm`) directly into `out`.
+fn write_webvtt_timestamp(out: &mut String, ms: u64) {
     let hours = ms / 3_600_000;
     let minutes = (ms % 3_600_000) / 60_000;
     let seconds = (ms % 60_000) / 1_000;
     let millis = ms % 1_000;
-    format!("{:02}:{:02}:{:02}.{:03}", hours, minutes, seconds, millis)
+    let _ = write!(out, "{:02}:{:02}:{:02}.{:03}", hours, minutes, seconds, millis);
 }
 
 /// Converts normalized [`SubtitleCue`] entries into a spec-compliant WebVTT document,
 /// applying an optional signed `sync_offset_ms` (`±ms`) shift.
 pub fn format_as_webvtt(cues: &[SubtitleCue], sync_offset_ms: i64) -> String {
-    let mut out = String::from("WEBVTT\n\n");
+    let estimated_cap = 8usize.saturating_add(
+        cues.iter()
+            .map(|c| 34usize.saturating_add(c.text.len()))
+            .sum::<usize>(),
+    );
+    let mut out = String::with_capacity(estimated_cap);
+    out.push_str("WEBVTT\n\n");
 
     for cue in cues {
         let shifted_end_i128 = (cue.end_ms as i128) + (sync_offset_ms as i128);
@@ -845,22 +936,24 @@ pub fn format_as_webvtt(cues: &[SubtitleCue], sync_offset_ms: i64) -> String {
             ((cue.start_ms as i128) + (sync_offset_ms as i128)).clamp(0, u64::MAX as i128) as u64;
         let shifted_end = shifted_end_i128.clamp(shifted_start as i128, u64::MAX as i128) as u64;
 
-        let clean_text: String = cue
+        let mut lines = cue
             .text
             .lines()
             .map(|l| l.trim_end())
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if clean_text.is_empty() {
+            .filter(|l| !l.is_empty());
+        let Some(first_line) = lines.next() else {
             continue;
-        }
+        };
 
-        out.push_str(&format_webvtt_timestamp(shifted_start));
+        write_webvtt_timestamp(&mut out, shifted_start);
         out.push_str(" --> ");
-        out.push_str(&format_webvtt_timestamp(shifted_end));
+        write_webvtt_timestamp(&mut out, shifted_end);
         out.push('\n');
-        out.push_str(&clean_text);
+        out.push_str(first_line);
+        for line in lines {
+            out.push('\n');
+            out.push_str(line);
+        }
         out.push_str("\n\n");
     }
 
@@ -1072,5 +1165,52 @@ Dialogue: 0,0:00:02.00,0:00:05.00,Sign,,0,0,0,,Intro\hCard
         );
         assert_eq!(parsed[0].start_ms, u64::MAX - 100);
         assert_eq!(parsed[0].end_ms, u64::MAX);
+    }
+
+    #[test]
+    fn test_subtitle_fractional_timestamps_newlines_and_multibyte_ass_cleaning() {
+        // 1-, 2-, 3-, and 6-digit fractional timestamps + MM:SS + no fraction
+        assert_eq!(parse_subtitle_timestamp_ms("00:00:01,5"), Some(1_500));
+        assert_eq!(parse_subtitle_timestamp_ms("00:00:01.25"), Some(1_250));
+        assert_eq!(parse_subtitle_timestamp_ms("00:00:01,125"), Some(1_125));
+        assert_eq!(parse_subtitle_timestamp_ms("00:00:01.987654"), Some(1_987));
+        assert_eq!(parse_subtitle_timestamp_ms("02:03.05"), Some(123_050));
+        assert_eq!(parse_subtitle_timestamp_ms("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_subtitle_timestamp_ms("00:00:01."), Some(1_000));
+        assert_eq!(parse_subtitle_timestamp_ms("01:02:03:04"), None);
+        assert_eq!(parse_subtitle_timestamp_ms("invalid"), None);
+
+        // strip_bom_and_normalize_newlines: Borrowed when no '\r', Owned when '\r' or '\r\n'
+        let lf_only = strip_bom_and_normalize_newlines("\u{FEFF}line1\nline2\n");
+        assert!(matches!(lf_only, Cow::Borrowed("line1\nline2\n")));
+
+        let crlf = strip_bom_and_normalize_newlines("\u{FEFF}éàü\r\n日本語\r\n");
+        assert!(matches!(crlf, Cow::Owned(_)));
+        assert_eq!(crlf.as_ref(), "éàü\n日本語\n");
+
+        let cr_only = strip_bom_and_normalize_newlines("a\rb\r\rc");
+        assert_eq!(cr_only.as_ref(), "a\nb\n\nc");
+
+        // SRT with pure '\r' line endings
+        let srt_cr = "1\r00:00:01,5 --> 00:00:02.25\rLine 1\rLine 2\r\r2\r00:00:03.123456 --> 00:00:04,999\rSecond\r";
+        let cues_cr = parse_srt(srt_cr);
+        assert_eq!(cues_cr.len(), 2);
+        assert_eq!(cues_cr[0].start_ms, 1_500);
+        assert_eq!(cues_cr[0].end_ms, 2_250);
+        assert_eq!(cues_cr[0].text, "Line 1\nLine 2");
+        assert_eq!(cues_cr[1].start_ms, 3_123);
+        assert_eq!(cues_cr[1].end_ms, 4_999);
+        assert_eq!(cues_cr[1].text, "Second");
+
+        // Multi-byte Unicode around {...}, inside {...}, and around \N / \n / \h in ASS
+        assert_eq!(
+            clean_ass_dialogue_text(r"日本語{\i1\fnＭＳ ゴシック}éàü\N  🔥\hfin  \n  «suite»"),
+            "日本語éàü\n🔥 fin\n«suite»"
+        );
+        // Unclosed brace surrounded by multi-byte Unicode
+        assert_eq!(
+            clean_ass_dialogue_text(r"こんにちは{unclosed\N世界\h✨"),
+            "こんにちは{unclosed\n世界 ✨"
+        );
     }
 }

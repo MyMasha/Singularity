@@ -885,6 +885,34 @@ fn encode_ebml_vint_size_stack(size: u64) -> ([u8; 8], usize) {
     }
 }
 
+fn ebml_vint_size_len(size: u64) -> usize {
+    if size < 0x7F {
+        1
+    } else if size < 0x3FFF {
+        2
+    } else if size < 0x1F_FFFF {
+        3
+    } else if size < 0x0FFF_FFFF {
+        4
+    } else {
+        8
+    }
+}
+
+fn ebml_uint_element_len(id_len: usize, value: u64) -> usize {
+    let val_len = if value == 0 {
+        1
+    } else {
+        8 - (value.leading_zeros() as usize / 8)
+    };
+    id_len + ebml_vint_size_len(val_len as u64) + val_len
+}
+
+fn ebml_simple_block_len(packet_len: usize) -> usize {
+    let payload_len = 4usize.saturating_add(packet_len);
+    1 + ebml_vint_size_len(payload_len as u64) + payload_len
+}
+
 fn push_ebml_vint_size(out: &mut Vec<u8>, size: u64) {
     let (buf, len) = encode_ebml_vint_size_stack(size);
     out.extend_from_slice(&buf[..len]);
@@ -913,9 +941,10 @@ fn push_ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
 
 fn push_ebml_simple_block(out: &mut Vec<u8>, rel_i16: i16, is_keyframe: bool, packet_bytes: &[u8]) {
     let payload_len = 4usize.saturating_add(packet_bytes.len());
-    out.reserve(1 + 8 + payload_len);
+    let (vint, vint_len) = encode_ebml_vint_size_stack(payload_len as u64);
+    out.reserve(1 + vint_len + payload_len);
     out.push(0xA3); // SimpleBlock ID
-    push_ebml_vint_size(out, payload_len as u64);
+    out.extend_from_slice(&vint[..vint_len]);
     out.push(0x81); // Track Number 1 as VINT
     out.extend_from_slice(&rel_i16.to_be_bytes());
     out.push(if is_keyframe { 0x80 } else { 0x00 });
@@ -991,6 +1020,13 @@ fn build_ebml_info_and_tracks(
     out
 }
 
+struct EbmlClusterSpan {
+    start_idx: usize,
+    end_idx: usize,
+    base_ts_ms: u64,
+    body_len: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mux_ebml_matroska_container(
     packets: &[RamPacket],
@@ -1012,49 +1048,68 @@ fn mux_ebml_matroska_container(
         channels,
     );
 
-    // Segment body = Info + Tracks + Cluster(s) (ID 0x1F43B675) written directly without double-copying
-    let total_payload: usize = packets.iter().map(|p| p.data.len()).sum();
-    let estimated_clusters = total_payload
-        .saturating_add(packets.len().saturating_mul(16))
-        .saturating_add(64);
-    let mut segment_body = Vec::with_capacity(info_and_tracks.len().saturating_add(estimated_clusters));
-    segment_body.extend_from_slice(&info_and_tracks);
+    // Pass 1: O(packets.len()) cluster partitioning and exact byte-length accounting
+    let mut clusters: Vec<EbmlClusterSpan> = Vec::with_capacity(1);
+    let mut cur_start = 0usize;
+    let mut cur_base_ts_ms: u64 = packets.first().map(|p| p.meta.pts_ms).unwrap_or(0);
+    let mut cur_body_len = ebml_uint_element_len(1, cur_base_ts_ms);
 
-    let mut cluster_base_ts_ms: u64 = packets.first().map(|p| p.meta.pts_ms).unwrap_or(0);
-    let mut current_cluster_body = Vec::with_capacity(estimated_clusters.min(256 * 1024));
-    push_ebml_uint(&mut current_cluster_body, &[0xE7], cluster_base_ts_ms);
-
-    for pkt in packets {
+    for (idx, pkt) in packets.iter().enumerate() {
         let abs_ts_ms = pkt.meta.pts_ms;
-        if abs_ts_ms < cluster_base_ts_ms
-            || abs_ts_ms.saturating_sub(cluster_base_ts_ms) > i16::MAX as u64
+        if abs_ts_ms < cur_base_ts_ms
+            || abs_ts_ms.saturating_sub(cur_base_ts_ms) > i16::MAX as u64
         {
-            push_ebml_element(
-                &mut segment_body,
-                &[0x1F, 0x43, 0xB6, 0x75],
-                &current_cluster_body,
-            );
-            current_cluster_body.clear();
-            cluster_base_ts_ms = abs_ts_ms;
-            push_ebml_uint(&mut current_cluster_body, &[0xE7], cluster_base_ts_ms);
+            clusters.push(EbmlClusterSpan {
+                start_idx: cur_start,
+                end_idx: idx,
+                base_ts_ms: cur_base_ts_ms,
+                body_len: cur_body_len,
+            });
+            cur_start = idx;
+            cur_base_ts_ms = abs_ts_ms;
+            cur_body_len = ebml_uint_element_len(1, cur_base_ts_ms);
         }
-        let rel_i16 = (abs_ts_ms - cluster_base_ts_ms) as i16;
-        push_ebml_simple_block(
-            &mut current_cluster_body,
-            rel_i16,
-            pkt.meta.is_keyframe,
-            &pkt.data,
-        );
+        cur_body_len = cur_body_len.saturating_add(ebml_simple_block_len(pkt.data.len()));
     }
-    push_ebml_element(
-        &mut segment_body,
-        &[0x1F, 0x43, 0xB6, 0x75],
-        &current_cluster_body,
-    );
+    clusters.push(EbmlClusterSpan {
+        start_idx: cur_start,
+        end_idx: packets.len(),
+        base_ts_ms: cur_base_ts_ms,
+        body_len: cur_body_len,
+    });
 
-    let mut out = Vec::with_capacity(ebml_header.len() + segment_body.len() + 16);
+    let mut segment_body_len = info_and_tracks.len();
+    for cluster in &clusters {
+        segment_body_len = segment_body_len
+            .saturating_add(4)
+            .saturating_add(ebml_vint_size_len(cluster.body_len as u64))
+            .saturating_add(cluster.body_len);
+    }
+    let total_len = ebml_header
+        .len()
+        .saturating_add(4)
+        .saturating_add(ebml_vint_size_len(segment_body_len as u64))
+        .saturating_add(segment_body_len);
+
+    // Pass 2: Single exact-capacity allocation and direct write of EBML + Segment + Clusters
+    let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&ebml_header);
-    push_ebml_element(&mut out, &[0x18, 0x53, 0x80, 0x67], &segment_body);
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]); // Segment ID
+    push_ebml_vint_size(&mut out, segment_body_len as u64);
+    out.extend_from_slice(&info_and_tracks);
+
+    for cluster in &clusters {
+        out.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75]); // Cluster ID
+        push_ebml_vint_size(&mut out, cluster.body_len as u64);
+        let body_start = out.len();
+        push_ebml_uint(&mut out, &[0xE7], cluster.base_ts_ms);
+        for pkt in &packets[cluster.start_idx..cluster.end_idx] {
+            let rel_i16 = (pkt.meta.pts_ms - cluster.base_ts_ms) as i16;
+            push_ebml_simple_block(&mut out, rel_i16, pkt.meta.is_keyframe, &pkt.data);
+        }
+        debug_assert_eq!(out.len() - body_start, cluster.body_len);
+    }
+    debug_assert_eq!(out.len(), total_len);
     out
 }
 
@@ -1117,45 +1172,52 @@ fn mux_wav_pcm_container(
 // ISO BMFF / MP4 Binary Muxer (ISO/IEC 14496-12: ftyp + mdat + moov)
 // ============================================================================
 
-fn build_mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let total_size_u64 = 8u64.saturating_add(payload.len() as u64);
-    if total_size_u64 <= u32::MAX as u64 {
-        let total_size = total_size_u64 as u32;
-        let mut b = Vec::with_capacity(total_size as usize);
-        b.extend_from_slice(&total_size.to_be_bytes());
-        b.extend_from_slice(box_type);
-        b.extend_from_slice(payload);
-        b
+fn write_mp4_box<F: FnOnce(&mut Vec<u8>)>(out: &mut Vec<u8>, box_type: &[u8; 4], write_payload: F) {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(box_type);
+    write_payload(out);
+    let box_size_u64 = (out.len() - start) as u64;
+    if box_size_u64 <= u32::MAX as u64 {
+        out[start..start + 4].copy_from_slice(&(box_size_u64 as u32).to_be_bytes());
     } else {
         // ISO/IEC 14496-12 Section 4.2: 64-bit largesize box (`size == 1`, followed by 8-byte largesize)
-        let large_size = 16u64.saturating_add(payload.len() as u64);
-        let mut b = Vec::with_capacity(16usize.saturating_add(payload.len()));
-        b.extend_from_slice(&1u32.to_be_bytes());
-        b.extend_from_slice(box_type);
-        b.extend_from_slice(&large_size.to_be_bytes());
-        b.extend_from_slice(payload);
-        b
+        let large_size = box_size_u64.saturating_add(8);
+        out[start..start + 4].copy_from_slice(&1u32.to_be_bytes());
+        let payload_start = start + 8;
+        let old_len = out.len();
+        out.resize(old_len + 8, 0);
+        out.copy_within(payload_start..old_len, payload_start + 8);
+        out[payload_start..payload_start + 8].copy_from_slice(&large_size.to_be_bytes());
     }
 }
 
-fn build_mp4_full_box(box_type: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(4 + body.len());
-    payload.push(version);
-    payload.push(((flags >> 16) & 0xFF) as u8);
-    payload.push(((flags >> 8) & 0xFF) as u8);
-    payload.push((flags & 0xFF) as u8);
-    payload.extend_from_slice(body);
-    build_mp4_box(box_type, &payload)
+fn write_mp4_full_box<F: FnOnce(&mut Vec<u8>)>(
+    out: &mut Vec<u8>,
+    box_type: &[u8; 4],
+    version: u8,
+    flags: u32,
+    write_body: F,
+) {
+    write_mp4_box(out, box_type, |out| {
+        out.push(version);
+        out.push(((flags >> 16) & 0xFF) as u8);
+        out.push(((flags >> 8) & 0xFF) as u8);
+        out.push((flags & 0xFF) as u8);
+        write_body(out);
+    });
 }
 
 fn build_mp4_ftyp_box() -> Vec<u8> {
-    let mut ftyp_payload = Vec::with_capacity(20);
-    ftyp_payload.extend_from_slice(b"isom"); // major_brand
-    ftyp_payload.extend_from_slice(&0x0000_0200u32.to_be_bytes()); // minor_version
-    ftyp_payload.extend_from_slice(b"isom");
-    ftyp_payload.extend_from_slice(b"iso2");
-    ftyp_payload.extend_from_slice(b"mp41");
-    build_mp4_box(b"ftyp", &ftyp_payload)
+    let mut out = Vec::with_capacity(28);
+    write_mp4_box(&mut out, b"ftyp", |out| {
+        out.extend_from_slice(b"isom"); // major_brand
+        out.extend_from_slice(&0x0000_0200u32.to_be_bytes()); // minor_version
+        out.extend_from_slice(b"isom");
+        out.extend_from_slice(b"iso2");
+        out.extend_from_slice(b"mp41");
+    });
+    out
 }
 
 fn push_unity_matrix(buf: &mut Vec<u8>) {
@@ -1231,212 +1293,201 @@ fn build_mp4_moov_box(
     let eff_w = if audio_only { 0 } else { width.max(16) };
     let eff_h = if audio_only { 0 } else { height.max(16) };
 
-    // mvhd (version 0)
-    let mut mvhd_body = Vec::with_capacity(96);
-    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
-    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
-    mvhd_body.extend_from_slice(&1000u32.to_be_bytes()); // timescale = 1000 Hz
-    mvhd_body.extend_from_slice(&duration_ms_u32.to_be_bytes());
-    mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
-    mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-    mvhd_body.extend_from_slice(&[0u8; 10]);
-    push_unity_matrix(&mut mvhd_body);
-    mvhd_body.extend_from_slice(&[0u8; 24]);
-    mvhd_body.extend_from_slice(&2u32.to_be_bytes()); // next_track_ID
-    let mvhd = build_mp4_full_box(b"mvhd", 0, 0, &mvhd_body);
-
-    // tkhd (version 0, flags = 0x000003 enabled | in_movie)
-    let mut tkhd_body = Vec::with_capacity(80);
-    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-    tkhd_body.extend_from_slice(&1u32.to_be_bytes()); // track_ID
-    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-    tkhd_body.extend_from_slice(&duration_ms_u32.to_be_bytes());
-    tkhd_body.extend_from_slice(&[0u8; 8]);
-    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // layer
-    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
-    tkhd_body.extend_from_slice(&(if audio_only { 0x0100u16 } else { 0u16 }).to_be_bytes());
-    tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-    push_unity_matrix(&mut tkhd_body);
-    tkhd_body.extend_from_slice(&(eff_w << 16).to_be_bytes()); // width 16.16
-    tkhd_body.extend_from_slice(&(eff_h << 16).to_be_bytes()); // height 16.16
-    let tkhd = build_mp4_full_box(b"tkhd", 0, 0x0000_0003, &tkhd_body);
-
-    // mdhd (version 0)
-    let mut mdhd_body = Vec::with_capacity(20);
-    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
-    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
-    mdhd_body.extend_from_slice(&1000u32.to_be_bytes());
-    mdhd_body.extend_from_slice(&duration_ms_u32.to_be_bytes());
-    mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes()); // "und"
-    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
-    let mdhd = build_mp4_full_box(b"mdhd", 0, 0, &mdhd_body);
-
-    // hdlr
-    let mut hdlr_body = Vec::with_capacity(40);
-    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
-    if audio_only {
-        hdlr_body.extend_from_slice(b"soun");
-        hdlr_body.extend_from_slice(&[0u8; 12]);
-        hdlr_body.extend_from_slice(b"Singularity Audio\0");
-    } else {
-        hdlr_body.extend_from_slice(b"vide");
-        hdlr_body.extend_from_slice(&[0u8; 12]);
-        hdlr_body.extend_from_slice(b"Singularity Video\0");
-    }
-    let hdlr = build_mp4_full_box(b"hdlr", 0, 0, &hdlr_body);
-
-    // vmhd / smhd
-    let media_hdr = if audio_only {
-        build_mp4_full_box(b"smhd", 0, 0, &[0u8; 4])
-    } else {
-        build_mp4_full_box(b"vmhd", 0, 1, &[0u8; 8])
-    };
-
-    // dinf -> dref -> url (flags = 1 self-contained)
-    let url_box = build_mp4_full_box(b"url ", 0, 1, &[]);
-    let mut dref_body = Vec::with_capacity(4 + url_box.len());
-    dref_body.extend_from_slice(&1u32.to_be_bytes());
-    dref_body.extend_from_slice(&url_box);
-    let dref = build_mp4_full_box(b"dref", 0, 0, &dref_body);
-    let dinf = build_mp4_box(b"dinf", &dref);
-
-    // stsd (AudioSampleEntry `Opus` or VisualSampleEntry `av01` with dynamic dimensions)
-    let sample_entry = if audio_only {
-        let mut opus_payload = Vec::with_capacity(28);
-        opus_payload.extend_from_slice(&[0u8; 6]); // reserved
-        opus_payload.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-        opus_payload.extend_from_slice(&[0u8; 8]); // reserved
-        opus_payload.extend_from_slice(&channels.max(1).to_be_bytes());
-        opus_payload.extend_from_slice(&16u16.to_be_bytes()); // sample size
-        opus_payload.extend_from_slice(&0u32.to_be_bytes()); // pre_defined + reserved
-        opus_payload.extend_from_slice(
-            &(sample_rate_hz.clamp(8_000, u16::MAX as u32) << 16).to_be_bytes(),
-        );
-        build_mp4_box(b"Opus", &opus_payload)
-    } else {
-        let mut av01_payload = Vec::with_capacity(78);
-        av01_payload.extend_from_slice(&[0u8; 6]);
-        av01_payload.extend_from_slice(&1u16.to_be_bytes());
-        av01_payload.extend_from_slice(&[0u8; 16]);
-        av01_payload.extend_from_slice(&(eff_w.min(u16::MAX as u32) as u16).to_be_bytes());
-        av01_payload.extend_from_slice(&(eff_h.min(u16::MAX as u32) as u16).to_be_bytes());
-        av01_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 72 dpi
-        av01_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-        av01_payload.extend_from_slice(&0u32.to_be_bytes());
-        av01_payload.extend_from_slice(&1u16.to_be_bytes()); // frame_count
-        av01_payload.extend_from_slice(&[0u8; 32]);
-        av01_payload.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
-        av01_payload.extend_from_slice(&(-1i16).to_be_bytes());
-        build_mp4_box(b"av01", &av01_payload)
-    };
-    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
-    stsd_body.extend_from_slice(&1u32.to_be_bytes());
-    stsd_body.extend_from_slice(&sample_entry);
-    let stsd = build_mp4_full_box(b"stsd", 0, 0, &stsd_body);
-
-    // stts (Time-to-Sample)
-    let mut stts_body = Vec::with_capacity(4 + stts_runs.len() * 8);
-    stts_body.extend_from_slice(&(stts_runs.len() as u32).to_be_bytes());
-    for (count, delta) in stts_runs {
-        stts_body.extend_from_slice(&count.to_be_bytes());
-        stts_body.extend_from_slice(&delta.to_be_bytes());
-    }
-    let stts = build_mp4_full_box(b"stts", 0, 0, &stts_body);
-
-    // Optional ctts (Composition Time-to-Sample, version 1 signed offsets)
-    let ctts = if has_composition_offsets {
-        let mut ctts_body = Vec::with_capacity(4 + ctts_runs.len() * 8);
-        ctts_body.extend_from_slice(&(ctts_runs.len() as u32).to_be_bytes());
-        for (count, offset) in ctts_runs {
-            ctts_body.extend_from_slice(&count.to_be_bytes());
-            ctts_body.extend_from_slice(&offset.to_be_bytes());
-        }
-        Some(build_mp4_full_box(b"ctts", 1, 0, &ctts_body))
-    } else {
-        None
-    };
-
-    // stsc (Sample-to-Chunk)
-    let mut stsc_body = Vec::with_capacity(16);
-    if sample_count > 0 {
-        stsc_body.extend_from_slice(&1u32.to_be_bytes());
-        stsc_body.extend_from_slice(&1u32.to_be_bytes());
-        stsc_body.extend_from_slice(&sample_count.to_be_bytes());
-        stsc_body.extend_from_slice(&1u32.to_be_bytes());
-    } else {
-        stsc_body.extend_from_slice(&0u32.to_be_bytes());
-    }
-    let stsc = build_mp4_full_box(b"stsc", 0, 0, &stsc_body);
-
-    // stsz (Sample Sizes)
-    let mut stsz_body = Vec::with_capacity(8 + samples.len() * 4);
-    stsz_body.extend_from_slice(&0u32.to_be_bytes());
-    stsz_body.extend_from_slice(&sample_count.to_be_bytes());
-    for s in samples {
-        stsz_body.extend_from_slice(&s.size.to_be_bytes());
-    }
-    let stsz = build_mp4_full_box(b"stsz", 0, 0, &stsz_body);
-
-    // stco (32-bit Chunk Offset) or co64 (64-bit Chunk Offset for >4 GiB recordings)
-    let chunk_offset_box = if mdat_data_offset <= u32::MAX as u64 {
-        let mut stco_body = Vec::with_capacity(8);
-        if sample_count > 0 {
-            stco_body.extend_from_slice(&1u32.to_be_bytes());
-            stco_body.extend_from_slice(&(mdat_data_offset as u32).to_be_bytes());
+    let estimated_cap = 768usize
+        .saturating_add(stts_runs.len().saturating_mul(8))
+        .saturating_add(if has_composition_offsets {
+            16usize.saturating_add(ctts_runs.len().saturating_mul(8))
         } else {
-            stco_body.extend_from_slice(&0u32.to_be_bytes());
-        }
-        build_mp4_full_box(b"stco", 0, 0, &stco_body)
-    } else {
-        let mut co64_body = Vec::with_capacity(12);
-        if sample_count > 0 {
-            co64_body.extend_from_slice(&1u32.to_be_bytes());
-            co64_body.extend_from_slice(&mdat_data_offset.to_be_bytes());
-        } else {
-            co64_body.extend_from_slice(&0u32.to_be_bytes());
-        }
-        build_mp4_full_box(b"co64", 0, 0, &co64_body)
-    };
+            0
+        })
+        .saturating_add(samples.len().saturating_mul(4));
+    let mut out = Vec::with_capacity(estimated_cap);
 
-    let stbl_cap = stsd.len()
-        + stts.len()
-        + ctts.as_ref().map_or(0, |b| b.len())
-        + stsc.len()
-        + stsz.len()
-        + chunk_offset_box.len();
-    let mut stbl_payload = Vec::with_capacity(stbl_cap);
-    stbl_payload.extend_from_slice(&stsd);
-    stbl_payload.extend_from_slice(&stts);
-    if let Some(ctts_box) = ctts {
-        stbl_payload.extend_from_slice(&ctts_box);
-    }
-    stbl_payload.extend_from_slice(&stsc);
-    stbl_payload.extend_from_slice(&stsz);
-    stbl_payload.extend_from_slice(&chunk_offset_box);
-    let stbl = build_mp4_box(b"stbl", &stbl_payload);
+    write_mp4_box(&mut out, b"moov", |out| {
+        // mvhd (version 0)
+        write_mp4_full_box(out, b"mvhd", 0, 0, |out| {
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&1000u32.to_be_bytes()); // timescale = 1000 Hz
+            out.extend_from_slice(&duration_ms_u32.to_be_bytes());
+            out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+            out.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+            out.extend_from_slice(&[0u8; 10]);
+            push_unity_matrix(out);
+            out.extend_from_slice(&[0u8; 24]);
+            out.extend_from_slice(&2u32.to_be_bytes()); // next_track_ID
+        });
 
-    let mut minf_payload = Vec::with_capacity(media_hdr.len() + dinf.len() + stbl.len());
-    minf_payload.extend_from_slice(&media_hdr);
-    minf_payload.extend_from_slice(&dinf);
-    minf_payload.extend_from_slice(&stbl);
-    let minf = build_mp4_box(b"minf", &minf_payload);
+        write_mp4_box(out, b"trak", |out| {
+            // tkhd (version 0, flags = 0x000003 enabled | in_movie)
+            write_mp4_full_box(out, b"tkhd", 0, 0x0000_0003, |out| {
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&duration_ms_u32.to_be_bytes());
+                out.extend_from_slice(&[0u8; 8]);
+                out.extend_from_slice(&0u16.to_be_bytes()); // layer
+                out.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+                out.extend_from_slice(&(if audio_only { 0x0100u16 } else { 0u16 }).to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                push_unity_matrix(out);
+                out.extend_from_slice(&(eff_w << 16).to_be_bytes()); // width 16.16
+                out.extend_from_slice(&(eff_h << 16).to_be_bytes()); // height 16.16
+            });
 
-    let mut mdia_payload = Vec::with_capacity(mdhd.len() + hdlr.len() + minf.len());
-    mdia_payload.extend_from_slice(&mdhd);
-    mdia_payload.extend_from_slice(&hdlr);
-    mdia_payload.extend_from_slice(&minf);
-    let mdia = build_mp4_box(b"mdia", &mdia_payload);
+            write_mp4_box(out, b"mdia", |out| {
+                // mdhd (version 0)
+                write_mp4_full_box(out, b"mdhd", 0, 0, |out| {
+                    out.extend_from_slice(&0u32.to_be_bytes());
+                    out.extend_from_slice(&0u32.to_be_bytes());
+                    out.extend_from_slice(&1000u32.to_be_bytes());
+                    out.extend_from_slice(&duration_ms_u32.to_be_bytes());
+                    out.extend_from_slice(&0x55C4u16.to_be_bytes()); // "und"
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                });
 
-    let mut trak_payload = Vec::with_capacity(tkhd.len() + mdia.len());
-    trak_payload.extend_from_slice(&tkhd);
-    trak_payload.extend_from_slice(&mdia);
-    let trak = build_mp4_box(b"trak", &trak_payload);
+                // hdlr
+                write_mp4_full_box(out, b"hdlr", 0, 0, |out| {
+                    out.extend_from_slice(&0u32.to_be_bytes());
+                    if audio_only {
+                        out.extend_from_slice(b"soun");
+                        out.extend_from_slice(&[0u8; 12]);
+                        out.extend_from_slice(b"Singularity Audio\0");
+                    } else {
+                        out.extend_from_slice(b"vide");
+                        out.extend_from_slice(&[0u8; 12]);
+                        out.extend_from_slice(b"Singularity Video\0");
+                    }
+                });
 
-    let mut moov_payload = Vec::with_capacity(mvhd.len() + trak.len());
-    moov_payload.extend_from_slice(&mvhd);
-    moov_payload.extend_from_slice(&trak);
-    build_mp4_box(b"moov", &moov_payload)
+                write_mp4_box(out, b"minf", |out| {
+                    // vmhd / smhd
+                    if audio_only {
+                        write_mp4_full_box(out, b"smhd", 0, 0, |out| {
+                            out.extend_from_slice(&[0u8; 4]);
+                        });
+                    } else {
+                        write_mp4_full_box(out, b"vmhd", 0, 1, |out| {
+                            out.extend_from_slice(&[0u8; 8]);
+                        });
+                    }
+
+                    // dinf -> dref -> url (flags = 1 self-contained)
+                    write_mp4_box(out, b"dinf", |out| {
+                        write_mp4_full_box(out, b"dref", 0, 0, |out| {
+                            out.extend_from_slice(&1u32.to_be_bytes());
+                            write_mp4_full_box(out, b"url ", 0, 1, |_| {});
+                        });
+                    });
+
+                    write_mp4_box(out, b"stbl", |out| {
+                        // stsd (AudioSampleEntry `Opus` or VisualSampleEntry `av01` with dynamic dimensions)
+                        write_mp4_full_box(out, b"stsd", 0, 0, |out| {
+                            out.extend_from_slice(&1u32.to_be_bytes());
+                            if audio_only {
+                                write_mp4_box(out, b"Opus", |out| {
+                                    out.extend_from_slice(&[0u8; 6]); // reserved
+                                    out.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+                                    out.extend_from_slice(&[0u8; 8]); // reserved
+                                    out.extend_from_slice(&channels.max(1).to_be_bytes());
+                                    out.extend_from_slice(&16u16.to_be_bytes()); // sample size
+                                    out.extend_from_slice(&0u32.to_be_bytes()); // pre_defined + reserved
+                                    out.extend_from_slice(
+                                        &(sample_rate_hz.clamp(8_000, u16::MAX as u32) << 16)
+                                            .to_be_bytes(),
+                                    );
+                                });
+                            } else {
+                                write_mp4_box(out, b"av01", |out| {
+                                    out.extend_from_slice(&[0u8; 6]);
+                                    out.extend_from_slice(&1u16.to_be_bytes());
+                                    out.extend_from_slice(&[0u8; 16]);
+                                    out.extend_from_slice(
+                                        &(eff_w.min(u16::MAX as u32) as u16).to_be_bytes(),
+                                    );
+                                    out.extend_from_slice(
+                                        &(eff_h.min(u16::MAX as u32) as u16).to_be_bytes(),
+                                    );
+                                    out.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 72 dpi
+                                    out.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+                                    out.extend_from_slice(&0u32.to_be_bytes());
+                                    out.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+                                    out.extend_from_slice(&[0u8; 32]);
+                                    out.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
+                                    out.extend_from_slice(&(-1i16).to_be_bytes());
+                                });
+                            }
+                        });
+
+                        // stts (Time-to-Sample)
+                        write_mp4_full_box(out, b"stts", 0, 0, |out| {
+                            out.extend_from_slice(&(stts_runs.len() as u32).to_be_bytes());
+                            for (count, delta) in stts_runs {
+                                out.extend_from_slice(&count.to_be_bytes());
+                                out.extend_from_slice(&delta.to_be_bytes());
+                            }
+                        });
+
+                        // Optional ctts (Composition Time-to-Sample, version 1 signed offsets)
+                        if has_composition_offsets {
+                            write_mp4_full_box(out, b"ctts", 1, 0, |out| {
+                                out.extend_from_slice(&(ctts_runs.len() as u32).to_be_bytes());
+                                for (count, offset) in ctts_runs {
+                                    out.extend_from_slice(&count.to_be_bytes());
+                                    out.extend_from_slice(&offset.to_be_bytes());
+                                }
+                            });
+                        }
+
+                        // stsc (Sample-to-Chunk)
+                        write_mp4_full_box(out, b"stsc", 0, 0, |out| {
+                            if sample_count > 0 {
+                                out.extend_from_slice(&1u32.to_be_bytes());
+                                out.extend_from_slice(&1u32.to_be_bytes());
+                                out.extend_from_slice(&sample_count.to_be_bytes());
+                                out.extend_from_slice(&1u32.to_be_bytes());
+                            } else {
+                                out.extend_from_slice(&0u32.to_be_bytes());
+                            }
+                        });
+
+                        // stsz (Sample Sizes)
+                        write_mp4_full_box(out, b"stsz", 0, 0, |out| {
+                            out.extend_from_slice(&0u32.to_be_bytes());
+                            out.extend_from_slice(&sample_count.to_be_bytes());
+                            for s in samples {
+                                out.extend_from_slice(&s.size.to_be_bytes());
+                            }
+                        });
+
+                        // stco (32-bit Chunk Offset) or co64 (64-bit Chunk Offset for >4 GiB recordings)
+                        if mdat_data_offset <= u32::MAX as u64 {
+                            write_mp4_full_box(out, b"stco", 0, 0, |out| {
+                                if sample_count > 0 {
+                                    out.extend_from_slice(&1u32.to_be_bytes());
+                                    out.extend_from_slice(&(mdat_data_offset as u32).to_be_bytes());
+                                } else {
+                                    out.extend_from_slice(&0u32.to_be_bytes());
+                                }
+                            });
+                        } else {
+                            write_mp4_full_box(out, b"co64", 0, 0, |out| {
+                                if sample_count > 0 {
+                                    out.extend_from_slice(&1u32.to_be_bytes());
+                                    out.extend_from_slice(&mdat_data_offset.to_be_bytes());
+                                } else {
+                                    out.extend_from_slice(&0u32.to_be_bytes());
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+        });
+    });
+
+    out
 }
 
 fn mux_iso_bmff_mp4_container(
@@ -1818,5 +1869,209 @@ mod tests {
             );
             assert_eq!(encoded_sr, expected_fixed_16_16, "unexpected 16.16 samplerate for {} Hz", sr_hz);
         }
+    }
+
+    #[test]
+    fn test_ebml_multi_cluster_timestamps_and_rollback_exact_structure() {
+        let mut rec = DirectStreamRecorder::with_capacity_limit(1024 * 1024);
+        rec.start_recording(StreamContainerFormat::MatroskaMkvLossless);
+        // Cluster 0: base=100, second packet at 10_100 (rel=+10_000)
+        assert!(rec.ingest_timed_packet(b"PKT_0", 100, 100, true));
+        assert!(rec.ingest_timed_packet(b"PKT_1", 10_100, 10_100, false));
+        // Cluster 1: jump > i16::MAX (> 40_000 ms) forces new cluster at base=45_000
+        assert!(rec.ingest_timed_packet(b"PKT_2_JUMP", 45_000, 45_000, true));
+        assert!(rec.ingest_timed_packet(b"PKT_3_CONT", 50_000, 50_000, false));
+        // Cluster 2: timestamp rollback < 45_000 forces new cluster at base=12_345
+        assert!(rec.ingest_timed_packet(b"PKT_4_ROLLBACK", 12_345, 12_345, true));
+        // Cluster 3: another > 40_000 jump to base=90_000
+        assert!(rec.ingest_timed_packet(b"PKT_5_HIGH", 90_000, 90_000, false));
+        let data = rec.stop_and_finalize();
+
+        // Parse top-level EBML + Segment
+        assert_eq!(&data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+        let (ebml_len, ebml_w) = decode_ebml_vint_size(&data[4..]);
+        let seg_off = 4 + ebml_w + (ebml_len as usize);
+        assert_eq!(&data[seg_off..seg_off + 4], &[0x18, 0x53, 0x80, 0x67]);
+        let (seg_len, seg_w) = decode_ebml_vint_size(&data[seg_off + 4..]);
+        let seg_body_start = seg_off + 4 + seg_w;
+        assert_eq!(seg_body_start + (seg_len as usize), data.len());
+
+        // Walk all children of Segment: Info, Tracks, then 4 Clusters
+        let mut pos = seg_body_start;
+        // Skip Info (0x1549A966)
+        assert_eq!(&data[pos..pos + 4], &[0x15, 0x49, 0xA9, 0x66]);
+        let (info_len, info_w) = decode_ebml_vint_size(&data[pos + 4..]);
+        pos += 4 + info_w + (info_len as usize);
+        // Skip Tracks (0x1654AE6B)
+        assert_eq!(&data[pos..pos + 4], &[0x16, 0x54, 0xAE, 0x6B]);
+        let (tracks_len, tracks_w) = decode_ebml_vint_size(&data[pos + 4..]);
+        pos += 4 + tracks_w + (tracks_len as usize);
+
+        let mut cluster_timestamps: Vec<u64> = Vec::new();
+        let mut extracted_blocks: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+        while pos < data.len() {
+            assert_eq!(&data[pos..pos + 4], &[0x1F, 0x43, 0xB6, 0x75]);
+            let (cl_len, cl_w) = decode_ebml_vint_size(&data[pos + 4..]);
+            let cl_start = pos + 4 + cl_w;
+            let cl_end = cl_start + (cl_len as usize);
+            assert!(cl_end <= data.len());
+
+            // First element in cluster must be Timestamp (0xE7)
+            let mut cpos = cl_start;
+            assert_eq!(data[cpos], 0xE7);
+            let (ts_len, ts_w) = decode_ebml_vint_size(&data[cpos + 1..]);
+            cpos += 1 + ts_w;
+            let mut base_ts = 0u64;
+            for &b in &data[cpos..cpos + (ts_len as usize)] {
+                base_ts = (base_ts << 8) | (b as u64);
+            }
+            cpos += ts_len as usize;
+            cluster_timestamps.push(base_ts);
+
+            while cpos < cl_end {
+                assert_eq!(data[cpos], 0xA3); // SimpleBlock
+                let (sb_len, sb_w) = decode_ebml_vint_size(&data[cpos + 1..]);
+                let sb_start = cpos + 1 + sb_w;
+                let sb_end = sb_start + (sb_len as usize);
+                assert!(sb_end <= cl_end);
+                assert_eq!(data[sb_start], 0x81); // Track 1
+                let rel_ts = i16::from_be_bytes([data[sb_start + 1], data[sb_start + 2]]);
+                let is_kf = (data[sb_start + 3] & 0x80) != 0;
+                let payload = data[sb_start + 4..sb_end].to_vec();
+                extracted_blocks.push((base_ts + (rel_ts as u64), is_kf, payload));
+                cpos = sb_end;
+            }
+            assert_eq!(cpos, cl_end);
+            pos = cl_end;
+        }
+        assert_eq!(pos, data.len());
+        assert_eq!(cluster_timestamps, vec![100, 45_000, 12_345, 90_000]);
+        assert_eq!(extracted_blocks.len(), 6);
+        assert_eq!(extracted_blocks[0], (100, true, b"PKT_0".to_vec()));
+        assert_eq!(extracted_blocks[1], (10_100, false, b"PKT_1".to_vec()));
+        assert_eq!(extracted_blocks[2], (45_000, true, b"PKT_2_JUMP".to_vec()));
+        assert_eq!(extracted_blocks[3], (50_000, false, b"PKT_3_CONT".to_vec()));
+        assert_eq!(
+            extracted_blocks[4],
+            (12_345, true, b"PKT_4_ROLLBACK".to_vec())
+        );
+        assert_eq!(extracted_blocks[5], (90_000, false, b"PKT_5_HIGH".to_vec()));
+    }
+
+    #[test]
+    fn test_mp4_2048_samples_with_ctts_structural_box_tree_validation() {
+        const SAMPLE_COUNT: usize = 2_048;
+        let mut rec = DirectStreamRecorder::with_capacity_limit(1024 * 1024);
+        rec.configure_stream_geometry(1920, 1080, false);
+        rec.start_recording(StreamContainerFormat::FragmentedMp4);
+
+        let mut expected_mdat = Vec::with_capacity(SAMPLE_COUNT * 16);
+        for i in 0..SAMPLE_COUNT {
+            let dts = (i as u64) * 33;
+            // Periodic B-frame reordering producing both positive and zero/negative PTS-DTS offsets
+            let pts = match i % 4 {
+                0 => dts + 66,
+                1 => dts.saturating_sub(33),
+                2 => dts + 33,
+                _ => dts,
+            };
+            let pkt_len = 8 + (i % 13);
+            let pkt = vec![(i & 0xFF) as u8; pkt_len];
+            expected_mdat.extend_from_slice(&pkt);
+            assert!(rec.ingest_timed_packet(&pkt, pts, dts, i % 60 == 0));
+        }
+
+        let mp4 = rec.stop_and_finalize();
+
+        fn parse_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+            let mut pos = 0usize;
+            let mut boxes = Vec::new();
+            while pos < slice.len() {
+                assert!(pos + 8 <= slice.len(), "truncated box header at {}", pos);
+                let sz = u32::from_be_bytes([
+                    slice[pos],
+                    slice[pos + 1],
+                    slice[pos + 2],
+                    slice[pos + 3],
+                ]) as usize;
+                assert!(sz >= 8 && pos + sz <= slice.len(), "invalid box size {} at {}", sz, pos);
+                let mut fourcc = [0u8; 4];
+                fourcc.copy_from_slice(&slice[pos + 4..pos + 8]);
+                boxes.push((fourcc, pos, sz));
+                pos += sz;
+            }
+            assert_eq!(pos, slice.len(), "container boxes must tile parent exactly");
+            boxes
+        }
+
+        let top = parse_boxes(&mp4);
+        assert_eq!(top.len(), 3);
+        assert_eq!(&top[0].0, b"ftyp");
+        assert_eq!(&top[1].0, b"mdat");
+        assert_eq!(&top[2].0, b"moov");
+
+        let mdat_payload_offset = top[1].1 + 8;
+        assert_eq!(&mp4[mdat_payload_offset..top[1].1 + top[1].2], expected_mdat.as_slice());
+
+        // Recursively validate moov -> mvhd + trak -> tkhd + mdia -> mdhd + hdlr + minf -> vmhd + dinf + stbl
+        let moov_body = &mp4[top[2].1 + 8..top[2].1 + top[2].2];
+        let moov_children = parse_boxes(moov_body);
+        assert_eq!(moov_children.len(), 2);
+        assert_eq!(&moov_children[0].0, b"mvhd");
+        assert_eq!(&moov_children[1].0, b"trak");
+
+        let trak_body = &moov_body[moov_children[1].1 + 8..moov_children[1].1 + moov_children[1].2];
+        let trak_children = parse_boxes(trak_body);
+        assert_eq!(trak_children.len(), 2);
+        assert_eq!(&trak_children[0].0, b"tkhd");
+        assert_eq!(&trak_children[1].0, b"mdia");
+
+        let mdia_body = &trak_body[trak_children[1].1 + 8..trak_children[1].1 + trak_children[1].2];
+        let mdia_children = parse_boxes(mdia_body);
+        assert_eq!(mdia_children.len(), 3);
+        assert_eq!(&mdia_children[0].0, b"mdhd");
+        assert_eq!(&mdia_children[1].0, b"hdlr");
+        assert_eq!(&mdia_children[2].0, b"minf");
+
+        let minf_body = &mdia_body[mdia_children[2].1 + 8..mdia_children[2].1 + mdia_children[2].2];
+        let minf_children = parse_boxes(minf_body);
+        assert_eq!(minf_children.len(), 3);
+        assert_eq!(&minf_children[0].0, b"vmhd");
+        assert_eq!(&minf_children[1].0, b"dinf");
+        assert_eq!(&minf_children[2].0, b"stbl");
+
+        let dinf_body = &minf_body[minf_children[1].1 + 8..minf_children[1].1 + minf_children[1].2];
+        let dinf_children = parse_boxes(dinf_body);
+        assert_eq!(dinf_children.len(), 1);
+        assert_eq!(&dinf_children[0].0, b"dref");
+
+        let stbl_body = &minf_body[minf_children[2].1 + 8..minf_children[2].1 + minf_children[2].2];
+        let stbl_children = parse_boxes(stbl_body);
+        let stbl_types: Vec<[u8; 4]> = stbl_children.iter().map(|b| b.0).collect();
+        assert_eq!(
+            stbl_types,
+            vec![*b"stsd", *b"stts", *b"ctts", *b"stsc", *b"stsz", *b"stco"]
+        );
+
+        // Verify stsz entry count == 2048 and exact byte size
+        let stsz_slice = &stbl_body[stbl_children[4].1..stbl_children[4].1 + stbl_children[4].2];
+        let stsz_count = u32::from_be_bytes([
+            stsz_slice[16],
+            stsz_slice[17],
+            stsz_slice[18],
+            stsz_slice[19],
+        ]) as usize;
+        assert_eq!(stsz_count, SAMPLE_COUNT);
+        assert_eq!(stsz_slice.len(), 20 + SAMPLE_COUNT * 4);
+
+        // Verify stco chunk offset equals mdat_payload_offset
+        let stco_slice = &stbl_body[stbl_children[5].1..stbl_children[5].1 + stbl_children[5].2];
+        let chunk_offset = u32::from_be_bytes([
+            stco_slice[16],
+            stco_slice[17],
+            stco_slice[18],
+            stco_slice[19],
+        ]) as usize;
+        assert_eq!(chunk_offset, mdat_payload_offset);
     }
 }
