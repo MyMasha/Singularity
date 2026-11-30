@@ -306,15 +306,19 @@ impl TabEvictionScorer {
         Some(raw.max(0.0))
     }
 
-    /// Returns eligible eviction candidates sorted from highest priority victim to lowest.
-    pub fn rank_eviction_victims(
+    /// Ranks eligible eviction candidates carrying `(tab_id, score, rss_bytes)`
+    /// sorted from highest priority victim to lowest.
+    fn rank_eviction_candidates(
         &self,
         candidates: &[TabEvictionCandidate],
         pressure: MemoryPressureLevel,
-    ) -> Vec<(u64, f64)> {
-        let mut ranked: Vec<(u64, f64)> = candidates
+    ) -> Vec<(u64, f64, u64)> {
+        let mut ranked: Vec<(u64, f64, u64)> = candidates
             .iter()
-            .filter_map(|c| self.score_candidate(c, pressure).map(|s| (c.tab_id, s)))
+            .filter_map(|c| {
+                self.score_candidate(c, pressure)
+                    .map(|s| (c.tab_id, s, c.rss_bytes))
+            })
             .collect();
         ranked.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -322,6 +326,18 @@ impl TabEvictionScorer {
                 .then_with(|| a.0.cmp(&b.0))
         });
         ranked
+    }
+
+    /// Returns eligible eviction candidates sorted from highest priority victim to lowest.
+    pub fn rank_eviction_victims(
+        &self,
+        candidates: &[TabEvictionCandidate],
+        pressure: MemoryPressureLevel,
+    ) -> Vec<(u64, f64)> {
+        self.rank_eviction_candidates(candidates, pressure)
+            .into_iter()
+            .map(|(tab_id, score, _rss)| (tab_id, score))
+            .collect()
     }
 
     /// Selects the minimal set of highest-priority eviction victims needed to reclaim
@@ -335,17 +351,15 @@ impl TabEvictionScorer {
         if target_reclaim_bytes == 0 || !self.mode.should_evict(pressure) {
             return Vec::new();
         }
-        let ranked = self.rank_eviction_victims(candidates, pressure);
+        let ranked = self.rank_eviction_candidates(candidates, pressure);
         let mut selected = Vec::new();
         let mut reclaimed = 0u64;
 
-        for (tab_id, _score) in ranked {
-            if let Some(cand) = candidates.iter().find(|c| c.tab_id == tab_id) {
-                selected.push(tab_id);
-                reclaimed = reclaimed.saturating_add(cand.rss_bytes);
-                if reclaimed >= target_reclaim_bytes {
-                    break;
-                }
+        for (tab_id, _score, rss_bytes) in ranked {
+            selected.push(tab_id);
+            reclaimed = reclaimed.saturating_add(rss_bytes);
+            if reclaimed >= target_reclaim_bytes {
+                break;
             }
         }
         selected
@@ -433,5 +447,63 @@ SwapFree:        3500000 kB
             MemoryPressureLevel::Moderate,
         );
         assert_eq!(picked, vec![2]);
+    }
+
+    #[test]
+    fn test_select_tabs_to_reclaim_500_candidates_preserves_order_and_target() {
+        const MIB: u64 = 1024 * 1024;
+        let scorer = TabEvictionScorer::new(AdaptiveMemoryMode::Balanced);
+        let mut candidates = Vec::with_capacity(500);
+        for i in 0u64..500 {
+            let protection_flags = if i % 25 == 0 {
+                TabProtectionFlags::AUDIO_ACTIVE
+            } else {
+                TabProtectionFlags::NONE
+            };
+            candidates.push(TabEvictionCandidate {
+                tab_id: i + 1,
+                idle_seconds: 60 + ((i * 37) % 1800),
+                rss_bytes: (20 + ((i * 53) % 400)) * MIB,
+                protection_flags,
+                is_active: i == 0,
+                is_never_sleep_domain: i % 40 == 7,
+                is_fast_sleep_domain: i % 5 == 0,
+                visit_frequency: (i % 15) as u32,
+            });
+        }
+
+        let pressure = MemoryPressureLevel::Critical;
+        let ranked = scorer.rank_eviction_victims(&candidates, pressure);
+        let target = 8_192 * MIB; // 8 GiB target across 500 candidates
+        let picked = scorer.select_tabs_to_reclaim(&candidates, target, pressure);
+
+        assert!(!picked.is_empty());
+        assert!(picked.len() < ranked.len());
+        // Must be the exact highest-priority prefix of rank_eviction_victims
+        let expected_prefix: Vec<u64> = ranked.iter().take(picked.len()).map(|(id, _)| *id).collect();
+        assert_eq!(picked, expected_prefix);
+
+        // Verify reclaimed sum meets target and stops immediately (minimal prefix)
+        let rss_by_id: std::collections::HashMap<u64, &TabEvictionCandidate> =
+            candidates.iter().map(|c| (c.tab_id, c)).collect();
+        let mut total = 0u64;
+        for (idx, &tab_id) in picked.iter().enumerate() {
+            let cand = rss_by_id[&tab_id];
+            assert!(!cand.is_active);
+            assert!(!cand.is_never_sleep_domain);
+            assert!(!cand.protection_flags.is_protected());
+            if idx + 1 == picked.len() {
+                assert!(total < target, "should have stopped before last victim");
+            }
+            total = total.saturating_add(cand.rss_bytes);
+        }
+        assert!(total >= target);
+
+        // Zero target and Off mode return empty
+        assert!(scorer.select_tabs_to_reclaim(&candidates, 0, pressure).is_empty());
+        let off_scorer = TabEvictionScorer::new(AdaptiveMemoryMode::Off);
+        assert!(off_scorer
+            .select_tabs_to_reclaim(&candidates, target, pressure)
+            .is_empty());
     }
 }
