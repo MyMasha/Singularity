@@ -601,7 +601,8 @@ impl SealedSyncEnvelope {
     }
 
     /// Verifies chain membership, device revocation, monotonic anti-replay, Ed25519 signature,
-    /// and XChaCha20-Poly1305 AEAD tag + AAD, returning the decrypted `SyncEnvelopePayload`.
+    /// and XChaCha20-Poly1305 AEAD tag + AAD, returning the decrypted `SyncEnvelopePayload`
+    /// and advancing `replay_guard`.
     pub fn unseal(
         &self,
         master_keys: &SyncMasterKeys,
@@ -612,13 +613,49 @@ impl SealedSyncEnvelope {
         self.unseal_with_key(&master_keys.chain_id, key, registry, replay_guard)
     }
 
-    /// Unseals using an explicit `chain_id` and 256-bit `SecretKey32`.
+    /// Unseals using an explicit `chain_id` and 256-bit `SecretKey32`, advancing `replay_guard`.
     pub fn unseal_with_key(
         &self,
         expected_chain_id: &str,
         aead_key: &SecretKey32,
         registry: &DeviceRegistry,
         replay_guard: &mut ReplayGuard,
+    ) -> Result<SyncEnvelopePayload, TransportError> {
+        let payload = self.unseal_with_key_without_commit(
+            expected_chain_id,
+            aead_key,
+            registry,
+            replay_guard,
+        )?;
+        // 6. Advance monotonic replay watermark only after full cryptographic verification
+        self.commit_replay_guard(replay_guard);
+        Ok(payload)
+    }
+
+    /// Verifies chain membership, device revocation, monotonic anti-replay, Ed25519 signature,
+    /// and XChaCha20-Poly1305 AEAD tag + AAD without committing `replay_guard` yet.
+    ///
+    /// Callers that accept and apply the decrypted payload MUST subsequently call
+    /// [`Self::commit_replay_guard`]. Callers that intentionally skip the envelope (e.g., for
+    /// a locally disabled collection) can omit the commit so the envelope remains ingestible
+    /// if the collection is later re-enabled.
+    pub fn unseal_without_commit(
+        &self,
+        master_keys: &SyncMasterKeys,
+        registry: &DeviceRegistry,
+        replay_guard: &ReplayGuard,
+    ) -> Result<SyncEnvelopePayload, TransportError> {
+        let key = Self::key_for_collection(master_keys, self.collection);
+        self.unseal_with_key_without_commit(&master_keys.chain_id, key, registry, replay_guard)
+    }
+
+    /// Unseals using an explicit `chain_id` and 256-bit `SecretKey32` without committing `replay_guard`.
+    pub fn unseal_with_key_without_commit(
+        &self,
+        expected_chain_id: &str,
+        aead_key: &SecretKey32,
+        registry: &DeviceRegistry,
+        replay_guard: &ReplayGuard,
     ) -> Result<SyncEnvelopePayload, TransportError> {
         if self.version != SEALED_ENVELOPE_VERSION {
             return Err(TransportError::UnsupportedVersion(self.version));
@@ -695,10 +732,14 @@ impl SealedSyncEnvelope {
             }
         }
 
-        // 6. Advance monotonic replay watermark only after full cryptographic verification
-        replay_guard.commit(&self.device_id, stream_key, self.seq);
-
         Ok(payload)
+    }
+
+    /// Commits this envelope's sequence number into `replay_guard`.
+    /// Must only be called AFTER [`Self::unseal_without_commit`] /
+    /// [`Self::unseal_with_key_without_commit`] succeeded and the payload was accepted.
+    pub fn commit_replay_guard(&self, replay_guard: &mut ReplayGuard) {
+        replay_guard.commit(&self.device_id, self.replay_stream_str(), self.seq);
     }
 }
 

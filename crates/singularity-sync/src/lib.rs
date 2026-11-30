@@ -92,11 +92,12 @@ pub struct FolderSyncReport {
     pub tabs_received: usize,
 }
 
-/// Serializable local security state for `SingularitySyncEngine` preserving device identity,
+/// Serializable local security & CRDT state for `SingularitySyncEngine` preserving device identity,
 /// Ed25519 signing key seed, `DeviceRegistry` (including revocations), `ReplayGuard` watermarks,
-/// and monotonic `send_seq_by_stream` counters across restarts.
+/// monotonic `send_seq_by_stream` counters, and replicated CRDT `documents` across restarts.
 ///
-/// Redacts the Ed25519 signing key seed in `Debug` output and zeroizes it from RAM on `Drop`.
+/// Redacts the Ed25519 signing key seed (and CRDT payloads) in `Debug` output and zeroizes secrets
+/// from RAM on `Drop`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PersistedSyncState {
     pub version: u8,
@@ -109,6 +110,8 @@ pub struct PersistedSyncState {
     pub device_registry: DeviceRegistry,
     pub replay_guard: ReplayGuard,
     pub send_seq_by_stream: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub documents: BTreeMap<SyncCollectionKind, CrdtDocument>,
 }
 
 impl fmt::Debug for PersistedSyncState {
@@ -124,6 +127,7 @@ impl fmt::Debug for PersistedSyncState {
             .field("device_registry", &self.device_registry)
             .field("replay_guard", &self.replay_guard)
             .field("send_seq_by_stream", &self.send_seq_by_stream)
+            .field("documents", &self.documents)
             .finish()
     }
 }
@@ -274,8 +278,9 @@ impl SingularitySyncEngine {
         }
     }
 
-    /// Exports the local security state (`local_device_id`, Ed25519 signing key seed,
-    /// `device_registry`, `replay_guard`, and `send_seq_by_stream`) for persistence across restarts.
+    /// Exports the local security & CRDT state (`local_device_id`, Ed25519 signing key seed,
+    /// `device_registry`, `replay_guard`, `send_seq_by_stream`, and `documents`) for persistence
+    /// across restarts.
     pub fn export_persisted_state(&self) -> PersistedSyncState {
         let mut seed_bytes = self.local_signing_key.to_bytes();
         let seed_hex = hex::encode(seed_bytes);
@@ -291,6 +296,7 @@ impl SingularitySyncEngine {
             device_registry: self.device_registry.clone(),
             replay_guard: self.replay_guard.clone(),
             send_seq_by_stream: self.send_seq_by_stream.clone(),
+            documents: self.documents.clone(),
         }
     }
 
@@ -358,9 +364,20 @@ impl SingularitySyncEngine {
             }
         }
 
-        let mut documents = BTreeMap::new();
+        let mut documents = std::mem::take(&mut state.documents);
         for kind in SyncCollectionKind::ALL {
-            documents.insert(kind, CrdtDocument::new(kind));
+            match documents.get(&kind) {
+                Some(doc) if doc.collection == kind => {}
+                Some(doc) => {
+                    return Err(SyncError::Crdt(CrdtError::CollectionMismatch {
+                        expected: kind,
+                        actual: doc.collection,
+                    }));
+                }
+                None => {
+                    documents.insert(kind, CrdtDocument::new(kind));
+                }
+            }
         }
 
         Ok(Self {
@@ -384,7 +401,7 @@ impl SingularitySyncEngine {
         })
     }
 
-    /// Seals the current local sync security state into an authenticated XChaCha20-Poly1305 snapshot.
+    /// Seals the current local sync security & CRDT state into an authenticated XChaCha20-Poly1305 snapshot.
     pub fn seal_state_snapshot(&self) -> Result<SealedSyncStateSnapshot, SyncError> {
         #[derive(Serialize)]
         struct PersistedSyncStateRef<'a> {
@@ -398,6 +415,7 @@ impl SingularitySyncEngine {
             device_registry: &'a DeviceRegistry,
             replay_guard: &'a ReplayGuard,
             send_seq_by_stream: &'a BTreeMap<String, u64>,
+            documents: &'a BTreeMap<SyncCollectionKind, CrdtDocument>,
         }
 
         let seed_bytes = Zeroizing::new(self.local_signing_key.to_bytes());
@@ -415,6 +433,7 @@ impl SingularitySyncEngine {
             device_registry: &self.device_registry,
             replay_guard: &self.replay_guard,
             send_seq_by_stream: &self.send_seq_by_stream,
+            documents: &self.documents,
         };
 
         let mut buf = Zeroizing::new(Vec::with_capacity(1024));
@@ -604,6 +623,7 @@ impl SingularitySyncEngine {
 
     pub fn set_transport_config(&mut self, config: SyncTransportConfig) {
         self.transport_config = config;
+        let _ = self.persist_state_if_configured();
     }
 
     pub fn set_mullvad_killswitch_active(&mut self, active: bool) {
@@ -616,6 +636,7 @@ impl SingularitySyncEngine {
 
     pub fn set_collection_enabled(&mut self, kind: SyncCollectionKind, enabled: bool) {
         self.collection_prefs.set_enabled(kind, enabled);
+        let _ = self.persist_state_if_configured();
     }
 
     pub fn is_collection_enabled(&self, kind: SyncCollectionKind) -> bool {
@@ -669,10 +690,13 @@ impl SingularitySyncEngine {
         value: serde_json::Value,
         now_ms: u64,
     ) -> CrdtOperation {
-        self.documents
+        let op = self
+            .documents
             .get_mut(&collection)
             .expect("All 10 documents initialized")
-            .upsert(&self.local_device_id, item_id, value, now_ms)
+            .upsert(&self.local_device_id, item_id, value, now_ms);
+        let _ = self.persist_state_if_configured();
+        op
     }
 
     /// Records a local CRDT delete (tombstone) for `collection`.
@@ -682,10 +706,13 @@ impl SingularitySyncEngine {
         item_id: impl Into<String>,
         now_ms: u64,
     ) -> CrdtOperation {
-        self.documents
+        let op = self
+            .documents
             .get_mut(&collection)
             .expect("All 10 documents initialized")
-            .delete(&self.local_device_id, item_id, now_ms)
+            .delete(&self.local_device_id, item_id, now_ms);
+        let _ = self.persist_state_if_configured();
+        op
     }
 
     fn next_send_seq(&mut self, stream: &str) -> u64 {
@@ -796,24 +823,77 @@ impl SingularitySyncEngine {
             return Ok(IngestOutcome::IgnoredSelfOrOtherTarget);
         }
 
-        let payload = envelope.unseal(
+        // Verify signature, AEAD, revocation, and anti-replay WITHOUT committing ReplayGuard
+        // yet so disabled collections or rejected peers do not permanently advance the watermark.
+        let payload = envelope.unseal_without_commit(
             &self.master_keys,
             &self.device_registry,
-            &mut self.replay_guard,
+            &self.replay_guard,
         )?;
 
-        // Auto-enroll valid peer devices that proved knowledge of the chain AEAD key + signed validly,
-        // strictly refusing any revoked public key or silent TOFU enrollment after a revocation event.
-        if self.device_registry.get(&envelope.device_id).is_none() {
-            if self
+        // Enforce post-revocation auto-enroll policy before mutating local state.
+        let needs_enroll = self.device_registry.get(&envelope.device_id).is_none();
+        if needs_enroll
+            && (self
                 .device_registry
                 .is_pubkey_revoked(&envelope.sender_pubkey_hex)
-                || self.device_registry.has_revoked_devices()
-            {
-                return Err(SyncError::Transport(TransportError::DeviceRevoked(
-                    envelope.device_id.clone(),
-                )));
+                || self.device_registry.has_revoked_devices())
+        {
+            return Err(SyncError::Transport(TransportError::DeviceRevoked(
+                envelope.device_id.clone(),
+            )));
+        }
+
+        // Validate payload headers and check disabled collections BEFORE advancing ReplayGuard
+        // or persisting state.
+        match &payload {
+            SyncEnvelopePayload::CrdtDelta(delta) => {
+                if delta.collection != envelope.collection
+                    || delta.origin_device_id != envelope.device_id
+                {
+                    return Err(SyncError::Transport(TransportError::DecryptionFailed));
+                }
+                if !self.collection_prefs.is_enabled(delta.collection) {
+                    return Ok(IngestOutcome::SkippedDisabledCollection(delta.collection));
+                }
             }
+            SyncEnvelopePayload::SendTab(tab) => {
+                if envelope.collection != SyncCollectionKind::OpenTabs
+                    || tab.sender_device_id != envelope.device_id
+                {
+                    return Err(SyncError::Transport(TransportError::DecryptionFailed));
+                }
+            }
+        }
+
+        let outcome = match payload {
+            SyncEnvelopePayload::CrdtDelta(delta) => {
+                let collection = delta.collection;
+                let doc = self
+                    .documents
+                    .get_mut(&collection)
+                    .expect("All 10 collections initialized");
+                let newly_applied_ops = doc.merge_delta_owned(delta)?;
+                IngestOutcome::DeltaMerged {
+                    collection,
+                    newly_applied_ops,
+                }
+            }
+            SyncEnvelopePayload::SendTab(tab) => {
+                if tab.target_device_id == "*" || tab.target_device_id == self.local_device_id {
+                    self.received_tabs.push(tab.clone());
+                    IngestOutcome::TabReceived(tab)
+                } else {
+                    IngestOutcome::IgnoredSelfOrOtherTarget
+                }
+            }
+        };
+
+        // Advance ReplayGuard and update DeviceRegistry only once the envelope is accepted.
+        envelope.commit_replay_guard(&mut self.replay_guard);
+
+        // Auto-enroll valid peer devices that proved knowledge of the chain AEAD key + signed validly.
+        if needs_enroll {
             self.device_registry.register_device(SyncDeviceInfo {
                 device_id: envelope.device_id.clone(),
                 device_name: envelope.device_id.clone(),
@@ -829,46 +909,12 @@ impl SingularitySyncEngine {
                 .touch_last_seen(&envelope.device_id, now_ms);
         }
 
-        // Persist updated ReplayGuard watermark and DeviceRegistry state atomically if configured.
+        // Persist updated CRDT documents, ReplayGuard watermark, and DeviceRegistry atomically.
         if persist {
             self.persist_state_if_configured()?;
         }
 
-        match payload {
-            SyncEnvelopePayload::CrdtDelta(delta) => {
-                if delta.collection != envelope.collection
-                    || delta.origin_device_id != envelope.device_id
-                {
-                    return Err(SyncError::Transport(TransportError::DecryptionFailed));
-                }
-                if !self.collection_prefs.is_enabled(delta.collection) {
-                    return Ok(IngestOutcome::SkippedDisabledCollection(delta.collection));
-                }
-                let collection = delta.collection;
-                let doc = self
-                    .documents
-                    .get_mut(&collection)
-                    .expect("All 10 collections initialized");
-                let newly_applied_ops = doc.merge_delta_owned(delta)?;
-                Ok(IngestOutcome::DeltaMerged {
-                    collection,
-                    newly_applied_ops,
-                })
-            }
-            SyncEnvelopePayload::SendTab(tab) => {
-                if envelope.collection != SyncCollectionKind::OpenTabs
-                    || tab.sender_device_id != envelope.device_id
-                {
-                    return Err(SyncError::Transport(TransportError::DecryptionFailed));
-                }
-                if tab.target_device_id == "*" || tab.target_device_id == self.local_device_id {
-                    self.received_tabs.push(tab.clone());
-                    Ok(IngestOutcome::TabReceived(tab))
-                } else {
-                    Ok(IngestOutcome::IgnoredSelfOrOtherTarget)
-                }
-            }
-        }
+        Ok(outcome)
     }
 
     /// Drains and returns all received `SendTabPayload` items queued for this device.
@@ -945,9 +991,12 @@ impl SingularitySyncEngine {
                     report.envelopes_applied += 1;
                     report.tabs_received += 1;
                 }
-                Ok(IngestOutcome::IgnoredSelfOrOtherTarget)
-                | Ok(IngestOutcome::SkippedDisabledCollection(_)) => {
+                Ok(IngestOutcome::IgnoredSelfOrOtherTarget) => {
                     state_dirty = true;
+                    report.envelopes_skipped_duplicate_or_self += 1;
+                }
+                Ok(IngestOutcome::SkippedDisabledCollection(_)) => {
+                    // ReplayGuard was intentionally not advanced; keep state_dirty unchanged.
                     report.envelopes_skipped_duplicate_or_self += 1;
                 }
                 Err(SyncError::Transport(TransportError::ReplayDetected { .. })) => {
@@ -1628,6 +1677,222 @@ mod tests {
             &state_b_path
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_crdt_documents_preserve_device_seq_and_converge_across_restart() {
+        let dir = unique_temp_dir("crdt_restart_convergence");
+        let state_a_path = dir.join("dev_a_state.enc");
+        let state_b_path = dir.join("dev_b_state.enc");
+        let now_sec = 1_795_651_200u64;
+
+        let (mut dev_a, phrase_24, _) =
+            SingularitySyncEngine::create_new_chain("DevA", "linux", now_sec);
+        dev_a
+            .set_state_snapshot_path(Some(state_a_path.clone()))
+            .unwrap();
+        let mnemonic = SyncMnemonic::from_24_words(&phrase_24).unwrap();
+
+        let mut dev_b = SingularitySyncEngine::from_mnemonic_or_restore(
+            mnemonic.clone(),
+            "DevB",
+            "linux",
+            now_sec * 1000,
+            &state_b_path,
+        )
+        .unwrap();
+        let mut dev_c =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, now_sec, "DevC", "linux")
+                .unwrap();
+
+        // dev_a inserts "k1" (device_seq = 1) and syncs to dev_b
+        let op1 = dev_a.upsert_item(SyncCollectionKind::Settings, "k1", json!("v1"), 10_000);
+        assert_eq!(op1.device_seq, 1);
+        let env1 = dev_a
+            .seal_collection_delta(SyncCollectionKind::Settings)
+            .unwrap();
+        assert_eq!(
+            dev_b.ingest_envelope(&env1, 10_010).unwrap(),
+            IngestOutcome::DeltaMerged {
+                collection: SyncCollectionKind::Settings,
+                newly_applied_ops: 1,
+            }
+        );
+
+        // Restart dev_a from its encrypted state snapshot file
+        drop(dev_a);
+        let mut dev_a_restarted =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_a_path)
+                .expect("restore dev_a");
+
+        // dev_a_restarted preserves "k1" and allocates monotonic device_seq == 2 for "k2"
+        assert_eq!(
+            dev_a_restarted
+                .document(SyncCollectionKind::Settings)
+                .get("k1"),
+            Some(&json!("v1"))
+        );
+        let op2 =
+            dev_a_restarted.upsert_item(SyncCollectionKind::Settings, "k2", json!("v2"), 10_020);
+        assert_eq!(op2.device_seq, 2);
+
+        // Differential delta against dev_b's vector clock must contain "k2"
+        let dev_b_clock = dev_b
+            .document(SyncCollectionKind::Settings)
+            .vector_clock
+            .clone();
+        let env2 = dev_a_restarted
+            .seal_collection_delta_since(SyncCollectionKind::Settings, &dev_b_clock)
+            .unwrap();
+        assert_eq!(env2.seq, 2);
+
+        // dev_b ingests env2 and applies exactly 1 newly observed op ("k2")
+        assert_eq!(
+            dev_b.ingest_envelope(&env2, 10_030).unwrap(),
+            IngestOutcome::DeltaMerged {
+                collection: SyncCollectionKind::Settings,
+                newly_applied_ops: 1,
+            }
+        );
+        assert_eq!(
+            dev_b.document(SyncCollectionKind::Settings).get("k1"),
+            Some(&json!("v1"))
+        );
+        assert_eq!(
+            dev_b.document(SyncCollectionKind::Settings).get("k2"),
+            Some(&json!("v2"))
+        );
+
+        // Restart dev_b as well and verify both merged documents and replay guard survive restart
+        drop(dev_b);
+        let mut dev_b_restarted =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_b_path)
+                .expect("restore dev_b");
+        assert_eq!(
+            dev_b_restarted
+                .document(SyncCollectionKind::Settings)
+                .get("k1"),
+            Some(&json!("v1"))
+        );
+        assert_eq!(
+            dev_b_restarted
+                .document(SyncCollectionKind::Settings)
+                .get("k2"),
+            Some(&json!("v2"))
+        );
+        assert!(matches!(
+            dev_b_restarted.ingest_envelope(&env2, 10_035),
+            Err(SyncError::Transport(TransportError::ReplayDetected { .. }))
+        ));
+
+        // dev_c syncs from dev_b_restarted and converges on {"k1", "k2"}
+        let env_b_to_c = dev_b_restarted
+            .seal_collection_delta(SyncCollectionKind::Settings)
+            .unwrap();
+        dev_c.ingest_envelope(&env_b_to_c, 10_040).unwrap();
+        let c_items = dev_c.document(SyncCollectionKind::Settings).active_items();
+        assert_eq!(c_items.len(), 2);
+        assert_eq!(c_items.get("k1"), Some(&json!("v1")));
+        assert_eq!(c_items.get("k2"), Some(&json!("v2")));
+
+        // Backwards compatibility: legacy PersistedSyncState JSON missing `documents` still restores
+        let mut legacy_json = serde_json::to_value(dev_a_restarted.export_persisted_state()).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("documents");
+        let legacy_state: PersistedSyncState = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_state.documents.is_empty());
+        let restored_legacy =
+            SingularitySyncEngine::restore_from_persisted_state(mnemonic, &legacy_state)
+                .expect("legacy snapshot without documents must still restore");
+        for kind in SyncCollectionKind::ALL {
+            assert_eq!(restored_legacy.document(kind).collection, kind);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_collection_does_not_advance_replay_guard_until_reenabled() {
+        let dir = unique_temp_dir("disabled_collection_replay");
+        let folder_dir = dir.join("folder");
+        let state_b_path = dir.join("dev_b_state.enc");
+        let now_sec = 1_795_651_200u64;
+
+        let (mut dev_a, phrase_24, _) =
+            SingularitySyncEngine::create_new_chain("DevA", "linux", now_sec);
+        let mnemonic = SyncMnemonic::from_24_words(&phrase_24).unwrap();
+        let mut dev_b = SingularitySyncEngine::from_mnemonic_or_restore(
+            mnemonic.clone(),
+            "DevB",
+            "linux",
+            now_sec * 1000,
+            &state_b_path,
+        )
+        .unwrap();
+
+        // Disable History on dev_b
+        dev_b.set_collection_enabled(SyncCollectionKind::History, false);
+
+        // Push a History entry from dev_a to the shared EncryptedFolderBackend
+        dev_a.upsert_item(
+            SyncCollectionKind::History,
+            "hist-1",
+            json!({"url": "https://singularity.example/docs", "title": "Docs"}),
+            20_000,
+        );
+        let pushed = dev_a.push_to_encrypted_folder(&folder_dir).unwrap();
+        assert_eq!(pushed, 1);
+
+        // Tampered envelope targeting the disabled collection MUST still be rejected
+        let envelopes = EncryptedFolderBackend::new(&folder_dir)
+            .read_all_envelopes()
+            .unwrap();
+        assert_eq!(envelopes.len(), 1);
+        let mut tampered = envelopes[0].clone();
+        tampered.seq = 999;
+        assert!(matches!(
+            dev_b.ingest_envelope(&tampered, 20_005),
+            Err(SyncError::Transport(TransportError::InvalidSignature(_)))
+        ));
+
+        // First pull on dev_b skips History without advancing ReplayGuard
+        let report_disabled = dev_b
+            .pull_from_encrypted_folder(&folder_dir, 20_010)
+            .unwrap();
+        assert_eq!(report_disabled.envelopes_scanned, 1);
+        assert_eq!(report_disabled.envelopes_applied, 0);
+        assert_eq!(report_disabled.envelopes_skipped_duplicate_or_self, 1);
+        assert!(dev_b
+            .document(SyncCollectionKind::History)
+            .get("hist-1")
+            .is_none());
+
+        // Even across a restart of dev_b, ReplayGuard must not have committed the skipped History envelope
+        drop(dev_b);
+        let mut dev_b =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic, &state_b_path)
+                .expect("restore dev_b");
+        assert!(!dev_b.is_collection_enabled(SyncCollectionKind::History));
+
+        // Re-enable History on dev_b and pull again: envelope must now be applied cleanly
+        dev_b.set_collection_enabled(SyncCollectionKind::History, true);
+        let report_enabled = dev_b
+            .pull_from_encrypted_folder(&folder_dir, 20_020)
+            .unwrap();
+        assert_eq!(report_enabled.envelopes_scanned, 1);
+        assert_eq!(report_enabled.envelopes_applied, 1);
+        assert_eq!(
+            dev_b.document(SyncCollectionKind::History).get("hist-1"),
+            Some(&json!({"url": "https://singularity.example/docs", "title": "Docs"}))
+        );
+
+        // Subsequent pull is now idempotent (ReplayGuard committed after acceptance)
+        let report_replay = dev_b
+            .pull_from_encrypted_folder(&folder_dir, 20_030)
+            .unwrap();
+        assert_eq!(report_replay.envelopes_applied, 0);
+        assert_eq!(report_replay.envelopes_skipped_duplicate_or_self, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

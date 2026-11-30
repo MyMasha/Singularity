@@ -483,6 +483,37 @@ impl fmt::Debug for CrdtDeltaPacket {
     }
 }
 
+mod op_log_serde {
+    use super::CrdtOperation;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        op_log: &BTreeMap<(String, u64), CrdtOperation>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(op_log.values())
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, u64), CrdtOperation>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let ops = Vec::<CrdtOperation>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for op in ops {
+            let key = (op.device_id.clone(), op.device_seq);
+            map.insert(key, op);
+        }
+        Ok(map)
+    }
+}
+
 /// Replicated LWW-Element-Set + Vector Clock document for one `SyncCollectionKind`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrdtDocument {
@@ -491,6 +522,7 @@ pub struct CrdtDocument {
     max_wall_ms: u64,
     max_logical: u64,
     elements: BTreeMap<String, LwwElementState>,
+    #[serde(with = "op_log_serde")]
     op_log: BTreeMap<(String, u64), CrdtOperation>,
 }
 
