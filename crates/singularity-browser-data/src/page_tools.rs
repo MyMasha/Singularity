@@ -2459,6 +2459,12 @@ fn highlight_tag_tokens_into(tag: &str, out: &mut String) {
             out.push_str("</span>");
             break;
         }
+        if bytes[i] == b'/' {
+            out.push('/');
+            i += 1;
+            last_attr_is_url = false;
+            continue;
+        }
         if bytes[i].is_ascii_whitespace() {
             out.push(bytes[i] as char);
             i += 1;
@@ -2499,6 +2505,16 @@ fn highlight_tag_tokens_into(tag: &str, out: &mut String) {
         let start = i;
         while i < n && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/') {
             i += 1;
+        }
+        if i == start {
+            if let Some(ch) = tag[i..].chars().next() {
+                let next_i = i + ch.len_utf8();
+                html_escape_into(out, &tag[i..next_i]);
+                i = next_i;
+                last_attr_is_url = false;
+                continue;
+            }
+            break;
         }
         let attr = &tag[start..i];
         last_attr_is_url = attr.eq_ignore_ascii_case("href") || attr.eq_ignore_ascii_case("src");
@@ -4510,5 +4526,31 @@ mod tests {
         let feeds = extract_rss_feeds_from_html_with_base(hostile_rss, Some("https://news.example.org/"));
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].url, "https://news.example.org/atom.xml");
+    }
+
+    #[test]
+    fn test_view_source_html_slash_in_tag_terminates_without_oom() {
+        let samples = [
+            "<a href=https://example.com>link</a>",
+            "<img src=/logo.png>",
+            "<br / >",
+            "<a href=/",
+            "<div data-path=/a/b/c/>ok</div>",
+        ];
+        for sample in samples {
+            let rendered = format_view_source_html("https://example.com", sample);
+            assert!(
+                rendered.contains("view-source:https://example.com"),
+                "expected view-source title/header for sample: {sample}"
+            );
+            assert!(
+                !rendered.contains("<span class=\"hl-attr\"></span>"),
+                "unexpected empty attribute span for sample: {sample}"
+            );
+            assert!(
+                rendered.contains('/'),
+                "expected slash to be preserved for sample: {sample}"
+            );
+        }
     }
 }
