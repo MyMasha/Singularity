@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "SCRIPT_DIR=%~dp0"
 if not "%SCRIPT_DIR:~-2%"==":\" if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 cd /d "%SCRIPT_DIR%"
-title Singularity Browser v3.0.11
+title Singularity Browser v3.0.12
 
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "IS_UPDATE=0"

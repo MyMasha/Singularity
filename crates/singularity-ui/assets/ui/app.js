@@ -5202,6 +5202,12 @@
       }
       return;
     }
+    if (msg.open_page_context_menu) {
+      if (!IS_POPOVER_MODE && typeof window.__sgOpenPageContextMenu === "function") {
+        window.__sgOpenPageContextMenu(msg.open_page_context_menu);
+      }
+      return;
+    }
     if (IS_POPOVER_MODE) return;
 
     if (msg.download_started && msg.download_started.filename) {
@@ -13220,18 +13226,197 @@
 
       // --- POPOVER 10: QR SHARE ---
       else if (kind === "qr") {
-        header.appendChild(el("div", "sg-pop-title", L("Share QR Code", "Partager par QR Code")));
+        header.appendChild(el("div", "sg-pop-title", L("Create QR code for this page", "Créer un QR code pour cette page")));
         header.appendChild(closeBtn);
         const url = String(p.url || "https://singularity.browser");
         const r = await apiFetch("/api/omnibox/qr?data=" + encodeURIComponent(url)).then(x => x.json()).catch(() => ({}));
         if (mySeq !== popoverRenderSeq) return;
-        body.appendChild(el("div", "sg-pop-sub", url));
+        const urlEl = el("div", "sg-pop-sub", url);
+        urlEl.style.cssText = "word-break:break-all;max-height:40px;overflow:hidden;";
+        body.appendChild(urlEl);
         if (r && r.svg) {
           const im = el("img");
           im.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg);
           im.style.cssText = "width:210px;height:210px;align-self:center;border-radius:10px;background:#fff;padding:8px;";
           body.appendChild(im);
         }
+        hasFooter = true;
+        const copyUrlBtn = el("button", "sg-pop-item", L("Copy link", "Copier le lien"));
+        copyUrlBtn.type = "button";
+        copyUrlBtn.addEventListener("click", () => sendPopoverAction("copy_text_value", { text: url }, true));
+        footer.appendChild(copyUrlBtn);
+      }
+
+      // --- POPOVER 11: BRAVE/CHROME-STYLE DARK WEB PAGE RIGHT-CLICK CONTEXT MENU ---
+      else if (kind === "page_context_menu") {
+        body.classList.add("sg-page-ctx");
+        const SVG_NS = "http://www.w3.org/2000/svg";
+        const mkCtxIcon = (kindKey) => {
+          const wrap = el("span", "sg-pctx-ico");
+          if (!kindKey) return wrap;
+          const svg = document.createElementNS(SVG_NS, "svg");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "1.75");
+          svg.setAttribute("stroke-linecap", "round");
+          svg.setAttribute("stroke-linejoin", "round");
+          const addP = (d) => {
+            const pt = document.createElementNS(SVG_NS, "path");
+            pt.setAttribute("d", d);
+            svg.appendChild(pt);
+          };
+          const addR = (x, y, w, h, rx) => {
+            const rc = document.createElementNS(SVG_NS, "rect");
+            rc.setAttribute("x", String(x));
+            rc.setAttribute("y", String(y));
+            rc.setAttribute("width", String(w));
+            rc.setAttribute("height", String(h));
+            if (rx) rc.setAttribute("rx", String(rx));
+            svg.appendChild(rc);
+          };
+          if (kindKey === "qr") {
+            addR(3, 3, 7, 7, 1.2);
+            addR(14, 3, 7, 7, 1.2);
+            addR(3, 14, 7, 7, 1.2);
+            addR(14, 14, 3, 3, 0.5);
+            addP("M21 14h-1v4h-3M21 21h-4");
+          } else if (kindKey === "translate") {
+            addP("M4 5h9M8.5 3v2M6 5c0 4 2.5 7.5 6 9.5M11 5c-.7 3.2-3.2 6.8-7 9.5M13.5 20l3.8-9.5L21 20M14.8 17h4.9");
+          }
+          wrap.appendChild(svg);
+          return wrap;
+        };
+
+        const addCtxRow = (label, shortcut, onClick, opts) => {
+          const o = opts || {};
+          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : ""));
+          btn.type = "button";
+          if (o.disabled) btn.disabled = true;
+          const left = el("span", "sg-pctx-left");
+          left.appendChild(mkCtxIcon(o.icon || ""));
+          left.appendChild(el("span", "sg-pctx-label", label));
+          btn.appendChild(left);
+          if (shortcut) btn.appendChild(el("span", "sg-pctx-kbd", shortcut));
+          if (!o.disabled && typeof onClick === "function") {
+            btn.addEventListener("click", onClick);
+          }
+          body.appendChild(btn);
+        };
+        const addCtxSep = () => body.appendChild(el("div", "sg-pctx-sep"));
+
+        const linkUrl = String(p.link_url || "").trim();
+        const srcUrl = String(p.src_url || "").trim();
+        const pageUrl = String(p.page_url || "").trim();
+        const selText = String(p.selection_text || "").trim();
+        const isEditable = !!p.is_editable;
+        let hasContextualTop = false;
+
+        if (linkUrl) {
+          addCtxRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, active: false }, true));
+          addCtxRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
+          hasContextualTop = true;
+        }
+        if (srcUrl && srcUrl !== linkUrl) {
+          addCtxRow(L("Open image in new tab", "Ouvrir l'image dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: srcUrl, active: true }, true));
+          addCtxRow(L("Save image as...", "Enregistrer l'image sous..."), "", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: srcUrl }, true));
+          addCtxRow(L("Copy image address", "Copier l'adresse de l'image"), "", () => sendPopoverAction("copy_text_value", { text: srcUrl }, true));
+          hasContextualTop = true;
+        }
+        if (isEditable) {
+          addCtxRow(L("Cut", "Couper"), "Ctrl+X", () => sendPopoverAction("page_ctx_action", { action: "cut" }, true));
+          addCtxRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("page_ctx_action", { action: "copy" }, true));
+          addCtxRow(L("Paste", "Coller"), "Ctrl+V", () => sendPopoverAction("page_ctx_action", { action: "paste" }, true));
+          addCtxRow(L("Select all", "Tout sélectionner"), "Ctrl+A", () => sendPopoverAction("page_ctx_action", { action: "select_all" }, true));
+          hasContextualTop = true;
+        } else if (selText) {
+          const shortSel = selText.length > 26 ? selText.slice(0, 25) + "…" : selText;
+          addCtxRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("copy_text_value", { text: selText }, true));
+          addCtxRow(L(`Search for "${shortSel}"`, `Rechercher « ${shortSel} »`), "", () => sendPopoverAction("search_text_new_tab", { text: selText }, true));
+          hasContextualTop = true;
+        }
+        if (hasContextualTop) addCtxSep();
+
+        // Section 1 — Retour / Avancer / Actualiser
+        addCtxRow(L("Back", "Retour"), L("Alt+Left", "Alt+Gauche"), () => sendPopoverAction("page_ctx_action", { action: "back" }, true), { disabled: !p.can_go_back });
+        addCtxRow(L("Forward", "Avancer"), L("Alt+Right", "Alt+Droite"), () => sendPopoverAction("page_ctx_action", { action: "forward" }, true), { disabled: !p.can_go_forward });
+        addCtxRow(L("Reload", "Actualiser"), "Ctrl+R", () => sendPopoverAction("page_ctx_action", { action: "reload" }, true));
+        addCtxSep();
+
+        // Section 2 — Enregistrer sous... / Imprimer... / Caster...
+        addCtxRow(L("Save as...", "Enregistrer sous..."), "Ctrl+S", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: pageUrl }, true));
+        addCtxRow(L("Print...", "Imprimer..."), "Ctrl+P", () => sendPopoverAction("page_ctx_action", { action: "print" }, true));
+        addCtxRow(L("Cast...", "Caster..."), "", () => sendPopoverAction("open_cast_popover", { url: pageUrl }, true));
+        addCtxSep();
+
+        // Section 3 — Créer un QR code pour cette page
+        addCtxRow(L("Create QR code for this page", "Créer un QR code pour cette page"), "", () => sendPopoverAction("open_qr_popover", { url: pageUrl }, true), { icon: "qr" });
+        addCtxSep();
+
+        // Section 4 — Traduire en français / Translate to English
+        addCtxRow(L("Translate to English", "Traduire en français"), "", () => sendPopoverAction("open_translate_popover", { url: pageUrl, text: selText }, true), { icon: "translate" });
+        addCtxSep();
+
+        // Section 5 — Afficher le code source / Éléments bloqués / Inspecter
+        addCtxRow(L("View page source", "Afficher le code source de la page"), "Ctrl+U", () => sendPopoverAction("page_ctx_action", { action: "view_source" }, true));
+        addCtxRow(L("Blocked elements", "Éléments bloqués"), "", () => sendPopoverAction("open_adblock_popover", {}, true));
+        addCtxRow(L("Inspect", "Inspecter"), "", () => sendPopoverAction("page_ctx_action", { action: "inspect", x: p.inspect_x, y: p.inspect_y }, true));
+      }
+
+      // --- POPOVER 12: CAST ---
+      else if (kind === "cast_page") {
+        header.appendChild(el("div", "sg-pop-title", L("Cast", "Caster")));
+        header.appendChild(closeBtn);
+        const st = await apiFetch("/api/cast/status").then(x => x.json()).catch(() => ({ active_sockets: 0 }));
+        if (mySeq !== popoverRenderSeq) return;
+        const statusLine = el("div", "sg-pop-sub", L(`Active discovery sockets: ${st.active_sockets || 0}`, `Sockets de découverte actifs : ${st.active_sockets || 0}`));
+        body.appendChild(statusLine);
+        const startBtn = el("button", "sg-pop-item", L("Search for Cast devices", "Rechercher des appareils Cast"));
+        startBtn.type = "button";
+        startBtn.addEventListener("click", async () => {
+          await apiPost("/api/cast/discover_start", {}).catch(() => {});
+          statusLine.textContent = L("Scanning local network for Cast devices...", "Recherche d'appareils Cast sur le réseau local...");
+        });
+        const stopBtn = el("button", "sg-pop-item", L("Stop Cast discovery", "Arrêter la découverte Cast"));
+        stopBtn.type = "button";
+        stopBtn.addEventListener("click", async () => {
+          await apiPost("/api/cast/discover_stop", {}).catch(() => {});
+          statusLine.textContent = L("Cast discovery stopped (0 active sockets).", "Découverte Cast arrêtée (0 socket actif).");
+        });
+        body.appendChild(startBtn);
+        body.appendChild(stopBtn);
+      }
+
+      // --- POPOVER 13: TRANSLATE ---
+      else if (kind === "translate_page") {
+        header.appendChild(el("div", "sg-pop-title", L("Translate", "Traduire")));
+        header.appendChild(closeBtn);
+        const targetLang = currentLang === "fr" ? "fr" : "en";
+        const ta = el("textarea");
+        ta.rows = 3;
+        ta.value = String(p.text || "");
+        ta.placeholder = L("Paste or select text to translate...", "Texte sélectionné ou à traduire...");
+        ta.style.cssText = "width:100%;resize:vertical;border-radius:8px;border:1px solid var(--border-hairline);background:rgba(255,255,255,0.04);color:var(--text-primary);padding:8px;font-size:12.5px;";
+        const out = el("div", "sg-pop-card");
+        out.style.cssText = "min-height:64px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;";
+        out.textContent = L("Ready for offline translation.", "Prêt pour la traduction locale.");
+        const runTr = async () => {
+          const txt = ta.value.trim();
+          if (!txt) return;
+          out.textContent = L("Translating...", "Traduction en cours...");
+          const det = await apiPost("/api/translate/detect", { text: txt }).then(x => x.json()).catch(() => ({}));
+          const src = (det && det.language) || (targetLang === "fr" ? "en" : "fr");
+          const tgt = src === targetLang ? (targetLang === "fr" ? "en" : "fr") : targetLang;
+          const tr = await apiPost("/api/translate/batch", { source_lang: src, target_lang: tgt, segments: [txt] }).then(x => x.json()).catch(() => ({}));
+          out.textContent = (tr && Array.isArray(tr.segments) && tr.segments[0]) || L("Translation unavailable.", "Traduction indisponible.");
+        };
+        const goBtn = el("button", "sg-pop-item", L("Translate now", "Traduire maintenant"));
+        goBtn.type = "button";
+        goBtn.addEventListener("click", runTr);
+        body.appendChild(ta);
+        body.appendChild(goBtn);
+        body.appendChild(out);
+        if (ta.value.trim()) runTr();
       }
 
       if (mySeq !== popoverRenderSeq) return;
@@ -13242,6 +13427,27 @@
       root.replaceChildren(shell);
       upgradeAllNativeSelects(root);
     }
+
+    window.__sgOpenPageContextMenu = (ctx) => {
+      if (!ctx || typeof ctx !== "object") return;
+      let extraRows = 0;
+      const linkUrl = String(ctx.link_url || "").trim();
+      const srcUrl = String(ctx.src_url || "").trim();
+      const selText = String(ctx.selection_text || "").trim();
+      if (linkUrl) extraRows += 2;
+      if (srcUrl && srcUrl !== linkUrl) extraRows += 3;
+      if (ctx.is_editable) extraRows += 4;
+      else if (selText) extraRows += 2;
+      const sepCount = 4 + (extraRows > 0 ? 1 : 0);
+      const totalRows = 11 + extraRows;
+      const estHeight = Math.min(640, Math.max(360, totalRows * 32 + sepCount * 11 + 16));
+      openFloatingPopover(null, "page_context_menu", 324, estHeight, ctx, {
+        anchorX: typeof ctx.anchor_x === "number" ? ctx.anchor_x : 120,
+        anchorY: typeof ctx.anchor_y === "number" ? ctx.anchor_y : 120,
+        autoDismiss: true,
+        forceReopen: true
+      });
+    };
 
     window.__sgOpenPopover = (kind, payload) => {
       const root = byId("floating-popover-root");
@@ -13335,6 +13541,58 @@
           break;
         case "devtools_toggle":
           sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
+          break;
+        case "page_ctx_action":
+          sendNativeIpc({
+            cmd: "page_context_action",
+            action: String(p.action || ""),
+            url: p.url ? String(p.url) : null,
+            x: typeof p.x === "number" ? Math.round(p.x) : null,
+            y: typeof p.y === "number" ? Math.round(p.y) : null
+          });
+          break;
+        case "open_qr_popover": {
+          const tab = getActiveTab();
+          const targetUrl = String(p.url || (tab && tab.url) || "https://singularity.browser");
+          openFloatingPopover(byId("btn-addr-adblock") || byId("btn-main-menu"), "qr", 300, 340, { url: targetUrl }, { forceReopen: true });
+          break;
+        }
+        case "open_cast_popover": {
+          const tab = getActiveTab();
+          const targetUrl = String(p.url || (tab && tab.url) || "");
+          openFloatingPopover(byId("btn-main-menu"), "cast_page", 320, 210, { url: targetUrl }, { forceReopen: true });
+          break;
+        }
+        case "open_translate_popover": {
+          const tab = getActiveTab();
+          const targetUrl = String(p.url || (tab && tab.url) || "");
+          openFloatingPopover(byId("btn-main-menu"), "translate_page", 360, 300, { url: targetUrl, text: String(p.text || "") }, { forceReopen: true });
+          break;
+        }
+        case "open_url_new_tab":
+          if (p.url) {
+            if (p.active === false) openBackgroundLazyTab(String(p.url), "");
+            else createNewTab(String(p.url), "");
+          }
+          break;
+        case "search_text_new_tab":
+          if (p.text) {
+            const q = String(p.text).trim();
+            if (q) {
+              const target = typeof buildSearchUrl === "function"
+                ? buildSearchUrl(q)
+                : ("https://duckduckgo.com/?q=" + encodeURIComponent(q));
+              createNewTab(target, q);
+            }
+          }
+          break;
+        case "copy_text_value":
+          if (p.text != null) {
+            const txt = String(p.text);
+            if (hasNativeIpc()) sendNativeIpc({ cmd: "copy_text", text: txt });
+            else if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+            showToast(L("Copied to clipboard", "Copié dans le presse-papiers"));
+          }
           break;
         case "open_adblock_popover": {
           const btn = byId("btn-addr-adblock") || byId("btn-main-menu");

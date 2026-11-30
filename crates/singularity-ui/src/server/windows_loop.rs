@@ -2157,6 +2157,47 @@ pub(super) fn run_windows_frameless_browser(
                             }
                         }
                     }
+                    CefCallbackEvent::PageContextMenu {
+                        tab_id,
+                        x,
+                        y,
+                        page_url,
+                        link_url,
+                        src_url,
+                        selection_text,
+                        is_editable,
+                        can_go_back,
+                        can_go_forward,
+                    } => {
+                        if let Some(st) = windows.get_mut(&wid) {
+                            if tab_id != st.active_tab_id && tab_id != 0 {
+                                return;
+                            }
+                            let anchor_x = (st.left_sidebar_logical_px as i32) + x;
+                            let anchor_y = (APPLE_BAR_LOGICAL_HEIGHT.round() as i32)
+                                + (st.top_bar_extra_logical_px as i32)
+                                + y;
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &serde_json::json!({
+                                    "open_page_context_menu": {
+                                        "tab_id": st.active_tab_id,
+                                        "anchor_x": anchor_x,
+                                        "anchor_y": anchor_y,
+                                        "inspect_x": x,
+                                        "inspect_y": y,
+                                        "page_url": page_url,
+                                        "link_url": link_url,
+                                        "src_url": src_url,
+                                        "selection_text": selection_text,
+                                        "is_editable": is_editable,
+                                        "can_go_back": can_go_back,
+                                        "can_go_forward": can_go_forward
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     CefCallbackEvent::ExtensionPopupResized { width, height } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             let scale = st.window.scale_factor();
@@ -5258,6 +5299,54 @@ pub(super) fn run_windows_frameless_browser(
                                 if let Some(st) = windows.get(&wid) {
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                         b.view_source();
+                                    }
+                                }
+                            }
+                            UiIpcCmd::PageContextAction { action, url, x, y } => {
+                                if let Some(st) = windows.get(&wid) {
+                                    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+                                        match action.as_str() {
+                                            "back" => {
+                                                let _ = b.go_back();
+                                            }
+                                            "forward" => {
+                                                let _ = b.go_forward();
+                                            }
+                                            "reload" => b.reload(),
+                                            "print" => b.print(),
+                                            "view_source" => b.view_source(),
+                                            "inspect" => {
+                                                if let (Some(ix), Some(iy)) = (x, y) {
+                                                    b.open_devtools_at(ix, iy);
+                                                } else {
+                                                    b.open_devtools(None, None);
+                                                }
+                                            }
+                                            "save_as" => {
+                                                let target = url
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .or_else(|| read_live_http_url(b))
+                                                    .or_else(|| {
+                                                        st.tab_last_urls
+                                                            .get(&st.active_tab_id)
+                                                            .cloned()
+                                                    });
+                                                if let Some(dl_url) = target {
+                                                    if !cef_runtime::is_blocked_local_ipc_url(
+                                                        &dl_url, bind_port,
+                                                    ) {
+                                                        b.start_download(&dl_url);
+                                                    }
+                                                }
+                                            }
+                                            "cut" | "copy" | "paste" | "select_all" => {
+                                                b.exec_edit_command(action.as_str());
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }

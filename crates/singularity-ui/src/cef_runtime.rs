@@ -257,6 +257,18 @@ pub enum CefCallbackEvent {
         progress: f64,
     },
     CloseExtensionPopup,
+    PageContextMenu {
+        tab_id: u64,
+        x: i32,
+        y: i32,
+        page_url: String,
+        link_url: String,
+        src_url: String,
+        selection_text: String,
+        is_editable: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -439,6 +451,19 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("progress", progress)
                 .finish(),
             Self::CloseExtensionPopup => f.write_str("CloseExtensionPopup"),
+            Self::PageContextMenu {
+                tab_id,
+                x,
+                y,
+                is_editable,
+                ..
+            } => f
+                .debug_struct("PageContextMenu")
+                .field("tab_id", tab_id)
+                .field("x", x)
+                .field("y", y)
+                .field("is_editable", is_editable)
+                .finish(),
         }
     }
 }
@@ -3239,9 +3264,9 @@ wrap_context_menu_handler! {
     impl ContextMenuHandler {
         fn on_before_context_menu(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
-            _params: Option<&mut ContextMenuParams>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
             model: Option<&mut MenuModel>,
         ) {
             if !self.cfg.is_ui {
@@ -3251,6 +3276,55 @@ wrap_context_menu_handler! {
                 if let Some(m) = model {
                     let _ = m.clear();
                 }
+                return;
+            }
+            if !self.cfg.is_ext_popup && !self.cfg.is_standalone_popup {
+                if let Some(m) = model {
+                    let _ = m.clear();
+                }
+                let (x, y, mut page_url, link_url, src_url, raw_sel, is_editable) =
+                    if let Some(p) = params {
+                        (
+                            p.xcoord(),
+                            p.ycoord(),
+                            cef_str_userfree(p.page_url()),
+                            cef_str_userfree(p.link_url()),
+                            cef_str_userfree(p.source_url()),
+                            cef_str_userfree(p.selection_text()),
+                            p.is_editable() != 0,
+                        )
+                    } else {
+                        (
+                            0,
+                            0,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            false,
+                        )
+                    };
+                if page_url.is_empty() {
+                    if let Some(fr) = frame {
+                        page_url = cef_str_userfree(fr.url());
+                    }
+                }
+                let selection_text: String = raw_sel.trim().chars().take(256).collect();
+                let (can_go_back, can_go_forward) = browser
+                    .map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0))
+                    .unwrap_or((false, false));
+                (self.cfg.sink)(CefCallbackEvent::PageContextMenu {
+                    tab_id: self.cfg.tab_id,
+                    x,
+                    y,
+                    page_url,
+                    link_url,
+                    src_url,
+                    selection_text,
+                    is_editable,
+                    can_go_back,
+                    can_go_forward,
+                });
             }
         }
     }
@@ -5825,6 +5899,28 @@ impl CefBrowserHandle {
     pub fn view_source(&self) {
         if let Some(frame) = self.browser.main_frame() {
             frame.view_source();
+        }
+    }
+
+    pub fn exec_edit_command(&self, cmd: &str) {
+        if let Some(frame) = self
+            .browser
+            .focused_frame()
+            .or_else(|| self.browser.main_frame())
+        {
+            match cmd {
+                "cut" => frame.cut(),
+                "copy" => frame.copy(),
+                "paste" => frame.paste(),
+                "select_all" => frame.select_all(),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn start_download(&self, url: &str) {
+        if let Some(host) = self.browser.host() {
+            host.start_download(Some(&CefString::from(url)));
         }
     }
 

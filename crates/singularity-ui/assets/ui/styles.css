@@ -4553,6 +4553,80 @@ body.popover-mode #floating-popover-root {
   flex-shrink: 0;
 }
 
+/* Brave/Chrome-Style Dark Web Page Right-Click Context Menu */
+.sg-page-ctx {
+  padding: 6px 0 !important;
+  gap: 0 !important;
+  background: #1b1c20;
+}
+.sg-pctx-row {
+  width: 100%;
+  min-height: 32px;
+  padding: 0 16px 0 12px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: #f1f3f5;
+  font-size: 13px;
+  font-weight: 420;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 90ms ease;
+}
+.sg-pctx-row:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+.sg-pctx-row.disabled {
+  color: rgba(241, 243, 245, 0.38);
+  pointer-events: none;
+  cursor: default;
+}
+.sg-pctx-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.sg-pctx-ico {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #d6dae0;
+}
+.sg-pctx-ico svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+.sg-pctx-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-pctx-kbd {
+  font-size: 12px;
+  color: rgba(235, 238, 245, 0.72);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sg-pctx-row.disabled .sg-pctx-kbd {
+  color: rgba(235, 238, 245, 0.32);
+}
+.sg-pctx-sep {
+  height: 1px;
+  margin: 5px 0;
+  background: rgba(255, 255, 255, 0.11);
+  flex-shrink: 0;
+}
+
 /* Password Save Popover Split Button (No + Dropdown -> Never) */
 .sg-split-btn-wrap {
   position: relative;

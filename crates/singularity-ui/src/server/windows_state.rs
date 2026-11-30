@@ -245,6 +245,15 @@ pub(super) enum UiIpcCmd {
         pdf_path: Option<String>,
     },
     ViewSource,
+    PageContextAction {
+        action: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
     HardReload,
     StopLoad,
     SetTabAudioMuted {
@@ -786,6 +795,25 @@ impl TabBrowser {
         match self {
             Self::Cef(b) => b.show_dev_tools(parent_hwnd, rect, None),
             Self::Drm(d) => d.open_devtools(),
+        }
+    }
+
+    pub(super) fn open_devtools_at(&self, x: i32, y: i32) {
+        match self {
+            Self::Cef(b) => b.show_dev_tools(None, None, Some((x, y))),
+            Self::Drm(d) => d.open_devtools(),
+        }
+    }
+
+    pub(super) fn exec_edit_command(&self, cmd: &str) {
+        if let Self::Cef(b) = self {
+            b.exec_edit_command(cmd);
+        }
+    }
+
+    pub(super) fn start_download(&self, url: &str) {
+        if let Self::Cef(b) = self {
+            b.start_download(url);
         }
     }
 

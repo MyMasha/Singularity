@@ -591,4 +591,40 @@ fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch
     );
 }
 
+#[test]
+fn test_v3_0_12_brave_style_page_context_menu() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    assert!(
+        cef_src.contains("CefCallbackEvent::PageContextMenu")
+            && cef_src.contains("pub fn exec_edit_command(")
+            && cef_src.contains("pub fn start_download("),
+        "cef_runtime.rs must intercept web page context menus and expose edit/download helpers"
+    );
+    assert!(
+        loop_src.contains("CefCallbackEvent::PageContextMenu {")
+            && loop_src.contains("UiIpcCmd::PageContextAction {"),
+        "windows_loop.rs must forward PageContextMenu to UI and execute PageContextAction commands"
+    );
+    assert!(
+        js.contains("else if (kind === \"page_context_menu\")")
+            && js.contains("Créer un QR code pour cette page")
+            && js.contains("Traduire en français")
+            && js.contains("Afficher le code source de la page")
+            && js.contains("Éléments bloqués")
+            && js.contains("Inspecter")
+            && js.contains("Alt+Gauche")
+            && js.contains("Alt+Droite"),
+        "app.js must render the complete Brave-style dark page right-click context menu"
+    );
+    assert!(
+        css.contains(".sg-page-ctx") && css.contains(".sg-pctx-row.disabled"),
+        "styles.css must define .sg-page-ctx dark context menu styling"
+    );
+}
+
+
 
