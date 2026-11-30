@@ -332,11 +332,14 @@ pub fn embedded_wordlist(language: WordlistLanguage) -> &'static [&'static str] 
 
 /// Computes exact passphrase entropy in bits for `cfg`.
 pub fn calculate_passphrase_entropy_bits(cfg: &PassphraseConfig) -> f64 {
+    if cfg.word_count == 0 {
+        return 0.0;
+    }
     let dict_size = embedded_wordlist(cfg.language).len() as f64;
     let mut bits = (cfg.word_count as f64) * dict_size.log2();
     if cfg.include_number {
         // Uniform random digit 0..=9 placed on a uniformly chosen word among word_count
-        bits += ((cfg.word_count * 10) as f64).log2();
+        bits += ((cfg.word_count as f64) * 10.0).log2();
     }
     if cfg.capitalization == WordCapitalization::RandomWordUppercase && cfg.word_count > 1 {
         bits += (cfg.word_count as f64).log2();
@@ -699,5 +702,30 @@ mod tests {
                 effective_length: 16
             })
         ));
+    }
+
+    #[test]
+    fn test_passphrase_entropy_zero_and_usize_max_no_inf_or_overflow() {
+        let zero_cfg = PassphraseConfig {
+            word_count: 0,
+            language: WordlistLanguage::English,
+            separator: "-".into(),
+            capitalization: WordCapitalization::RandomWordUppercase,
+            include_number: true,
+        };
+        let zero_bits = calculate_passphrase_entropy_bits(&zero_cfg);
+        assert_eq!(zero_bits, 0.0);
+        assert!(zero_bits.is_finite());
+
+        let max_cfg = PassphraseConfig {
+            word_count: usize::MAX,
+            language: WordlistLanguage::English,
+            separator: "-".into(),
+            capitalization: WordCapitalization::RandomWordUppercase,
+            include_number: true,
+        };
+        let max_bits = calculate_passphrase_entropy_bits(&max_cfg);
+        assert!(max_bits.is_finite(), "Entropy must be finite, got {}", max_bits);
+        assert!(max_bits > 0.0);
     }
 }

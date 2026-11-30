@@ -11,7 +11,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -687,6 +687,11 @@ pub fn generate_vault_health_report(
         .filter(|pk| !pk.is_trashed())
         .map(|pk| pk.rp_id.to_ascii_lowercase())
         .collect();
+    let active_passkey_ids: HashSet<&str> = passkeys
+        .iter()
+        .filter(|pk| !pk.is_trashed())
+        .map(|pk| pk.credential_id_hex.as_str())
+        .collect();
 
     for item in items {
         if item.is_trashed() {
@@ -798,7 +803,10 @@ pub fn generate_vault_health_report(
                     });
                 }
 
-                let has_passkey = !login.passkey_ids.is_empty()
+                let has_passkey = login
+                    .passkey_ids
+                    .iter()
+                    .any(|id| active_passkey_ids.contains(id.as_str()))
                     || active_passkey_rps.iter().any(|rp| {
                         rp == domain
                             || (rp.len() > domain.len()
@@ -996,5 +1004,57 @@ mod tests {
                 pattern_issue.detail
             );
         }
+    }
+
+    #[test]
+    fn test_missing_passkey_reported_when_linked_passkey_is_trashed_or_purged() {
+        use crate::passkey::PasskeyAlgorithm;
+
+        let bloom = OfflineBreachBloomFilter::default();
+        let now = 2_000_000_000u64;
+
+        let mut login = LoginPayload::default();
+        login.username = "alice".into();
+        login.password = "k9#Vx!mP4$qL8&nR2*wZ7^cB".into();
+        login.uris = vec![VaultUriEntry::base_domain("https://github.com")];
+        login.passkey_ids = vec!["deadbeef01".into()];
+        let item = VaultItem::new("gh-1", "GitHub", VaultItemKind::Login(login), now);
+
+        let trashed_pk = StoredPasskeyCredential {
+            credential_id_hex: "deadbeef01".into(),
+            rp_id: "github.com".into(),
+            user_handle_hex: "0102".into(),
+            user_display_name: "Alice".into(),
+            public_key_hex: "aa".into(),
+            secret_seed_hex: "bb".into(),
+            sign_count: 1,
+            algorithm: PasskeyAlgorithm::Ed25519,
+            rp_name: "GitHub".into(),
+            user_name: "alice".into(),
+            created_at_unix: now - 100,
+            last_used_at_unix: None,
+            linked_item_id: Some("gh-1".into()),
+            trashed_at: Some(now - 10),
+            audit_log: Vec::new(),
+        };
+
+        // Trashed linked passkey must NOT mask MissingPasskey
+        let report_trashed =
+            generate_vault_health_report(&[item.clone()], &[trashed_pk.clone()], &bloom, now);
+        assert_eq!(report_trashed.missing_passkey_count, 1);
+        assert!(report_trashed
+            .issues
+            .iter()
+            .any(|i| i.item_id == "gh-1" && i.category == HealthIssueCategory::MissingPasskey));
+
+        // Purged (absent) linked passkey must NOT mask MissingPasskey
+        let report_purged = generate_vault_health_report(&[item.clone()], &[], &bloom, now);
+        assert_eq!(report_purged.missing_passkey_count, 1);
+
+        // Restoring the linked passkey clears MissingPasskey
+        let mut active_pk = trashed_pk;
+        active_pk.trashed_at = None;
+        let report_active = generate_vault_health_report(&[item], &[active_pk], &bloom, now);
+        assert_eq!(report_active.missing_passkey_count, 0);
     }
 }
