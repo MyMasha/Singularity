@@ -3226,8 +3226,12 @@
         stopVaultTotpTicker();
         document.getElementById("ntp-view").style.display = "none";
         if (hasNativeIpc()) {
-          document.body.classList.toggle("bar-only", !modalNow);
-          setBlackHoleSuspended(!modalNow);
+          const wantBarOnly = !modalNow;
+          const barOnlyChanged = document.body.classList.contains("bar-only") !== wantBarOnly;
+          if (barOnlyChanged) {
+            document.body.classList.toggle("bar-only", wantBarOnly);
+            setBlackHoleSuspended(wantBarOnly);
+          }
           if (actionMode === "navigate") {
             targetTab.unloaded = false;
             targetTab.startPaused = false;
@@ -3252,9 +3256,15 @@
               start_paused: shouldStartPaused
             });
           }
-          if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-          if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
-          setTimeout(() => sweepInactiveTabsForRam(), 150);
+          if (barOnlyChanged) {
+            if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+            if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+          }
+          if (window.__sgRamSweepTimer) clearTimeout(window.__sgRamSweepTimer);
+          window.__sgRamSweepTimer = setTimeout(() => {
+            window.__sgRamSweepTimer = 0;
+            sweepInactiveTabsForRam();
+          }, 400);
         } else {
           document.body.classList.remove("bar-only");
           setBlackHoleSuspended(true);

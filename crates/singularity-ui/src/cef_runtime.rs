@@ -30,7 +30,7 @@ use singularity_core::{FilterDecision, NetworkResourceType};
 use singularity_net_mullvad::AtomicSocketKillSwitch;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -66,6 +66,7 @@ extern "system" {
         lp_rect: *const core::ffi::c_void,
         b_erase: i32,
     ) -> i32;
+    fn GetFocus() -> *mut core::ffi::c_void;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetAsyncKeyState(vkey: i32) -> i16;
 }
@@ -1741,17 +1742,21 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     return Promise.resolve(value);
   }};
 
-  const patchObject = (parent, propName, overrides) => {{
+  const SHIM_MARK = Symbol.for('singularity.ext_api_shimmed');
+
+  const patchObject = (parent, propName, overrides, createIfMissing) => {{
     let target = null;
     try {{ target = parent[propName]; }} catch (_) {{ target = null; }}
     if (!target || typeof target !== 'object') {{
+      if (!createIfMissing) return false;
       target = {{}};
       try {{
         Object.defineProperty(parent, propName, {{ value: target, writable: true, configurable: true, enumerable: true }});
       }} catch (_) {{
-        try {{ parent[propName] = target; }} catch (_) {{ return; }}
+        try {{ parent[propName] = target; }} catch (_) {{ return false; }}
       }}
     }}
+    if (target[SHIM_MARK] === true) return true;
     let allPatched = true;
     for (const key of Object.keys(overrides)) {{
       const fn = overrides[key];
@@ -1765,10 +1770,15 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
       }}
       if (!ok) allPatched = false;
     }}
-    if (!allPatched && typeof Proxy === 'function') {{
+    if (allPatched) {{
+      try {{ Object.defineProperty(target, SHIM_MARK, {{ value: true, enumerable: false, configurable: true }}); }} catch (_) {{}}
+      return true;
+    }}
+    if (typeof Proxy === 'function') {{
       try {{
         const proxied = new Proxy(Object.create(null), {{
           get(_t, prop) {{
+            if (prop === SHIM_MARK) return true;
             if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) {{
               return overrides[prop];
             }}
@@ -1776,7 +1786,7 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
             return typeof val === 'function' ? val.bind(target) : val;
           }},
           has(_t, prop) {{
-            return (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) || (prop in target);
+            return prop === SHIM_MARK || (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(overrides, prop)) || (prop in target);
           }},
           ownKeys() {{
             return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(overrides)]));
@@ -1792,14 +1802,17 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           }}
         }});
         Object.defineProperty(parent, propName, {{ value: proxied, writable: true, configurable: true, enumerable: true }});
+        return true;
       }} catch (_) {{}}
     }}
+    return false;
   }};
 
-  const installOn = (ns) => {{
+  const installOn = (ns, createIfMissing) => {{
     if (!ns || typeof ns !== 'object') return;
     let rawTabs = null;
     try {{ rawTabs = ns.tabs; }} catch (_) {{}}
+    if (rawTabs && rawTabs[SHIM_MARK] === true && ns.windows && ns.windows[SHIM_MARK] === true) return;
     const origQuery = (rawTabs && typeof rawTabs.query === 'function') ? rawTabs.query.bind(rawTabs) : null;
     const origGet = (rawTabs && typeof rawTabs.get === 'function') ? rawTabs.get.bind(rawTabs) : null;
 
@@ -1914,7 +1927,7 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         sendOp({{ op: 'tabs_reload', bypassCache: Boolean(props && props.bypassCache) }});
         return settle(undefined, cb);
       }},
-    }});
+    }}, createIfMissing);
 
     const makeWinObj = (id, state) => ({{
       id: typeof id === 'number' ? id : 1,
@@ -1961,11 +1974,11 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
         return settle(makeWinObj(1, 'normal'), cb);
       }},
-    }});
+    }}, createIfMissing);
 
     let rawRuntime = null;
     try {{ rawRuntime = ns.runtime; }} catch (_) {{}}
-    if (rawRuntime && typeof rawRuntime === 'object') {{
+    if (rawRuntime && typeof rawRuntime === 'object' && rawRuntime[SHIM_MARK] !== true) {{
       const origOpenOptions = typeof rawRuntime.openOptionsPage === 'function' ? rawRuntime.openOptionsPage.bind(rawRuntime) : null;
       patchObject(ns, 'runtime', {{
         openOptionsPage: function(cb) {{
@@ -1986,12 +1999,28 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           }}
           return settle(undefined, cb);
         }},
-      }});
+      }}, false);
     }}
   }};
 
-  if (typeof globalThis.chrome === 'object' && globalThis.chrome) installOn(globalThis.chrome);
-  if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) installOn(globalThis.browser);
+  const repatch = (createIfMissing) => {{
+    try {{
+      if (typeof globalThis.chrome === 'object' && globalThis.chrome) installOn(globalThis.chrome, createIfMissing);
+      if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) installOn(globalThis.browser, createIfMissing);
+    }} catch (_) {{}}
+  }};
+  try {{ Object.defineProperty(globalThis, '__sgRepatchExtApi', {{ value: () => repatch(true), enumerable: false, configurable: true }}); }} catch (_) {{}}
+
+  // Chromium calls RenderFrameObserver::DidCreateScriptContext (CEF on_context_created)
+  // BEFORE ExtensionsRendererClient::DidCreateScriptContext (NativeExtensionBindingsSystem).
+  // Patch any already-present API now without creating fake stubs that could shadow lazy getters,
+  // then immediately re-patch in a microtask right after DidCreateScriptContext finishes (BEFORE
+  // Blink parses popup.html scripts!) and again on readystatechange / DOMContentLoaded / on_load_start.
+  repatch(false);
+  try {{ queueMicrotask(() => repatch(true)); }} catch (_) {{}}
+  try {{ Promise.resolve().then(() => repatch(true)); }} catch (_) {{}}
+  try {{ document.addEventListener('readystatechange', () => repatch(true), true); }} catch (_) {{}}
+  try {{ document.addEventListener('DOMContentLoaded', () => repatch(true), true); }} catch (_) {{}}
 
   // Auto-resize observer for extension popups (uBlock Origin, Proton Pass, etc.)
   let lastW = 0;
@@ -2277,15 +2306,9 @@ wrap_render_process_handler! {
 
             // Extension popup bridge (`sg_ext_bridge`): STRICTLY for `is_ext_popup && !is_ui && is_main`
             // on `chrome-extension://` documents. ZERO `window.ipc` exposure!
-            // Note: CEF may fire `on_context_created` before `frame.url()` commits (empty/`about:blank`);
-            // both the injected JS guard (`location.href`) and `SingularityExtBridgeV8Handler` still
-            // strictly enforce `chrome-extension://`.
             if cfg.is_ext_popup && !cfg.is_ui && is_main {
                 let frame_url = cef_str_userfree(frame.url());
-                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://")
-                    || frame_url.is_empty()
-                    || frame_url.eq_ignore_ascii_case("about:blank")
-                {
+                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
                     if let Some(global) = context.global() {
                         let mut handler = SingularityExtBridgeV8Handler::new();
                         let fn_name = CefString::from("__sg_ext_bridge_post");
@@ -3813,7 +3836,22 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if self.cfg.is_ext_popup || (!self.cfg.is_ui && self.cfg.tab_id == 0) {
+            if self.cfg.is_ext_popup {
+                if let Some(frame) = frame {
+                    if frame.is_main() != 0 {
+                        let u = cef_str_userfree(frame.url());
+                        if starts_with_ignore_ascii_case(&u, "chrome-extension://") {
+                            let re_js = CefString::from(
+                                "if (typeof globalThis.__sgRepatchExtApi === 'function') globalThis.__sgRepatchExtApi();",
+                            );
+                            let src = CefString::from("singularity://init/ext_popup_repatch.js");
+                            frame.execute_java_script(Some(&re_js), Some(&src), 0);
+                        }
+                    }
+                }
+                return;
+            }
+            if !self.cfg.is_ui && self.cfg.tab_id == 0 {
                 return;
             }
             let Some(frame) = frame else {
@@ -5601,7 +5639,9 @@ impl CefBrowserHandle {
         let hwnd = self.hwnd();
         if !hwnd.is_null() {
             unsafe {
-                let _ = SetFocus(hwnd);
+                if GetFocus() != hwnd {
+                    let _ = SetFocus(hwnd);
+                }
             }
         }
     }
@@ -7553,22 +7593,76 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
             }
             return;
         }
-        if val.get("method").and_then(|v| v.as_str()) == Some("Runtime.bindingCalled") {
-            let sid = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-            let is_known_ext_session = !sid.is_empty()
-                && ext_worker_sessions_set()
-                    .lock()
-                    .map(|s| s.contains(sid))
-                    .unwrap_or(false);
-            if is_known_ext_session {
-                if let Some(params) = val.get("params") {
-                    if params.get("name").and_then(|v| v.as_str()) == Some("__sgSwBridge") {
-                        if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
-                            handle_ext_worker_binding_payload(payload);
+        let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "Runtime.bindingCalled" => {
+                let sid = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                let is_known_ext_session = !sid.is_empty()
+                    && ext_worker_sessions_set()
+                        .lock()
+                        .map(|s| s.contains(sid))
+                        .unwrap_or(false);
+                if is_known_ext_session {
+                    if let Some(params) = val.get("params") {
+                        if params.get("name").and_then(|v| v.as_str()) == Some("__sgSwBridge") {
+                            if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
+                                handle_ext_worker_binding_payload(payload);
+                            }
                         }
                     }
                 }
             }
+            "Target.attachedToTarget" => {
+                if let Some(params) = val.get("params") {
+                    let sid = params
+                        .get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !sid.is_empty() {
+                        let waiting = params
+                            .get("waitingForDebugger")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let info = params.get("targetInfo");
+                        let target_id = info
+                            .and_then(|i| i.get("targetId"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let target_type = info
+                            .and_then(|i| i.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let target_url = info
+                            .and_then(|i| i.get("url"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        enqueue_cdp_attached_target(CdpAttachedEvent {
+                            session_id: sid.to_string(),
+                            target_id,
+                            target_type,
+                            url: target_url,
+                            waiting_for_debugger: waiting,
+                        });
+                    }
+                }
+            }
+            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                if let Some(info) = val.get("params").and_then(|p| p.get("targetInfo")) {
+                    let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    if (kind == "service_worker"
+                        || kind == "background_page"
+                        || kind == "worker")
+                        && starts_with_ignore_ascii_case(url, "chrome-extension://")
+                    {
+                        nudge_ext_worker_sync_cef(true);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -8004,6 +8098,32 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }
     }
 
+    // Start the background CDP extension Service Worker sync thread and arm Chromium's
+    // `Target.setDiscoverTargets` + `Target.setAutoAttach(waitForDebuggerOnStart: true)` BEFORE
+    // `Extensions.loadUnpacked` runs so every extension Service Worker / Background Page (Proton
+    // Pass, uBlock Origin Lite, etc.) is shimmed BEFORE line 1 of `background.js` executes!
+    let _ = ensure_ext_worker_sync_thread();
+    let _ = cdp_call(
+        "Target.setDiscoverTargets",
+        serde_json::json!({
+            "discover": true,
+            "filter": cdp_extension_target_filter()
+        }),
+        std::time::Duration::from_millis(1500),
+        true,
+    );
+    let _ = cdp_call(
+        "Target.setAutoAttach",
+        serde_json::json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+            "filter": cdp_auto_attach_worker_filter()
+        }),
+        std::time::Duration::from_millis(1500),
+        true,
+    );
+
     for (norm, (dir_id, dir_path)) in &wanted_by_norm {
         if let Some(rt_id) = loaded_by_norm.get(norm) {
             crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
@@ -8032,16 +8152,42 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
 
     invalidate_extension_host_domains_cache();
     DYNAMIC_EXTENSIONS_ACTIVE.store(true, Ordering::Release);
-    nudge_ext_worker_sync_cef();
+    nudge_ext_worker_sync_cef(true);
     true
 }
 
-#[derive(Clone)]
+fn cdp_extension_target_filter() -> serde_json::Value {
+    serde_json::json!([
+        { "type": "service_worker", "exclude": false },
+        { "type": "background_page", "exclude": false },
+        { "type": "worker", "exclude": false },
+        { "type": "page", "exclude": false },
+        { "type": "other", "exclude": false }
+    ])
+}
+
+fn cdp_auto_attach_worker_filter() -> serde_json::Value {
+    serde_json::json!([
+        { "type": "service_worker", "exclude": false },
+        { "type": "background_page", "exclude": false }
+    ])
+}
+
+struct CdpAttachedEvent {
+    session_id: String,
+    target_id: String,
+    target_type: String,
+    url: String,
+    waiting_for_debugger: bool,
+}
+
 struct ExtWorkerActiveTabState {
     tab_id: u64,
     url: String,
     title: String,
     seq: u64,
+    urgent: bool,
+    attached_events: VecDeque<CdpAttachedEvent>,
 }
 
 struct ExtWorkerSyncShared {
@@ -8050,6 +8196,14 @@ struct ExtWorkerSyncShared {
 }
 
 static EXT_WORKER_SYNC: OnceLock<Arc<ExtWorkerSyncShared>> = OnceLock::new();
+
+fn enqueue_cdp_attached_target(ev: CdpAttachedEvent) {
+    let shared = ensure_ext_worker_sync_thread();
+    if let Ok(mut guard) = shared.state.lock() {
+        guard.attached_events.push_back(ev);
+        shared.cvar.notify_one();
+    }
+}
 
 fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String {
     let tid = if tab_id == 0 { 1 } else { tab_id.min(i32::MAX as u64) };
@@ -8415,6 +8569,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 url: String::new(),
                 title: String::new(),
                 seq: 0,
+                urgent: false,
+                attached_events: VecDeque::new(),
             }),
             cvar: Condvar::new(),
         });
@@ -8426,27 +8582,152 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 let mut installed_sessions: HashSet<String> = HashSet::new();
                 let mut last_seq = 0u64;
                 loop {
-                    let snapshot = {
+                    let mut pending_attached: Vec<CdpAttachedEvent> = Vec::new();
+                    let snapshot_opt: Option<(u64, String, String)> = {
                         let Ok(mut guard) = worker_shared.state.lock() else {
                             return;
                         };
-                        while guard.seq == last_seq {
+                        loop {
+                            while let Some(ev) = guard.attached_events.pop_front() {
+                                pending_attached.push(ev);
+                            }
+                            if !pending_attached.is_empty() {
+                                break Some((
+                                    guard.tab_id,
+                                    guard.url.clone(),
+                                    guard.title.clone(),
+                                ));
+                            }
+                            if guard.seq != last_seq {
+                                // Coalesce rapid tab-switch bursts (120ms debounce) unless marked
+                                // urgent (extension popup open / startup / new worker created).
+                                if !guard.urgent {
+                                    let seen_seq = guard.seq;
+                                    match worker_shared.cvar.wait_timeout(
+                                        guard,
+                                        std::time::Duration::from_millis(120),
+                                    ) {
+                                        Ok((g, _)) => {
+                                            guard = g;
+                                            while let Some(ev) = guard.attached_events.pop_front() {
+                                                pending_attached.push(ev);
+                                            }
+                                            if !pending_attached.is_empty() {
+                                                break Some((
+                                                    guard.tab_id,
+                                                    guard.url.clone(),
+                                                    guard.title.clone(),
+                                                ));
+                                            }
+                                            if guard.seq != seen_seq && !guard.urgent {
+                                                continue;
+                                            }
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                last_seq = guard.seq;
+                                guard.urgent = false;
+                                break Some((
+                                    guard.tab_id,
+                                    guard.url.clone(),
+                                    guard.title.clone(),
+                                ));
+                            }
                             match worker_shared.cvar.wait(guard) {
                                 Ok(g) => guard = g,
                                 Err(_) => return,
                             }
                         }
-                        last_seq = guard.seq;
-                        guard.clone()
                     };
+
+                    let Some((snap_tab_id, snap_url, snap_title)) = snapshot_opt else {
+                        continue;
+                    };
+
+                    // Priority 1: Immediately service `Target.attachedToTarget` events (especially
+                    // `waitingForDebugger == true`) so extension Service Workers are shimmed BEFORE
+                    // line 1 of `background.js`, and non-extension workers resume in <1ms!
+                    if !pending_attached.is_empty() {
+                        let js = build_extension_worker_shim_js(
+                            snap_tab_id,
+                            &snap_url,
+                            &snap_title,
+                        );
+                        for ev in pending_attached {
+                            let is_ext_worker = (ev.target_type == "service_worker"
+                                || ev.target_type == "background_page"
+                                || ev.target_type == "worker")
+                                && starts_with_ignore_ascii_case(&ev.url, "chrome-extension://");
+                            if is_ext_worker {
+                                if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                                    reg.insert(ev.session_id.clone());
+                                }
+                                if !ev.target_id.is_empty() {
+                                    sessions.insert(ev.target_id.clone(), ev.session_id.clone());
+                                }
+                                let _ = cdp_call_session(
+                                    Some(&ev.session_id),
+                                    "Runtime.addBinding",
+                                    serde_json::json!({ "name": "__sgSwBridge" }),
+                                    std::time::Duration::from_millis(1000),
+                                    false,
+                                );
+                                if cdp_call_session(
+                                    Some(&ev.session_id),
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": js,
+                                        "silent": true,
+                                        "returnByValue": false
+                                    }),
+                                    std::time::Duration::from_millis(1200),
+                                    false,
+                                )
+                                .is_ok()
+                                {
+                                    installed_sessions.insert(ev.session_id.clone());
+                                }
+                                if ev.waiting_for_debugger {
+                                    let _ = cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        serde_json::json!({}),
+                                        std::time::Duration::from_millis(1000),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                if ev.waiting_for_debugger {
+                                    let _ = cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        serde_json::json!({}),
+                                        std::time::Duration::from_millis(1000),
+                                        false,
+                                    );
+                                }
+                                let _ = cdp_call_session(
+                                    None,
+                                    "Target.detachFromTarget",
+                                    serde_json::json!({ "sessionId": ev.session_id }),
+                                    std::time::Duration::from_millis(1000),
+                                    false,
+                                );
+                            }
+                        }
+                        continue;
+                    }
 
                     if !is_dynamic_extensions_active() {
                         continue;
                     }
+                    // CRITICAL: Always pass an explicit `filter` including `service_worker`!
+                    // Chromium's default `Target.getTargets({})` omits `service_worker` targets.
                     let Ok(targets_val) = cdp_call_session(
                         None,
                         "Target.getTargets",
-                        serde_json::json!({}),
+                        serde_json::json!({ "filter": cdp_extension_target_filter() }),
                         std::time::Duration::from_millis(1200),
                         false,
                     ) else {
@@ -8497,9 +8778,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     }
 
                     let js = build_extension_worker_shim_js(
-                        snapshot.tab_id,
-                        &snapshot.url,
-                        &snapshot.title,
+                        snap_tab_id,
+                        &snap_url,
+                        &snap_title,
                     );
 
                     for tid in live_ext_targets {
@@ -8572,20 +8853,19 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
     })
 }
 
-fn nudge_ext_worker_sync_cef() {
+fn nudge_ext_worker_sync_cef(urgent: bool) {
     if let Some(shared) = EXT_WORKER_SYNC.get() {
         if let Ok(mut guard) = shared.state.lock() {
+            if urgent {
+                guard.urgent = true;
+            }
             guard.seq = guard.seq.wrapping_add(1);
             shared.cvar.notify_one();
         }
     }
 }
 
-/// Non-blockingly updates every running `chrome-extension://` Service Worker and Background Page
-/// with the active Alloy tab metadata and installs the `chrome.tabs` / `chrome.windows` /
-/// `chrome.runtime.onMessageExternal` compatibility shim so extensions like uBlock Origin Lite
-/// and Proton Pass see the active website and receive external OAuth fork handoffs.
-pub fn sync_extension_workers_active_tab_cef(tab_id: u64, url: &str, title: &str) {
+fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, urgent: bool) {
     let shared = ensure_ext_worker_sync_thread();
     if let Ok(mut guard) = shared.state.lock() {
         guard.tab_id = tab_id;
@@ -8593,9 +8873,24 @@ pub fn sync_extension_workers_active_tab_cef(tab_id: u64, url: &str, title: &str
         guard.url.push_str(url);
         guard.title.clear();
         guard.title.push_str(title);
+        if urgent {
+            guard.urgent = true;
+        }
         guard.seq = guard.seq.wrapping_add(1);
         shared.cvar.notify_one();
     }
+}
+
+/// Non-blockingly updates every running `chrome-extension://` Service Worker and Background Page
+/// with the active Alloy tab metadata (120ms debounced so rapid tab switching generates zero CDP churn).
+pub fn sync_extension_workers_active_tab_cef(tab_id: u64, url: &str, title: &str) {
+    sync_extension_workers_active_tab_inner(tab_id, url, title, false);
+}
+
+/// Immediately (zero-debounce) pushes active tab metadata to extension Service Workers right
+/// before opening an extension popup.
+pub fn sync_extension_workers_active_tab_cef_urgent(tab_id: u64, url: &str, title: &str) {
+    sync_extension_workers_active_tab_inner(tab_id, url, title, true);
 }
 
 /// Loads (or reloads) an unpacked extension directory LIVE into Chromium with zero restart.
@@ -8622,7 +8917,7 @@ pub fn dynamic_load_extension_cef(
         .ok_or_else(|| "Chromium did not return an extension ID from Extensions.loadUnpacked".to_string())?;
     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, &rt_id);
     invalidate_extension_host_domains_cache();
-    nudge_ext_worker_sync_cef();
+    nudge_ext_worker_sync_cef(true);
     Ok(rt_id)
 }
 

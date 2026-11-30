@@ -328,6 +328,8 @@ pub(super) fn default_true_ipc() -> bool {
 pub(super) struct WebViewLayoutCache {
     pub(super) ui_visible: Option<bool>,
     pub(super) ui_bounds: Option<(i32, i32, u32, u32)>,
+    pub(super) ui_full_bg: Option<bool>,
+    pub(super) top_tab_id: Option<u64>,
     pub(super) tab_visible: HashMap<u64, bool>,
     pub(super) tab_bounds: HashMap<u64, (i32, i32, u32, u32)>,
 }
@@ -336,15 +338,20 @@ impl WebViewLayoutCache {
     pub(super) fn invalidate_ui(&mut self) {
         self.ui_visible = None;
         self.ui_bounds = None;
+        self.ui_full_bg = None;
     }
 
     pub(super) fn invalidate_tab(&mut self, tab_id: Option<u64>) {
         if let Some(tid) = tab_id {
             self.tab_visible.remove(&tid);
             self.tab_bounds.remove(&tid);
+            if self.top_tab_id == Some(tid) {
+                self.top_tab_id = None;
+            }
         } else {
             self.tab_visible.clear();
             self.tab_bounds.clear();
+            self.top_tab_id = None;
         }
     }
 }
@@ -1092,6 +1099,12 @@ impl BrowserWindowState {
         if show_active_web && in_fs {
             // Pass 1: reveal & raise active fullscreen tab FIRST (zero transition gap)
             if let Some(active_b) = self.tab_browsers.get(&self.active_tab_id) {
+                let was_vis = self
+                    .layout_cache
+                    .tab_visible
+                    .get(&self.active_tab_id)
+                    .copied()
+                    .unwrap_or(false);
                 apply_tab(
                     &mut self.layout_cache,
                     self.active_tab_id,
@@ -1099,7 +1112,10 @@ impl BrowserWindowState {
                     true,
                     Some((0, 0, w, h)),
                 );
-                set_child_hwnd_zorder(active_b.hwnd(), true);
+                if !was_vis || self.layout_cache.top_tab_id != Some(self.active_tab_id) {
+                    set_child_hwnd_zorder(active_b.hwnd(), true);
+                    self.layout_cache.top_tab_id = Some(self.active_tab_id);
+                }
             }
             // Pass 2: hide inactive tabs & chrome AFTER active tab covers the viewport
             for (&tid, b) in &self.tab_browsers {
@@ -1108,22 +1124,26 @@ impl BrowserWindowState {
                 }
             }
             apply_ui(&mut self.layout_cache, &self.ui_browser, false, None);
+            self.layout_cache.ui_full_bg = None;
         } else if show_active_web {
             // Keep UI shell covering full chrome frame when sidebars/status bar are open OR
             // when a Split View pane has no tab_browser yet (showing the right-side HTML picker
             // cleanly behind the left web pane instead of black background!).
             let ui_full_bg = left_w > 0 || right_w > 0 || bottom_h > 0 || split_has_empty_pane;
+            let ui_full_bg_changed = self.layout_cache.ui_full_bg != Some(ui_full_bg);
             let ui_rect = if ui_full_bg {
                 (0, 0, w, h)
             } else {
                 (0, 0, w, bar_h.max(1))
             };
             apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some(ui_rect));
-            if ui_full_bg {
+            if ui_full_bg && ui_full_bg_changed {
                 set_child_hwnd_zorder(self.ui_browser.hwnd(), false);
             }
+            self.layout_cache.ui_full_bg = Some(ui_full_bg);
 
             if let Some(ref rects) = split_rects {
+                self.layout_cache.top_tab_id = None;
                 // Pass 1: reveal all split-view panes FIRST
                 for &(tid, rect) in rects {
                     if let Some(b) = self.tab_browsers.get(&tid) {
@@ -1146,9 +1166,16 @@ impl BrowserWindowState {
                     .get(&self.active_tab_id)
                     .is_some_and(|b| !b.is_drm());
 
-                // Pass 1: position, reveal, and raise the active tab to HWND_TOP FIRST so
-                // switching between already-loaded tabs is an instant <0.2ms Z-order swap.
+                // Pass 1: position, reveal, and raise ONLY the active tab to HWND_TOP FIRST.
+                // Raising active_b to HWND_TOP automatically places it above all sibling hot tabs
+                // in ONE Win32 call — zero DWM churn on the other 5 background hot tabs!
                 if let Some(active_b) = self.tab_browsers.get(&self.active_tab_id) {
+                    let was_vis = self
+                        .layout_cache
+                        .tab_visible
+                        .get(&self.active_tab_id)
+                        .copied()
+                        .unwrap_or(false);
                     apply_tab(
                         &mut self.layout_cache,
                         self.active_tab_id,
@@ -1156,13 +1183,20 @@ impl BrowserWindowState {
                         true,
                         Some(content_rect),
                     );
-                    set_child_hwnd_zorder(active_b.hwnd(), true);
+                    if !was_vis
+                        || ui_full_bg_changed
+                        || self.layout_cache.top_tab_id != Some(self.active_tab_id)
+                    {
+                        set_child_hwnd_zorder(active_b.hwnd(), true);
+                        self.layout_cache.top_tab_id = Some(self.active_tab_id);
+                    }
                 }
 
                 // Pass 2: keep the 6 most recently used CEF tabs live behind the active tab
-                // (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) so Chromium never invokes `WasHidden()`
-                // or evicts their GPU Viz surfaces (zero black-screen re-rasterization!).
-                // Cold tabs beyond the hot pool and DRM tabs still use `SW_HIDE`.
+                // (`WS_CLIPSIBLINGS`) so Chromium never invokes `WasHidden()` or evicts their GPU
+                // Viz surfaces. Only send `HWND_BOTTOM` when a hot tab first transitions from
+                // hidden -> visible (or when `ui_full_bg` toggles), avoiding redundant Win32
+                // `SetWindowPos` storms during rapid tab switching!
                 for (&tid, b) in &self.tab_browsers {
                     if tid == self.active_tab_id {
                         continue;
@@ -1170,8 +1204,16 @@ impl BrowserWindowState {
                     let keep_hot =
                         active_is_cef && !b.is_drm() && self.recent_hot_tabs.contains(&tid);
                     if keep_hot {
+                        let was_vis = self
+                            .layout_cache
+                            .tab_visible
+                            .get(&tid)
+                            .copied()
+                            .unwrap_or(false);
                         apply_tab(&mut self.layout_cache, tid, b, true, Some(content_rect));
-                        set_child_hwnd_zorder(b.hwnd(), false);
+                        if !was_vis || (ui_full_bg && ui_full_bg_changed) {
+                            set_child_hwnd_zorder(b.hwnd(), false);
+                        }
                     } else {
                         apply_tab(&mut self.layout_cache, tid, b, false, None);
                     }
@@ -1179,8 +1221,15 @@ impl BrowserWindowState {
             }
         } else {
             // Show & expand dark OLED UI browser on top BEFORE hiding content tabs (zero flash).
+            let ui_was_top = self.layout_cache.top_tab_id.is_none()
+                && self.layout_cache.ui_full_bg == Some(false)
+                && self.layout_cache.ui_visible == Some(true);
             apply_ui(&mut self.layout_cache, &self.ui_browser, true, Some((0, 0, w, h)));
-            set_child_hwnd_zorder(self.ui_browser.hwnd(), true);
+            if !ui_was_top {
+                set_child_hwnd_zorder(self.ui_browser.hwnd(), true);
+            }
+            self.layout_cache.top_tab_id = None;
+            self.layout_cache.ui_full_bg = Some(false);
             for (&tid, b) in &self.tab_browsers {
                 apply_tab(&mut self.layout_cache, tid, b, false, None);
             }

@@ -3867,15 +3867,22 @@ pub(super) fn run_windows_frameless_browser(
                                         if let Some(prev_b) = st.tab_browsers.get(&st.active_tab_id)
                                         {
                                             if let Some(live_url) = read_live_http_url(prev_b) {
-                                                st.tab_last_urls
-                                                    .insert(st.active_tab_id, live_url.clone());
-                                                emit_ui_sync(
-                                                    &st.ui_browser,
-                                                    &serde_json::json!({
-                                                        "tab_id": st.active_tab_id,
-                                                        "url": live_url
-                                                    }),
-                                                );
+                                                let changed = st
+                                                    .tab_last_urls
+                                                    .get(&st.active_tab_id)
+                                                    .map(String::as_str)
+                                                    != Some(live_url.as_str());
+                                                if changed {
+                                                    st.tab_last_urls
+                                                        .insert(st.active_tab_id, live_url.clone());
+                                                    emit_ui_sync(
+                                                        &st.ui_browser,
+                                                        &serde_json::json!({
+                                                            "tab_id": st.active_tab_id,
+                                                            "url": live_url
+                                                        }),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -3886,9 +3893,13 @@ pub(super) fn run_windows_frameless_browser(
                                         st.touch_hot_tab(tab_id);
                                     }
 
+                                    let mut emitted_nav_state = false;
                                     if st.web_visible {
                                         if let Some(existing) = st.tab_browsers.get(&tab_id) {
+                                            emitted_nav_state = true;
                                             let is_drm = existing.is_drm();
+                                            let can_back = existing.can_go_back();
+                                            let can_fwd = existing.can_go_forward();
                                             if let Some(live_url) = read_live_http_url(existing) {
                                                 st.tab_last_urls.insert(tab_id, live_url.clone());
                                                 st.tab_nav_history
@@ -3907,6 +3918,8 @@ pub(super) fn run_windows_frameless_browser(
                                                         } else {
                                                             None
                                                         },
+                                                        "can_go_back": can_back,
+                                                        "can_go_forward": can_fwd,
                                                         "unloaded": false,
                                                         "ram_active_count": st.tab_browsers.len()
                                                     }),
@@ -3927,6 +3940,8 @@ pub(super) fn run_windows_frameless_browser(
                                                         } else {
                                                             None
                                                         },
+                                                        "can_go_back": can_back,
+                                                        "can_go_forward": can_fwd,
                                                         "unloaded": false,
                                                         "ram_active_count": st.tab_browsers.len()
                                                     }),
@@ -4019,7 +4034,6 @@ pub(super) fn run_windows_frameless_browser(
                                     if next_cef_pump > soon {
                                         next_cef_pump = soon;
                                     }
-                                    cef_runtime::pump_cef_message_loop();
                                     {
                                         let eff_url = if st.web_visible {
                                             st.tab_last_urls
@@ -4046,7 +4060,9 @@ pub(super) fn run_windows_frameless_browser(
                                             tab_id, eff_url, eff_title,
                                         );
                                     }
-                                    emit_tab_nav_state(st, tab_id);
+                                    if !emitted_nav_state {
+                                        emit_tab_nav_state(st, tab_id);
+                                    }
                                     if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                             b.focus();
@@ -4511,7 +4527,7 @@ pub(super) fn run_windows_frameless_browser(
                                         .cloned()
                                         .unwrap_or_default();
                                     if !active_url.is_empty() {
-                                        cef_runtime::sync_extension_workers_active_tab_cef(
+                                        cef_runtime::sync_extension_workers_active_tab_cef_urgent(
                                             st.active_tab_id,
                                             &active_url,
                                             &active_title,

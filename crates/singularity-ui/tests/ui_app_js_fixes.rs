@@ -540,3 +540,55 @@ fn test_v3_0_10_instant_zero_black_screen_tab_switching() {
     );
 }
 
+#[test]
+fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch() {
+    let js = app_js();
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. Self-healing extension popup shim defeats NativeExtensionBindingsSystem running after on_context_created
+    assert!(
+        cef_src.contains("__sgRepatchExtApi")
+            && cef_src.contains("queueMicrotask(() => repatch(true))")
+            && cef_src.contains("singularity://init/ext_popup_repatch.js"),
+        "cef_runtime.rs must re-patch extension popup chrome.tabs via microtask and on_load_start"
+    );
+
+    // 2. CDP Service Worker bridge passes explicit service_worker filter and arms Target.setAutoAttach
+    //    with waitForDebuggerOnStart: true BEFORE Extensions.loadUnpacked
+    let auto_attach_pos = cef_src
+        .find("\"Target.setAutoAttach\"")
+        .expect("Target.setAutoAttach missing");
+    let load_unpacked_pos = cef_src
+        .find("\"Extensions.loadUnpacked\"")
+        .expect("Extensions.loadUnpacked missing");
+    assert!(
+        auto_attach_pos < load_unpacked_pos,
+        "Target.setAutoAttach must be armed BEFORE Extensions.loadUnpacked so Proton Pass / uBOL SWs are shimmed before line 1"
+    );
+    assert!(
+        cef_src.contains("cdp_extension_target_filter()")
+            && cef_src.contains("\"Target.attachedToTarget\"")
+            && cef_src.contains("\"Runtime.runIfWaitingForDebugger\""),
+        "cef_runtime.rs must pass explicit service_worker filter and handle Target.attachedToTarget + Runtime.runIfWaitingForDebugger"
+    );
+    assert!(
+        loop_src.contains("sync_extension_workers_active_tab_cef_urgent("),
+        "ToggleExtensionPopup must trigger urgent zero-debounce worker sync"
+    );
+
+    // 3. Rapid tab switching: 1 Z-order call via top_tab_id cache, no syncChromeInsets reflow on web->web, debounced RAM sweep
+    assert!(
+        state_src.contains("pub(super) top_tab_id: Option<u64>")
+            && state_src.contains("pub(super) ui_full_bg: Option<bool>"),
+        "WebViewLayoutCache must cache top_tab_id and ui_full_bg to avoid Win32 SetWindowPos storms on rapid tab switching"
+    );
+    assert!(
+        js.contains("const barOnlyChanged = document.body.classList.contains(\"bar-only\") !== wantBarOnly;")
+            && js.contains("window.__sgRamSweepTimer"),
+        "app.js must skip syncChromeInsets reflow on web->web switches and debounce sweepInactiveTabsForRam"
+    );
+}
+
+
