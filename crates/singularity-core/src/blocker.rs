@@ -1486,6 +1486,188 @@ fn is_abp_separator(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'%')
 }
 
+#[inline]
+fn hash4(gram: [u8; 4]) -> usize {
+    let mut h = u32::from_le_bytes(gram).wrapping_mul(0x9E37_79B1);
+    h ^= h >> 16;
+    (h as usize) & 4095
+}
+
+/// Pure-Rust L1 bitset + rarest-4-gram inverted index for substring network rules.
+/// Preserves exact linear-scan precedence (always returns the smallest matching `rule_idx`).
+#[derive(Debug)]
+struct SubstringRuleIndex {
+    short_indices: Vec<usize>,
+    by_gram: HashMap<[u8; 4], Vec<usize>>,
+    gram_bitset: [u64; 64],
+}
+
+impl Default for SubstringRuleIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubstringRuleIndex {
+    fn new() -> Self {
+        Self {
+            short_indices: Vec::new(),
+            by_gram: HashMap::new(),
+            gram_bitset: [0u64; 64],
+        }
+    }
+
+    fn insert(&mut self, pattern: &str, rule_idx: usize) {
+        let bytes = pattern.as_bytes();
+        if bytes.len() < 4 {
+            self.short_indices.push(rule_idx);
+            return;
+        }
+        let mut best_gram = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let mut best_len = usize::MAX;
+        for win in bytes.windows(4) {
+            let gram = [win[0], win[1], win[2], win[3]];
+            let len = self.by_gram.get(&gram).map_or(0, Vec::len);
+            if len < best_len {
+                best_gram = gram;
+                best_len = len;
+                if len == 0 {
+                    break;
+                }
+            }
+        }
+        self.by_gram.entry(best_gram).or_default().push(rule_idx);
+        let bit = hash4(best_gram);
+        self.gram_bitset[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    fn find_first_match<F>(&self, url_lower: &str, mut predicate: F) -> Option<usize>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        let mut best_idx = usize::MAX;
+
+        // Short patterns (< 4 bytes) are in ascending rule_idx order; stop at first match.
+        for &idx in &self.short_indices {
+            if predicate(idx) {
+                best_idx = idx;
+                break;
+            }
+        }
+        if best_idx == 0 {
+            return Some(0);
+        }
+
+        if !self.by_gram.is_empty() && url_lower.len() >= 4 {
+            for win in url_lower.as_bytes().windows(4) {
+                let gram = [win[0], win[1], win[2], win[3]];
+                let bit = hash4(gram);
+                if (self.gram_bitset[bit >> 6] & (1u64 << (bit & 63))) == 0 {
+                    continue;
+                }
+                if let Some(bucket) = self.by_gram.get(&gram) {
+                    for &idx in bucket {
+                        if idx >= best_idx {
+                            break;
+                        }
+                        if predicate(idx) {
+                            best_idx = idx;
+                            if best_idx == 0 {
+                                return Some(0);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_idx == usize::MAX {
+            None
+        } else {
+            Some(best_idx)
+        }
+    }
+}
+
+fn push_unique_domain_index(by_domain: &mut HashMap<String, Vec<usize>>, dom: &str, idx: usize) {
+    if let Some(bucket) = by_domain.get_mut(dom) {
+        if bucket.last().copied() != Some(idx) {
+            bucket.push(idx);
+        }
+    } else {
+        by_domain.insert(dom.to_string(), vec![idx]);
+    }
+}
+
+fn collect_domain_indexed_candidates(
+    generic: &[usize],
+    by_domain: &HashMap<String, Vec<usize>>,
+    hierarchy: &[&str],
+) -> Vec<usize> {
+    let mut candidates = Vec::new();
+    let mut buckets_hit = 0usize;
+    if !generic.is_empty() {
+        candidates.extend_from_slice(generic);
+        buckets_hit += 1;
+    }
+    if !by_domain.is_empty() {
+        for &dom in hierarchy {
+            if let Some(indices) = by_domain.get(dom) {
+                if !indices.is_empty() {
+                    candidates.extend_from_slice(indices);
+                    buckets_hit += 1;
+                }
+            }
+        }
+    }
+    if buckets_hit > 1 {
+        candidates.sort_unstable();
+        candidates.dedup();
+    }
+    candidates
+}
+
+fn collect_csp_or_rp_candidates(
+    generic: &[usize],
+    by_domain: &HashMap<String, Vec<usize>>,
+    by_fp_domain: &HashMap<String, Vec<usize>>,
+    hierarchy: &[&str],
+    fp_hierarchy: &[&str],
+) -> Vec<usize> {
+    let mut candidates = Vec::new();
+    let mut buckets_hit = 0usize;
+    if !generic.is_empty() {
+        candidates.extend_from_slice(generic);
+        buckets_hit += 1;
+    }
+    if !by_domain.is_empty() {
+        for &dom in hierarchy {
+            if let Some(indices) = by_domain.get(dom) {
+                if !indices.is_empty() {
+                    candidates.extend_from_slice(indices);
+                    buckets_hit += 1;
+                }
+            }
+        }
+    }
+    if !by_fp_domain.is_empty() {
+        for &dom in fp_hierarchy {
+            if let Some(indices) = by_fp_domain.get(dom) {
+                if !indices.is_empty() {
+                    candidates.extend_from_slice(indices);
+                    buckets_hit += 1;
+                }
+            }
+        }
+    }
+    if buckets_hit > 1 {
+        candidates.sort_unstable();
+        candidates.dedup();
+    }
+    candidates
+}
+
 /// Thread-safe Rust network + cosmetic filter engine evaluating uBlock Origin rules at wire speed.
 pub struct UBlockNetworkEngine {
     blocked_domains: HashMap<String, Vec<RuleOptions>>,
@@ -1493,12 +1675,21 @@ pub struct UBlockNetworkEngine {
     exception_domains: HashMap<String, Vec<RuleOptions>>,
     exception_domain_paths: HashMap<String, Vec<DomainPathRule>>,
     url_substrings: Vec<(String, RuleOptions)>,
+    url_substrings_index: SubstringRuleIndex,
     important_url_substring_indices: Vec<usize>,
     exception_substrings: Vec<(String, RuleOptions)>,
+    exception_substrings_index: SubstringRuleIndex,
     badfilter_keys: HashSet<String>,
     has_important_rules: bool,
     csp_rules: Vec<CspRule>,
+    csp_by_domain: HashMap<String, Vec<usize>>,
+    csp_by_fp_domain: HashMap<String, Vec<usize>>,
+    generic_csp_indices: Vec<usize>,
+    has_csp_exceptions: bool,
     removeparam_rules: Vec<RemoveParamRule>,
+    removeparam_by_domain: HashMap<String, Vec<usize>>,
+    removeparam_by_fp_domain: HashMap<String, Vec<usize>>,
+    generic_removeparam_indices: Vec<usize>,
     cosmetic_rules: Vec<CosmeticEntry>,
     cosmetic_by_domain: HashMap<String, Vec<usize>>,
     generic_cosmetic_indices: Vec<usize>,
@@ -1506,7 +1697,11 @@ pub struct UBlockNetworkEngine {
     cosmetic_exc_by_domain: HashMap<String, Vec<usize>>,
     generic_cosmetic_exc_indices: Vec<usize>,
     procedural_rules: Vec<ProceduralCosmeticEntry>,
+    procedural_by_domain: HashMap<String, Vec<usize>>,
+    generic_procedural_indices: Vec<usize>,
     scriptlet_rules: Vec<ScriptletEntry>,
+    scriptlet_by_domain: HashMap<String, Vec<usize>>,
+    generic_scriptlet_indices: Vec<usize>,
     subscriptions: Vec<FilterListSubscription>,
     dynamic_matrix: DynamicRuleMatrix,
     site_policies: HashMap<String, SiteShieldsPolicy>,
@@ -1574,12 +1769,21 @@ impl UBlockNetworkEngine {
             exception_domains: HashMap::new(),
             exception_domain_paths: HashMap::new(),
             url_substrings: Vec::new(),
+            url_substrings_index: SubstringRuleIndex::new(),
             important_url_substring_indices: Vec::new(),
             exception_substrings: Vec::new(),
+            exception_substrings_index: SubstringRuleIndex::new(),
             badfilter_keys: HashSet::new(),
             has_important_rules: false,
             csp_rules: Vec::new(),
+            csp_by_domain: HashMap::new(),
+            csp_by_fp_domain: HashMap::new(),
+            generic_csp_indices: Vec::new(),
+            has_csp_exceptions: false,
             removeparam_rules: Vec::new(),
+            removeparam_by_domain: HashMap::new(),
+            removeparam_by_fp_domain: HashMap::new(),
+            generic_removeparam_indices: Vec::new(),
             cosmetic_rules: Vec::new(),
             cosmetic_by_domain: HashMap::new(),
             generic_cosmetic_indices: Vec::new(),
@@ -1587,7 +1791,11 @@ impl UBlockNetworkEngine {
             cosmetic_exc_by_domain: HashMap::new(),
             generic_cosmetic_exc_indices: Vec::new(),
             procedural_rules: Vec::new(),
+            procedural_by_domain: HashMap::new(),
+            generic_procedural_indices: Vec::new(),
             scriptlet_rules: Vec::new(),
+            scriptlet_by_domain: HashMap::new(),
+            generic_scriptlet_indices: Vec::new(),
             subscriptions: Self::default_subscriptions(),
             dynamic_matrix: DynamicRuleMatrix::new(),
             site_policies: HashMap::new(),
@@ -1595,6 +1803,27 @@ impl UBlockNetworkEngine {
             log_buffer: Mutex::new(VecDeque::new()),
             blocked_count: AtomicU64::new(0),
         }
+    }
+
+    fn push_procedural_rule(
+        &mut self,
+        include_domains: Vec<String>,
+        exclude_domains: Vec<String>,
+        rule: ProceduralCosmeticRule,
+    ) {
+        let idx = self.procedural_rules.len();
+        if include_domains.is_empty() {
+            self.generic_procedural_indices.push(idx);
+        } else {
+            for dom in &include_domains {
+                push_unique_domain_index(&mut self.procedural_by_domain, dom, idx);
+            }
+        }
+        self.procedural_rules.push(ProceduralCosmeticEntry {
+            include_domains,
+            exclude_domains,
+            rule,
+        });
     }
 
     /// Returns the built-in catalogue of standard uBlock / EasyList / Privacy / Annoyance lists.
@@ -1833,11 +2062,7 @@ impl UBlockNetworkEngine {
                     });
                     if base_ok && styles_ok {
                         let (inc, exc) = parse_cosmetic_domains(dom_part);
-                        self.procedural_rules.push(ProceduralCosmeticEntry {
-                            include_domains: inc,
-                            exclude_domains: exc,
-                            rule: parsed,
-                        });
+                        self.push_procedural_rule(inc, exc, parsed);
                         stats.procedural_rules_added += 1;
                         stats.total_added += 1;
                     }
@@ -1856,6 +2081,14 @@ impl UBlockNetworkEngine {
                     let mut parts = split_scriptlet_args(js_inner);
                     if !parts.is_empty() {
                         let name = parts.remove(0);
+                        let idx = self.scriptlet_rules.len();
+                        if inc.is_empty() {
+                            self.generic_scriptlet_indices.push(idx);
+                        } else {
+                            for dom in &inc {
+                                push_unique_domain_index(&mut self.scriptlet_by_domain, dom, idx);
+                            }
+                        }
                         self.scriptlet_rules.push(ScriptletEntry {
                             include_domains: inc,
                             exclude_domains: exc,
@@ -1877,11 +2110,7 @@ impl UBlockNetworkEngine {
                             _ => true,
                         });
                         if base_ok && styles_ok {
-                            self.procedural_rules.push(ProceduralCosmeticEntry {
-                                include_domains: inc,
-                                exclude_domains: exc,
-                                rule: parsed,
-                            });
+                            self.push_procedural_rule(inc, exc, parsed);
                             stats.procedural_rules_added += 1;
                             stats.total_added += 1;
                         }
@@ -1967,6 +2196,19 @@ impl UBlockNetworkEngine {
                 } else {
                     (None, None)
                 };
+                let idx = self.csp_rules.len();
+                if is_exception {
+                    self.has_csp_exceptions = true;
+                }
+                if let Some(ref anchor) = domain_anchor {
+                    push_unique_domain_index(&mut self.csp_by_domain, anchor, idx);
+                } else if !options.include_domains.is_empty() {
+                    for dom in &options.include_domains {
+                        push_unique_domain_index(&mut self.csp_by_fp_domain, dom, idx);
+                    }
+                } else {
+                    self.generic_csp_indices.push(idx);
+                }
                 self.csp_rules.push(CspRule {
                     domain_anchor,
                     url_pattern,
@@ -1998,6 +2240,16 @@ impl UBlockNetworkEngine {
                 } else {
                     (None, None)
                 };
+                let idx = self.removeparam_rules.len();
+                if let Some(ref anchor) = domain_anchor {
+                    push_unique_domain_index(&mut self.removeparam_by_domain, anchor, idx);
+                } else if !options.include_domains.is_empty() {
+                    for dom in &options.include_domains {
+                        push_unique_domain_index(&mut self.removeparam_by_fp_domain, dom, idx);
+                    }
+                } else {
+                    self.generic_removeparam_indices.push(idx);
+                }
                 self.removeparam_rules.push(RemoveParamRule {
                     domain_anchor,
                     url_pattern,
@@ -2035,6 +2287,8 @@ impl UBlockNetworkEngine {
             } else if let Some(exc_pat) = rule_body.strip_prefix("@@") {
                 let pattern = exc_pat.to_ascii_lowercase();
                 if !pattern.is_empty() {
+                    let idx = self.exception_substrings.len();
+                    self.exception_substrings_index.insert(&pattern, idx);
                     self.exception_substrings.push((pattern, options));
                     stats.exception_rules_added += 1;
                     stats.total_added += 1;
@@ -2072,6 +2326,7 @@ impl UBlockNetworkEngine {
                         self.has_important_rules = true;
                         self.important_url_substring_indices.push(idx);
                     }
+                    self.url_substrings_index.insert(&pattern, idx);
                     self.url_substrings.push((pattern, options));
                     stats.network_rules_added += 1;
                     if has_redirect {
@@ -2092,8 +2347,14 @@ impl UBlockNetworkEngine {
         first_party_host: &str,
         resource_type: NetworkResourceType,
     ) -> FilterDecision {
-        self.evaluate_request_detailed(request_url, request_host, first_party_host, resource_type)
-            .decision
+        self.evaluate_request_inner(
+            request_url,
+            request_host,
+            first_party_host,
+            resource_type,
+            false,
+        )
+        .decision
     }
 
     /// Full evaluation returning decision, `$redirect=` surrogate resource, `$csp=` headers,
@@ -2104,6 +2365,23 @@ impl UBlockNetworkEngine {
         request_host: &str,
         first_party_host: &str,
         resource_type: NetworkResourceType,
+    ) -> FilterEvaluationResult {
+        self.evaluate_request_inner(
+            request_url,
+            request_host,
+            first_party_host,
+            resource_type,
+            true,
+        )
+    }
+
+    fn evaluate_request_inner(
+        &self,
+        request_url: &str,
+        request_host: &str,
+        first_party_host: &str,
+        resource_type: NetworkResourceType,
+        include_details: bool,
     ) -> FilterEvaluationResult {
         let host_lower = normalize_host_cow(request_host);
         let fp_lower = normalize_host_cow(first_party_host);
@@ -2138,21 +2416,29 @@ impl UBlockNetworkEngine {
             }
         }
 
-        let csp_directives = self.csp_directives_for_request(
-            &url_lower,
-            hierarchy,
-            fp_slice,
-            is_third_party,
-            resource_type,
-        );
-        let rewritten_url = self.apply_removeparam_rules(
-            request_url,
-            &url_lower,
-            hierarchy,
-            fp_slice,
-            is_third_party,
-            resource_type,
-        );
+        let csp_directives = if include_details {
+            self.csp_directives_for_request(
+                &url_lower,
+                hierarchy,
+                fp_slice,
+                is_third_party,
+                resource_type,
+            )
+        } else {
+            Vec::new()
+        };
+        let rewritten_url = if include_details {
+            self.apply_removeparam_rules(
+                request_url,
+                &url_lower,
+                hierarchy,
+                fp_slice,
+                is_third_party,
+                resource_type,
+            )
+        } else {
+            None
+        };
 
         if let Some(policy) = site_policy {
             if policy.block_all_scripts && resource_type == NetworkResourceType::Script {
@@ -2199,16 +2485,31 @@ impl UBlockNetworkEngine {
                 true,
             ) {
                 self.blocked_count.fetch_add(1, Ordering::Relaxed);
-                let redirect_resource = redir.as_deref().and_then(lookup_surrogate_resource);
-                self.record_log_if_enabled(
-                    &fp_lower,
-                    &host_lower,
-                    request_url,
-                    resource_type,
-                    &decision,
-                    redirect_resource.as_ref().map(|r| r.name.clone()),
-                    false,
-                );
+                let redirect_resource = if include_details {
+                    redir.as_deref().and_then(lookup_surrogate_resource)
+                } else {
+                    None
+                };
+                if self.is_logger_enabled() {
+                    let log_redir = if redirect_resource.is_none() {
+                        redir.as_deref().and_then(lookup_surrogate_resource)
+                    } else {
+                        None
+                    };
+                    let log_redir_name = redirect_resource
+                        .as_ref()
+                        .or(log_redir.as_ref())
+                        .map(|r| r.name.as_str());
+                    self.record_log_if_enabled(
+                        &fp_lower,
+                        &host_lower,
+                        request_url,
+                        resource_type,
+                        &decision,
+                        log_redir_name,
+                        false,
+                    );
+                }
                 return FilterEvaluationResult {
                     decision,
                     redirect_resource,
@@ -2360,11 +2661,14 @@ impl UBlockNetworkEngine {
                 }
             }
         }
-        for (pat, opts) in &self.exception_substrings {
-            if (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
-                && opts.matches(is_third_party, resource_type, fp_slice)
-                && url_lower.contains(pat.as_str())
-            {
+        if !self.exception_substrings.is_empty() {
+            if let Some(idx) = self.exception_substrings_index.find_first_match(&url_lower, |idx| {
+                let (pat, opts) = &self.exception_substrings[idx];
+                (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                    && opts.matches(is_third_party, resource_type, fp_slice)
+                    && url_lower.contains(pat.as_str())
+            }) {
+                let (pat, _) = &self.exception_substrings[idx];
                 let decision = FilterDecision::AllowByExceptionRule(pat.clone());
                 self.record_log_if_enabled(
                     &fp_lower,
@@ -2396,16 +2700,31 @@ impl UBlockNetworkEngine {
             false,
         ) {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
-            let redirect_resource = redir.as_deref().and_then(lookup_surrogate_resource);
-            self.record_log_if_enabled(
-                &fp_lower,
-                &host_lower,
-                request_url,
-                resource_type,
-                &decision,
-                redirect_resource.as_ref().map(|r| r.name.clone()),
-                false,
-            );
+            let redirect_resource = if include_details {
+                redir.as_deref().and_then(lookup_surrogate_resource)
+            } else {
+                None
+            };
+            if self.is_logger_enabled() {
+                let log_redir = if redirect_resource.is_none() {
+                    redir.as_deref().and_then(lookup_surrogate_resource)
+                } else {
+                    None
+                };
+                let log_redir_name = redirect_resource
+                    .as_ref()
+                    .or(log_redir.as_ref())
+                    .map(|r| r.name.as_str());
+                self.record_log_if_enabled(
+                    &fp_lower,
+                    &host_lower,
+                    request_url,
+                    resource_type,
+                    &decision,
+                    log_redir_name,
+                    false,
+                );
+            }
             return FilterEvaluationResult {
                 decision,
                 redirect_resource,
@@ -2513,19 +2832,18 @@ impl UBlockNetworkEngine {
                     ));
                 }
             }
-        } else {
-            for (pat, opts) in &self.url_substrings {
-                if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
-                    continue;
-                }
-                if opts.matches(is_third_party, resource_type, fp_hierarchy)
+        } else if !self.url_substrings.is_empty() {
+            if let Some(idx) = self.url_substrings_index.find_first_match(url_lower, |idx| {
+                let (pat, opts) = &self.url_substrings[idx];
+                (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                    && opts.matches(is_third_party, resource_type, fp_hierarchy)
                     && url_lower.contains(pat.as_str())
-                {
-                    return Some((
-                        FilterDecision::BlockedByPatternRule(pat.clone()),
-                        opts.redirect.clone(),
-                    ));
-                }
+            }) {
+                let (pat, opts) = &self.url_substrings[idx];
+                return Some((
+                    FilterDecision::BlockedByPatternRule(pat.clone()),
+                    opts.redirect.clone(),
+                ));
             }
         }
 
@@ -2543,42 +2861,58 @@ impl UBlockNetworkEngine {
         if self.csp_rules.is_empty() {
             return Vec::new();
         }
+        let candidates = collect_csp_or_rp_candidates(
+            &self.generic_csp_indices,
+            &self.csp_by_domain,
+            &self.csp_by_fp_domain,
+            hierarchy,
+            fp_hierarchy,
+        );
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let has_badfilter = !self.badfilter_keys.is_empty();
 
         let mut excluded_directives: HashSet<&str> = HashSet::new();
-        for rule in &self.csp_rules {
-            if !rule.is_exception {
-                continue;
-            }
-            if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
-                continue;
-            }
-            if csp_or_rp_matches(
-                &rule.domain_anchor,
-                &rule.url_pattern,
-                &rule.options,
-                hierarchy,
-                url_lower,
-                is_third_party,
-                resource_type,
-                fp_hierarchy,
-            ) {
-                if rule.directive == "*" {
-                    return Vec::new();
+        if self.has_csp_exceptions {
+            for &idx in &candidates {
+                let rule = &self.csp_rules[idx];
+                if !rule.is_exception {
+                    continue;
                 }
-                excluded_directives.insert(rule.directive.as_str());
+                if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
+                    continue;
+                }
+                if csp_or_rp_matches(
+                    &rule.domain_anchor,
+                    &rule.url_pattern,
+                    &rule.options,
+                    hierarchy,
+                    url_lower,
+                    is_third_party,
+                    resource_type,
+                    fp_hierarchy,
+                ) {
+                    if rule.directive == "*" {
+                        return Vec::new();
+                    }
+                    excluded_directives.insert(rule.directive.as_str());
+                }
             }
         }
 
         let mut directives = Vec::new();
-        for rule in &self.csp_rules {
+        for &idx in &candidates {
+            let rule = &self.csp_rules[idx];
             if rule.is_exception {
                 continue;
             }
             if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
             }
-            if excluded_directives.contains(rule.directive.as_str()) {
+            if !excluded_directives.is_empty()
+                && excluded_directives.contains(rule.directive.as_str())
+            {
                 continue;
             }
             if csp_or_rp_matches(
@@ -2611,10 +2945,21 @@ impl UBlockNetworkEngine {
         if self.removeparam_rules.is_empty() || !request_url.contains('?') {
             return None;
         }
+        let candidates = collect_csp_or_rp_candidates(
+            &self.generic_removeparam_indices,
+            &self.removeparam_by_domain,
+            &self.removeparam_by_fp_domain,
+            hierarchy,
+            fp_hierarchy,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
         let has_badfilter = !self.badfilter_keys.is_empty();
         let mut excluded_matchers: Vec<&RemoveParamMatcher> = Vec::new();
         let mut matchers_to_remove: Vec<&RemoveParamMatcher> = Vec::new();
-        for rule in &self.removeparam_rules {
+        for &idx in &candidates {
+            let rule = &self.removeparam_rules[idx];
             if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
                 continue;
             }
@@ -2745,23 +3090,40 @@ impl UBlockNetworkEngine {
         }
 
         let mut procedural_rules = Vec::new();
-        for entry in &self.procedural_rules {
-            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
-                && !excluded_selectors.contains(entry.rule.raw_selector.as_str())
-            {
-                procedural_rules.push(entry.rule.clone());
+        if !self.procedural_rules.is_empty() {
+            let candidates = collect_domain_indexed_candidates(
+                &self.generic_procedural_indices,
+                &self.procedural_by_domain,
+                hierarchy,
+            );
+            for idx in candidates {
+                let entry = &self.procedural_rules[idx];
+                if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
+                    && !excluded_selectors.contains(entry.rule.raw_selector.as_str())
+                {
+                    procedural_rules.push(entry.rule.clone());
+                }
             }
         }
 
         let mut scriptlets = Vec::new();
-        for entry in &self.scriptlet_rules {
-            if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy) {
-                let resolved_source = render_scriptlet(&entry.name, &entry.args);
-                scriptlets.push(ScriptletInjection {
-                    name: entry.name.clone(),
-                    args: entry.args.clone(),
-                    resolved_source,
-                });
+        if !self.scriptlet_rules.is_empty() {
+            let candidates = collect_domain_indexed_candidates(
+                &self.generic_scriptlet_indices,
+                &self.scriptlet_by_domain,
+                hierarchy,
+            );
+            for idx in candidates {
+                let entry = &self.scriptlet_rules[idx];
+                if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
+                {
+                    let resolved_source = render_scriptlet(&entry.name, &entry.args);
+                    scriptlets.push(ScriptletInjection {
+                        name: entry.name.clone(),
+                        args: entry.args.clone(),
+                        resolved_source,
+                    });
+                }
             }
         }
 
@@ -2948,7 +3310,7 @@ impl UBlockNetworkEngine {
         request_url: &str,
         resource_type: NetworkResourceType,
         decision: &FilterDecision,
-        redirect_resource: Option<String>,
+        redirect_resource: Option<&str>,
         dynamic_rule_matched: bool,
     ) {
         if !self.logger_enabled.load(Ordering::Relaxed) {
@@ -2969,7 +3331,7 @@ impl UBlockNetworkEngine {
                 request_url: request_url.to_string(),
                 resource_type,
                 decision: decision.clone(),
-                redirect_resource,
+                redirect_resource: redirect_resource.map(str::to_string),
                 dynamic_rule_matched,
             });
         }
@@ -4687,5 +5049,695 @@ mod tests {
         assert_eq!(level_off.decision, FilterDecision::Allow);
         assert!(level_off.csp_directives.is_empty());
         assert!(level_off.rewritten_url.is_none());
+    }
+
+    #[test]
+    fn test_opt01_substring_index_parity_with_linear_scan_3000_rules() {
+        let mut engine = UBlockNetworkEngine::new();
+        let mut rules = String::with_capacity(128 * 1024);
+
+        // Mix of early short (<4 bytes), long, overlapping, duplicate $redirect=, $badfilter,
+        // $important, exception, and UTF-8 rules interleaved among ~3,000 substring rules.
+        rules.push_str("/early-long-overlap-alpha.js$script,redirect=noopjs\n");
+        rules.push_str("/dup-track.js$image,redirect=1x1.gif\n");
+        rules.push_str("/dup-track.js$script,redirect=noopjs\n");
+        rules.push_str("/dup-track.js$script,redirect=google-analytics_analytics.js\n");
+        rules.push_str("/badfiltered-hit.js$script,redirect=noopjs\n");
+        rules.push_str("/badfiltered-hit.js$badfilter\n");
+        rules.push_str("/badfiltered-hit.js$script,redirect=googlesyndication_adsbygoogle.js\n");
+        rules.push_str("@@/exc-then-important.js$script\n");
+        rules.push_str("/exc-then-important.js$script,important,redirect=noopjs\n");
+        rules.push_str("@@/short-exc\n");
+        rules.push_str("@@/z$\n"); // 3 bytes (<4) exception
+        rules.push_str("@@/qx$script\n"); // 3 bytes (<4) exception
+        rules.push_str("@@café-allow\n"); // UTF-8 exception (>=4 bytes)
+        rules.push_str("@@éx\n"); // UTF-8 3-byte (<4 bytes) exception
+        rules.push_str("/ab$image,domain=short-first.test\n"); // 3 bytes (<4)
+        rules.push_str("café-track$script\n"); // UTF-8 >= 4 bytes
+        rules.push_str("реклама-баннер$image\n"); // Cyrillic UTF-8
+        rules.push_str("広告トラッカー$script\n"); // CJK UTF-8
+        rules.push_str("広$image,domain=cjk-short.test\n"); // 3-byte UTF-8 (<4 bytes)
+        rules.push_str("é$script,domain=latin-short.test\n"); // 2-byte UTF-8 (<4 bytes)
+
+        // Generate 3,000 realistic substring rules sharing common prefixes to stress rarest-gram selection.
+        for i in 0..3_000usize {
+            match i % 6 {
+                0 => rules.push_str(&format!("/ads/slot_{:04}/banner.js$script\n", i)),
+                1 => rules.push_str(&format!(
+                    "/track/pixel_{:04}.gif$image,redirect=1x1.gif\n",
+                    i
+                )),
+                2 => rules.push_str(&format!("/analytics/v2/evt_{:04}.json$xhr\n", i)),
+                3 => rules.push_str(&format!("/promo/frame_{:04}.html$subdocument\n", i)),
+                4 => rules.push_str(&format!(
+                    "/shared/beacon_{:04}.js$third-party,redirect=noopjs\n",
+                    i
+                )),
+                _ => rules.push_str(&format!("/telemetry/chunk_{:04}/collect\n", i)),
+            }
+            if i % 10 == 0 {
+                rules.push_str(&format!("@@/allow/safe_asset_{:04}.js$script\n", i));
+            }
+        }
+
+        // Late short pattern (<4 bytes) that also overlaps `/early-long-overlap-alpha.js`:
+        // the earlier long rule (idx 0) MUST beat this later short rule.
+        rules.push_str("alp$script\n");
+        // Late long rule that overlaps the earlier short rule `/ab` on short-first.test:
+        // the earlier short rule MUST beat this later long rule.
+        rules.push_str("/ab/longer-path.png$image,domain=short-first.test\n");
+        // Late short pattern matching only when earlier long rules don't match.
+        rules.push_str("/k9$script\n");
+        // Late rule matching a disabled rule's substring via shorter pattern.
+        rules.push_str("/badfiltered-$script,redirect=google-analytics_analytics.js\n");
+
+        let stats = engine.load_filter_list_text(&rules);
+        assert!(engine.url_substrings.len() >= 3_015);
+        assert!(engine.exception_substrings.len() >= 304);
+        assert!(stats.network_rules_added >= 3_015);
+
+        // Structural invariants on SubstringRuleIndex
+        assert!(engine.url_substrings_index.short_indices.len() >= 4);
+        for &idx in &engine.url_substrings_index.short_indices {
+            assert!(
+                engine.url_substrings[idx].0.len() < 4,
+                "short_indices must only hold patterns < 4 bytes"
+            );
+        }
+        // Rarest-4-gram selection must distribute the 3,000 rules across many buckets
+        assert!(
+            engine.url_substrings_index.by_gram.len() >= 500,
+            "rarest-gram index should fan out across many distinct 4-gram buckets"
+        );
+        for &gram in engine.url_substrings_index.by_gram.keys() {
+            let bit = hash4(gram);
+            assert_ne!(
+                engine.url_substrings_index.gram_bitset[bit >> 6] & (1u64 << (bit & 63)),
+                0,
+                "L1 gram_bitset must have bit set for every indexed 4-gram"
+            );
+        }
+
+        // Reference linear-scan evaluator directly on the raw Vecs
+        let linear_eval = |url: &str,
+                           req_host: &str,
+                           fp_host: &str,
+                           rt: NetworkResourceType|
+         -> (FilterDecision, Option<SurrogateResource>) {
+            let host_lower = normalize_host_cow(req_host);
+            let fp_lower = normalize_host_cow(fp_host);
+            let is_third_party = !fp_lower.is_empty() && !same_site(&host_lower, &fp_lower);
+            let fp_h = DomainHierarchy::from_host(&fp_lower);
+            let fp_slice = fp_h.as_slice();
+            let url_lower = to_ascii_lowercase_cow(url);
+            let has_bf = !engine.badfilter_keys.is_empty();
+
+            // 1. $important substrings
+            for &idx in &engine.important_url_substring_indices {
+                let (pat, opts) = &engine.url_substrings[idx];
+                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                    continue;
+                }
+                if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
+                    return (
+                        FilterDecision::BlockedByPatternRule(pat.clone()),
+                        opts.redirect.as_deref().and_then(lookup_surrogate_resource),
+                    );
+                }
+            }
+            // 2. Exception substrings
+            for (pat, opts) in &engine.exception_substrings {
+                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                    continue;
+                }
+                if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
+                    return (FilterDecision::AllowByExceptionRule(pat.clone()), None);
+                }
+            }
+            // 3. Standard substring blocking rules
+            for (pat, opts) in &engine.url_substrings {
+                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                    continue;
+                }
+                if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
+                    return (
+                        FilterDecision::BlockedByPatternRule(pat.clone()),
+                        opts.redirect.as_deref().and_then(lookup_surrogate_resource),
+                    );
+                }
+            }
+            (FilterDecision::Allow, None)
+        };
+
+        let cases: &[(&str, &str, &str, NetworkResourceType)] = &[
+            // Earlier long rule vs later short rule ("alp")
+            (
+                "https://cdn.example.test/early-long-overlap-alpha.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // Duplicate pattern: image vs script must each pick the first matching rule & surrogate
+            (
+                "https://cdn.example.test/dup-track.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Image,
+            ),
+            (
+                "https://cdn.example.test/dup-track.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // $badfilter disables the exact canonical_key `/badfiltered-hit.js`, so late `/badfiltered-` wins
+            (
+                "https://cdn.example.test/badfiltered-hit.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // $important overrides @@ exception
+            (
+                "https://cdn.example.test/exc-then-important.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // Short exception (<4 bytes) prevents late block rule `/k9`
+            (
+                "https://cdn.example.test/qx/k9",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // Earlier short rule `/ab` beats later long rule `/ab/longer-path.png`
+            (
+                "https://cdn.example.test/ab/longer-path.png",
+                "cdn.example.test",
+                "short-first.test",
+                NetworkResourceType::Image,
+            ),
+            // Late short rule `/k9` matches when no earlier rule applies
+            (
+                "https://cdn.example.test/assets/k9",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // Very short URL (< 4 bytes) exercising short-only path without panic
+            ("/k9", "site.test", "site.test", NetworkResourceType::Script),
+            ("a", "site.test", "site.test", NetworkResourceType::Image),
+            // Multi-byte UTF-8 blocking and exceptions (short and >= 4 bytes)
+            (
+                "https://cdn.example.test/CAFÉ-TRACK/v1.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/café-track/café-allow.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/éx/café-track.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/реклама-баннер.png",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Image,
+            ),
+            (
+                "https://cdn.example.test/広告トラッカー.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/img/広.png",
+                "cdn.example.test",
+                "cjk-short.test",
+                NetworkResourceType::Image,
+            ),
+            (
+                "https://cdn.example.test/s/é.js",
+                "cdn.example.test",
+                "latin-short.test",
+                NetworkResourceType::Script,
+            ),
+            // Early, middle, and late generated rules across all 6 rule families
+            (
+                "https://cdn.example.test/ads/slot_0000/banner.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/track/pixel_1501.gif",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Image,
+            ),
+            (
+                "https://cdn.example.test/analytics/v2/evt_2996.json",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::XmlHttpRequestFetch,
+            ),
+            (
+                "https://cdn.example.test/promo/frame_2997.html",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::SubFrame,
+            ),
+            (
+                "https://cdn.example.test/shared/beacon_2998.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/shared/beacon_2998.js",
+                "site.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.test/telemetry/chunk_2999/collect",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::XmlHttpRequestFetch,
+            ),
+            (
+                "https://cdn.example.test/allow/safe_asset_2990.js",
+                "cdn.example.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            // Non-matching clean URLs (majority traffic fast path)
+            (
+                "https://example.org/app/bundle.min.js",
+                "example.org",
+                "example.org",
+                NetworkResourceType::Script,
+            ),
+            (
+                "https://cdn.example.org/images/hero-photo-2026.webp",
+                "cdn.example.org",
+                "example.org",
+                NetworkResourceType::Image,
+            ),
+            (
+                "https://api.example.org/v3/users/profile?lang=fr",
+                "api.example.org",
+                "example.org",
+                NetworkResourceType::XmlHttpRequestFetch,
+            ),
+        ];
+
+        for &(url, req_host, fp_host, rt) in cases {
+            let (expected_decision, expected_redirect) = linear_eval(url, req_host, fp_host, rt);
+            let detailed = engine.evaluate_request_detailed(url, req_host, fp_host, rt);
+            let fast = engine.evaluate_request(url, req_host, fp_host, rt);
+            assert_eq!(
+                detailed.decision, expected_decision,
+                "detailed decision mismatch for url={url}"
+            );
+            assert_eq!(
+                detailed.redirect_resource, expected_redirect,
+                "redirect_resource mismatch for url={url}"
+            );
+            assert_eq!(
+                fast, expected_decision,
+                "evaluate_request decision mismatch for url={url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_opt01_csp_removeparam_procedural_scriptlet_domain_index_parity() {
+        // Phase 1: CSP without any @@$csp exceptions (`has_csp_exceptions == false`)
+        let mut csp_no_exc = UBlockNetworkEngine::new();
+        csp_no_exc.load_filter_list_text(
+            r#"
+            ||app.example.test^$csp=script-src 'self'
+            $csp=frame-ancestors 'none',domain=sub.parent.test|parent.test
+            $csp=object-src 'none',domain=parent.test|~safe.parent.test
+            /embed/$csp=sandbox allow-scripts
+            ||disabled.example.test^$csp=default-src 'none'
+            ||disabled.example.test^$badfilter
+            "#,
+        );
+        assert!(!csp_no_exc.has_csp_exceptions);
+
+        let r1 = csp_no_exc.evaluate_request_detailed(
+            "https://sub.app.example.test/embed/player",
+            "sub.app.example.test",
+            "sub.parent.test",
+            NetworkResourceType::SubFrame,
+        );
+        // Preserves exact rule insertion order and deduplicates multi-domain FP hierarchy matches
+        assert_eq!(
+            r1.csp_directives,
+            vec![
+                "script-src 'self'",
+                "frame-ancestors 'none'",
+                "object-src 'none'",
+                "sandbox allow-scripts",
+            ]
+        );
+        let r1_safe = csp_no_exc.evaluate_request_detailed(
+            "https://other.test/page",
+            "other.test",
+            "safe.parent.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(r1_safe.csp_directives, vec!["frame-ancestors 'none'"]);
+        let r1_bad = csp_no_exc.evaluate_request_detailed(
+            "https://disabled.example.test/",
+            "disabled.example.test",
+            "disabled.example.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert!(r1_bad.csp_directives.is_empty());
+
+        // Phase 2: Full engine with CSP exceptions, removeparam, procedural, and scriptlets
+        let mut engine = UBlockNetworkEngine::new();
+        engine.load_filter_list_text(
+            r#"
+            ||app.example.test^$csp=script-src 'self'
+            $csp=frame-ancestors 'none',domain=sub.parent.test|parent.test
+            $csp=object-src 'none',domain=parent.test|~safe.parent.test
+            /embed/$csp=sandbox allow-scripts
+            @@||sub.app.example.test^$csp=script-src 'self'
+            @@||exempt.app.example.test^$csp
+            @@$csp=object-src 'none',domain=sub.parent.test
+
+            ||shop.test^$removeparam=ref_code
+            ||shop.test^$removeparam=utm_source
+            @@||shop.test^$removeparam=ref_code
+            @@||keep.shop.test^$removeparam
+            *$removeparam=fp_track,domain=sub.news.test|news.test|~clean.news.test
+            *$removeparam=global_trk
+            ||regex.test^$removeparam=/^ad_[0-9]+$/i
+
+            news.test,sub.news.test#?#article:has-text(Sponsored):remove()
+            #?#div.global-promo:has-text(Buy Now)
+            news.test,news.test##.inline-ad:style(display: none !important)
+            news.test,~clean.news.test#?#section:has-text(Partner)
+            sub.news.test#@#article:has-text(Sponsored):remove()
+
+            video.test,sub.video.test##+js(set-constant, adsEnabled, false)
+            ##+js(noopjs)
+            video.test,video.test##+js(no-fetch-if, /ads/)
+            video.test,~vip.video.test##+js(abort-on-property-read, adBlockDetected)
+            "#,
+        );
+        assert!(engine.has_csp_exceptions);
+
+        // Linear-scan reference for CSP rules
+        let linear_csp = |url: &str, req_host: &str, fp_host: &str, rt: NetworkResourceType| {
+            let host_lower = normalize_host_cow(req_host);
+            let fp_lower = normalize_host_cow(fp_host);
+            let is_tp = !fp_lower.is_empty() && !same_site(&host_lower, &fp_lower);
+            let h = DomainHierarchy::from_host(&host_lower);
+            let fp_h = DomainHierarchy::from_host(&fp_lower);
+            let url_lower = to_ascii_lowercase_cow(url);
+            let has_bf = !engine.badfilter_keys.is_empty();
+            let mut exc = HashSet::new();
+            for rule in &engine.csp_rules {
+                if !rule.is_exception {
+                    continue;
+                }
+                if has_bf && engine.badfilter_keys.contains(&rule.options.canonical_key) {
+                    continue;
+                }
+                if csp_or_rp_matches(
+                    &rule.domain_anchor,
+                    &rule.url_pattern,
+                    &rule.options,
+                    h.as_slice(),
+                    &url_lower,
+                    is_tp,
+                    rt,
+                    fp_h.as_slice(),
+                ) {
+                    if rule.directive == "*" {
+                        return Vec::new();
+                    }
+                    exc.insert(rule.directive.as_str());
+                }
+            }
+            let mut out = Vec::new();
+            for rule in &engine.csp_rules {
+                if rule.is_exception || exc.contains(rule.directive.as_str()) {
+                    continue;
+                }
+                if has_bf && engine.badfilter_keys.contains(&rule.options.canonical_key) {
+                    continue;
+                }
+                if csp_or_rp_matches(
+                    &rule.domain_anchor,
+                    &rule.url_pattern,
+                    &rule.options,
+                    h.as_slice(),
+                    &url_lower,
+                    is_tp,
+                    rt,
+                    fp_h.as_slice(),
+                ) && !out.iter().any(|d| d == &rule.directive)
+                {
+                    out.push(rule.directive.clone());
+                }
+            }
+            out
+        };
+
+        let csp_cases = [
+            (
+                "https://app.example.test/embed/v1",
+                "app.example.test",
+                "parent.test",
+                NetworkResourceType::SubFrame,
+            ),
+            (
+                "https://sub.app.example.test/embed/v1",
+                "sub.app.example.test",
+                "sub.parent.test",
+                NetworkResourceType::SubFrame,
+            ),
+            (
+                "https://exempt.app.example.test/embed/v1",
+                "exempt.app.example.test",
+                "parent.test",
+                NetworkResourceType::MainFrameDocument,
+            ),
+            (
+                "https://unrelated.test/home",
+                "unrelated.test",
+                "safe.parent.test",
+                NetworkResourceType::MainFrameDocument,
+            ),
+            (
+                "https://unrelated.test/home",
+                "unrelated.test",
+                "other.test",
+                NetworkResourceType::MainFrameDocument,
+            ),
+        ];
+        for (url, req_host, fp_host, rt) in csp_cases {
+            let expected = linear_csp(url, req_host, fp_host, rt);
+            let actual = engine
+                .evaluate_request_detailed(url, req_host, fp_host, rt)
+                .csp_directives;
+            assert_eq!(actual, expected, "CSP parity mismatch for {url} on {fp_host}");
+        }
+
+        // RemoveParam verification across domain-anchored, multi-domain FP, generic, regex, and exceptions
+        assert_eq!(
+            engine
+                .evaluate_request_detailed(
+                    "https://shop.test/p?id=1&ref_code=ok&utm_source=ads&global_trk=9",
+                    "shop.test",
+                    "shop.test",
+                    NetworkResourceType::MainFrameDocument,
+                )
+                .rewritten_url
+                .as_deref(),
+            Some("https://shop.test/p?id=1&ref_code=ok")
+        );
+        assert_eq!(
+            engine
+                .evaluate_request_detailed(
+                    "https://keep.shop.test/p?id=1&utm_source=ads&global_trk=9",
+                    "keep.shop.test",
+                    "keep.shop.test",
+                    NetworkResourceType::MainFrameDocument,
+                )
+                .rewritten_url,
+            None
+        );
+        assert_eq!(
+            engine
+                .evaluate_request_detailed(
+                    "https://cdn.other.test/a?keep=1&fp_track=abc&global_trk=xyz",
+                    "cdn.other.test",
+                    "sub.news.test",
+                    NetworkResourceType::XmlHttpRequestFetch,
+                )
+                .rewritten_url
+                .as_deref(),
+            Some("https://cdn.other.test/a?keep=1")
+        );
+        assert_eq!(
+            engine
+                .evaluate_request_detailed(
+                    "https://cdn.other.test/a?keep=1&fp_track=abc",
+                    "cdn.other.test",
+                    "clean.news.test",
+                    NetworkResourceType::XmlHttpRequestFetch,
+                )
+                .rewritten_url,
+            None
+        );
+        assert_eq!(
+            engine
+                .evaluate_request_detailed(
+                    "https://regex.test/item?AD_99=1&keep=yes",
+                    "regex.test",
+                    "regex.test",
+                    NetworkResourceType::MainFrameDocument,
+                )
+                .rewritten_url
+                .as_deref(),
+            Some("https://regex.test/item?keep=yes")
+        );
+
+        // Procedural & scriptlet linear-scan parity across multi-domain hierarchies and exclusions
+        for host in [
+            "news.test",
+            "sub.news.test",
+            "clean.news.test",
+            "video.test",
+            "sub.video.test",
+            "vip.video.test",
+            "unrelated.test",
+        ] {
+            let host_lower = normalize_host_cow(host);
+            let h = DomainHierarchy::from_host(&host_lower);
+            let hierarchy = h.as_slice();
+
+            let mut excluded = HashSet::new();
+            for exc in &engine.cosmetic_exceptions {
+                if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy) {
+                    excluded.insert(exc.selector.as_str());
+                }
+            }
+            let expected_proc: Vec<ProceduralCosmeticRule> = engine
+                .procedural_rules
+                .iter()
+                .filter(|e| {
+                    cosmetic_domains_match(&e.include_domains, &e.exclude_domains, hierarchy)
+                        && !excluded.contains(e.rule.raw_selector.as_str())
+                })
+                .map(|e| e.rule.clone())
+                .collect();
+            let expected_scriptlets: Vec<ScriptletInjection> = engine
+                .scriptlet_rules
+                .iter()
+                .filter(|e| {
+                    cosmetic_domains_match(&e.include_domains, &e.exclude_domains, hierarchy)
+                })
+                .map(|e| ScriptletInjection {
+                    name: e.name.clone(),
+                    args: e.args.clone(),
+                    resolved_source: render_scriptlet(&e.name, &e.args),
+                })
+                .collect();
+
+            let actual = engine.cosmetic_resources_for_host(host);
+            assert_eq!(
+                actual.procedural_rules, expected_proc,
+                "procedural_rules parity/order/dedup mismatch for host={host}"
+            );
+            assert_eq!(
+                actual.scriptlets, expected_scriptlets,
+                "scriptlets parity/order/dedup mismatch for host={host}"
+            );
+        }
+
+        // Verify multi-domain rules were deduplicated (never emitted twice on sub.news.test / sub.video.test)
+        let sub_news = engine.cosmetic_resources_for_host("sub.news.test");
+        assert_eq!(sub_news.procedural_rules.len(), 3);
+        let sub_video = engine.cosmetic_resources_for_host("sub.video.test");
+        assert_eq!(sub_video.scriptlets.len(), 4);
+    }
+
+    #[test]
+    fn test_opt01_evaluate_request_skips_details_and_preserves_decision_and_logging() {
+        let mut engine = UBlockNetworkEngine::new();
+        engine.load_filter_list_text(
+            r#"
+            ||ads.example.test/tag.js$script,redirect=noopjs
+            ||ads.example.test^$csp=script-src 'self'
+            ||ads.example.test^$removeparam=trk
+            "#,
+        );
+
+        let url = "https://ads.example.test/tag.js?id=1&trk=999";
+
+        // Fast path (`include_details = false`) skips CSP, removeparam, and surrogate lookup
+        let fast_inner = engine.evaluate_request_inner(
+            url,
+            "ads.example.test",
+            "site.test",
+            NetworkResourceType::Script,
+            false,
+        );
+        assert!(matches!(
+            fast_inner.decision,
+            FilterDecision::BlockedByPatternRule(_)
+        ));
+        assert!(fast_inner.csp_directives.is_empty());
+        assert!(fast_inner.rewritten_url.is_none());
+        assert!(fast_inner.redirect_resource.is_none());
+
+        // Detailed path (`include_details = true`) computes all metadata
+        let detailed = engine.evaluate_request_detailed(
+            url,
+            "ads.example.test",
+            "site.test",
+            NetworkResourceType::Script,
+        );
+        assert_eq!(detailed.decision, fast_inner.decision);
+        assert_eq!(detailed.csp_directives, vec!["script-src 'self'"]);
+        assert_eq!(
+            detailed.rewritten_url.as_deref(),
+            Some("https://ads.example.test/tag.js?id=1")
+        );
+        assert_eq!(
+            detailed.redirect_resource.as_ref().map(|r| r.name.as_str()),
+            Some("noopjs")
+        );
+
+        // Public `evaluate_request` preserves exact decision AND log event redirect name when logger is on
+        engine.set_logger_enabled(true);
+        let fast_decision = engine.evaluate_request(
+            url,
+            "ads.example.test",
+            "site.test",
+            NetworkResourceType::Script,
+        );
+        assert_eq!(fast_decision, detailed.decision);
+        let events = engine.recent_log_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, detailed.decision);
+        assert_eq!(events[0].redirect_resource.as_deref(), Some("noopjs"));
     }
 }
