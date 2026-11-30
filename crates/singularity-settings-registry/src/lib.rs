@@ -30,7 +30,10 @@ pub use search::{FuzzyMatch, VirtualizedViewport};
 use crate::catalog::build_full_settings_catalog;
 use crate::policy::{coerce_value_for_target, json_value_to_setting_value};
 use crate::search::{compute_virtualized_viewport_indexed, SearchIndex};
-use crate::storage::{export_sqlite_transaction_sql, export_toml_borrowed, TomlSettingsSnapshot};
+use crate::storage::{
+    export_sqlite_transaction_sql, export_sqlite_transaction_sql_by_indices, export_toml_borrowed,
+    export_toml_by_indices, TomlSettingsSnapshot,
+};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -93,7 +96,8 @@ struct JsonSettingsSnapshotRef<'a> {
 pub struct SettingsRegistry {
     entries: Vec<SettingEntry>,
     key_to_index: HashMap<String, usize>,
-    category_counts: [usize; 9],
+    category_indices: [Vec<usize>; 9],
+    modified_indices: BTreeSet<usize>,
     search_index: OnceLock<SearchIndex>,
     hot_reload_hooks: Vec<HotReloadCallback>,
     pending_restart_keys: BTreeSet<String>,
@@ -108,19 +112,24 @@ impl Default for SettingsRegistry {
 }
 
 impl SettingsRegistry {
-    /// Initializes the full 2,500+ settings registry with O(1) key lookup tables.
+    /// Initializes the full 2,500+ settings registry with O(1) key & category lookup tables.
     pub fn new() -> Self {
         let entries = build_full_settings_catalog();
         let mut key_to_index = HashMap::with_capacity(entries.len());
-        let mut category_counts = [0usize; 9];
+        let mut category_indices: [Vec<usize>; 9] = std::array::from_fn(|_| Vec::new());
+        let mut modified_indices = BTreeSet::new();
         for (idx, entry) in entries.iter().enumerate() {
             key_to_index.insert(entry.key.clone(), idx);
-            category_counts[entry.category.index()] += 1;
+            category_indices[entry.category.index()].push(idx);
+            if entry.is_modified() {
+                modified_indices.insert(idx);
+            }
         }
         Self {
             entries,
             key_to_index,
-            category_counts,
+            category_indices,
+            modified_indices,
             search_index: OnceLock::new(),
             hot_reload_hooks: Vec::new(),
             pending_restart_keys: BTreeSet::new(),
@@ -151,14 +160,14 @@ impl SettingsRegistry {
 
     /// Returns the number of settings registered in a specific category in O(1) time.
     pub fn count_by_category(&self, category: SettingCategory) -> usize {
-        self.category_counts[category.index()]
+        self.category_indices[category.index()].len()
     }
 
     /// Returns a summary map of setting counts across all 9 mandatory categories in O(1) time.
     pub fn category_counts(&self) -> Vec<(SettingCategory, usize)> {
         SettingCategory::ALL
             .iter()
-            .map(|&cat| (cat, self.category_counts[cat.index()]))
+            .map(|&cat| (cat, self.category_indices[cat.index()].len()))
             .collect()
     }
 
@@ -227,6 +236,7 @@ impl SettingsRegistry {
 
         let hot_reloadable = entry.hot_reloadable;
         let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
+        let is_modified_now = entry.is_modified();
         let changed = old_value != new_value;
         let event = HotReloadEvent {
             key: entry.key.clone(),
@@ -237,6 +247,12 @@ impl SettingsRegistry {
             chromium_cli_arg: entry.to_chromium_cli_arg(),
             requires_restart: !hot_reloadable,
         };
+
+        if is_modified_now {
+            self.modified_indices.insert(idx);
+        } else {
+            self.modified_indices.remove(&idx);
+        }
 
         if hot_reloadable {
             for hook in &self.hot_reload_hooks {
@@ -317,29 +333,33 @@ impl SettingsRegistry {
 
     /// Returns serializable diff rows for all settings whose current value differs from default.
     pub fn diff_modified_settings(&self) -> Vec<SettingDiffRow> {
-        self.entries
+        self.modified_indices
             .iter()
-            .filter(|e| e.is_modified())
-            .map(|e| SettingDiffRow {
-                id: e.id,
-                key: e.key.clone(),
-                category: e.category,
-                subsystem: e.subsystem,
-                title: e.title.clone(),
-                default_value: e.default_value.clone(),
-                current_value: e.current_value.clone(),
-                hot_reloadable: e.hot_reloadable,
-                locked_by_policy: self.mandatory_locked_keys.contains(&e.key),
+            .map(|&idx| {
+                let e = &self.entries[idx];
+                SettingDiffRow {
+                    id: e.id,
+                    key: e.key.clone(),
+                    category: e.category,
+                    subsystem: e.subsystem,
+                    title: e.title.clone(),
+                    default_value: e.default_value.clone(),
+                    current_value: e.current_value.clone(),
+                    hot_reloadable: e.hot_reloadable,
+                    locked_by_policy: self.mandatory_locked_keys.contains(&e.key),
+                }
             })
             .collect()
     }
 
     /// Returns borrowed tuples `(descriptor, default_value, current_value)` for all modified settings.
     pub fn diff_modified_entries(&self) -> Vec<(&SettingDescriptor, &SettingValue, &SettingValue)> {
-        self.entries
+        self.modified_indices
             .iter()
-            .filter(|e| e.is_modified())
-            .map(|e| (e, &e.default_value, &e.current_value))
+            .map(|&idx| {
+                let e = &self.entries[idx];
+                (e, &e.default_value, &e.current_value)
+            })
             .collect()
     }
 
@@ -354,20 +374,29 @@ impl SettingsRegistry {
     }
 
     /// Resets all modified, non-policy-locked settings inside a single [`SettingCategory`]
-    /// back to their factory defaults and returns the count reset.
+    /// back to their factory defaults in O(M) time and returns the count reset.
     pub fn reset_category(&mut self, category: SettingCategory) -> usize {
         let mut reset_count = 0usize;
         let has_hooks = !self.hot_reload_hooks.is_empty();
         let mut hot_reload_events = Vec::new();
-        for entry in &mut self.entries {
-            if entry.category != category
-                || !entry.is_modified()
-                || self.mandatory_locked_keys.contains(&entry.key)
-            {
-                continue;
+        let entries = &mut self.entries;
+        let mandatory_locked = &self.mandatory_locked_keys;
+        let recommended_applied = &mut self.recommended_applied_values;
+        let pending_restart = &mut self.pending_restart_keys;
+
+        self.modified_indices.retain(|&idx| {
+            let entry = &mut entries[idx];
+            if entry.category != category {
+                return true;
+            }
+            if !entry.is_modified() {
+                return false;
+            }
+            if mandatory_locked.contains(&entry.key) {
+                return true;
             }
             reset_count += 1;
-            self.recommended_applied_values.remove(&entry.key);
+            recommended_applied.remove(&entry.key);
             let new_value = entry.default_value.clone();
             let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
             if entry.hot_reloadable {
@@ -383,9 +412,11 @@ impl SettingsRegistry {
                     });
                 }
             } else {
-                self.pending_restart_keys.insert(entry.key.clone());
+                pending_restart.insert(entry.key.clone());
             }
-        }
+            false
+        });
+
         for evt in &hot_reload_events {
             for hook in &self.hot_reload_hooks {
                 hook(evt);
@@ -394,36 +425,48 @@ impl SettingsRegistry {
         reset_count
     }
 
-    /// Resets all modified, non-policy-locked settings back to their factory defaults, firing
-    /// hot-reload hooks only for hot-reloadable settings (and recording restart requirements for
-    /// the rest), and returns the total count reset.
+    /// Resets all modified, non-policy-locked settings back to their factory defaults in O(M) time,
+    /// firing hot-reload hooks only for hot-reloadable settings (and recording restart requirements
+    /// for the rest), and returns the total count reset.
     pub fn reset_all_to_defaults(&mut self) -> usize {
         let mut reset_count = 0usize;
         let has_hooks = !self.hot_reload_hooks.is_empty();
         let mut hot_reload_events = Vec::new();
-        for entry in &mut self.entries {
-            if entry.is_modified() && !self.mandatory_locked_keys.contains(&entry.key) {
-                reset_count += 1;
-                self.recommended_applied_values.remove(&entry.key);
-                let new_value = entry.default_value.clone();
-                let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
-                if entry.hot_reloadable {
-                    if has_hooks {
-                        hot_reload_events.push(HotReloadEvent {
-                            key: entry.key.clone(),
-                            category: entry.category,
-                            subsystem: entry.subsystem,
-                            old_value,
-                            new_value,
-                            chromium_cli_arg: entry.to_chromium_cli_arg(),
-                            requires_restart: false,
-                        });
-                    }
-                } else {
-                    self.pending_restart_keys.insert(entry.key.clone());
-                }
+        let entries = &mut self.entries;
+        let mandatory_locked = &self.mandatory_locked_keys;
+        let recommended_applied = &mut self.recommended_applied_values;
+        let pending_restart = &mut self.pending_restart_keys;
+
+        self.modified_indices.retain(|&idx| {
+            let entry = &mut entries[idx];
+            if !entry.is_modified() {
+                return false;
             }
-        }
+            if mandatory_locked.contains(&entry.key) {
+                return true;
+            }
+            reset_count += 1;
+            recommended_applied.remove(&entry.key);
+            let new_value = entry.default_value.clone();
+            let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
+            if entry.hot_reloadable {
+                if has_hooks {
+                    hot_reload_events.push(HotReloadEvent {
+                        key: entry.key.clone(),
+                        category: entry.category,
+                        subsystem: entry.subsystem,
+                        old_value,
+                        new_value,
+                        chromium_cli_arg: entry.to_chromium_cli_arg(),
+                        requires_restart: false,
+                    });
+                }
+            } else {
+                pending_restart.insert(entry.key.clone());
+            }
+            false
+        });
+
         for evt in &hot_reload_events {
             for hook in &self.hot_reload_hooks {
                 hook(evt);
@@ -456,7 +499,8 @@ impl SettingsRegistry {
             &self.entries,
             &self.search_index,
             category_filter,
-            category_filter.map(|cat| self.category_counts[cat.index()]),
+            category_filter.map(|cat| self.category_indices[cat.index()].as_slice()),
+            Some(&self.modified_indices),
             search_query,
             false,
             scroll_offset_px,
@@ -480,7 +524,8 @@ impl SettingsRegistry {
             &self.entries,
             &self.search_index,
             category,
-            category.map(|cat| self.category_counts[cat.index()]),
+            category.map(|cat| self.category_indices[cat.index()].as_slice()),
+            Some(&self.modified_indices),
             query,
             modified_only,
             scroll_offset_px,
@@ -492,7 +537,14 @@ impl SettingsRegistry {
 
     /// Exports modified or all settings to a TOML configuration document.
     pub fn export_toml(&self, only_modified: bool) -> Result<String, RegistryError> {
-        Ok(export_toml_borrowed(&self.entries, only_modified)?)
+        if only_modified {
+            Ok(export_toml_by_indices(
+                &self.entries,
+                self.modified_indices.iter().copied(),
+            )?)
+        } else {
+            Ok(export_toml_borrowed(&self.entries, false)?)
+        }
     }
 
     /// Imports and applies all valid setting overrides from a TOML document, skipping obsolete,
@@ -517,8 +569,13 @@ impl SettingsRegistry {
     /// Exports modified or all settings to a pretty-printed JSON snapshot document.
     pub fn export_json(&self, modified_only: bool) -> Result<String, String> {
         let mut overrides = BTreeMap::new();
-        for entry in &self.entries {
-            if !modified_only || entry.is_modified() {
+        if modified_only {
+            for &idx in &self.modified_indices {
+                let entry = &self.entries[idx];
+                overrides.insert(entry.key.as_str(), &entry.current_value);
+            }
+        } else {
+            for entry in &self.entries {
                 overrides.insert(entry.key.as_str(), &entry.current_value);
             }
         }
@@ -588,7 +645,14 @@ impl SettingsRegistry {
 
     /// Exports settings to a transactional SQLite SQL script.
     pub fn export_sqlite_sql(&self, only_modified: bool) -> String {
-        export_sqlite_transaction_sql(&self.entries, only_modified)
+        if only_modified {
+            export_sqlite_transaction_sql_by_indices(
+                &self.entries,
+                self.modified_indices.iter().copied(),
+            )
+        } else {
+            export_sqlite_transaction_sql(&self.entries, false)
+        }
     }
 }
 
@@ -1180,5 +1244,231 @@ value = "quic://dns.quad9.net:853"
         // Resetting after boot differs from boot state -> pending restart is true again
         store.reset_all();
         assert!(store.has_pending_restart());
+    }
+
+    fn assert_modified_indices_in_sync(registry: &SettingsRegistry, label: &str) {
+        let expected: BTreeSet<usize> = registry
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.is_modified().then_some(i))
+            .collect();
+        assert_eq!(
+            registry.modified_indices, expected,
+            "modified_indices drifted from actual modified entries at step: {label}"
+        );
+        // Verify diff_modified_settings / diff_modified_entries / export_*(true) parity
+        let diff_rows = registry.diff_modified_settings();
+        assert_eq!(diff_rows.len(), expected.len(), "diff_rows len at {label}");
+        let diff_entries = registry.diff_modified_entries();
+        assert_eq!(diff_entries.len(), expected.len(), "diff_entries len at {label}");
+        let expected_keys: Vec<&str> = expected.iter().map(|&i| registry.entries[i].key.as_str()).collect();
+        let actual_keys: Vec<&str> = diff_rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(actual_keys, expected_keys, "diff_rows order at {label}");
+
+        // Export parity with full-scan storage functions
+        assert_eq!(
+            registry.export_toml(true).unwrap(),
+            export_toml_borrowed(&registry.entries, true).unwrap(),
+            "export_toml(true) mismatch at {label}"
+        );
+        assert_eq!(
+            registry.export_sqlite_sql(true),
+            export_sqlite_transaction_sql(&registry.entries, true),
+            "export_sqlite_sql(true) mismatch at {label}"
+        );
+    }
+
+    #[test]
+    fn test_category_indices_and_modified_indices_stay_exact_across_all_mutations() {
+        let mut registry = SettingsRegistry::new();
+
+        // 1. category_indices partitions 0..registry.len() cleanly in sorted ascending order
+        let mut seen = BTreeSet::new();
+        for cat in SettingCategory::ALL {
+            let idxs = &registry.category_indices[cat.index()];
+            assert!(idxs.windows(2).all(|w| w[0] < w[1]), "category_indices must be sorted");
+            for &idx in idxs {
+                assert_eq!(registry.entries[idx].category, cat);
+                assert!(seen.insert(idx), "duplicate index {idx} in category_indices");
+            }
+        }
+        assert_eq!(seen.len(), registry.len());
+        assert_modified_indices_in_sync(&registry, "initial");
+
+        // 2. set -> non-default, then set back to default
+        let orig_boost = registry
+            .get("media.audio.volume_boost_percent")
+            .unwrap()
+            .default_value
+            .clone();
+        registry
+            .set("media.audio.volume_boost_percent", SettingValue::Float(220.0))
+            .unwrap();
+        assert_modified_indices_in_sync(&registry, "after set non-default");
+        registry
+            .set("media.audio.volume_boost_percent", orig_boost)
+            .unwrap();
+        assert!(registry.modified_indices.is_empty());
+        assert_modified_indices_in_sync(&registry, "after set back to default");
+
+        // 3. set multiple categories + reset_to_default
+        registry
+            .set("extensions.developer_mode.enabled", SettingValue::Bool(true))
+            .unwrap();
+        registry
+            .set("pwa.window.tabbed_application_mode", SettingValue::Bool(true))
+            .unwrap();
+        registry
+            .set("downloads.parallel.max_segments_per_file", SettingValue::Int(16))
+            .unwrap();
+        assert_modified_indices_in_sync(&registry, "after 3 sets");
+
+        registry
+            .reset_to_default("pwa.window.tabbed_application_mode")
+            .unwrap();
+        assert_modified_indices_in_sync(&registry, "after reset_to_default");
+
+        // 4. import_json
+        let imported = registry
+            .import_json(r#"{"ui.sidebar.position": "right", "accessibility.tts.speech_rate": 1.5}"#)
+            .unwrap();
+        assert_eq!(imported, 2);
+        assert_modified_indices_in_sync(&registry, "after import_json");
+
+        // 5. apply_policy_engine (Mandatory + Recommended)
+        let mut policy = PolicyEngine::new();
+        policy
+            .load_json_str(
+                r#"{
+                    "security.sandbox.level": {
+                        "value": 3,
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    },
+                    "ui.theme.color_scheme_mode": {
+                        "value": "scheduled",
+                        "enforcement": "Recommended",
+                        "scope": "user"
+                    }
+                }"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .unwrap();
+        policy.apply_to_registry(&mut registry);
+        assert_modified_indices_in_sync(&registry, "after apply_policy_engine");
+
+        // 6. reset_category on SecurityHardening leaves mandatory-locked key modified
+        assert_eq!(registry.reset_category(SettingCategory::SecurityHardening), 0);
+        assert_modified_indices_in_sync(&registry, "after reset_category mandatory");
+
+        // 7. reset_category on ThemesCursorsUiUx resets unlocked UI keys only
+        let reset_ui = registry.reset_category(SettingCategory::ThemesCursorsUiUx);
+        assert!(reset_ui >= 2);
+        assert_modified_indices_in_sync(&registry, "after reset_category ui");
+
+        // 8. reset_all_to_defaults resets all unlocked keys while preserving Mandatory policy lock
+        let reset_rest = registry.reset_all_to_defaults();
+        assert!(reset_rest >= 2);
+        assert_modified_indices_in_sync(&registry, "after reset_all_to_defaults");
+        assert_eq!(registry.diff_modified_settings().len(), 1);
+        assert_eq!(registry.diff_modified_settings()[0].key, "security.sandbox.level");
+    }
+
+    #[test]
+    fn test_full_catalog_indexed_search_100_percent_parity_with_direct_scan() {
+        let mut registry = SettingsRegistry::new();
+        // Modify settings across several categories so modified_only & +25 score bonus are exercised
+        registry
+            .set("media.audio.volume_boost_percent", SettingValue::Float(250.0))
+            .unwrap();
+        registry
+            .set("downloads.parallel.max_segments_per_file", SettingValue::Int(12))
+            .unwrap();
+        registry
+            .set("ui.sidebar.position", SettingValue::Text("right".into()))
+            .unwrap();
+        registry
+            .set("extensions.developer_mode.enabled", SettingValue::Bool(true))
+            .unwrap();
+        registry
+            .set("mullvad.daita.constant_rate_padding", SettingValue::Bool(true))
+            .ok();
+
+        let queries = [
+            "",
+            "   ",
+            "mullvad",
+            "MULLVAD daita",
+            "network.dns.primary_doq_endpoint", // exact key match
+            "network.dns.",                     // prefix match
+            "wg",                               // subsequence match
+            "spu",                              // subsequence match
+            "volume boost",                     // title/desc multi-token
+            "sandbox level security",
+            "nonexistent_xyz_999",
+            "café_non_ascii",
+        ];
+        let categories = [
+            None,
+            Some(SettingCategory::SecurityHardening),
+            Some(SettingCategory::NetworkDnsHttp3),
+            Some(SettingCategory::MullvadWireGuard),
+            Some(SettingCategory::ThemesCursorsUiUx),
+            Some(SettingCategory::ExtensionsPwaEcosystem),
+        ];
+
+        for &q in &queries {
+            for &cat in &categories {
+                for modified_only in [false, true] {
+                    for scroll in [0usize, 270, 50_000] {
+                        let direct = crate::search::compute_virtualized_viewport_filtered(
+                            registry.all_entries(),
+                            cat,
+                            q,
+                            modified_only,
+                            scroll,
+                            540,
+                            54,
+                            4,
+                        );
+                        let indexed = registry.query_virtualized_filtered(
+                            cat,
+                            q,
+                            modified_only,
+                            scroll,
+                            540,
+                            54,
+                        );
+                        assert_eq!(
+                            direct.total_matching_items, indexed.total_matching_items,
+                            "total mismatch q={q:?} cat={cat:?} mod={modified_only} scroll={scroll}"
+                        );
+                        assert_eq!(
+                            direct.first_visible_index, indexed.first_visible_index,
+                            "first_idx mismatch q={q:?} cat={cat:?} mod={modified_only} scroll={scroll}"
+                        );
+                        assert_eq!(
+                            direct.top_spacer_height_px, indexed.top_spacer_height_px,
+                            "top_spacer mismatch q={q:?} cat={cat:?} mod={modified_only} scroll={scroll}"
+                        );
+                        assert_eq!(
+                            direct.bottom_spacer_height_px, indexed.bottom_spacer_height_px,
+                            "bottom_spacer mismatch q={q:?} cat={cat:?} mod={modified_only} scroll={scroll}"
+                        );
+                        let direct_keys: Vec<&str> =
+                            direct.visible_slice.iter().map(|e| e.key.as_str()).collect();
+                        let indexed_keys: Vec<&str> =
+                            indexed.visible_slice.iter().map(|e| e.key.as_str()).collect();
+                        assert_eq!(
+                            direct_keys, indexed_keys,
+                            "slice mismatch q={q:?} cat={cat:?} mod={modified_only} scroll={scroll}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

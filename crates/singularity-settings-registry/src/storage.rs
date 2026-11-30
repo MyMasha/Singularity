@@ -59,6 +59,24 @@ pub(crate) fn export_toml_borrowed(
     toml::to_string_pretty(&snapshot)
 }
 
+/// Zero-clone O(M) TOML export over a pre-indexed set of entry indices.
+pub(crate) fn export_toml_by_indices(
+    entries: &[SettingEntry],
+    indices: impl IntoIterator<Item = usize>,
+) -> Result<String, toml::ser::Error> {
+    let mut overrides = BTreeMap::new();
+    for idx in indices {
+        if let Some(entry) = entries.get(idx) {
+            overrides.insert(entry.key.as_str(), &entry.current_value);
+        }
+    }
+    let snapshot = TomlSettingsSnapshotRef {
+        version: "1.0.0",
+        overrides,
+    };
+    toml::to_string_pretty(&snapshot)
+}
+
 #[inline]
 fn push_escaped_sql_literal(out: &mut String, input: &str) {
     // Fast path: pure printable ASCII without single quotes requires zero escaping.
@@ -88,6 +106,22 @@ pub fn export_sqlite_transaction_sql(entries: &[SettingEntry], only_modified: bo
             selected.push(entry);
         }
     }
+    format_sqlite_transaction_sql(selected)
+}
+
+/// O(M) SQLite transaction export over a pre-indexed set of entry indices.
+pub(crate) fn export_sqlite_transaction_sql_by_indices(
+    entries: &[SettingEntry],
+    indices: impl IntoIterator<Item = usize>,
+) -> String {
+    let selected: Vec<&SettingEntry> = indices
+        .into_iter()
+        .filter_map(|idx| entries.get(idx))
+        .collect();
+    format_sqlite_transaction_sql(selected)
+}
+
+fn format_sqlite_transaction_sql(mut selected: Vec<&SettingEntry>) -> String {
     selected.sort_unstable_by(|a, b| a.key.cmp(&b.key));
 
     let mut sql = String::with_capacity(selected.len() * 260 + 320);

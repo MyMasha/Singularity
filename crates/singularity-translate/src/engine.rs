@@ -366,14 +366,15 @@ impl OfflineLanguagePack {
     }
 
     /// Verifies `payload_bytes` cryptographically and structurally (valid `LocalTranslationTable`
-    /// whose language pair matches the signed manifest), then installs both the payload and
-    /// manifest under `<root>/models/translate/` without following symlinks.
-    pub fn install_verified(
+    /// whose language pair matches the signed manifest), installs both the payload and manifest
+    /// under `<root>/models/translate/` without following symlinks, and returns both the saved
+    /// payload path and the already-parsed `LocalTranslationTable` (avoiding a second JSON parse).
+    pub fn install_verified_returning_table(
         &self,
         root: &Path,
         payload_bytes: &[u8],
         trusted_pubkey_hex: &str,
-    ) -> Result<PathBuf, TranslateError> {
+    ) -> Result<(PathBuf, LocalTranslationTable), TranslateError> {
         self.verify_payload(payload_bytes, trusted_pubkey_hex)?;
         let table: LocalTranslationTable = serde_json::from_slice(payload_bytes)
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
@@ -417,6 +418,20 @@ impl OfflineLanguagePack {
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
         write_regular_file_no_symlink(&manifest_path, &manifest_json)?;
 
+        Ok((payload_path, table))
+    }
+
+    /// Verifies `payload_bytes` cryptographically and structurally (valid `LocalTranslationTable`
+    /// whose language pair matches the signed manifest), then installs both the payload and
+    /// manifest under `<root>/models/translate/` without following symlinks.
+    pub fn install_verified(
+        &self,
+        root: &Path,
+        payload_bytes: &[u8],
+        trusted_pubkey_hex: &str,
+    ) -> Result<PathBuf, TranslateError> {
+        let (payload_path, _table) =
+            self.install_verified_returning_table(root, payload_bytes, trusted_pubkey_hex)?;
         Ok(payload_path)
     }
 }
@@ -456,19 +471,31 @@ pub struct LocalTranslationTable {
     pub words: BTreeMap<String, String>,
 }
 
+const MAX_PHRASE_WINDOW: usize = 5;
+
+#[derive(Debug, Clone, Default)]
+struct LexiconWordEntry {
+    word_translation: Option<String>,
+    single_phrase_translation: Option<String>,
+    /// Maximum word count (`2..=MAX_PHRASE_WINDOW`, or `0` if no multi-word phrase starts with
+    /// this normalized word).
+    max_phrase_words: u8,
+    /// Bitmask where bit `k` (`2..=MAX_PHRASE_WINDOW`) is set iff at least one `k`-word phrase
+    /// starts with this normalized word.
+    phrase_len_mask: u8,
+}
+
 #[derive(Debug, Clone, Default)]
 struct LexiconPair {
+    entries: HashMap<String, LexiconWordEntry>,
     phrases: HashMap<String, String>,
-    words: HashMap<String, String>,
-    max_phrase_words: usize,
 }
 
 impl LexiconPair {
     fn from_slices(phrases: &[(&str, &str)], words: &[(&str, &str)]) -> Self {
         let mut pair = Self {
+            entries: HashMap::with_capacity(words.len() + phrases.len()),
             phrases: HashMap::with_capacity(phrases.len()),
-            words: HashMap::with_capacity(words.len()),
-            max_phrase_words: 0,
         };
         for &(src, dst) in phrases {
             pair.insert_phrase(src, dst);
@@ -482,22 +509,40 @@ impl LexiconPair {
     fn insert_phrase(&mut self, src: &str, dst: &str) {
         let key = normalize_phrase_key(src);
         let wc = key.split_whitespace().count();
-        if wc > self.max_phrase_words {
-            self.max_phrase_words = wc;
+        if wc == 0 {
+            return;
         }
-        self.phrases.insert(key, dst.to_string());
+        if wc == 1 {
+            let entry = self.entries.entry(key).or_default();
+            entry.single_phrase_translation = Some(dst.to_string());
+            return;
+        }
+        if wc <= MAX_PHRASE_WINDOW {
+            if let Some(first_word) = key.split(' ').next() {
+                let entry = self.entries.entry(first_word.to_string()).or_default();
+                let wc_u8 = wc as u8;
+                if wc_u8 > entry.max_phrase_words {
+                    entry.max_phrase_words = wc_u8;
+                }
+                entry.phrase_len_mask |= 1u8 << wc_u8;
+            }
+            self.phrases.insert(key, dst.to_string());
+        }
     }
 
     fn insert_word(&mut self, src: &str, dst: &str) {
-        self.words.insert(src.to_lowercase(), dst.to_string());
+        let mut key = String::with_capacity(src.len());
+        push_normalized_word(&mut key, src);
+        let entry = self.entries.entry(key).or_default();
+        entry.word_translation = Some(dst.to_string());
     }
 
     fn merge_table(&mut self, table: &LocalTranslationTable) {
         self.phrases.reserve(table.phrases.len());
+        self.entries.reserve(table.words.len());
         for (k, v) in &table.phrases {
             self.insert_phrase(k, v);
         }
-        self.words.reserve(table.words.len());
         for (k, v) in &table.words {
             self.insert_word(k, v);
         }
@@ -599,7 +644,8 @@ impl OfflineTranslationEngine {
     }
 
     /// Verifies an `OfflineLanguagePack` (SHA-256 + Ed25519), saves it under
-    /// `<root>/models/translate/`, and immediately loads its lexicon into the engine.
+    /// `<root>/models/translate/`, and immediately loads its lexicon into the engine
+    /// without parsing the JSON payload twice.
     pub fn install_and_load_verified_pack(
         &mut self,
         root: &Path,
@@ -607,8 +653,9 @@ impl OfflineTranslationEngine {
         payload_bytes: &[u8],
         trusted_pubkey_hex: &str,
     ) -> Result<PathBuf, TranslateError> {
-        let saved_path = pack.install_verified(root, payload_bytes, trusted_pubkey_hex)?;
-        self.load_table_json(payload_bytes)?;
+        let (saved_path, table) =
+            pack.install_verified_returning_table(root, payload_bytes, trusted_pubkey_hex)?;
+        self.load_table(table)?;
         self.installed_packs.insert(pack.id.clone(), pack);
         Ok(saved_path)
     }
@@ -702,17 +749,21 @@ impl OfflineTranslationEngine {
             return Ok(nodes.to_vec());
         }
 
-        let mut key_buf = String::with_capacity(64);
+        let mut scratch = TranslateScratch::new();
         if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
             let mut out = Vec::with_capacity(nodes.len());
             for node in nodes {
-                out.push(translate_node_preserving_markup(
+                let mut translated = String::with_capacity(node.len().saturating_add(16));
+                translate_node_preserving_markup_into(
                     node,
                     direct,
                     &src_norm,
                     &dst_norm,
-                    &mut key_buf,
-                ));
+                    &mut scratch.key_buf,
+                    &mut scratch.tokens,
+                    &mut translated,
+                );
+                out.push(translated);
             }
             return Ok(out);
         }
@@ -725,20 +776,29 @@ impl OfflineTranslationEngine {
             ) {
                 let mut out = Vec::with_capacity(nodes.len());
                 for node in nodes {
-                    let mid = translate_node_preserving_markup(
+                    scratch.mid_buf.clear();
+                    scratch.mid_buf.reserve(node.len().saturating_add(16));
+                    translate_node_preserving_markup_into(
                         node,
                         leg1,
                         &src_norm,
                         "en",
-                        &mut key_buf,
+                        &mut scratch.key_buf,
+                        &mut scratch.tokens,
+                        &mut scratch.mid_buf,
                     );
-                    out.push(translate_node_preserving_markup(
-                        &mid,
+                    let mut translated =
+                        String::with_capacity(scratch.mid_buf.len().saturating_add(16));
+                    translate_node_preserving_markup_into(
+                        &scratch.mid_buf,
                         leg2,
                         "en",
                         &dst_norm,
-                        &mut key_buf,
-                    ));
+                        &mut scratch.key_buf,
+                        &mut scratch.tokens,
+                        &mut translated,
+                    );
+                    out.push(translated);
                 }
                 return Ok(out);
             }
@@ -766,15 +826,19 @@ impl OfflineTranslationEngine {
             return Ok(text.to_string());
         }
 
-        let mut key_buf = String::with_capacity(64);
+        let mut scratch = TranslateScratch::new();
         if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
-            return Ok(translate_node_preserving_markup(
+            let mut out = String::with_capacity(text.len().saturating_add(16));
+            translate_node_preserving_markup_into(
                 text,
                 direct,
                 &src_norm,
                 &dst_norm,
-                &mut key_buf,
-            ));
+                &mut scratch.key_buf,
+                &mut scratch.tokens,
+                &mut out,
+            );
+            return Ok(out);
         }
 
         if src_norm != "en" && dst_norm != "en" {
@@ -782,20 +846,27 @@ impl OfflineTranslationEngine {
                 self.get_lexicon(&src_norm, "en"),
                 self.get_lexicon("en", &dst_norm),
             ) {
-                let mid = translate_node_preserving_markup(
+                scratch.mid_buf.reserve(text.len().saturating_add(16));
+                translate_node_preserving_markup_into(
                     text,
                     leg1,
                     &src_norm,
                     "en",
-                    &mut key_buf,
+                    &mut scratch.key_buf,
+                    &mut scratch.tokens,
+                    &mut scratch.mid_buf,
                 );
-                return Ok(translate_node_preserving_markup(
-                    &mid,
+                let mut out = String::with_capacity(scratch.mid_buf.len().saturating_add(16));
+                translate_node_preserving_markup_into(
+                    &scratch.mid_buf,
                     leg2,
                     "en",
                     &dst_norm,
-                    &mut key_buf,
-                ));
+                    &mut scratch.key_buf,
+                    &mut scratch.tokens,
+                    &mut out,
+                );
+                return Ok(out);
             }
         }
 
@@ -806,15 +877,37 @@ impl OfflineTranslationEngine {
     }
 }
 
+struct TranslateScratch {
+    key_buf: String,
+    tokens: Vec<TokenSpan>,
+    mid_buf: String,
+}
+
+impl TranslateScratch {
+    fn new() -> Self {
+        Self {
+            key_buf: String::with_capacity(64),
+            tokens: Vec::with_capacity(64),
+            mid_buf: String::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum MarkupSegment<'a> {
     Tag(&'a str),
     Text(&'a str),
 }
 
-fn split_inline_markup(input: &str) -> Vec<MarkupSegment<'_>> {
-    let mut segments = Vec::new();
+fn for_each_markup_segment<'a>(input: &'a str, mut emit: impl FnMut(MarkupSegment<'a>)) {
     let bytes = input.as_bytes();
+    if !bytes.contains(&b'<') {
+        if !input.is_empty() {
+            emit(MarkupSegment::Text(input));
+        }
+        return;
+    }
+
     let mut i = 0usize;
     let mut text_start = 0usize;
 
@@ -833,9 +926,9 @@ fn split_inline_markup(input: &str) -> Vec<MarkupSegment<'_>> {
                     let candidate = &input[i..=i + 1 + rel_end];
                     if is_inline_html_tag(candidate) {
                         if i > text_start {
-                            segments.push(MarkupSegment::Text(&input[text_start..i]));
+                            emit(MarkupSegment::Text(&input[text_start..i]));
                         }
-                        segments.push(MarkupSegment::Tag(candidate));
+                        emit(MarkupSegment::Tag(candidate));
                         i = i + 1 + rel_end + 1;
                         text_start = i;
                         continue;
@@ -850,8 +943,14 @@ fn split_inline_markup(input: &str) -> Vec<MarkupSegment<'_>> {
     }
 
     if text_start < input.len() {
-        segments.push(MarkupSegment::Text(&input[text_start..]));
+        emit(MarkupSegment::Text(&input[text_start..]));
     }
+}
+
+#[cfg(test)]
+fn split_inline_markup(input: &str) -> Vec<MarkupSegment<'_>> {
+    let mut segments = Vec::new();
+    for_each_markup_segment(input, |seg| segments.push(seg));
     segments
 }
 
@@ -868,13 +967,14 @@ fn is_inline_html_tag(candidate: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum TextToken<'a> {
-    Word(&'a str),
-    Literal(&'a str),
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    is_word: bool,
 }
 
-fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>> {
-    let mut tokens = Vec::with_capacity((text.len() / 4).saturating_add(4));
+fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenSpan>) {
+    tokens.clear();
     let mut chars = text.char_indices().peekable();
 
     while let Some(&(start, ch)) = chars.peek() {
@@ -892,7 +992,11 @@ fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>>
                 end = idx + c.len_utf8();
                 chars.next();
             }
-            tokens.push(TextToken::Literal(&text[start..end]));
+            tokens.push(TokenSpan {
+                start,
+                end,
+                is_word: false,
+            });
             continue;
         }
 
@@ -913,7 +1017,11 @@ fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>>
                     break;
                 }
             }
-            tokens.push(TextToken::Literal(&text[start..end]));
+            tokens.push(TokenSpan {
+                start,
+                end,
+                is_word: false,
+            });
             continue;
         }
 
@@ -929,7 +1037,11 @@ fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>>
                     break;
                 }
             }
-            tokens.push(TextToken::Literal(&text[start..end]));
+            tokens.push(TokenSpan {
+                start,
+                end,
+                is_word: false,
+            });
             continue;
         }
 
@@ -946,13 +1058,26 @@ fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>>
             let slice = &text[start..end];
             // Strip trailing apostrophe back to literal if word ended with one
             let trimmed = slice.trim_end_matches(['\'', '’']);
-            if !trimmed.is_empty() {
-                tokens.push(TextToken::Word(trimmed));
-                if trimmed.len() < slice.len() {
-                    tokens.push(TextToken::Literal(&slice[trimmed.len()..]));
+            let trimmed_end = start + trimmed.len();
+            if trimmed_end > start {
+                tokens.push(TokenSpan {
+                    start,
+                    end: trimmed_end,
+                    is_word: true,
+                });
+                if trimmed_end < end {
+                    tokens.push(TokenSpan {
+                        start: trimmed_end,
+                        end,
+                        is_word: false,
+                    });
                 }
             } else {
-                tokens.push(TextToken::Literal(slice));
+                tokens.push(TokenSpan {
+                    start,
+                    end,
+                    is_word: false,
+                });
             }
         } else {
             let mut end = start;
@@ -963,39 +1088,56 @@ fn tokenize_text_preserving_punctuation<'a>(text: &'a str) -> Vec<TextToken<'a>>
                 end = idx + c.len_utf8();
                 chars.next();
             }
-            tokens.push(TextToken::Literal(&text[start..end]));
+            tokens.push(TokenSpan {
+                start,
+                end,
+                is_word: false,
+            });
         }
     }
-
-    tokens
 }
 
-fn translate_node_preserving_markup(
+fn translate_node_preserving_markup_into(
     node: &str,
     lexicon: &LexiconPair,
     src_lang: &str,
     dst_lang: &str,
     key_buf: &mut String,
-) -> String {
-    let mut out = String::with_capacity(node.len().saturating_add(16));
+    tokens: &mut Vec<TokenSpan>,
+    out: &mut String,
+) {
     let mut at_sentence_start = true;
-    for seg in split_inline_markup(node) {
-        match seg {
-            MarkupSegment::Tag(tag) => out.push_str(tag),
-            MarkupSegment::Text(text) => {
-                translate_text_segment_into(
-                    text,
-                    lexicon,
-                    src_lang,
-                    dst_lang,
-                    &mut at_sentence_start,
-                    &mut out,
-                    key_buf,
-                );
-            }
+    if !node.as_bytes().contains(&b'<') {
+        if !node.is_empty() {
+            translate_text_segment_into(
+                node,
+                lexicon,
+                src_lang,
+                dst_lang,
+                &mut at_sentence_start,
+                out,
+                key_buf,
+                tokens,
+            );
         }
+        return;
     }
-    out
+
+    for_each_markup_segment(node, |seg| match seg {
+        MarkupSegment::Tag(tag) => out.push_str(tag),
+        MarkupSegment::Text(text) => {
+            translate_text_segment_into(
+                text,
+                lexicon,
+                src_lang,
+                dst_lang,
+                &mut at_sentence_start,
+                out,
+                key_buf,
+                tokens,
+            );
+        }
+    });
 }
 
 fn push_normalized_word(buf: &mut String, word: &str) {
@@ -1012,6 +1154,7 @@ fn push_normalized_word(buf: &mut String, word: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_text_segment_into(
     text: &str,
     lexicon: &LexiconPair,
@@ -1020,125 +1163,144 @@ fn translate_text_segment_into(
     at_sentence_start: &mut bool,
     out: &mut String,
     key_buf: &mut String,
+    tokens: &mut Vec<TokenSpan>,
 ) {
-    let tokens = tokenize_text_preserving_punctuation(text);
-    let max_window = lexicon.max_phrase_words.clamp(1, 5);
-    let mut orig_words = [""; 5];
+    tokenize_text_preserving_punctuation_into(text, tokens);
+    let text_bytes = text.as_bytes();
+    let mut orig_words = [""; MAX_PHRASE_WINDOW];
+    let mut prefix_lens = [0usize; MAX_PHRASE_WINDOW];
     let mut i = 0usize;
 
     while i < tokens.len() {
-        match tokens[i] {
-            TextToken::Literal(lit) => {
-                if lit
-                    .chars()
+        let tok = tokens[i];
+        if !tok.is_word {
+            let lit = &text[tok.start..tok.end];
+            let resets_sentence = if lit.is_ascii() {
+                lit.as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'.' | b'!' | b'?' | b'\n' | b':'))
+            } else {
+                lit.chars()
                     .any(|c| matches!(c, '.' | '!' | '?' | '\n' | ':' | '—'))
-                {
-                    *at_sentence_start = true;
-                }
-                out.push_str(lit);
-                i += 1;
+            };
+            if resets_sentence {
+                *at_sentence_start = true;
             }
-            TextToken::Word(first_word) => {
-                // Attempt longest greedy multi-word phrase match (words separated by single ASCII space)
-                let mut matched_phrase: Option<(usize, &str, usize)> = None;
+            out.push_str(lit);
+            i += 1;
+            continue;
+        }
 
-                if max_window > 1 {
-                    for word_count in (2..=max_window).rev() {
-                        if let Some(end_token_idx) = collect_consecutive_space_words(
-                            &tokens,
-                            i,
-                            word_count,
-                            &mut orig_words,
-                        ) {
-                            key_buf.clear();
-                            for (w_idx, &w) in orig_words[..word_count].iter().enumerate() {
-                                if w_idx > 0 {
-                                    key_buf.push(' ');
-                                }
-                                push_normalized_word(key_buf, w);
+        let first_word = &text[tok.start..tok.end];
+        key_buf.clear();
+        push_normalized_word(key_buf, first_word);
+        let first_word_len = key_buf.len();
+
+        // Single HashMap lookup resolves both word/1-word-phrase translation AND whether any
+        // multi-word phrase starts with this word.
+        let word_entry = lexicon.entries.get(key_buf.as_str());
+        let mut matched_phrase: Option<(usize, &str, usize)> = None;
+
+        if let Some(entry) = word_entry {
+            let max_wc = (entry.max_phrase_words as usize).min(MAX_PHRASE_WINDOW);
+            if max_wc > 1 {
+                orig_words[0] = first_word;
+                let mut avail = 1usize;
+                let mut next_tok_idx = i + 1;
+                while avail < max_wc && next_tok_idx + 1 < tokens.len() {
+                    let space_tok = tokens[next_tok_idx];
+                    if space_tok.is_word
+                        || space_tok.end - space_tok.start != 1
+                        || text_bytes[space_tok.start] != b' '
+                    {
+                        break;
+                    }
+                    let word_tok = tokens[next_tok_idx + 1];
+                    if !word_tok.is_word {
+                        break;
+                    }
+                    orig_words[avail] = &text[word_tok.start..word_tok.end];
+                    avail += 1;
+                    next_tok_idx += 2;
+                }
+
+                if avail >= 2 {
+                    let valid_mask =
+                        entry.phrase_len_mask & (((1u8 << (avail + 1)) - 1) & !0b11u8);
+                    if valid_mask != 0 {
+                        let highest_wc = (7 - valid_mask.leading_zeros()) as usize;
+                        // Incremental normalization of words 2..=highest_wc (each normalized once)
+                        prefix_lens[0] = first_word_len;
+                        for w_idx in 1..highest_wc {
+                            key_buf.push(' ');
+                            push_normalized_word(key_buf, orig_words[w_idx]);
+                            prefix_lens[w_idx] = key_buf.len();
+                        }
+                        for wc in (2..=highest_wc).rev() {
+                            if (valid_mask & (1u8 << wc)) == 0 {
+                                continue;
                             }
-                            if let Some(translated) = lexicon.phrases.get(key_buf.as_str()) {
-                                matched_phrase =
-                                    Some((end_token_idx, translated.as_str(), word_count));
+                            if let Some(translated) =
+                                lexicon.phrases.get(&key_buf[..prefix_lens[wc - 1]])
+                            {
+                                matched_phrase = Some((i + wc * 2 - 1, translated.as_str(), wc));
                                 break;
                             }
                         }
                     }
                 }
-
-                if let Some((next_idx, translated, word_count)) = matched_phrase {
-                    push_phrase_cased(out, &orig_words[..word_count], translated);
-                    *at_sentence_start = false;
-                    i = next_idx;
-                    continue;
-                }
-
-                // Single-word translation (including French elisions like `l'utilisateur`, `d'accord`)
-                translate_single_word_into(
-                    first_word,
-                    lexicon,
-                    src_lang,
-                    dst_lang,
-                    *at_sentence_start,
-                    out,
-                    key_buf,
-                );
-                *at_sentence_start = false;
-                i += 1;
             }
         }
+
+        if let Some((next_idx, translated, word_count)) = matched_phrase {
+            push_phrase_cased(out, &orig_words[..word_count], translated);
+            *at_sentence_start = false;
+            i = next_idx;
+            continue;
+        }
+
+        // Single-word translation (including French elisions like `l'utilisateur`, `d'accord`)
+        translate_single_word_resolved_into(
+            first_word,
+            &key_buf[..first_word_len],
+            word_entry,
+            lexicon,
+            src_lang,
+            dst_lang,
+            *at_sentence_start,
+            out,
+        );
+        *at_sentence_start = false;
+        i += 1;
     }
 }
 
-fn collect_consecutive_space_words<'a>(
-    tokens: &[TextToken<'a>],
-    start: usize,
-    word_count: usize,
-    out_words: &mut [&'a str; 5],
-) -> Option<usize> {
-    let mut idx = start;
-    for slot in out_words.iter_mut().take(word_count) {
-        match tokens.get(idx) {
-            Some(TextToken::Word(w)) => *slot = *w,
-            _ => return None,
-        }
-        idx += 1;
-        if idx < start + word_count * 2 - 1 {
-            match tokens.get(idx) {
-                Some(TextToken::Literal(" ")) => idx += 1,
-                _ => return None,
-            }
-        }
-    }
-    Some(idx)
-}
-
-fn translate_single_word_into(
+#[allow(clippy::too_many_arguments)]
+fn translate_single_word_resolved_into(
     word: &str,
+    norm_word: &str,
+    word_entry: Option<&LexiconWordEntry>,
     lexicon: &LexiconPair,
     src_lang: &str,
     dst_lang: &str,
     at_sentence_start: bool,
     out: &mut String,
-    key_buf: &mut String,
 ) {
     let suppress_mid_sentence_title = src_lang == "de" && dst_lang != "de" && !at_sentence_start;
-    key_buf.clear();
-    push_normalized_word(key_buf, word);
-    if let Some(direct) = lexicon
-        .words
-        .get(key_buf.as_str())
-        .or_else(|| lexicon.phrases.get(key_buf.as_str()))
-    {
+    if let Some(direct) = word_entry.and_then(|e| {
+        e.word_translation
+            .as_deref()
+            .or(e.single_phrase_translation.as_deref())
+    }) {
         push_word_cased(out, word, direct, suppress_mid_sentence_title);
         return;
     }
 
     // Handle French elisions (l', d', qu', n', c', j', s') cleanly without injecting English
-    // into non-English target languages: translate the full prefix via `lexicon.words` first,
+    // into non-English target languages: translate the full prefix via `lexicon.entries` first,
     // and only fall back to literal English defaults when `dst_lang == "en"`.
     if src_lang == "fr" {
-        if let Some((prefix, stem)) = key_buf.split_once('\'') {
+        if let Some((prefix, stem)) = norm_word.split_once('\'') {
             let elision_spec = match prefix {
                 "l" => Some(("le", "the")),
                 "d" => Some(("de", "of")),
@@ -1151,15 +1313,15 @@ fn translate_single_word_into(
             };
             if let Some((full_prefix, en_fallback)) = elision_spec {
                 let translated_prefix = lexicon
-                    .words
+                    .entries
                     .get(full_prefix)
-                    .map(|s| s.as_str())
+                    .and_then(|e| e.word_translation.as_deref())
                     .or_else(|| (dst_lang == "en").then_some(en_fallback));
                 if let Some(p_tr) = translated_prefix {
                     let stem_tr = lexicon
-                        .words
+                        .entries
                         .get(stem)
-                        .map(|s| s.as_str())
+                        .and_then(|e| e.word_translation.as_deref())
                         .unwrap_or(stem);
                     push_elision_cased(out, word, p_tr, stem_tr);
                     return;
@@ -2200,5 +2362,178 @@ mod tests {
             engine.translate_text("fr", "en", "qu'utilisateur").unwrap(),
             "that user"
         );
+    }
+
+    #[test]
+    fn first_word_index_and_overlapping_multi_word_and_single_word_phrases() {
+        let mut engine = OfflineTranslationEngine::default();
+        let mut phrases = BTreeMap::new();
+        phrases.insert("alpha beta".to_string(), "two words".to_string());
+        phrases.insert("alpha beta gamma delta".to_string(), "four words".to_string());
+        phrases.insert("solo".to_string(), "only phrase".to_string());
+        phrases.insert("collide".to_string(), "from phrase".to_string());
+        phrases.insert(
+            "one two three four five".to_string(),
+            "five words".to_string(),
+        );
+        // 6-word phrase exceeds MAX_PHRASE_WINDOW (5) and must not corrupt max_phrase_words
+        phrases.insert(
+            "alpha beta gamma delta epsilon zeta".to_string(),
+            "six words ignored".to_string(),
+        );
+
+        let mut words = BTreeMap::new();
+        words.insert("alpha".to_string(), "one".to_string());
+        words.insert("beta".to_string(), "two".to_string());
+        words.insert("gamma".to_string(), "three".to_string());
+        words.insert("delta".to_string(), "four".to_string());
+        words.insert("collide".to_string(), "from word".to_string());
+        words.insert("plain".to_string(), "simple".to_string());
+
+        engine
+            .load_table(LocalTranslationTable {
+                source_lang: "zz".to_string(),
+                target_lang: "en".to_string(),
+                phrases,
+                words,
+            })
+            .expect("load zz->en");
+
+        let lex = engine.get_lexicon("zz", "en").expect("zz->en lexicon");
+        let alpha_entry = lex.entries.get("alpha").expect("alpha indexed");
+        assert_eq!(alpha_entry.max_phrase_words, 4);
+        assert_eq!(alpha_entry.phrase_len_mask, (1 << 2) | (1 << 4));
+        assert_eq!(alpha_entry.word_translation.as_deref(), Some("one"));
+
+        let plain_entry = lex.entries.get("plain").expect("plain indexed");
+        assert_eq!(plain_entry.max_phrase_words, 0);
+        assert_eq!(plain_entry.phrase_len_mask, 0);
+
+        let solo_entry = lex.entries.get("solo").expect("solo indexed");
+        assert_eq!(solo_entry.word_translation, None);
+        assert_eq!(
+            solo_entry.single_phrase_translation.as_deref(),
+            Some("only phrase")
+        );
+
+        // Greedy longest match (4 > 2 > 1), 3-word miss falls back to 2-word phrase, 5-word match,
+        // 1-word phrase fallback, and word precedence over 1-word phrase.
+        assert_eq!(
+            engine
+                .translate_text(
+                    "zz",
+                    "en",
+                    "Alpha beta gamma delta! Alpha beta gamma. Alpha beta. Alpha. One two three four five. Solo & collide & plain."
+                )
+                .unwrap(),
+            "Four words! Two words three. Two words. One. Five words. Only phrase & from word & simple."
+        );
+    }
+
+    #[test]
+    fn translate_batch_2000_dom_nodes_direct_and_pivot_parity() {
+        let engine = OfflineTranslationEngine::default();
+        let templates = [
+            "Bonjour le monde! Ce navigateur protège votre vie privée (100% hors ligne).",
+            "<b>Bonjour le monde</b> — <a href=\"https://singularity.local/fr\">Ouvrir le lien</a>",
+            "Merci beaucoup pour votre sécurité et votre mot de passe chiffré.",
+            "PARAMÈTRES: <span>Mode sombre</span>, <i>Nouvel onglet</i>, {0} (%s) — 2026",
+            "L'utilisateur fonctionne localement, rapidement et toujours sans compte.",
+            "Bienvenue sur https://example.org/docs/fr/index.html — tout sélectionner!",
+            "Navigation privée avec <code class=\"k\">mise à jour</code> <unclosed <tag",
+            "Texte simple sans balise ni expression connue: SingularityBrowser v3.0.8.",
+        ];
+
+        let mut nodes = Vec::with_capacity(2_000);
+        for i in 0..2_000 {
+            let tpl = templates[i % templates.len()];
+            if i % 2 == 0 {
+                // Plain text fast-path (no '<') vs inline HTML path depending on template
+                nodes.push(format!("{tpl} [{i}]"));
+            } else {
+                nodes.push(format!("Item {i}: {tpl}"));
+            }
+        }
+
+        // Direct FR -> EN batch must match per-node translate_text 100% across all 2,000 nodes
+        let batch_en = engine
+            .translate_batch("fr", "en", &nodes)
+            .expect("FR->EN 2000-node batch");
+        assert_eq!(batch_en.len(), 2_000);
+        for (idx, (node, got)) in nodes.iter().zip(batch_en.iter()).enumerate() {
+            let single = engine.translate_text("fr", "en", node).unwrap();
+            assert_eq!(got, &single, "FR->EN parity mismatch at node {idx}");
+        }
+        assert!(batch_en[0].starts_with(
+            "Hello world! This browser protects your privacy (100% offline). [0]"
+        ));
+        assert!(batch_en[1].contains(
+            "<b>Hello world</b> — <a href=\"https://singularity.local/fr\">Open link</a>"
+        ));
+
+        // Pivot FR -> DE batch (reusing mid_buf & TokenSpan scratch) must match per-node 100%
+        let batch_de = engine
+            .translate_batch("fr", "de", &nodes)
+            .expect("FR->DE 2000-node pivot batch");
+        assert_eq!(batch_de.len(), 2_000);
+        for (idx, (node, got)) in nodes.iter().zip(batch_de.iter()).enumerate() {
+            let single = engine.translate_text("fr", "de", node).unwrap();
+            assert_eq!(got, &single, "FR->DE pivot parity mismatch at node {idx}");
+        }
+        assert!(batch_de[0].contains("Hallo Welt!"));
+        assert!(batch_de[0].contains("Dieser Browser"));
+    }
+
+    #[test]
+    fn install_verified_returning_table_parses_once_and_preserves_crypto_and_schema_checks() {
+        let root = unique_temp_root("install_ret_table");
+        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let trusted_pub = hex::encode(signing_key.verifying_key().as_bytes());
+        let untrusted_pub = hex::encode(SigningKey::from_bytes(&[0x88u8; 32]).verifying_key().as_bytes());
+
+        let mut phrases = BTreeMap::new();
+        phrases.insert("bom dia mundo".to_string(), "good morning world".to_string());
+        phrases.insert("obrigado".to_string(), "thank you".to_string());
+        let mut words = BTreeMap::new();
+        words.insert("navegador".to_string(), "browser".to_string());
+        let table = LocalTranslationTable {
+            source_lang: "pt".to_string(),
+            target_lang: "en".to_string(),
+            phrases,
+            words,
+        };
+        let payload = serde_json::to_vec(&table).unwrap();
+        let pack = OfflineLanguagePack::create_signed("pt", "en", "1.2.0", &payload, &signing_key)
+            .unwrap();
+
+        // Untrusted key fails without writing files
+        assert!(matches!(
+            pack.install_verified_returning_table(&root, &payload, &untrusted_pub),
+            Err(TranslateError::UntrustedSigner)
+        ));
+        assert!(!pack.payload_path(&root).unwrap().exists());
+
+        // Verified install returns both path and parsed table directly
+        let (path, returned_table) = pack
+            .install_verified_returning_table(&root, &payload, &trusted_pub)
+            .expect("verified install returning table");
+        assert!(path.exists());
+        assert!(pack.manifest_path(&root).unwrap().exists());
+        assert_eq!(returned_table, table);
+
+        // Engine install_and_load_verified_pack loads phrases (multi + 1-word) and words accurately
+        let mut engine = OfflineTranslationEngine::default();
+        let saved = engine
+            .install_and_load_verified_pack(&root, pack, &payload, &trusted_pub)
+            .expect("install and load");
+        assert_eq!(saved, path);
+        assert_eq!(
+            engine
+                .translate_text("pt", "en", "Bom dia mundo! Obrigado, navegador.")
+                .unwrap(),
+            "Good morning world! Thank you, browser."
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
