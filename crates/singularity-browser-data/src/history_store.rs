@@ -1293,15 +1293,19 @@ fn parse_date_or_unix(raw: &str, end_of_day: bool) -> Option<u64> {
     let y: i64 = y_s.parse().ok()?;
     let m: u32 = m_s.parse().ok()?;
     let d: u32 = d_s.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
     let days = days_from_civil(y, m, d);
     if days < 0 {
         return None;
     }
-    let base = (days as u64) * 86_400;
-    Some(if end_of_day { base + 86_399 } else { base })
+    let base = (days as u64).checked_mul(86_400)?;
+    if end_of_day {
+        base.checked_add(86_399)
+    } else {
+        Some(base)
+    }
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -1508,6 +1512,15 @@ fn infer_search_query_from_url(url: &str) -> Option<String> {
     None
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode_plus(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1517,8 +1530,8 @@ fn percent_decode_plus(raw: &str) -> String {
             out.push(b' ');
             i += 1;
         } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                out.push(val);
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -2191,5 +2204,110 @@ mod tests {
         let remaining = store.query(&HistoryQueryParams::default());
         assert_eq!(remaining.total_matches, 1);
         assert_eq!(remaining.items[0].url, "https://gamma.example/three");
+    }
+
+    #[test]
+    fn test_percent_decode_plus_multibyte_utf8_no_panic() {
+        let mut store = HistoryStore::default();
+        let ts = 1_764_438_000u64;
+
+        // Multi-byte UTF-8 right after '%' previously panicked with "byte index is not a char boundary"
+        assert!(store
+            .record_visit(
+                "https://example.com/?q=50%€",
+                "Euro Discount",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                ts,
+            )
+            .is_some());
+        assert!(store
+            .record_visit(
+                "https://example.com/?q=%aé",
+                "Accent Query",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                ts + 1,
+            )
+            .is_some());
+        assert!(store
+            .record_visit(
+                "https://example.com/?q=caf%C3%A9+cr%c3%a8me%20100%25",
+                "Cafe Query",
+                VisitTransitionType::Generated,
+                None,
+                None,
+                None,
+                ts + 2,
+            )
+            .is_some());
+
+        assert_eq!(percent_decode_plus("50%€"), "50%€");
+        assert_eq!(percent_decode_plus("%aé"), "%aé");
+        assert_eq!(percent_decode_plus("hello+world%20%C3%A9"), "hello world é");
+        assert_eq!(percent_decode_plus("%+a"), "% a");
+        assert_eq!(
+            infer_search_query_from_url("https://example.com/?q=caf%C3%A9+cr%c3%a8me%20100%25")
+                .as_deref(),
+            Some("café crème 100%")
+        );
+    }
+
+    #[test]
+    fn test_parse_date_and_query_extreme_years_no_overflow_panic() {
+        assert_eq!(parse_date_or_unix("999999999999999999-01-01", true), None);
+        assert_eq!(parse_date_or_unix("100000000000000-01-01", false), None);
+        assert_eq!(parse_date_or_unix("-999999999999999-01-01", true), None);
+        assert_eq!(parse_date_or_unix("1969-12-31", false), None);
+        assert_eq!(parse_date_or_unix("10000-01-01", false), None);
+        assert_eq!(parse_date_or_unix("1970-01-01", false), Some(0));
+        assert!(parse_date_or_unix("9999-12-31", true).is_some());
+
+        let mut store = HistoryStore::default();
+        let ts_2023 = parse_date_or_unix("2023-06-15", false).unwrap() + 3600;
+        let ts_2024 = parse_date_or_unix("2024-06-15", false).unwrap() + 3600;
+
+        store.record_visit(
+            "https://old.example/2023",
+            "Old 2023",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            ts_2023,
+        );
+        store.record_visit(
+            "https://new.example/2024",
+            "New 2024",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            ts_2024,
+        );
+
+        let extreme_queries = [
+            "before:999999999999999999-01-01",
+            "after:100000000000000-01-01",
+            "before:-999999999999999-01-01",
+        ];
+        for q in extreme_queries {
+            let res = store.query(&HistoryQueryParams {
+                query: q.into(),
+                ..Default::default()
+            });
+            assert_eq!(res.total_matches, 2, "invalid extreme date must be ignored: {}", q);
+        }
+
+        let normal = store.query(&HistoryQueryParams {
+            query: "after:2024-01-01".into(),
+            ..Default::default()
+        });
+        assert_eq!(normal.total_matches, 1);
+        assert_eq!(normal.items[0].url, "https://new.example/2024");
     }
 }
