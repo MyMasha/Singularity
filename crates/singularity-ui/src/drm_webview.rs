@@ -47,7 +47,12 @@ const MAX_PREFERENCES_BYTES: u64 = 32 * 1024 * 1024;
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    if haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        && haystack.is_char_boundary(prefix.len())
+    {
         Some(&haystack[prefix.len()..])
     } else {
         None
@@ -1690,6 +1695,43 @@ mod tests {
         assert!(!should_use_drm_engine("file:///C:/secret.txt", true));
         assert!(!should_use_drm_engine("about:blank", true));
         assert!(!should_use_drm_engine("javascript:alert(1)", true));
+    }
+
+    #[test]
+    fn test_strip_prefix_and_drm_classifiers_never_panic_on_multibyte_utf8() {
+        for input in [
+            "éééé://x",
+            "🔥a🔥",
+            "日本語",
+            "ééé",
+            "àààààà://netflix.com",
+        ] {
+            for prefix in ["https://", "http://", "wss://", "ws://", "file:", "data:", "blob:", "javascript:"] {
+                assert_eq!(
+                    strip_prefix_ignore_ascii_case(input, prefix),
+                    None,
+                    "input {:?} with prefix {:?} must return None without panicking",
+                    input,
+                    prefix
+                );
+            }
+            assert!(!requires_vmp_drm_engine(input));
+            assert_eq!(drm_service_label(input), None);
+            assert!(!should_use_drm_engine(input, false));
+            assert!(!should_use_drm_engine(input, true));
+        }
+
+        // Case-insensitive ASCII URLs must still match properly
+        assert_eq!(
+            strip_prefix_ignore_ascii_case("HTTPS://NETFLIX.COM/watch", "https://"),
+            Some("NETFLIX.COM/watch")
+        );
+        assert!(requires_vmp_drm_engine("HTTPS://NETFLIX.COM/watch"));
+        assert_eq!(
+            drm_service_label("HTTPS://NETFLIX.COM/watch"),
+            Some("Netflix")
+        );
+        assert!(should_use_drm_engine("HTTPS://NETFLIX.COM/watch", false));
     }
 
     #[test]
