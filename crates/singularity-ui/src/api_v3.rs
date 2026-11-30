@@ -254,9 +254,7 @@ fn verify_fallback_path_no_symlinks_or_reparse(
 
 fn validate_fallback_download_target(
     raw_path: &str,
-    allowed_dirs: &[String],
     tracked_paths: &[String],
-    require_tracked_only: bool,
 ) -> Result<PathBuf, String> {
     let canon_target = verify_fallback_path_no_symlinks_or_reparse(raw_path, true)?;
     for tracked in tracked_paths {
@@ -266,17 +264,28 @@ fn validate_fallback_download_target(
             }
         }
     }
-    if require_tracked_only {
-        return Err("Only tracked downloaded files may be opened directly.".to_string());
+    Err("Only tracked downloaded files may be opened or revealed.".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_verified_os_opener() -> Result<&'static Path, String> {
+    let cand = Path::new("/usr/bin/open");
+    if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
+        Ok(cand)
+    } else {
+        Err("Verified macOS opener (/usr/bin/open) is not available.".to_string())
     }
-    for dir in allowed_dirs {
-        if let Ok(cd) = verify_fallback_path_no_symlinks_or_reparse(dir, false) {
-            if canon_target.starts_with(&cd) {
-                return Ok(canon_target);
-            }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_verified_os_opener() -> Result<&'static Path, String> {
+    for candidate in ["/usr/bin/xdg-open", "/usr/local/bin/xdg-open"] {
+        let cand = Path::new(candidate);
+        if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
+            return Ok(cand);
         }
     }
-    Err("Target file is outside permitted download locations.".to_string())
+    Err("Verified Linux opener (/usr/bin/xdg-open or /usr/local/bin/xdg-open) is not available.".to_string())
 }
 
 fn invoke_open_download_file(
@@ -284,7 +293,7 @@ fn invoke_open_download_file(
     allowed_dirs: &[String],
     tracked_paths: &[String],
 ) -> Result<(), String> {
-    if is_blocked_open_download_path(path) {
+    if is_blocked_open_download_path(path) || is_dangerous_auto_open_filename(path) {
         return Err(
             "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
                 .to_string(),
@@ -293,8 +302,9 @@ fn invoke_open_download_file(
     if let Some(hook) = DOWNLOAD_OPEN_HOOK.get() {
         return hook(path, allowed_dirs, tracked_paths);
     }
-    let canon = validate_fallback_download_target(path, allowed_dirs, tracked_paths, true)?;
-    if is_blocked_open_download_path(&canon.to_string_lossy()) {
+    let canon = validate_fallback_download_target(path, tracked_paths)?;
+    let canon_str = canon.to_string_lossy();
+    if is_blocked_open_download_path(&canon_str) || is_dangerous_auto_open_filename(&canon_str) {
         return Err(
             "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
                 .to_string(),
@@ -302,7 +312,8 @@ fn invoke_open_download_file(
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let opener = resolve_verified_os_opener()?;
+        std::process::Command::new(opener)
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to open file: {}", e))?;
@@ -310,7 +321,8 @@ fn invoke_open_download_file(
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
+        let opener = resolve_verified_os_opener()?;
+        std::process::Command::new(opener)
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to open file: {}", e))?;
@@ -331,10 +343,11 @@ fn invoke_reveal_download_file(
     if let Some(hook) = DOWNLOAD_REVEAL_HOOK.get() {
         return hook(path, allowed_dirs, tracked_paths);
     }
-    let canon = validate_fallback_download_target(path, allowed_dirs, tracked_paths, false)?;
+    let canon = validate_fallback_download_target(path, tracked_paths)?;
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let opener = resolve_verified_os_opener()?;
+        std::process::Command::new(opener)
             .arg("-R")
             .arg(&canon)
             .spawn()
@@ -343,8 +356,9 @@ fn invoke_reveal_download_file(
     }
     #[cfg(target_os = "linux")]
     {
+        let opener = resolve_verified_os_opener()?;
         let parent = canon.parent().unwrap_or(&canon);
-        std::process::Command::new("xdg-open")
+        std::process::Command::new(opener)
             .arg(parent)
             .spawn()
             .map_err(|e| format!("Failed to reveal file: {}", e))?;
@@ -451,6 +465,27 @@ fn extract_display_host(raw_url: &str) -> String {
     };
     let lower = host.to_ascii_lowercase();
     lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+fn normalize_history_domain(raw: &str) -> String {
+    extract_display_host(raw).trim_matches('.').to_string()
+}
+
+fn host_matches_domain(host: &str, target_domain: &str) -> bool {
+    let h = host.trim().trim_matches('.');
+    let t = target_domain.trim().trim_matches('.');
+    if h.is_empty() || t.is_empty() {
+        return false;
+    }
+    if h.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    let Some(prefix_len) = h.len().checked_sub(t.len() + 1) else {
+        return false;
+    };
+    h.as_bytes()[prefix_len] == b'.'
+        && h.is_char_boundary(prefix_len + 1)
+        && h[prefix_len + 1..].eq_ignore_ascii_case(t)
 }
 
 pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
@@ -1005,13 +1040,19 @@ pub(crate) fn build_internal_page_context(
 pub(crate) fn handle_browser_internal_page(
     slug: &str,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    api_token: &str,
+    _api_token: &str,
 ) -> HttpResponse {
     let (mut ctx, roaming_root, cef_profile_dir) = {
         let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        build_internal_page_context_in_memory(&shell, api_token)
+        build_internal_page_context_in_memory(&shell, "")
     };
     populate_internal_page_disk_fields(&mut ctx, &roaming_root, &cef_profile_dir);
+    let mut csp_nonce_raw = [0u8; 16];
+    OsRng.fill_bytes(&mut csp_nonce_raw);
+    let csp_nonce = hex::encode(csp_nonce_raw);
+    ctx.sandboxed_iframe_relay = true;
+    ctx.api_token.clear();
+    ctx.csp_nonce = Some(csp_nonce.clone());
     let normalized_slug = slug.trim().trim_start_matches('/').to_ascii_lowercase();
     let target = if normalized_slug.is_empty() {
         "urls"
@@ -1020,21 +1061,13 @@ pub(crate) fn handle_browser_internal_page(
     };
     match render_internal_page_html(target, &ctx) {
         Some(html) => {
-            let mut csp_nonce_raw = [0u8; 16];
-            OsRng.fill_bytes(&mut csp_nonce_raw);
-            let csp_nonce = hex::encode(csp_nonce_raw);
-            let html_with_nonce = crate::server::inject_csp_nonce(&html, &csp_nonce);
             let csp_header = format!(
                 "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-{}'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self';",
                 csp_nonce
             );
-            HttpResponse::new(
-                "200 OK",
-                "text/html; charset=utf-8",
-                html_with_nonce.into_bytes(),
-            )
-            .with_header("Content-Security-Policy", csp_header)
-            .with_header("X-Frame-Options", "SAMEORIGIN")
+            HttpResponse::new("200 OK", "text/html; charset=utf-8", html.into_bytes())
+                .with_header("Content-Security-Policy", csp_header)
+                .with_header("X-Frame-Options", "SAMEORIGIN")
         }
         None => HttpResponse::text("404 Not Found", "Unknown browser:// internal page"),
     }
@@ -1781,20 +1814,56 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Err(r) => return Some(r),
             };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let prof_before = shell.roaming.profile.history.len();
             let removed = if let Some(dom) = body.get("domain").and_then(|v| v.as_str()) {
-                shell.history_store.delete_domain(dom)
+                let norm = normalize_history_domain(dom);
+                if norm.is_empty() {
+                    0
+                } else {
+                    let n = shell.history_store.delete_domain(&norm);
+                    shell.roaming.profile.history.retain(|h| {
+                        let host = normalize_history_domain(&h.url);
+                        !host_matches_domain(&host, &norm)
+                    });
+                    n
+                }
             } else if let (Some(s), Some(u)) = (
                 body.get("since_unix").and_then(|v| v.as_u64()),
                 body.get("until_unix").and_then(|v| v.as_u64()),
             ) {
-                shell.history_store.delete_time_range(s, u)
+                let lo = s.min(u);
+                let hi = s.max(u);
+                let n = shell.history_store.delete_time_range(lo, hi);
+                shell
+                    .roaming
+                    .profile
+                    .history
+                    .retain(|h| h.visited_unix < lo || h.visited_unix > hi);
+                n
             } else if let Some(ids) = body.get("visit_ids").and_then(|v| v.as_array()) {
                 let list: Vec<u64> = ids.iter().filter_map(|x| x.as_u64()).collect();
-                shell.history_store.delete_visits(&list)
+                let n = shell.history_store.delete_visits(&list);
+                if n > 0 {
+                    let remaining_urls: std::collections::HashSet<String> = shell
+                        .history_store
+                        .all_url_records()
+                        .into_iter()
+                        .map(|u| u.url.clone())
+                        .collect();
+                    shell
+                        .roaming
+                        .profile
+                        .history
+                        .retain(|h| remaining_urls.contains(h.url.trim()));
+                }
+                n
             } else {
                 0
             };
             let _ = shell.save_history_store();
+            if shell.roaming.profile.history.len() < prof_before {
+                let _ = shell.roaming.save_profile();
+            }
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/history/delete_range" => {
@@ -2521,26 +2590,46 @@ pub(crate) fn try_handle_v3_route_with_config(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let domain = body
+            let raw_domain = body
                 .get("domain")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if domain.is_empty() {
+            let norm = normalize_history_domain(raw_domain);
+            if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let hist_removed = shell.history_store.delete_domain(domain);
-            let perm_removed = shell
+            let hist_removed = shell.history_store.delete_domain(&norm);
+            let prof_before = shell.roaming.profile.history.len();
+            shell.roaming.profile.history.retain(|h| {
+                let host = normalize_history_domain(&h.url);
+                !host_matches_domain(&host, &norm)
+            });
+            let mut perm_removed = shell
                 .permissions
-                .reset_origin(&format!("https://{}", domain));
-            shell.core.hsts_store.purge_partition(domain);
-            shell.core.adblocker.remove_site_policy(domain);
+                .reset_origin(&format!("https://{}", norm));
+            perm_removed += shell
+                .permissions
+                .reset_origin(&format!("http://{}", norm));
+            if !norm.starts_with("www.") {
+                perm_removed += shell
+                    .permissions
+                    .reset_origin(&format!("https://www.{}", norm));
+                perm_removed += shell
+                    .permissions
+                    .reset_origin(&format!("http://www.{}", norm));
+            }
+            shell.core.hsts_store.purge_partition(&norm);
+            shell.core.adblocker.remove_site_policy(&norm);
             let _ = shell.save_history_store();
             let _ = shell.save_permissions();
+            if shell.roaming.profile.history.len() < prof_before {
+                let _ = shell.roaming.save_profile();
+            }
             ok_json(&serde_json::json!({
                 "ok": true,
-                "domain": domain,
+                "domain": norm,
                 "history_removed": hist_removed,
                 "permissions_removed": perm_removed,
             }))
@@ -3841,16 +3930,48 @@ pub(crate) fn try_handle_v3_route_with_config(
                     "UNC network paths are not permitted",
                 ));
             }
-            let mut allowed_roots = Vec::with_capacity(2);
+            let mut allowed_roots = Vec::with_capacity(3);
             if let Ok(canon_dl) = std::fs::canonicalize(crate::server::resolve_downloads_dir()) {
-                allowed_roots.push(canon_dl);
+                if !canon_dl
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("\\\\?\\UNC\\")
+                {
+                    allowed_roots.push(canon_dl);
+                }
             }
-            let profile_dl = {
+            let (profile_dl, custom_dl_dir) = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.roaming.root_dir().join("downloads")
+                (
+                    shell.roaming.root_dir().join("downloads"),
+                    shell.roaming.profile.download_dir.clone(),
+                )
             };
             if let Ok(canon_pdl) = std::fs::canonicalize(profile_dl) {
-                allowed_roots.push(canon_pdl);
+                if !canon_pdl
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("\\\\?\\UNC\\")
+                {
+                    allowed_roots.push(canon_pdl);
+                }
+            }
+            if let Some(ref custom) = custom_dl_dir {
+                let trimmed_dir = custom.trim();
+                if !trimmed_dir.is_empty()
+                    && !is_unc_or_device_path(trimmed_dir)
+                    && !has_parent_dir_component(trimmed_dir)
+                {
+                    if let Ok(canon_custom) = std::fs::canonicalize(trimmed_dir) {
+                        if !canon_custom
+                            .to_string_lossy()
+                            .to_ascii_uppercase()
+                            .starts_with("\\\\?\\UNC\\")
+                        {
+                            allowed_roots.push(canon_custom);
+                        }
+                    }
+                }
             }
             if !allowed_roots
                 .iter()
@@ -5913,3 +6034,400 @@ mod u1_api_v3_security_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod fix04_security_tests {
+    use super::*;
+    use crate::roaming_store::HistoryItem;
+
+    fn make_post_json(path: &str, body: serde_json::Value) -> ParsedHttpRequest {
+        ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(serde_json::to_vec(&body).expect("serialize test json")),
+        }
+    }
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        std::env::temp_dir().join(format!(
+            "singularity-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            hex::encode(rnd)
+        ))
+    }
+
+    #[test]
+    fn test_fix04_browser_internal_page_omits_ipc_token_and_uses_ctx_csp_nonce() {
+        let dir = temp_test_dir("fix04-browser-page");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let ipc_token = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+        let resp = handle_browser_internal_page("flags", &shell, ipc_token);
+        assert_eq!(resp.status, "200 OK");
+
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            !body.contains(ipc_token),
+            "GET /browser/flags must never leak the 256-bit X-Singularity-Token"
+        );
+        assert!(
+            body.contains("const SG_TOKEN = \"\";"),
+            "Sandboxed internal page must embed an empty SG_TOKEN and use postMessage relay"
+        );
+        assert!(
+            !body.contains("__CSP_NONCE__"),
+            "No unreplaced __CSP_NONCE__ marker may remain in rendered HTML"
+        );
+        assert!(
+            body.contains("<script nonce=\""),
+            "Inline script must carry a CSP nonce attribute"
+        );
+
+        let csp = resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .map(|(_, v)| v.as_str())
+            .expect("CSP header present");
+        let nonce_start = csp
+            .find("script-src 'self' 'nonce-")
+            .expect("CSP header must include script-src nonce")
+            + "script-src 'self' 'nonce-".len();
+        let nonce_end = csp[nonce_start..].find('\'').expect("closing quote");
+        let header_nonce = &csp[nonce_start..nonce_start + nonce_end];
+        assert_eq!(header_nonce.len(), 32, "16-byte CSPRNG hex nonce expected");
+        assert!(
+            body.contains(&format!("<script nonce=\"{}\">", header_nonce)),
+            "HTML script nonce must match Content-Security-Policy header nonce"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_fix04_download_open_reveal_fail_closed_and_block_dangerous_exts() {
+        let dir = temp_test_dir("fix04-dl-guard");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let untracked_pdf = dir.join("untracked.pdf");
+        std::fs::write(&untracked_pdf, b"%PDF-1.4\n").expect("write pdf");
+        let untracked_pdf_str = untracked_pdf.to_string_lossy().into_owned();
+
+        // Fail-closed when tracked_paths is empty (both open and reveal)
+        assert!(
+            invoke_open_download_file(&untracked_pdf_str, &[dir_str.clone()], &[]).is_err(),
+            "invoke_open_download_file must fail closed when tracked_paths is empty"
+        );
+        assert!(
+            invoke_reveal_download_file(&untracked_pdf_str, &[dir_str.clone()], &[]).is_err(),
+            "invoke_reveal_download_file must fail closed when tracked_paths is empty"
+        );
+
+        // Dangerous extensions must be blocked even when explicitly present in tracked_paths
+        for dangerous_name in [
+            "payload.sh",
+            "launcher.desktop",
+            "run.command",
+            "bundle.app",
+            "tool.jar",
+            "script.py",
+            "installer.exe",
+        ] {
+            let p = dir.join(dangerous_name);
+            std::fs::write(&p, b"#!/bin/sh\necho nope\n").expect("write dangerous file");
+            let p_str = p.to_string_lossy().into_owned();
+
+            // Also verify untracked_pdf is still rejected when tracked_paths is non-empty
+            assert!(
+                invoke_open_download_file(&untracked_pdf_str, &[dir_str.clone()], &[p_str.clone()])
+                    .is_err(),
+                "untracked PDF must be rejected even when tracked_paths is non-empty"
+            );
+            assert!(
+                invoke_reveal_download_file(
+                    &untracked_pdf_str,
+                    &[dir_str.clone()],
+                    &[p_str.clone()]
+                )
+                .is_err(),
+                "untracked PDF reveal must be rejected when not in tracked_paths"
+            );
+
+            assert!(
+                invoke_open_download_file(&p_str, &[dir_str.clone()], &[p_str.clone()]).is_err(),
+                "dangerous file '{}' must be blocked by invoke_open_download_file even when tracked",
+                dangerous_name
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fix04_history_delete_and_shred_site_purge_roaming_profile_no_resurrection() {
+        // 1. /api/history/delete (domain, visit_ids, time range) purges roaming.profile.history
+        let dir_a = temp_test_dir("fix04-hist-del");
+        {
+            let shell = Arc::new(Mutex::new(
+                SingularityBrowserShell::launch_at_dir(dir_a.clone()).expect("launch shell A"),
+            ));
+            let rec1 = make_post_json(
+                "/api/history/record",
+                serde_json::json!({
+                    "url": "https://secret.example.com/private",
+                    "title": "Secret Page"
+                }),
+            );
+            assert_eq!(
+                try_handle_v3_route(&rec1, &HashMap::new(), &shell)
+                    .expect("record1")
+                    .status,
+                "200 OK"
+            );
+            let rec2 = make_post_json(
+                "/api/history/record",
+                serde_json::json!({
+                    "url": "https://sub.secret.example.com/nested",
+                    "title": "Sub Secret"
+                }),
+            );
+            assert_eq!(
+                try_handle_v3_route(&rec2, &HashMap::new(), &shell)
+                    .expect("record2")
+                    .status,
+                "200 OK"
+            );
+            let rec3 = make_post_json(
+                "/api/history/record",
+                serde_json::json!({
+                    "url": "https://keep.example.org/home",
+                    "title": "Keep Me"
+                }),
+            );
+            let rec3_resp = try_handle_v3_route(&rec3, &HashMap::new(), &shell).expect("record3");
+            assert_eq!(rec3_resp.status, "200 OK");
+            let rec3_json: serde_json::Value =
+                serde_json::from_slice(&rec3_resp.body).expect("json");
+            let keep_visit_id = rec3_json["visit_id"].as_u64().expect("visit_id");
+
+            // Ensure profile is flushed to disk before deletion
+            shell.lock().unwrap().roaming.save_profile().expect("save");
+
+            // Delete secret.example.com by domain
+            let del_dom = make_post_json(
+                "/api/history/delete",
+                serde_json::json!({ "domain": "SECRET.EXAMPLE.COM" }),
+            );
+            let del_dom_resp =
+                try_handle_v3_route(&del_dom, &HashMap::new(), &shell).expect("delete domain");
+            assert_eq!(del_dom_resp.status, "200 OK");
+            {
+                let s = shell.lock().unwrap();
+                assert_eq!(s.roaming.profile.history.len(), 1);
+                assert_eq!(s.roaming.profile.history[0].url, "https://keep.example.org/home");
+            }
+
+            // Delete remaining visit by visit_ids -> history_store reaches 0 URLs
+            let del_vid = make_post_json(
+                "/api/history/delete",
+                serde_json::json!({ "visit_ids": [keep_visit_id] }),
+            );
+            let del_vid_resp =
+                try_handle_v3_route(&del_vid, &HashMap::new(), &shell).expect("delete visit_ids");
+            assert_eq!(del_vid_resp.status, "200 OK");
+            {
+                let s = shell.lock().unwrap();
+                assert_eq!(s.history_store.url_count(), 0);
+                assert!(s.roaming.profile.history.is_empty());
+            }
+        }
+        // Restart shell and verify zero resurrection from profile.json
+        {
+            let restarted =
+                SingularityBrowserShell::launch_at_dir(dir_a.clone()).expect("relaunch shell A");
+            assert_eq!(restarted.history_store.url_count(), 0);
+            assert!(restarted.roaming.profile.history.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // 2. /api/history/delete with since_unix/until_unix purges roaming.profile.history in range
+        let dir_b = temp_test_dir("fix04-hist-range");
+        {
+            let shell = Arc::new(Mutex::new(
+                SingularityBrowserShell::launch_at_dir(dir_b.clone()).expect("launch shell B"),
+            ));
+            {
+                let mut s = shell.lock().unwrap();
+                s.history_store.record_visit(
+                    "https://old.example.net/a",
+                    "Old",
+                    VisitTransitionType::Link,
+                    None,
+                    None,
+                    None,
+                    1_700_000_100,
+                );
+                s.history_store.record_visit(
+                    "https://new.example.net/b",
+                    "New",
+                    VisitTransitionType::Link,
+                    None,
+                    None,
+                    None,
+                    1_700_000_900,
+                );
+                s.roaming.profile.history.push(HistoryItem {
+                    title: "Old".into(),
+                    url: "https://old.example.net/a".into(),
+                    visited_unix: 1_700_000_100,
+                });
+                s.roaming.profile.history.push(HistoryItem {
+                    title: "New".into(),
+                    url: "https://new.example.net/b".into(),
+                    visited_unix: 1_700_000_900,
+                });
+                let _ = s.save_history_store();
+                let _ = s.roaming.save_profile();
+            }
+            let del_range = make_post_json(
+                "/api/history/delete",
+                serde_json::json!({
+                    "since_unix": 1_700_000_000u64,
+                    "until_unix": 1_700_000_500u64
+                }),
+            );
+            let resp =
+                try_handle_v3_route(&del_range, &HashMap::new(), &shell).expect("delete range");
+            assert_eq!(resp.status, "200 OK");
+            let s = shell.lock().unwrap();
+            assert_eq!(s.roaming.profile.history.len(), 1);
+            assert_eq!(s.roaming.profile.history[0].url, "https://new.example.net/b");
+        }
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        // 3. /api/privacy/shred_site normalizes URL/case, resets http+https permissions, and prevents resurrection
+        let dir_c = temp_test_dir("fix04-shred-site");
+        {
+            let shell = Arc::new(Mutex::new(
+                SingularityBrowserShell::launch_at_dir(dir_c.clone()).expect("launch shell C"),
+            ));
+            let rec = make_post_json(
+                "/api/history/record",
+                serde_json::json!({
+                    "url": "https://secret.example.com/vault",
+                    "title": "Top Secret"
+                }),
+            );
+            assert_eq!(
+                try_handle_v3_route(&rec, &HashMap::new(), &shell)
+                    .expect("record")
+                    .status,
+                "200 OK"
+            );
+            {
+                let mut s = shell.lock().unwrap();
+                let now = unix_now();
+                s.permissions.set_permission(
+                    "https://secret.example.com",
+                    PermissionKind::Camera,
+                    PermissionDecision::Allow,
+                    PermissionScope::Permanent,
+                    now,
+                );
+                s.permissions.set_permission(
+                    "http://secret.example.com",
+                    PermissionKind::Microphone,
+                    PermissionDecision::Allow,
+                    PermissionScope::Permanent,
+                    now,
+                );
+                let _ = s.save_permissions();
+                let _ = s.roaming.save_profile();
+            }
+
+            let shred = make_post_json(
+                "/api/privacy/shred_site",
+                serde_json::json!({ "domain": "https://SECRET.EXAMPLE.COM:443/path" }),
+            );
+            let shred_resp =
+                try_handle_v3_route(&shred, &HashMap::new(), &shell).expect("shred_site");
+            assert_eq!(shred_resp.status, "200 OK");
+            let shred_json: serde_json::Value =
+                serde_json::from_slice(&shred_resp.body).expect("shred json");
+            assert_eq!(shred_json["ok"], true);
+            assert_eq!(shred_json["domain"], "secret.example.com");
+            assert!(shred_json["history_removed"].as_u64().unwrap_or(0) >= 1);
+            assert!(shred_json["permissions_removed"].as_u64().unwrap_or(0) >= 2);
+            {
+                let s = shell.lock().unwrap();
+                assert_eq!(s.history_store.url_count(), 0);
+                assert!(s.roaming.profile.history.is_empty());
+                assert!(s
+                    .permissions
+                    .list_for_origin("https://secret.example.com")
+                    .is_empty());
+                assert!(s
+                    .permissions
+                    .list_for_origin("http://secret.example.com")
+                    .is_empty());
+            }
+        }
+        // Relaunch and confirm shredded URL does NOT resurrect
+        {
+            let restarted =
+                SingularityBrowserShell::launch_at_dir(dir_c.clone()).expect("relaunch shell C");
+            assert_eq!(restarted.history_store.url_count(), 0);
+            assert!(restarted.roaming.profile.history.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn test_fix04_downloads_verify_sha256_allows_profile_download_dir() {
+        let profile_dir = temp_test_dir("fix04-sha256-prof");
+        let custom_dir = temp_test_dir("fix04-sha256-custom");
+        std::fs::create_dir_all(&custom_dir).expect("create custom download dir");
+
+        let target_file = custom_dir.join("verified.bin");
+        std::fs::write(&target_file, b"abc").expect("write verified.bin");
+        let expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(profile_dir.clone()).expect("launch shell"),
+        ));
+
+        let req = make_post_json(
+            "/api/downloads/verify_sha256",
+            serde_json::json!({
+                "path": target_file.to_string_lossy(),
+                "expected_sha256": expected_sha256,
+            }),
+        );
+
+        // Before configuring profile.download_dir -> 403 Forbidden
+        let before = try_handle_v3_route(&req, &HashMap::new(), &shell).expect("verify routed");
+        assert_eq!(before.status, "403 Forbidden");
+
+        // Configure shell.roaming.profile.download_dir -> 200 OK with matched: true
+        shell.lock().unwrap().roaming.profile.download_dir =
+            Some(custom_dir.to_string_lossy().into_owned());
+        let after = try_handle_v3_route(&req, &HashMap::new(), &shell).expect("verify routed");
+        assert_eq!(after.status, "200 OK");
+        let json: serde_json::Value = serde_json::from_slice(&after.body).expect("verify json");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["matched"], true);
+
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+}
+
