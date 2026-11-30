@@ -14,7 +14,7 @@ use crate::mnemonic::{SecretKey32, SyncMasterKeys};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
-    Key, XChaCha20Poly1305, XNonce,
+    Key, Tag, XChaCha20Poly1305, XNonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
@@ -550,29 +550,41 @@ impl SealedSyncEnvelope {
         validate_identifier(chain_id)?;
 
         let payload_kind = payload.kind();
-        let mut buf = Zeroizing::new(Vec::with_capacity(512));
-        serde_json::to_writer(&mut *buf, payload)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
-
         let mut nonce_bytes = [0u8; 24];
         OsRng.fill_bytes(&mut nonce_bytes);
 
         let aad = build_canonical_aad(chain_id, collection, device_id, seq);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(aead_key.as_bytes()));
-        cipher
-            .encrypt_in_place(XNonce::from_slice(&nonce_bytes), &aad, &mut *buf)
-            .map_err(|_| TransportError::EncryptionFailed)?;
-
         let sender_pubkey_hex = hex::encode(sender_signing_key.verifying_key().as_bytes());
-        let transcript = build_signature_transcript(
+
+        // Single Zeroizing buffer layout: [signature transcript prefix + 4-byte ct_len][ciphertext || tag]
+        let prefix_cap = 64 + aad.len() + sender_pubkey_hex.len() + 24;
+        let mut buf = Zeroizing::new(Vec::with_capacity(prefix_cap + 512));
+        let ct_offset = write_signature_transcript_prefix(
+            &mut *buf,
             SEALED_ENVELOPE_VERSION,
             payload_kind,
             &aad,
             &sender_pubkey_hex,
             &nonce_bytes,
-            &buf,
         );
-        let signature: Signature = sender_signing_key.sign(&transcript);
+        serde_json::to_writer(&mut *buf, payload)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(aead_key.as_bytes()));
+        let tag = cipher
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&nonce_bytes),
+                &aad,
+                &mut buf[ct_offset..],
+            )
+            .map_err(|_| TransportError::EncryptionFailed)?;
+        buf.extend_from_slice(tag.as_slice());
+
+        let ct_len = buf.len() - ct_offset;
+        let ct_len_u32 = u32::try_from(ct_len).map_err(|_| TransportError::EncryptionFailed)?;
+        buf[ct_offset - 4..ct_offset].copy_from_slice(&ct_len_u32.to_be_bytes());
+
+        let signature: Signature = sender_signing_key.sign(&buf);
 
         Ok(Self {
             version: SEALED_ENVELOPE_VERSION,
@@ -583,7 +595,7 @@ impl SealedSyncEnvelope {
             sender_pubkey_hex,
             seq,
             xnonce_base64: BASE64.encode(nonce_bytes),
-            ciphertext_base64: BASE64.encode(&*buf),
+            ciphertext_base64: BASE64.encode(&buf[ct_offset..]),
             signature_base64: BASE64.encode(signature.to_bytes()),
         })
     }
@@ -686,29 +698,52 @@ impl SealedSyncEnvelope {
         let signature = Signature::from_bytes(&sig_arr);
 
         let nonce_arr = decode_24_b64(&self.xnonce_base64)?;
-        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
-        // 4. Verify Ed25519 signature over canonical transcript BEFORE decrypting
+        // 4. Build zero-copy signature transcript + decoded ciphertext in a single Zeroizing buffer
         let aad = build_canonical_aad(&self.chain_id, self.collection, &self.device_id, self.seq);
-        let transcript = build_signature_transcript(
+        let decoded_ct_cap = (self.ciphertext_base64.len() / 4)
+            .saturating_mul(3)
+            .saturating_add(3);
+        let prefix_cap = 64 + aad.len() + self.sender_pubkey_hex.len() + 24;
+        let mut buf = Zeroizing::new(Vec::with_capacity(prefix_cap.saturating_add(decoded_ct_cap)));
+        let ct_offset = write_signature_transcript_prefix(
+            &mut *buf,
             self.version,
             self.payload_kind,
             &aad,
             &self.sender_pubkey_hex,
             &nonce_arr,
-            &buf,
         );
+        BASE64
+            .decode_vec(&self.ciphertext_base64, &mut *buf)
+            .map_err(|_| TransportError::DecryptionFailed)?;
+        let ct_len = buf.len() - ct_offset;
+        let ct_len_u32 = u32::try_from(ct_len).map_err(|_| TransportError::DecryptionFailed)?;
+        buf[ct_offset - 4..ct_offset].copy_from_slice(&ct_len_u32.to_be_bytes());
+
+        // Verify Ed25519 signature over canonical transcript BEFORE decrypting
         verifying_key
-            .verify(&transcript, &signature)
+            .verify(&buf, &signature)
             .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
 
         // 5. Authenticate & decrypt XChaCha20-Poly1305 ciphertext in place with canonical AAD
+        if ct_len < 16 {
+            return Err(TransportError::DecryptionFailed);
+        }
+        let ct_end = buf.len() - 16;
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(&buf[ct_end..]);
         let cipher = XChaCha20Poly1305::new(Key::from_slice(aead_key.as_bytes()));
         cipher
-            .decrypt_in_place(XNonce::from_slice(&nonce_arr), &aad, &mut *buf)
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&nonce_arr),
+                &aad,
+                &mut buf[ct_offset..ct_end],
+                Tag::from_slice(&tag_bytes),
+            )
             .map_err(|_| TransportError::DecryptionFailed)?;
 
-        let payload: SyncEnvelopePayload = serde_json::from_slice(buf.as_slice())
+        let payload: SyncEnvelopePayload = serde_json::from_slice(&buf[ct_offset..ct_end])
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
 
         if payload.kind() != self.payload_kind {
@@ -760,6 +795,27 @@ pub fn build_canonical_aad(
     aad
 }
 
+/// Writes the Ed25519 signature transcript prefix into `buf`, reserving 4 zero bytes for the
+/// big-endian ciphertext length immediately before returning `ct_offset`.
+fn write_signature_transcript_prefix(
+    buf: &mut Vec<u8>,
+    version: u8,
+    payload_kind: EnvelopePayloadKind,
+    aad: &[u8],
+    sender_pubkey_hex: &str,
+    nonce_24: &[u8; 24],
+) -> usize {
+    buf.extend_from_slice(b"SINGULARITY-SYNC-SIG-V1");
+    buf.push(version);
+    buf.push(payload_kind.tag_byte());
+    append_len_prefixed(buf, aad);
+    append_len_prefixed(buf, sender_pubkey_hex.as_bytes());
+    buf.extend_from_slice(nonce_24);
+    buf.extend_from_slice(&[0u8; 4]);
+    buf.len()
+}
+
+#[cfg(test)]
 fn build_signature_transcript(
     version: u8,
     payload_kind: EnvelopePayloadKind,
@@ -855,11 +911,9 @@ impl EncryptedFolderBackend {
         Ok(final_path)
     }
 
-    /// Scans the directory and reads all `*.singularity-delta.enc` envelopes in deterministic order.
-    ///
-    /// Symlinks, non-regular files, oversized files, and individually corrupted JSON files are
-    /// skipped rather than aborting synchronization of the remaining valid envelopes.
-    pub fn read_all_envelopes(&self) -> Result<Vec<SealedSyncEnvelope>, TransportError> {
+    /// Returns sorted candidate `*.singularity-delta.enc` file paths (filtering filenames before
+    /// any `symlink_metadata` syscall).
+    pub(crate) fn sorted_envelope_paths(&self) -> Result<Vec<PathBuf>, TransportError> {
         if !self.root_dir.exists() {
             return Ok(Vec::new());
         }
@@ -868,55 +922,112 @@ impl EncryptedFolderBackend {
             let Ok(entry) = entry else {
                 continue;
             };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            if name.starts_with('.') || !name.ends_with(ENCRYPTED_DELTA_EXTENSION) {
                 continue;
             }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if !name.starts_with('.') && name.ends_with(ENCRYPTED_DELTA_EXTENSION) {
-                    paths.push(path);
-                }
-            }
+            paths.push(entry.path());
         }
         paths.sort();
+        Ok(paths)
+    }
 
+    /// Reads and deserializes a single regular `.singularity-delta.enc` file using a reusable
+    /// scratch buffer, performing a single `symlink_metadata` check and enforcing
+    /// `MAX_ENVELOPE_WIRE_BYTES`.
+    pub(crate) fn read_envelope_file(
+        path: &Path,
+        scratch: &mut Vec<u8>,
+    ) -> Option<SealedSyncEnvelope> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        scratch.clear();
+        let est = (meta.len() as usize).min(64 * 1024);
+        if scratch.capacity() < est {
+            scratch.reserve(est - scratch.len());
+        }
+        file.take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
+            .read_to_end(scratch)
+            .ok()?;
+        if scratch.len() > MAX_ENVELOPE_WIRE_BYTES {
+            return None;
+        }
+        serde_json::from_slice::<SealedSyncEnvelope>(scratch).ok()
+    }
+
+    /// Scans the directory and reads all `*.singularity-delta.enc` envelopes in deterministic order.
+    ///
+    /// Symlinks, non-regular files, oversized files, and individually corrupted JSON files are
+    /// skipped rather than aborting synchronization of the remaining valid envelopes.
+    pub fn read_all_envelopes(&self) -> Result<Vec<SealedSyncEnvelope>, TransportError> {
+        let paths = self.sorted_envelope_paths()?;
         let mut envelopes = Vec::with_capacity(paths.len());
-        let mut bytes = Vec::with_capacity(4096);
-        for path in paths {
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                continue;
+        let mut scratch = Vec::with_capacity(4096);
+        for path in &paths {
+            if let Some(env) = Self::read_envelope_file(path, &mut scratch) {
+                envelopes.push(env);
             }
-            let Ok(file) = File::open(&path) else {
-                continue;
-            };
-            bytes.clear();
-            let est = (meta.len() as usize).min(64 * 1024);
-            if bytes.capacity() < est {
-                bytes.reserve(est - bytes.len());
-            }
-            if file
-                .take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-            {
-                continue;
-            }
-            if bytes.len() > MAX_ENVELOPE_WIRE_BYTES {
-                continue;
-            }
-            let Ok(env) = serde_json::from_slice::<SealedSyncEnvelope>(&bytes) else {
-                continue;
-            };
-            envelopes.push(env);
         }
         Ok(envelopes)
     }
+}
+
+const CANONICAL_KIND_TAG_STREAMS: [(&str, &str); 11] = [
+    ("_bookmarks", "crdt:bookmarks"),
+    ("_history", "crdt:history"),
+    ("_open_tabs", "crdt:open_tabs"),
+    ("_tab_groups_and_workspaces", "crdt:tab_groups_and_workspaces"),
+    ("_vault_credentials", "crdt:vault_credentials"),
+    ("_extensions", "crdt:extensions"),
+    ("_settings", "crdt:settings"),
+    ("_themes_and_boosts", "crdt:themes_and_boosts"),
+    ("_keybinds_and_chains", "crdt:keybinds_and_chains"),
+    ("_zoom_and_site_prefs", "crdt:zoom_and_site_prefs"),
+    ("_send_tab", "send_tab"),
+];
+
+/// Strictly parses a canonical envelope filename generated by
+/// [`EncryptedFolderBackend::write_envelope_atomic`]:
+/// `{chain_prefix_12}_{device_id}_{kind_tag}_{seq:020}.singularity-delta.enc`.
+///
+/// Splits the suffix `_{kind_tag}_{seq:020}` against known tags so `device_id` may contain `_`.
+/// Returns `Some((device_id, replay_stream_str, seq))` only if the filename strictly matches
+/// `expected_chain_prefix` and the canonical schema.
+pub(crate) fn parse_canonical_envelope_filename<'a>(
+    file_name: &'a str,
+    expected_chain_prefix: &str,
+) -> Option<(&'a str, &'static str, u64)> {
+    if expected_chain_prefix.is_empty() {
+        return None;
+    }
+    let stem = file_name.strip_suffix(ENCRYPTED_DELTA_EXTENSION)?;
+    let (before_seq, seq_str) = stem.rsplit_once('_')?;
+    if seq_str.len() != 20 || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    let rest = before_seq
+        .strip_prefix(expected_chain_prefix)?
+        .strip_prefix('_')?;
+    for &(suffix, replay_stream) in &CANONICAL_KIND_TAG_STREAMS {
+        if let Some(device_id) = rest.strip_suffix(suffix) {
+            if !device_id.is_empty()
+                && device_id.len() <= 128
+                && device_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Some((device_id, replay_stream, seq));
+            }
+        }
+    }
+    None
 }
 
 /// UDP LAN discovery beacon identifying a peer on the same sync chain (carries zero secrets).
@@ -1091,9 +1202,12 @@ impl LanSyncTransport {
             )));
         }
 
-        let mut body = Vec::with_capacity(body_len.min(64 * 1024));
-        let mut filled = 0usize;
-        while filled < body_len {
+        // Grow incrementally from a bounded 4 KiB initial buffer using a 16 KiB stack read chunk
+        // so unauthenticated headers cannot trigger OOM and hot loops avoid resize/truncate overhead.
+        let mut body = Vec::with_capacity(body_len.min(4096));
+        let mut chunk = [0u8; 16 * 1024];
+        let mut last_timeout_update: Option<std::time::Instant> = None;
+        while body.len() < body_len {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return Err(TransportError::Io(std::io::Error::new(
@@ -1108,19 +1222,26 @@ impl LanSyncTransport {
                     "LAN TCP frame read exceeded overall deadline",
                 )));
             }
-            stream.set_read_timeout(Some(remaining))?;
-            // Grow incrementally in bounded 64 KiB steps so unauthenticated headers cannot trigger OOM
-            let step = (body_len - filled).min(64 * 1024);
-            body.resize(filled + step, 0);
-            let n = stream.read(&mut body[filled..filled + step])?;
+            let should_update_timeout = match last_timeout_update {
+                None => true,
+                Some(last) => {
+                    now.saturating_duration_since(last) >= Duration::from_millis(50)
+                        || remaining <= Duration::from_millis(200)
+                }
+            };
+            if should_update_timeout {
+                stream.set_read_timeout(Some(remaining))?;
+                last_timeout_update = Some(now);
+            }
+            let to_read = (body_len - body.len()).min(chunk.len());
+            let n = stream.read(&mut chunk[..to_read])?;
             if n == 0 {
                 return Err(TransportError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "Peer closed LAN TCP stream before completing frame",
                 )));
             }
-            filled += n;
-            body.truncate(filled);
+            body.extend_from_slice(&chunk[..n]);
         }
 
         let envelope: SealedSyncEnvelope = serde_json::from_slice(&body)
@@ -1184,5 +1305,260 @@ mod tests {
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 )
         ));
+    }
+
+    #[test]
+    fn zero_copy_signature_transcript_matches_reference_byte_for_byte() {
+        use crate::crdt::CrdtDocument;
+        use crate::mnemonic::SyncMnemonic;
+        use serde_json::json;
+
+        let mnemonic = SyncMnemonic::generate();
+        let master_keys = mnemonic.derive_master_keys();
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+
+        let mut doc = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        doc.upsert("dev_sig_1", "cred-1", json!({"pw": "s3cr3t"}), 1_234);
+        let delta_payload = SyncEnvelopePayload::CrdtDelta(doc.export_full_delta("dev_sig_1"));
+
+        let tab_payload = SyncEnvelopePayload::SendTab(SendTabPayload {
+            payload_id: "tab-01".to_string(),
+            url: "https://singularity.example/test".to_string(),
+            title: "Test Tab".to_string(),
+            media_time_sec: Some(42.25),
+            target_device_id: "*".to_string(),
+            sender_device_id: "dev_sig_1".to_string(),
+            created_at_ms: 5_678,
+        });
+
+        let cases = [
+            (SyncCollectionKind::VaultCredentials, 1u64, delta_payload),
+            (SyncCollectionKind::OpenTabs, 2u64, tab_payload),
+        ];
+
+        for (collection, seq, payload) in cases {
+            let env = SealedSyncEnvelope::seal(
+                &master_keys,
+                &sk,
+                "dev_sig_1",
+                collection,
+                seq,
+                &payload,
+            )
+            .expect("seal envelope");
+
+            let aad = build_canonical_aad(&env.chain_id, env.collection, &env.device_id, env.seq);
+            let nonce = decode_24_b64(&env.xnonce_base64).unwrap();
+            let ciphertext = decode_b64_zeroizing(&env.ciphertext_base64).unwrap();
+            let sig_bytes = decode_64_b64_sig(&env.signature_base64).unwrap();
+            let sig = Signature::from_bytes(&sig_bytes);
+
+            let reference = build_signature_transcript(
+                env.version,
+                env.payload_kind,
+                &aad,
+                &env.sender_pubkey_hex,
+                &nonce,
+                &ciphertext,
+            );
+
+            let mut inplace = Vec::new();
+            let ct_offset = write_signature_transcript_prefix(
+                &mut inplace,
+                env.version,
+                env.payload_kind,
+                &aad,
+                &env.sender_pubkey_hex,
+                &nonce,
+            );
+            inplace.extend_from_slice(&ciphertext);
+            let ct_len = (inplace.len() - ct_offset) as u32;
+            inplace[ct_offset - 4..ct_offset].copy_from_slice(&ct_len.to_be_bytes());
+
+            assert_eq!(inplace, reference);
+            vk.verify(&reference, &sig)
+                .expect("Ed25519 signature must match reference transcript byte-for-byte");
+
+            // Roundtrip unseal must recover exact payload
+            let registry = DeviceRegistry::new();
+            let mut replay_guard = ReplayGuard::new();
+            let unsealed = env
+                .unseal(&master_keys, &registry, &mut replay_guard)
+                .expect("unseal must succeed");
+            assert_eq!(unsealed, payload);
+        }
+
+        // Valid signature over a ciphertext shorter than 16-byte Poly1305 tag must fail with DecryptionFailed
+        let short_ct = [0xAAu8; 10];
+        let nonce = [0x11u8; 24];
+        let aad = build_canonical_aad(&master_keys.chain_id, SyncCollectionKind::Bookmarks, "dev_sig_1", 9);
+        let pubkey_hex = hex::encode(vk.as_bytes());
+        let transcript = build_signature_transcript(
+            SEALED_ENVELOPE_VERSION,
+            EnvelopePayloadKind::CrdtDelta,
+            &aad,
+            &pubkey_hex,
+            &nonce,
+            &short_ct,
+        );
+        let sig = sk.sign(&transcript);
+        let short_env = SealedSyncEnvelope {
+            version: SEALED_ENVELOPE_VERSION,
+            chain_id: master_keys.chain_id.clone(),
+            collection: SyncCollectionKind::Bookmarks,
+            payload_kind: EnvelopePayloadKind::CrdtDelta,
+            device_id: "dev_sig_1".to_string(),
+            sender_pubkey_hex: pubkey_hex,
+            seq: 9,
+            xnonce_base64: BASE64.encode(nonce),
+            ciphertext_base64: BASE64.encode(short_ct),
+            signature_base64: BASE64.encode(sig.to_bytes()),
+        };
+        let registry = DeviceRegistry::new();
+        let mut replay_guard = ReplayGuard::new();
+        assert!(matches!(
+            short_env.unseal(&master_keys, &registry, &mut replay_guard),
+            Err(TransportError::DecryptionFailed)
+        ));
+    }
+
+    #[test]
+    fn receive_envelope_tcp_512kib_fragmented_1kib_chunks() {
+        use crate::crdt::CrdtDocument;
+        use crate::mnemonic::SyncMnemonic;
+        use serde_json::json;
+
+        let mnemonic = SyncMnemonic::generate();
+        let master_keys = mnemonic.derive_master_keys();
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+
+        // Build a CRDT delta whose sealed JSON wire size is >= 512 KiB
+        let mut doc = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        let large_blob = "X".repeat(420 * 1024);
+        doc.upsert("dev-frag", "large-bm", json!({"blob": large_blob}), 10_000);
+        let payload = SyncEnvelopePayload::CrdtDelta(doc.export_full_delta("dev-frag"));
+        let env = SealedSyncEnvelope::seal(
+            &master_keys,
+            &sk,
+            "dev-frag",
+            SyncCollectionKind::Bookmarks,
+            1,
+            &payload,
+        )
+        .expect("seal 512 KiB envelope");
+
+        let wire_body = serde_json::to_vec(&env).unwrap();
+        assert!(
+            wire_body.len() >= 512 * 1024,
+            "expected >= 512 KiB wire envelope, got {} bytes",
+            wire_body.len()
+        );
+        assert!(wire_body.len() <= MAX_ENVELOPE_WIRE_BYTES);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let wire_body_clone = wire_body.clone();
+        let sender = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(LAN_FRAME_MAGIC).unwrap();
+            stream
+                .write_all(&(wire_body_clone.len() as u32).to_be_bytes())
+                .unwrap();
+            for chunk in wire_body_clone.chunks(1024) {
+                stream.write_all(chunk).unwrap();
+            }
+            stream.flush().unwrap();
+        });
+
+        let (received, _peer) = LanSyncTransport::receive_envelope_tcp(
+            &listener,
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .expect("receive 512 KiB fragmented envelope");
+        sender.join().unwrap();
+
+        assert_eq!(received, env);
+        let registry = DeviceRegistry::new();
+        let mut replay_guard = ReplayGuard::new();
+        let unsealed = received
+            .unseal(&master_keys, &registry, &mut replay_guard)
+            .expect("unseal received 512 KiB envelope");
+        assert_eq!(unsealed, payload);
+    }
+
+    #[test]
+    fn parse_canonical_envelope_filename_all_collections_and_edge_cases() {
+        let chain_prefix = "0123456789ab";
+        let device_id = "dev_with_under_scores_settings_1";
+
+        for kind in SyncCollectionKind::ALL {
+            let name = format!(
+                "{chain_prefix}_{device_id}_{}_{:020}{ENCRYPTED_DELTA_EXTENSION}",
+                kind.as_str(),
+                42u64
+            );
+            assert_eq!(
+                parse_canonical_envelope_filename(&name, chain_prefix),
+                Some((device_id, collection_replay_stream_str(kind), 42))
+            );
+        }
+
+        let send_tab_name = format!(
+            "{chain_prefix}_{device_id}_send_tab_{:020}{ENCRYPTED_DELTA_EXTENSION}",
+            u64::MAX
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(&send_tab_name, chain_prefix),
+            Some((device_id, "send_tab", u64::MAX))
+        );
+
+        // Edge cases that must return None (non-canonical)
+        assert_eq!(
+            parse_canonical_envelope_filename("000_corrupt.singularity-delta.enc", chain_prefix),
+            None
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(
+                &format!("ffffffffffff_{device_id}_bookmarks_{:020}{ENCRYPTED_DELTA_EXTENSION}", 1),
+                chain_prefix
+            ),
+            None
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(
+                &format!("{chain_prefix}_{device_id}_bookmarks_1{ENCRYPTED_DELTA_EXTENSION}"),
+                chain_prefix
+            ),
+            None
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(
+                &format!("{chain_prefix}__bookmarks_{:020}{ENCRYPTED_DELTA_EXTENSION}", 1),
+                chain_prefix
+            ),
+            None
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(
+                &format!("{chain_prefix}_{device_id}_unknown_tag_{:020}{ENCRYPTED_DELTA_EXTENSION}", 1),
+                chain_prefix
+            ),
+            None
+        );
+        assert_eq!(
+            parse_canonical_envelope_filename(
+                &format!("{chain_prefix}_{device_id}_bookmarks_99999999999999999999{ENCRYPTED_DELTA_EXTENSION}"),
+                chain_prefix
+            ),
+            None
+        );
     }
 }

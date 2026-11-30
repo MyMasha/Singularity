@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -654,6 +655,25 @@ impl CrdtDocument {
         }
     }
 
+    /// Purges all historical `Upsert` operations from `op_log` that are dominated by a tombstone
+    /// in `self.elements` for `VaultCredentials` in a single `O(O log E)` pass.
+    /// Removed `Upsert` payloads are automatically zeroized via `Drop for CrdtOperationKind`.
+    fn purge_all_dominated_vault_op_log_entries(&mut self) {
+        if self.collection != SyncCollectionKind::VaultCredentials {
+            return;
+        }
+        let elements = &self.elements;
+        self.op_log.retain(|_, logged| match &logged.kind {
+            CrdtOperationKind::Upsert {
+                item_id, timestamp, ..
+            } => match elements.get(item_id.as_str()).and_then(|s| s.remove.as_ref()) {
+                Some(rem_ts) => timestamp > rem_ts,
+                None => true,
+            },
+            CrdtOperationKind::Delete { .. } => true,
+        });
+    }
+
     fn is_dominated_vault_upsert(&self, kind: &CrdtOperationKind) -> bool {
         if self.collection != SyncCollectionKind::VaultCredentials {
             return false;
@@ -677,7 +697,11 @@ impl CrdtDocument {
         false
     }
 
-    fn apply_kind_to_elements(&mut self, kind: &CrdtOperationKind) {
+    fn apply_kind_to_elements_inner(
+        &mut self,
+        kind: &CrdtOperationKind,
+        purge_op_log_immediately: bool,
+    ) -> bool {
         match kind {
             CrdtOperationKind::Upsert {
                 item_id,
@@ -691,23 +715,42 @@ impl CrdtDocument {
                     state.apply_upsert(value, timestamp);
                     self.elements.insert(item_id.clone(), state);
                 }
+                false
             }
             CrdtOperationKind::Delete { item_id, timestamp } => {
                 if let Some(state) = self.elements.get_mut(item_id.as_str()) {
                     state.apply_delete(timestamp);
+                    if self.collection == SyncCollectionKind::VaultCredentials
+                        && !purge_op_log_immediately
+                        && state.is_tombstoned()
+                    {
+                        if let Some(mut old_add) = state.add.take() {
+                            zeroize_json_value(&mut old_add.value);
+                            old_add.value_digest_hex.zeroize();
+                        }
+                    }
                 } else {
                     let mut state = LwwElementState::default();
                     state.apply_delete(timestamp);
                     self.elements.insert(item_id.clone(), state);
                 }
-                self.purge_tombstoned_vault_item(item_id.as_str());
+                if self.collection == SyncCollectionKind::VaultCredentials {
+                    if purge_op_log_immediately {
+                        self.purge_tombstoned_vault_item(item_id.as_str());
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
 
-    /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
-    /// had not been seen previously.
-    pub fn apply_operation(&mut self, op: CrdtOperation) -> bool {
+    fn apply_operation_inner(
+        &mut self,
+        op: CrdtOperation,
+        purge_op_log_immediately: bool,
+    ) -> (bool, bool) {
         let key = (op.device_id.clone(), op.device_seq);
         let is_new = !self.op_log.contains_key(&key);
 
@@ -717,19 +760,30 @@ impl CrdtDocument {
         // For VaultCredentials, if an incoming Upsert is already dominated by a tombstone,
         // never retain its secret payload in `elements` or `op_log`.
         if self.is_dominated_vault_upsert(&op.kind) {
-            return false;
+            return (false, false);
         }
 
-        self.apply_kind_to_elements(&op.kind);
+        let saw_vault_delete =
+            self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
         if is_new {
             self.op_log.insert(key, op);
         }
-        is_new
+        (is_new, saw_vault_delete)
+    }
+
+    /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
+    /// had not been seen previously.
+    pub fn apply_operation(&mut self, op: CrdtOperation) -> bool {
+        self.apply_operation_inner(op, true).0
     }
 
     /// Applies an incoming `&CrdtOperation` without cloning it when already seen or dominated.
-    fn apply_operation_ref(&mut self, op: &CrdtOperation) -> bool {
+    fn apply_operation_ref_inner(
+        &mut self,
+        op: &CrdtOperation,
+        purge_op_log_immediately: bool,
+    ) -> (bool, bool) {
         let key = (op.device_id.clone(), op.device_seq);
         let is_new = !self.op_log.contains_key(&key);
 
@@ -737,15 +791,16 @@ impl CrdtDocument {
         self.observe_hlc_timestamp(op.timestamp());
 
         if self.is_dominated_vault_upsert(&op.kind) {
-            return false;
+            return (false, false);
         }
 
-        self.apply_kind_to_elements(&op.kind);
+        let saw_vault_delete =
+            self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
         if is_new {
             self.op_log.insert(key, op.clone());
         }
-        is_new
+        (is_new, saw_vault_delete)
     }
 
     /// Merges an incoming `CrdtDeltaPacket` into this document.
@@ -758,10 +813,16 @@ impl CrdtDocument {
             });
         }
         let mut newly_applied = 0usize;
+        let mut saw_vault_delete = false;
         for op in &delta.operations {
-            if self.apply_operation_ref(op) {
+            let (applied, deleted_vault) = self.apply_operation_ref_inner(op, false);
+            if applied {
                 newly_applied += 1;
             }
+            saw_vault_delete |= deleted_vault;
+        }
+        if saw_vault_delete {
+            self.purge_all_dominated_vault_op_log_entries();
         }
         self.vector_clock.merge(&delta.vector_clock);
         Ok(newly_applied)
@@ -776,10 +837,16 @@ impl CrdtDocument {
             });
         }
         let mut newly_applied = 0usize;
+        let mut saw_vault_delete = false;
         for op in delta.operations {
-            if self.apply_operation(op) {
+            let (applied, deleted_vault) = self.apply_operation_inner(op, false);
+            if applied {
                 newly_applied += 1;
             }
+            saw_vault_delete |= deleted_vault;
+        }
+        if saw_vault_delete {
+            self.purge_all_dominated_vault_op_log_entries();
         }
         self.vector_clock.merge(&delta.vector_clock);
         Ok(newly_applied)
@@ -800,27 +867,24 @@ impl CrdtDocument {
                 self.elements.insert(item_id.clone(), state.clone());
             }
         }
+        if self.collection == SyncCollectionKind::VaultCredentials {
+            for state in self.elements.values_mut() {
+                if state.is_tombstoned() {
+                    if let Some(mut old_add) = state.add.take() {
+                        zeroize_json_value(&mut old_add.value);
+                        old_add.value_digest_hex.zeroize();
+                    }
+                }
+            }
+        }
         for (key, op) in &other.op_log {
-            if !self.op_log.contains_key(key) {
+            self.observe_hlc_timestamp(op.timestamp());
+            if !self.op_log.contains_key(key) && !self.is_dominated_vault_upsert(&op.kind) {
                 self.op_log.insert(key.clone(), op.clone());
             }
-            self.observe_hlc_timestamp(op.timestamp());
         }
         if self.collection == SyncCollectionKind::VaultCredentials {
-            let tombstoned_ids: Vec<String> = self
-                .elements
-                .iter()
-                .filter_map(|(id, state)| {
-                    if state.is_tombstoned() {
-                        Some(id.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for id in tombstoned_ids {
-                self.purge_tombstoned_vault_item(&id);
-            }
+            self.purge_all_dominated_vault_op_log_entries();
         }
         self.vector_clock.merge(&other.vector_clock);
         if other.max_wall_ms > self.max_wall_ms {
@@ -838,12 +902,33 @@ impl CrdtDocument {
         origin_device_id: &str,
         peer_clock: &VectorClock,
     ) -> CrdtDeltaPacket {
-        let operations = self
-            .op_log
-            .values()
-            .filter(|op| op.device_seq > peer_clock.get(&op.device_id))
-            .cloned()
-            .collect();
+        let operations = if peer_clock.entries.is_empty() {
+            let mut ops = Vec::with_capacity(self.op_log.len());
+            ops.extend(
+                self.op_log
+                    .values()
+                    .filter(|op| op.device_seq > 0)
+                    .cloned(),
+            );
+            ops
+        } else {
+            let mut ops = Vec::new();
+            for (dev_id, &local_max_seq) in &self.vector_clock.entries {
+                let peer_seq = peer_clock.get(dev_id);
+                if local_max_seq <= peer_seq {
+                    continue;
+                }
+                let start = (dev_id.clone(), peer_seq + 1);
+                let end = (dev_id.clone(), u64::MAX);
+                for (_, op) in self
+                    .op_log
+                    .range((Bound::Included(start), Bound::Included(end)))
+                {
+                    ops.push(op.clone());
+                }
+            }
+            ops
+        };
         CrdtDeltaPacket {
             collection: self.collection,
             origin_device_id: origin_device_id.to_string(),
@@ -1016,5 +1101,227 @@ mod tests {
         assert!(doc.elements.get("cred-1").unwrap().add.is_none());
         let serialized_replayed = serde_json::to_string(&doc.export_full_delta("dev-1")).unwrap();
         assert!(!serialized_replayed.contains(secret));
+    }
+
+    #[test]
+    fn export_delta_since_exact_parity_across_clock_states() {
+        let mut doc = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+
+        // Multi-device interleaved operations across 4 devices
+        for i in 0..25u64 {
+            doc.upsert("dev-alpha", format!("a-{i}"), json!({"v": i}), 1_000 + i);
+        }
+        for i in 0..15u64 {
+            doc.upsert("dev-beta", format!("b-{i}"), json!({"v": i}), 2_000 + i);
+        }
+        doc.delete("dev-beta", "b-3", 2_500);
+        for i in 0..10u64 {
+            doc.upsert("dev-gamma", format!("g-{i}"), json!({"v": i}), 3_000 + i);
+        }
+        // Extreme sequence number u64::MAX on a 4th device
+        doc.apply_operation(CrdtOperation {
+            device_id: "dev-max".to_string(),
+            device_seq: u64::MAX,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "max-item".to_string(),
+                value: json!({"max": true}),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 9_999,
+                    logical_counter: 0,
+                    device_id: "dev-max".to_string(),
+                },
+            },
+        });
+
+        let reference_export = |d: &CrdtDocument, peer: &VectorClock| -> Vec<CrdtOperation> {
+            d.op_log
+                .values()
+                .filter(|op| op.device_seq > peer.get(&op.device_id))
+                .cloned()
+                .collect()
+        };
+
+        // 1. Empty clock
+        let empty = VectorClock::new();
+        assert_eq!(
+            doc.export_delta_since("dev-alpha", &empty).operations,
+            reference_export(&doc, &empty)
+        );
+        assert_eq!(
+            doc.export_delta_since("dev-alpha", &empty).operations.len(),
+            doc.op_log.len()
+        );
+
+        // 2. Equal clock (fully caught up) -> zero operations
+        let equal = doc.vector_clock.clone();
+        let equal_delta = doc.export_delta_since("dev-alpha", &equal);
+        assert!(equal_delta.operations.is_empty());
+        assert_eq!(equal_delta.operations, reference_export(&doc, &equal));
+
+        // 3. Partial multi-device clock: behind, caught up, ahead, unknown, and u64::MAX - 1
+        let mut partial = VectorClock::new();
+        partial.observe("dev-alpha", 10); // behind (local=25)
+        partial.observe("dev-beta", 16); // equal (local=16)
+        partial.observe("dev-gamma", 100); // ahead (local=10)
+        partial.observe("dev-unknown", 5); // unknown to doc
+        partial.observe("dev-max", u64::MAX - 1); // 1 behind u64::MAX
+        let partial_delta = doc.export_delta_since("dev-alpha", &partial);
+        assert_eq!(partial_delta.operations, reference_export(&doc, &partial));
+        // 15 ops from dev-alpha (11..=25) + 1 op from dev-max (u64::MAX)
+        assert_eq!(partial_delta.operations.len(), 16);
+        assert_eq!(partial_delta.operations.last().unwrap().device_seq, u64::MAX);
+
+        // 4. Peer clock at u64::MAX for multiple devices must not overflow
+        let mut max_clock = VectorClock::new();
+        max_clock.observe("dev-alpha", u64::MAX);
+        max_clock.observe("dev-beta", u64::MAX);
+        max_clock.observe("dev-gamma", 5);
+        max_clock.observe("dev-max", u64::MAX);
+        let max_delta = doc.export_delta_since("dev-alpha", &max_clock);
+        assert_eq!(max_delta.operations, reference_export(&doc, &max_clock));
+        assert_eq!(max_delta.operations.len(), 5);
+    }
+
+    #[test]
+    fn vault_credentials_batch_200_deletes_and_resurrection() {
+        // Build source document with 250 vault items
+        let mut base = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        for i in 0..250usize {
+            base.upsert(
+                "dev-1",
+                format!("cred-{i:03}"),
+                json!({"password": format!("SECRET_BATCH_{i:03}")}),
+                1_000 + i as u64,
+            );
+        }
+        let initial_delta = base.export_full_delta("dev-1");
+
+        // Build a single batch delta packet with 220 Delete ops from dev-2
+        let mut deleter = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        for i in 0..220usize {
+            deleter.delete("dev-2", format!("cred-{i:03}"), 5_000 + i as u64);
+        }
+        let delete_batch_delta = deleter.export_full_delta("dev-2");
+        assert_eq!(delete_batch_delta.operations.len(), 220);
+
+        // Verify all 3 merge paths: merge_delta, merge_delta_owned, merge_document
+        let mut via_ref = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        via_ref.merge_delta(&initial_delta).unwrap();
+        via_ref.merge_delta(&delete_batch_delta).unwrap();
+
+        let mut via_owned = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        via_owned.merge_delta_owned(initial_delta.clone()).unwrap();
+        via_owned
+            .merge_delta_owned(delete_batch_delta.clone())
+            .unwrap();
+
+        let mut via_doc = base.clone();
+        via_doc.merge_document(&deleter).unwrap();
+
+        for doc in [&via_ref, &via_owned, &via_doc] {
+            assert_eq!(doc.live_item_count(), 30);
+            let serialized = serde_json::to_string(&doc.export_full_delta("dev-1")).unwrap();
+            for i in 0..220usize {
+                let id = format!("cred-{i:03}");
+                assert!(doc.is_tombstoned(&id));
+                assert!(doc.elements.get(&id).unwrap().add.is_none());
+                assert!(!serialized.contains(&format!("SECRET_BATCH_{i:03}")));
+            }
+            for i in 220..250usize {
+                let id = format!("cred-{i:03}");
+                assert_eq!(
+                    doc.get(&id),
+                    Some(&json!({"password": format!("SECRET_BATCH_{i:03}")}))
+                );
+            }
+        }
+
+        // Resurrection: Delete(t=10) then Upsert(t=20) — plus older Upsert(t=5) purged
+        let mut r_doc = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        let mut r_delta_ops = Vec::new();
+        let old_secret = "OLD_PURGED_RESURRECT_SECRET";
+        let new_secret = "NEW_LIVE_RESURRECT_SECRET";
+
+        r_delta_ops.push(CrdtOperation {
+            device_id: "dev-r".to_string(),
+            device_seq: 1,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "cred-res".to_string(),
+                value: json!({"password": old_secret}),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 5,
+                    logical_counter: 0,
+                    device_id: "dev-r".to_string(),
+                },
+            },
+        });
+        r_delta_ops.push(CrdtOperation {
+            device_id: "dev-r".to_string(),
+            device_seq: 2,
+            kind: CrdtOperationKind::Delete {
+                item_id: "cred-res".to_string(),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 10,
+                    logical_counter: 0,
+                    device_id: "dev-r".to_string(),
+                },
+            },
+        });
+        r_delta_ops.push(CrdtOperation {
+            device_id: "dev-r".to_string(),
+            device_seq: 3,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "cred-res".to_string(),
+                value: json!({"password": new_secret}),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 20,
+                    logical_counter: 0,
+                    device_id: "dev-r".to_string(),
+                },
+            },
+        });
+        let mut r_clock = VectorClock::new();
+        r_clock.observe("dev-r", 3);
+        let r_packet = CrdtDeltaPacket {
+            collection: SyncCollectionKind::VaultCredentials,
+            origin_device_id: "dev-r".to_string(),
+            vector_clock: r_clock,
+            operations: r_delta_ops,
+        };
+
+        r_doc.merge_delta(&r_packet).unwrap();
+        assert!(!r_doc.is_tombstoned("cred-res"));
+        assert_eq!(
+            r_doc.get("cred-res"),
+            Some(&json!({"password": new_secret}))
+        );
+        let exported = serde_json::to_string(&r_doc.export_full_delta("dev-r")).unwrap();
+        assert!(
+            !exported.contains(old_secret),
+            "dominated pre-delete secret must be purged from op_log"
+        );
+        assert!(
+            exported.contains(new_secret),
+            "resurrected post-delete secret must survive in op_log"
+        );
+
+        // Also test merge_document resurrection where doc_a has Delete(t=10) and doc_b has Upsert(t=20)
+        let mut doc_del = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        doc_del.upsert("dev-a", "cred-x", json!({"password": old_secret}), 5);
+        doc_del.delete("dev-a", "cred-x", 10);
+        let mut doc_add = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        doc_add.upsert("dev-b", "cred-x", json!({"password": new_secret}), 20);
+
+        let mut merged_ab = doc_del.clone();
+        merged_ab.merge_document(&doc_add).unwrap();
+        let mut merged_ba = doc_add.clone();
+        merged_ba.merge_document(&doc_del).unwrap();
+
+        for m in [&merged_ab, &merged_ba] {
+            assert_eq!(m.get("cred-x"), Some(&json!({"password": new_secret})));
+            let json_out = serde_json::to_string(&m.export_full_delta("dev-a")).unwrap();
+            assert!(!json_out.contains(old_secret));
+            assert!(json_out.contains(new_secret));
+        }
     }
 }
