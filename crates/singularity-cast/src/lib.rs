@@ -1309,8 +1309,130 @@ fn extract_ip_and_port_from_http_url(url: &str) -> Option<(IpAddr, u16)> {
     }
 }
 
+fn is_valid_media_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+fn parse_ipv4_number(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u32::from_str_radix(&part[1..], 8).ok()
+    } else {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    }
+}
+
+/// Parses canonical or WHATWG/`inet_aton` non-canonical IPv4 representations
+/// (decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, short-form `127.1`, `0`).
+/// Returns `Some((ip, is_canonical))` where `is_canonical` is `true` only for standard
+/// 4-octet decimal notation accepted by `Ipv4Addr::from_str`.
+fn parse_extended_ipv4(host: &str) -> Option<(Ipv4Addr, bool)> {
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return Some((v4, true));
+    }
+    let mut vals = [0u32; 4];
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count == 4 || part.is_empty() {
+            return None;
+        }
+        vals[count] = parse_ipv4_number(part)?;
+        count += 1;
+    }
+    let ipv4_u32 = match count {
+        1 => vals[0],
+        2 if vals[0] <= 0xff && vals[1] <= 0x00ff_ffff => (vals[0] << 24) | vals[1],
+        3 if vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xffff => {
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        4 if vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xff && vals[3] <= 0xff => {
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+        _ => return None,
+    };
+    Some((Ipv4Addr::from(ipv4_u32), false))
+}
+
+/// Returns `true` if `host`'s final label is numeric or `0x`-hex (WHATWG "ends in a number"),
+/// which is never a valid public DNS TLD and indicates a malformed or obfuscated IPv4 literal.
+fn host_ends_in_number(host: &str) -> bool {
+    let Some(last) = host.rsplit('.').next() else {
+        return false;
+    };
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        return hex.is_empty() || hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_forbidden_media_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || a == 0                                // 0.0.0.0/8 ("this network")
+        || v4.is_private()                       // RFC1918 (10/8, 172.16/12, 192.168/16)
+        || v4.is_link_local()                    // 169.254/16 (incl. cloud metadata)
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || a >= 240                              // 240.0.0.0/4 reserved
+}
+
+fn is_forbidden_media_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_forbidden_media_ipv4(v4);
+    }
+    let segs = v6.segments();
+    let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1);
+    let is_siit = segs[0..6] == [0, 0, 0, 0, 0xFFFF, 0];
+    let embedded_v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xFE00) == 0xFC00 // fc00::/7 Unique Local
+        || (segs[0] & 0xFFC0) == 0xFE80 // fe80::/10 Link-Local
+        || (segs[0] & 0xFFC0) == 0xFEC0 // fec0::/10 Deprecated Site-Local
+        || (is_ipv4_compat && is_forbidden_media_ipv4(embedded_v4))
+        || is_siit
+        || (segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2..6] == [0, 0, 0, 0]) // NAT64 64:ff9b::/96
+        || (segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001)          // NAT64 64:ff9b:1::/48
+        || segs[0] == 0x2002                                                      // 6to4
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)                               // Teredo
+}
+
 fn validate_media_url(url: &str) -> Result<(), CastError> {
-    if url.len() <= 10 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.len() <= 10
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
     }
     let rest = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
@@ -1320,15 +1442,49 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
     } else {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
     };
-    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let authority = rest.split(&['/', '\\', '?', '#'][..]).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
     }
-    let host = if let Some(b) = authority.strip_prefix('[') {
-        b.split_once(']').map(|(h, _)| h).unwrap_or("")
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ip_str, after)) = bracketed.split_once(']') else {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(CastError::InvalidMediaUrl(url.to_string()));
+            };
+            if !is_valid_media_port(port_str) {
+                return Err(CastError::InvalidMediaUrl(url.to_string()));
+            }
+        }
+        // Reject Zone-IDs (e.g. `%eth0` / `%25eth0`) and any non-canonical IPv6 bracket literal
+        if ip_str.contains('%') {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        }
+        let Ok(v6) = ip_str.parse::<Ipv6Addr>() else {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        };
+        if is_forbidden_media_ipv6(v6) {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        }
+        return Ok(());
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
+    let host = if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') || !is_valid_media_port(port_str) {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        }
+        h
     } else {
-        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+        authority
     };
+    if host.contains('%') || host.starts_with('.') || host.contains("..") {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
     let host_clean = host.trim_end_matches('.');
     if host_clean.is_empty()
         || host_clean.eq_ignore_ascii_case("localhost")
@@ -1336,34 +1492,14 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
     {
         return Err(CastError::InvalidMediaUrl(url.to_string()));
     }
-    if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        let is_forbidden_v4 = |v4: Ipv4Addr| {
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        };
-        let forbidden = match ip {
-            IpAddr::V4(v4) => is_forbidden_v4(v4),
-            IpAddr::V6(v6) => {
-                let segs = v6.segments();
-                let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0]
-                    && !(segs[6] == 0 && segs[7] <= 1);
-                let is_siit = segs[0..6] == [0, 0, 0, 0, 0xFFFF, 0];
-                let embedded_v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (segs[0] & 0xFFC0) == 0xFE80
-                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_v4)
-                    || (is_ipv4_compat && is_forbidden_v4(embedded_v4))
-                    || is_siit
-            }
-        };
-        if forbidden {
+    if let Some((v4, is_canonical)) = parse_extended_ipv4(host_clean) {
+        if !is_canonical || is_forbidden_media_ipv4(v4) {
             return Err(CastError::InvalidMediaUrl(url.to_string()));
         }
+        return Ok(());
+    }
+    if host_ends_in_number(host_clean) {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
     }
     Ok(())
 }
@@ -2042,5 +2178,66 @@ mod tests {
             ctrl.mullvad_lan_exception_target().unwrap().target_ip,
             legit_ip
         );
+    }
+
+    #[test]
+    fn security_validate_media_url_blocks_backslash_obfuscated_ipv4_and_ipv6_zone_id() {
+        for bad_media in [
+            // Backslash authority confusion (Chromium/Chromecast normalizes '\' to '/')
+            "http://127.0.0.1\\setup/eureka_info",
+            "http://169.254.169.254\\latest/meta-data/",
+            "http://localhost\\setup/eureka_info",
+            // WHATWG / inet_aton non-canonical IPv4 literals (decimal, hex, octal, short-form, 0)
+            "http://2130706433:8008/setup/eureka_info",
+            "http://0x7f000001:8008/setup/eureka_info",
+            "http://0177.0.0.1:8008/setup/eureka_info",
+            "http://127.1:8008/setup/eureka_info",
+            "http://2852039166/latest/meta-data/",
+            "http://0:8008/setup",
+            "http://0x08080808/video.mp4",
+            "http://134744072/video.mp4",
+            "http://010.010.010.010/video.mp4",
+            "http://127.0.0.08/setup",
+            // 0.0.0.0/8, RFC1918 private, CGNAT 100.64/10
+            "http://0.1.2.3:8008/setup",
+            "http://10.0.0.1/video.mp4",
+            "http://172.16.0.1/video.mp4",
+            "http://192.168.1.1/video.mp4",
+            "http://100.64.0.1/video.mp4",
+            // IPv6 Zone-ID, ULA, IPv4-mapped private/0.0.0.0/8
+            "http://[fe80::1%25eth0]/video.mp4",
+            "http://[fe80::1%eth0]/video.mp4",
+            "http://[2606:4700:4700::1111%25eth0]/video.mp4",
+            "http://[fc00::1]/video.mp4",
+            "http://[::ffff:10.0.0.1]/video.mp4",
+            "http://[::ffff:0.1.2.3]/video.mp4",
+            // Invalid / empty / out-of-range ports and malformed brackets
+            "http://cdn.example:/video.mp4",
+            "http://cdn.example:0/video.mp4",
+            "http://cdn.example:65536/video.mp4",
+            "http://cdn.example:abc/video.mp4",
+            "http://[2606:4700:4700::1111]:/video.mp4",
+            "http://[2606:4700:4700::1111]:0/video.mp4",
+            "http://[2606:4700:4700::1111]evil/video.mp4",
+            "http://[2606:4700:4700::1111/video.mp4",
+        ] {
+            assert!(
+                matches!(validate_media_url(bad_media), Err(CastError::InvalidMediaUrl(_))),
+                "Expected SSRF/invalid media URL '{bad_media:?}' to be rejected"
+            );
+        }
+
+        // Legitimate public media URLs (domain, domain+port, canonical public IPv4/IPv6) remain accepted
+        for ok_media in [
+            "https://cdn.example/video.mp4",
+            "https://cdn.example:8443/live/stream.m3u8",
+            "http://93.184.216.34:8080/video.mp4",
+            "https://[2606:4700:4700::1111]:443/video.mp4",
+        ] {
+            assert!(
+                validate_media_url(ok_media).is_ok(),
+                "Expected legitimate media URL '{ok_media:?}' to be accepted"
+            );
+        }
     }
 }
