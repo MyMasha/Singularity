@@ -4,6 +4,7 @@
 //! Template Routing Rules, and Mark-of-the-Web (MOTW `Zone.Identifier` / `user.xdg.origin.url`).
 
 use crate::blocker::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
+use crate::dns::{host_ends_in_ipv4_number, parse_non_canonical_ipv4};
 use crate::tabs::wildcard_match;
 use crate::threat_guard::{ThreatGuard, ThreatVerdict};
 use serde::{Deserialize, Serialize};
@@ -834,11 +835,12 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
         return Err("Disallowed download URL scheme (only http/https permitted)".to_string());
     };
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return Err("Invalid download URL authority or embedded credentials".into());
     }
     let host = normalize_host_cow(trimmed);
     if host.is_empty()
+        || host.contains('%')
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -850,18 +852,24 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
         if is_disallowed_download_ip(ip) {
             return Err(format!("Blocked private/loopback/metadata IP '{}'", ip));
         }
-    } else if let Some(v4) = host
-        .parse::<u32>()
-        .ok()
-        .or_else(|| {
-            host.strip_prefix("0x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-        })
-        .map(std::net::Ipv4Addr::from)
-    {
+    } else if host.contains(':') {
+        return Err(format!("Blocked malformed IPv6 download host '{}'", host));
+    } else if let Some(v4) = parse_non_canonical_ipv4(&host) {
         if is_disallowed_download_ip(std::net::IpAddr::V4(v4)) {
-            return Err(format!("Blocked obfuscated private/loopback IP '{}'", v4));
+            return Err(format!(
+                "Blocked obfuscated private/loopback IP '{}' (resolved '{}')",
+                host, v4
+            ));
         }
+        return Err(format!(
+            "Blocked non-canonical/obfuscated IPv4 download host '{}'",
+            host
+        ));
+    } else if host_ends_in_ipv4_number(&host) {
+        return Err(format!(
+            "Blocked malformed/overflowing numeric IPv4 download host '{}'",
+            host
+        ));
     }
     Ok(())
 }
@@ -1547,7 +1555,12 @@ impl DownloadManager {
         let Some(rec) = self.records.iter_mut().find(|r| r.id == id) else {
             return false;
         };
-        if matches!(rec.state, DownloadState::Completed | DownloadState::Canceled) {
+        if matches!(
+            rec.state,
+            DownloadState::Completed
+                | DownloadState::Canceled
+                | DownloadState::BlockedDanger { .. }
+        ) {
             return false;
         }
         rec.state = DownloadState::Canceled;
@@ -1566,6 +1579,9 @@ impl DownloadManager {
             rec.state,
             DownloadState::Failed { .. } | DownloadState::Canceled
         ) {
+            return false;
+        }
+        if rec.danger_level.should_auto_block() || validate_download_url(&rec.url).is_err() {
             return false;
         }
         rec.retry_count = rec.retry_count.saturating_add(1);
@@ -1846,7 +1862,9 @@ impl DownloadManager {
                     rec.referring_page_url.as_deref(),
                     None,
                 );
-                if !recomputed.is_safe() {
+                if !recomputed.is_safe()
+                    && (!rec.danger_level.should_auto_block() || recomputed.should_auto_block())
+                {
                     rec.danger_level = recomputed;
                 }
                 let dest_ok = rec.destination_path.trim().is_empty()
@@ -1896,7 +1914,9 @@ impl DownloadManager {
                 rec.referring_page_url.as_deref(),
                 None,
             );
-            if !recomputed.is_safe() {
+            if !recomputed.is_safe()
+                && (!rec.danger_level.should_auto_block() || recomputed.should_auto_block())
+            {
                 rec.danger_level = recomputed;
             }
             if rec.auto_open
@@ -2632,5 +2652,137 @@ mod tests {
         for p in restored.tracked_destination_paths() {
             assert!(is_safe_download_destination_path(&p));
         }
+    }
+
+    #[test]
+    fn test_validate_download_url_blocks_non_canonical_ipv4_and_ipv6_zone_id_ssrf() {
+        for bad_url in [
+            "http://127.1:48760/api/secret",
+            "http://0177.0.0.1:48760/",
+            "http://017700000001/",
+            "http://0x7f.0.0.1/",
+            "http://169.254.43518/latest/meta-data/",
+            "http://[::1%25lo]:48760/",
+            "http://[fe80::1%25eth0]:48760/",
+            "https://01.1.1.1/file.zip",
+            "https://16843009/file.zip",
+            "http://9999999999/file.zip",
+            "http://256.0.0.1/file.zip",
+            "http://08.0.0.1/file.zip",
+        ] {
+            assert!(
+                validate_download_url(bad_url).is_err(),
+                "expected anti-SSRF Err for {}",
+                bad_url
+            );
+        }
+
+        for good_url in [
+            "https://1.1.1.1/file.zip",
+            "https://dns.quad9.net/file.zip",
+            "https://s3.amazonaws.com/bucket/archive.tar.gz",
+            "https://[2606:4700:4700::1111]/file.zip",
+        ] {
+            assert!(
+                validate_download_url(good_url).is_ok(),
+                "expected Ok for legitimate URL {}",
+                good_url
+            );
+        }
+    }
+
+    #[test]
+    fn test_blocked_danger_cannot_be_bypassed_via_cancel_and_retry() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl", 4);
+        let guard = ThreatGuard::default();
+
+        // 1. Malware URL auto-blocked into BlockedDanger cannot be canceled or retried
+        let malware_id = mgr.enqueue_download(
+            "https://malware.testing.google.test/payload.exe",
+            "payload.exe",
+            None,
+            Some("application/octet-stream"),
+            Some(4096),
+            false,
+            Some(&guard),
+            1_700_000_000,
+        );
+        assert!(matches!(
+            mgr.get(malware_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+        assert!(!mgr.cancel(malware_id, 1_700_000_001));
+        assert!(!mgr.retry(malware_id, 1_700_000_002));
+        assert!(matches!(
+            mgr.get(malware_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+
+        // 2. Non-canonical SSRF URL and Unicode RLO spoofing also stay BlockedDanger
+        let ssrf_id = mgr.enqueue_download(
+            "http://127.1:48760/api/secret",
+            "secret.json",
+            None,
+            None,
+            Some(512),
+            false,
+            Some(&guard),
+            1_700_000_003,
+        );
+        assert!(matches!(
+            mgr.get(ssrf_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+        assert!(!mgr.cancel(ssrf_id, 1_700_000_004));
+        assert!(!mgr.retry(ssrf_id, 1_700_000_005));
+        assert!(matches!(
+            mgr.get(ssrf_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+
+        let rlo_id = mgr.enqueue_download(
+            "https://example.org/file",
+            "invoice_\u{202E}fdp.exe",
+            None,
+            None,
+            Some(512),
+            false,
+            Some(&guard),
+            1_700_000_006,
+        );
+        assert!(matches!(
+            mgr.get(rlo_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+        assert!(!mgr.cancel(rlo_id, 1_700_000_007));
+        assert!(!mgr.retry(rlo_id, 1_700_000_008));
+        assert!(matches!(
+            mgr.get(rlo_id).unwrap().state,
+            DownloadState::BlockedDanger { .. }
+        ));
+
+        // 3. Defense-in-depth on imported records: even if a persisted record was tampered to
+        // Canceled/Failed, retry() must refuse auto-blocked danger levels and invalid URLs.
+        let mut tampered = mgr.export_records();
+        for rec in &mut tampered {
+            rec.state = DownloadState::Canceled;
+        }
+        // Also tamper an SSRF record's danger_level to Safe to verify validate_download_url() guard
+        let mut tampered_ssrf = tampered[1].clone();
+        tampered_ssrf.id = 777;
+        tampered_ssrf.danger_level = DownloadDangerLevel::Safe;
+        tampered_ssrf.state = DownloadState::Failed {
+            reason: "tampered".into(),
+        };
+        tampered.push(tampered_ssrf);
+
+        let mut restored = DownloadManager::new("/tmp/singularity-dl", 4);
+        restored.import_records(tampered);
+        assert!(!restored.retry(malware_id, 1_700_000_010));
+        assert!(!restored.retry(ssrf_id, 1_700_000_011));
+        assert!(!restored.retry(rlo_id, 1_700_000_012));
+        assert!(!restored.retry(777, 1_700_000_013));
+        assert_eq!(restored.active_count(), 0);
+        assert_eq!(restored.queued_count(), 0);
     }
 }

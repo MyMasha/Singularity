@@ -553,13 +553,13 @@ impl EncryptedDnsResolver {
         }
         let normalized = if let Some(rest) = ep.strip_prefix("https://") {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || authority.contains('@') {
+            if authority.is_empty() || authority.contains('@') || authority.contains('%') {
                 return Err("Invalid DoH HTTPS endpoint authority".into());
             }
             ep.to_string()
         } else if let Some(rest) = ep.strip_prefix("quic://") {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || authority.contains('@') {
+            if authority.is_empty() || authority.contains('@') || authority.contains('%') {
                 return Err("Invalid DoQ endpoint authority".into());
             }
             let host = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -583,6 +583,7 @@ impl EncryptedDnsResolver {
 
         let host = normalize_host_cow(&normalized);
         if host.is_empty()
+            || host.contains('%')
             || host == "localhost"
             || host.ends_with(".localhost")
             || host.ends_with(".local")
@@ -594,6 +595,24 @@ impl EncryptedDnsResolver {
             if is_disallowed_doh_ip(ip) {
                 return Err(format!("Refusing private/loopback DoH endpoint IP '{}'", ip));
             }
+        } else if host.contains(':') {
+            return Err(format!("Refusing malformed IPv6 DoH endpoint '{}'", host));
+        } else if let Some(v4) = parse_non_canonical_ipv4(&host) {
+            if is_disallowed_doh_ip(IpAddr::V4(v4)) {
+                return Err(format!(
+                    "Refusing obfuscated private/loopback DoH endpoint IP '{}' (resolved '{}')",
+                    host, v4
+                ));
+            }
+            return Err(format!(
+                "Refusing non-canonical/obfuscated IPv4 DoH endpoint '{}'",
+                host
+            ));
+        } else if host_ends_in_ipv4_number(&host) {
+            return Err(format!(
+                "Refusing malformed/overflowing numeric IPv4 DoH endpoint '{}'",
+                host
+            ));
         }
         Ok(normalized)
     }
@@ -825,6 +844,109 @@ impl EncryptedDnsResolver {
     pub fn primary_endpoint(&self) -> &str {
         &self.primary_doq_endpoint
     }
+}
+
+fn parse_ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let trimmed = hex.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(trimmed, 16).ok();
+    }
+    if part.len() >= 2 && part.starts_with('0') {
+        let oct = &part[1..];
+        if !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        let trimmed = oct.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(trimmed, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+/// Parses an IPv4 address using WHATWG URL / BSD `inet_aton` rules:
+/// 1..=4 dot-separated components in base 10, base 8 (`0...`), or base 16 (`0x...`/`0X...`),
+/// validating bounds `<= 255` for the first `n - 1` components and `<= (1 << (8 * (5 - n))) - 1`
+/// for the last component.
+pub(crate) fn parse_non_canonical_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_trailing_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_trailing_dot.is_empty() {
+        return None;
+    }
+
+    let mut values = [0u64; 4];
+    let mut count = 0usize;
+    for part in without_trailing_dot.split('.') {
+        if count >= 4 || part.is_empty() {
+            return None;
+        }
+        values[count] = parse_ipv4_number(part)?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+
+    for &v in &values[..count - 1] {
+        if v > 255 {
+            return None;
+        }
+    }
+
+    let last_bits = 8 * (5 - count);
+    let last_max = (1u64 << last_bits) - 1;
+    let last_val = values[count - 1];
+    if last_val > last_max {
+        return None;
+    }
+
+    let mut ip = last_val as u32;
+    for (idx, &v) in values[..count - 1].iter().enumerate() {
+        ip |= (v as u32) << (8 * (3 - idx));
+    }
+    Some(Ipv4Addr::from(ip))
+}
+
+/// Returns `true` if `host` ends in a numeric or `0x`-prefixed hex label per WHATWG URL §3.5.3,
+/// rejecting overflowing or malformed numeric IPv4 notations (e.g. `256.0.0.1`, `08.0.0.1`,
+/// `9999999999`, `0x100000000`, `127.0.0.0.1`) rather than treating them as DNS hostnames.
+pub(crate) fn host_ends_in_ipv4_number(host: &str) -> bool {
+    let trimmed = host.trim();
+    let without_trailing_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_trailing_dot.is_empty() {
+        return false;
+    }
+    let last = without_trailing_dot.rsplit('.').next().unwrap_or("");
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }
 
 fn is_disallowed_doh_ip(ip: IpAddr) -> bool {
@@ -2433,5 +2555,86 @@ mod tests {
         }"#;
         let parsed_json = parse_doh_json_response("legit.example", poisoned_json).unwrap();
         assert_eq!(parsed_json.ipv4_addresses, vec!["93.184.216.34"]);
+    }
+
+    #[test]
+    fn test_doh_endpoint_rejects_non_canonical_ipv4_and_ipv6_zone_id_ssrf() {
+        // Direct parser checks for WHATWG / inet_aton IPv4 notations
+        assert_eq!(
+            parse_non_canonical_ipv4("2130706433"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("0x7f000001"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("0X7F.0.0.1"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("0177.0.0.1"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("017700000001"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("127.1"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_non_canonical_ipv4("169.254.43518"),
+            Some(Ipv4Addr::new(169, 254, 169, 254))
+        );
+        // Overflowing / invalid notations must not parse as valid IPv4
+        assert_eq!(parse_non_canonical_ipv4("256.0.0.1"), None);
+        assert_eq!(parse_non_canonical_ipv4("127.16777216"), None);
+        assert_eq!(parse_non_canonical_ipv4("9999999999"), None);
+        assert_eq!(parse_non_canonical_ipv4("08.0.0.1"), None);
+        assert_eq!(parse_non_canonical_ipv4("dns.quad9.net"), None);
+
+        // Non-canonical IPv4, overflowing numeric hosts, and IPv6 Zone-IDs must be rejected
+        for bad_ep in [
+            "https://2130706433/dns-query",
+            "https://0x7f000001/dns-query",
+            "https://127.1/dns-query",
+            "https://0177.0.0.1/dns-query",
+            "https://017700000001/dns-query",
+            "https://0x7f.0.0.1/dns-query",
+            "https://169.254.43518/dns-query",
+            "https://[::1%25lo]/dns-query",
+            "https://[fe80::1%25eth0]/dns-query",
+            "quic://127.1:853",
+            "quic://[::1%25lo]:853",
+            "https://01.1.1.1/dns-query",
+            "https://16843009/dns-query",
+            "https://9999999999/dns-query",
+            "https://256.0.0.1/dns-query",
+            "https://08.0.0.1/dns-query",
+        ] {
+            let r = EncryptedDnsResolver::new(bad_ep);
+            assert!(
+                r.doh_endpoint_url().is_err(),
+                "expected anti-SSRF Err for {}",
+                bad_ep
+            );
+        }
+
+        // Canonical public IPv4/IPv6 and legitimate domains containing digits remain allowed
+        for good_ep in [
+            "https://1.1.1.1/dns-query",
+            "https://dns.quad9.net/dns-query",
+            "https://s3.amazonaws.com/dns-query",
+            "https://[2606:4700:4700::1111]/dns-query",
+        ] {
+            let r = EncryptedDnsResolver::new(good_ep);
+            assert!(
+                r.doh_endpoint_url().is_ok(),
+                "expected Ok for legitimate endpoint {}",
+                good_ep
+            );
+        }
     }
 }
