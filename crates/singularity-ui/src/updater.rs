@@ -2300,6 +2300,69 @@ pub fn execute_uninstall() -> Result<(), String> {
     execute_uninstall_with_mode(silent)
 }
 
+// Strict exact-name allowlist cleanup — zero wildcards, waits for the uninstaller PID to exit,
+// verifies `singularity.exe` presence first, and removes `locales` only if `libcef.dll` or
+// `resources.pak` existed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const PS_CLEANUP_SCRIPT: &str = r#"
+if ($env:SINGULARITY_UNINSTALL_PID) {
+    Wait-Process -Id ([int]$env:SINGULARITY_UNINSTALL_PID) -Timeout 30 -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 300
+$dir = $env:SINGULARITY_DEL_DIR
+if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }
+$exePath = Join-Path $dir 'singularity.exe'
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { exit 0 }
+$hasCef = (Test-Path -LiteralPath (Join-Path $dir 'libcef.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $dir 'resources.pak') -PathType Leaf)
+$allowedFiles = @(
+    'singularity.exe',
+    'singularity.ico',
+    'libcef.dll',
+    'chrome_elf.dll',
+    'libEGL.dll',
+    'libGLESv2.dll',
+    'd3dcompiler_47.dll',
+    'vk_swiftshader.dll',
+    'vulkan-1.dll',
+    'vk_swiftshader_icd.json',
+    'icudtl.dat',
+    'v8_context_snapshot.bin',
+    'snapshot_blob.bin',
+    'resources.pak',
+    'chrome_100_percent.pak',
+    'chrome_200_percent.pak',
+    'cef.pak',
+    'cef_100_percent.pak',
+    'cef_200_percent.pak',
+    'cef_extensions.pak',
+    'devtools_resources.pak',
+    'Launch-Singularity.bat',
+    'Update-Singularity.bat',
+    'Update-Singularity.ps1'
+)
+foreach ($name in $allowedFiles) {
+    $p = Join-Path $dir $name
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+if ($hasCef) {
+    $locDir = Join-Path $dir 'locales'
+    if (Test-Path -LiteralPath $locDir -PathType Container) {
+        $locItem = Get-Item -LiteralPath $locDir -Force -ErrorAction SilentlyContinue
+        if ($locItem -and -not ($locItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $locDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+if ((Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
+    Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+}
+"#;
+
 pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -2389,6 +2452,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
         }
 
+        let mut cleanup_install_dir: Option<PathBuf> = None;
         if let Ok(current_exe) = std::env::current_exe() {
             if let Some(install_dir) = current_exe.parent() {
                 // Only proceed if the install directory demonstrably contains `singularity.exe`.
@@ -2404,79 +2468,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
                             MOVEFILE_DELAY_UNTIL_REBOOT,
                         );
                     }
-
-                    // Strict exact-name allowlist cleanup — zero wildcards, verifies `singularity.exe`
-                    // presence first, and removes `locales` only if `libcef.dll` or `resources.pak` existed.
-                    const PS_CLEANUP_SCRIPT: &str = r#"
-Start-Sleep -Seconds 2
-$dir = $env:SINGULARITY_DEL_DIR
-if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }
-$exePath = Join-Path $dir 'singularity.exe'
-if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { exit 0 }
-$hasCef = (Test-Path -LiteralPath (Join-Path $dir 'libcef.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $dir 'resources.pak') -PathType Leaf)
-$allowedFiles = @(
-    'singularity.exe',
-    'singularity.ico',
-    'libcef.dll',
-    'chrome_elf.dll',
-    'libEGL.dll',
-    'libGLESv2.dll',
-    'd3dcompiler_47.dll',
-    'vk_swiftshader.dll',
-    'vulkan-1.dll',
-    'vk_swiftshader_icd.json',
-    'icudtl.dat',
-    'v8_context_snapshot.bin',
-    'snapshot_blob.bin',
-    'resources.pak',
-    'chrome_100_percent.pak',
-    'chrome_200_percent.pak',
-    'cef.pak',
-    'cef_100_percent.pak',
-    'cef_200_percent.pak',
-    'cef_extensions.pak',
-    'devtools_resources.pak',
-    'Launch-Singularity.bat',
-    'Update-Singularity.bat',
-    'Update-Singularity.ps1'
-)
-foreach ($name in $allowedFiles) {
-    $p = Join-Path $dir $name
-    if (Test-Path -LiteralPath $p -PathType Leaf) {
-        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-        if ($item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-if ($hasCef) {
-    $locDir = Join-Path $dir 'locales'
-    if (Test-Path -LiteralPath $locDir -PathType Container) {
-        $locItem = Get-Item -LiteralPath $locDir -Force -ErrorAction SilentlyContinue
-        if ($locItem -and -not ($locItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item -LiteralPath $locDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-if ((Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
-    Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-}
-"#;
-                    let _ = Command::new(system_powershell_path())
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-WindowStyle",
-                            "Hidden",
-                            "-Command",
-                            PS_CLEANUP_SCRIPT,
-                        ])
-                        .env("SINGULARITY_DEL_DIR", install_dir)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
+                    cleanup_install_dir = Some(install_dir.to_path_buf());
                 }
             }
         }
@@ -2490,6 +2482,25 @@ if ((Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Meas
                     MB_ICONINFORMATION,
                 );
             }
+        }
+
+        if let Some(install_dir) = cleanup_install_dir {
+            let _ = Command::new(system_powershell_path())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    PS_CLEANUP_SCRIPT,
+                ])
+                .env("SINGULARITY_DEL_DIR", &install_dir)
+                .env("SINGULARITY_UNINSTALL_PID", std::process::id().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
         return Ok(());
     }
@@ -2902,5 +2913,65 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Singularity-se
         }));
         run_pre_update_flush_hook();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_windows_uninstall_cleanup_waits_for_pid_and_spawns_after_messagebox() {
+        // 1. Cleanup PowerShell script waits for parent uninstaller PID instead of a fixed 2s race
+        assert!(
+            PS_CLEANUP_SCRIPT.contains("$env:SINGULARITY_UNINSTALL_PID"),
+            "PS_CLEANUP_SCRIPT must inspect SINGULARITY_UNINSTALL_PID"
+        );
+        assert!(
+            PS_CLEANUP_SCRIPT.contains(
+                "Wait-Process -Id ([int]$env:SINGULARITY_UNINSTALL_PID) -Timeout 30 -ErrorAction SilentlyContinue"
+            ),
+            "PS_CLEANUP_SCRIPT must wait for parent PID exit via Wait-Process"
+        );
+        assert!(
+            PS_CLEANUP_SCRIPT.contains("Start-Sleep -Milliseconds 300"),
+            "PS_CLEANUP_SCRIPT should sleep briefly after parent process exit"
+        );
+        assert!(
+            !PS_CLEANUP_SCRIPT.contains("Start-Sleep -Seconds 2"),
+            "PS_CLEANUP_SCRIPT must not rely on a blind 2s sleep"
+        );
+        // Existing exact-allowlist & reparse-point safety guards remain intact
+        assert!(PS_CLEANUP_SCRIPT.contains("$env:SINGULARITY_DEL_DIR"));
+        assert!(PS_CLEANUP_SCRIPT.contains("singularity.exe"));
+        assert!(PS_CLEANUP_SCRIPT.contains("ReparsePoint"));
+
+        // 2. Final interactive MessageBoxW MUST run BEFORE spawning powershell.exe with SINGULARITY_UNINSTALL_PID
+        let src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/updater.rs"),
+        )
+        .expect("read src/updater.rs");
+        let fn_start = src
+            .find("pub fn execute_uninstall_with_mode(")
+            .expect("execute_uninstall_with_mode definition");
+        let fn_end = src[fn_start..]
+            .find("#[cfg(test)]")
+            .map(|off| fn_start + off)
+            .expect("end of execute_uninstall_with_mode");
+        let fn_body = &src[fn_start..fn_end];
+
+        let msgbox_pos = fn_body
+            .find("Singularity has been uninstalled successfully.")
+            .expect("final uninstall confirmation MessageBoxW");
+        let ps_spawn_pos = fn_body
+            .find("Command::new(system_powershell_path())")
+            .expect("PowerShell cleanup spawn");
+        let pid_env_pos = fn_body
+            .find("\"SINGULARITY_UNINSTALL_PID\"")
+            .expect("SINGULARITY_UNINSTALL_PID env var");
+
+        assert!(
+            msgbox_pos < ps_spawn_pos,
+            "interactive uninstall confirmation MessageBoxW must precede spawning powershell.exe"
+        );
+        assert!(
+            ps_spawn_pos < pid_env_pos,
+            "PowerShell cleanup command must pass SINGULARITY_UNINSTALL_PID"
+        );
     }
 }
