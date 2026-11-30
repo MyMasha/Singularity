@@ -4,7 +4,7 @@
 //! and Complete `VaultHealthReport`.
 
 use crate::format::{VaultItem, VaultItemKind};
-use crate::matcher::{extract_etld_plus_one, parse_uri_components};
+use crate::matcher::parse_uri_ref;
 use crate::passkey::StoredPasskeyCredential;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -371,14 +372,22 @@ const OFFLINE_SITE_SECURITY_DIRECTORY: &[SiteSecuritySupport] = &[
     SiteSecuritySupport { domain: "x.com", supports_totp: true, supports_passkey: true, supports_hardware_key: true, documentation_url: "https://help.x.com/en/managing-your-account/two-factor-authentication" },
 ];
 
-/// Looks up offline 2FA / Passkey support for a domain (accepts `eTLD+1`, subdomain, or full URL).
-pub fn lookup_site_security_support(etld_plus_1_or_uri: &str) -> Option<SiteSecuritySupport> {
-    let normalized = extract_etld_plus_one(etld_plus_1_or_uri)
-        .unwrap_or_else(|| etld_plus_1_or_uri.trim().to_ascii_lowercase());
+#[inline]
+fn lookup_site_security_support_normalized(domain: &str) -> Option<SiteSecuritySupport> {
     OFFLINE_SITE_SECURITY_DIRECTORY
-        .binary_search_by_key(&normalized.as_str(), |entry| entry.domain)
+        .binary_search_by_key(&domain, |entry| entry.domain)
         .ok()
         .map(|idx| OFFLINE_SITE_SECURITY_DIRECTORY[idx])
+}
+
+/// Looks up offline 2FA / Passkey support for a domain (accepts `eTLD+1`, subdomain, or full URL).
+pub fn lookup_site_security_support(etld_plus_1_or_uri: &str) -> Option<SiteSecuritySupport> {
+    if let Some(parsed) = parse_uri_ref(etld_plus_1_or_uri) {
+        let normalized = parsed.etld_plus_one();
+        return lookup_site_security_support_normalized(normalized.as_ref());
+    }
+    let normalized = etld_plus_1_or_uri.trim().to_ascii_lowercase();
+    lookup_site_security_support_normalized(&normalized)
 }
 
 // ============================================================================
@@ -432,33 +441,44 @@ const KEYBOARD_SEQUENCES: &[&str] = &[
     "abcdefghijklmnopqrstuvwxyz",
 ];
 
+fn keyboard_4grams() -> &'static [u32] {
+    static KEYBOARD_4GRAMS: OnceLock<Vec<u32>> = OnceLock::new();
+    KEYBOARD_4GRAMS.get_or_init(|| {
+        let mut grams = Vec::new();
+        for &seq in KEYBOARD_SEQUENCES {
+            for w in seq.as_bytes().windows(4) {
+                let b0 = w[0].to_ascii_lowercase();
+                let b1 = w[1].to_ascii_lowercase();
+                let b2 = w[2].to_ascii_lowercase();
+                let b3 = w[3].to_ascii_lowercase();
+                grams.push(u32::from_ne_bytes([b0, b1, b2, b3]));
+                grams.push(u32::from_ne_bytes([b3, b2, b1, b0]));
+            }
+        }
+        grams.sort_unstable();
+        grams.dedup();
+        grams
+    })
+}
+
 fn detect_keyboard_pattern(password: &str) -> bool {
     let bytes = password.as_bytes();
     if bytes.len() < 4 {
         return false;
     }
+    let grams = keyboard_4grams();
     let mut fwd = Zeroizing::new([0u8; 4]);
-    let mut rev = Zeroizing::new([0u8; 4]);
     for w in bytes.windows(4) {
-        if !w.iter().all(|b| b.is_ascii()) {
+        if ((w[0] | w[1] | w[2] | w[3]) & 0x80) != 0 {
             continue;
         }
         fwd[0] = w[0].to_ascii_lowercase();
         fwd[1] = w[1].to_ascii_lowercase();
         fwd[2] = w[2].to_ascii_lowercase();
         fwd[3] = w[3].to_ascii_lowercase();
-        rev[0] = fwd[3];
-        rev[1] = fwd[2];
-        rev[2] = fwd[1];
-        rev[3] = fwd[0];
-        for &seq in KEYBOARD_SEQUENCES {
-            if seq
-                .as_bytes()
-                .windows(4)
-                .any(|sw| sw == fwd.as_slice() || sw == rev.as_slice())
-            {
-                return true;
-            }
+        let key = u32::from_ne_bytes(*fwd);
+        if grams.binary_search(&key).is_ok() {
+            return true;
         }
     }
     false
@@ -528,19 +548,62 @@ fn decode_leetspeak(input: &str) -> Zeroizing<String> {
     out
 }
 
+struct LeetDictIndex {
+    prefix_bitset: [u64; 16],
+    by_prefix: HashMap<[u8; 5], Vec<&'static str>>,
+}
+
+#[inline]
+fn leet_prefix_bit(prefix: [u8; 5]) -> usize {
+    let mut h: u32 = 2_166_136_261;
+    for b in prefix {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    ((h ^ (h >> 16)) as usize) & 1023
+}
+
+fn leet_dict_index() -> &'static LeetDictIndex {
+    static LEET_DICT_INDEX: OnceLock<LeetDictIndex> = OnceLock::new();
+    LEET_DICT_INDEX.get_or_init(|| {
+        let mut prefix_bitset = [0u64; 16];
+        let mut by_prefix: HashMap<[u8; 5], Vec<&'static str>> = HashMap::new();
+        for &word in COMMON_BREACHED_PASSWORDS {
+            if word.len() >= 5 && word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let wb = word.as_bytes();
+                let prefix = [wb[0], wb[1], wb[2], wb[3], wb[4]];
+                let bit = leet_prefix_bit(prefix);
+                prefix_bitset[bit >> 6] |= 1u64 << (bit & 63);
+                by_prefix.entry(prefix).or_default().push(word);
+            }
+        }
+        LeetDictIndex {
+            prefix_bitset,
+            by_prefix,
+        }
+    })
+}
+
 fn detect_leetspeak_dictionary_word(password: &str) -> bool {
     let deleeted = decode_leetspeak(password);
+    let index = leet_dict_index();
     // Extract contiguous alphabetic tokens (len >= 5) from de-leeted string
     for token in deleeted.split(|c: char| !c.is_ascii_alphabetic()) {
-        if token.len() < 5 {
+        let tb = token.as_bytes();
+        if tb.len() < 5 {
             continue;
         }
-        for &word in COMMON_BREACHED_PASSWORDS {
-            if word.len() >= 5
-                && word.bytes().all(|b| b.is_ascii_alphabetic())
-                && token.contains(word)
-            {
-                return true;
+        for (offset, w) in tb.windows(5).enumerate() {
+            let prefix = [w[0], w[1], w[2], w[3], w[4]];
+            let bit = leet_prefix_bit(prefix);
+            if (index.prefix_bitset[bit >> 6] & (1u64 << (bit & 63))) == 0 {
+                continue;
+            }
+            if let Some(candidates) = index.by_prefix.get(&prefix) {
+                let tail = &tb[offset..];
+                if candidates.iter().any(|&word| tail.starts_with(word.as_bytes())) {
+                    return true;
+                }
             }
         }
     }
@@ -669,6 +732,9 @@ pub fn generate_vault_health_report(
 ) -> VaultHealthReport {
     let mut ephemeral_hmac_key = [0u8; 32];
     OsRng.fill_bytes(&mut ephemeral_hmac_key);
+    let base_mac = HmacSha256::new_from_slice(&ephemeral_hmac_key)
+        .expect("HMAC-SHA256 accepts 32-byte key");
+    ephemeral_hmac_key.zeroize();
 
     let mut total_logins = 0usize;
     let mut breached_count = 0usize;
@@ -682,16 +748,22 @@ pub fn generate_vault_health_report(
     // Map ephemeral HMAC-SHA256(password) -> Vec<(item_id, item_name)>
     let mut reuse_buckets: HashMap<[u8; 32], Vec<(&str, &str)>> = HashMap::new();
 
-    let active_passkey_rps: Vec<String> = passkeys
-        .iter()
-        .filter(|pk| !pk.is_trashed())
-        .map(|pk| pk.rp_id.to_ascii_lowercase())
-        .collect();
-    let active_passkey_ids: HashSet<&str> = passkeys
-        .iter()
-        .filter(|pk| !pk.is_trashed())
-        .map(|pk| pk.credential_id_hex.as_str())
-        .collect();
+    // Pre-index active passkey RP IDs and all dot-separated parent suffixes for O(1) lookup
+    let mut active_passkey_rp_domains: HashSet<String> = HashSet::new();
+    let mut active_passkey_ids: HashSet<&str> = HashSet::new();
+    for pk in passkeys {
+        if pk.is_trashed() {
+            continue;
+        }
+        active_passkey_ids.insert(pk.credential_id_hex.as_str());
+        let rp_lower = pk.rp_id.to_ascii_lowercase();
+        for (idx, b) in rp_lower.bytes().enumerate() {
+            if b == b'.' && idx + 1 < rp_lower.len() {
+                active_passkey_rp_domains.insert(rp_lower[idx + 1..].to_string());
+            }
+        }
+        active_passkey_rp_domains.insert(rp_lower);
+    }
 
     for item in items {
         if item.is_trashed() {
@@ -735,8 +807,7 @@ pub fn generate_vault_health_report(
 
         // 2. Ephemeral HMAC-SHA256 reuse fingerprinting (never stores raw password as key)
         if !login.password.is_empty() {
-            let mut mac = HmacSha256::new_from_slice(&ephemeral_hmac_key)
-                .expect("HMAC-SHA256 accepts 32-byte key");
+            let mut mac = base_mac.clone();
             mac.update(login.password.as_bytes());
             let mut tag = [0u8; 32];
             tag.copy_from_slice(&mac.finalize().into_bytes());
@@ -763,12 +834,22 @@ pub fn generate_vault_health_report(
             });
         }
 
-        // 4. Insecure HTTP URLs
-        let has_insecure_http = login.uris.iter().any(|u| {
-            parse_uri_components(&u.uri)
-                .map(|p| p.scheme.as_deref() == Some("http") && !p.is_secure)
-                .unwrap_or(false)
-        });
+        // 4. Insecure HTTP URLs + capture primary URI parse once (0 alloc on normalized ASCII URLs)
+        let mut has_insecure_http = false;
+        let mut primary_parsed = None;
+        for (idx, u) in login.uris.iter().enumerate() {
+            if idx > 0 && has_insecure_http {
+                break;
+            }
+            if let Some(p) = parse_uri_ref(&u.uri) {
+                if p.scheme.as_deref() == Some("http") && !p.is_secure {
+                    has_insecure_http = true;
+                }
+                if idx == 0 {
+                    primary_parsed = Some(p);
+                }
+            }
+        }
         if has_insecure_http {
             insecure_http_count += 1;
             issues.push(VaultHealthIssue {
@@ -780,10 +861,11 @@ pub fn generate_vault_health_report(
             });
         }
 
-        // 5. Offline 2fa.directory & passkeys.directory checks
-        let primary_domain = login.primary_uri().and_then(extract_etld_plus_one);
-        if let Some(ref domain) = primary_domain {
-            if let Some(support) = lookup_site_security_support(domain) {
+        // 5. Offline 2fa.directory & passkeys.directory checks (reusing parsed primary URI)
+        if let Some(ref parsed_primary) = primary_parsed {
+            let domain = parsed_primary.etld_plus_one();
+            let domain_str = domain.as_ref();
+            if let Some(support) = lookup_site_security_support_normalized(domain_str) {
                 let has_totp = login
                     .totp_secret_base32
                     .as_deref()
@@ -807,12 +889,7 @@ pub fn generate_vault_health_report(
                     .passkey_ids
                     .iter()
                     .any(|id| active_passkey_ids.contains(id.as_str()))
-                    || active_passkey_rps.iter().any(|rp| {
-                        rp == domain
-                            || (rp.len() > domain.len()
-                                && rp.ends_with(domain.as_str())
-                                && rp.as_bytes()[rp.len() - domain.len() - 1] == b'.')
-                    });
+                    || active_passkey_rp_domains.contains(domain_str);
                 if support.supports_passkey && !has_passkey {
                     missing_passkey_count += 1;
                     issues.push(VaultHealthIssue {
@@ -829,8 +906,6 @@ pub fn generate_vault_health_report(
             }
         }
     }
-
-    ephemeral_hmac_key.zeroize();
 
     // Collect reused password groups
     let mut reused_groups: Vec<Vec<String>> = Vec::new();
@@ -1056,5 +1131,211 @@ mod tests {
         active_pk.trashed_at = None;
         let report_active = generate_vault_health_report(&[item], &[active_pk], &bloom, now);
         assert_eq!(report_active.missing_passkey_count, 0);
+    }
+
+    #[test]
+    fn test_keyboard_4gram_index_parity_azerty_qwerty_forward_reverse_and_diceware() {
+        fn naive_detect_keyboard(password: &str) -> bool {
+            let bytes = password.as_bytes();
+            if bytes.len() < 4 {
+                return false;
+            }
+            for w in bytes.windows(4) {
+                if !w.iter().all(|b| b.is_ascii()) {
+                    continue;
+                }
+                let fwd = [
+                    w[0].to_ascii_lowercase(),
+                    w[1].to_ascii_lowercase(),
+                    w[2].to_ascii_lowercase(),
+                    w[3].to_ascii_lowercase(),
+                ];
+                let rev = [fwd[3], fwd[2], fwd[1], fwd[0]];
+                for &seq in KEYBOARD_SEQUENCES {
+                    if seq.as_bytes().windows(4).any(|sw| sw == fwd || sw == rev) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // Every direct and reversed 4-gram from every AZERTY/QWERTY/digit/alpha sequence must match
+        for &seq in KEYBOARD_SEQUENCES {
+            for w in seq.as_bytes().windows(4) {
+                let fwd_str = std::str::from_utf8(w).unwrap();
+                let rev_str: String = fwd_str.chars().rev().collect();
+                let fwd_wrapped = format!("X#{}#Y", fwd_str.to_ascii_uppercase());
+                let rev_wrapped = format!("X#{}#Y", rev_str);
+                assert!(
+                    detect_keyboard_pattern(&fwd_wrapped),
+                    "missed forward 4-gram {:?}",
+                    fwd_str
+                );
+                assert!(
+                    detect_keyboard_pattern(&rev_wrapped),
+                    "missed reverse 4-gram {:?}",
+                    rev_str
+                );
+            }
+        }
+
+        let corpus = [
+            "",
+            "abc",
+            "éàùî",
+            "AzErTy99",
+            "ytreza99",
+            "PoIuYtRe",
+            "mlkjhgf",
+            "NBVCXZ",
+            "1Q2W3E4R",
+            "4r3e2w1q",
+            "09876",
+            "zyxw",
+            "correct-horse-battery-staple",
+            "velvet-falcon-harbor-prism-92",
+            "k9#Vx!mP4$qL8&nR2*wZ7^cB",
+            "M0nt@gne-Lumi3re-V0y@ge-48!",
+        ];
+        for &pwd in &corpus {
+            assert_eq!(
+                detect_keyboard_pattern(pwd),
+                naive_detect_keyboard(pwd),
+                "keyboard pattern parity mismatch for {:?}",
+                pwd
+            );
+        }
+
+        // Diceware passphrases should have no keyboard patterns
+        assert!(!detect_keyboard_pattern("correct-horse-battery-staple"));
+        assert!(!detect_keyboard_pattern("velvet-falcon-harbor-prism-92"));
+    }
+
+    #[test]
+    fn test_leetspeak_bitset_index_parity_and_diceware() {
+        fn naive_detect_leetspeak(password: &str) -> bool {
+            let deleeted = decode_leetspeak(password);
+            for token in deleeted.split(|c: char| !c.is_ascii_alphabetic()) {
+                if token.len() < 5 {
+                    continue;
+                }
+                for &word in COMMON_BREACHED_PASSWORDS {
+                    if word.len() >= 5
+                        && word.bytes().all(|b| b.is_ascii_alphabetic())
+                        && token.contains(word)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // Every alphabetic breached word (len >= 5) must match directly and when embedded
+        for &word in COMMON_BREACHED_PASSWORDS {
+            let embedded = format!("zz{}qq", word);
+            assert_eq!(
+                detect_leetspeak_dictionary_word(word),
+                naive_detect_leetspeak(word),
+                "leetspeak parity mismatch for breached word {:?}",
+                word
+            );
+            assert_eq!(
+                detect_leetspeak_dictionary_word(&embedded),
+                naive_detect_leetspeak(&embedded),
+                "leetspeak parity mismatch for embedded word {:?}",
+                embedded
+            );
+        }
+
+        let samples = [
+            "",
+            "root",
+            "pass",
+            "P@55w0rd",
+            "M3g@Ch0c0l@t!",
+            "$un5h1n3",
+            "1l0v3y0u",
+            "4dm1n15tr@t0r",
+            "B0nj0ur99",
+            "M0td3p@553!",
+            "correct-horse-battery-staple",
+            "velvet-falcon-harbor-prism-92",
+            "k9#Vx!mP4$qL8&nR2*wZ7^cB",
+        ];
+        for &pwd in &samples {
+            assert_eq!(
+                detect_leetspeak_dictionary_word(pwd),
+                naive_detect_leetspeak(pwd),
+                "leetspeak parity mismatch for {:?}",
+                pwd
+            );
+        }
+
+        // Full weakness analysis on a Diceware passphrase should be clean
+        let bloom = OfflineBreachBloomFilter::default();
+        let diceware_weaknesses =
+            analyze_password_weaknesses("velvet-falcon-harbor-prism-92", &bloom);
+        assert!(
+            diceware_weaknesses.is_empty(),
+            "Strong Diceware passphrase should not trigger weaknesses: {:?}",
+            diceware_weaknesses
+        );
+    }
+
+    #[test]
+    fn test_vault_health_report_passkey_subdomain_rp_and_multi_uri_http() {
+        use crate::passkey::PasskeyAlgorithm;
+
+        let bloom = OfflineBreachBloomFilter::default();
+        let now = 2_000_000_000u64;
+
+        let make_pk = |id: &str, rp: &str, trashed: bool| StoredPasskeyCredential {
+            credential_id_hex: id.into(),
+            rp_id: rp.into(),
+            user_handle_hex: "0102".into(),
+            user_display_name: "Alice".into(),
+            public_key_hex: "aa".into(),
+            secret_seed_hex: "bb".into(),
+            sign_count: 1,
+            algorithm: PasskeyAlgorithm::Ed25519,
+            rp_name: rp.into(),
+            user_name: "alice".into(),
+            created_at_unix: now - 100,
+            last_used_at_unix: None,
+            linked_item_id: None,
+            trashed_at: if trashed { Some(now - 5) } else { None },
+            audit_log: Vec::new(),
+        };
+
+        let mut gh = LoginPayload::default();
+        gh.username = "alice".into();
+        gh.password = "k9#Vx!mP4$qL8&nR2*wZ7^cB".into();
+        gh.totp_secret_base32 = Some("JBSWY3DPEHPK3PXP".into());
+        gh.uris = vec![
+            VaultUriEntry::base_domain("https://gist.github.com/alice"),
+            VaultUriEntry::base_domain("http://legacy.github.com/old"),
+        ];
+        let gh_item = VaultItem::new("gh", "GitHub", VaultItemKind::Login(gh), now);
+
+        // Subdomain RP ("AUTH.Sub.GitHub.COM") must satisfy passkey check for eTLD+1 "github.com",
+        // while secondary HTTP URI still triggers InsecureHttp.
+        let sub_pk = make_pk("pk-sub", "AUTH.Sub.GitHub.COM", false);
+        let report_sub = generate_vault_health_report(&[gh_item.clone()], &[sub_pk], &bloom, now);
+        assert_eq!(report_sub.missing_passkey_count, 0);
+        assert_eq!(report_sub.missing_2fa_count, 0);
+        assert_eq!(report_sub.insecure_http_count, 1);
+
+        // Lookalike RP without dot boundary ("evilgithub.com") and trashed subdomain RP must NOT match
+        let evil_pk = make_pk("pk-evil", "evilgithub.com", false);
+        let trashed_sub_pk = make_pk("pk-trashed", "auth.github.com", true);
+        let report_miss = generate_vault_health_report(
+            &[gh_item],
+            &[evil_pk, trashed_sub_pk],
+            &bloom,
+            now,
+        );
+        assert_eq!(report_miss.missing_passkey_count, 1);
     }
 }
