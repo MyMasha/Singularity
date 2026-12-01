@@ -1,0 +1,1225 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let mut rnd = [0u8; 6];
+        OsRng.fill_bytes(&mut rnd);
+        std::env::temp_dir().join(format!("{}_{}_{}", prefix, unix_now(), hex::encode(rnd)))
+    }
+
+    #[test]
+    fn test_roaming_singularity_encrypted_google_microsoft_tokens_roundtrip() {
+        let test_dir = unique_test_dir("singularity_roaming_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        {
+            let mut store = RoamingSingularityStore::open_at(test_dir.clone())
+                .expect("Initialize .singularity directory");
+
+            assert_eq!(
+                classify_auth_cookie(".google.com", "__Secure-1PSID"),
+                Some("Google")
+            );
+            assert_eq!(
+                classify_auth_cookie("login.microsoftonline.com", "ESTSAUTHPERSISTENT"),
+                Some("Microsoft")
+            );
+
+            store
+                .upsert_token(EncryptedAuthTokenRecord {
+                    id: "Google::.google.com::__Secure-1PSID".into(),
+                    provider: "Google".into(),
+                    domain: ".google.com".into(),
+                    path: "/".into(),
+                    token_name: "__Secure-1PSID".into(),
+                    secret_value: "g.a000secretGoogleSessionToken998877".into(),
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("lax".into()),
+                    host_only: false,
+                    expires_unix: Some(1_900_000_000),
+                    updated_unix: unix_now(),
+                    kind: "cookie_session".into(),
+                })
+                .expect("Encrypt Google token");
+
+            store
+                .upsert_token(EncryptedAuthTokenRecord {
+                    id: "Microsoft::login.live.com::WLSSC".into(),
+                    provider: "Microsoft".into(),
+                    domain: "login.live.com".into(),
+                    path: "/".into(),
+                    token_name: "WLSSC".into(),
+                    secret_value: "msft_live_encrypted_oauth_session_token_445566".into(),
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("none".into()),
+                    host_only: true,
+                    expires_unix: Some(1_900_000_000),
+                    updated_unix: unix_now(),
+                    kind: "cookie_session".into(),
+                })
+                .expect("Encrypt Microsoft token");
+
+            // Verify raw file on disk does NOT contain plaintext secrets
+            let raw_disk = std::fs::read_to_string(store.tokens_file_path()).unwrap();
+            assert!(!raw_disk.contains("g.a000secretGoogleSessionToken998877"));
+            assert!(!raw_disk.contains("msft_live_encrypted_oauth_session_token_445566"));
+        }
+
+        // Re-open store from disk and verify AEAD decryption restores both Google & Microsoft tokens
+        let reopened =
+            RoamingSingularityStore::open_at(test_dir.clone()).expect("Re-open .singularity");
+        assert_eq!(reopened.tokens.sessions.len(), 2);
+        assert!(reopened.tokens.sessions.iter().any(|t| {
+            t.provider == "Google"
+                && t.secret_value == "g.a000secretGoogleSessionToken998877"
+                && t.same_site.as_deref() == Some("lax")
+                && !t.host_only
+        }));
+        assert!(reopened.tokens.sessions.iter().any(|t| {
+            t.provider == "Microsoft"
+                && t.secret_value == "msft_live_encrypted_oauth_session_token_445566"
+                && t.same_site.as_deref() == Some("none")
+                && t.host_only
+        }));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_concurrent_first_launch_never_corrupts_master_key_or_tokens() {
+        let test_dir = unique_test_dir("singularity_concurrent_init");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let dir = test_dir.clone();
+                std::thread::spawn(move || {
+                    let store = RoamingSingularityStore::open_at(dir)
+                        .expect("Concurrent first-launch open_at must never fail");
+                    store.master_key
+                })
+            })
+            .collect();
+
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|h| h.join().expect("Worker thread panicked"))
+            .collect();
+        for k in &keys[1..] {
+            assert_eq!(
+                k, &keys[0],
+                "All concurrent instances must converge on the exact same master key"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_is_valid_window_id_and_path_traversal_rejection() {
+        assert!(is_valid_window_id("win-1234-abcdef01"));
+        assert!(is_valid_window_id("Main_Window-0"));
+        assert!(is_valid_window_id(&"a".repeat(64)));
+
+        for bad in [
+            "",
+            &"a".repeat(65),
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "C:win",
+            "win\0id",
+            "win id",
+            "win.json",
+        ] {
+            assert!(
+                !is_valid_window_id(bad),
+                "Expected invalid window_id to be rejected: {:?}",
+                bad
+            );
+        }
+
+        let test_dir = unique_test_dir("singularity_winid_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let res = store.save_window_session_for(
+            "../escaped_session",
+            &[],
+            &[],
+            0,
+            WindowGeometry::default(),
+            false,
+            true,
+        );
+        assert!(res.is_err(), "Path traversal window_id must return Err");
+        assert!(!test_dir.join("escaped_session.json").exists());
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets_on_all_sensitive_structs() {
+        let token_secret = "SUPER_SECRET_OAUTH_TOKEN_XYZ_987654";
+        let mullvad_secret = "1122334455667788";
+        let transfer_secret = "PEER_TRANSFER_TOKEN_SECRET_ABC";
+
+        let rec = EncryptedAuthTokenRecord {
+            id: "id-1".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "SID".into(),
+            secret_value: token_secret.into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("strict".into()),
+            host_only: true,
+            expires_unix: None,
+            updated_unix: 100,
+            kind: "cookie_session".into(),
+        };
+        let rec_dbg = format!("{:?}", rec);
+        assert!(rec_dbg.contains("[REDACTED]"));
+        assert!(!rec_dbg.contains(token_secret));
+
+        let plain = RoamingTokensPlaintext {
+            sessions: vec![rec],
+            saved_mullvad_account: Some(mullvad_secret.into()),
+        };
+        let plain_dbg = format!("{:?}", plain);
+        assert!(plain_dbg.contains("[REDACTED]"));
+        assert!(!plain_dbg.contains(token_secret));
+        assert!(!plain_dbg.contains(mullvad_secret));
+
+        let desc = LiveWindowDescriptor {
+            window_id: "win-1".into(),
+            pid: 42,
+            port: 9999,
+            hwnd: 1,
+            transfer_token: transfer_secret.into(),
+            updated_unix: 100,
+        };
+        let desc_dbg = format!("{:?}", desc);
+        assert!(desc_dbg.contains("[REDACTED]"));
+        assert!(!desc_dbg.contains(transfer_secret));
+
+        let env = EncryptedTokensEnvelope {
+            magic: TOKENS_ENVELOPE_MAGIC.into(),
+            xnonce_base64: "NONCE_RAW_LEAK".into(),
+            ciphertext_base64: "CIPHER_RAW_LEAK".into(),
+        };
+        let env_dbg = format!("{:?}", env);
+        assert!(env_dbg.contains("[REDACTED]"));
+        assert!(!env_dbg.contains("NONCE_RAW_LEAK"));
+        assert!(!env_dbg.contains("CIPHER_RAW_LEAK"));
+
+        let test_dir = unique_test_dir("singularity_dbg_store");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let store_dbg = format!("{:?}", store);
+        assert!(store_dbg.contains("master_key: \"[REDACTED]\""));
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_ad_and_tracker_domains_override_session_cookie_name_protection() {
+        assert_eq!(
+            classify_tracker_or_malicious_cookie(
+                ".doubleclick.net",
+                "__Secure-ad_session_token",
+                "val"
+            ),
+            Some(CookieThreatKind::Advertising)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("ads.google.com", "session_token", "val"),
+            Some(CookieThreatKind::Advertising)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie(".hotjar.com", "hj_session_token", "val"),
+            Some(CookieThreatKind::Tracker)
+        );
+        // First-party legitimate login/session cookies remain strictly protected
+        assert_eq!(
+            classify_tracker_or_malicious_cookie(".google.com", "__Secure-1PSID", "val"),
+            None
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("accounts.google.com", "SID", "val"),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_unix_kek_seed_v3_and_posix_kill_process_liveness() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
+
+        let test_dir = unique_test_dir("singularity_unix_kek_v3");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let key_path = test_dir.join("master.key");
+        save_unix_sealed_master_key(&key_path, &test_dir, &key).expect("Seal v3 master.key");
+
+        let seed_path = test_dir.join("kek.seed");
+        assert!(seed_path.is_file(), "Random 256-bit kek.seed must be created");
+        assert_eq!(std::fs::read(&seed_path).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&seed_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "kek.seed must have strict 0600 permissions");
+        }
+
+        let raw_key_json = std::fs::read_to_string(&key_path).unwrap();
+        let parsed: UnixSealedMasterKey = serde_json::from_str(&raw_key_json).unwrap();
+        assert_eq!(parsed.magic, UNIX_SEALED_KEY_MAGIC);
+        let dbg = format!("{:?}", parsed);
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&parsed.ciphertext_b64));
+
+        let recovered = read_unix_master_key(&key_path, &test_dir).expect("Unseal v3 master.key");
+        assert_eq!(recovered, key);
+
+        // Removing kek.seed must fail closed and NOT silently create a replacement seed.
+        std::fs::remove_file(&seed_path).unwrap();
+        assert!(read_unix_master_key(&key_path, &test_dir).is_err());
+        assert!(!seed_path.exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_ui_webview_slot_atomic_owner_pid_and_distinct_slots() {
+        let test_dir = unique_test_dir("singularity_slots_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store_a = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let mut store_b = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let slot_a = store_a.allocate_ui_webview_slot();
+        let slot_b = store_b.allocate_ui_webview_slot();
+        assert_ne!(slot_a, slot_b, "Distinct window instances must receive distinct slots");
+
+        let pid_str = std::process::id().to_string();
+        for (slot, win_id) in [(&slot_a, store_a.window_id()), (&slot_b, store_b.window_id())] {
+            let owner = std::fs::read_to_string(slot.join(".owner.pid")).unwrap();
+            assert!(!owner.trim().is_empty());
+            assert!(owner.contains(&pid_str));
+            assert!(owner.contains(win_id));
+        }
+
+        drop(store_a);
+        drop(store_b);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_profile_persist_worker_concurrent_multi_window_convergence() {
+        let dir_a = unique_test_dir("singularity_persist_a");
+        let dir_b = unique_test_dir("singularity_persist_b");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        let mut store_a = RoamingSingularityStore::open_at(dir_a.clone()).unwrap();
+        let mut store_b = RoamingSingularityStore::open_at(dir_b.clone()).unwrap();
+
+        store_a.profile.default_search_engine = "brave".into();
+        store_b.profile.default_search_engine = "startpage".into();
+        store_a.profile.saved_tabs.push(SavedTabEntry {
+            title: "Alpha".into(),
+            url: "https://alpha.example".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+        store_b.profile.saved_tabs.push(SavedTabEntry {
+            title: "Beta".into(),
+            url: "https://beta.example".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+
+        // Back-to-back async schedules for distinct windows must BOTH converge on disk.
+        store_a.schedule_save_profile();
+        store_b.schedule_save_profile();
+        store_b.flush_async_persistence();
+
+        let loaded_a = load_profile(&dir_a).unwrap();
+        let loaded_b = load_profile(&dir_b).unwrap();
+        assert_eq!(loaded_a.default_search_engine, "brave");
+        assert_eq!(loaded_b.default_search_engine, "startpage");
+        assert!(loaded_a.saved_tabs.iter().any(|t| t.url == "https://alpha.example"));
+        assert!(loaded_b.saved_tabs.iter().any(|t| t.url == "https://beta.example"));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn test_inter_process_file_lock_pid_nonce_and_drop_ownership_guard() {
+        let test_dir = unique_test_dir("singularity_lock_guard");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let lock_path = test_dir.join(".guard.lock");
+
+        // 1. Acquired lock writes `pid\nunix\npid:nonce\n` and cleans up on Drop
+        let active_token = {
+            let lock = InterProcessFileLock::acquire(&lock_path).expect("acquire fresh lock");
+            let raw = std::fs::read_to_string(&lock_path).expect("read live lock");
+            let (pid, ts, token) = parse_lock_file_metadata(&raw);
+            assert_eq!(pid, std::process::id());
+            assert!(ts > 0);
+            assert_eq!(token, Some(lock.owner_token.as_str()));
+            assert!(lock_file_matches_owner(&lock_path, &lock.owner_token));
+            assert!(!lock_file_matches_owner(&lock_path, "999999:deadbeef"));
+            lock.owner_token.clone()
+        };
+        assert!(!lock_path.exists(), "owned lock must be removed on Drop");
+
+        // 2. Stale lock from a dead PID is atomically reclaimed
+        std::fs::write(&lock_path, "4294967294\n1\n4294967294:stale0001\n").unwrap();
+        {
+            let lock = InterProcessFileLock::acquire(&lock_path).expect("reclaim stale lock");
+            assert_ne!(lock.owner_token, active_token);
+            assert!(lock_file_matches_owner(&lock_path, &lock.owner_token));
+
+            // 3. Dropping a stale/foreign lock guard with a different owner_token MUST NOT
+            //    delete the currently held lock file!
+            let foreign = InterProcessFileLock {
+                path: lock_path.clone(),
+                owner_token: "123456:foreign_nonce".to_string(),
+                #[cfg(target_os = "windows")]
+                handle: None,
+                _intra_guard: None,
+            };
+            drop(foreign);
+
+            assert!(
+                lock_path.exists(),
+                "dropping a non-owner lock guard must never delete another process's lock"
+            );
+            assert!(lock_file_matches_owner(&lock_path, &lock.owner_token));
+        }
+        assert!(!lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_persist_batch_sorts_by_gen_id_and_skips_stale_generations() {
+        let dir = PathBuf::from("test_root");
+        let mut last_written: HashMap<(PathBuf, String), u64> = HashMap::new();
+        last_written.insert((dir.clone(), "win-a".into()), 5);
+
+        let batch = vec![
+            (dir.clone(), "win-b".into(), UserProfile::default(), WindowGeometry::default(), 9),
+            (dir.clone(), "win-a".into(), UserProfile::default(), WindowGeometry::default(), 4),
+            (dir.clone(), "win-a".into(), UserProfile::default(), WindowGeometry::default(), 5),
+            (dir.clone(), "win-c".into(), UserProfile::default(), WindowGeometry::default(), 2),
+            (dir.clone(), "win-a".into(), UserProfile::default(), WindowGeometry::default(), 7),
+        ];
+
+        let ordered = sort_and_filter_persist_batch(batch, &last_written);
+        let gens: Vec<(&str, u64)> = ordered
+            .iter()
+            .map(|(_, wid, _, _, g)| (wid.as_str(), *g))
+            .collect();
+        assert_eq!(gens, vec![("win-c", 2), ("win-a", 7), ("win-b", 9)]);
+    }
+
+    #[test]
+    fn test_oauth_tokens_prevent_deleted_resurrection_and_stale_rotation_overwrite() {
+        let test_dir = unique_test_dir("singularity_token_merge_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mk_token = |id: &str, secret: &str, updated_unix: u64| EncryptedAuthTokenRecord {
+            id: id.into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "SID".into(),
+            secret_value: secret.into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(2_000_000_000),
+            updated_unix,
+            kind: "cookie_session".into(),
+        };
+
+        let mut store_a = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store_a
+            .upsert_token(mk_token("tok-1", "secret-v1", 1000))
+            .unwrap();
+        let mut store_b = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // 1. store_b rotates tok-1 to v2 (t=2000). A stale write from store_a must NOT clobber v2.
+        store_b
+            .upsert_token(mk_token("tok-1", "secret-v2", 2000))
+            .unwrap();
+        store_a
+            .upsert_token(mk_token("tok-1", "secret-v1-stale", 1500))
+            .unwrap();
+        let reopened1 = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let tok1 = reopened1
+            .tokens
+            .sessions
+            .iter()
+            .find(|t| t.id == "tok-1")
+            .expect("tok-1 present");
+        assert_eq!(tok1.secret_value, "secret-v2");
+        assert_eq!(tok1.updated_unix, 2000);
+
+        // 2. store_a deletes tok-1; store_b writes unrelated tok-2 (re-persisting its stale tok-1@2000);
+        //    store_a then upserts tok-3 and must NOT resurrect tok-1@2000.
+        assert_eq!(store_a.remove_tokens_by_provider_or_id("tok-1").unwrap(), 1);
+        store_b
+            .upsert_token(mk_token("tok-2", "other-secret", 2100))
+            .unwrap();
+        store_a
+            .upsert_token(mk_token("tok-3", "third-secret", 2200))
+            .unwrap();
+
+        let reopened2 = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            !reopened2.tokens.sessions.iter().any(|t| t.id == "tok-1"),
+            "Deleted token must not be resurrected by stale disk copy"
+        );
+        assert!(reopened2.tokens.sessions.iter().any(|t| t.id == "tok-2"));
+        assert!(reopened2.tokens.sessions.iter().any(|t| t.id == "tok-3"));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_google_transient_cookies_not_resurrected_and_snapshot_reconcile_prunes_deleted() {
+        let test_dir = unique_test_dir("singularity_google_cookie_reconcile");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        // 1. accounts.google.com and transient Google login cookies are protected from tracker
+        //    deletion AND flagged as non-resurrectable login-flow cookies.
+        assert!(is_google_accounts_domain("accounts.google.com"));
+        assert!(is_google_accounts_domain(".accounts.youtube.com"));
+        assert!(is_protected_session_or_functional_cookie(
+            "accounts.google.com",
+            "GAPS"
+        ));
+        assert!(is_protected_session_or_functional_cookie(
+            "accounts.google.com",
+            "GALX"
+        ));
+        assert!(is_protected_session_or_functional_cookie(
+            ".google.com",
+            "SIDCC"
+        ));
+        for (dom, name) in [
+            ("accounts.google.com", "__Host-GAPS"),
+            ("accounts.google.com", "GAPS"),
+            ("accounts.google.com", "GALX"),
+            (".accounts.google.com", "LSID"),
+            (".accounts.google.com", "__Host-1PLSID"),
+            (".accounts.google.com", "__Host-3PLSID"),
+            (".accounts.google.com", "ACCOUNT_CHOOSER"),
+            (".google.com", "LSID"),
+            (".google.com", "__Secure-1PSIDTS"),
+            (".google.com", "__Secure-3PSIDTS"),
+            (".google.com", "__Secure-1PSIDCC"),
+            (".google.com", "__Secure-3PSIDCC"),
+            (".google.com", "OTZ"),
+            (".google.com", "SMSV"),
+            (".google.com", "NID"),
+            (".google.com", "AEC"),
+            (".google.com", "SOCS"),
+        ] {
+            assert!(
+                is_transient_google_login_cookie(dom, name),
+                "Expected ({dom}, {name}) to be marked transient"
+            );
+        }
+        assert!(!is_transient_google_login_cookie(".google.com", "__Secure-1PSID"));
+        assert!(!is_transient_google_login_cookie(".google.com", "SID"));
+        // Host-only persistent accounts.google.com session cookies are allowed for encrypted backup
+        for name in ["LSID", "__Host-1PLSID", "__Host-3PLSID", "ACCOUNT_CHOOSER"] {
+            assert!(
+                !is_transient_google_login_cookie("accounts.google.com", name),
+                "Expected host-only (accounts.google.com, {name}) to be allowed for persistence"
+            );
+        }
+
+        let now = unix_now();
+        let future = Some(now as i64 + 86_400);
+        let past = Some(now as i64 - 60);
+
+        let mk = |id: &str, dom: &str, name: &str, secret: &str, exp: Option<i64>, ts: u64| {
+            EncryptedAuthTokenRecord {
+                id: id.into(),
+                provider: "Google".into(),
+                domain: dom.into(),
+                path: "/".into(),
+                token_name: name.into(),
+                secret_value: secret.into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("unspecified".into()),
+                host_only: !dom.starts_with('.'),
+                expires_unix: exp,
+                updated_unix: ts,
+                kind: "cookie_session".into(),
+            }
+        };
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // 2. upsert_tokens_batch must ignore transient Google login cookies, non-host-only
+        //    accounts.google.com cookies, and expired cookies while saving valid long-lived auth
+        //    cookies (including host-only accounts.google.com LSID).
+        let batch = vec![
+            mk("Google::.google.com::__Secure-1PSID", ".google.com", "__Secure-1PSID", "live-1", future, now),
+            mk("Google::.google.com::SID", ".google.com", "SID", "live-sid", future, now),
+            mk("Google::accounts.google.com::__Host-GAPS", "accounts.google.com", "__Host-GAPS", "gaps-1", future, now),
+            mk("Google::accounts.google.com::LSID", "accounts.google.com", "LSID", "lsid-1", future, now),
+            mk("Google::.accounts.google.com::LSID", ".accounts.google.com", "LSID", "bad-dot-lsid", future, now),
+            mk("Google::.google.com::HSID", ".google.com", "HSID", "expired-hsid", past, now),
+        ];
+        store.upsert_tokens_batch(batch).unwrap();
+        assert_eq!(store.tokens.sessions.len(), 3);
+        assert!(store.tokens.sessions.iter().any(|t| t.token_name == "__Secure-1PSID"));
+        assert!(store.tokens.sessions.iter().any(|t| t.token_name == "SID"));
+        assert!(store
+            .tokens
+            .sessions
+            .iter()
+            .any(|t| t.domain == "accounts.google.com" && t.token_name == "LSID"));
+
+        // 3. Full Chromium snapshot reconciliation prunes cookies that Chromium/Google deleted
+        //    so they can never be resurrected on next boot.
+        let remaining_live = vec![mk(
+            "Google::.google.com::__Secure-1PSID",
+            ".google.com",
+            "__Secure-1PSID",
+            "live-2",
+            future,
+            now + 10,
+        )];
+        store
+            .reconcile_cookie_tokens_snapshot(remaining_live, true)
+            .unwrap();
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened.tokens.sessions.len(), 1);
+        assert_eq!(reopened.tokens.sessions[0].token_name, "__Secure-1PSID");
+        assert_eq!(reopened.tokens.sessions[0].secret_value, "live-2");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_atomic_write_and_inter_process_lock_parallel_contention() {
+        let test_dir = unique_test_dir("singularity_win_lock_retry");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let target = test_dir.join("profile.json");
+        let lock_path = test_dir.join(".profile.lock");
+
+        let handles: Vec<_> = (0..12)
+            .map(|tid| {
+                let target = target.clone();
+                let lock_path = lock_path.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let _lock = InterProcessFileLock::acquire(&lock_path)
+                            .expect("InterProcessFileLock::acquire must not time out under intra-process contention");
+                        let payload = format!(r#"{{"tid":{},"iter":{}}}"#, tid, iter);
+                        atomic_write(&target, payload.as_bytes())
+                            .expect("atomic_write must succeed cleanly with Windows rename retry");
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert!(target.is_file(), "target file must exist after parallel writes");
+        #[cfg(not(unix))]
+        assert!(
+            !lock_path.exists(),
+            "InterProcessFileLock::drop must never leave an orphaned .lock file on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_master_key_fails_closed_when_tokens_enc_exists_without_key() {
+        let test_dir = unique_test_dir("singularity_master_key_fail_closed");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // Simulate existing encrypted tokens.enc while master key is missing/unavailable.
+        std::fs::write(test_dir.join("tokens.enc"), b"{\"magic\":\"encrypted\"}").unwrap();
+        let err = load_or_create_master_key(&test_dir)
+            .expect_err("must refuse regenerating master key when tokens.enc already exists");
+        assert!(
+            err.contains("tokens.enc"),
+            "unexpected fail-closed error: {err}"
+        );
+        #[cfg(target_os = "windows")]
+        assert!(!test_dir.join("master.dpapi").exists());
+        #[cfg(not(target_os = "windows"))]
+        assert!(!test_dir.join("master.key").exists());
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_nature_themes_surface_modes_and_profile_backwards_compat() {
+        for id in [
+            "singularity",
+            "soleil",
+            "pulsar",
+            "nebuleuse",
+            "eclipse",
+            "aurore",
+            "foret",
+            "ocean",
+            "riviere",
+            "montagnes",
+        ] {
+            assert!(is_valid_theme_id(id), "expected valid theme id: {id}");
+        }
+        assert!(!is_valid_theme_id("invalid_theme"));
+
+        for mode in ["trou_noir", "soleil_dark", "soleil_light"] {
+            assert!(is_valid_surface_mode(mode), "expected valid surface mode: {mode}");
+        }
+        assert!(!is_valid_surface_mode("invalid_surface"));
+
+        let legacy_json = r#"{
+            "onboarding_completed": true,
+            "default_search_engine": "ddg",
+            "strict_mullvad_killswitch": false,
+            "mullvad_auto_connect": false,
+            "mullvad_entry_relay": "se-got-wg-001",
+            "mullvad_exit_relay": "ch-zrh-wg-001",
+            "mullvad_multihop": true,
+            "bookmarks": [],
+            "history": [],
+            "saved_tabs": []
+        }"#;
+        let parsed: UserProfile = serde_json::from_str(legacy_json).expect("legacy UserProfile JSON must parse");
+        assert_eq!(parsed.surface_mode, "trou_noir");
+        assert!(!parsed.power_saver_mode);
+        assert!(!parsed.mullvad_linked);
+        assert!(parsed.mullvad_bypass_domains.is_empty());
+        assert!(parsed.adblock_disabled_domains.is_empty());
+        assert!(parsed.ignored_update_version.is_empty());
+        assert!(parsed.password_never_save_domains.is_empty());
+        assert!(parsed.password_dismiss_counts.is_empty());
+    }
+
+    #[test]
+    fn test_derive_hybrid_dynamic_master_key_distinct_and_nonzero() {
+        let key_a = derive_hybrid_dynamic_master_key();
+        let key_b = derive_hybrid_dynamic_master_key();
+        assert_ne!(*key_a, [0u8; 32], "derived master key A must be non-zero");
+        assert_ne!(*key_b, [0u8; 32], "derived master key B must be non-zero");
+        assert_ne!(
+            *key_a, *key_b,
+            "two calls to derive_hybrid_dynamic_master_key must produce distinct 256-bit keys"
+        );
+    }
+
+    #[test]
+    fn test_rotate_master_key_reencrypts_tokens_and_backup_without_session_loss() {
+        let test_dir = unique_test_dir("singularity_rotate_master_key");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let old_key = store.master_key;
+        let now = unix_now();
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.google.com::__Secure-1PSID".into(),
+                provider: "Google".into(),
+                domain: ".google.com".into(),
+                path: "/".into(),
+                token_name: "__Secure-1PSID".into(),
+                secret_value: "rotate-session-secret-xyz".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+
+        store.rotate_master_key().expect("rotate_master_key must succeed");
+        assert_ne!(store.master_key, old_key, "rotated master key must differ from previous key");
+        assert_ne!(store.master_key, [0u8; 32]);
+
+        // Re-opening from disk must unseal the rotated master key and decrypt tokens.enc intact
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened.master_key, store.master_key);
+        assert_eq!(reopened.tokens.sessions.len(), 1);
+        assert_eq!(reopened.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        // Corrupt primary tokens.enc -> tokens.enc.bak must also decrypt under the rotated key
+        std::fs::write(store.tokens_file_path(), b"{corrupted").unwrap();
+        let reopened_bak = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened_bak.tokens.sessions.len(), 1);
+        assert_eq!(reopened_bak.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        // Corrupt both tokens.enc and tokens.enc.bak -> tokens.pre-update.enc must also decrypt
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupted").unwrap();
+        let reopened_pre = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened_pre.tokens.sessions.len(), 1);
+        assert_eq!(reopened_pre.tokens.sessions[0].secret_value, "rotate-session-secret-xyz");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_tokens_redundant_backup_pre_update_and_downloads_history_persistence() {
+        let test_dir = unique_test_dir("singularity_tokens_backup_and_dl_history");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::accounts.google.com::LSID".into(),
+                provider: "Google".into(),
+                domain: "accounts.google.com".into(),
+                path: "/".into(),
+                token_name: "LSID".into(),
+                secret_value: "lsid-secret-v1".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: true,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        assert!(store.tokens_file_path().is_file());
+        assert!(store.tokens_backup_file_path().is_file());
+
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+
+        // Corrupt primary tokens.enc -> must recover from tokens.enc.bak
+        std::fs::write(store.tokens_file_path(), b"{truncated").unwrap();
+        let recovered_from_bak = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(recovered_from_bak.tokens.sessions.len(), 1);
+        assert_eq!(recovered_from_bak.tokens.sessions[0].secret_value, "lsid-secret-v1");
+
+        // Corrupt both tokens.enc and tokens.enc.bak -> must recover from tokens.pre-update.enc
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupt").unwrap();
+        let recovered_from_pre = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(recovered_from_pre.tokens.sessions.len(), 1);
+        assert_eq!(recovered_from_pre.tokens.sessions[0].secret_value, "lsid-secret-v1");
+
+        // Lightweight downloads_history.json round-trip
+        let mut dm = singularity_core::DownloadManager::default();
+        dm.enqueue_download(
+            "https://example.org/file.pdf",
+            "file.pdf",
+            None,
+            Some("application/pdf"),
+            Some(2048),
+            true,
+            None,
+            now,
+        );
+        store.save_downloads_history(dm.records()).unwrap();
+        let loaded_dl = store.load_downloads_history();
+        assert_eq!(loaded_dl.len(), 1);
+        assert_eq!(loaded_dl[0].filename, "file.pdf");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_s1_pre_update_backup_purged_on_delete_clear_startup_and_transient_upsert_filtered() {
+        let test_dir = unique_test_dir("singularity_s1_pre_update_and_upsert");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+
+        // 1. upsert_token must reject transient Google login cookies when kind == "cookie_session"
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.accounts.google.com::__Host-GAPS".into(),
+                provider: "Google".into(),
+                domain: ".accounts.google.com".into(),
+                path: "/".into(),
+                token_name: "__Host-GAPS".into(),
+                secret_value: "transient-challenge-cookie".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 3600),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        assert!(
+            store.tokens.sessions.is_empty(),
+            "upsert_token must filter transient .accounts.google.com login cookies"
+        );
+
+        // 2. remove_tokens_by_provider_or_id must purge tokens.pre-update.enc so deleted tokens cannot resurrect
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.google.com::__Secure-1PSID".into(),
+                provider: "Google".into(),
+                domain: ".google.com".into(),
+                path: "/".into(),
+                token_name: "__Secure-1PSID".into(),
+                secret_value: "secret-a".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+        assert_eq!(store.remove_tokens_by_provider_or_id("Google").unwrap(), 1);
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "remove_tokens_by_provider_or_id must delete tokens.pre-update.enc"
+        );
+
+        // 3. clear_all_tokens must also purge tokens.pre-update.enc
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "GitHub::.github.com::user_session".into(),
+                provider: "GitHub".into(),
+                domain: ".github.com".into(),
+                path: "/".into(),
+                token_name: "user_session".into(),
+                secret_value: "secret-b".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now + 1,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+        assert!(store.tokens_pre_update_backup_file_path().is_file());
+        store.clear_all_tokens().unwrap();
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "clear_all_tokens must delete tokens.pre-update.enc"
+        );
+
+        // 4. purge_stale_pre_update_tokens_backup_at removes pre-update when tokens.enc is valid,
+        //    but preserves it if both tokens.enc and tokens.enc.bak are corrupted.
+        store.save_pre_update_tokens_backup().unwrap();
+        purge_stale_pre_update_tokens_backup_at(&test_dir);
+        assert!(
+            !store.tokens_pre_update_backup_file_path().exists(),
+            "startup maintenance must purge stale tokens.pre-update.enc when tokens.enc is healthy"
+        );
+
+        store.save_pre_update_tokens_backup().unwrap();
+        std::fs::write(store.tokens_file_path(), b"{corrupt").unwrap();
+        std::fs::write(store.tokens_backup_file_path(), b"{corrupt").unwrap();
+        purge_stale_pre_update_tokens_backup_at(&test_dir);
+        assert!(
+            store.tokens_pre_update_backup_file_path().is_file(),
+            "startup maintenance must preserve tokens.pre-update.enc if primary & backup are corrupted"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_sync_save_profile_and_delete_session_cancel_pending_async_snapshot() {
+        let test_dir = unique_test_dir("singularity_fix05_sync_profile_race");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store.record_history_in_memory("Sensitive Page", "https://sensitive.example/secret");
+        store.profile.saved_tabs.push(SavedTabEntry {
+            title: "Sensitive Tab".into(),
+            url: "https://sensitive.example/secret".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+
+        // 1. Enqueue async profile snapshot with history, then immediately clear history and
+        //    save synchronously before the 220ms coalescing window elapses.
+        store.schedule_save_profile();
+        store.profile.history.clear();
+        store.save_profile().unwrap();
+        store.flush_async_persistence();
+
+        let loaded = load_profile(&test_dir).unwrap();
+        assert!(
+            loaded.history.is_empty(),
+            "stale async profile snapshot must never resurrect history cleared by save_profile()"
+        );
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened.profile.history.is_empty(),
+            "reopened store must observe empty history after sync save_profile()"
+        );
+
+        // 2. Enqueue async profile snapshot, then immediately delete the window session file.
+        //    Flushing the async worker must NOT recreate the deleted session file.
+        store.schedule_save_profile();
+        store.delete_window_session();
+        store.flush_async_persistence();
+        assert!(
+            !store.window_session_file_path().exists(),
+            "stale async profile snapshot must never recreate a deleted window session file"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_async_save_profile_after_sync_save_invalidates_digest_cache() {
+        let test_dir = unique_test_dir("singularity_fix05_digest_cache");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // State A persisted asynchronously -> populates worker digest cache for (root, window_id).
+        store.profile.default_search_engine = "brave".into();
+        store.profile.history = vec![HistoryItem {
+            title: "State A".into(),
+            url: "https://state-a.example".into(),
+            visited_unix: 1_700_000_001,
+        }];
+        let profile_a = store.profile.clone();
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+        assert_eq!(load_profile(&test_dir).unwrap().default_search_engine, "brave");
+
+        // State B persisted synchronously -> must invalidate worker digest cache.
+        store.profile.default_search_engine = "startpage".into();
+        store.profile.history = vec![HistoryItem {
+            title: "State B".into(),
+            url: "https://state-b.example".into(),
+            visited_unix: 1_700_000_002,
+        }];
+        store.save_profile().unwrap();
+        assert_eq!(
+            load_profile(&test_dir).unwrap().default_search_engine,
+            "startpage"
+        );
+
+        // Revert back to exact State A and persist asynchronously -> worker must NOT skip write!
+        store.profile = profile_a;
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let loaded = load_profile(&test_dir).unwrap();
+        assert_eq!(
+            loaded.default_search_engine, "brave",
+            "async A -> sync B -> async A must persist A instead of skipping via stale digest cache"
+        );
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].url, "https://state-a.example");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_sync_tokens_and_settings_cancel_pending_async_writes() {
+        let test_dir = unique_test_dir("singularity_fix05_tokens_settings_race");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+        let tok = EncryptedAuthTokenRecord {
+            id: "Google::.google.com::__Secure-1PSID".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "__Secure-1PSID".into(),
+            secret_value: "secret-async-token".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(now as i64 + 86_400),
+            updated_unix: now,
+            kind: "cookie_session".into(),
+        };
+
+        // 1. Schedule async token save, then immediately clear_all_tokens() synchronously.
+        store.tokens.sessions.push(tok.clone());
+        store.schedule_save_tokens();
+        store.clear_all_tokens().unwrap();
+        store.flush_async_persistence();
+
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened.tokens.sessions.is_empty(),
+            "stale async tokens snapshot must never resurrect tokens wiped by clear_all_tokens()"
+        );
+
+        // 2. Schedule async settings write, then immediately overwrite via save_settings_toml().
+        store.schedule_save_settings_toml("theme = \"stale\"\n".into());
+        store.save_settings_toml("theme = \"fresh\"\n").unwrap();
+        store.flush_async_persistence();
+        assert_eq!(
+            store.load_settings_toml().as_deref(),
+            Some("theme = \"fresh\"\n"),
+            "stale async settings.toml snapshot must never overwrite synchronous save_settings_toml()"
+        );
+
+        // 3. If a pending async token snapshot is superseded by an idempotent upsert_token(),
+        //    the pending in-memory token must still be flushed synchronously and not lost.
+        let tok2 = EncryptedAuthTokenRecord {
+            id: "GitHub::.github.com::user_session".into(),
+            provider: "GitHub".into(),
+            domain: ".github.com".into(),
+            path: "/".into(),
+            token_name: "user_session".into(),
+            secret_value: "secret-pending-gh".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(now as i64 + 86_400),
+            updated_unix: now + 10,
+            kind: "cookie_session".into(),
+        };
+        store.tokens.sessions.push(tok2.clone());
+        store.schedule_save_tokens();
+        store.upsert_token(tok2.clone()).unwrap();
+        store.flush_async_persistence();
+
+        let reopened2 = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened2.tokens.sessions.iter().any(|t| t.id == tok2.id),
+            "superseding a pending async token save with an idempotent upsert_token must still persist it"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_opt08_session_digest_skips_session_rewrite_on_history_only_edit() {
+        let test_dir = unique_test_dir("singularity_opt08_session_digest");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store.profile.saved_tabs = vec![SavedTabEntry {
+            title: "Singularity".into(),
+            url: "https://singularity.example/home".into(),
+            media_time_sec: None,
+            scroll_y: Some(100),
+            group_id: None,
+            favicon_url: None,
+        }];
+        store.save_profile().unwrap();
+
+        let session_path = test_dir
+            .join("sessions")
+            .join(format!("{}.json", store.window_id()));
+        assert!(session_path.is_file(), "window session file must exist after save_profile");
+        let mtime_before = std::fs::metadata(&session_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Wait briefly so any rewrite would produce a distinct filesystem mtime
+        std::thread::sleep(Duration::from_millis(35));
+
+        // Mutate ONLY profile.history (session tabs/groups/geometry unchanged)
+        store.record_history_in_memory("Rust Docs", "https://doc.rust-lang.org/std/");
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let mtime_after_history = std::fs::metadata(&session_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_before, mtime_after_history,
+            "history-only async save must NOT rewrite/fsync sessions/<wid>.json"
+        );
+        let profile_raw = std::fs::read_to_string(store.profile_file_path()).unwrap();
+        assert!(
+            profile_raw.contains("https://doc.rust-lang.org/std/"),
+            "profile.json must still persist the updated history entry"
+        );
+
+        // Now mutate saved_tabs -> sessions/<wid>.json MUST be updated
+        std::thread::sleep(Duration::from_millis(35));
+        store.profile.saved_tabs.push(SavedTabEntry {
+            title: "Second Tab".into(),
+            url: "https://example.org/second".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+        });
+        store.schedule_save_profile();
+        store.flush_async_persistence();
+
+        let session_raw = std::fs::read_to_string(&session_path).unwrap();
+        assert!(
+            session_raw.contains("https://example.org/second"),
+            "session file must update when saved_tabs changes"
+        );
+
+        // Verify schedule_atomic_file_write + backup mirror + flush_async_persistence
+        let custom_file = test_dir.join("opt08_custom.json");
+        let custom_bak = test_dir.join("opt08_custom.json.bak");
+        store.schedule_atomic_file_write(custom_file.clone(), b"{\"ok\":true}".to_vec(), true);
+        store.flush_async_persistence();
+        assert_eq!(std::fs::read(&custom_file).unwrap(), b"{\"ok\":true}");
+        assert_eq!(std::fs::read(&custom_bak).unwrap(), b"{\"ok\":true}");
+
+        // Verify has_other_live_windows_at skips crash_checkpoint.json and own window_id
+        std::fs::write(
+            test_dir.join("sessions").join("crash_checkpoint.json"),
+            b"{\"window_id\":\"crash_checkpoint\",\"pid\":1}",
+        )
+        .unwrap();
+        assert!(!RoamingSingularityStore::has_other_live_windows_at(
+            &test_dir,
+            store.window_id()
+        ));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+}

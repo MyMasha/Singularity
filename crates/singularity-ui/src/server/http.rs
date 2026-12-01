@@ -177,23 +177,48 @@ impl HttpResponse {
     }
 
     pub(crate) fn json(status: &'static str, val: &serde_json::Value) -> Self {
-        Self::new(
-            status,
-            "application/json; charset=utf-8",
-            serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
-        )
+        Self::from_json_result(status, serde_json::to_vec(val))
     }
 
     pub(crate) fn json_serialize<T: Serialize>(status: &'static str, val: &T) -> Self {
+        Self::from_json_result(status, serde_json::to_vec(val))
+    }
+
+    pub(crate) fn from_json_result(
+        status: &'static str,
+        res: Result<Vec<u8>, serde_json::Error>,
+    ) -> Self {
         Self::new(
             status,
             "application/json; charset=utf-8",
-            serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+            res.unwrap_or_else(|_| b"{}".to_vec()),
         )
     }
 
     pub(crate) fn json_bytes(status: &'static str, bytes: &'static [u8]) -> Self {
         Self::static_bytes(status, "application/json; charset=utf-8", bytes)
+    }
+
+    #[inline]
+    pub(crate) fn json_ok_true() -> Self {
+        Self::json_bytes("200 OK", b"{\"ok\":true}")
+    }
+
+    #[inline]
+    pub(crate) fn json_ok_flag(ok: bool) -> Self {
+        if ok {
+            Self::json_bytes("200 OK", b"{\"ok\":true}")
+        } else {
+            Self::json_bytes("200 OK", b"{\"ok\":false}")
+        }
+    }
+
+    pub(crate) fn json_error(status: &'static str, msg: &str) -> Self {
+        #[derive(Serialize)]
+        struct JsonErrorBody<'a> {
+            error: &'a str,
+        }
+        Self::from_json_result(status, serde_json::to_vec(&JsonErrorBody { error: msg }))
     }
 
     pub(crate) fn text(status: &'static str, text: &str) -> Self {

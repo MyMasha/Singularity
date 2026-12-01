@@ -969,6 +969,78 @@ pub(super) fn dispatch_http_request(
 
     // 3. Static shell HTML, icons, cross-window tab transfer & sandboxed web proxy
     match req.path.as_str() {
+        "/"
+        | "/index.html"
+        | "/api/logo.png"
+        | "/api/favicon"
+        | "/api/extensions/icon"
+        | "/api/local_media"
+        | "/api/web_proxy"
+        | "/api/window/adopt_tab" => {
+            return dispatch_static_routes(req, cfg, shell_mutex);
+        }
+        p if p == "/browser" || p.starts_with("/browser/") => {
+            return dispatch_static_routes(req, cfg, shell_mutex);
+        }
+        _ => {}
+    }
+
+
+    // 4. All remaining `/api/*` endpoints REQUIRE the per-session constant-time IPC token
+    if !cfg.verify_token(req.headers.get("x-singularity-token").map(String::as_str)) {
+        return HttpResponse::json_bytes(
+            "403 Forbidden",
+            b"{\"error\":\"Missing or invalid Singularity IPC token.\"}",
+        );
+    }
+
+    let params = parse_query_params(&req.query);
+
+    // Automatically invalidate cached extension list & bump state rev on mutating POSTs
+    if req.method == "POST" {
+        if req.path.starts_with("/api/extensions/") {
+            extensions::invalidate_extensions_cache();
+        }
+        if req.path != "/api/profile/save_tabs"
+            && req.path != "/api/preconnect"
+            && req.path != "/api/clipboard/clear"
+        {
+            bump_state_revision();
+        }
+    }
+
+
+    match req.path.as_str() {
+        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex),
+        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => dispatch_extensions_and_browsing_routes(req, &params, cfg, shell_mutex),
+        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex),
+        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => dispatch_mullvad_and_adblock_routes(req, &params, cfg, shell_mutex),
+        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
+        _ => {
+            ensure_download_fs_hooks_registered();
+            crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
+                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
+        }
+    }
+}
+
+/// Helper for strict POST enforcement on mutating / secret-handling endpoints.
+fn require_post_json(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
+    if req.method != "POST" {
+        return Err(HttpResponse::json_bytes(
+            "405 Method Not Allowed",
+            b"{\"error\":\"POST method required.\"}",
+        ));
+    }
+    Ok(parse_json_body(req))
+}
+
+fn dispatch_static_routes(
+    req: &ParsedHttpRequest,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    match req.path.as_str() {
         "/" | "/index.html" => {
             if req.method != "GET" && req.method != "POST" {
                 return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
@@ -1156,43 +1228,18 @@ pub(super) fn dispatch_http_request(
                 &serde_json::json!({ "error": "Window event loop unavailable." }),
             );
         }
-        _ => {}
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
     }
+}
 
-    // 4. All remaining `/api/*` endpoints REQUIRE the per-session constant-time IPC token
-    if !cfg.verify_token(req.headers.get("x-singularity-token").map(String::as_str)) {
-        return HttpResponse::json(
-            "403 Forbidden",
-            &serde_json::json!({ "error": "Missing or invalid Singularity IPC token." }),
-        );
-    }
-
-    let params = parse_query_params(&req.query);
-
-    // Automatically invalidate cached extension list & bump state rev on mutating POSTs
-    if req.method == "POST" {
-        if req.path.starts_with("/api/extensions/") {
-            extensions::invalidate_extensions_cache();
-        }
-        if req.path != "/api/profile/save_tabs"
-            && req.path != "/api/preconnect"
-            && req.path != "/api/clipboard/clear"
-        {
-            bump_state_revision();
-        }
-    }
-
-    // Helper for strict POST enforcement on mutating / secret-handling endpoints
-    let require_post = || -> Result<serde_json::Value, HttpResponse> {
-        if req.method != "POST" {
-            return Err(HttpResponse::json(
-                "405 Method Not Allowed",
-                &serde_json::json!({ "error": "POST method required." }),
-            ));
-        }
-        Ok(parse_json_body(req))
-    };
-
+#[allow(unused_variables)]
+fn dispatch_state_and_profile_routes(
+    req: &ParsedHttpRequest,
+    params: &HashMap<String, String>,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
     match req.path.as_str() {
         "/api/state" => {
             let validated_wid = match extract_validated_window_id(req) {
@@ -1497,7 +1544,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_serialize("200 OK", &dto)
         }
         "/api/profile/complete_onboarding" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1567,7 +1614,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/profile/update_prefs" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1651,7 +1698,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json("200 OK", &serde_json::json!({ "browsers": browsers }))
         }
         "/api/import/execute" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1740,6 +1787,19 @@ pub(super) fn dispatch_http_request(
                 },
             )
         }
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
+    }
+}
+
+#[allow(unused_variables)]
+fn dispatch_extensions_and_browsing_routes(
+    req: &ParsedHttpRequest,
+    params: &HashMap<String, String>,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    match req.path.as_str() {
         "/api/extensions/list" => {
             let (root, pinned) = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -1764,7 +1824,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json("200 OK", &out)
         }
         "/api/extensions/install_store" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1834,7 +1894,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/extensions/install_local" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1924,7 +1984,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/extensions/reload" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -1996,7 +2056,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/extensions/toggle" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2069,7 +2129,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/extensions/pin" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2103,7 +2163,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/extensions/remove" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2165,7 +2225,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/profile/save_tabs" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2290,7 +2350,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/bookmarks/toggle" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2366,7 +2426,7 @@ pub(super) fn dispatch_http_request(
         "/api/bookmarks/add" => handle_bookmarks_add(req, shell_mutex),
         "/api/bookmarks/delete" => handle_bookmarks_delete(req, shell_mutex),
         "/api/bookmarks/import-file" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2438,7 +2498,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
         }
         "/api/history/clear" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2448,6 +2508,19 @@ pub(super) fn dispatch_http_request(
             let _ = shell.roaming.save_profile();
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
+    }
+}
+
+#[allow(unused_variables)]
+fn dispatch_tokens_and_settings_routes(
+    req: &ParsedHttpRequest,
+    params: &HashMap<String, String>,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    match req.path.as_str() {
         "/api/tokens/list" => {
             #[derive(Serialize)]
             struct TokenSummaryDto {
@@ -2503,7 +2576,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/tokens/add_manual" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2571,7 +2644,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/tokens/delete" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2588,7 +2661,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/tokens/clear_all" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2698,7 +2771,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_serialize("200 OK", &out)
         }
         "/api/settings/set" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2753,7 +2826,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/settings/reset_all" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let count = {
@@ -2781,6 +2854,19 @@ pub(super) fn dispatch_http_request(
             };
             HttpResponse::new("200 OK", "text/plain; charset=utf-8", toml_str.into_bytes())
         }
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
+    }
+}
+
+#[allow(unused_variables)]
+fn dispatch_mullvad_and_adblock_routes(
+    req: &ParsedHttpRequest,
+    params: &HashMap<String, String>,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    match req.path.as_str() {
         "/api/mullvad/detect_local" => {
             if req.method != "GET" {
                 return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
@@ -2806,7 +2892,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/mullvad/link_local" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2868,7 +2954,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/mullvad/bypass" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3001,7 +3087,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/adblock/site_toggle" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3111,7 +3197,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json("200 OK", &body)
         }
         "/api/mullvad/auth" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3152,7 +3238,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/mullvad/disconnect" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3162,7 +3248,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/mullvad/logout" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3177,7 +3263,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/mullvad/switch" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3210,7 +3296,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/mullvad/set_strict_ks" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3226,7 +3312,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/mullvad/toggle_killswitch" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let next = {
@@ -3274,6 +3360,19 @@ pub(super) fn dispatch_http_request(
                 Err(e) => HttpResponse::text("200 OK", &e),
             }
         }
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
+    }
+}
+
+#[allow(unused_variables)]
+fn dispatch_vault_and_misc_routes(
+    req: &ParsedHttpRequest,
+    params: &HashMap<String, String>,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    match req.path.as_str() {
         "/api/vault/status" => {
             let (vault_path, locked, count) = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3303,7 +3402,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/vault/unlock" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3489,7 +3588,7 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/vault/lock" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3553,7 +3652,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_serialize("200 OK", &items)
         }
         "/api/vault/secret" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3588,7 +3687,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":false}")
         }
         "/api/vault/add" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3672,7 +3771,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/vault/delete" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3721,7 +3820,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/vault/audit" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3741,7 +3840,7 @@ pub(super) fn dispatch_http_request(
             )
         }
         "/api/vault/export" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3793,14 +3892,14 @@ pub(super) fn dispatch_http_request(
             }
         }
         "/api/clipboard/clear" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let cleared = clear_system_clipboard();
             HttpResponse::json("200 OK", &serde_json::json!({ "ok": cleared }))
         }
         "/api/preconnect" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3825,7 +3924,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/open_isolated_window" => {
-            let body = match require_post() {
+            let body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -3889,7 +3988,7 @@ pub(super) fn dispatch_http_request(
             HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
         }
         "/api/updater/run" => {
-            if let Err(r) = require_post() {
+            if let Err(r) = require_post_json(req) {
                 return r;
             }
             let snap = crate::updater::start_self_update_async();
@@ -3901,11 +4000,8 @@ pub(super) fn dispatch_http_request(
                 }),
             )
         }
-        _ => {
-            ensure_download_fs_hooks_registered();
-            crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
-                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
-        }
+
+        _ => HttpResponse::text("404 Not Found", "Not Found"),
     }
 }
 
