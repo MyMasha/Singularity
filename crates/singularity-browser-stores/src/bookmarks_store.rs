@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -513,13 +514,33 @@ impl BookmarksStore {
     fn read_file(path: &Path) -> Result<Self, BookmarkError> {
         let raw = std::fs::read_to_string(path)?;
         let disk: BookmarksDiskFormat = serde_json::from_str(&raw)?;
+        if disk.next_id == u64::MAX {
+            return Err(BookmarkError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bookmark next_id overflow",
+            )));
+        }
         let mut nodes = HashMap::with_capacity(disk.nodes.len());
+        let mut max_next_id = disk.next_id.max(1);
         for node in disk.nodes {
+            if let Some(num) = node
+                .id
+                .strip_prefix("bm_")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let next_after = num.checked_add(1).ok_or_else(|| {
+                    BookmarkError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "bookmark node ID overflow",
+                    ))
+                })?;
+                max_next_id = max_next_id.max(next_after);
+            }
             nodes.insert(node.id.clone(), node);
         }
         let mut store = Self {
             nodes,
-            next_id: disk.next_id.max(1),
+            next_id: max_next_id,
             smart_folders: disk.smart_folders,
             children_by_parent: HashMap::new(),
             canon_url_index: HashMap::new(),
@@ -541,7 +562,9 @@ impl BookmarksStore {
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), BookmarkError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let mut nodes_sorted: Vec<&BookmarkNode> = self.nodes.values().collect();
         nodes_sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -789,7 +812,7 @@ impl BookmarksStore {
     fn alloc_id(&mut self) -> String {
         loop {
             let candidate = format!("bm_{}", self.next_id);
-            self.next_id += 1;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
             if !self.nodes.contains_key(&candidate) {
                 return candidate;
             }
@@ -3217,26 +3240,52 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path_for(path: &Path, suffix: &str) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    match path.file_name() {
+        Some(f) if !f.is_empty() => name.push(f),
+        _ => name.push("store"),
+    }
+    name.push(format!(".{}.{}.{}", suffix, std::process::id(), seq));
+    path.with_file_name(name)
+}
+
+fn create_unique_tmp_file(path: &Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..32 {
+        let tmp_path = unique_tmp_path_for(path, suffix);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
 fn atomic_write_json_with_backup<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), BookmarkError> {
-    let base_name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
 
-    let mut tmp_name = base_name.clone();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-
+    let (tmp_path, tmp_file) = create_unique_tmp_file(path, "tmp")?;
     let bak_path = backup_path_for(path);
-    let mut bak_tmp_name = base_name;
-    bak_tmp_name.push(".bak.tmp");
-    let bak_tmp_path = path.with_file_name(bak_tmp_name);
 
     let write_res: Result<(), BookmarkError> = (|| {
-        let tmp_file = std::fs::File::create(&tmp_path)?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
         serde_json::to_writer_pretty(&mut writer, value)?;
         writer.flush()?;
@@ -3252,18 +3301,21 @@ fn atomic_write_json_with_backup<T: Serialize>(
     }
 
     if path.exists() {
-        let _ = std::fs::remove_file(&bak_tmp_path);
+        let bak_tmp_path = unique_tmp_path_for(path, "bak.tmp");
         let link_res = std::fs::hard_link(path, &bak_tmp_path)
             .or_else(|_| std::fs::copy(path, &bak_tmp_path).map(|_| ()));
         if link_res.is_ok() {
-            if std::fs::rename(&bak_tmp_path, &bak_path).is_err() {
-                let _ = std::fs::remove_file(&bak_tmp_path);
-            }
-        } else {
-            let _ = std::fs::remove_file(&bak_tmp_path);
+            let _ = std::fs::rename(&bak_tmp_path, &bak_path);
         }
+        // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
+        // src and dst are hard links to the same inode (e.g. concurrent saves before primary swap).
+        let _ = std::fs::remove_file(&bak_tmp_path);
     }
-    std::fs::rename(&tmp_path, path)?;
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -4364,5 +4416,163 @@ mod tests {
                 decl
             );
         }
+    }
+
+    #[test]
+    fn test_concurrent_bookmarks_save_no_corruption_or_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_bm_concurrent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(BOOKMARKS_STORE_FILENAME);
+
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = BookmarksStore::new();
+                let now = 1_760_000_000 + (t as u64) * 100;
+                for i in 0..25usize {
+                    store
+                        .add_node(
+                            NewBookmarkNode {
+                                parent_id: ROOT_BOOKMARK_BAR.into(),
+                                position: None,
+                                kind: BookmarkNodeKind::Url,
+                                title: format!("BM {}-{}", t, i),
+                                url: Some(format!("https://bm-{}.example.test/{}", t, i)),
+                                nickname: None,
+                                description: None,
+                                tags: vec!["concurrent".into()],
+                                icon_only: false,
+                                custom_icon: None,
+                            },
+                            now + i as u64,
+                        )
+                        .unwrap();
+                    store
+                        .save_to_path(&p)
+                        .expect("concurrent bookmark save must not fail");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("bookmark writer thread must not panic");
+        }
+
+        let reloaded = BookmarksStore::load_from_path(&path).expect("valid reload");
+        assert_eq!(reloaded.children_of(ROOT_BOOKMARK_BAR).len(), 25);
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftover .tmp files, found: {:?}",
+            leftovers
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_u64_max_bookmark_id_recovery_and_safe_alloc_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_bm_u64_max_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(BOOKMARKS_STORE_FILENAME);
+        let bak_path = backup_path_for(&path);
+
+        let mut valid = BookmarksStore::new();
+        valid
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Safe Bookmark".into(),
+                    url: Some("https://safe.example.test/".into()),
+                    nickname: None,
+                    description: None,
+                    tags: vec![],
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                1_760_000_000,
+            )
+            .unwrap();
+        valid.save_to_path(&path).unwrap();
+        valid.save_to_path(&path).unwrap();
+        assert!(bak_path.exists());
+
+        // Overwrite primary with forged u64::MAX next_id -> must fall back cleanly to .bak
+        let forged_next_id = r#"{
+            "schema_version": 1,
+            "next_id": 18446744073709551615,
+            "nodes": [],
+            "smart_folders": []
+        }"#;
+        std::fs::write(&path, forged_next_id).unwrap();
+
+        let recovered = BookmarksStore::load_from_path(&path).expect("recover from .bak");
+        assert_eq!(recovered.children_of(ROOT_BOOKMARK_BAR).len(), 1);
+        assert_eq!(
+            recovered.children_of(ROOT_BOOKMARK_BAR)[0].title,
+            "Safe Bookmark"
+        );
+
+        // Overwrite primary with forged bm_{u64::MAX} node id -> must fall back cleanly to .bak
+        let forged_node_id = r#"{
+            "schema_version": 1,
+            "next_id": 1,
+            "nodes": [{
+                "id": "bm_18446744073709551615",
+                "parent_id": "bookmark_bar",
+                "position": 0,
+                "kind": "url",
+                "title": "Forged",
+                "url": "https://forged.test/",
+                "nickname": null,
+                "description": null,
+                "tags": [],
+                "icon_only": false,
+                "custom_icon": null,
+                "created_unix": 1760000000,
+                "updated_unix": 1760000000,
+                "last_visited_unix": null,
+                "visit_count": 0,
+                "trashed_from": null,
+                "trashed_unix": null
+            }],
+            "smart_folders": []
+        }"#;
+        std::fs::write(&path, forged_node_id).unwrap();
+
+        let recovered_node =
+            BookmarksStore::load_from_path(&path).expect("recover from .bak on node ID overflow");
+        assert_eq!(recovered_node.children_of(ROOT_BOOKMARK_BAR).len(), 1);
+        assert_eq!(
+            recovered_node.children_of(ROOT_BOOKMARK_BAR)[0].title,
+            "Safe Bookmark"
+        );
+
+        // In-memory alloc_id starting at u64::MAX must wrap safely without panicking
+        let mut store = BookmarksStore::new();
+        store.next_id = u64::MAX;
+        let first_id = store.alloc_id();
+        let second_id = store.alloc_id();
+        assert_eq!(first_id, format!("bm_{}", u64::MAX));
+        assert_eq!(second_id, "bm_1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
