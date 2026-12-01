@@ -990,7 +990,7 @@ fn chars_match(a: char, b: char, case_insensitive: bool) -> bool {
     a == b || (case_insensitive && a.eq_ignore_ascii_case(&b))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum RegexAst {
     Empty,
     StartAnchor,
@@ -1001,6 +1001,11 @@ enum RegexAst {
     ZeroOrOne(Box<RegexAst>),
     ZeroOrMore(Box<RegexAst>),
     OneOrMore(Box<RegexAst>),
+    Repeat {
+        inner: Box<RegexAst>,
+        min: usize,
+        max: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1215,22 +1220,14 @@ impl<'a> RegexParser<'a> {
                     if self.peek() == Some('?') {
                         self.pos += 1;
                     }
-                    let mut seq = Vec::new();
-                    for _ in 0..min {
-                        seq.push(atom.clone());
-                    }
-                    match max_opt {
-                        None => seq.push(RegexAst::ZeroOrMore(Box::new(atom))),
-                        Some(max) => {
-                            for _ in min..max {
-                                seq.push(RegexAst::ZeroOrOne(Box::new(atom.clone())));
-                            }
+                    if min == 0 && max_opt == Some(0) {
+                        RegexAst::Empty
+                    } else {
+                        RegexAst::Repeat {
+                            inner: Box::new(atom),
+                            min,
+                            max: max_opt,
                         }
-                    }
-                    match seq.len() {
-                        0 => RegexAst::Empty,
-                        1 => seq.pop().unwrap(),
-                        _ => RegexAst::Seq(seq),
                     }
                 }
             },
@@ -1385,6 +1382,32 @@ impl SimpleRegex {
                 let inner_start = Self::compile_ast(states, inner, split_idx)?;
                 states[split_idx] = NfaState::Split(inner_start, next);
                 Some(inner_start)
+            }
+            RegexAst::Repeat { inner, min, max } => {
+                let mut cur = next;
+                match max {
+                    None => {
+                        let split_idx = Self::push_state(states, NfaState::Nop(0))?;
+                        let inner_start = Self::compile_ast(states, inner, split_idx)?;
+                        states[split_idx] = NfaState::Split(inner_start, cur);
+                        cur = split_idx;
+                    }
+                    Some(max_v) => {
+                        for _ in *min..*max_v {
+                            let inner_start = Self::compile_ast(states, inner, cur)?;
+                            cur = Self::push_state(states, NfaState::Split(inner_start, cur))?;
+                        }
+                    }
+                }
+                for _ in 0..*min {
+                    let before_len = states.len();
+                    let inner_start = Self::compile_ast(states, inner, cur)?;
+                    if states.len() == before_len && inner_start == cur {
+                        break;
+                    }
+                    cur = inner_start;
+                }
+                Some(cur)
             }
         }
     }
@@ -5739,5 +5762,91 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].decision, detailed.decision);
         assert_eq!(events[0].redirect_resource.as_deref(), Some("noopjs"));
+    }
+
+    #[test]
+    fn test_nested_brace_quantifiers_do_not_oom_and_fail_fast() {
+        // Previously expanded 32^6 = 1.07 billion RegexAst nodes during parsing -> OOM abort
+        assert!(
+            SimpleRegex::compile("((((((a){32}){32}){32}){32}){32}){32}", false).is_none()
+        );
+        // 32 * 32 = 1024 states exceeds MAX_NFA_STATES (512) -> fails fast
+        assert!(SimpleRegex::compile("((a){32}){32}", false).is_none());
+        // Nested empty repetitions must also terminate in O(depth), not O(32^depth)
+        let empty_nested =
+            SimpleRegex::compile("^((((((a{0}){32}){32}){32}){32}){32}){32}$", false)
+                .expect("nested zero-width repetition should compile without hanging");
+        assert!(empty_nested.is_match(""));
+        assert!(!empty_nested.is_match("a"));
+
+        let mut engine = UBlockNetworkEngine::new();
+        let stats = engine.load_filter_list_text(
+            "||x.test^$removeparam=/((((((a){32}){32}){32}){32}){32}){32}/\n",
+        );
+        assert_eq!(stats.removeparam_rules_added, 0);
+    }
+
+    #[test]
+    fn test_brace_quantifiers_semantics() {
+        // {0} and {0,0}
+        let zero = SimpleRegex::compile("^a{0}$", false).unwrap();
+        assert!(zero.is_match(""));
+        assert!(!zero.is_match("a"));
+
+        let zero_zero = SimpleRegex::compile("^a{0,0}$", false).unwrap();
+        assert!(zero_zero.is_match(""));
+        assert!(!zero_zero.is_match("a"));
+
+        // {0,2}
+        let zero_to_two = SimpleRegex::compile("^a{0,2}$", false).unwrap();
+        assert!(zero_to_two.is_match(""));
+        assert!(zero_to_two.is_match("a"));
+        assert!(zero_to_two.is_match("aa"));
+        assert!(!zero_to_two.is_match("aaa"));
+
+        // {1}
+        let one = SimpleRegex::compile("^(ab){1}$", false).unwrap();
+        assert!(!one.is_match(""));
+        assert!(one.is_match("ab"));
+        assert!(!one.is_match("abab"));
+
+        // {2}
+        let exact_two = SimpleRegex::compile("^(ab){2}$", false).unwrap();
+        assert!(!exact_two.is_match("ab"));
+        assert!(exact_two.is_match("abab"));
+        assert!(!exact_two.is_match("ababab"));
+
+        // {2,3} unanchored and anchored + lazy {2,3}?
+        let two_to_three_unanchored = SimpleRegex::compile("(ab){2,3}", false).unwrap();
+        assert!(!two_to_three_unanchored.is_match("ab"));
+        assert!(two_to_three_unanchored.is_match("abab"));
+        assert!(two_to_three_unanchored.is_match("ababab"));
+
+        let two_to_three = SimpleRegex::compile("^(ab){2,3}$", false).unwrap();
+        assert!(!two_to_three.is_match("ab"));
+        assert!(two_to_three.is_match("abab"));
+        assert!(two_to_three.is_match("ababab"));
+        assert!(!two_to_three.is_match("abababab"));
+
+        let two_to_three_lazy = SimpleRegex::compile("^(ab){2,3}?$", false).unwrap();
+        assert!(!two_to_three_lazy.is_match("ab"));
+        assert!(two_to_three_lazy.is_match("abab"));
+        assert!(two_to_three_lazy.is_match("ababab"));
+        assert!(!two_to_three_lazy.is_match("abababab"));
+
+        // {2,}
+        let two_or_more = SimpleRegex::compile("^(ab){2,}$", false).unwrap();
+        assert!(!two_or_more.is_match(""));
+        assert!(!two_or_more.is_match("ab"));
+        assert!(two_or_more.is_match("abab"));
+        assert!(two_or_more.is_match("ababab"));
+        assert!(two_or_more.is_match("ababababab"));
+        assert!(!two_or_more.is_match("ababa"));
+
+        // Nested within MAX_NFA_STATES: 4 * 4 = 16 states
+        let nested_ok = SimpleRegex::compile("^((a){4}){4}$", false).unwrap();
+        assert!(!nested_ok.is_match(&"a".repeat(15)));
+        assert!(nested_ok.is_match(&"a".repeat(16)));
+        assert!(!nested_ok.is_match(&"a".repeat(17)));
     }
 }
