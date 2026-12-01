@@ -56,21 +56,28 @@ impl FaviconRamCache {
         self.seq = self.seq.wrapping_add(1);
         let stamp = self.seq;
         if !self.map.contains_key(&key) && self.map.len() >= MAX_RAM_FAVICONS {
-            let mut by_age: Vec<(u64, String)> = self
-                .map
-                .iter()
-                .map(|(k, (_, _, s))| (*s, k.clone()))
-                .collect();
             let evict_count = self
                 .map
                 .len()
                 .saturating_sub(MAX_RAM_FAVICONS - RAM_FAVICON_EVICT_BATCH)
                 .max(1)
-                .min(by_age.len());
-            if evict_count < by_age.len() {
-                by_age.select_nth_unstable_by_key(evict_count, |(s, _)| *s);
-            }
-            for (_, old_key) in by_age.into_iter().take(evict_count) {
+                .min(self.map.len());
+            let victims: Vec<String> = {
+                let mut by_age: Vec<(u64, &str)> = self
+                    .map
+                    .iter()
+                    .map(|(k, (_, _, s))| (*s, k.as_str()))
+                    .collect();
+                if evict_count < by_age.len() {
+                    by_age.select_nth_unstable_by_key(evict_count - 1, |(s, _)| *s);
+                }
+                by_age
+                    .into_iter()
+                    .take(evict_count)
+                    .map(|(_, k)| k.to_string())
+                    .collect()
+            };
+            for old_key in victims {
                 self.map.remove(&old_key);
             }
         }
@@ -111,19 +118,44 @@ pub(super) fn is_fresh_favicon_miss_in_ram(key: &str) -> bool {
     false
 }
 
+fn check_fresh_favicon_misses_in_ram(keys: &[(&String, String)]) -> [bool; 2] {
+    let mut misses = [false; 2];
+    let Ok(mut map) = favicon_miss_ram_cache().lock() else {
+        return misses;
+    };
+    let now = Instant::now();
+    for (idx, (_, key)) in keys.iter().take(misses.len()).enumerate() {
+        if let Some(&recorded_at) = map.get(key.as_str()) {
+            if now.saturating_duration_since(recorded_at).as_secs() < FAVICON_MISS_TTL_SECS {
+                misses[idx] = true;
+            } else {
+                map.remove(key.as_str());
+            }
+        }
+    }
+    misses
+}
+
 pub(super) fn record_favicon_miss_in_ram(key: &str) {
     if let Ok(mut map) = favicon_miss_ram_cache().lock() {
         let now = Instant::now();
         if !map.contains_key(key) && map.len() >= MAX_RAM_FAVICON_MISSES {
             map.retain(|_, ts| now.saturating_duration_since(*ts).as_secs() < FAVICON_MISS_TTL_SECS);
             if map.len() >= MAX_RAM_FAVICON_MISSES {
-                let mut by_age: Vec<(Instant, String)> =
-                    map.iter().map(|(k, ts)| (*ts, k.clone())).collect();
-                let evict_count = by_age.len().min(64);
-                if evict_count < by_age.len() {
-                    by_age.select_nth_unstable_by_key(evict_count, |(ts, _)| *ts);
-                }
-                for (_, old_key) in by_age.into_iter().take(evict_count) {
+                let evict_count = map.len().min(64).max(1);
+                let victims: Vec<String> = {
+                    let mut by_age: Vec<(Instant, &str)> =
+                        map.iter().map(|(k, ts)| (*ts, k.as_str())).collect();
+                    if evict_count < by_age.len() {
+                        by_age.select_nth_unstable_by_key(evict_count - 1, |(ts, _)| *ts);
+                    }
+                    by_age
+                        .into_iter()
+                        .take(evict_count)
+                        .map(|(_, k)| k.to_string())
+                        .collect()
+                };
+                for old_key in victims {
                     map.remove(&old_key);
                 }
             }
@@ -252,31 +284,51 @@ pub(super) fn maybe_prune_favicon_cache(favicons_dir: &std::path::Path) {
     prune_favicon_cache_if_needed(favicons_dir);
 }
 
-pub(super) static ACTIVE_FAVICON_FETCHES: AtomicUsize = AtomicUsize::new(0);
 pub(super) const MAX_CONCURRENT_FAVICON_FETCHES: usize = 6;
+const FAVICON_FETCH_SLOT_WAIT_TIMEOUT: Duration = Duration::from_millis(175);
+
+fn favicon_fetch_slots() -> &'static (Mutex<usize>, Condvar) {
+    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
 
 pub(super) struct FaviconFetchGuard;
 impl Drop for FaviconFetchGuard {
     fn drop(&mut self) {
-        ACTIVE_FAVICON_FETCHES.fetch_sub(1, Ordering::AcqRel);
+        let (lock, cvar) = favicon_fetch_slots();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
     }
 }
 
 pub(super) fn try_acquire_favicon_fetch_slot() -> Option<FaviconFetchGuard> {
-    for attempt in 0..8 {
-        let cur = ACTIVE_FAVICON_FETCHES.load(Ordering::Acquire);
-        if cur < MAX_CONCURRENT_FAVICON_FETCHES
-            && ACTIVE_FAVICON_FETCHES
-                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
+    let (lock, cvar) = favicon_fetch_slots();
+    let deadline = Instant::now() + FAVICON_FETCH_SLOT_WAIT_TIMEOUT;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *active < MAX_CONCURRENT_FAVICON_FETCHES {
+            *active += 1;
             return Some(FaviconFetchGuard);
         }
-        if attempt < 7 {
-            std::thread::sleep(Duration::from_millis(25));
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return None;
+        };
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next_guard, timeout_res) = cvar
+            .wait_timeout(active, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        active = next_guard;
+        if timeout_res.timed_out() {
+            if *active < MAX_CONCURRENT_FAVICON_FETCHES {
+                *active += 1;
+                return Some(FaviconFetchGuard);
+            }
+            return None;
         }
     }
-    None
 }
 
 pub(super) fn fetch_favicon_bytes_safe(
@@ -466,12 +518,41 @@ fn read_cached_favicon_bytes_safe(bin_path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+const FAVICON_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+fn handle_private_favicon_request(
+    candidates: &[String],
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    // Private browsing mode: NEVER touch disk (`favicons/`) or shared RAM cache.
+    let Some(_slot_guard) = try_acquire_favicon_fetch_slot() else {
+        return HttpResponse::text("503 Service Unavailable", "Favicon fetcher busy")
+            .with_header("Cache-Control", "no-store");
+    };
+    for cand in candidates {
+        if let Some((bytes, mime)) = fetch_favicon_bytes_safe(cand, shell_mutex) {
+            return HttpResponse::new("200 OK", mime, bytes)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Content-Security-Policy", FAVICON_CSP);
+        }
+    }
+    HttpResponse::text("404 Not Found", "Favicon not found")
+        .with_header("Cache-Control", "no-store")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn handle_favicon_request(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
-    const FAVICON_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    handle_favicon_request_with_cfg(req, shell_mutex, None)
+}
 
+pub(super) fn handle_favicon_request_with_cfg(
+    req: &ParsedHttpRequest,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
+) -> HttpResponse {
     let q = parse_query_params(&req.query);
     let host_raw = q
         .get("host")
@@ -493,26 +574,20 @@ pub(super) fn handle_favicon_request(
         return HttpResponse::text("400 Bad Request", "Invalid favicon target");
     }
 
-    let (is_private, favicons_dir) = {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        (shell.private_browsing_active, shell.roaming.favicons_dir())
+    let (is_private, pre_favicons_dir) = match cfg {
+        Some(c) => (c.is_private_browsing_hint(), None),
+        None => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                shell.private_browsing_active,
+                Some(shell.roaming.favicons_dir()),
+            )
+        }
     };
 
     // Private browsing mode: NEVER touch disk (`favicons/`) or shared RAM cache.
     if is_private {
-        let Some(_slot_guard) = try_acquire_favicon_fetch_slot() else {
-            return HttpResponse::text("503 Service Unavailable", "Favicon fetcher busy")
-                .with_header("Cache-Control", "no-store");
-        };
-        for cand in &candidates {
-            if let Some((bytes, mime)) = fetch_favicon_bytes_safe(cand, shell_mutex) {
-                return HttpResponse::new("200 OK", mime, bytes)
-                    .with_header("Cache-Control", "no-store")
-                    .with_header("Content-Security-Policy", FAVICON_CSP);
-            }
-        }
-        return HttpResponse::text("404 Not Found", "Favicon not found")
-            .with_header("Cache-Control", "no-store");
+        return handle_private_favicon_request(&candidates, shell_mutex);
     }
 
     let mut cand_keys: Vec<(&String, String)> = Vec::with_capacity(candidates.len());
@@ -520,7 +595,7 @@ pub(super) fn handle_favicon_request(
         cand_keys.push((c, favicon_cache_key(c)));
     }
 
-    // Fast path 1: zero-disk, zero-copy, zero-lock-on-shell RAM cache hit keyed per candidate URL
+    // Fast path 1: zero-disk, zero-copy, zero-`shell_mutex` RAM cache hit keyed per candidate URL
     let ram_hit = favicon_ram_cache().lock().ok().and_then(|mut ram| {
         cand_keys
             .iter()
@@ -532,15 +607,36 @@ pub(super) fn handle_favicon_request(
             .with_header("Content-Security-Policy", FAVICON_CSP);
     }
 
-    // Fast path 1b: RAM negative cache (zero disk `stat()` / zero DNS storm for known dead hosts)
-    let mut ram_misses: Vec<bool> = Vec::with_capacity(cand_keys.len());
-    for (_, key) in &cand_keys {
-        ram_misses.push(is_fresh_favicon_miss_in_ram(key));
-    }
+    // Fast path 1b: single-lock stack-array RAM negative cache (zero `shell_mutex`, zero disk `stat()`, zero DNS storm)
+    let mut ram_misses_buf = check_fresh_favicon_misses_in_ram(&cand_keys);
+    let ram_misses = &mut ram_misses_buf[..cand_keys.len()];
     if ram_misses.iter().all(|&m| m) {
         return HttpResponse::text("404 Not Found", "Favicon unavailable")
             .with_header("Cache-Control", "private, max-age=600");
     }
+
+    // Resolve `favicons_dir` only on RAM miss, using `OnceLock` cache on `ServerConfig` so steady-state
+    // disk cache probes also avoid `shell_mutex`.
+    let favicons_dir = match pre_favicons_dir {
+        Some(dir) => dir,
+        None => {
+            let c = cfg.expect("cfg is Some when pre_favicons_dir is None");
+            if let Some(cached) = c.favicons_dir_cache.get() {
+                cached.clone()
+            } else {
+                let (pb, dir) = {
+                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    (shell.private_browsing_active, shell.roaming.favicons_dir())
+                };
+                c.set_private_browsing_hint(pb);
+                let _ = c.favicons_dir_cache.set(dir.clone());
+                if pb {
+                    return handle_private_favicon_request(&candidates, shell_mutex);
+                }
+                dir
+            }
+        }
+    };
 
     // Fast path 2: disk cache lookup keyed strictly by each candidate's own URL hash.
     // Always derive Content-Type from magic-byte / SVG verification (never trust `.mime` on disk).
@@ -612,9 +708,12 @@ pub(super) fn handle_favicon_request(
                     break;
                 };
                 if let Some((bytes, mime)) = fetch_favicon_bytes_safe(cand, shell_mutex) {
-                    let now_private = {
-                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        shell.private_browsing_active
+                    let now_private = match cfg {
+                        Some(c) => c.is_private_browsing_hint(),
+                        None => shell_mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .private_browsing_active,
                     };
                     if !now_private {
                         let _ = std::fs::create_dir_all(&favicons_dir);
@@ -637,9 +736,12 @@ pub(super) fn handle_favicon_request(
                         .with_header("Cache-Control", "no-store")
                         .with_header("Content-Security-Policy", FAVICON_CSP);
                 } else {
-                    let now_private = {
-                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        shell.private_browsing_active
+                    let now_private = match cfg {
+                        Some(c) => c.is_private_browsing_hint(),
+                        None => shell_mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .private_browsing_active,
                     };
                     if !now_private {
                         record_favicon_miss_in_ram(key);
@@ -774,6 +876,153 @@ mod opt09_favicon_tests {
             remaining_bins <= 360,
             "expected amortized prune to trim cache to <= 360 entries, got {remaining_bins}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt06_favicon_ram_hit_and_miss_do_not_block_on_shell_mutex() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let suffix = hex::encode(rnd);
+        let dir = std::env::temp_dir().join(format!("singularity_opt06_fav_{suffix}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let cfg = ServerConfig::new(54391);
+        cfg.set_private_browsing_hint(false);
+
+        let hit_host = format!("opt06-hit-{suffix}.invalid");
+        let hit_url = format!("https://{hit_host}/favicon.ico");
+        let hit_key = favicon_cache_key(&hit_url);
+        let png_bytes: Arc<[u8]> = Arc::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+        cache_favicon_in_ram(&hit_key, Arc::clone(&png_bytes), "image/png");
+
+        let miss_host = format!("opt06-miss-{suffix}.invalid");
+        let miss_url = format!("https://{miss_host}/favicon.ico");
+        let miss_key = favicon_cache_key(&miss_url);
+        record_favicon_miss_in_ram(&miss_key);
+
+        // Hold `shell_mutex` exclusively on the main thread while worker threads hit RAM cache
+        // and RAM negative cache; BOTH must complete in < 50ms without ever acquiring `shell_mutex`.
+        let held_shell = shell.lock().unwrap();
+
+        // (a) RAM cache hit must not block on `shell_mutex`
+        let hit_start = Instant::now();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        {
+            let sh = Arc::clone(&shell);
+            let c = cfg.clone();
+            let q = format!("host={hit_host}");
+            std::thread::spawn(move || {
+                let req = ParsedHttpRequest {
+                    method: "GET".to_string(),
+                    path: "/api/favicon".to_string(),
+                    query: q,
+                    headers: HashMap::new(),
+                    body: Zeroizing::new(Vec::new()),
+                };
+                let resp = handle_favicon_request_with_cfg(&req, &sh, Some(&c));
+                let _ = hit_tx.send((resp.status, resp.content_type, resp.body.as_slice().to_vec()));
+            });
+        }
+        let (hit_status, hit_ct, hit_body) = hit_rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect("RAM-cached /api/favicon must not block on shell_mutex (<50ms)");
+        assert!(
+            hit_start.elapsed() < Duration::from_millis(50),
+            "RAM-cached /api/favicon exceeded 50ms"
+        );
+        assert_eq!(hit_status, "200 OK");
+        assert_eq!(hit_ct, "image/png");
+        assert_eq!(hit_body.as_slice(), png_bytes.as_ref());
+
+        // (b) RAM negative cache hit must not block on `shell_mutex`
+        let miss_start = Instant::now();
+        let (miss_tx, miss_rx) = std::sync::mpsc::channel();
+        {
+            let sh = Arc::clone(&shell);
+            let c = cfg.clone();
+            let q = format!("host={miss_host}");
+            std::thread::spawn(move || {
+                let req = ParsedHttpRequest {
+                    method: "GET".to_string(),
+                    path: "/api/favicon".to_string(),
+                    query: q,
+                    headers: HashMap::new(),
+                    body: Zeroizing::new(Vec::new()),
+                };
+                let resp = handle_favicon_request_with_cfg(&req, &sh, Some(&c));
+                let _ = miss_tx.send(resp.status);
+            });
+        }
+        let miss_status = miss_rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect("RAM-negative-cached /api/favicon must not block on shell_mutex (<50ms)");
+        assert!(
+            miss_start.elapsed() < Duration::from_millis(50),
+            "RAM-negative-cached /api/favicon exceeded 50ms"
+        );
+        assert_eq!(miss_status, "404 Not Found");
+
+        drop(held_shell);
+
+        // (c) Private browsing invariant: when `private_browsing_hint == true`, NEVER serve from
+        // shared RAM cache (must bypass RAM cache and attempt private fetch, which fails on `.invalid`
+        // or returns no-store).
+        cfg.set_private_browsing_hint(true);
+        let priv_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/favicon".to_string(),
+            query: format!("host={hit_host}"),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let priv_resp = handle_favicon_request_with_cfg(&priv_req, &shell, Some(&cfg));
+        assert_ne!(
+            priv_resp.status, "200 OK",
+            "private browsing mode must NEVER serve shared RAM-cached favicons"
+        );
+
+        // (d) Condvar slot waiter wakes immediately (<20ms) when a slot is released rather than
+        // sleeping full 25ms polling ticks.
+        let mut held_slots = Vec::with_capacity(MAX_CONCURRENT_FAVICON_FETCHES);
+        for _ in 0..MAX_CONCURRENT_FAVICON_FETCHES {
+            held_slots.push(
+                try_acquire_favicon_fetch_slot()
+                    .expect("initial fetch slot must be available"),
+            );
+        }
+        let waiter_entered = Arc::new(AtomicBool::new(false));
+        let waiter_entered_bg = Arc::clone(&waiter_entered);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiter_entered_bg.store(true, Ordering::Release);
+            let slot = try_acquire_favicon_fetch_slot();
+            let got_at = Instant::now();
+            let _ = wake_tx.send((slot.is_some(), got_at));
+            drop(slot);
+        });
+        while !waiter_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Give waiter a moment to enter `cvar.wait_timeout`, then release 1 slot and measure wakeup latency.
+        std::thread::sleep(Duration::from_millis(5));
+        let released_at = Instant::now();
+        held_slots.pop();
+        let (acquired, got_at) = wake_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("Condvar waiter must wake when a favicon fetch slot is released");
+        assert!(acquired, "waiter must acquire the released fetch slot");
+        let wake_latency = got_at.saturating_duration_since(released_at);
+        assert!(
+            wake_latency < Duration::from_millis(20),
+            "expected immediate Condvar wakeup (<20ms), got {:?}",
+            wake_latency
+        );
+        let _ = waiter.join();
+        drop(held_slots);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
