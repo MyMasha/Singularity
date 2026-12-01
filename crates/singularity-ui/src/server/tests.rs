@@ -1515,3 +1515,293 @@ fn test_vault_recovery_key_slot_without_master_slot_preserves_master_unlock_on_a
     }
 }
 
+#[test]
+fn test_state_revision_bumps_only_after_successful_post_and_not_on_error() {
+    let (shell, _guard) = isolated_test_shell("bug06-state-rev");
+    let cfg = ServerConfig::new(54341);
+    let host = "127.0.0.1:54341";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    // Prime `/api/state` once so `vault_unlocked_hint` is synchronized (locked -> false).
+    let init_state = make_req("GET", "/api/state", "", host, tok, None, "");
+    assert_eq!(dispatch_http_request(&init_state, &cfg, &shell).status, "200 OK");
+
+    // 1. Failed POSTs (400 Bad Request on invalid settings payload, invalid Mullvad relay,
+    //    and invalid local extension path) MUST NOT increment `STATE_REVISION`.
+    //    Retry briefly only to tolerate unrelated parallel unit tests bumping the process-global atomic.
+    let failing_requests = [
+        make_req(
+            "POST",
+            "/api/settings/set",
+            "",
+            host,
+            tok,
+            None,
+            r#"{"key":"security.site_isolation.strict_origin_keyed_processes","type":"Bool","val":"not-a-bool"}"#,
+        ),
+        make_req(
+            "POST",
+            "/api/mullvad/switch",
+            "",
+            host,
+            tok,
+            None,
+            r#"{"entry":"nonexistent-relay-xyz","exit":"nonexistent-exit-xyz","multihop":true}"#,
+        ),
+        make_req(
+            "POST",
+            "/api/extensions/install_local",
+            "",
+            host,
+            tok,
+            None,
+            r#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"../bad"}"#,
+        ),
+    ];
+
+    for bad_req in &failing_requests {
+        let mut unchanged_observed = false;
+        for _ in 0..8 {
+            let rev_before = STATE_REVISION.load(Ordering::Acquire);
+            let resp = dispatch_http_request(bad_req, &cfg, &shell);
+            assert_eq!(resp.status, "400 Bad Request", "expected 400 for {}", bad_req.path);
+            let rev_after = STATE_REVISION.load(Ordering::Acquire);
+            if rev_after == rev_before {
+                unchanged_observed = true;
+                break;
+            }
+        }
+        assert!(
+            unchanged_observed,
+            "failed POST to {} must NOT increment STATE_REVISION",
+            bad_req.path
+        );
+    }
+
+    // 2. Multi-threaded ordering: hold `shell_mutex` while a background thread dispatches a
+    //    mutating `POST /api/bookmarks/add`. While `shell_mutex` is held:
+    //      - `STATE_REVISION` MUST NOT have incremented yet;
+    //      - `GET /api/state?rev=<before>` MUST take the lock-free fast path returning `unchanged: true`.
+    //    After releasing `shell_mutex` and joining the writer thread:
+    //      - `STATE_REVISION` MUST be > `before`;
+    //      - `GET /api/state?rev=<before>` MUST return the updated state containing the new bookmark.
+    let mut verified_ordering = false;
+    for attempt in 0..5 {
+        let bm_url = format!("https://bug06-rev-order.example/item-{attempt}");
+        let bm_body = serde_json::json!({
+            "title": format!("Bug06 Bookmark {attempt}"),
+            "url": bm_url,
+        })
+        .to_string();
+
+        let rev_before = STATE_REVISION.load(Ordering::Acquire);
+        let held_shell = shell.lock().unwrap();
+
+        let writer_started = Arc::new(AtomicBool::new(false));
+        let writer_started_bg = Arc::clone(&writer_started);
+        let shell_bg = Arc::clone(&shell);
+        let cfg_bg = cfg.clone();
+        let writer_handle = std::thread::spawn(move || {
+            let add_req = make_req(
+                "POST",
+                "/api/bookmarks/add",
+                "",
+                host,
+                Some(cfg_bg.ipc_token.as_str()),
+                None,
+                &bm_body,
+            );
+            writer_started_bg.store(true, Ordering::Release);
+            dispatch_http_request(&add_req, &cfg_bg, &shell_bg)
+        });
+
+        while !writer_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Give the writer thread time to enter `dispatch_http_request` and block on `shell_mutex`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        let rev_while_held = STATE_REVISION.load(Ordering::Acquire);
+
+        // Probe `GET /api/state?rev=<rev_before>` from a separate thread with timeout so we
+        // can never deadlock even if a regression caused `STATE_REVISION` to bump early.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shell_probe = Arc::clone(&shell);
+        let cfg_probe = cfg.clone();
+        let probe_handle = std::thread::spawn(move || {
+            let state_req = make_req(
+                "GET",
+                "/api/state",
+                &format!("rev={rev_before}"),
+                host,
+                Some(cfg_probe.ipc_token.as_str()),
+                None,
+                "",
+            );
+            let resp = dispatch_http_request(&state_req, &cfg_probe, &shell_probe);
+            let _ = tx.send((resp.status, resp.body.as_slice().to_vec()));
+        });
+        let probe_res = rx.recv_timeout(Duration::from_millis(300));
+
+        // Always release `shell_mutex` before asserting so no background thread can deadlock.
+        drop(held_shell);
+        let writer_resp = writer_handle.join().expect("writer thread join");
+        let _ = probe_handle.join();
+
+        assert_eq!(writer_resp.status, "200 OK");
+        let rev_after = STATE_REVISION.load(Ordering::Acquire);
+
+        if rev_while_held == rev_before {
+            let (probe_status, probe_body) =
+                probe_res.expect("GET /api/state?rev=<before> must return immediately while POST is blocked");
+            assert_eq!(probe_status, "200 OK");
+            let probe_json: serde_json::Value =
+                serde_json::from_slice(&probe_body).expect("parse unchanged probe json");
+            assert_eq!(probe_json["unchanged"], true);
+            assert_eq!(probe_json["rev"].as_u64(), Some(rev_before));
+
+            assert!(
+                rev_after > rev_before,
+                "STATE_REVISION must increment after successful POST completes"
+            );
+
+            let updated_req = make_req(
+                "GET",
+                "/api/state",
+                &format!("rev={rev_before}"),
+                host,
+                tok,
+                None,
+                "",
+            );
+            let updated_resp = dispatch_http_request(&updated_req, &cfg, &shell);
+            assert_eq!(updated_resp.status, "200 OK");
+            let updated_json: serde_json::Value =
+                serde_json::from_slice(&updated_resp.body).expect("parse updated state json");
+            assert!(updated_json.get("unchanged").is_none());
+            assert!(updated_json["rev"].as_u64().unwrap_or(0) >= rev_after);
+            let bookmarks = updated_json["bookmarks"]
+                .as_array()
+                .expect("bookmarks array in updated state");
+            assert!(
+                bookmarks.iter().any(|b| b["url"].as_str() == Some(bm_url.as_str())),
+                "updated /api/state must contain newly added bookmark {}",
+                bm_url
+            );
+            verified_ordering = true;
+            break;
+        }
+    }
+    assert!(
+        verified_ordering,
+        "STATE_REVISION incremented BEFORE mutating POST acquired shell_mutex and completed"
+    );
+}
+
+#[test]
+fn test_mullvad_switch_returns_400_on_invalid_relay() {
+    let (shell, _guard) = isolated_test_shell("bug06-mullvad-switch");
+    let cfg = ServerConfig::new(54342);
+    let host = "127.0.0.1:54342";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    let (orig_entry, orig_exit, orig_multihop) = {
+        let s = shell.lock().unwrap();
+        (
+            s.roaming.profile.mullvad_entry_relay.clone(),
+            s.roaming.profile.mullvad_exit_relay.clone(),
+            s.roaming.profile.mullvad_multihop,
+        )
+    };
+
+    let bad_switch = make_req(
+        "POST",
+        "/api/mullvad/switch",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"entry":"nonexistent-relay-xyz","exit":"nonexistent-exit-xyz","multihop":true}"#,
+    );
+    let resp = dispatch_http_request(&bad_switch, &cfg, &shell);
+    assert_eq!(resp.status, "400 Bad Request");
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.body).expect("parse mullvad switch error json");
+    assert_eq!(json["ok"], false);
+    let err_msg = json["error"].as_str().unwrap_or("");
+    assert!(
+        !err_msg.is_empty(),
+        "mullvad switch error response must include a non-empty error message"
+    );
+
+    // Profile relay settings must remain untouched on failure.
+    let s = shell.lock().unwrap();
+    assert_eq!(s.roaming.profile.mullvad_entry_relay, orig_entry);
+    assert_eq!(s.roaming.profile.mullvad_exit_relay, orig_exit);
+    assert_eq!(s.roaming.profile.mullvad_multihop, orig_multihop);
+}
+
+#[test]
+fn test_import_tabs_deduplicates_existing_and_repeated_urls() {
+    let mut saved_tabs = vec![SavedTabEntry {
+        title: "Existing Tab".into(),
+        url: "https://existing.example/home".into(),
+        media_time_sec: None,
+        scroll_y: None,
+        group_id: None,
+        favicon_url: None,
+    }];
+
+    let incoming = vec![
+        // Duplicate of an already-saved tab
+        browser_import::ImportedTab {
+            title: "Existing Dup".into(),
+            url: "https://existing.example/home".into(),
+        },
+        // First valid new tab
+        browser_import::ImportedTab {
+            title: "Rust Lang".into(),
+            url: "https://www.rust-lang.org/".into(),
+        },
+        // Duplicate within the same incoming batch
+        browser_import::ImportedTab {
+            title: "Rust Lang Duplicate".into(),
+            url: "https://www.rust-lang.org/".into(),
+        },
+        // Non-HTTP(S) URL must be skipped
+        browser_import::ImportedTab {
+            title: "Local File".into(),
+            url: "file:///etc/passwd".into(),
+        },
+        // Second valid new tab
+        browser_import::ImportedTab {
+            title: "Docs".into(),
+            url: "https://docs.rs/".into(),
+        },
+    ];
+
+    let imported_out = routes::import_tabs_into_saved_tabs(&mut saved_tabs, incoming);
+
+    // Only the 2 unique new HTTP(S) tabs should appear in `imported_tabs_out` and `saved_tabs`.
+    assert_eq!(imported_out.len(), 2);
+    assert_eq!(imported_out[0].url, "https://www.rust-lang.org/");
+    assert_eq!(imported_out[1].url, "https://docs.rs/");
+    assert_eq!(saved_tabs.len(), 3);
+    assert_eq!(saved_tabs[0].url, "https://existing.example/home");
+    assert_eq!(saved_tabs[1].url, "https://www.rust-lang.org/");
+    assert_eq!(saved_tabs[2].url, "https://docs.rs/");
+
+    // Also verify the 150-tab ceiling bounds BOTH `saved_tabs` and `imported_tabs_out`.
+    let flood: Vec<browser_import::ImportedTab> = (0..200)
+        .map(|i| browser_import::ImportedTab {
+            title: format!("Tab {i}"),
+            url: format!("https://flood.example/{i}"),
+        })
+        .collect();
+    let imported_flood = routes::import_tabs_into_saved_tabs(&mut saved_tabs, flood);
+    assert_eq!(saved_tabs.len(), 150);
+    assert_eq!(imported_flood.len(), 147);
+}
+
+
