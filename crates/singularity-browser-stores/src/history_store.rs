@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -165,12 +166,12 @@ fn domain_matches_ascii_ci(domain: &str, target: &str) -> bool {
 impl HistoryRetentionPolicy {
     /// Returns `true` if `domain` matches any entry in `excluded_domains` (exact or subdomain).
     pub fn is_domain_excluded(&self, domain: &str) -> bool {
-        let d = domain.trim();
+        let d = domain.trim().trim_start_matches('.').trim_end_matches('.');
         if d.is_empty() {
             return false;
         }
         self.excluded_domains.iter().any(|excl| {
-            let e = excl.trim().trim_start_matches('.');
+            let e = excl.trim().trim_start_matches('.').trim_end_matches('.');
             !e.is_empty() && domain_matches_ascii_ci(d, e)
         })
     }
@@ -388,17 +389,35 @@ impl HistoryStore {
     fn read_single_file(path: &Path) -> Result<Self, HistoryStoreError> {
         let raw = std::fs::read_to_string(path)?;
         let disk: HistoryStoreDiskFormat = serde_json::from_str(&raw)?;
+        if disk.next_url_id == u64::MAX || disk.next_visit_id == u64::MAX {
+            return Err(HistoryStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "history record ID overflow",
+            )));
+        }
         let mut urls = HashMap::with_capacity(disk.urls.len());
         let mut url_to_id = HashMap::with_capacity(disk.urls.len());
-        let mut max_uid = disk.next_url_id;
+        let mut max_uid = disk.next_url_id.max(1);
         for rec in disk.urls {
-            max_uid = max_uid.max(rec.id + 1);
+            let next_uid = rec.id.checked_add(1).ok_or_else(|| {
+                HistoryStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "history record ID overflow",
+                ))
+            })?;
+            max_uid = max_uid.max(next_uid);
             url_to_id.insert(rec.url.clone(), rec.id);
             urls.insert(rec.id, rec);
         }
-        let mut max_vid = disk.next_visit_id;
+        let mut max_vid = disk.next_visit_id.max(1);
         for v in &disk.visits {
-            max_vid = max_vid.max(v.id + 1);
+            let next_vid = v.id.checked_add(1).ok_or_else(|| {
+                HistoryStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "history record ID overflow",
+                ))
+            })?;
+            max_vid = max_vid.max(next_vid);
         }
         let visits_sorted_by_id = disk.visits.windows(2).all(|w| w[0].id < w[1].id);
         Ok(Self {
@@ -424,7 +443,9 @@ impl HistoryStore {
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), HistoryStoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let mut urls_sorted: Vec<&HistoryUrlRecord> = self.urls.values().collect();
         urls_sorted.sort_by_key(|u| u.id);
@@ -1108,14 +1129,17 @@ impl HistoryStore {
 
     /// Deletes all visits and URL records belonging to `domain` (exact or subdomain match).
     pub fn delete_domain(&mut self, domain: &str) -> usize {
-        let target = domain.trim().trim_start_matches('.');
+        let target = domain.trim().trim_start_matches('.').trim_end_matches('.');
         if target.is_empty() {
             return 0;
         }
         let matching_url_ids: HashSet<u64> = self
             .urls
             .values()
-            .filter(|u| domain_matches_ascii_ci(&u.domain, target))
+            .filter(|u| {
+                let candidate = u.domain.trim().trim_start_matches('.').trim_end_matches('.');
+                !candidate.is_empty() && domain_matches_ascii_ci(candidate, target)
+            })
             .map(|u| u.id)
             .collect();
 
@@ -1676,7 +1700,12 @@ fn extract_domain(url: &str) -> String {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    host.trim_start_matches("www.").to_ascii_lowercase()
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut s = lower.as_str();
+    while let Some(rest) = s.strip_prefix("www.") {
+        s = rest;
+    }
+    s.to_string()
 }
 
 fn infer_search_query_from_url(url: &str) -> Option<String> {
@@ -1913,27 +1942,53 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path_for(path: &Path, suffix: &str) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    match path.file_name() {
+        Some(f) if !f.is_empty() => name.push(f),
+        _ => name.push("store"),
+    }
+    name.push(format!(".{}.{}.{}", suffix, std::process::id(), seq));
+    path.with_file_name(name)
+}
+
+fn create_unique_tmp_file(path: &Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..32 {
+        let tmp_path = unique_tmp_path_for(path, suffix);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
 fn atomic_write_with_backup<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), HistoryStoreError> {
-    let mut tmp_name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let (tmp_path, tmp_file) = create_unique_tmp_file(path, "tmp")?;
     let bak_path = backup_path_for(path);
-    let mut bak_tmp_name = bak_path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
-    bak_tmp_name.push(".tmp");
-    let bak_tmp_path = path.with_file_name(bak_tmp_name);
 
     let write_res: Result<(), HistoryStoreError> = (|| {
-        let f = std::fs::File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, f);
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
@@ -1945,14 +2000,21 @@ fn atomic_write_with_backup<T: Serialize>(
     }
 
     if path.exists() {
-        let _ = std::fs::remove_file(&bak_tmp_path);
+        let bak_tmp_path = unique_tmp_path_for(path, "bak.tmp");
         let staged = std::fs::hard_link(path, &bak_tmp_path).is_ok()
             || std::fs::copy(path, &bak_tmp_path).is_ok();
-        if staged && std::fs::rename(&bak_tmp_path, &bak_path).is_err() {
-            let _ = std::fs::remove_file(&bak_tmp_path);
+        if staged {
+            let _ = std::fs::rename(&bak_tmp_path, &bak_path);
         }
+        // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
+        // src and dst are hard links to the same inode (e.g. concurrent saves before primary swap).
+        let _ = std::fs::remove_file(&bak_tmp_path);
     }
-    std::fs::rename(&tmp_path, path)?;
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -2947,5 +3009,244 @@ mod tests {
         reference_items.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
         let expected_json = serde_json::to_string_pretty(&reference_items).unwrap();
         assert_eq!(exported_json, expected_json);
+    }
+
+    #[test]
+    fn test_trailing_dot_fqdn_and_uppercase_www_respect_exclusion_and_delete_domain() {
+        let mut store = HistoryStore::new(1_000);
+        store.retention = HistoryRetentionPolicy {
+            max_age_days: None,
+            clear_on_exit: false,
+            excluded_domains: vec!["bank.secret.test".to_string()],
+        };
+
+        // Trailing DNS root dot must not bypass domain exclusion
+        assert_eq!(
+            store.record_visit(
+                "https://bank.secret.test./login",
+                "Bank Login",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                1_750_000_000,
+            ),
+            None
+        );
+        assert_eq!(
+            store.record_visit(
+                "https://sub.BANK.SECRET.TEST./account",
+                "Sub Bank",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                1_750_000_005,
+            ),
+            None
+        );
+        assert!(store.retention.is_domain_excluded("bank.secret.test."));
+        assert!(store.retention.is_domain_excluded(".sub.bank.secret.test."));
+
+        // Uppercase WWW. and trailing dot normalize to canonical "example.com"
+        let vid = store
+            .record_visit(
+                "https://WWW.Example.com./",
+                "Example Home",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                1_750_000_010,
+            )
+            .expect("non-excluded domain must be recorded");
+        assert_eq!(store.visit_count(), 1);
+        let url_rec = store
+            .all_url_records()
+            .into_iter()
+            .next()
+            .expect("url record");
+        assert_eq!(url_rec.domain, "example.com");
+        assert!(store.all_visits().iter().any(|v| v.id == vid));
+
+        // delete_domain with trailing dot removes it cleanly
+        let deleted = store.delete_domain("example.com.");
+        assert_eq!(deleted, 1);
+        assert_eq!(store.visit_count(), 0);
+        assert_eq!(store.url_count(), 0);
+
+        // Legacy persisted trailing-dot domain records on disk are still caught by enforce_retention & delete_domain
+        store.record_visit(
+            "https://legacy.test/page",
+            "Legacy",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            1_750_000_020,
+        );
+        for rec in store.urls.values_mut() {
+            rec.domain = "legacy.test.".to_string();
+        }
+        assert_eq!(store.delete_domain("legacy.test"), 1);
+        assert_eq!(store.visit_count(), 0);
+
+        // enforce_retention also strips legacy persisted trailing-dot excluded domains
+        store.record_visit(
+            "https://legacy-secret.test/page",
+            "Legacy Secret",
+            VisitTransitionType::Link,
+            None,
+            None,
+            None,
+            1_750_000_030,
+        );
+        for rec in store.urls.values_mut() {
+            rec.domain = "bank.secret.test.".to_string();
+        }
+        assert_eq!(store.enforce_retention(1_750_000_100), 1);
+        assert_eq!(store.visit_count(), 0);
+    }
+
+    #[test]
+    fn test_u64_max_record_id_does_not_panic_and_falls_back_to_bak() {
+        let dir = temp_test_dir("u64_max_bak_recovery");
+        let path = dir.join(HISTORY_STORE_FILENAME);
+        let bak_path = backup_path_for(&path);
+
+        // Save a valid store twice so both primary and .bak exist with valid content
+        let mut valid = HistoryStore::new(1_000);
+        valid.record_visit(
+            "https://safe.example.org/docs",
+            "Safe Docs",
+            VisitTransitionType::Typed,
+            None,
+            None,
+            None,
+            1_750_000_100,
+        );
+        valid.save_to_path(&path).unwrap();
+        valid.save_to_path(&path).unwrap();
+        assert!(bak_path.exists());
+
+        // Overwrite primary with forged u64::MAX URL record ID
+        let forged_url_json = r#"{
+            "schema_version": 1,
+            "max_visits": 1000,
+            "next_url_id": 1,
+            "next_visit_id": 1,
+            "retention": { "max_age_days": null, "excluded_domains": [] },
+            "urls": [{
+                "id": 18446744073709551615,
+                "url": "https://evil.test/",
+                "title": "Evil",
+                "domain": "evil.test",
+                "visit_count": 1,
+                "typed_count": 0,
+                "last_visit_unix": 1750000100,
+                "favicon_url": null,
+                "total_dwell_ms": 0
+            }],
+            "visits": []
+        }"#;
+        std::fs::write(&path, forged_url_json).unwrap();
+
+        // Must NOT panic; must fall back cleanly to .bak
+        let recovered = HistoryStore::load_from_path(&path).expect("recover from .bak");
+        assert_eq!(recovered.visit_count(), 1);
+        assert_eq!(recovered.url_count(), 1);
+        assert_eq!(
+            recovered.all_url_records()[0].url,
+            "https://safe.example.org/docs"
+        );
+
+        // Also verify forged u64::MAX visit ID falls back cleanly to .bak
+        let forged_visit_json = r#"{
+            "schema_version": 1,
+            "max_visits": 1000,
+            "next_url_id": 2,
+            "next_visit_id": 1,
+            "retention": { "max_age_days": null, "excluded_domains": [] },
+            "urls": [{
+                "id": 1,
+                "url": "https://evil.test/",
+                "title": "Evil",
+                "domain": "evil.test",
+                "visit_count": 1,
+                "typed_count": 0,
+                "last_visit_unix": 1750000100,
+                "favicon_url": null,
+                "total_dwell_ms": 0
+            }],
+            "visits": [{
+                "id": 18446744073709551615,
+                "url_id": 1,
+                "visit_time_unix": 1750000100,
+                "transition_type": "link",
+                "referrer_visit_id": null,
+                "dwell_time_ms": 0,
+                "search_query": null
+            }]
+        }"#;
+        std::fs::write(&path, forged_visit_json).unwrap();
+
+        let recovered_visit =
+            HistoryStore::load_from_path(&path).expect("recover from .bak on visit ID overflow");
+        assert_eq!(recovered_visit.visit_count(), 1);
+        assert_eq!(
+            recovered_visit.all_url_records()[0].url,
+            "https://safe.example.org/docs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_concurrent_save_to_path_no_corruption_or_enoent() {
+        let dir = temp_test_dir("concurrent_save");
+        let path = dir.join(HISTORY_STORE_FILENAME);
+
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = HistoryStore::new(1_000);
+                for i in 0..30u64 {
+                    store.record_visit(
+                        &format!("https://thread-{}.example.test/page/{}", t, i),
+                        &format!("Thread {} Page {}", t, i),
+                        VisitTransitionType::Link,
+                        None,
+                        None,
+                        None,
+                        1_750_000_000 + (t as u64) * 100 + i,
+                    );
+                    store
+                        .save_to_path(&p)
+                        .expect("concurrent save_to_path must not fail");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+
+        let reloaded = HistoryStore::load_from_path(&path).expect("valid JSON reload");
+        assert_eq!(reloaded.visit_count(), 30);
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftover .tmp files, found: {:?}",
+            leftovers
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

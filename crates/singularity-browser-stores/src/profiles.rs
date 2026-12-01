@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -182,6 +183,37 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
     pi == pattern.len()
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path_for(path: &Path) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    match path.file_name() {
+        Some(f) if !f.is_empty() => name.push(f),
+        _ => name.push("store"),
+    }
+    name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    path.with_file_name(name)
+}
+
+fn create_unique_tmp_file(path: &Path) -> Result<(PathBuf, fs::File), ProfileError> {
+    for _ in 0..32 {
+        let tmp = unique_tmp_path_for(path);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ProfileError::Io(e.to_string())),
+        }
+    }
+    Err(ProfileError::Io(
+        "failed to allocate unique temporary file".to_string(),
+    ))
+}
+
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| ProfileError::Serialization(e.to_string()))?;
@@ -190,21 +222,23 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Profile
             fs::create_dir_all(parent).map_err(|e| ProfileError::Io(e.to_string()))?;
         }
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("store"),
-        std::process::id()
-    );
-    let tmp = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| ProfileError::Io(e.to_string()))?;
+    let (tmp, mut f) = create_unique_tmp_file(path)?;
+    let write_res: Result<(), ProfileError> = (|| {
         f.write_all(json.as_bytes())
             .map_err(|e| ProfileError::Io(e.to_string()))?;
         f.sync_all().map_err(|e| ProfileError::Io(e.to_string()))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path).map_err(|e| ProfileError::Io(e.to_string()))
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProfileError::Io(err.to_string()));
+    }
+    Ok(())
 }
 
 fn sanitize_desktop_field(input: &str) -> String {
@@ -1955,6 +1989,9 @@ impl PerOriginZoomStore {
     }
 
     pub fn set(&mut self, origin: &str, factor: f64) -> f64 {
+        if !factor.is_finite() {
+            return self.get(origin);
+        }
         let clamped = factor.clamp(0.25, 5.0);
         let key = Self::norm(origin);
         if (clamped - self.default_zoom).abs() < 1e-4 {
@@ -2452,5 +2489,72 @@ mod tests {
         assert_eq!(zoom.get("https://DOCS.RS"), 1.25);
         assert_eq!(zoom.set("https://docs.rs", 1.0), 1.0);
         assert!(zoom.per_origin.is_empty());
+    }
+
+    #[test]
+    fn test_zoom_nan_rejected_and_customization_store_roundtrips_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_profiles_zoom_nan_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("customization.json");
+
+        let mut store = CustomizationStore::default();
+        assert_eq!(store.zoom.set("https://example.com", 1.25), 1.25);
+
+        // NaN, +Inf, and -Inf must be rejected and preserve existing finite zoom
+        let after_nan = store.zoom.set("https://example.com", f64::NAN);
+        assert!(after_nan.is_finite());
+        assert_eq!(after_nan, 1.25);
+
+        let after_pos_inf = store.zoom.set("https://example.com", f64::INFINITY);
+        assert!(after_pos_inf.is_finite());
+        assert_eq!(after_pos_inf, 1.25);
+
+        let after_neg_inf = store.zoom.set("https://new-origin.test", f64::NEG_INFINITY);
+        assert!(after_neg_inf.is_finite());
+        assert_eq!(after_neg_inf, 1.0);
+        assert!(!store.zoom.per_origin.contains_key("https://new-origin.test"));
+
+        store.save_to_path(&path).expect("save CustomizationStore");
+        let reloaded =
+            CustomizationStore::load_from_path(&path).expect("reload CustomizationStore");
+        assert_eq!(reloaded.zoom.get("https://example.com"), 1.25);
+        assert_eq!(reloaded.zoom.get("https://new-origin.test"), 1.0);
+
+        // Concurrent saves on profiles atomic_write_json must not collide or leak .tmp files
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = CustomizationStore::default();
+                for i in 0..20usize {
+                    let z = 1.0 + ((t + i) % 5) as f64 * 0.25;
+                    s.zoom.set("https://concurrent.test", z);
+                    s.save_to_path(&p).expect("concurrent save_to_path");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread must not panic");
+        }
+        let reloaded2 = CustomizationStore::load_from_path(&path).expect("valid reload");
+        assert!(reloaded2.zoom.get("https://concurrent.test").is_finite());
+
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftover .tmp files, found: {:?}",
+            leftovers
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
