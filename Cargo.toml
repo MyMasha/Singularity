@@ -46,20 +46,58 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [profile.release]
-opt-level = 3
+# opt-level = 2 + ThinLTO + 32 CGUs delivers fast parallel codegen and compact I-cache-friendly
+# UI/HTTP glue, while CPU-bound crypto/compression/DSP/adblock crates get targeted opt-level = 3 below.
+opt-level = 2
 lto = "thin"
-codegen-units = 16
+codegen-units = 32
 panic = "abort"
 strip = "symbols"
 debug = 0
 overflow-checks = true
+
+# Never waste LLVM optimization passes on build scripts or proc-macros during release builds
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+codegen-units = 256
+
+# Targeted opt-level = 3 for hot CPU-bound crypto, compression, DSP, and adblock crates
+[profile.release.package.argon2]
+opt-level = 3
+[profile.release.package.blake2]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+[profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.singularity-core]
+opt-level = 3
+[profile.release.package.singularity-media]
+opt-level = 3
+[profile.release.package.singularity-vault]
+opt-level = 3
 
 # Fast local release profile for CEF smoke tests and quick benchmarks (~2x faster than release)
 [profile.release-fast]
 inherits = "release"
 opt-level = 2
 lto = "off"
-codegen-units = 32
+codegen-units = 64
 strip = "none"
 
 # Fast dev profile: zero PDB churn on Windows (avoids 146 MB PDB per link), maximal incrementalism

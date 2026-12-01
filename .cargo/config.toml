@@ -27,5 +27,7 @@ CEF_DOWNLOAD_URL = "http://127.0.0.1:1/forbidden-spotify-fallback"
 
 [alias]
 b-fast = "build --profile release-fast --bin singularity"
+b-rel = "build --release --workspace --locked"
+b-timings = "build --release --workspace --locked --timings"
 t-fast = "test --workspace --locked"
 chk = "check --workspace --all-targets --locked"

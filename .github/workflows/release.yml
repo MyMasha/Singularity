@@ -86,10 +86,13 @@ jobs:
           key: ${{ runner.os }}-linux-musl-v1-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-linux-musl-v1-
 
-      - name: Install Linux packaging tools (rpm)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - name: Install Linux packaging & fast linking tools (rpm, mold, clang)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm mold clang
 
       - name: Run full workspace test suite
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --workspace --locked
 
       - name: Build static Linux x86_64 release binary
