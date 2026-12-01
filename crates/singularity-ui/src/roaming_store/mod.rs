@@ -2254,7 +2254,7 @@ impl RoamingSingularityStore {
         } else if !self
             .deleted_token_ids
             .get(&record.id)
-            .map_or(false, |&deleted_at| record.updated_unix < deleted_at)
+            .map_or(false, |&deleted_at| record.updated_unix <= deleted_at)
         {
             self.deleted_token_ids.remove(&record.id);
             self.tokens.sessions.push(record);
@@ -3155,16 +3155,20 @@ pub fn purge_stale_pre_update_tokens_backup_at(root_dir: &Path) {
     if !pre_path.is_file() {
         return;
     }
+    // Load the master key before acquiring `.tokens.lock` so we never invert the lock order
+    // (`MASTER_KEY_INIT_LOCK` -> `.keyring.lock` -> `.tokens.lock`) used by `rotate_master_key()`.
+    // If a key rotation happens before `.tokens.lock` is acquired, AEAD decryption below fails
+    // safely and `tokens.pre-update.enc` is preserved.
+    let Ok(raw_key) = load_or_create_master_key(root_dir) else {
+        return;
+    };
+    let master_key = Zeroizing::new(raw_key);
     let Ok(_lock) = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock")) else {
         return;
     };
     if !pre_path.is_file() {
         return;
     }
-    let Ok(raw_key) = load_or_create_master_key(root_dir) else {
-        return;
-    };
-    let master_key = Zeroizing::new(raw_key);
     let primary_ok = root_dir.join("tokens.enc").is_file()
         && load_encrypted_tokens_from_path(&root_dir.join("tokens.enc"), &master_key).is_ok();
     let backup_ok = !primary_ok
