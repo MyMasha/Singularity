@@ -1434,7 +1434,13 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
                         levenshtein_bounded(cand_label, known_label, max_typo_dist)
                             .unwrap_or(usize::MAX)
                     };
-                    let best_dist = full_dist.min(label_dist);
+                    let best_dist = if label_dist == 0 {
+                        // Exact brand label on a different TLD (e.g. paypal.cm or github.evil):
+                        // never let label_dist == 0 mask TLD spoofing.
+                        full_dist.min(1)
+                    } else {
+                        full_dist.min(label_dist)
+                    };
                     if best_dist > 0 && best_dist <= max_typo_dist {
                         risks.push(PhishingRiskKind::Typosquatting {
                             legitimate_domain: known_etld_str.to_owned(),
@@ -2363,5 +2369,36 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn test_phishing_detects_tld_spoofing_and_tld_typosquatting() {
+        let paypal_known = vec!["https://paypal.com".to_string()];
+        let tld_typo = assess_phishing_risk("https://paypal.cm/login", &paypal_known);
+        assert!(tld_typo.is_suspicious);
+        assert!(tld_typo.risk_score >= 60);
+        assert!(tld_typo.risks.iter().any(|r| matches!(
+            r,
+            PhishingRiskKind::Typosquatting {
+                legitimate_domain,
+                distance: 1
+            } if legitimate_domain == "paypal.com"
+        )));
+
+        let github_known = vec!["https://github.com".to_string()];
+        let tld_spoof = assess_phishing_risk("https://github.evil/login", &github_known);
+        assert!(tld_spoof.is_suspicious);
+        assert!(tld_spoof.risk_score >= 60);
+        assert!(tld_spoof.risks.iter().any(|r| matches!(
+            r,
+            PhishingRiskKind::Typosquatting {
+                legitimate_domain,
+                distance: 1
+            } if legitimate_domain == "github.com"
+        )));
+
+        let legitimate = assess_phishing_risk("https://github.com/login", &github_known);
+        assert!(!legitimate.is_suspicious);
+        assert_eq!(legitimate.risk_score, 0);
     }
 }

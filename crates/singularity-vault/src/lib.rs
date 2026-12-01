@@ -233,6 +233,7 @@ impl SingularityVault {
         v2.items.retain(|it| it.id != id);
         let removed = v2.items.len() < before;
         if removed {
+            v2.gc_orphaned_attachments();
             v2.revision = v2.revision.saturating_add(1);
             self.invalidate_v1_projection();
         }
@@ -674,6 +675,7 @@ impl SingularityVault {
         v2.items.retain(|i| i.id != id);
         let removed = v2.items.len() < before;
         if removed {
+            v2.gc_orphaned_attachments();
             v2.bump_revision(now_unix);
             self.invalidate_v1_projection();
         }
@@ -868,19 +870,28 @@ impl SingularityVault {
             .active_dek
             .as_ref()
             .ok_or(VaultCryptoError::EncryptionFailed)?;
-        let sealed = seal_attachment_chunks(dek, attachment_id, filename, mime_type, plaintext)?;
         let v2 = self
             .unlocked_v2
             .as_mut()
             .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let item_idx = v2
+            .items
+            .iter()
+            .position(|i| i.id == item_id)
+            .ok_or_else(|| {
+                VaultCryptoError::StreamAttachmentError(format!(
+                    "Vault item '{}' not found",
+                    item_id
+                ))
+            })?;
+        let sealed = seal_attachment_chunks(dek, attachment_id, filename, mime_type, plaintext)?;
         v2.attachments.retain(|a| a.attachment_id != attachment_id);
         v2.attachments.push(sealed.clone());
-        if let Some(item) = v2.items.iter_mut().find(|i| i.id == item_id) {
-            if !item.attachment_ids.iter().any(|id| id == attachment_id) {
-                item.attachment_ids.push(attachment_id.to_string());
-                item.updated_at_unix = now_unix;
-                item.revision = item.revision.saturating_add(1);
-            }
+        let item = &mut v2.items[item_idx];
+        if !item.attachment_ids.iter().any(|id| id == attachment_id) {
+            item.attachment_ids.push(attachment_id.to_string());
+            item.updated_at_unix = now_unix;
+            item.revision = item.revision.saturating_add(1);
         }
         v2.bump_revision(now_unix);
         Ok(sealed)
@@ -1719,5 +1730,112 @@ mod tests {
         target.reset_unlocked_empty();
         assert!(target.v1_projection_cache.get().is_none());
         assert!(target.credentials().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_deleted_and_purged_items_gc_orphaned_attachments_and_reject_missing_item() {
+        let now = 1_750_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+
+        let make_login = |id: &str, name: &str| {
+            let mut lp = LoginPayload::default();
+            lp.username = format!("user-{}", id);
+            lp.password = "StrongPass!2026".into();
+            lp.uris = vec![VaultUriEntry::base_domain("https://example.com")];
+            VaultItem::new(id, name, VaultItemKind::Login(lp), now)
+        };
+
+        // 1) Attach file to item A, link a passkey to A, then delete A permanently -> attachment GC'd & passkey unlinked
+        vault.upsert_item(make_login("item-a", "Item A"), now).unwrap();
+        let pk_a = vault
+            .enroll_passkey_v2(
+                "example.com",
+                "Example",
+                "alice@example.com",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                Some("item-a".into()),
+                now,
+            )
+            .unwrap();
+        vault
+            .seal_and_attach_file(
+                "item-a",
+                "att-a",
+                "secret-a.txt",
+                "text/plain",
+                b"confidential-a",
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.unseal_attachment("att-a").unwrap(), b"confidential-a");
+        assert_eq!(vault.v2_payload().unwrap().attachments.len(), 1);
+
+        assert!(vault.delete_item_permanently("item-a", now + 10).unwrap());
+        assert!(vault.unseal_attachment("att-a").is_err());
+        assert!(vault.v2_payload().unwrap().attachments.is_empty());
+        let remaining_pk = vault
+            .passkeys()
+            .unwrap()
+            .iter()
+            .find(|p| p.credential_id_hex == pk_a.credential_id_hex)
+            .expect("passkey still exists");
+        assert_eq!(
+            remaining_pk.linked_item_id, None,
+            "deleting item permanently must clear stale passkey linked_item_id"
+        );
+
+        // 2) Attach file to item B, trash B, expire trash via purge_expired_trash -> attachment purged
+        vault.upsert_item(make_login("item-b", "Item B"), now).unwrap();
+        vault
+            .seal_and_attach_file(
+                "item-b",
+                "att-b",
+                "secret-b.txt",
+                "text/plain",
+                b"confidential-b",
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.v2_payload().unwrap().attachments.len(), 1);
+        assert!(vault.trash_item("item-b", now + 20).unwrap());
+        assert_eq!(
+            vault
+                .purge_expired_trash(now + 20 + TRASH_RETENTION_SECONDS)
+                .unwrap(),
+            1
+        );
+        assert!(vault.unseal_attachment("att-b").is_err());
+        assert!(vault.v2_payload().unwrap().attachments.is_empty());
+
+        // 3) Attach file to item C, delete via legacy remove_credential -> attachment purged
+        vault.upsert_item(make_login("item-c", "Item C"), now).unwrap();
+        vault
+            .seal_and_attach_file(
+                "item-c",
+                "att-c",
+                "secret-c.txt",
+                "text/plain",
+                b"confidential-c",
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.v2_payload().unwrap().attachments.len(), 1);
+        assert!(vault.remove_credential("item-c").unwrap());
+        assert!(vault.unseal_attachment("att-c").is_err());
+        assert!(vault.v2_payload().unwrap().attachments.is_empty());
+
+        // 4) Attaching to a nonexistent item returns Err and leaves v2.attachments untouched
+        let err = vault.seal_and_attach_file(
+            "nonexistent-item",
+            "att-orphan",
+            "orphan.bin",
+            "application/octet-stream",
+            b"orphan-bytes",
+            now + 30,
+        );
+        assert!(matches!(err, Err(VaultCryptoError::StreamAttachmentError(_))));
+        assert!(vault.v2_payload().unwrap().attachments.is_empty());
+        assert!(vault.unseal_attachment("att-orphan").is_err());
     }
 }
