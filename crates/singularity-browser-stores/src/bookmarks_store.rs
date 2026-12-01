@@ -20,6 +20,7 @@
 //!     and `WebBookmarkTypeLeaf`.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
@@ -2259,16 +2260,17 @@ impl BookmarksStore {
 // URL Canonicalization (for Duplicate Detection)
 // ============================================================================
 
-/// Canonicalizes a URL for duplicate detection:
+/// Canonicalizes a URL for duplicate detection, returning `Cow::Borrowed` with
+/// zero heap allocation when the trimmed input is already in canonical form:
 /// - Normalizes `http://` -> `https://`
 /// - Lowercases scheme & host, strips leading `www.`
 /// - Strips default ports `:80` / `:443`
 /// - Removes trailing `/` on non-root paths
 /// - Removes common tracking query parameters (`utm_*`, `fbclid`, `gclid`, etc.) and sorts remaining params.
-pub fn canonicalize_bookmark_url(raw: &str) -> String {
+pub fn canonicalize_bookmark_url_cow(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     let (raw_scheme, rest) = match trimmed.split_once("://") {
@@ -2283,9 +2285,9 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
         None => (before_hash, None),
     };
 
-    let (authority, path_raw) = match before_query.find('/') {
-        Some(idx) => (&before_query[..idx], &before_query[idx..]),
-        None => (before_query, "/"),
+    let (authority, path_raw, has_explicit_slash) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..], true),
+        None => (before_query, "/", false),
     };
 
     let host_port = authority
@@ -2319,6 +2321,30 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
     }
     if clean_path.is_empty() {
         clean_path = "/";
+    }
+
+    // Zero-allocation fast path: verify byte-for-byte identity with the allocated path below.
+    let scheme_unchanged = match raw_scheme {
+        Some(s) if s.eq_ignore_ascii_case("http") => false,
+        Some(s) if s.eq_ignore_ascii_case("https") => s == "https",
+        Some(s) => !s.bytes().any(|b| b.is_ascii_uppercase()),
+        None => false,
+    };
+    let port_unchanged = match port_opt {
+        None => host_raw.len() == host_port.len(),
+        Some(p) => p != "80" && p != "443",
+    };
+    if scheme_unchanged
+        && before_hash.len() == rest.len()
+        && query_opt.is_none()
+        && has_explicit_slash
+        && clean_path.len() == path_raw.len()
+        && host_port.len() == authority.len()
+        && port_unchanged
+        && clean_host.len() == host_raw.len()
+        && !clean_host.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(trimmed);
     }
 
     let mut out = String::with_capacity(trimmed.len() + 8);
@@ -2365,7 +2391,17 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
         }
     }
 
-    out
+    Cow::Owned(out)
+}
+
+/// Canonicalizes a URL for duplicate detection:
+/// - Normalizes `http://` -> `https://`
+/// - Lowercases scheme & host, strips leading `www.`
+/// - Strips default ports `:80` / `:443`
+/// - Removes trailing `/` on non-root paths
+/// - Removes common tracking query parameters (`utm_*`, `fbclid`, `gclid`, etc.) and sorts remaining params.
+pub fn canonicalize_bookmark_url(raw: &str) -> String {
+    canonicalize_bookmark_url_cow(raw).into_owned()
 }
 
 fn is_tracking_param(key: &str) -> bool {
@@ -4574,5 +4610,92 @@ mod tests {
         assert_eq!(second_id, "bm_1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt02_canonicalize_bookmark_url_cow_parity_and_zero_alloc() {
+        // Explicit zero-alloc assertion on canonical HTTPS URL
+        assert!(matches!(
+            canonicalize_bookmark_url_cow("https://github.com/rust-lang/rust"),
+            Cow::Borrowed("https://github.com/rust-lang/rust")
+        ));
+
+        // Cases: (input, expected_canonical, expect_borrowed)
+        let cases: &[(&str, &str, bool)] = &[
+            // Empty & whitespace
+            ("", "", true),
+            ("   \t\n  ", "", true),
+            // Already-canonical HTTPS URLs -> Cow::Borrowed
+            ("https://example.com/", "https://example.com/", true),
+            ("  https://example.com/  ", "https://example.com/", true),
+            ("https://github.com/rust-lang/rust", "https://github.com/rust-lang/rust", true),
+            ("https://github.com/Rust-Lang/Rust", "https://github.com/Rust-Lang/Rust", true),
+            ("https://example.com:8080/api/v1", "https://example.com:8080/api/v1", true),
+            ("https://[::1]/health", "https://[::1]/health", true),
+            ("https://[::1]:8080/health", "https://[::1]:8080/health", true),
+            ("https://[::1]/", "https://[::1]/", true),
+            ("https://example.com./path", "https://example.com./path", true),
+            ("ftp://files.example.org/pub/readme.txt", "ftp://files.example.org/pub/readme.txt", true),
+            ("https://münchen.de/info", "https://münchen.de/info", true),
+            // Non-canonical inputs requiring transformation -> Cow::Owned
+            ("http://example.com/", "https://example.com/", false),
+            ("HTTPS://example.com/", "https://example.com/", false),
+            ("HTTP://EXAMPLE.COM/path", "https://example.com/path", false),
+            ("https://Example.COM/Path", "https://example.com/Path", false),
+            ("https://www.example.com/", "https://example.com/", false),
+            ("https://WWW.www.example.com/a", "https://example.com/a", false),
+            ("https://example.com", "https://example.com/", false),
+            ("https://example.com/path/", "https://example.com/path", false),
+            ("https://example.com/path///", "https://example.com/path", false),
+            ("https://example.com///", "https://example.com/", false),
+            ("https://example.com:80/a", "https://example.com/a", false),
+            ("https://example.com:443/a", "https://example.com/a", false),
+            ("http://www.example.com:80/", "https://example.com/", false),
+            ("https://[::1]:443/health", "https://[::1]/health", false),
+            ("https://[::1]:80/health", "https://[::1]/health", false),
+            ("https://[::1]garbage/path", "https://[::1]/path", false),
+            ("https://user@example.com/a", "https://example.com/a", false),
+            ("https://user:pass@example.com:8443/a/", "https://example.com:8443/a", false),
+            ("https://example.com/a#frag", "https://example.com/a", false),
+            ("https://example.com/a#", "https://example.com/a", false),
+            ("https://example.com/a?", "https://example.com/a", false),
+            ("https://example.com/a?utm_source=1&b=2&a=1", "https://example.com/a?a=1&b=2", false),
+            ("https://example.com/a?utm_source=x&fbclid=y", "https://example.com/a", false),
+            ("https://example.com/a?b=2&a=1#top", "https://example.com/a?a=1&b=2", false),
+            ("FTP://FILES.EXAMPLE.ORG/Pub", "ftp://files.example.org/Pub", false),
+            ("about:blank", "https://about:blank/", false),
+            ("example.com/docs", "https://example.com/docs", false),
+            ("https://MÜnchen.de/info", "https://mÜnchen.de/info", false),
+        ];
+
+        for &(raw, expected, expect_borrowed) in cases {
+            let cow = canonicalize_bookmark_url_cow(raw);
+            let owned = canonicalize_bookmark_url(raw);
+            assert_eq!(
+                cow.as_ref(),
+                expected,
+                "canonicalize_bookmark_url_cow({raw:?}) mismatch"
+            );
+            assert_eq!(
+                owned,
+                cow.as_ref(),
+                "canonicalize_bookmark_url({raw:?}) must match _cow"
+            );
+            assert_eq!(
+                matches!(cow, Cow::Borrowed(_)),
+                expect_borrowed,
+                "unexpected Cow variant for {raw:?}: got {cow:?}"
+            );
+
+            // Idempotence: feeding a query-free canonical result back MUST be Cow::Borrowed
+            if !expected.contains('?') {
+                let re_cow = canonicalize_bookmark_url_cow(expected);
+                assert!(
+                    matches!(re_cow, Cow::Borrowed(_)),
+                    "canonical output {expected:?} must take zero-alloc Cow::Borrowed path"
+                );
+                assert_eq!(re_cow.as_ref(), expected);
+            }
+        }
     }
 }
