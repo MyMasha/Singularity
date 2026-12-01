@@ -445,7 +445,7 @@ pub(super) fn handle(
                     ));
                 }
             }
-            ok_json(&serde_json::json!({ "ok": trashed }))
+            ok_flag(trashed)
         }
         "/api/vault/items/restore" => {
             let body = match require_post(req) {
@@ -487,7 +487,7 @@ pub(super) fn handle(
                     ));
                 }
             }
-            ok_json(&serde_json::json!({ "ok": restored }))
+            ok_flag(restored)
         }
         "/api/vault/folders" => {
             let folders: Vec<VaultFolder> = {

@@ -459,7 +459,7 @@ pub(super) fn handle(
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let ok = shell.bookmarks_store.undo();
             let _ = shell.save_bookmarks_store();
-            ok_json(&serde_json::json!({ "ok": ok }))
+            ok_flag(ok)
         }
         "/api/bookmarks/redo" => {
             if let Err(r) = require_post(req) {
@@ -468,7 +468,7 @@ pub(super) fn handle(
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let ok = shell.bookmarks_store.redo();
             let _ = shell.save_bookmarks_store();
-            ok_json(&serde_json::json!({ "ok": ok }))
+            ok_flag(ok)
         }
         "/api/bookmarks/duplicates" => {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());

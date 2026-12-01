@@ -83,8 +83,6 @@ mod routes_workspace_sync;
 mod tests;
 
 pub(crate) use internal_pages::handle_browser_internal_page;
-#[cfg(test)]
-pub(crate) use internal_pages::build_internal_page_context;
 
 const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -522,6 +520,11 @@ pub(super) fn require_post(req: &ParsedHttpRequest) -> Result<serde_json::Value,
 #[inline]
 pub(super) fn ok_true() -> HttpResponse {
     HttpResponse::json_ok_true()
+}
+
+#[inline]
+pub(super) fn ok_flag(ok: bool) -> HttpResponse {
+    HttpResponse::json_ok_flag(ok)
 }
 
 pub(super) fn finish_ok_json(res: Result<Vec<u8>, serde_json::Error>) -> HttpResponse {

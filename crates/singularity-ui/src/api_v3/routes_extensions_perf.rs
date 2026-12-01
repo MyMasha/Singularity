@@ -247,7 +247,7 @@ pub(super) fn handle(
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.userscripts.remove(id) {
-                Ok(removed) => ok_json(&serde_json::json!({ "ok": removed })),
+                Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
@@ -280,7 +280,7 @@ pub(super) fn handle(
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.pwas.uninstall(id) {
-                Ok(removed) => ok_json(&serde_json::json!({ "ok": removed })),
+                Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }

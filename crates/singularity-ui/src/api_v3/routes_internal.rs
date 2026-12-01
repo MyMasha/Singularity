@@ -134,7 +134,7 @@ pub(super) fn handle(
                 shell.roaming.root_dir().to_path_buf()
             };
             let removed = delete_crash_report(&root, id);
-            ok_json(&serde_json::json!({ "ok": removed }))
+            ok_flag(removed)
         }
         "/api/crashes/purge" => {
             if let Err(r) = require_post(req) {

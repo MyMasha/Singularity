@@ -206,7 +206,7 @@ pub(super) fn handle(
                         }
                         removed
                     };
-                    ok_json(&serde_json::json!({ "ok": ok }))
+                    ok_flag(ok)
                 }
                 "clear_completed" => {
                     let cleared = {
@@ -295,7 +295,7 @@ pub(super) fn handle(
                         "cef_dispatched": cef_dispatched
                     }))
                 }
-                _ => ok_json(&serde_json::json!({ "ok": false })),
+                _ => ok_flag(false),
             }
         }
         "/api/downloads/verify_sha256" => {
