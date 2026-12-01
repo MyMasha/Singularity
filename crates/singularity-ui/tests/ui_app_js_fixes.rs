@@ -626,5 +626,220 @@ fn test_v3_0_12_brave_style_page_context_menu() {
     );
 }
 
+#[test]
+fn test_bug_02_main_menu_uses_current_bookmarks_and_ntp_bookmarks_bar() {
+    let js = app_js();
+    let menu_handler = slice_between(
+        &js,
+        "byId(\"btn-main-menu\")?.addEventListener(\"click\",",
+        "byId(\"btn-ntp-bm-overflow\")?.addEventListener(",
+    );
+
+    assert!(
+        menu_handler.contains("Array.isArray(currentBookmarks)")
+            && menu_handler.contains("currentBookmarks.slice(0, 24)"),
+        "#btn-main-menu must read currentBookmarks instead of undeclared `bookmarks`"
+    );
+    assert!(
+        !menu_handler.contains("Array.isArray(bookmarks)")
+            && !menu_handler.contains("bookmarks.slice("),
+        "#btn-main-menu must never reference undeclared `bookmarks` (ReferenceError in strict mode)"
+    );
+    assert!(
+        menu_handler.contains("byId(\"ntp-bookmarks-bar\")")
+            && menu_handler.contains("visualRegistryState[\"bookmarks.bar.visibility_mode\"]"),
+        "#btn-main-menu must query #ntp-bookmarks-bar and bookmarks.bar.visibility_mode"
+    );
+    assert!(
+        !menu_handler.contains("bookmarks-bar-strip"),
+        "#btn-main-menu must not reference nonexistent #bookmarks-bar-strip"
+    );
+}
+
+#[test]
+fn test_bug_02_split_view_nav_check_tab_reset_and_session_persist() {
+    let js = app_js();
+    let split_fn = slice_between(
+        &js,
+        "async function openUrlInSplitRight(",
+        "function syncSplitBarTabs()",
+    );
+
+    assert!(
+        split_fn.contains("const verdict = await checkNavigationAllowed(url);")
+            && split_fn.contains("showBlockedNavigationState(url, verdict.reason);")
+            && split_fn.contains("url = verdict.url || url;"),
+        "openUrlInSplitRight must await checkNavigationAllowed, block on !verdict.allowed, and use scrubbed verdict.url"
+    );
+    assert!(
+        split_fn.contains("releaseLocalImageForTab(rightTab);")
+            && split_fn.contains("rightTab.mediaTimeSec = 0;")
+            && split_fn.contains("rightTab.scrollY = 0;")
+            && split_fn.contains("rightTab.faviconUrl = \"\";")
+            && split_fn.contains("rightTab.drmEngine = false;")
+            && split_fn.contains("rightTab.drmService = null;"),
+        "reusing an existing rightTab in openUrlInSplitRight must release local image and reset stale tab metadata"
+    );
+    assert!(
+        split_fn.contains("persistOpenTabsIfEnabled(false);"),
+        "openUrlInSplitRight must persist open tabs after updating/creating rightTab"
+    );
+
+    // Runtime Node behavioral probe for openUrlInSplitRight
+    let probe = format!(
+        r#"
+let tabs = [
+  {{ id: 1, title: "Left", url: "https://left.example", mediaTimeSec: 0, scrollY: 0, faviconUrl: "", drmEngine: false, drmService: null }},
+  {{ id: 2, title: "Old Right", url: "https://old.example", mediaTimeSec: 99, scrollY: 420, faviconUrl: "https://old.example/fav.ico", drmEngine: true, drmService: "netflix", unloaded: true }}
+];
+let nextTabId = 3;
+let splitLeftTabId = 1;
+let splitRightTabId = 2;
+let splitActiveSide = "left";
+let activeTabId = 1;
+let privateMode = false;
+let blockedCalls = [];
+let releasedIds = [];
+let persistCalls = 0;
+let layoutCalls = 0;
+let nextVerdict = {{ allowed: false, reason: "policy" }};
+const document = {{ getElementById: () => null }};
+const searchUrlForEngine = (q) => "https://www.ecosia.org/search?q=" + encodeURIComponent(q);
+const deriveTitleFromUrl = (u) => u;
+const checkNavigationAllowed = async () => nextVerdict;
+const showBlockedNavigationState = (u, r) => blockedCalls.push({{ u, r }});
+const releaseLocalImageForTab = (t) => releasedIds.push(t.id);
+const renderTabs = () => {{}};
+const applySplitLayoutNow = () => {{ layoutCalls++; }};
+const persistOpenTabsIfEnabled = (d) => {{ if (d === false) persistCalls++; }};
+
+{split_fn}
+
+(async () => {{
+  // 1. Blocked URL must not mutate rightTab or persist
+  await openUrlInSplitRight("https://blocked.example");
+  if (blockedCalls.length !== 1 || blockedCalls[0].r !== "policy") throw new Error("Expected blocked state");
+  if (tabs[1].url !== "https://old.example") throw new Error("Blocked nav mutated rightTab");
+  if (layoutCalls !== 0 || persistCalls !== 0) throw new Error("Blocked nav triggered layout or persist");
+
+  // 2. Allowed URL must use scrubbed URL, release local image, reset metadata, and persist
+  nextVerdict = {{ allowed: true, url: "https://clean.example/path" }};
+  await openUrlInSplitRight("https://clean.example/path?utm_source=tracker", "Clean");
+  if (releasedIds.join(",") !== "2") throw new Error("Expected releaseLocalImageForTab(rightTab)");
+  if (tabs[1].url !== "https://clean.example/path") throw new Error("Expected scrubbed URL");
+  if (tabs[1].mediaTimeSec !== 0 || tabs[1].scrollY !== 0 || tabs[1].faviconUrl !== "" || tabs[1].drmEngine !== false || tabs[1].drmService !== null) {{
+    throw new Error("Stale rightTab metadata not reset: " + JSON.stringify(tabs[1]));
+  }}
+  if (layoutCalls !== 1 || persistCalls !== 1) throw new Error("Expected layout + persist");
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for openUrlInSplitRight failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn test_bug_02_password_save_error_handling_in_commit_decision_and_main() {
+    let js = app_js();
+
+    // 1. commitDecision must guard against failed save responses before emitting password_decision
+    let commit_fn = slice_between(
+        &js,
+        "const commitDecision = async (decision) => {",
+        "noBtn.addEventListener(\"click\"",
+    );
+    let err_guard_pos = commit_fn
+        .find("if (decision === \"save\" && (!r || r.ok === false || r.error))")
+        .expect("commitDecision must check (!r || r.ok === false || r.error) on save");
+    let emit_pos = commit_fn
+        .find("sendPopoverAction(\"password_decision\"")
+        .expect("commitDecision must emit password_decision on success");
+    assert!(
+        err_guard_pos < emit_pos,
+        "commitDecision error check must run before sendPopoverAction(\"password_decision\")"
+    );
+    assert!(
+        commit_fn[err_guard_pos..emit_pos].contains("return;"),
+        "commitDecision must return early on save failure so popover stays open"
+    );
+
+    // 2. handlePopoverActionInMain defense-in-depth on failed save result
+    let main_pw = slice_between(&js, "case \"password_decision\":", "case \"update_now\":");
+    let main_guard_pos = main_pw
+        .find("if (p.decision === \"save\" && (!p.result || p.result.ok === false || p.result.error))")
+        .expect("password_decision handler must guard against failed save result");
+    let del_pos = main_pw
+        .find("passwordPromptByTab.delete(Number(p.tab_id))")
+        .expect("passwordPromptByTab.delete missing");
+    assert!(
+        main_guard_pos < del_pos,
+        "password_decision error guard must run before deleting passwordPromptByTab and showing success toast"
+    );
+    assert!(
+        main_pw[main_guard_pos..del_pos].contains("showToast(")
+            && main_pw[main_guard_pos..del_pos].contains("break;"),
+        "password_decision error guard must show error toast and break without showing false success toast"
+    );
+}
+
+#[test]
+fn test_bug_02_popover_actions_search_bookmarks_bar_palette_and_about() {
+    let js = app_js();
+
+    // 1. search_text_new_tab uses searchUrlForEngine (never nonexistent buildSearchUrl)
+    let search_case = slice_between(&js, "case \"search_text_new_tab\":", "case \"copy_text_value\":");
+    assert!(
+        search_case.contains("searchUrlForEngine(q, document.getElementById(\"search-engine\")?.value || \"ecosia\")"),
+        "search_text_new_tab must use searchUrlForEngine with active search engine"
+    );
+    assert!(
+        !search_case.contains("buildSearchUrl"),
+        "search_text_new_tab must not reference nonexistent buildSearchUrl"
+    );
+
+    // 2. toggle_bookmarks_bar targets #ntp-bookmarks-bar and persists bookmarks.bar.visibility_mode
+    let bm_bar_case = slice_between(&js, "case \"toggle_bookmarks_bar\":", "case \"open_reader_mode\":");
+    assert!(
+        bm_bar_case.contains("byId(\"ntp-bookmarks-bar\")")
+            && bm_bar_case.contains("applyLiveVisualSettingEffect(\"bookmarks.bar.visibility_mode\", nextMode)")
+            && bm_bar_case.contains("apiPost(\"/api/settings/set\"")
+            && bm_bar_case.contains("key: \"bookmarks.bar.visibility_mode\"")
+            && bm_bar_case.contains("type: \"Text\"")
+            && bm_bar_case.contains("val: nextMode"),
+        "toggle_bookmarks_bar must toggle #ntp-bookmarks-bar via applyLiveVisualSettingEffect and persist bookmarks.bar.visibility_mode"
+    );
+    assert!(
+        !bm_bar_case.contains("bookmarks-bar-strip"),
+        "toggle_bookmarks_bar must not target nonexistent #bookmarks-bar-strip"
+    );
+
+    // 3. open_command_palette calls window.__v3.openPalette()
+    let palette_case = slice_between(&js, "case \"open_command_palette\":", "case \"open_about_modal\":");
+    assert!(
+        palette_case.contains("window.__v3.openPalette()"),
+        "open_command_palette must call window.__v3.openPalette()"
+    );
+    assert!(
+        !palette_case.contains("openCommandPalette"),
+        "open_command_palette must not call nonexistent openCommandPalette"
+    );
+
+    // 4. open_about_modal opens Settings general pane and scrolls #btn-check-updates into view
+    let about_case = slice_between(&js, "case \"open_about_modal\":", "case \"quit_app\":");
+    assert!(
+        about_case.contains("openSheet(\"general\")")
+            && about_case.contains("byId(\"btn-check-updates\")")
+            && about_case.contains("scrollIntoView("),
+        "open_about_modal must open Settings general via openSheet(\"general\") and scroll #btn-check-updates into view"
+    );
+}
+
 
 
