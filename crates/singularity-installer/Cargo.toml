@@ -10,6 +10,7 @@ name = "Singularity-Setup"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]

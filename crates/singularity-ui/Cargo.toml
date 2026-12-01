@@ -30,6 +30,7 @@ base64.workspace = true
 hex.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
+flate2.workspace = true
 zip.workspace = true
 
 [features]
