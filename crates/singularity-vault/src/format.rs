@@ -1020,6 +1020,42 @@ impl VaultPlaintextPayloadV2 {
         }
     }
 
+    /// Removes encrypted attachments no longer referenced by any item in `self.items`,
+    /// and clears stale `linked_item_id` references on passkeys pointing to deleted items.
+    /// Returns `true` if any attachment or stale passkey link was cleaned up.
+    pub(crate) fn gc_orphaned_attachments(&mut self) -> bool {
+        let mut cleaned = false;
+
+        if !self.attachments.is_empty() {
+            let referenced: std::collections::HashSet<&str> = self
+                .items
+                .iter()
+                .flat_map(|item| item.attachment_ids.iter().map(String::as_str))
+                .collect();
+            let before_attachments = self.attachments.len();
+            self.attachments
+                .retain(|att| referenced.contains(att.attachment_id.as_str()));
+            if self.attachments.len() != before_attachments {
+                cleaned = true;
+            }
+        }
+
+        if !self.passkeys.is_empty() {
+            let live_item_ids: std::collections::HashSet<&str> =
+                self.items.iter().map(|item| item.id.as_str()).collect();
+            for pk in &mut self.passkeys {
+                if let Some(ref linked_id) = pk.linked_item_id {
+                    if !live_item_ids.contains(linked_id.as_str()) {
+                        pk.linked_item_id = None;
+                        cleaned = true;
+                    }
+                }
+            }
+        }
+
+        cleaned
+    }
+
     /// Permanently removes trashed items and trashed passkeys whose `trashed_at` is older than
     /// 30 days (`TRASH_RETENTION_SECONDS`) relative to `now_unix`. Returns total purged count.
     pub fn purge_expired_trash(&mut self, now_unix: u64) -> usize {
@@ -1055,8 +1091,10 @@ impl VaultPlaintextPayloadV2 {
             }
         }
 
+        let cleaned_orphans = self.gc_orphaned_attachments();
+
         let total = purged_items + purged_pks;
-        if total > 0 || cleaned_passkey_refs {
+        if total > 0 || cleaned_passkey_refs || cleaned_orphans {
             self.bump_revision(now_unix);
         }
         total
