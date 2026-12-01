@@ -5146,64 +5146,65 @@ impl OmniboxEngine {
             }
         }
 
-        // Phase 2: Host-filtered canonicalization & cross-source index construction.
+        // Phase 2: (Host, Path)-filtered canonicalization & cross-source index construction.
         // Because two URLs can only share a non-empty `canonical_dedup_key` if they share
-        // the same `extract_url_host_key` (normalized host without `www.`), restricting
-        // canonicalization to matched entries plus entries sharing a matched host is
-        // mathematically equivalent to canonicalizing 100% of bookmarks and history.
+        // the same `extract_url_host_path_key` (normalized host without `www.` + normalized
+        // path without trailing slashes), restricting canonicalization to matched entries
+        // plus entries sharing a matched `(host, path)` is mathematically equivalent to
+        // canonicalizing 100% of bookmarks and history while avoiding dense-domain storms.
         let canonicalize_all_bm = query_is_empty && include_bookmarks;
         let canonicalize_all_hist = query_is_empty && include_history;
 
-        let mut needed_bm_hosts: HashSet<UrlHostKey<'_>> = HashSet::new();
+        let mut needed_bm_keys: HashSet<UrlHostPathKey<'_>> = HashSet::new();
         if !canonicalize_all_bm && !ctx.bookmarks.is_empty() {
             if active_scope.is_none() && !trimmed.is_empty() {
                 if let OmniboxInputKind::DirectUrl { normalized_url }
                 | OmniboxInputKind::LocalHostOrIp { normalized_url } = &input_kind
                 {
-                    if let Some(hk) = extract_url_host_key(normalized_url) {
-                        needed_bm_hosts.insert(hk);
+                    if let Some(hpk) = extract_url_host_path_key(normalized_url) {
+                        needed_bm_keys.insert(hpk);
                     }
                 }
             }
             for m in &matched_tabs {
-                if let Some(hk) = extract_url_host_key(&ctx.open_tabs[m.idx].url) {
-                    needed_bm_hosts.insert(hk);
+                if let Some(hpk) = extract_url_host_path_key(&ctx.open_tabs[m.idx].url) {
+                    needed_bm_keys.insert(hpk);
                 }
             }
             for m in &matched_history {
-                if let Some(hk) = extract_url_host_key(&ctx.history[m.idx].url) {
-                    needed_bm_hosts.insert(hk);
+                if let Some(hpk) = extract_url_host_path_key(&ctx.history[m.idx].url) {
+                    needed_bm_keys.insert(hpk);
                 }
             }
         }
 
-        let mut needed_hist_hosts: HashSet<UrlHostKey<'_>> = HashSet::new();
+        let mut needed_hist_keys: HashSet<UrlHostPathKey<'_>> = HashSet::new();
         if !canonicalize_all_hist && !ctx.history.is_empty() {
             for m in &matched_bookmarks {
-                if let Some(hk) = extract_url_host_key(&ctx.bookmarks[m.idx].url) {
-                    needed_hist_hosts.insert(hk);
+                if let Some(hpk) = extract_url_host_path_key(&ctx.bookmarks[m.idx].url) {
+                    needed_hist_keys.insert(hpk);
                 }
             }
             for m in &matched_history {
-                if let Some(hk) = extract_url_host_key(&ctx.history[m.idx].url) {
-                    needed_hist_hosts.insert(hk);
+                if let Some(hpk) = extract_url_host_path_key(&ctx.history[m.idx].url) {
+                    needed_hist_keys.insert(hpk);
                 }
             }
         }
 
-        let mut bm_canon_pool: Vec<String> = Vec::new();
+        let mut bm_canon_pool: Vec<Cow<'_, str>> = Vec::new();
         if canonicalize_all_bm {
             bm_canon_pool.reserve(ctx.bookmarks.len());
             for (m, bm) in matched_bookmarks.iter_mut().zip(ctx.bookmarks.iter()) {
                 m.canon_idx = bm_canon_pool.len();
-                bm_canon_pool.push(canonical_dedup_key(&bm.url));
+                bm_canon_pool.push(canonical_dedup_key_cow(&bm.url));
             }
-        } else if needed_bm_hosts.is_empty() {
+        } else if needed_bm_keys.is_empty() {
             if !matched_bookmarks.is_empty() {
                 bm_canon_pool.reserve(matched_bookmarks.len());
                 for m in &mut matched_bookmarks {
                     m.canon_idx = bm_canon_pool.len();
-                    bm_canon_pool.push(canonical_dedup_key(&ctx.bookmarks[m.idx].url));
+                    bm_canon_pool.push(canonical_dedup_key_cow(&ctx.bookmarks[m.idx].url));
                 }
             }
         } else {
@@ -5211,11 +5212,11 @@ impl OmniboxEngine {
             for (idx, bm) in ctx.bookmarks.iter().enumerate() {
                 let is_matched = matched_bookmarks.get(m_pos).is_some_and(|m| m.idx == idx);
                 let needed = is_matched
-                    || extract_url_host_key(&bm.url)
-                        .is_some_and(|hk| needed_bm_hosts.contains(&hk));
+                    || extract_url_host_path_key(&bm.url)
+                        .is_some_and(|hpk| needed_bm_keys.contains(&hpk));
                 if needed {
                     let pool_idx = bm_canon_pool.len();
-                    bm_canon_pool.push(canonical_dedup_key(&bm.url));
+                    bm_canon_pool.push(canonical_dedup_key_cow(&bm.url));
                     if is_matched {
                         matched_bookmarks[m_pos].canon_idx = pool_idx;
                         m_pos += 1;
@@ -5224,19 +5225,19 @@ impl OmniboxEngine {
             }
         }
 
-        let mut hist_canon_pool: Vec<(usize, String)> = Vec::new();
+        let mut hist_canon_pool: Vec<(usize, Cow<'_, str>)> = Vec::new();
         if canonicalize_all_hist {
             hist_canon_pool.reserve(ctx.history.len());
             for (m, (idx, h)) in matched_history.iter_mut().zip(ctx.history.iter().enumerate()) {
                 m.canon_idx = hist_canon_pool.len();
-                hist_canon_pool.push((idx, canonical_dedup_key(&h.url)));
+                hist_canon_pool.push((idx, canonical_dedup_key_cow(&h.url)));
             }
-        } else if needed_hist_hosts.is_empty() {
+        } else if needed_hist_keys.is_empty() {
             if !matched_history.is_empty() {
                 hist_canon_pool.reserve(matched_history.len());
                 for m in &mut matched_history {
                     m.canon_idx = hist_canon_pool.len();
-                    hist_canon_pool.push((m.idx, canonical_dedup_key(&ctx.history[m.idx].url)));
+                    hist_canon_pool.push((m.idx, canonical_dedup_key_cow(&ctx.history[m.idx].url)));
                 }
             }
         } else {
@@ -5244,11 +5245,11 @@ impl OmniboxEngine {
             for (idx, h) in ctx.history.iter().enumerate() {
                 let is_matched = matched_history.get(m_pos).is_some_and(|m| m.idx == idx);
                 let needed = is_matched
-                    || extract_url_host_key(&h.url)
-                        .is_some_and(|hk| needed_hist_hosts.contains(&hk));
+                    || extract_url_host_path_key(&h.url)
+                        .is_some_and(|hpk| needed_hist_keys.contains(&hpk));
                 if needed {
                     let pool_idx = hist_canon_pool.len();
-                    hist_canon_pool.push((idx, canonical_dedup_key(&h.url)));
+                    hist_canon_pool.push((idx, canonical_dedup_key_cow(&h.url)));
                     if is_matched {
                         matched_history[m_pos].canon_idx = pool_idx;
                         m_pos += 1;
@@ -5271,7 +5272,7 @@ impl OmniboxEngine {
             let mut set = HashSet::with_capacity(bm_canon_pool.len());
             for canon in &bm_canon_pool {
                 if !canon.is_empty() {
-                    set.insert(canon.as_str());
+                    set.insert(canon.as_ref());
                 }
             }
             set
@@ -5287,7 +5288,7 @@ impl OmniboxEngine {
             }
             let h = &ctx.history[idx];
             history_by_canon
-                .entry(canon.as_str())
+                .entry(canon.as_ref())
                 .and_modify(|acc| {
                     acc.visit_count = acc.visit_count.saturating_add(h.visit_count);
                     acc.typed_count = acc.typed_count.saturating_add(h.typed_count);
@@ -5305,9 +5306,14 @@ impl OmniboxEngine {
         }
 
         // Phase 3: Lightweight candidate collection (defer OmniboxItem + match_indices until top-K).
-        let mut candidates: Vec<RankedCandidate<'_>> = Vec::with_capacity((max_results * 2).min(64));
-        let mut seen_urls: HashSet<Cow<'_, str>> =
-            HashSet::with_capacity((max_results * 2).min(64));
+        let candidate_cap = matched_tabs
+            .len()
+            .saturating_add(matched_bookmarks.len())
+            .saturating_add(matched_history.len())
+            .saturating_add(8)
+            .clamp(max_results.saturating_mul(2).min(64), 4096);
+        let mut candidates: Vec<RankedCandidate<'_>> = Vec::with_capacity(candidate_cap);
+        let mut seen_urls: HashSet<Cow<'_, str>> = HashSet::with_capacity(candidate_cap);
 
         // 1. Instant answer top item
         if let Some(ref ans) = instant_answer {
@@ -5335,9 +5341,9 @@ impl OmniboxEngine {
             match &input_kind {
                 OmniboxInputKind::DirectUrl { normalized_url }
                 | OmniboxInputKind::LocalHostOrIp { normalized_url } => {
-                    let canon = canonical_dedup_key(normalized_url);
-                    let is_bm = bookmark_urls.contains(canon.as_str());
-                    seen_urls.insert(Cow::Owned(canon));
+                    let canon = canonical_dedup_key_cow(normalized_url);
+                    let is_bm = bookmark_urls.contains(canon.as_ref());
+                    seen_urls.insert(canon);
                     let order = candidates.len();
                     candidates.push(RankedCandidate {
                         score: 9_500.0,
@@ -5486,7 +5492,7 @@ impl OmniboxEngine {
             let is_bm = if bookmark_urls.is_empty() {
                 false
             } else {
-                bookmark_urls.contains(canonical_dedup_key(&tab.url).as_str())
+                bookmark_urls.contains(canonical_dedup_key_cow(&tab.url).as_ref())
             };
             let order = candidates.len();
             candidates.push(RankedCandidate {
@@ -5506,7 +5512,7 @@ impl OmniboxEngine {
 
         for m in &matched_bookmarks {
             let bm = &ctx.bookmarks[m.idx];
-            let canon = bm_canon_pool[m.canon_idx].as_str();
+            let canon = bm_canon_pool[m.canon_idx].as_ref();
             let hist_stats = history_by_canon.get(canon);
             let merged_visits = bm
                 .visit_count
@@ -5576,7 +5582,7 @@ impl OmniboxEngine {
         // 5. History
         for m in &matched_history {
             let h = &ctx.history[m.idx];
-            let canon = hist_canon_pool[m.canon_idx].1.as_str();
+            let canon = hist_canon_pool[m.canon_idx].1.as_ref();
             let merged = history_by_canon.get(canon);
             let visits = merged.map_or(h.visit_count, |s| s.visit_count);
             let typed = merged.map_or(h.typed_count, |s| s.typed_count);
@@ -5998,17 +6004,20 @@ impl std::hash::Hash for AsciiCaseInsensitive<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum UrlHostKey<'a> {
-    HttpHost(AsciiCaseInsensitive<'a>),
+enum UrlHostPathKey<'a> {
+    Http {
+        host: AsciiCaseInsensitive<'a>,
+        path: &'a str,
+    },
     NonHttp(AsciiCaseInsensitive<'a>),
 }
 
-/// Zero-allocation equivalence-class key for `canonical_dedup_key`.
+/// Zero-allocation `(host, path)` equivalence-class key for `canonical_dedup_key`.
 ///
 /// Invariant: for any two URLs `u1`, `u2` with non-empty `canonical_dedup_key(u1) == canonical_dedup_key(u2)`,
-/// `extract_url_host_key(u1) == extract_url_host_key(u2)`.
+/// `extract_url_host_path_key(u1) == extract_url_host_path_key(u2)`.
 #[inline]
-fn extract_url_host_key(raw_url: &str) -> Option<UrlHostKey<'_>> {
+fn extract_url_host_path_key(raw_url: &str) -> Option<UrlHostPathKey<'_>> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -6018,16 +6027,17 @@ fn extract_url_host_key(raw_url: &str) -> Option<UrlHostKey<'_>> {
     } else if starts_with_ascii_ci(trimmed, "http://") {
         &trimmed[7..]
     } else {
-        return Some(UrlHostKey::NonHttp(AsciiCaseInsensitive(trimmed)));
+        return Some(UrlHostPathKey::NonHttp(AsciiCaseInsensitive(trimmed)));
     };
 
     let before_hash = rest.split('#').next().unwrap_or(rest);
     let before_query = before_hash
         .split_once('?')
         .map_or(before_hash, |(bq, _)| bq);
-    let authority = before_query
-        .find('/')
-        .map_or(before_query, |idx| &before_query[..idx]);
+    let (authority, path_raw) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, "/"),
+    };
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp);
@@ -6046,7 +6056,34 @@ fn extract_url_host_key(raw_url: &str) -> Option<UrlHostKey<'_>> {
     while starts_with_ascii_ci(clean_host, "www.") {
         clean_host = &clean_host[4..];
     }
-    Some(UrlHostKey::HttpHost(AsciiCaseInsensitive(clean_host)))
+    let mut clean_path = path_raw;
+    while clean_path.len() > 1 && clean_path.ends_with('/') {
+        clean_path = &clean_path[..clean_path.len() - 1];
+    }
+    if clean_path.is_empty() {
+        clean_path = "/";
+    }
+    Some(UrlHostPathKey::Http {
+        host: AsciiCaseInsensitive(clean_host),
+        path: clean_path,
+    })
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum UrlHostKey<'a> {
+    HttpHost(AsciiCaseInsensitive<'a>),
+    NonHttp(AsciiCaseInsensitive<'a>),
+}
+
+/// Zero-allocation host-only equivalence-class key retained for test compatibility.
+#[cfg(test)]
+#[inline]
+fn extract_url_host_key(raw_url: &str) -> Option<UrlHostKey<'_>> {
+    match extract_url_host_path_key(raw_url)? {
+        UrlHostPathKey::Http { host, .. } => Some(UrlHostKey::HttpHost(host)),
+        UrlHostPathKey::NonHttp(s) => Some(UrlHostKey::NonHttp(s)),
+    }
 }
 
 struct MergedHistoryStats<'a> {
@@ -6056,19 +6093,25 @@ struct MergedHistoryStats<'a> {
     favicon_url: Option<&'a str>,
 }
 
-fn canonical_dedup_key(raw_url: &str) -> String {
+fn canonical_dedup_key_cow(raw_url: &str) -> Cow<'_, str> {
     #[cfg(test)]
     TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(c.get() + 1));
 
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     if starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://") {
-        singularity_browser_stores::bookmarks_store::canonicalize_bookmark_url(trimmed)
+        singularity_browser_stores::bookmarks_store::canonicalize_bookmark_url_cow(trimmed)
+    } else if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
     } else {
-        trimmed.to_ascii_lowercase()
+        Cow::Owned(trimmed.to_ascii_lowercase())
     }
+}
+
+fn canonical_dedup_key(raw_url: &str) -> String {
+    canonical_dedup_key_cow(raw_url).into_owned()
 }
 
 fn strip_scheme_and_www(raw_url: &str) -> &str {
@@ -7527,5 +7570,226 @@ mod tests {
             extract_url_host_key("https://settings"),
             extract_url_host_key("singularity://settings")
         );
+    }
+
+    #[test]
+    fn test_opt02_dense_same_domain_host_path_prefilter() {
+        let engine = OmniboxEngine::default();
+        let now = 1_760_000_000u64;
+
+        // 5,000 history URLs on the SAME dense domain (`github.com`) with distinct paths,
+        // plus canonical variants of `https://github.com/rust-lang/rust`.
+        let mut history: Vec<OmniboxHistoryCandidate> = (0..5_000)
+            .map(|i| OmniboxHistoryCandidate {
+                url: format!("https://github.com/org/repo-{i}"),
+                title: format!("Repository {i}"),
+                visit_count: 2,
+                typed_count: 0,
+                last_visit_unix: now - 10_000 - i as u64,
+                favicon_url: None,
+            })
+            .collect();
+
+        // Canonical variant #1: http + www + trailing slash + tracking query + fragment
+        history.push(OmniboxHistoryCandidate {
+            url: "http://www.github.com/rust-lang/rust/?utm_source=x#top".into(),
+            title: "Rust Compiler Upstream".into(),
+            visit_count: 35,
+            typed_count: 10,
+            last_visit_unix: now - 120,
+            favicon_url: Some("https://github.com/rust.ico".into()),
+        });
+        // Canonical variant #2: uppercase scheme & host + trailing slash
+        history.push(OmniboxHistoryCandidate {
+            url: "HTTPS://GITHUB.COM/rust-lang/rust/".into(),
+            title: "Rust Core Mirror".into(),
+            visit_count: 15,
+            typed_count: 8,
+            last_visit_unix: now - 20,
+            favicon_url: None,
+        });
+
+        let bookmarks = vec![
+            OmniboxBookmarkCandidate {
+                id: "bm-rust".into(),
+                title: "Rust Programming Language".into(),
+                url: "https://github.com/rust-lang/rust".into(),
+                nickname: Some("rustrepo".into()),
+                tags: vec!["lang".into()],
+                visit_count: 1,
+                last_visited_unix: None,
+            },
+            OmniboxBookmarkCandidate {
+                id: "bm-other-gh".into(),
+                title: "Other GitHub Project".into(),
+                url: "https://github.com/org/other-project".into(),
+                nickname: None,
+                tags: Vec::new(),
+                visit_count: 1,
+                last_visited_unix: Some(now - 5_000),
+            },
+        ];
+
+        let ctx = OmniboxQueryContext {
+            open_tabs: vec![OmniboxOpenTab {
+                tab_id: "tab-rust".into(),
+                title: "Rust Pull Requests".into(),
+                url: "http://www.github.com/rust-lang/rust?fbclid=abc".into(),
+                favicon_url: None,
+            }],
+            bookmarks,
+            history,
+            now_unix: now,
+            max_results: 10,
+            ..Default::default()
+        };
+
+        // 1. Bookmark matched ONLY by nickname `"rustrepo"` merges stats + favicon from BOTH
+        //    canonical variants while skipping all 5,000 unrelated `github.com/org/repo-{i}` URLs!
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let resp = engine.query("rustrepo", &ctx);
+        let canon_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            canon_calls <= 15,
+            "(host, path) pre-filter must skip 5,000 same-domain unrelated paths (got {canon_calls})"
+        );
+        let bm_item = resp
+            .items
+            .iter()
+            .find(|it| it.kind == OmniboxItemKind::Bookmark)
+            .expect("nickname-matched bookmark must be returned");
+        assert_eq!(bm_item.title, "Rust Programming Language");
+        assert!(bm_item.is_bookmark);
+        assert_eq!(
+            bm_item.favicon_url.as_deref(),
+            Some("https://github.com/rust.ico"),
+            "favicon must be merged from canonical http://www. history variant"
+        );
+        // Merged stats: visit_count = 35 + 15 = 50, typed_count = 10 + 8 = 18, age = 20s
+        let expected_frecency = compute_frecency(50, 18, 20, true);
+        let (expected_adj, _) = url_rank_adjustment_fast(
+            "rustrepo",
+            false,
+            false,
+            "https://github.com/rust-lang/rust",
+            true,
+            18,
+        );
+        let expected_score = 3_350.0 + expected_frecency * 5.2 + 1200.0 * 5.0 + expected_adj;
+        assert!(
+            (bm_item.score - expected_score).abs() < 1e-6,
+            "bookmark score must reflect merged history stats: got {}, expected {}",
+            bm_item.score,
+            expected_score
+        );
+
+        // 2. History variant matched only by title ("Upstream") still merges the second variant
+        //    and detects `is_bookmark = true` with <= 15 canonicalizations!
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let hist_resp = engine.query("Upstream", &ctx);
+        let hist_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            hist_calls <= 15,
+            "same-domain history match expected <= 15 canon calls, got {hist_calls}"
+        );
+        let hist_item = hist_resp
+            .items
+            .iter()
+            .find(|it| it.kind == OmniboxItemKind::History)
+            .expect("history item matching 'Upstream'");
+        assert!(
+            hist_item.is_bookmark,
+            "history entry must detect canonical bookmark on same (host, path)"
+        );
+
+        // 3. DirectUrl variant on dense `github.com` detects `is_bookmark = true` with <= 15 calls
+        TEST_CANONICAL_DEDUP_CALLS.with(|c| c.set(0));
+        let direct_resp = engine.query("http://www.github.com/rust-lang/rust/?utm_source=x", &ctx);
+        let direct_calls = TEST_CANONICAL_DEDUP_CALLS.with(|c| c.get());
+        assert!(
+            direct_calls <= 15,
+            "DirectUrl on dense domain expected <= 15 canon calls, got {direct_calls}"
+        );
+        assert_eq!(direct_resp.items[0].kind, OmniboxItemKind::NavigateUrl);
+        assert!(direct_resp.items[0].is_bookmark);
+    }
+
+    #[test]
+    fn test_opt02_extract_url_host_path_key_and_dedup_cow() {
+        let equivalent_pairs = [
+            (
+                "http://www.Example.COM:80/path/?utm_source=a#frag",
+                "https://example.com/path",
+            ),
+            (
+                "https://WWW.www.Portal.Org:443/",
+                "http://portal.org",
+            ),
+            (
+                "https://user:pass@www.api.test:8443/v1///",
+                "http://api.test:8443/v1",
+            ),
+            (
+                "http://[::1]:8080/health",
+                "https://[::1]:8080/health/",
+            ),
+            (
+                "  SINGULARITY://Settings  ",
+                "singularity://settings",
+            ),
+            (
+                "about:blank",
+                "ABOUT:BLANK",
+            ),
+        ];
+
+        for (a, b) in equivalent_pairs {
+            assert_eq!(
+                canonical_dedup_key(a),
+                canonical_dedup_key(b),
+                "test pair must have equal canonical_dedup_key: {a:?} vs {b:?}"
+            );
+            assert_eq!(
+                extract_url_host_path_key(a),
+                extract_url_host_path_key(b),
+                "equivalent canonical URLs MUST share extract_url_host_path_key: {a:?} vs {b:?}"
+            );
+        }
+
+        // Same host, DIFFERENT paths MUST produce different keys (prevents dense-domain storm)
+        assert_ne!(
+            extract_url_host_path_key("https://github.com/org/repo-1"),
+            extract_url_host_path_key("https://github.com/org/repo-2")
+        );
+        // Paths are case-sensitive in canonicalize_bookmark_url
+        assert_ne!(
+            extract_url_host_path_key("https://github.com/Rust-Lang/rust"),
+            extract_url_host_path_key("https://github.com/rust-lang/rust")
+        );
+        // Empty / whitespace map to None
+        assert_eq!(extract_url_host_path_key(""), None);
+        assert_eq!(extract_url_host_path_key("   "), None);
+
+        // Zero-alloc Cow::Borrowed fast-path verification
+        assert!(matches!(
+            canonical_dedup_key_cow("https://github.com/rust-lang/rust"),
+            Cow::Borrowed("https://github.com/rust-lang/rust")
+        ));
+        assert!(matches!(
+            canonical_dedup_key_cow("singularity://settings"),
+            Cow::Borrowed("singularity://settings")
+        ));
+        assert!(matches!(
+            canonical_dedup_key_cow("  "),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            canonical_dedup_key_cow("HTTP://WWW.GITHUB.COM/rust-lang/rust/"),
+            Cow::Owned(ref s) if s == "https://github.com/rust-lang/rust"
+        ));
+        assert!(matches!(
+            canonical_dedup_key_cow("SINGULARITY://Settings"),
+            Cow::Owned(ref s) if s == "singularity://settings"
+        ));
     }
 }
