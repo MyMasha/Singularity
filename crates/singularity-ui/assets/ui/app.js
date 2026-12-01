@@ -10235,13 +10235,19 @@
       }
     }
 
-    function openUrlInSplitRight(rawInput, titleHint) {
+    async function openUrlInSplitRight(rawInput, titleHint) {
       let url = String(rawInput || "").trim();
       if (!url) return;
       if (!/^https?:\/\//i.test(url)) {
         if (url.includes(".") && !url.includes(" ")) url = "https://" + url;
         else url = searchUrlForEngine(url, document.getElementById("search-engine")?.value || "ecosia");
       }
+      const verdict = await checkNavigationAllowed(url);
+      if (!verdict.allowed) {
+        showBlockedNavigationState(url, verdict.reason);
+        return;
+      }
+      url = verdict.url || url;
       let rightTab = tabs.find(t => t.id === splitRightTabId && t.id !== splitLeftTabId) || null;
       if (!rightTab) {
         const id = nextTabId++;
@@ -10262,14 +10268,22 @@
         tabs.push(rightTab);
         splitRightTabId = id;
       } else {
+        releaseLocalImageForTab(rightTab);
         rightTab.url = url;
         rightTab.title = titleHint || deriveTitleFromUrl(url);
+        rightTab.mediaTimeSec = 0;
+        rightTab.scrollY = 0;
+        rightTab.faviconUrl = "";
+        rightTab.drmEngine = false;
+        rightTab.drmService = null;
+        rightTab.lastActiveAt = Date.now();
         rightTab.unloaded = false;
       }
       splitActiveSide = "right";
       activeTabId = rightTab.id;
       renderTabs(true);
       applySplitLayoutNow();
+      persistOpenTabsIfEnabled(false);
     }
 
     function syncSplitBarTabs() {
@@ -12436,6 +12450,13 @@
             statusLine.appendChild(unlockBtn);
             return;
           }
+          if (decision === "save" && (!r || r.ok === false || r.error)) {
+            statusLine.style.color = "var(--danger, #f87171)";
+            statusLine.textContent = (r && r.error)
+              ? String(r.error)
+              : L("Failed to save password to Vault. Please try again.", "Échec de l'enregistrement dans le coffre. Veuillez réessayer.");
+            return;
+          }
           sendPopoverAction("password_decision", { decision, domain: p.domain, tab_id: p.tab_id, result: r }, true);
         };
 
@@ -13579,9 +13600,7 @@
           if (p.text) {
             const q = String(p.text).trim();
             if (q) {
-              const target = typeof buildSearchUrl === "function"
-                ? buildSearchUrl(q)
-                : ("https://duckduckgo.com/?q=" + encodeURIComponent(q));
+              const target = searchUrlForEngine(q, document.getElementById("search-engine")?.value || "ecosia");
               createNewTab(target, q);
             }
           }
@@ -13610,12 +13629,21 @@
           break;
         }
         case "toggle_bookmarks_bar": {
-          const bar = byId("bookmarks-bar-strip");
-          if (bar) {
-            const nextHidden = !bar.classList.contains("hidden");
-            bar.classList.toggle("hidden", nextHidden);
-            if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
-          }
+          const bar = byId("ntp-bookmarks-bar");
+          const curMode = visualRegistryState["bookmarks.bar.visibility_mode"];
+          const isCurrentlyVisible = curMode
+            ? curMode !== "never"
+            : (bar ? bar.style.display !== "none" : true);
+          const nextMode = isCurrentlyVisible ? "never" : "new_tab_only";
+          applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", nextMode);
+          const sel = byId("sg-bm-bar-mode");
+          if (sel) applyRegistryValueToControl(sel, nextMode);
+          apiPost("/api/settings/set", {
+            key: "bookmarks.bar.visibility_mode",
+            type: "Text",
+            val: nextMode
+          }).catch(() => {});
+          if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
           break;
         }
         case "open_reader_mode":
@@ -13623,10 +13651,14 @@
           else openSheet("ecosystem");
           break;
         case "open_command_palette":
-          if (window.__v3 && window.__v3.openCommandPalette) window.__v3.openCommandPalette();
+          if (window.__v3 && window.__v3.openPalette) window.__v3.openPalette();
           break;
         case "open_about_modal":
-          byId("sg-sidebar-about-btn")?.click();
+          await openSheet("general");
+          setTimeout(() => {
+            const target = byId("btn-check-updates");
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+          }, 80);
           break;
         case "quit_app":
           winAction("close");
@@ -13672,6 +13704,13 @@
           renderMullvadExtendedSettings();
           break;
         case "password_decision":
+          if (p.decision === "save" && (!p.result || p.result.ok === false || p.result.error)) {
+            const errMsg = (p.result && p.result.error)
+              ? String(p.result.error)
+              : L("Failed to save password to Vault", "Échec de l'enregistrement du mot de passe dans le coffre");
+            showToast(errMsg);
+            break;
+          }
           if (p.tab_id) passwordPromptByTab.delete(Number(p.tab_id));
           syncOmnibarRightIndicators();
           await refreshHeaderState(true);
@@ -14187,18 +14226,22 @@
           }
         };
         walkBm(bookmarksBarTree);
-        if (!flatBms.length && Array.isArray(bookmarks)) {
-          bookmarks.slice(0, 24).forEach((b) => {
+        if (!flatBms.length && Array.isArray(currentBookmarks)) {
+          currentBookmarks.slice(0, 24).forEach((b) => {
             if (b && b.url) flatBms.push({ title: b.title || b.url, url: b.url });
           });
         }
-        const bmBarEl = byId("bookmarks-bar-strip");
+        const bmBarEl = byId("ntp-bookmarks-bar");
+        const bmMode = visualRegistryState["bookmarks.bar.visibility_mode"];
+        const bmBarVisible = bmMode
+          ? bmMode !== "never"
+          : (bmBarEl ? bmBarEl.style.display !== "none" : true);
         openFloatingPopover(e.currentTarget, "main_menu", 368, 744, {
           zoom_pct: currentZoomPct,
           sidebar_mode: sidebarMode,
           recent_closed: closedTabsStack.slice(-8).reverse(),
           bookmarks: flatBms,
-          bookmarks_bar_visible: bmBarEl ? !bmBarEl.classList.contains("hidden") : true
+          bookmarks_bar_visible: bmBarVisible
         });
       });
 
