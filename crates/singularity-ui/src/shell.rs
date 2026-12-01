@@ -28,7 +28,7 @@ use singularity_settings_registry::{
     schema::{SettingCategory, SettingValue},
     search::VirtualizedViewport,
     storage::TomlSettingsSnapshot,
-    FlagsStore, PolicyEngine,
+    FlagsStore, PolicyEngine, PolicyEnforcement,
 };
 use singularity_sync::SingularitySyncEngine;
 use singularity_translate::{OfflineTranslationEngine, TranslationPrefs};
@@ -128,7 +128,14 @@ impl SingularityBrowserShell {
         Self::launch_with_roaming(roaming)
     }
 
-    fn launch_with_roaming(mut roaming: RoamingSingularityStore) -> Result<Self, String> {
+    fn launch_with_roaming(roaming: RoamingSingularityStore) -> Result<Self, String> {
+        Self::launch_with_roaming_and_policy(roaming, None)
+    }
+
+    fn launch_with_roaming_and_policy(
+        mut roaming: RoamingSingularityStore,
+        policy_override: Option<PolicyEngine>,
+    ) -> Result<Self, String> {
         let root_dir = roaming.root_dir().to_path_buf();
         let mut translate_prefs = TranslationPrefs::default();
         let trimmed_lang = roaming.profile.language.trim();
@@ -173,7 +180,8 @@ impl SingularityBrowserShell {
 
                 let h_cfg_net = s.spawn(move || {
                     let saved_toml = roaming_ref.load_settings_toml();
-                    let policy = PolicyEngine::load_default_linux_policies();
+                    let policy =
+                        policy_override.unwrap_or_else(PolicyEngine::load_default_linux_policies);
                     let persisted_downloads = roaming_ref.load_downloads_history();
                     let mut flags = FlagsStore::new();
                     if let Ok(raw_flags) = std::fs::read_to_string(root_ref.join("flags.toml")) {
@@ -314,7 +322,7 @@ impl SingularityBrowserShell {
                     );
                 }
             }
-            let _ = core.settings.import_toml(&saved_toml);
+            let _ = core.settings.import_toml_with_policy(&saved_toml, true);
         }
 
         // Apply enterprise/managed policy overlay (read-only if present)
@@ -368,12 +376,43 @@ impl SingularityBrowserShell {
         }
 
         // Configure Mullvad Kill-Switch for real end users with explicit precedence:
-        // 1. Explicit `mullvad.killswitch.*` override in `settings.toml` (canonical key wins over legacy alias),
+        // 1. Mandatory enterprise `PolicyEngine` override (canonical key wins over legacy alias).
+        // 2. Explicit `mullvad.killswitch.*` override in `settings.toml` (canonical key wins over legacy alias),
         //    so both explicit activation (`true`) and explicit deactivation (`false`) are respected.
-        // 2. Fallback to `roaming.profile.strict_mullvad_killswitch` when `settings.toml` has no override.
-        let effective_strict =
-            toml_strict_override.unwrap_or(roaming.profile.strict_mullvad_killswitch);
-        let effective_block_lan = toml_block_lan_override.unwrap_or(effective_strict);
+        // 3. Recommended enterprise `PolicyEngine` default (canonical key wins over legacy alias).
+        // 4. Fallback to `roaming.profile.strict_mullvad_killswitch` when neither policy nor `settings.toml` specifies it.
+        let policy_mandatory_strict = resolve_policy_bool_override(
+            &policy,
+            "mullvad.killswitch.strict_socket_drop",
+            "mullvad.killswitch.strict_fail_closed",
+            PolicyEnforcement::Mandatory,
+        );
+        let policy_recommended_strict = resolve_policy_bool_override(
+            &policy,
+            "mullvad.killswitch.strict_socket_drop",
+            "mullvad.killswitch.strict_fail_closed",
+            PolicyEnforcement::Recommended,
+        );
+        let policy_mandatory_block_lan = resolve_policy_bool_override(
+            &policy,
+            "mullvad.killswitch.block_lan_traffic",
+            "mullvad.killswitch.block_lan_rfc1918",
+            PolicyEnforcement::Mandatory,
+        );
+        let policy_recommended_block_lan = resolve_policy_bool_override(
+            &policy,
+            "mullvad.killswitch.block_lan_traffic",
+            "mullvad.killswitch.block_lan_rfc1918",
+            PolicyEnforcement::Recommended,
+        );
+        let effective_strict = policy_mandatory_strict
+            .or(toml_strict_override)
+            .or(policy_recommended_strict)
+            .unwrap_or(roaming.profile.strict_mullvad_killswitch);
+        let effective_block_lan = policy_mandatory_block_lan
+            .or(toml_block_lan_override)
+            .or(policy_recommended_block_lan)
+            .unwrap_or(effective_strict);
         core.mullvad_vpn
             .kill_switch()
             .set_strict_enabled(effective_strict);
@@ -381,6 +420,37 @@ impl SingularityBrowserShell {
             .kill_switch()
             .set_block_lan_rfc1918(effective_block_lan);
         roaming.profile.strict_mullvad_killswitch = effective_strict;
+
+        // Keep `core.settings` coherent with the effective startup kill-switch state (e.g. when
+        // inherited from `roaming.profile` or a legacy alias) without failing if policy-locked.
+        if core
+            .settings
+            .get("mullvad.killswitch.strict_socket_drop")
+            .and_then(|e| e.current_value.as_bool())
+            != Some(effective_strict)
+            && !core
+                .settings
+                .is_policy_locked("mullvad.killswitch.strict_socket_drop")
+        {
+            let _ = core.settings.set(
+                "mullvad.killswitch.strict_socket_drop",
+                SettingValue::Bool(effective_strict),
+            );
+        }
+        if core
+            .settings
+            .get("mullvad.killswitch.block_lan_traffic")
+            .and_then(|e| e.current_value.as_bool())
+            != Some(effective_block_lan)
+            && !core
+                .settings
+                .is_policy_locked("mullvad.killswitch.block_lan_traffic")
+        {
+            let _ = core.settings.set(
+                "mullvad.killswitch.block_lan_traffic",
+                SettingValue::Bool(effective_block_lan),
+            );
+        }
 
         // Wire live hot-reload hook so kill-switch changes in the Settings Registry apply immediately
         let ks_arc = Arc::clone(core.mullvad_vpn.kill_switch());
@@ -1013,6 +1083,21 @@ fn resolve_bool_setting_override(
     None
 }
 
+fn resolve_policy_bool_override(
+    policy: &PolicyEngine,
+    primary_key: &str,
+    legacy_alias: &str,
+    enforcement: PolicyEnforcement,
+) -> Option<bool> {
+    let lookup = |key: &str| {
+        policy
+            .get(key)
+            .filter(|e| e.enforcement == enforcement)
+            .and_then(|e| e.value.as_bool())
+    };
+    lookup(primary_key).or_else(|| lookup(legacy_alias))
+}
+
 #[cfg(target_os = "windows")]
 fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::PermissionDenied
@@ -1253,6 +1338,106 @@ mod tests {
         assert!(
             !reloaded.roaming.profile.strict_mullvad_killswitch,
             "profile field must be synchronized with effective kill-switch state"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mandatory_policy_enforces_killswitch_over_toml_and_profile_at_startup() {
+        use singularity_settings_registry::PolicySource;
+
+        let unique = format!(
+            "singularity_shell_ks_policy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Persist user profile + settings.toml attempting to disable kill-switch and LAN blocking.
+        {
+            let mut shell = SingularityBrowserShell::launch_at_dir(root.clone())
+                .expect("initial launch_at_dir");
+            shell.roaming.profile.strict_mullvad_killswitch = false;
+            shell.roaming.save_profile().expect("save profile");
+            let mut overrides = std::collections::BTreeMap::new();
+            overrides.insert(
+                "mullvad.killswitch.strict_socket_drop".to_string(),
+                SettingValue::Bool(false),
+            );
+            overrides.insert(
+                "mullvad.killswitch.block_lan_traffic".to_string(),
+                SettingValue::Bool(false),
+            );
+            let snap = TomlSettingsSnapshot {
+                version: "1.0.0".to_string(),
+                overrides,
+            };
+            let toml = snap.to_toml_string().expect("serialize settings snapshot");
+            shell.roaming.save_settings_toml(&toml).expect("save settings.toml");
+        }
+
+        // Launch with a Mandatory enterprise policy enforcing kill-switch + RFC1918 LAN blocking
+        // (and verify canonical key takes precedence over a conflicting legacy alias in policy).
+        let mut policy = PolicyEngine::new();
+        policy
+            .load_json_str(
+                r#"{
+                    "mullvad.killswitch.strict_socket_drop": {
+                        "value": true,
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    },
+                    "mullvad.killswitch.strict_fail_closed": {
+                        "value": false,
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    },
+                    "mullvad.killswitch.block_lan_traffic": {
+                        "value": true,
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    }
+                }"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("load mandatory killswitch policy");
+
+        let roaming = RoamingSingularityStore::open_at(root.clone()).expect("open roaming");
+        let shell = SingularityBrowserShell::launch_with_roaming_and_policy(roaming, Some(policy))
+            .expect("launch with mandatory policy");
+
+        assert!(
+            shell.core.mullvad_vpn.kill_switch().is_strict_enabled(),
+            "Mandatory policy must enforce strict kill-switch even when settings.toml and profile are false"
+        );
+        assert!(
+            shell.core.mullvad_vpn.kill_switch().is_block_lan_rfc1918(),
+            "Mandatory policy must enforce RFC1918 LAN blocking even when settings.toml is false"
+        );
+        assert!(
+            shell.roaming.profile.strict_mullvad_killswitch,
+            "roaming.profile.strict_mullvad_killswitch must reflect mandatory policy state"
+        );
+        assert!(
+            shell
+                .core
+                .settings
+                .is_policy_locked("mullvad.killswitch.strict_socket_drop"),
+            "canonical strict_socket_drop key must remain mandatory-locked in SettingsRegistry"
+        );
+        assert!(
+            shell
+                .core
+                .settings
+                .is_policy_locked("mullvad.killswitch.block_lan_traffic"),
+            "canonical block_lan_traffic key must remain mandatory-locked in SettingsRegistry"
         );
 
         let _ = std::fs::remove_dir_all(&root);

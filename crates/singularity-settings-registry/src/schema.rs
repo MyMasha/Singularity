@@ -322,6 +322,9 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
+    if value != value.trim() {
+        return true;
+    }
     let starts_with_file_scheme =
         value.len() >= 5 && value.as_bytes()[..5].eq_ignore_ascii_case(b"file:");
     if value.contains("..")
@@ -344,10 +347,11 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
     }
 
     if is_single_component_path_key(key_lower) {
-        return value.contains('/') || value.contains('\\') || value.contains(':');
+        return value == "." || value.contains('/') || value.contains('\\') || value.contains(':');
     }
 
-    if let Some(rest) = value.strip_prefix("builtin://") {
+    if value.len() >= 10 && value.as_bytes()[..10].eq_ignore_ascii_case(b"builtin://") {
+        let rest = &value[10..];
         let allow_builtin = key_lower.contains("cursor") || key_lower.contains("theme");
         return !allow_builtin || rest.is_empty() || rest.contains('\\') || rest.starts_with('/');
     }
@@ -1177,6 +1181,53 @@ mod tests {
         );
         assert!(cursor.validate_value(&SettingValue::Text("builtin://cursors/event_horizon/arrow.svg".into())));
         assert!(!cursor.validate_value(&SettingValue::Text("builtin:///etc/passwd".into())));
+    }
+
+    #[test]
+    fn test_has_unsafe_path_blocks_leading_whitespace_and_uppercase_builtin() {
+        let scripts_dir = sample_entry(
+            "userscripts.storage.scripts_dir",
+            SettingValue::Text("~/.config/singularity/userscripts".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        for malicious in [
+            " /etc/shadow",
+            " C:\\Windows\\System32",
+            " \\\\attacker\\share\\vault",
+            " //attacker/share/scripts",
+            " file:///etc/passwd",
+            " ~root/.ssh",
+            "~/.config/singularity/userscripts ",
+            "BUILTIN:///etc/passwd",
+            "Builtin://scripts/evil",
+        ] {
+            assert!(
+                !scripts_dir.validate_value(&SettingValue::Text(malicious.into())),
+                "Expected unsafe path to be rejected for scripts_dir: {:?}",
+                malicious
+            );
+        }
+
+        let cursor = sample_entry(
+            "ui.cursor.active_pack_path",
+            SettingValue::Text("builtin://cursors/singularity-event-horizon-svg".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(!cursor.validate_value(&SettingValue::Text("BUILTIN:///etc/passwd".into())));
+        assert!(!cursor.validate_value(&SettingValue::Text(" Builtin://cursors/arrow.svg".into())));
+        assert!(cursor.validate_value(&SettingValue::Text("BUILTIN://cursors/event_horizon/arrow.svg".into())));
+
+        let folder = sample_entry(
+            "bookmarks.capture.default_folder",
+            SettingValue::Text("Inbox".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(!folder.validate_value(&SettingValue::Text(".".into())));
+        assert!(!folder.validate_value(&SettingValue::Text(" Inbox".into())));
+        assert!(folder.validate_value(&SettingValue::Text("Inbox".into())));
     }
 
     #[test]
