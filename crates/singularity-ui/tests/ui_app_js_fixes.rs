@@ -841,5 +841,566 @@ fn test_bug_02_popover_actions_search_bookmarks_bar_palette_and_about() {
     );
 }
 
+#[test]
+fn test_opt07_frontend_perf_invariants() {
+    let js = app_js();
+
+    // 1. renderTabs: O(1) Map for tabGroups, cached pill._sgLabelEl, single FLIP timer, coalesced rAF scrollActiveIntoView
+    let sync_pill_fn = slice_between(
+        &js,
+        "function syncTabPillElement(pill, t, grp) {",
+        "function updateSingleTabPill(t) {",
+    );
+    assert!(
+        sync_pill_fn.contains("pill._sgLabelEl") && sync_pill_fn.contains("pill._sgIconEl"),
+        "syncTabPillElement must reuse cached pill._sgLabelEl and pill._sgIconEl references"
+    );
+
+    let create_pill_fn = slice_between(
+        &js,
+        "function createTabPillElement(t, grp) {",
+        "let tabScrollIntoViewRafId = 0;",
+    );
+    assert!(
+        create_pill_fn.contains("pill._sgLabelEl = lbl;")
+            && create_pill_fn.contains("pill._sgIconEl = iconNode;"),
+        "createTabPillElement must cache pill._sgLabelEl and pill._sgIconEl"
+    );
+
+    let render_tabs_fn = slice_between(
+        &js,
+        "function renderTabs(scrollActiveIntoView) {",
+        "function setBlackHoleSuspended(susp) {",
+    );
+    assert!(
+        render_tabs_fn.contains("const groupById = new Map();"),
+        "renderTabs must build a groupById Map once instead of O(N*G) findTabGroup scans"
+    );
+    assert!(
+        !render_tabs_fn.contains("findTabGroup("),
+        "renderTabs must not call linear findTabGroup() inside tab loops"
+    );
+    assert!(
+        render_tabs_fn.contains("cancelAnimationFrame(tabScrollIntoViewRafId);")
+            && render_tabs_fn.contains("tabScrollIntoViewRafId = requestAnimationFrame(() => {"),
+        "renderTabs must defer scrollActiveIntoView layout reads into a coalesced requestAnimationFrame"
+    );
+    let flip_raf = slice_between(
+        render_tabs_fn,
+        "requestAnimationFrame(() => {",
+        "syncOmnibarLayout(bootInitialized);",
+    );
+    assert_eq!(
+        flip_raf.matches("setTimeout(").count(),
+        1,
+        "FLIP cleanup must schedule a single setTimeout for all animated nodes"
+    );
+    let set_timeout_pos = flip_raf.find("setTimeout(").expect("FLIP setTimeout missing");
+    let first_loop_end = flip_raf
+        .find("node.style.transform = \"\";")
+        .expect("FLIP transform clear missing");
+    assert!(
+        set_timeout_pos > first_loop_end,
+        "FLIP setTimeout must sit outside the transform animation loop"
+    );
+
+    // 2. save_tabs deduplication + boot initialization + debounced activate tab switching
+    let save_tabs_block = slice_between(
+        &js,
+        "let lastSavedTabsJson = \"\";",
+        "function updateBookmarkStarState()",
+    );
+    assert!(
+        save_tabs_block.contains("function buildSaveTabsPayload()")
+            && save_tabs_block.contains("function flushOpenTabsNow(force)")
+            && save_tabs_block.contains("if (!force && json === lastSavedTabsJson) return;")
+            && save_tabs_block.contains("if (lastSavedTabsJson === json) lastSavedTabsJson = \"\";")
+            && save_tabs_block.contains("window.addEventListener(\"beforeunload\""),
+        "save_tabs persistence must deduplicate via lastSavedTabsJson, reset on error, and flush on beforeunload"
+    );
+
+    let boot_block = slice_between(
+        &js,
+        "const activeRestoredTab = restoredTabs[savedActiveIdx] || restoredTabs[0];",
+        "if (!st.onboarding_completed || !st.tutorial_v1_completed)",
+    );
+    assert!(
+        boot_block.contains("lastSavedTabsJson = JSON.stringify(buildSaveTabsPayload());"),
+        "cold boot must seed lastSavedTabsJson right after restoring saved_tabs so boot never rewrites identical tabs"
+    );
+
+    let sync_vp = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "function openBackgroundLazyTab(",
+    );
+    assert!(
+        sync_vp.contains("persistOpenTabsIfEnabled(actionMode === \"activate\");"),
+        "syncViewportToActiveTab must debounce save_tabs on activate tab switches"
+    );
+
+    // 3. AbortController cancellation across apiJson, querySettings (+32ms scroll coalescing),
+    //    onSettingsGlobalSearch, queryPalette (+closeAllV3Popups), and attachAutocompleteInput
+    let api_json_fn = slice_between(
+        &js,
+        "async function apiJson(url, method, payload, signal) {",
+        "function syncChromeInsets()",
+    );
+    assert!(
+        api_json_fn.contains("if (signal) {\n        opts.signal = signal;\n      }")
+            && api_json_fn.contains("err.name === \"AbortError\""),
+        "apiJson must forward signal to apiFetch and recognize AbortError cleanly"
+    );
+
+    let settings_scroll_block = slice_between(
+        &js,
+        "settingsRowsPane.addEventListener(\"scroll\", () => {",
+        "// Delegated row interactions",
+    );
+    assert!(
+        settings_scroll_block.contains("clearTimeout(settingsScrollTimer)")
+            && settings_scroll_block.contains("}, 32);"),
+        "#modal-rows-list scroll must coalesce rapid scrollbar drags with a 32ms trailing debounce"
+    );
+
+    let query_settings_fn = slice_between(
+        &js,
+        "async function querySettings(resetScroll, forceRefresh) {",
+        "async function updateSetting(",
+    );
+    assert!(
+        query_settings_fn.contains("settingsQueryAbort.abort()")
+            && query_settings_fn.contains("new AbortController()")
+            && query_settings_fn.contains("signal: ctrl.signal")
+            && query_settings_fn.contains("err.name === \"AbortError\""),
+        "querySettings must cancel prior in-flight requests via settingsQueryAbort"
+    );
+
+    let settings_search_fn = slice_between(
+        &js,
+        "async function onSettingsGlobalSearch(q) {",
+        "async function switchSheetTab(",
+    );
+    assert!(
+        settings_search_fn.contains("settingsSearchAbort.abort()")
+            && settings_search_fn.contains("new AbortController()")
+            && settings_search_fn.contains("signal: ctrl.signal")
+            && settings_search_fn.contains("err.name === \"AbortError\""),
+        "onSettingsGlobalSearch must cancel prior in-flight requests via settingsSearchAbort"
+    );
+
+    let palette_fn = slice_between(
+        &js,
+        "async function queryPalette(q) {",
+        "function executePaletteCommand(",
+    );
+    assert!(
+        palette_fn.contains("paletteAbort.abort()")
+            && palette_fn.contains("new AbortController()")
+            && palette_fn.contains("ctrl.signal"),
+        "queryPalette must cancel prior in-flight requests via paletteAbort"
+    );
+
+    let close_popups_fn = slice_between(
+        &js,
+        "function closeAllV3Popups(silent) {",
+        "const SVG_NS =",
+    );
+    assert!(
+        close_popups_fn.contains("paletteAbort.abort()"),
+        "closeAllV3Popups must abort any in-flight command palette query"
+    );
+
+    let auto_fn = slice_between(
+        &js,
+        "function attachAutocompleteInput({ inputEl, dropdownEl, isTopBar }) {",
+        "\n    attachAutocompleteInput({",
+    );
+    assert!(
+        auto_fn.contains("abort: null,")
+            && auto_fn.contains("state.abort.abort()")
+            && auto_fn.contains("new AbortController()")
+            && auto_fn.contains("ctrl.signal"),
+        "attachAutocompleteInput must cancel prior in-flight omnibox queries via state.abort"
+    );
+
+    // 4. Non-blocking rAF WebGL resize (no synchronous syncCanvasSize/revealCanvasAfterDraw inside resize)
+    let webgl_resize = slice_between(
+        &js,
+        "function scheduleNextFrame() {",
+        "document.addEventListener(\"visibilitychange\", () => {",
+    );
+    let resize_body = slice_between(
+        webgl_resize,
+        "window.addEventListener(\"resize\", () => {",
+        "});",
+    );
+    assert!(
+        resize_body.contains("bhCanvasSizeDirty = true;")
+            && resize_body.contains("scheduleNextFrame();"),
+        "WebGL resize handler must mark bhCanvasSizeDirty and schedule next rAF"
+    );
+    assert!(
+        !resize_body.contains("syncCanvasSize(") && !resize_body.contains("revealCanvasAfterDraw("),
+        "WebGL resize handler must NOT call synchronous syncCanvasSize() or revealCanvasAfterDraw()"
+    );
+}
+
+#[test]
+fn test_opt07_runtime_save_tabs_dedup_abort_and_render_tabs() {
+    let js = app_js();
+
+    let api_fetch_fn = slice_between(&js, "function apiFetch(url, opts) {", "function apiPost(");
+    let save_tabs_fns = slice_between(
+        &js,
+        "let lastSavedTabsJson = \"\";",
+        "if (!IS_POPOVER_MODE) {",
+    );
+    let api_json_fn = slice_between(
+        &js,
+        "async function apiJson(url, method, payload, signal) {",
+        "function syncChromeInsets()",
+    );
+    let query_settings_fn = slice_between(
+        &js,
+        "async function querySettings(resetScroll, forceRefresh) {",
+        "async function updateSetting(",
+    );
+    let attach_auto_fn = slice_between(
+        &js,
+        "function attachAutocompleteInput({ inputEl, dropdownEl, isTopBar }) {",
+        "\n    attachAutocompleteInput({",
+    );
+    let pill_and_render_fns = slice_between(
+        &js,
+        "function syncTabPillElement(pill, t, grp) {",
+        "function setBlackHoleSuspended(susp) {",
+    );
+
+    let probe = format!(
+        r##"
+// =========================================================================
+// 1. save_tabs deduplication & retry behavior (real extracted JS functions)
+// =========================================================================
+let privateMode = false;
+let bootInitialized = true;
+let restoreSessionEnabled = true;
+let persistTabsTimer = null;
+let tabs = [
+  {{ id: 1, title: "Docs", url: "https://rust-lang.org", mediaTimeSec: 0, scrollY: 120, groupId: "g1", faviconUrl: "https://rust-lang.org/fav.ico", isPrivate: false }},
+  {{ id: 2, title: "Repo", url: "https://github.com/MyMasha/Singularity", mediaTimeSec: 45, scrollY: 0, groupId: null, faviconUrl: "", isPrivate: false }}
+];
+let tabGroups = [{{ id: "g1", title: "Work", color: "#3b82f6", collapsed: false }}];
+let activeTabId = 1;
+let saveCalls = [];
+let failNextSave = false;
+const apiPost = (url, payload) => {{
+  saveCalls.push({{ url, payload }});
+  if (failNextSave) {{
+    failNextSave = false;
+    return Promise.reject(new Error("network"));
+  }}
+  return Promise.resolve({{ ok: true }});
+}};
+
+{save_tabs_fns}
+
+// Seed as cold boot does right after restoring saved_tabs
+lastSavedTabsJson = JSON.stringify(buildSaveTabsPayload());
+
+// Identical state -> 0 POST requests
+flushOpenTabsNow();
+persistOpenTabsIfEnabled(false);
+if (saveCalls.length !== 0) throw new Error("Expected 0 save_tabs calls after identical boot, got " + saveCalls.length);
+
+// Changing active tab -> 1 POST request on flush, 0 on repeat flush
+activeTabId = 2;
+flushOpenTabsNow();
+flushOpenTabsNow();
+if (saveCalls.length !== 1 || saveCalls[0].payload.active_index !== 1) {{
+  throw new Error("Expected exactly 1 save_tabs call with active_index=1, got " + JSON.stringify(saveCalls));
+}}
+
+// Failed save resets lastSavedTabsJson so retry works
+(async () => {{
+  failNextSave = true;
+  activeTabId = 1;
+  flushOpenTabsNow();
+  await new Promise(r => setTimeout(r, 10));
+  if (lastSavedTabsJson !== "") throw new Error("Failed save must reset lastSavedTabsJson");
+  flushOpenTabsNow();
+  if (saveCalls.length !== 3) throw new Error("Retry after failed save must issue POST");
+
+  // Force flag bypasses dedup
+  flushOpenTabsNow(true);
+  if (saveCalls.length !== 4) throw new Error("force=true must bypass dedup");
+
+  // =========================================================================
+  // 2. AbortController cancellation in querySettings & attachAutocompleteInput
+  // =========================================================================
+  const SINGULARITY_IPC_TOKEN = "test-tok";
+  const WINDOW_SESSION_ID = "win-1";
+  const fetchCalls = [];
+  global.fetch = (url, opts) => {{
+    const rec = {{ url, signal: opts && opts.signal, resolve: null }};
+    fetchCalls.push(rec);
+    return new Promise((resolve, reject) => {{
+      rec.resolve = resolve;
+      if (rec.signal) {{
+        rec.signal.addEventListener("abort", () => {{
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        }});
+      }}
+    }});
+  }};
+
+  {api_fetch_fn}
+  {api_json_fn}
+
+  // Test querySettings aborts previous AbortSignal
+  let settingsScrollTimer = 0;
+  let settingsQuerySeq = 0;
+  let settingsQueryAbort = null;
+  let lastSettingsQueryKey = "";
+  let activeSettingsCat = "privacy";
+  const SETTINGS_ROW_H = 62;
+  const L = (a) => a;
+  let replacedCount = 0;
+  const mockList = {{
+    scrollTop: 0,
+    clientHeight: 600,
+    replaceChildren: () => {{ replacedCount++; }}
+  }};
+  const mockSearchInput = {{ value: "dns" }};
+  global.document = {{
+    activeElement: null,
+    getElementById: (id) => {{
+      if (id === "settings-search") return mockSearchInput;
+      if (id === "modal-rows-list") return mockList;
+      return null;
+    }},
+    createDocumentFragment: () => ({{ appendChild: () => {{}} }}),
+    createElement: () => ({{ style: {{}}, dataset: {{}}, className: "", textContent: "", appendChild: () => {{}} }})
+  }};
+
+  {query_settings_fn}
+
+  const p1 = querySettings(true);
+  mockSearchInput.value = "proxy";
+  const p2 = querySettings(true);
+  if (fetchCalls.length !== 2) throw new Error("Expected 2 querySettings fetches, got " + fetchCalls.length);
+  if (!fetchCalls[0].signal || !fetchCalls[0].signal.aborted) {{
+    throw new Error("First querySettings AbortSignal must be aborted when second starts");
+  }}
+  if (!fetchCalls[1].signal || fetchCalls[1].signal.aborted) {{
+    throw new Error("Second querySettings AbortSignal must remain active");
+  }}
+  fetchCalls[1].resolve({{
+    ok: true,
+    status: 200,
+    json: async () => ({{ rows: [], top_spacer_px: 0, bottom_spacer_px: 0 }})
+  }});
+  await Promise.all([p1, p2]);
+  if (replacedCount !== 1) throw new Error("Only second querySettings should render, got " + replacedCount);
+
+  // Test attachAutocompleteInput aborts previous AbortSignal on rapid calls and Escape
+  const listeners = {{}};
+  const mockInput = {{
+    value: "git",
+    selectionStart: 3,
+    selectionEnd: 3,
+    setSelectionRange: () => {{}},
+    addEventListener: (evt, fn) => {{ (listeners[evt] = listeners[evt] || []).push(fn); }}
+  }};
+  const dropdownClasses = new Set();
+  const mockDropdown = {{
+    classList: {{
+      contains: (c) => dropdownClasses.has(c),
+      add: (c) => dropdownClasses.add(c),
+      remove: (c) => dropdownClasses.delete(c)
+    }},
+    replaceChildren: () => {{}},
+    appendChild: () => {{}},
+    querySelectorAll: () => []
+  }};
+  global.document.activeElement = mockInput;
+  global.window = {{ __sgOmniPrefs: {{}} }};
+  let omniIdx = -1;
+  let omniItems = [];
+  const syncOverlayState = () => {{}};
+  const buildBookmarkKeySet = () => new Set();
+  const normalizeCanonicalUrlKey = (u) => u;
+  const createOmniLeadingIconNode = () => ({{}});
+  const createInlineStarSvg = () => ({{}});
+  const labelForOmniKind = (k) => k;
+  const mk = () => ({{ setAttribute: () => {{}}, appendChild: () => {{}}, addEventListener: () => {{}}, dataset: {{}} }});
+  const activateOmniboxSuggestion = () => {{}};
+  const openInternalPage = () => {{}};
+
+  {attach_auto_fn}
+
+  const autoCtrl = attachAutocompleteInput({{ inputEl: mockInput, dropdownEl: mockDropdown, isTopBar: true }});
+  const baseCount = fetchCalls.length;
+  // Trigger first fetch via ArrowDown (immediate fetchSuggestions)
+  listeners.keydown[0]({{ key: "ArrowDown", preventDefault: () => {{}} }});
+  if (fetchCalls.length !== baseCount + 1) throw new Error("Expected omnibox fetch 1");
+  const sig1 = fetchCalls[baseCount].signal;
+  if (!sig1 || sig1.aborted) throw new Error("First omnibox signal should be active");
+
+  // Trigger second fetch -> must abort sig1
+  mockInput.value = "github";
+  listeners.keydown[0]({{ key: "ArrowDown", preventDefault: () => {{}} }});
+  if (fetchCalls.length !== baseCount + 2) throw new Error("Expected omnibox fetch 2");
+  if (!sig1.aborted) throw new Error("Second omnibox fetch must abort first AbortSignal");
+  const sig2 = fetchCalls[baseCount + 1].signal;
+  if (!sig2 || sig2.aborted) throw new Error("Second omnibox signal should be active");
+
+  // Escape must abort sig2
+  listeners.keydown[0]({{ key: "Escape", preventDefault: () => {{}} }});
+  if (!sig2.aborted) throw new Error("Escape must abort in-flight omnibox AbortSignal");
+  autoCtrl.closeDropdown();
+
+  // =========================================================================
+  // 3. renderTabs: zero querySelector on cached pills, coalesced rAF scroll, single FLIP timer
+  // =========================================================================
+  let pillQuerySelectorCalls = 0;
+  let stripRectReads = 0;
+  let stripScrollWidthReads = 0;
+  let rafQueue = new Map();
+  let nextRafId = 1;
+  let canceledRafs = 0;
+  global.requestAnimationFrame = (cb) => {{
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  }};
+  global.cancelAnimationFrame = (id) => {{
+    if (rafQueue.delete(id)) canceledRafs++;
+  }};
+
+  const makeEl = (tag) => {{
+    const classes = new Set();
+    const el = {{
+      tagName: tag.toUpperCase(),
+      dataset: {{}},
+      style: {{
+        setProperty: () => {{}},
+        removeProperty: () => {{}},
+        transition: "",
+        transform: ""
+      }},
+      children: [],
+      isConnected: true,
+      title: "",
+      textContent: "",
+      className: "",
+      classList: {{
+        toggle: (c, on) => {{ if (on) classes.add(c); else classes.delete(c); }},
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c)
+      }},
+      appendChild: (ch) => {{ el.children.push(ch); return ch; }},
+      prepend: (ch) => {{ el.children.unshift(ch); }},
+      replaceChildren: (...nodes) => {{ el.children = nodes; }},
+      replaceWith: () => {{}},
+      remove: () => {{}},
+      addEventListener: () => {{}},
+      querySelector: () => {{ pillQuerySelectorCalls++; return null; }},
+      getBoundingClientRect: () => ({{ left: 500, right: 620 }})
+    }};
+    return el;
+  }};
+
+  const stripEl = {{
+    children: [],
+    isConnected: true,
+    scrollLeft: 0,
+    clientWidth: 300,
+    get scrollWidth() {{ stripScrollWidthReads++; return 800; }},
+    getBoundingClientRect: () => {{ stripRectReads++; return {{ left: 0, right: 300 }}; }},
+    scrollTo: () => {{}},
+    insertBefore: (node, ref) => {{
+      const curIdx = stripEl.children.indexOf(node);
+      if (curIdx >= 0) stripEl.children.splice(curIdx, 1);
+      if (!ref) stripEl.children.push(node);
+      else {{
+        const idx = stripEl.children.indexOf(ref);
+        if (idx >= 0) stripEl.children.splice(idx, 0, node);
+        else stripEl.children.push(node);
+      }}
+    }}
+  }};
+
+  global.document = {{
+    body: {{ classList: {{ contains: () => false }} }},
+    getElementById: (id) => (id === "tabs-strip" ? stripEl : null),
+    createElement: (tag) => makeEl(tag)
+  }};
+  global.window = {{ __v3: null }};
+
+  const TAB_CLOSE_SVG = "";
+  const normalizeTabGroupContiguity = () => {{}};
+  const syncTabDensityClasses = () => {{}};
+  const syncOmnibarLayout = () => {{}};
+  const updateRamStatusUI = () => {{}};
+  const buildTabPillTooltip = (t) => t.title || "";
+  const faviconSignatureForTab = (t) => `${{t.url}}|${{t.faviconUrl}}|0`;
+  const createTabFaviconNode = () => makeEl("span");
+  const findTabGroup = () => {{ throw new Error("renderTabs must NOT call linear findTabGroup()"); }};
+
+  {pill_and_render_fns}
+
+  // Initial render creates pills with cached _sgLabelEl / _sgIconEl
+  bootInitialized = false;
+  renderTabs(true);
+  if (stripEl.children.length < 2) throw new Error("Expected tab pills rendered");
+
+  // Reset counters and run 3 consecutive renderTabs(true) calls (tab switching without structure change)
+  pillQuerySelectorCalls = 0;
+  stripRectReads = 0;
+  stripScrollWidthReads = 0;
+  canceledRafs = 0;
+  rafQueue.clear();
+  bootInitialized = true;
+
+  activeTabId = 2; renderTabs(true);
+  activeTabId = 1; renderTabs(true);
+  activeTabId = 2; renderTabs(true);
+
+  if (pillQuerySelectorCalls !== 0) {{
+    throw new Error("Expected 0 pill.querySelector calls during renderTabs, got " + pillQuerySelectorCalls);
+  }}
+  if (stripRectReads !== 0 || stripScrollWidthReads !== 0) {{
+    throw new Error("Expected 0 synchronous layout reads in renderTabs(true), got rect=" + stripRectReads + " scrollW=" + stripScrollWidthReads);
+  }}
+  if (canceledRafs !== 2 || rafQueue.size !== 1) {{
+    throw new Error("Expected 2 canceled rAFs and 1 pending coalesced rAF, got canceled=" + canceledRafs + " pending=" + rafQueue.size);
+  }}
+  // Flush the single coalesced rAF -> performs 1 layout measurement
+  for (const cb of [...rafQueue.values()]) cb();
+  if (stripRectReads !== 1 || stripScrollWidthReads !== 1) {{
+    throw new Error("Expected exactly 1 deferred layout measurement in rAF, got rect=" + stripRectReads + " scrollW=" + stripScrollWidthReads);
+  }}
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run OPT-07 runtime verification");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for OPT-07 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
 

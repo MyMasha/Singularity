@@ -799,7 +799,9 @@
   let onboardEngine = "ddg";
   let vaultTotpTimer = null;
   let settingsScrollRaf = 0;
+  let settingsScrollTimer = 0;
   let settingsQuerySeq = 0;
+  let settingsQueryAbort = null;
   let persistTabsTimer = null;
   let userMutatedTabsBeforeBoot = false;
   let lastKnownVaultLocked = true;
@@ -1261,12 +1263,9 @@
     return tabs.find(t => t.id === activeTabId) || tabs[0];
   }
 
-  function flushOpenTabsNow() {
-    if (privateMode || !bootInitialized || !restoreSessionEnabled) return;
-    if (persistTabsTimer) {
-      clearTimeout(persistTabsTimer);
-      persistTabsTimer = null;
-    }
+  let lastSavedTabsJson = "";
+
+  function buildSaveTabsPayload() {
     const webTabs = tabs.filter(t => !t.isPrivate && !!t.url && /^https?:\/\//i.test(t.url));
     const activeWebIdx = Math.max(0, webTabs.findIndex(t => t.id === activeTabId));
     const usedGroupIds = new Set();
@@ -1291,20 +1290,42 @@
         color: g.color || "#f0b254",
         collapsed: !!g.collapsed
       }));
-    apiPost("/api/profile/save_tabs", {
+    return {
       tabs: clean,
       tab_groups: cleanGroups,
       active_index: activeWebIdx
-    }).catch(() => {});
+    };
+  }
+
+  function flushOpenTabsNow(force) {
+    if (privateMode || !bootInitialized || !restoreSessionEnabled) return;
+    if (persistTabsTimer) {
+      clearTimeout(persistTabsTimer);
+      persistTabsTimer = null;
+    }
+    const payload = buildSaveTabsPayload();
+    const json = JSON.stringify(payload);
+    if (!force && json === lastSavedTabsJson) return;
+    lastSavedTabsJson = json;
+    apiPost("/api/profile/save_tabs", payload).then((res) => {
+      if (res && res.ok === false && lastSavedTabsJson === json) {
+        lastSavedTabsJson = "";
+      }
+    }).catch(() => {
+      if (lastSavedTabsJson === json) lastSavedTabsJson = "";
+    });
   }
 
   function persistOpenTabsIfEnabled(deferred) {
     if (privateMode || !bootInitialized || !restoreSessionEnabled) return;
     if (deferred) {
       if (persistTabsTimer) return;
-      persistTabsTimer = setTimeout(flushOpenTabsNow, 3000);
+      persistTabsTimer = setTimeout(() => {
+        persistTabsTimer = null;
+        flushOpenTabsNow(false);
+      }, 2000);
     } else {
-      flushOpenTabsNow();
+      flushOpenTabsNow(false);
     }
   }
 
@@ -2784,12 +2805,17 @@
     const favSig = faviconSignatureForTab(t);
     if (pill.dataset.favSig !== favSig) {
       pill.dataset.favSig = favSig;
-      const oldIcon = pill.querySelector(".tab-icon-wrap");
+      const oldIcon = pill._sgIconEl || pill.querySelector(".tab-icon-wrap");
       const newIcon = createTabFaviconNode(t);
       if (oldIcon) oldIcon.replaceWith(newIcon);
       else pill.prepend(newIcon);
+      pill._sgIconEl = newIcon;
     }
-    const lbl = pill.querySelector(".tab-label");
+    let lbl = pill._sgLabelEl;
+    if (!lbl) {
+      lbl = pill.querySelector(".tab-label");
+      if (lbl) pill._sgLabelEl = lbl;
+    }
     const nextLabel = t.title || L("New Tab", "Nouvel onglet");
     if (lbl && lbl.textContent !== nextLabel) lbl.textContent = nextLabel;
   }
@@ -2813,12 +2839,15 @@
     pill.className = "tab-pill";
     pill.dataset.favSig = faviconSignatureForTab(t);
 
-    pill.appendChild(createTabFaviconNode(t));
+    const iconNode = createTabFaviconNode(t);
+    pill.appendChild(iconNode);
+    pill._sgIconEl = iconNode;
 
     const lbl = document.createElement("span");
     lbl.className = "tab-label";
     lbl.textContent = t.title || L("New Tab", "Nouvel onglet");
     pill.appendChild(lbl);
+    pill._sgLabelEl = lbl;
 
     const cls = document.createElement("span");
     cls.className = "tab-close-btn";
@@ -2834,10 +2863,16 @@
     return pill;
   }
 
+  let tabScrollIntoViewRafId = 0;
+
   // Keyed incremental DOM reconciliation: reuses existing `.tab-pill` elements & cached favicons
   // so 38+ open tabs never suffer full DOM destruction/rebuild jank!
   function renderTabs(scrollActiveIntoView) {
     normalizeTabGroupContiguity();
+    const groupById = new Map();
+    for (let i = 0; i < tabGroups.length; i++) {
+      groupById.set(tabGroups[i].id, tabGroups[i]);
+    }
     const strip = document.getElementById("tabs-strip");
     const existingPills = new Map();
     const existingGroups = new Map();
@@ -2851,7 +2886,7 @@
     const groupMemberCounts = new Map();
     for (let i = 0; i < tabs.length; i++) {
       const t = tabs[i];
-      const g = findTabGroup(t.groupId);
+      const g = t.groupId ? (groupById.get(t.groupId) || null) : null;
       if (!g || !g.collapsed) visibleTabCount++;
       if (t.groupId) groupMemberCounts.set(t.groupId, (groupMemberCounts.get(t.groupId) || 0) + 1);
     }
@@ -2864,7 +2899,7 @@
 
     for (let i = 0; i < tabs.length; i++) {
       const t = tabs[i];
-      const grp = findTabGroup(t.groupId);
+      const grp = t.groupId ? (groupById.get(t.groupId) || null) : null;
       const curGroupId = grp ? grp.id : null;
 
       if (curGroupId && curGroupId !== lastGroupId && !emittedGroupHeaders.has(curGroupId)) {
@@ -2983,26 +3018,40 @@
         }
         void strip.offsetWidth;
         requestAnimationFrame(() => {
-          for (const node of animated) {
+          for (let i = 0; i < animated.length; i++) {
+            const node = animated[i];
             node.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
             node.style.transform = "";
-            setTimeout(() => {
-              if (node.style) node.style.transition = "";
-            }, 220);
           }
+          setTimeout(() => {
+            for (let i = 0; i < animated.length; i++) {
+              const node = animated[i];
+              if (node && node.style) node.style.transition = "";
+            }
+          }, 220);
         });
       }
     }
 
     syncOmnibarLayout(bootInitialized);
-    if (scrollActiveIntoView && activePill && strip.scrollWidth > strip.clientWidth + 4) {
-      const sRect = strip.getBoundingClientRect();
-      const pRect = activePill.getBoundingClientRect();
-      if (pRect.left < sRect.left - 1) {
-        strip.scrollTo({ left: Math.max(0, strip.scrollLeft - (sRect.left - pRect.left) - 6), behavior: "smooth" });
-      } else if (pRect.right > sRect.right + 1) {
-        strip.scrollTo({ left: strip.scrollLeft + (pRect.right - sRect.right) + 6, behavior: "smooth" });
+    if (scrollActiveIntoView && activePill) {
+      if (tabScrollIntoViewRafId) {
+        cancelAnimationFrame(tabScrollIntoViewRafId);
       }
+      const targetPill = activePill;
+      tabScrollIntoViewRafId = requestAnimationFrame(() => {
+        tabScrollIntoViewRafId = 0;
+        if (!strip.isConnected || !targetPill.isConnected) return;
+        if (strip.scrollWidth > strip.clientWidth + 4) {
+          const sRect = strip.getBoundingClientRect();
+          const pRect = targetPill.getBoundingClientRect();
+          if (pRect.left < sRect.left - 1) {
+            strip.scrollTo({ left: Math.max(0, strip.scrollLeft - (sRect.left - pRect.left) - 6), behavior: "smooth" });
+          } else if (pRect.right > sRect.right + 1) {
+            strip.scrollTo({ left: strip.scrollLeft + (pRect.right - sRect.right) + 6, behavior: "smooth" });
+          }
+        }
+      });
     }
     if (window.__v3 && window.__v3.renderVerticalRail && document.body.classList.contains("vertical-tabs")) {
       window.__v3.renderVerticalRail();
@@ -3150,7 +3199,7 @@
     updateDrmBadge(tab);
     updateNavArrowsState(tab.canGoBack, tab.canGoForward);
     if (typeof window.__sgSyncOmnibarRightIndicators === "function") window.__sgSyncOmnibarRightIndicators();
-    persistOpenTabsIfEnabled(false);
+    persistOpenTabsIfEnabled(actionMode === "activate");
 
     const settingsPageEl = document.getElementById("settings-modal");
     const imgStageEl = document.getElementById("image-viewer-stage");
@@ -4040,9 +4089,11 @@
     syncStartupModeUI();
     await apiPost("/api/profile/update_prefs", { restore_session: restoreSessionEnabled });
     if (restoreSessionEnabled) {
+      lastSavedTabsJson = "";
       persistOpenTabsIfEnabled(false);
       showToast(L("Automatic tab & video timestamp restore enabled", "Sauvegarde automatique des onglets et positions vidéo activée"));
     } else {
+      lastSavedTabsJson = "";
       if (persistTabsTimer) {
         clearTimeout(persistTabsTimer);
         persistTabsTimer = null;
@@ -6292,6 +6343,7 @@
   const visualRegistryState = {};
   let visualRegistryHydrated = false;
   let settingsSearchSeq = 0;
+  let settingsSearchAbort = null;
 
   window.__sgOmniPrefs = {
     inline_enabled: true,
@@ -6445,6 +6497,10 @@
   }
 
   function clearSettingsSearchOverlay() {
+    if (settingsSearchAbort) {
+      try { settingsSearchAbort.abort(); } catch (_) {}
+      settingsSearchAbort = null;
+    }
     const resPane = document.getElementById("sg-search-results-pane");
     if (resPane) resPane.style.display = "none";
     const activePane = document.getElementById("pane-" + currentSettingsSection);
@@ -6508,6 +6564,10 @@
     if (clearBtn) clearBtn.style.display = trimmed ? "inline-flex" : "none";
 
     if (currentSettingsSection === "settings") {
+      if (settingsSearchAbort) {
+        try { settingsSearchAbort.abort(); } catch (_) {}
+        settingsSearchAbort = null;
+      }
       const resPane = document.getElementById("sg-search-results-pane");
       if (resPane) resPane.style.display = "none";
       await querySettings(true);
@@ -6515,6 +6575,7 @@
     }
 
     if (!trimmed) {
+      settingsSearchSeq++;
       clearSettingsSearchOverlay();
       return;
     }
@@ -6609,8 +6670,16 @@
 
     // Also query the 2,580+ Engine Registry count asynchronously
     const mySeq = ++settingsSearchSeq;
+    if (settingsSearchAbort) {
+      try { settingsSearchAbort.abort(); } catch (_) {}
+    }
+    const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+    settingsSearchAbort = ctrl;
     try {
-      const r = await apiFetch(`/api/settings/query?cat=&q=${encodeURIComponent(trimmed)}&scroll=0&height=120&row_h=62`);
+      const r = await apiFetch(
+        `/api/settings/query?cat=&q=${encodeURIComponent(trimmed)}&scroll=0&height=120&row_h=62`,
+        ctrl ? { signal: ctrl.signal } : undefined
+      );
       const vp = await r.json();
       if (mySeq !== settingsSearchSeq) return;
       const engCount = Number(vp && vp.total_matching || 0);
@@ -6619,7 +6688,11 @@
           ? L(`View ${engCount} match${engCount > 1 ? "es" : ""} in Advanced (2,580+) →`, `Voir ${engCount} résultat${engCount > 1 ? "s" : ""} dans Avancé (2 580+) →`)
           : L("Browse all 2,580+ advanced settings", "Parcourir les 2 580+ réglages avancés");
       }
-    } catch (_) {}
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    } finally {
+      if (settingsSearchAbort === ctrl) settingsSearchAbort = null;
+    }
   }
 
   async function switchSheetTab(tab, fromSync) {
@@ -7815,18 +7888,22 @@
   const settingsRowsPane = document.getElementById("modal-rows-list");
   if (settingsRowsPane) {
     settingsRowsPane.addEventListener("scroll", () => {
-      if (settingsScrollRaf) return;
-      settingsScrollRaf = requestAnimationFrame(() => {
-        settingsScrollRaf = 0;
-        const scrollPx = Math.max(0, Math.floor(settingsRowsPane.scrollTop || 0));
-        const viewH = Math.max(500, Math.floor(settingsRowsPane.clientHeight || 560));
-        const q = (document.getElementById("settings-search")?.value) || "";
-        const rowBucket = Math.floor(scrollPx / SETTINGS_ROW_H);
-        const viewRows = Math.ceil(viewH / SETTINGS_ROW_H);
-        const nextKey = `${activeSettingsCat}|${q}|${rowBucket}|${viewRows}`;
-        if (nextKey === lastSettingsQueryKey) return;
-        querySettings(false);
-      });
+      if (settingsScrollTimer) clearTimeout(settingsScrollTimer);
+      settingsScrollTimer = setTimeout(() => {
+        settingsScrollTimer = 0;
+        if (settingsScrollRaf) return;
+        settingsScrollRaf = requestAnimationFrame(() => {
+          settingsScrollRaf = 0;
+          const scrollPx = Math.max(0, Math.floor(settingsRowsPane.scrollTop || 0));
+          const viewH = Math.max(500, Math.floor(settingsRowsPane.clientHeight || 560));
+          const q = (document.getElementById("settings-search")?.value) || "";
+          const rowBucket = Math.floor(scrollPx / SETTINGS_ROW_H);
+          const viewRows = Math.ceil(viewH / SETTINGS_ROW_H);
+          const nextKey = `${activeSettingsCat}|${q}|${rowBucket}|${viewRows}`;
+          if (nextKey === lastSettingsQueryKey) return;
+          querySettings(false);
+        });
+      }, 32);
     }, { passive: true });
 
     // Delegated row interactions (avoids re-attaching per-row closures on every virtualized slice)
@@ -7847,6 +7924,10 @@
   }
 
   async function querySettings(resetScroll, forceRefresh) {
+    if (resetScroll && settingsScrollTimer) {
+      clearTimeout(settingsScrollTimer);
+      settingsScrollTimer = 0;
+    }
     const q = document.getElementById("settings-search").value || "";
     const list = document.getElementById("modal-rows-list");
     if (resetScroll) {
@@ -7860,10 +7941,16 @@
     const queryKey = `${activeSettingsCat}|${q}|${rowBucket}|${viewRows}`;
     if (!resetScroll && !forceRefresh && queryKey === lastSettingsQueryKey) return;
     const seq = ++settingsQuerySeq;
+    if (settingsQueryAbort) {
+      try { settingsQueryAbort.abort(); } catch (_) {}
+    }
+    const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+    settingsQueryAbort = ctrl;
 
     try {
       const res = await apiFetch(
-        `/api/settings/query?cat=${encodeURIComponent(activeSettingsCat)}&q=${encodeURIComponent(q)}&scroll=${scrollPx}&height=${viewH}&row_h=${SETTINGS_ROW_H}`
+        `/api/settings/query?cat=${encodeURIComponent(activeSettingsCat)}&q=${encodeURIComponent(q)}&scroll=${scrollPx}&height=${viewH}&row_h=${SETTINGS_ROW_H}`,
+        ctrl ? { signal: ctrl.signal } : undefined
       );
       const vp = await res.json();
       if (seq !== settingsQuerySeq) return;
@@ -7945,7 +8032,11 @@
       }
 
       list.replaceChildren(frag);
-    } catch (_) {}
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    } finally {
+      if (settingsQueryAbort === ctrl) settingsQueryAbort = null;
+    }
   }
 
   async function updateSetting(key, vtype, nextVal) {
@@ -8181,6 +8272,7 @@
             activeTabId = activeRestoredTab.id;
             restoredCount = tabs.length;
             restoredActiveMedia = activeRestoredTab.mediaTimeSec;
+            lastSavedTabsJson = JSON.stringify(buildSaveTabsPayload());
           }
         }
 
@@ -8835,13 +8927,10 @@
 
     window.addEventListener("resize", () => {
       bhCanvasSizeDirty = true;
-      if (document.body.classList.contains("bar-only") || window.innerHeight < 160) return;
-      syncCanvasSize();
-      if (!bhSuspended && !document.hidden) {
-        revealCanvasAfterDraw();
+      if (!document.body.classList.contains("bar-only") && window.innerHeight >= 160 && !bhSuspended && !document.hidden) {
         scheduleNextFrame();
       }
-    });
+    }, { passive: true });
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && !bhSuspended && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
@@ -9221,6 +9310,9 @@
     let omniTimer = null;
     let omniIdx = -1;
     let omniItems = [];
+    let paletteSeq = 0;
+    let paletteDebounceTimer = 0;
+    let paletteAbort = null;
 
     const byId = (id) => document.getElementById(id);
     const mk = (tag, cls, text) => {
@@ -9230,11 +9322,14 @@
       return el;
     };
 
-    async function apiJson(url, method, payload) {
+    async function apiJson(url, method, payload, signal) {
       const opts = { method: method || "GET" };
       if (payload !== undefined) {
         opts.headers = { "Content-Type": "application/json" };
         opts.body = JSON.stringify(payload);
+      }
+      if (signal) {
+        opts.signal = signal;
       }
       try {
         const res = await apiFetch(url, opts);
@@ -9269,6 +9364,9 @@
         }
         return { ok: true, status: res.status, data };
       } catch (err) {
+        if (err && err.name === "AbortError") {
+          return { ok: false, aborted: true, status: 0, error: "AbortError" };
+        }
         return {
           ok: false,
           status: 0,
@@ -9339,6 +9437,12 @@
     }
 
     function closeAllV3Popups(silent) {
+      clearTimeout(paletteDebounceTimer);
+      paletteDebounceTimer = 0;
+      if (paletteAbort) {
+        try { paletteAbort.abort(); } catch (_) {}
+        paletteAbort = null;
+      }
       ["omnibox-dropdown", "ntp-omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel"].forEach((id) => {
         const el = byId(id);
         if (el) el.classList.remove("open");
@@ -9698,6 +9802,7 @@
       if (!inputEl || !dropdownEl) return null;
       const state = {
         timer: null,
+        abort: null,
         seq: 0,
         idx: -1,
         items: [],
@@ -9707,7 +9812,17 @@
         isComposing: false
       };
 
+      const abortInFlight = () => {
+        if (state.abort) {
+          try { state.abort.abort(); } catch (_) {}
+          state.abort = null;
+        }
+      };
+
       const closeDropdown = () => {
+        clearTimeout(state.timer);
+        state.timer = null;
+        abortInFlight();
         const wasOpen = dropdownEl.classList.contains("open");
         dropdownEl.classList.remove("open");
         state.idx = -1;
@@ -9831,14 +9946,21 @@
 
       const fetchSuggestions = async (typedVal, allowEmpty) => {
         const mySeq = ++state.seq;
+        abortInFlight();
+        const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+        state.abort = ctrl;
         try {
           const url = "/api/omnibox/suggest?limit=10&q=" + encodeURIComponent(typedVal) + (!isTopBar && !typedVal.trim() ? "&exclude_tabs=1" : "");
-          const resp = await apiJson(url);
-          if (mySeq !== state.seq) return;
+          const resp = await apiJson(url, "GET", undefined, ctrl ? ctrl.signal : undefined);
+          if (!resp || resp.aborted || mySeq !== state.seq) return;
           if (document.activeElement !== inputEl) return;
           if (!allowEmpty && inputEl.value !== typedVal) return;
           renderDropdown(resp, typedVal);
-        } catch (_) {}
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        } finally {
+          if (state.abort === ctrl) state.abort = null;
+        }
       };
 
       inputEl.addEventListener("compositionstart", () => { state.isComposing = true; });
@@ -9846,6 +9968,8 @@
 
       inputEl.addEventListener("input", () => {
         clearTimeout(state.timer);
+        state.timer = null;
+        abortInFlight();
         const val = inputEl.value || "";
         state.lastTyped = val;
         state.activeInline = "";
@@ -9929,6 +10053,10 @@
             openInternalPage(raw);
           }
         } else if (e.key === "Escape") {
+          clearTimeout(state.timer);
+          state.timer = null;
+          abortInFlight();
+          state.seq++;
           if (ddOpen || hasInlineSel || state.idx >= 0) {
             e.preventDefault();
             if (state.idx >= 0 || hasInlineSel) {
@@ -9937,7 +10065,6 @@
               try { inputEl.setSelectionRange(len, len); } catch (_) {}
             }
             state.activeInline = "";
-            state.seq++;
             closeDropdown();
           }
         }
@@ -9966,15 +10093,23 @@
     });
 
     // --- 2. COMMAND PALETTE (Ctrl+K / F2) ---
-    let paletteSeq = 0;
-    let paletteDebounceTimer = 0;
     async function queryPalette(q) {
       const list = byId("command-palette-list");
       if (!list) return;
       const mySeq = ++paletteSeq;
+      if (paletteAbort) {
+        try { paletteAbort.abort(); } catch (_) {}
+      }
+      const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+      paletteAbort = ctrl;
       try {
-        const resp = await apiJson("/api/palette/query?limit=25&q=" + encodeURIComponent(q || ""));
-        if (mySeq !== paletteSeq) return;
+        const resp = await apiJson(
+          "/api/palette/query?limit=25&q=" + encodeURIComponent(q || ""),
+          "GET",
+          undefined,
+          ctrl ? ctrl.signal : undefined
+        );
+        if (!resp || resp.aborted || mySeq !== paletteSeq) return;
         const frag = document.createDocumentFragment();
         (resp.commands || []).forEach((cmd) => {
           const row = mk("div", "omni-item");
@@ -9990,7 +10125,11 @@
           frag.appendChild(row);
         });
         list.replaceChildren(frag);
-      } catch (_) {}
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      } finally {
+        if (paletteAbort === ctrl) paletteAbort = null;
+      }
     }
 
     function executePaletteCommand(cmdId) {
@@ -10868,6 +11007,10 @@
     byId("command-palette-input")?.addEventListener("input", (e) => {
       const qVal = e.currentTarget.value;
       clearTimeout(paletteDebounceTimer);
+      if (paletteAbort) {
+        try { paletteAbort.abort(); } catch (_) {}
+        paletteAbort = null;
+      }
       paletteDebounceTimer = setTimeout(() => {
         paletteDebounceTimer = 0;
         queryPalette(qVal);
