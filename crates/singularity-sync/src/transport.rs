@@ -21,7 +21,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -898,17 +898,55 @@ impl EncryptedFolderBackend {
         let tmp_name = format!(".{final_name}.tmp.{}", hex::encode(rand_suffix));
         let tmp_path = self.root_dir.join(&tmp_name);
 
-        let serialized = serde_json::to_vec_pretty(envelope)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
-
         {
             let mut file = File::create(&tmp_path)?;
-            file.write_all(&serialized)?;
-            file.sync_all()?;
+            {
+                let mut writer = BufWriter::new(&mut file);
+                if let Err(e) = serde_json::to_writer(&mut writer, envelope) {
+                    drop(writer);
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(TransportError::Serialization(e.to_string()));
+                }
+                if let Err(e) = writer.flush() {
+                    drop(writer);
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(TransportError::Io(e));
+                }
+            }
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(TransportError::Io(e));
+            }
         }
 
         fs::rename(&tmp_path, &final_path)?;
         Ok(final_path)
+    }
+
+    /// Returns `true` if `root_dir` exists and contains at least one non-hidden
+    /// `*.singularity-delta.enc` file (stopping on the first match without sorting or `stat`).
+    pub(crate) fn has_any_envelope_files(&self) -> Result<bool, TransportError> {
+        let entries = match fs::read_dir(&self.root_dir) {
+            Ok(iter) => iter,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(TransportError::Io(e)),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with('.') && name.ends_with(ENCRYPTED_DELTA_EXTENSION) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns sorted candidate `*.singularity-delta.enc` file paths (filtering filenames before

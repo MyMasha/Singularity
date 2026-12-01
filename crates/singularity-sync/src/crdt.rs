@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Bound;
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -486,30 +485,45 @@ impl fmt::Debug for CrdtDeltaPacket {
 
 mod op_log_serde {
     use super::CrdtOperation;
+    use serde::ser::SerializeSeq;
     use serde::{Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
 
     pub fn serialize<S>(
-        op_log: &BTreeMap<(String, u64), CrdtOperation>,
+        op_log: &BTreeMap<String, BTreeMap<u64, CrdtOperation>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.collect_seq(op_log.values())
+        let total_len: usize = op_log.values().map(BTreeMap::len).sum();
+        let mut seq = serializer.serialize_seq(Some(total_len))?;
+        for dev_ops in op_log.values() {
+            for op in dev_ops.values() {
+                seq.serialize_element(op)?;
+            }
+        }
+        seq.end()
     }
 
     pub fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<BTreeMap<(String, u64), CrdtOperation>, D::Error>
+    ) -> Result<BTreeMap<String, BTreeMap<u64, CrdtOperation>>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let ops = Vec::<CrdtOperation>::deserialize(deserializer)?;
-        let mut map = BTreeMap::new();
+        let mut map: BTreeMap<String, BTreeMap<u64, CrdtOperation>> = BTreeMap::new();
         for op in ops {
-            let key = (op.device_id.clone(), op.device_seq);
-            map.insert(key, op);
+            let seq = op.device_seq;
+            if let Some(dev_ops) = map.get_mut(op.device_id.as_str()) {
+                dev_ops.insert(seq, op);
+            } else {
+                let device_id = op.device_id.clone();
+                let mut dev_ops = BTreeMap::new();
+                dev_ops.insert(seq, op);
+                map.insert(device_id, dev_ops);
+            }
         }
         Ok(map)
     }
@@ -524,7 +538,7 @@ pub struct CrdtDocument {
     max_logical: u64,
     elements: BTreeMap<String, LwwElementState>,
     #[serde(with = "op_log_serde")]
-    op_log: BTreeMap<(String, u64), CrdtOperation>,
+    op_log: BTreeMap<String, BTreeMap<u64, CrdtOperation>>,
 }
 
 impl fmt::Debug for CrdtDocument {
@@ -535,7 +549,7 @@ impl fmt::Debug for CrdtDocument {
             .field("max_wall_ms", &self.max_wall_ms)
             .field("max_logical", &self.max_logical)
             .field("elements_len", &self.elements.len())
-            .field("op_log_len", &self.op_log.len())
+            .field("op_log_len", &self.op_log_len())
             .field("payloads", &"[REDACTED]")
             .finish()
     }
@@ -628,6 +642,32 @@ impl CrdtDocument {
         op
     }
 
+    fn op_log_len(&self) -> usize {
+        self.op_log.values().map(BTreeMap::len).sum()
+    }
+
+    fn insert_op_log_entry(&mut self, op: CrdtOperation) {
+        let seq = op.device_seq;
+        if let Some(dev_ops) = self.op_log.get_mut(op.device_id.as_str()) {
+            dev_ops.insert(seq, op);
+        } else {
+            let device_id = op.device_id.clone();
+            let mut dev_ops = BTreeMap::new();
+            dev_ops.insert(seq, op);
+            self.op_log.insert(device_id, dev_ops);
+        }
+    }
+
+    /// Returns `true` if `op_log` contains at least one operation not yet observed by `peer_clock`.
+    pub(crate) fn has_ops_since(&self, peer_clock: &VectorClock) -> bool {
+        self.op_log.iter().any(|(dev_id, dev_ops)| {
+            let peer_seq = peer_clock.get(dev_id.as_str());
+            dev_ops
+                .last_key_value()
+                .is_some_and(|(&max_seq, _)| max_seq > peer_seq)
+        })
+    }
+
     /// Purges and zeroizes the `add` payload and any dominated historical `Upsert` operations
     /// from `op_log` when a tombstone dominates an item in `VaultCredentials`.
     fn purge_tombstoned_vault_item(&mut self, item_id: &str) {
@@ -643,13 +683,16 @@ impl CrdtDocument {
                 old_add.value_digest_hex.zeroize();
             }
             if let Some(ref rem_ts) = state.remove {
-                self.op_log.retain(|_, logged| match &logged.kind {
-                    CrdtOperationKind::Upsert {
-                        item_id: logged_id,
-                        timestamp: logged_ts,
-                        ..
-                    } => !(logged_id == item_id && logged_ts <= rem_ts),
-                    CrdtOperationKind::Delete { .. } => true,
+                self.op_log.retain(|_, dev_ops| {
+                    dev_ops.retain(|_, logged| match &logged.kind {
+                        CrdtOperationKind::Upsert {
+                            item_id: logged_id,
+                            timestamp: logged_ts,
+                            ..
+                        } => !(logged_id == item_id && logged_ts <= rem_ts),
+                        CrdtOperationKind::Delete { .. } => true,
+                    });
+                    !dev_ops.is_empty()
                 });
             }
         }
@@ -663,14 +706,17 @@ impl CrdtDocument {
             return;
         }
         let elements = &self.elements;
-        self.op_log.retain(|_, logged| match &logged.kind {
-            CrdtOperationKind::Upsert {
-                item_id, timestamp, ..
-            } => match elements.get(item_id.as_str()).and_then(|s| s.remove.as_ref()) {
-                Some(rem_ts) => timestamp > rem_ts,
-                None => true,
-            },
-            CrdtOperationKind::Delete { .. } => true,
+        self.op_log.retain(|_, dev_ops| {
+            dev_ops.retain(|_, logged| match &logged.kind {
+                CrdtOperationKind::Upsert {
+                    item_id, timestamp, ..
+                } => match elements.get(item_id.as_str()).and_then(|s| s.remove.as_ref()) {
+                    Some(rem_ts) => timestamp > rem_ts,
+                    None => true,
+                },
+                CrdtOperationKind::Delete { .. } => true,
+            });
+            !dev_ops.is_empty()
         });
     }
 
@@ -751,8 +797,25 @@ impl CrdtDocument {
         op: CrdtOperation,
         purge_op_log_immediately: bool,
     ) -> (bool, bool) {
-        let key = (op.device_id.clone(), op.device_seq);
-        let is_new = !self.op_log.contains_key(&key);
+        if let Some(existing_op) = self
+            .op_log
+            .get(op.device_id.as_str())
+            .and_then(|dev_ops| dev_ops.get(&op.device_seq))
+        {
+            if existing_op == &op {
+                return (false, false);
+            }
+            // Byzantine equivocation: same (device_id, device_seq) with a different payload.
+            // Observe clocks and apply deterministically to elements without overwriting op_log.
+            self.vector_clock.observe(&op.device_id, op.device_seq);
+            self.observe_hlc_timestamp(op.timestamp());
+            if self.is_dominated_vault_upsert(&op.kind) {
+                return (false, false);
+            }
+            let saw_vault_delete =
+                self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
+            return (false, saw_vault_delete);
+        }
 
         self.vector_clock.observe(&op.device_id, op.device_seq);
         self.observe_hlc_timestamp(op.timestamp());
@@ -766,10 +829,8 @@ impl CrdtDocument {
         let saw_vault_delete =
             self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
-        if is_new {
-            self.op_log.insert(key, op);
-        }
-        (is_new, saw_vault_delete)
+        self.insert_op_log_entry(op);
+        (true, saw_vault_delete)
     }
 
     /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
@@ -784,8 +845,25 @@ impl CrdtDocument {
         op: &CrdtOperation,
         purge_op_log_immediately: bool,
     ) -> (bool, bool) {
-        let key = (op.device_id.clone(), op.device_seq);
-        let is_new = !self.op_log.contains_key(&key);
+        if let Some(existing_op) = self
+            .op_log
+            .get(op.device_id.as_str())
+            .and_then(|dev_ops| dev_ops.get(&op.device_seq))
+        {
+            if existing_op == op {
+                return (false, false);
+            }
+            // Byzantine equivocation: same (device_id, device_seq) with a different payload.
+            // Observe clocks and apply deterministically to elements without overwriting op_log.
+            self.vector_clock.observe(&op.device_id, op.device_seq);
+            self.observe_hlc_timestamp(op.timestamp());
+            if self.is_dominated_vault_upsert(&op.kind) {
+                return (false, false);
+            }
+            let saw_vault_delete =
+                self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
+            return (false, saw_vault_delete);
+        }
 
         self.vector_clock.observe(&op.device_id, op.device_seq);
         self.observe_hlc_timestamp(op.timestamp());
@@ -797,10 +875,8 @@ impl CrdtDocument {
         let saw_vault_delete =
             self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
-        if is_new {
-            self.op_log.insert(key, op.clone());
-        }
-        (is_new, saw_vault_delete)
+        self.insert_op_log_entry(op.clone());
+        (true, saw_vault_delete)
     }
 
     /// Merges an incoming `CrdtDeltaPacket` into this document.
@@ -877,10 +953,16 @@ impl CrdtDocument {
                 }
             }
         }
-        for (key, op) in &other.op_log {
-            self.observe_hlc_timestamp(op.timestamp());
-            if !self.op_log.contains_key(key) && !self.is_dominated_vault_upsert(&op.kind) {
-                self.op_log.insert(key.clone(), op.clone());
+        for (dev_id, other_dev_ops) in &other.op_log {
+            for (&seq, op) in other_dev_ops {
+                self.observe_hlc_timestamp(op.timestamp());
+                let already_present = self
+                    .op_log
+                    .get(dev_id.as_str())
+                    .is_some_and(|dev_ops| dev_ops.contains_key(&seq));
+                if !already_present && !self.is_dominated_vault_upsert(&op.kind) {
+                    self.insert_op_log_entry(op.clone());
+                }
             }
         }
         if self.collection == SyncCollectionKind::VaultCredentials {
@@ -903,27 +985,19 @@ impl CrdtDocument {
         peer_clock: &VectorClock,
     ) -> CrdtDeltaPacket {
         let operations = if peer_clock.entries.is_empty() {
-            let mut ops = Vec::with_capacity(self.op_log.len());
-            ops.extend(
-                self.op_log
-                    .values()
-                    .filter(|op| op.device_seq > 0)
-                    .cloned(),
-            );
+            let mut ops = Vec::with_capacity(self.op_log_len());
+            for dev_ops in self.op_log.values() {
+                ops.extend(dev_ops.range(1..=u64::MAX).map(|(_, op)| op.clone()));
+            }
             ops
         } else {
             let mut ops = Vec::new();
-            for (dev_id, &local_max_seq) in &self.vector_clock.entries {
-                let peer_seq = peer_clock.get(dev_id);
-                if local_max_seq <= peer_seq {
+            for (dev_id, dev_ops) in &self.op_log {
+                let peer_seq = peer_clock.get(dev_id.as_str());
+                if peer_seq == u64::MAX {
                     continue;
                 }
-                let start = (dev_id.clone(), peer_seq + 1);
-                let end = (dev_id.clone(), u64::MAX);
-                for (_, op) in self
-                    .op_log
-                    .range((Bound::Included(start), Bound::Included(end)))
-                {
+                for (_, op) in dev_ops.range((peer_seq + 1)..=u64::MAX) {
                     ops.push(op.clone());
                 }
             }
@@ -1136,6 +1210,7 @@ mod tests {
         let reference_export = |d: &CrdtDocument, peer: &VectorClock| -> Vec<CrdtOperation> {
             d.op_log
                 .values()
+                .flat_map(|dev_ops| dev_ops.values())
                 .filter(|op| op.device_seq > peer.get(&op.device_id))
                 .cloned()
                 .collect()
@@ -1149,7 +1224,7 @@ mod tests {
         );
         assert_eq!(
             doc.export_delta_since("dev-alpha", &empty).operations.len(),
-            doc.op_log.len()
+            doc.op_log_len()
         );
 
         // 2. Equal clock (fully caught up) -> zero operations
@@ -1323,5 +1398,190 @@ mod tests {
             assert!(!json_out.contains(old_secret));
             assert!(json_out.contains(new_secret));
         }
+    }
+
+    #[test]
+    fn test_opt04_crdt_op_log_serde_compat_idempotence_and_byzantine_equivocation() {
+        // 1. Flat JSON array serde compatibility & round-trip (including legacy flat JSON array)
+        let mut doc = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        doc.upsert("dev-b", "bm-b1", json!({"url": "https://b1.example"}), 100);
+        doc.upsert("dev-a", "bm-a1", json!({"url": "https://a1.example"}), 101);
+        doc.upsert("dev-b", "bm-b2", json!({"url": "https://b2.example"}), 102);
+        doc.delete("dev-a", "bm-a1", 103);
+
+        let serialized_val = serde_json::to_value(&doc).unwrap();
+        let op_log_arr = serialized_val
+            .get("op_log")
+            .and_then(|v| v.as_array())
+            .expect("op_log must serialize as a flat JSON array");
+        assert_eq!(op_log_arr.len(), 4);
+        // Verify deterministic lexicographic (device_id, device_seq) ordering in flat array
+        let pairs: Vec<(&str, u64)> = op_log_arr
+            .iter()
+            .map(|entry| {
+                (
+                    entry["device_id"].as_str().unwrap(),
+                    entry["device_seq"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("dev-a", 1), ("dev-a", 2), ("dev-b", 1), ("dev-b", 2)]
+        );
+
+        let roundtripped: CrdtDocument = serde_json::from_value(serialized_val).unwrap();
+        assert_eq!(roundtripped, doc);
+
+        // Deserialize a hand-crafted legacy flat JSON array (unsorted device order)
+        let legacy_json = json!({
+            "collection": "Bookmarks",
+            "vector_clock": { "entries": { "dev-a": 1, "dev-b": 1 } },
+            "max_wall_ms": 200,
+            "max_logical": 0,
+            "elements": {
+                "legacy-1": {
+                    "add": {
+                        "value": { "url": "https://legacy.example" },
+                        "timestamp": { "wall_time_ms": 200, "logical_counter": 0, "device_id": "dev-a" },
+                        "value_digest_hex": compute_value_digest_hex(&json!({"url": "https://legacy.example"}))
+                    },
+                    "remove": null
+                }
+            },
+            "op_log": [
+                {
+                    "device_id": "dev-b",
+                    "device_seq": 1,
+                    "kind": {
+                        "Delete": {
+                            "item_id": "legacy-2",
+                            "timestamp": { "wall_time_ms": 150, "logical_counter": 0, "device_id": "dev-b" }
+                        }
+                    }
+                },
+                {
+                    "device_id": "dev-a",
+                    "device_seq": 1,
+                    "kind": {
+                        "Upsert": {
+                            "item_id": "legacy-1",
+                            "value": { "url": "https://legacy.example" },
+                            "timestamp": { "wall_time_ms": 200, "logical_counter": 0, "device_id": "dev-a" }
+                        }
+                    }
+                }
+            ]
+        });
+        let legacy_doc: CrdtDocument = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_doc.op_log_len(), 2);
+        assert_eq!(
+            legacy_doc.get("legacy-1"),
+            Some(&json!({"url": "https://legacy.example"}))
+        );
+        assert!(legacy_doc.has_ops_since(&VectorClock::new()));
+        assert!(!legacy_doc.has_ops_since(&legacy_doc.vector_clock));
+
+        // 2. Merge a 1,000-item delta twice (both ref and owned paths) -> second merge applies 0 ops
+        let mut source = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        for i in 0..1_000u64 {
+            source.upsert(
+                "dev-bulk",
+                format!("bm-{i:04}"),
+                json!({"title": format!("Bookmark {i}"), "url": format!("https://example.org/{i}")}),
+                50_000 + i,
+            );
+        }
+        let bulk_delta = source.export_full_delta("dev-bulk");
+        assert_eq!(bulk_delta.operations.len(), 1_000);
+
+        let mut target_ref = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        assert_eq!(target_ref.merge_delta(&bulk_delta).unwrap(), 1_000);
+        let snapshot_ref = target_ref.clone();
+        assert_eq!(target_ref.merge_delta(&bulk_delta).unwrap(), 0);
+        assert_eq!(target_ref, snapshot_ref);
+
+        let mut target_owned = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        assert_eq!(
+            target_owned.merge_delta_owned(bulk_delta.clone()).unwrap(),
+            1_000
+        );
+        let snapshot_owned = target_owned.clone();
+        assert_eq!(target_owned.merge_delta_owned(bulk_delta).unwrap(), 0);
+        assert_eq!(target_owned, snapshot_owned);
+        assert_eq!(target_ref.active_items(), target_owned.active_items());
+
+        // 3. Byzantine equivocation: same (device_id, device_seq) with conflicting payloads & identical timestamp
+        let equiv_ts = LwwTimestamp {
+            wall_time_ms: 90_000,
+            logical_counter: 0,
+            device_id: "dev-byz".to_string(),
+        };
+        let op_alpha = CrdtOperation {
+            device_id: "dev-byz".to_string(),
+            device_seq: 7,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "contested".to_string(),
+                value: json!({"variant": "alpha"}),
+                timestamp: equiv_ts.clone(),
+            },
+        };
+        let op_beta = CrdtOperation {
+            device_id: "dev-byz".to_string(),
+            device_seq: 7,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "contested".to_string(),
+                value: json!({"variant": "beta"}),
+                timestamp: equiv_ts,
+            },
+        };
+
+        // Direct apply_operation path in both orders
+        let mut peer_ab = CrdtDocument::new(SyncCollectionKind::Settings);
+        assert!(peer_ab.apply_operation(op_alpha.clone()));
+        assert!(!peer_ab.apply_operation(op_beta.clone()));
+
+        let mut peer_ba = CrdtDocument::new(SyncCollectionKind::Settings);
+        assert!(peer_ba.apply_operation(op_beta.clone()));
+        assert!(!peer_ba.apply_operation(op_alpha.clone()));
+
+        assert_eq!(peer_ab.active_items(), peer_ba.active_items());
+        assert_eq!(peer_ab.get("contested"), peer_ba.get("contested"));
+        // First-seen op_log entry was NOT overwritten
+        assert_eq!(
+            peer_ab.op_log.get("dev-byz").and_then(|m| m.get(&7)),
+            Some(&op_alpha)
+        );
+        assert_eq!(
+            peer_ba.op_log.get("dev-byz").and_then(|m| m.get(&7)),
+            Some(&op_beta)
+        );
+
+        // merge_delta (ref) path in both orders
+        let mut clock_7 = VectorClock::new();
+        clock_7.observe("dev-byz", 7);
+        let pkt_alpha = CrdtDeltaPacket {
+            collection: SyncCollectionKind::Settings,
+            origin_device_id: "dev-byz".to_string(),
+            vector_clock: clock_7.clone(),
+            operations: vec![op_alpha],
+        };
+        let pkt_beta = CrdtDeltaPacket {
+            collection: SyncCollectionKind::Settings,
+            origin_device_id: "dev-byz".to_string(),
+            vector_clock: clock_7,
+            operations: vec![op_beta],
+        };
+
+        let mut merge_ab = CrdtDocument::new(SyncCollectionKind::Settings);
+        assert_eq!(merge_ab.merge_delta(&pkt_alpha).unwrap(), 1);
+        assert_eq!(merge_ab.merge_delta(&pkt_beta).unwrap(), 0);
+
+        let mut merge_ba = CrdtDocument::new(SyncCollectionKind::Settings);
+        assert_eq!(merge_ba.merge_delta(&pkt_beta).unwrap(), 1);
+        assert_eq!(merge_ba.merge_delta(&pkt_alpha).unwrap(), 0);
+
+        assert_eq!(merge_ab.active_items(), merge_ba.active_items());
+        assert_eq!(merge_ab.active_items(), peer_ab.active_items());
     }
 }

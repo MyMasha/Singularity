@@ -115,6 +115,8 @@ pub struct PersistedSyncState {
     pub send_seq_by_stream: BTreeMap<String, u64>,
     #[serde(default)]
     pub documents: BTreeMap<SyncCollectionKind, CrdtDocument>,
+    #[serde(default)]
+    pub folder_pushed_clocks: BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
 }
 
 impl fmt::Debug for PersistedSyncState {
@@ -131,6 +133,7 @@ impl fmt::Debug for PersistedSyncState {
             .field("replay_guard", &self.replay_guard)
             .field("send_seq_by_stream", &self.send_seq_by_stream)
             .field("documents", &self.documents)
+            .field("folder_pushed_clocks", &self.folder_pushed_clocks)
             .finish()
     }
 }
@@ -177,6 +180,7 @@ pub struct SingularitySyncEngine {
     received_tabs: Vec<SendTabPayload>,
     mullvad_killswitch_active: bool,
     state_snapshot_path: Option<PathBuf>,
+    folder_pushed_clocks: BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
 }
 
 impl SingularitySyncEngine {
@@ -278,6 +282,7 @@ impl SingularitySyncEngine {
             received_tabs: Vec::new(),
             mullvad_killswitch_active: false,
             state_snapshot_path: None,
+            folder_pushed_clocks: BTreeMap::new(),
         }
     }
 
@@ -300,6 +305,7 @@ impl SingularitySyncEngine {
             replay_guard: self.replay_guard.clone(),
             send_seq_by_stream: self.send_seq_by_stream.clone(),
             documents: self.documents.clone(),
+            folder_pushed_clocks: self.folder_pushed_clocks.clone(),
         }
     }
 
@@ -401,6 +407,7 @@ impl SingularitySyncEngine {
             received_tabs: Vec::new(),
             mullvad_killswitch_active: false,
             state_snapshot_path: None,
+            folder_pushed_clocks: std::mem::take(&mut state.folder_pushed_clocks),
         })
     }
 
@@ -419,6 +426,7 @@ impl SingularitySyncEngine {
             replay_guard: &'a ReplayGuard,
             send_seq_by_stream: &'a BTreeMap<String, u64>,
             documents: &'a BTreeMap<SyncCollectionKind, CrdtDocument>,
+            folder_pushed_clocks: &'a BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
         }
 
         let seed_bytes = Zeroizing::new(self.local_signing_key.to_bytes());
@@ -437,6 +445,7 @@ impl SingularitySyncEngine {
             replay_guard: &self.replay_guard,
             send_seq_by_stream: &self.send_seq_by_stream,
             documents: &self.documents,
+            folder_pushed_clocks: &self.folder_pushed_clocks,
         };
 
         let mut buf = Zeroizing::new(Vec::with_capacity(1024));
@@ -935,16 +944,44 @@ impl SingularitySyncEngine {
         let mut state_dirty = false;
         let mut loop_err: Option<SyncError> = None;
 
+        // If the target folder was deleted or emptied since our last push, clear stale
+        // per-folder watermarks so bootstrap writes full deltas cleanly.
+        if self.folder_pushed_clocks.contains_key(folder_dir)
+            && !backend.has_any_envelope_files()?
+        {
+            self.folder_pushed_clocks.remove(folder_dir);
+            state_dirty = true;
+        }
+
         for kind in enabled {
-            if self.document(kind).total_tracked_items() == 0 {
+            let doc = self.document(kind);
+            if doc.total_tracked_items() == 0 {
                 continue;
             }
-            match self.seal_collection_delta_since_inner(kind, &empty_clock, false) {
+            let last_pushed_clock = self
+                .folder_pushed_clocks
+                .get(folder_dir)
+                .and_then(|per_kind| per_kind.get(&kind))
+                .unwrap_or(&empty_clock);
+            if !doc.has_ops_since(last_pushed_clock) {
+                continue;
+            }
+            let since_clock = last_pushed_clock.clone();
+            match self.seal_collection_delta_since_inner(kind, &since_clock, false) {
                 Ok(env) => {
                     state_dirty = true;
                     if let Err(e) = backend.write_envelope_atomic(&env) {
                         loop_err = Some(e.into());
                         break;
+                    }
+                    let doc_clock = self.document(kind).vector_clock.clone();
+                    if let Some(per_kind) = self.folder_pushed_clocks.get_mut(folder_dir) {
+                        per_kind.insert(kind, doc_clock);
+                    } else {
+                        let mut per_kind = BTreeMap::new();
+                        per_kind.insert(kind, doc_clock);
+                        self.folder_pushed_clocks
+                            .insert(folder_dir.to_path_buf(), per_kind);
                     }
                     written += 1;
                 }
@@ -2067,5 +2104,188 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt04_push_to_encrypted_folder_incremental_watermark_and_convergence() {
+        let root = unique_temp_dir("opt04_incremental_push");
+        let folder_dir = root.join("sync_folder");
+        let state_a_path = root.join("dev_a_state.enc");
+        let now_sec = 1_795_651_200u64;
+
+        let (mut dev_a, phrase_24, _) =
+            SingularitySyncEngine::create_new_chain("DevA", "linux", now_sec);
+        dev_a
+            .set_state_snapshot_path(Some(state_a_path.clone()))
+            .unwrap();
+        let mnemonic = SyncMnemonic::from_24_words(&phrase_24).unwrap();
+
+        let mut synced_peer =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, now_sec, "SyncedPeer", "linux")
+                .unwrap();
+
+        // Populate 2 collections: Bookmarks (2 items) + Settings (1 item)
+        dev_a.upsert_item(
+            SyncCollectionKind::Bookmarks,
+            "bm-1",
+            json!({"title": "Rust", "url": "https://www.rust-lang.org"}),
+            10_000,
+        );
+        dev_a.upsert_item(
+            SyncCollectionKind::Bookmarks,
+            "bm-2",
+            json!({"title": "Singularity", "url": "https://singularity.example"}),
+            10_001,
+        );
+        dev_a.upsert_item(
+            SyncCollectionKind::Settings,
+            "theme",
+            json!("obsidian"),
+            10_002,
+        );
+
+        // 1. Initial push writes 2 collections
+        let written_1 = dev_a.push_to_encrypted_folder(&folder_dir).unwrap();
+        assert_eq!(written_1, 2);
+
+        let backend = EncryptedFolderBackend::new(&folder_dir);
+        let paths_after_1 = backend.sorted_envelope_paths().unwrap();
+        assert_eq!(paths_after_1.len(), 2);
+
+        // Verify compact streaming JSON (no pretty-print newlines) and valid deserialization
+        for path in &paths_after_1 {
+            let raw = std::fs::read_to_string(path).unwrap();
+            assert!(!raw.contains('\n'), "expected compact streaming JSON envelope");
+        }
+
+        // Synced peer pulls initial state
+        let pull_1 = synced_peer
+            .pull_from_encrypted_folder(&folder_dir, 10_010)
+            .unwrap();
+        assert_eq!(pull_1.envelopes_applied, 2);
+
+        // 2. Second push with NO mutations writes 0 files and leaves folder unchanged
+        let written_2 = dev_a.push_to_encrypted_folder(&folder_dir).unwrap();
+        assert_eq!(written_2, 0);
+        let paths_after_2 = backend.sorted_envelope_paths().unwrap();
+        assert_eq!(paths_after_2, paths_after_1);
+
+        // 3. Restart dev_a from encrypted snapshot: watermark survives restart so no-op push still writes 0
+        drop(dev_a);
+        let mut dev_a =
+            SingularitySyncEngine::load_from_state_snapshot_file(mnemonic.clone(), &state_a_path)
+                .expect("restore dev_a");
+        assert_eq!(dev_a.push_to_encrypted_folder(&folder_dir).unwrap(), 0);
+        assert_eq!(backend.sorted_envelope_paths().unwrap().len(), 2);
+
+        // Legacy PersistedSyncState JSON missing `folder_pushed_clocks` still deserializes cleanly
+        let mut legacy_json = serde_json::to_value(dev_a.export_persisted_state()).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("folder_pushed_clocks");
+        let legacy_state: PersistedSyncState = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_state.folder_pushed_clocks.is_empty());
+        assert!(
+            SingularitySyncEngine::restore_from_persisted_state(mnemonic.clone(), &legacy_state)
+                .is_ok()
+        );
+
+        // 4. Mutate ONLY Bookmarks (1 new upsert) -> push writes exactly 1 envelope containing ONLY the 1 new op
+        dev_a.upsert_item(
+            SyncCollectionKind::Bookmarks,
+            "bm-3",
+            json!({"title": "Incremental", "url": "https://inc.example"}),
+            10_050,
+        );
+        let written_3 = dev_a.push_to_encrypted_folder(&folder_dir).unwrap();
+        assert_eq!(written_3, 1);
+
+        let paths_after_3 = backend.sorted_envelope_paths().unwrap();
+        assert_eq!(paths_after_3.len(), 3);
+
+        // Find the newly written seq=2 Bookmarks envelope and verify it carries ONLY the 1 new op ("bm-3")
+        let envelopes = backend.read_all_envelopes().unwrap();
+        let new_bm_env = envelopes
+            .iter()
+            .find(|e| e.collection == SyncCollectionKind::Bookmarks && e.seq == 2)
+            .expect("expected seq=2 incremental Bookmarks envelope");
+        let unsealed_payload = new_bm_env
+            .unseal_without_commit(
+                dev_a.master_keys(),
+                dev_a.device_registry(),
+                &ReplayGuard::new(),
+            )
+            .expect("unseal incremental envelope");
+        match unsealed_payload {
+            SyncEnvelopePayload::CrdtDelta(delta) => {
+                assert_eq!(
+                    delta.operations.len(),
+                    1,
+                    "incremental delta must contain only the 1 new operation"
+                );
+                assert_eq!(delta.operations[0].item_id(), "bm-3");
+            }
+            other => panic!("expected CrdtDelta, got {other:?}"),
+        }
+
+        // 5. Already-synced peer pulls ONLY the new envelope and converges
+        let pull_2 = synced_peer
+            .pull_from_encrypted_folder(&folder_dir, 10_060)
+            .unwrap();
+        assert_eq!(pull_2.envelopes_applied, 1);
+        assert_eq!(pull_2.envelopes_skipped_duplicate_or_self, 2);
+
+        // 6. Brand-new peer pulling from scratch converges to the EXACT same state
+        let mut fresh_peer =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, now_sec, "FreshPeer", "linux")
+                .unwrap();
+        let pull_fresh = fresh_peer
+            .pull_from_encrypted_folder(&folder_dir, 10_070)
+            .unwrap();
+        assert_eq!(pull_fresh.envelopes_applied, 3);
+
+        for kind in [SyncCollectionKind::Bookmarks, SyncCollectionKind::Settings] {
+            let expected = dev_a.document(kind).active_items();
+            assert_eq!(synced_peer.document(kind).active_items(), expected);
+            assert_eq!(fresh_peer.document(kind).active_items(), expected);
+        }
+        assert_eq!(
+            fresh_peer.document(SyncCollectionKind::Bookmarks).active_items().len(),
+            3
+        );
+
+        // 7. Edge case: deleting or emptying folder_dir resets watermarks so bootstrap writes full deltas
+        std::fs::remove_dir_all(&folder_dir).unwrap();
+        let written_after_delete = dev_a.push_to_encrypted_folder(&folder_dir).unwrap();
+        assert_eq!(written_after_delete, 2);
+
+        let mut peer_after_reset =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, now_sec, "ResetPeer", "linux")
+                .unwrap();
+        let pull_reset = peer_after_reset
+            .pull_from_encrypted_folder(&folder_dir, 10_080)
+            .unwrap();
+        assert_eq!(pull_reset.envelopes_applied, 2);
+        assert_eq!(
+            peer_after_reset
+                .document(SyncCollectionKind::Bookmarks)
+                .active_items(),
+            dev_a.document(SyncCollectionKind::Bookmarks).active_items()
+        );
+        assert_eq!(
+            peer_after_reset
+                .document(SyncCollectionKind::Settings)
+                .active_items(),
+            dev_a.document(SyncCollectionKind::Settings).active_items()
+        );
+
+        // Emptying folder_dir (leaving empty directory) also resets watermarks cleanly
+        for path in backend.sorted_envelope_paths().unwrap() {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(dev_a.push_to_encrypted_folder(&folder_dir).unwrap(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
