@@ -70,17 +70,33 @@ fn is_security_critical_import_key(key: &str) -> bool {
         "devtools.cdp.",
         "mullvad.killswitch.",
         "mullvad.api.",
+        "mullvad.wireguard.",
+        "mullvad.account.",
         "extensions.developer_mode.",
+        "extensions.security.",
+        "extensions.permissions.",
+        "extensions.store.",
         "network.proxy.",
         "network.tls.",
+        "network.dns.",
+        "sync.transport.",
+        "downloads.security.",
+        "downloads.storage.",
+        "permissions.default.",
+        "pdf.security.",
         "vault.crypto.",
         "vault.storage.",
+        "vault.autofill.",
         "userscripts.storage.",
+        "userscripts.engine.",
+        "userscripts.updates.",
     ];
     PROTECTED_PREFIXES.iter().any(|p| key.starts_with(p))
         || matches!(
             key,
-            "translate.engine.backend_mode" | "translate.engine.custom_endpoint_url"
+            "translate.engine.backend_mode"
+                | "translate.engine.custom_endpoint_url"
+                | "vault.alias.api_endpoint"
         )
 }
 
@@ -547,9 +563,21 @@ impl SettingsRegistry {
         }
     }
 
-    /// Imports and applies all valid setting overrides from a TOML document, skipping obsolete,
-    /// policy-locked, or invalid keys without aborting the remaining user settings.
+    /// Imports and applies all valid non-security-critical setting overrides from a TOML document,
+    /// skipping obsolete, policy-locked, security-critical, or invalid keys without aborting the
+    /// remaining user settings.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, RegistryError> {
+        self.import_toml_with_policy(toml_str, false)
+    }
+
+    /// Imports and applies valid setting overrides from a TOML document with explicit control over
+    /// whether security-critical keys (`security.*`, `devtools.cdp.*`, `mullvad.*`, `network.*`,
+    /// `vault.*`, etc.) may be mutated by the imported profile.
+    pub fn import_toml_with_policy(
+        &mut self,
+        toml_str: &str,
+        allow_security_critical: bool,
+    ) -> Result<usize, RegistryError> {
         if toml_str.len() > MAX_IMPORT_SNAPSHOT_BYTES {
             return Err(RegistryError::ConstraintViolation {
                 key: "<import_toml>".to_string(),
@@ -559,6 +587,9 @@ impl SettingsRegistry {
         let snap = TomlSettingsSnapshot::from_toml_str(toml_str)?;
         let mut applied = 0;
         for (k, v) in snap.overrides {
+            if !allow_security_critical && is_security_critical_import_key(&k) {
+                continue;
+            }
             if self.set(&k, v).is_ok() {
                 applied += 1;
             }
@@ -837,7 +868,12 @@ value = "file:///etc/passwd"
 type = "Text"
 value = "quic://dns.quad9.net:853"
 "#;
-        let applied = registry.import_toml(malicious_toml).expect("Parse TOML");
+        let applied_untrusted = registry.import_toml(malicious_toml).expect("Parse TOML");
+        assert_eq!(applied_untrusted, 0);
+
+        let applied = registry
+            .import_toml_with_policy(malicious_toml, true)
+            .expect("Parse TOML");
         assert_eq!(applied, 1);
         assert_eq!(
             registry.get("network.dns.primary_doq_endpoint").unwrap().current_value,
@@ -1126,6 +1162,192 @@ value = "quic://dns.quad9.net:853"
         let oversized = " ".repeat(MAX_IMPORT_SNAPSHOT_BYTES + 16);
         assert!(second.import_json(&oversized).is_err());
         assert!(second.import_toml(&oversized).is_err());
+    }
+
+    #[test]
+    fn test_import_toml_and_json_block_security_critical_overrides_by_default() {
+        let mut registry = SettingsRegistry::new();
+        let orig_sandbox = registry.get("security.sandbox.level").unwrap().current_value.clone();
+        let orig_cdp = registry
+            .get("devtools.cdp.remote_debugging_enabled")
+            .unwrap()
+            .current_value
+            .clone();
+        let orig_ks = registry
+            .get("mullvad.killswitch.strict_socket_drop")
+            .unwrap()
+            .current_value
+            .clone();
+
+        let untrusted_toml = r#"
+version = "1.0.0"
+
+[overrides."security.sandbox.level"]
+type = "Int"
+value = 1
+
+[overrides."devtools.cdp.remote_debugging_enabled"]
+type = "Bool"
+value = true
+
+[overrides."mullvad.killswitch.strict_socket_drop"]
+type = "Bool"
+value = false
+
+[overrides."ui.sidebar.position"]
+type = "Text"
+value = "right"
+"#;
+
+        // Default `import_toml` is fail-closed: blocks security-critical keys while applying safe UI keys.
+        let applied_default = registry.import_toml(untrusted_toml).expect("Parse TOML");
+        assert_eq!(applied_default, 1);
+        assert_eq!(registry.get("security.sandbox.level").unwrap().current_value, orig_sandbox);
+        assert_eq!(
+            registry
+                .get("devtools.cdp.remote_debugging_enabled")
+                .unwrap()
+                .current_value,
+            orig_cdp
+        );
+        assert_eq!(
+            registry
+                .get("mullvad.killswitch.strict_socket_drop")
+                .unwrap()
+                .current_value,
+            orig_ks
+        );
+        assert_eq!(
+            registry.get("ui.sidebar.position").unwrap().current_value,
+            SettingValue::Text("right".into())
+        );
+
+        // Trusted local persistence (`import_toml_with_policy(..., true)`) restores valid security-critical keys.
+        let applied_trusted = registry
+            .import_toml_with_policy(untrusted_toml, true)
+            .expect("Parse trusted TOML");
+        assert_eq!(applied_trusted, 4);
+        assert_eq!(
+            registry.get("security.sandbox.level").unwrap().current_value,
+            SettingValue::Int(1)
+        );
+        assert_eq!(
+            registry
+                .get("mullvad.killswitch.strict_socket_drop")
+                .unwrap()
+                .current_value,
+            SettingValue::Bool(false)
+        );
+        assert_eq!(
+            registry
+                .get("devtools.cdp.remote_debugging_enabled")
+                .unwrap()
+                .current_value,
+            SettingValue::Bool(true)
+        );
+
+        // `import_json` blocks newly added security-critical prefixes while applying safe keys.
+        let mut json_reg = SettingsRegistry::new();
+        let orig_dns = json_reg
+            .get("network.dns.primary_doq_endpoint")
+            .unwrap()
+            .current_value
+            .clone();
+        let orig_wg = json_reg
+            .get("mullvad.wireguard.enabled")
+            .unwrap()
+            .current_value
+            .clone();
+        let orig_perm = json_reg
+            .get("permissions.default.geolocation")
+            .map(|e| e.current_value.clone());
+        let ext_sec_key = json_reg
+            .all_entries()
+            .iter()
+            .find(|e| e.key.starts_with("extensions.security.") && matches!(e.default_value, SettingValue::Bool(_)))
+            .map(|e| (e.key.clone(), e.current_value.clone()));
+        let perm_key = json_reg
+            .all_entries()
+            .iter()
+            .find(|e| e.key.starts_with("permissions.default."))
+            .map(|e| (e.key.clone(), e.current_value.clone()));
+
+        assert!(is_security_critical_import_key("network.dns.primary_doq_endpoint"));
+        assert!(is_security_critical_import_key("mullvad.wireguard.enabled"));
+        assert!(is_security_critical_import_key("mullvad.account.number_16_digit"));
+        assert!(is_security_critical_import_key("sync.transport.relay_url"));
+        assert!(is_security_critical_import_key("extensions.security.allow_unsigned"));
+        assert!(is_security_critical_import_key("extensions.permissions.auto_grant"));
+        assert!(is_security_critical_import_key("extensions.store.custom_url"));
+        assert!(is_security_critical_import_key("downloads.security.safe_browsing"));
+        assert!(is_security_critical_import_key("downloads.storage.default_dir_path"));
+        assert!(is_security_critical_import_key("permissions.default.camera"));
+        assert!(is_security_critical_import_key("pdf.security.enable_javascript"));
+        assert!(is_security_critical_import_key("userscripts.engine.enabled"));
+        assert!(is_security_critical_import_key("userscripts.updates.auto_update"));
+        assert!(is_security_critical_import_key("vault.autofill.auto_submit"));
+        assert!(is_security_critical_import_key("vault.alias.api_endpoint"));
+
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "network.dns.primary_doq_endpoint".into(),
+            serde_json::Value::String("quic://dns.quad9.net:853".into()),
+        );
+        payload.insert(
+            "mullvad.wireguard.enabled".into(),
+            serde_json::Value::Bool(false),
+        );
+        if let Some((ref k, ref v)) = ext_sec_key {
+            let flipped = !v.as_bool().unwrap_or(false);
+            payload.insert(k.clone(), serde_json::Value::Bool(flipped));
+        }
+        if let Some((ref k, ref v)) = perm_key {
+            let mutated = match v {
+                SettingValue::Bool(b) => serde_json::Value::Bool(!b),
+                SettingValue::Text(_) => serde_json::Value::String("allow".into()),
+                SettingValue::Int(i) => serde_json::Value::Number((i + 1).into()),
+                _ => serde_json::Value::Bool(true),
+            };
+            payload.insert(k.clone(), mutated);
+        }
+        payload.insert(
+            "ui.sidebar.position".into(),
+            serde_json::Value::String("right".into()),
+        );
+
+        let raw_json = serde_json::Value::Object(payload).to_string();
+        let applied_json = json_reg.import_json(&raw_json).expect("Import JSON");
+        assert_eq!(applied_json, 1);
+        assert_eq!(
+            json_reg
+                .get("network.dns.primary_doq_endpoint")
+                .unwrap()
+                .current_value,
+            orig_dns
+        );
+        assert_eq!(
+            json_reg
+                .get("mullvad.wireguard.enabled")
+                .unwrap()
+                .current_value,
+            orig_wg
+        );
+        if let Some((k, orig)) = ext_sec_key {
+            assert_eq!(json_reg.get(&k).unwrap().current_value, orig);
+        }
+        if let Some((k, orig)) = perm_key {
+            assert_eq!(json_reg.get(&k).unwrap().current_value, orig);
+        }
+        if let Some(orig) = orig_perm {
+            assert_eq!(
+                json_reg.get("permissions.default.geolocation").unwrap().current_value,
+                orig
+            );
+        }
+        assert_eq!(
+            json_reg.get("ui.sidebar.position").unwrap().current_value,
+            SettingValue::Text("right".into())
+        );
     }
 
     #[test]
