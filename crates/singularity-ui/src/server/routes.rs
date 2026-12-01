@@ -379,6 +379,39 @@ fn detect_local_mullvad_vpn_cached() -> (bool, Option<String>) {
     (detected, path)
 }
 
+/// Deduplicates imported browser tabs against `saved_tabs` (and within the incoming batch),
+/// validates HTTP(S) URL authority, enforces the 150-tab ceiling, and returns ONLY the newly
+/// added entries so `saved_tabs` and `imported_tabs_out` stay in exact sync.
+pub(super) fn import_tabs_into_saved_tabs(
+    saved_tabs: &mut Vec<SavedTabEntry>,
+    incoming: Vec<browser_import::ImportedTab>,
+) -> Vec<SavedTabEntry> {
+    let mut imported_tabs_out: Vec<SavedTabEntry> = Vec::new();
+    let mut existing_urls: std::collections::HashSet<String> =
+        saved_tabs.iter().map(|t| t.url.clone()).collect();
+    for t in incoming {
+        if saved_tabs.len() >= 150 {
+            break;
+        }
+        if parse_http_url_authority(&t.url).is_err() {
+            continue;
+        }
+        if existing_urls.insert(t.url.clone()) {
+            let entry = SavedTabEntry {
+                title: t.title,
+                url: t.url,
+                media_time_sec: None,
+                scroll_y: None,
+                group_id: None,
+                favicon_url: None,
+            };
+            saved_tabs.push(entry.clone());
+            imported_tabs_out.push(entry);
+        }
+    }
+    imported_tabs_out
+}
+
 /// O(N) bookmark importer shared by `/api/import/execute` and `/api/bookmarks/import-file`.
 /// Deduplicates against both `roaming.profile.bookmarks` and `bookmarks_store` via `HashSet`,
 /// and commits all new tree nodes in a single `import_tree_nodes` transaction (1 undo snapshot).
@@ -996,8 +1029,22 @@ pub(super) fn dispatch_http_request(
 
     let params = parse_query_params(&req.query);
 
-    // Automatically invalidate cached extension list & bump state rev on mutating POSTs
-    if req.method == "POST" {
+    let resp = match req.path.as_str() {
+        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex),
+        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => dispatch_extensions_and_browsing_routes(req, &params, cfg, shell_mutex),
+        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex),
+        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => dispatch_mullvad_and_adblock_routes(req, &params, cfg, shell_mutex),
+        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
+        _ => {
+            ensure_download_fs_hooks_registered();
+            crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
+                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
+        }
+    };
+
+    // Invalidate cached extension list & bump state rev ONLY AFTER a mutating POST succeeds,
+    // preventing concurrent `GET /api/state?rev=N` pollers from observing `N+1` with stale state.
+    if req.method == "POST" && resp.status.starts_with("200 ") {
         if req.path.starts_with("/api/extensions/") {
             extensions::invalidate_extensions_cache();
         }
@@ -1009,19 +1056,7 @@ pub(super) fn dispatch_http_request(
         }
     }
 
-
-    match req.path.as_str() {
-        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex),
-        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => dispatch_extensions_and_browsing_routes(req, &params, cfg, shell_mutex),
-        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex),
-        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => dispatch_mullvad_and_adblock_routes(req, &params, cfg, shell_mutex),
-        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
-        _ => {
-            ensure_download_fs_hooks_registered();
-            crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
-                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
-        }
-    }
+    resp
 }
 
 /// Helper for strict POST enforcement on mutating / secret-handling endpoints.
@@ -1725,38 +1760,12 @@ fn dispatch_state_and_profile_routes(
             let extracted = browser_import::extract_from_browser_ids(&browser_ids);
 
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let mut imported_tabs_out: Vec<SavedTabEntry> = Vec::new();
+            let imported_tabs_out: Vec<SavedTabEntry> = if import_tabs {
+                import_tabs_into_saved_tabs(&mut shell.roaming.profile.saved_tabs, extracted.tabs)
+            } else {
+                Vec::new()
+            };
             let mut imported_bm_count = 0usize;
-
-            if import_tabs {
-                let mut existing_urls: std::collections::HashSet<String> = shell
-                    .roaming
-                    .profile
-                    .saved_tabs
-                    .iter()
-                    .map(|t| t.url.clone())
-                    .collect();
-                for t in extracted.tabs {
-                    if shell.roaming.profile.saved_tabs.len() >= 150 {
-                        break;
-                    }
-                    if parse_http_url_authority(&t.url).is_err() {
-                        continue;
-                    }
-                    let entry = SavedTabEntry {
-                        title: t.title,
-                        url: t.url.clone(),
-                        media_time_sec: None,
-                        scroll_y: None,
-                        group_id: None,
-                        favicon_url: None,
-                    };
-                    if existing_urls.insert(t.url) {
-                        shell.roaming.profile.saved_tabs.push(entry.clone());
-                    }
-                    imported_tabs_out.push(entry);
-                }
-            }
 
             if import_bookmarks {
                 let (imported, _) =
@@ -1908,6 +1917,15 @@ fn dispatch_extensions_and_browsing_routes(
                     );
                 }
             }
+            let safe_path = match validate_safe_local_extension_path(path_str) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        &serde_json::json!({ "ok": false, "error": msg }),
+                    );
+                }
+            };
             let (root, pinned) = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1923,15 +1941,6 @@ fn dispatch_extensions_and_browsing_routes(
                     }
                 }
             }
-            let safe_path = match validate_safe_local_extension_path(path_str) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return HttpResponse::json(
-                        "400 Bad Request",
-                        &serde_json::json!({ "ok": false, "error": msg }),
-                    );
-                }
-            };
             let safe_path_str = safe_path.to_string_lossy();
             match extensions::install_from_local_path(&root, &safe_path_str, explicit_id, &pinned) {
                 Ok(mut info) => {
@@ -3282,18 +3291,23 @@ fn dispatch_mullvad_and_adblock_routes(
                 .get("multihop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            if shell
+            match shell
                 .core
                 .mullvad_vpn
                 .switch_relay_route(&entry, &exit, multihop)
-                .is_ok()
             {
-                shell.roaming.profile.mullvad_entry_relay = entry;
-                shell.roaming.profile.mullvad_exit_relay = exit;
-                shell.roaming.profile.mullvad_multihop = multihop;
-                let _ = shell.roaming.save_profile();
+                Ok(_) => {
+                    shell.roaming.profile.mullvad_entry_relay = entry;
+                    shell.roaming.profile.mullvad_exit_relay = exit;
+                    shell.roaming.profile.mullvad_multihop = multihop;
+                    let _ = shell.roaming.save_profile();
+                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                }
+                Err(e) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
+                ),
             }
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/mullvad/set_strict_ks" => {
             let body = match require_post_json(req) {
