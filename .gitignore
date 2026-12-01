@@ -29,8 +29,10 @@ assets/Singularity-Setup.exe
 release-artifacts/
 unsigned-artifacts/
 
-# Local Python caches and untracked MSVC debug symbol files
+# Local Python caches, compiler caches, and untracked MSVC debug symbol files
 __pycache__/
 *.pyc
 *.pyo
 *.pdb
+.sccache/
+cargo-timing*.html

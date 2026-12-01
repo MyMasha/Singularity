@@ -1,0 +1,14 @@
+[package]
+name = "singularity-omnibox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Singularity Browser omnibox frecency engine, bangs, instant answers, FX cache, and QR SVG generator"
+
+[dependencies]
+singularity-browser-stores = { path = "../singularity-browser-stores" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand_core.workspace = true

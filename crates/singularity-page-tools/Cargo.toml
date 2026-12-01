@@ -1,0 +1,12 @@
+[package]
+name = "singularity-page-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Singularity Browser reader mode, collections, notes, reading list, PDF annotations, and internal browser:// pages"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

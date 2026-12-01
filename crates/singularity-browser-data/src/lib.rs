@@ -1,22 +1,13 @@
-//! `singularity-browser-data` — Pure, platform-agnostic browser data stores and engines:
-//! bookmarks, browsing history, profiles/workspaces, omnibox, page tools, keybinds,
-//! userscripts, PWA registry, browser importer, internal pages, Vim modal engine,
-//! custom cursor engine, theme manifest, and WGSL shaders.
+//! `singularity-browser-data` — Umbrella re-export crate for Singularity Browser's
+//! pure, platform-agnostic data stores and engines, decomposed into 4 parallelizable
+//! workspace crates (`singularity-browser-stores`, `singularity-omnibox`,
+//! `singularity-page-tools`, `singularity-browser-extras`) for maximum compilation
+//! parallelism while preserving 100% API backwards compatibility.
 
-pub mod bookmarks_store;
-pub mod browser_import;
-pub mod cursor;
-pub mod history_store;
-pub mod internal_pages;
-pub mod keybinds;
-pub mod omnibox;
-pub mod page_tools;
-pub mod profiles;
-pub mod pwa;
-pub mod shaders;
-pub mod theme;
-pub mod userscripts;
-pub mod vim;
+pub use singularity_browser_extras::{cursor, keybinds, pwa, shaders, theme, userscripts, vim};
+pub use singularity_browser_stores::{bookmarks_store, browser_import, history_store, profiles};
+pub use singularity_omnibox::omnibox;
+pub use singularity_page_tools::{internal_pages, page_tools};
 
 pub use bookmarks_store::{BookmarkNode, BookmarkNodeKind, BookmarksStore, SmartFolderRule};
 pub use browser_import::{

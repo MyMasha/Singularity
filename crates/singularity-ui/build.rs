@@ -16,7 +16,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=CEF_PATH");
         println!("cargo:rerun-if-env-changed=CEF_SANDBOX_LIB");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
-        println!("cargo:rerun-if-changed=assets/singularity.ico");
+        println!("cargo:rerun-if-changed=../../assets/singularity.ico");
         configure_windows_cef_sandbox();
         embed_windows_exe_resources();
     }
@@ -158,7 +158,11 @@ fn embed_windows_exe_resources() {
         return;
     };
 
-    let ico_path = Path::new(&manifest_dir).join("assets").join("singularity.ico");
+    let ico_path = Path::new(&manifest_dir)
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("singularity.ico");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
     let icon_line = if ico_path.is_file() {
         format!("1 ICON \"{ico_escaped}\"\r\n")

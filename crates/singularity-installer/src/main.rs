@@ -44,7 +44,7 @@ const SFX_FLAG_ED25519_SIGNED: u8 = 0x01;
 const EMBEDDED_SINGULARITY_EXE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_singularity.bin"));
 const EMBEDDED_SINGULARITY_ICO: &[u8] =
-    include_bytes!("../../singularity-ui/assets/singularity.ico");
+    include_bytes!("../../../assets/singularity.ico");
 
 #[cfg(target_os = "windows")]
 const EMBEDDED_LOGO_128_RGBA: &[u8] =

@@ -46,7 +46,7 @@ fn main() {
     }
 
     if target_is_windows {
-        println!("cargo:rerun-if-changed=../singularity-ui/assets/singularity.ico");
+        println!("cargo:rerun-if-changed=../../assets/singularity.ico");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
         let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         if is_msvc {
@@ -132,7 +132,7 @@ fn embed_windows_exe_resources(is_msvc: bool) {
 
     let ico_path = Path::new(&manifest_dir)
         .join("..")
-        .join("singularity-ui")
+        .join("..")
         .join("assets")
         .join("singularity.ico");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");

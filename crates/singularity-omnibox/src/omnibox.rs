@@ -6065,7 +6065,7 @@ fn canonical_dedup_key(raw_url: &str) -> String {
         return String::new();
     }
     if starts_with_ascii_ci(trimmed, "https://") || starts_with_ascii_ci(trimmed, "http://") {
-        crate::bookmarks_store::canonicalize_bookmark_url(trimmed)
+        singularity_browser_stores::bookmarks_store::canonicalize_bookmark_url(trimmed)
     } else {
         trimmed.to_ascii_lowercase()
     }
