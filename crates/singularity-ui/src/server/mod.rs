@@ -96,6 +96,7 @@ const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_BOOKMARK_IMPORT_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_REQUEST_READ_DURATION: Duration = Duration::from_secs(5);
 const MAX_WINDOW_SESSIONS: usize = 64;
+const MAX_STATE_JSON_CACHE_ENTRIES: usize = 8;
 const MAX_PROXY_REDIRECTS: usize = 5;
 const MAX_PROXY_BODY_BYTES: usize = 5 * 1024 * 1024;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -186,6 +187,25 @@ struct WindowTabSession {
 }
 
 #[derive(Clone)]
+pub(super) struct CachedStateJson {
+    pub(super) rev: u64,
+    pub(super) sessions_rev: u64,
+    pub(super) wid: Option<String>,
+    pub(super) vault_has_file: bool,
+    pub(super) vault_locked: bool,
+    pub(super) mullvad_pc_detected: bool,
+    pub(super) mullvad_pc_path: Option<String>,
+    pub(super) bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+pub(super) struct ExtensionsQueryHint {
+    pub(super) root: PathBuf,
+    pub(super) pinned: Vec<String>,
+    pub(super) lang: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct ServerConfig {
     allowed_hosts: Arc<[String; 2]>,
     allowed_origins: Arc<[String; 2]>,
@@ -197,15 +217,23 @@ pub(crate) struct ServerConfig {
     bootstrap_file_path: Arc<Mutex<Option<PathBuf>>>,
     extra_bootstrap_nonces: Arc<Mutex<HashSet<String>>>,
     window_sessions: Arc<Mutex<HashMap<String, WindowTabSession>>>,
+    window_sessions_rev: Arc<AtomicU64>,
     rendered_html_template: Arc<String>,
     adopt_tab_tx: AdoptTabCallback,
     private_mode_tx: PrivateModeCallback,
+    private_browsing_hint: Arc<AtomicBool>,
+    favicons_dir_cache: Arc<OnceLock<PathBuf>>,
+    vault_file_path_cache: Arc<OnceLock<PathBuf>>,
     pub(crate) vault_op_lock: Arc<Mutex<()>>,
     vault_session_cache: Arc<Mutex<Option<VaultSessionCache>>>,
     vault_unlocked_hint: Arc<AtomicBool>,
+    vault_last_activity_unix: Arc<AtomicU64>,
+    vault_autolock_deadline_unix: Arc<AtomicU64>,
     vault_rate_limiter: Arc<Mutex<VaultUnlockRateLimiter>>,
     session_persist_lock: Arc<Mutex<()>>,
     local_media_store: Arc<Mutex<LocalMediaStore>>,
+    state_json_cache: Arc<Mutex<Vec<CachedStateJson>>>,
+    ext_query_hint: Arc<Mutex<Option<ExtensionsQueryHint>>>,
 }
 
 impl ServerConfig {
@@ -243,15 +271,23 @@ impl ServerConfig {
             bootstrap_file_path: Arc::new(Mutex::new(None)),
             extra_bootstrap_nonces: Arc::new(Mutex::new(HashSet::new())),
             window_sessions: Arc::new(Mutex::new(HashMap::new())),
+            window_sessions_rev: Arc::new(AtomicU64::new(1)),
             rendered_html_template: Arc::new(rendered_html_template),
             adopt_tab_tx: Arc::new(Mutex::new(None)),
             private_mode_tx: Arc::new(Mutex::new(None)),
+            private_browsing_hint: Arc::new(AtomicBool::new(false)),
+            favicons_dir_cache: Arc::new(OnceLock::new()),
+            vault_file_path_cache: Arc::new(OnceLock::new()),
             vault_op_lock: Arc::new(Mutex::new(())),
             vault_session_cache: Arc::new(Mutex::new(None)),
             vault_unlocked_hint: Arc::new(AtomicBool::new(false)),
+            vault_last_activity_unix: Arc::new(AtomicU64::new(0)),
+            vault_autolock_deadline_unix: Arc::new(AtomicU64::new(0)),
             vault_rate_limiter: Arc::new(Mutex::new(VaultUnlockRateLimiter::default())),
             session_persist_lock: Arc::new(Mutex::new(())),
             local_media_store: Arc::new(Mutex::new(LocalMediaStore::default())),
+            state_json_cache: Arc::new(Mutex::new(Vec::new())),
+            ext_query_hint: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -278,6 +314,14 @@ impl ServerConfig {
         }
     }
 
+    pub(super) fn set_private_browsing_hint(&self, active: bool) {
+        self.private_browsing_hint.store(active, Ordering::Release);
+    }
+
+    pub(super) fn is_private_browsing_hint(&self) -> bool {
+        self.private_browsing_hint.load(Ordering::Acquire)
+    }
+
     fn set_vault_unlocked_hint(&self, unlocked: bool) {
         self.vault_unlocked_hint.store(unlocked, Ordering::Release);
         VAULT_UNLOCKED_HINT.store(unlocked, Ordering::Release);
@@ -285,6 +329,103 @@ impl ServerConfig {
 
     fn is_vault_unlocked_hint(&self) -> bool {
         self.vault_unlocked_hint.load(Ordering::Acquire)
+    }
+
+    pub(super) fn vault_autolock_deadline_unix(&self) -> u64 {
+        self.vault_autolock_deadline_unix.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_vault_activity(&self, timeout_secs: u64) {
+        let now = unix_now();
+        self.vault_last_activity_unix.store(now, Ordering::Release);
+        let deadline = if timeout_secs == 0 {
+            u64::MAX
+        } else {
+            now.saturating_add(timeout_secs)
+        };
+        self.vault_autolock_deadline_unix
+            .store(deadline, Ordering::Release);
+    }
+
+    pub(super) fn note_vault_activity_and_unlock(&self, shell: &SingularityBrowserShell) {
+        self.note_vault_activity(shell.vault_auto_lock_secs);
+        self.set_vault_unlocked_hint(true);
+    }
+
+    pub(super) fn mark_vault_locked(&self) {
+        self.vault_last_activity_unix.store(0, Ordering::Release);
+        self.vault_autolock_deadline_unix.store(0, Ordering::Release);
+        self.set_vault_unlocked_hint(false);
+    }
+
+    pub(super) fn sync_vault_hints_from_shell(&self, shell: &SingularityBrowserShell) {
+        self.set_private_browsing_hint(shell.private_browsing_active);
+        if shell.vault.is_locked() {
+            self.mark_vault_locked();
+        } else {
+            let timeout = shell.vault_auto_lock_secs;
+            let deadline = if timeout == 0 {
+                u64::MAX
+            } else {
+                let last = self.vault_last_activity_unix.load(Ordering::Acquire);
+                if last == 0 {
+                    0
+                } else {
+                    last.saturating_add(timeout)
+                }
+            };
+            self.vault_autolock_deadline_unix
+                .store(deadline, Ordering::Release);
+            self.set_vault_unlocked_hint(true);
+        }
+    }
+
+    pub(super) fn window_sessions_rev(&self) -> u64 {
+        self.window_sessions_rev.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_window_sessions_rev(&self) -> u64 {
+        self.window_sessions_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_cached_state_json(
+        &self,
+        rev: u64,
+        sessions_rev: u64,
+        wid: Option<&str>,
+        vault_has_file: bool,
+        vault_locked: bool,
+        mullvad_pc_detected: bool,
+        mullvad_pc_path: Option<&str>,
+    ) -> Option<Arc<[u8]>> {
+        let guard = self.state_json_cache.lock().ok()?;
+        guard
+            .iter()
+            .find(|e| {
+                e.rev == rev
+                    && e.sessions_rev == sessions_rev
+                    && e.wid.as_deref() == wid
+                    && e.vault_has_file == vault_has_file
+                    && e.vault_locked == vault_locked
+                    && e.mullvad_pc_detected == mullvad_pc_detected
+                    && e.mullvad_pc_path.as_deref() == mullvad_pc_path
+            })
+            .map(|e| Arc::clone(&e.bytes))
+    }
+
+    pub(super) fn put_cached_state_json(&self, entry: CachedStateJson) {
+        if let Ok(mut guard) = self.state_json_cache.lock() {
+            guard.retain(|e| {
+                e.rev == entry.rev
+                    && e.sessions_rev == entry.sessions_rev
+                    && e.wid != entry.wid
+            });
+            if guard.len() >= MAX_STATE_JSON_CACHE_ENTRIES {
+                guard.remove(0);
+            }
+            guard.push(entry);
+        }
     }
 
     pub(crate) fn cached_vault_master(&self) -> Option<Zeroizing<Vec<u8>>> {
@@ -343,6 +484,7 @@ impl ServerConfig {
     }
 
     fn dispatch_private_mode(&self, enabled: bool) {
+        self.set_private_browsing_hint(enabled);
         if let Ok(guard) = self.private_mode_tx.lock() {
             if let Some(ref f) = *guard {
                 f(enabled);
@@ -463,6 +605,16 @@ pub fn run_interactive_browser_app_with_smoke(
 
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let cfg = ServerConfig::new(local_addr.port());
+    let initial_private = shell.private_browsing_active
+        || (smoke.is_none()
+            && std::env::args().any(|a| a == "--private" || a == "--incognito"));
+    cfg.set_private_browsing_hint(initial_private);
+    let _ = cfg.favicons_dir_cache.set(shell.roaming.favicons_dir());
+    let _ = cfg.vault_file_path_cache.set(shell.roaming.vault_file_path());
+    cfg.sync_vault_hints_from_shell(&shell);
+    if initial_private {
+        cfg.set_private_browsing_hint(true);
+    }
     let shared_shell = Arc::new(Mutex::new(shell));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let pool = HttpThreadPool::new(
@@ -1060,9 +1212,10 @@ pub(crate) fn enforce_vault_auto_lock_and_sync(
         if !was_locked {
             bump_state_revision();
         }
-        cfg.set_vault_unlocked_hint(false);
+        cfg.mark_vault_locked();
+        cfg.set_private_browsing_hint(shell.private_browsing_active);
     } else {
-        cfg.set_vault_unlocked_hint(true);
+        cfg.sync_vault_hints_from_shell(shell);
     }
 }
 

@@ -302,14 +302,18 @@ fn sync_adblock_disabled_domains(shell: &mut SingularityBrowserShell, prev_disab
     crate::cef_runtime::invalidate_adblock_disabled_domains_cache();
 }
 
-fn effective_download_dir_str(shell: &SingularityBrowserShell) -> String {
+fn effective_download_dir_cow(shell: &SingularityBrowserShell) -> std::borrow::Cow<'_, str> {
     if let Some(ref custom) = shell.roaming.profile.download_dir {
         let t = custom.trim();
         if !t.is_empty() {
-            return t.to_string();
+            return std::borrow::Cow::Borrowed(t);
         }
     }
-    resolve_downloads_dir().to_string_lossy().into_owned()
+    std::borrow::Cow::Owned(resolve_downloads_dir().to_string_lossy().into_owned())
+}
+
+fn effective_download_dir_str(shell: &SingularityBrowserShell) -> String {
+    effective_download_dir_cow(shell).into_owned()
 }
 
 fn sync_download_manager_dir(shell: &mut SingularityBrowserShell) {
@@ -571,33 +575,36 @@ fn persist_window_session_and_checkpoint_off_lock(
 }
 
 #[derive(Serialize)]
-struct BookmarksBarTreeNodeDto {
-    id: String,
+struct BookmarksBarTreeNodeDto<'a> {
+    id: &'a str,
     kind: &'static str,
-    title: String,
-    url: Option<String>,
+    title: &'a str,
+    url: Option<&'a str>,
     icon_only: bool,
-    children: Vec<BookmarksBarTreeNodeDto>,
+    children: Vec<BookmarksBarTreeNodeDto<'a>>,
 }
 
-fn build_bookmarks_subtree_dto(
-    store: &crate::bookmarks_store::BookmarksStore,
+fn build_bookmarks_subtree_dto<'a>(
+    store: &'a crate::bookmarks_store::BookmarksStore,
     parent_id: &str,
     depth: usize,
-) -> Vec<BookmarksBarTreeNodeDto> {
+) -> Vec<BookmarksBarTreeNodeDto<'a>> {
     if depth >= 12 {
         return Vec::new();
     }
     let children = store.children_of(parent_id);
-    let mut folders = Vec::new();
-    let mut others = Vec::new();
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let mut folders = Vec::with_capacity(children.len());
+    let mut others = Vec::with_capacity(children.len());
     for node in children {
         match node.kind {
             crate::bookmarks_store::BookmarkNodeKind::Folder => {
                 folders.push(BookmarksBarTreeNodeDto {
-                    id: node.id.clone(),
+                    id: node.id.as_str(),
                     kind: "folder",
-                    title: node.title.clone(),
+                    title: node.title.as_str(),
                     url: None,
                     icon_only: node.icon_only,
                     children: build_bookmarks_subtree_dto(store, &node.id, depth + 1),
@@ -605,19 +612,19 @@ fn build_bookmarks_subtree_dto(
             }
             crate::bookmarks_store::BookmarkNodeKind::Url => {
                 others.push(BookmarksBarTreeNodeDto {
-                    id: node.id.clone(),
+                    id: node.id.as_str(),
                     kind: "url",
-                    title: node.title.clone(),
-                    url: node.url.clone(),
+                    title: node.title.as_str(),
+                    url: node.url.as_deref(),
                     icon_only: node.icon_only,
                     children: Vec::new(),
                 });
             }
             crate::bookmarks_store::BookmarkNodeKind::Separator => {
                 others.push(BookmarksBarTreeNodeDto {
-                    id: node.id.clone(),
+                    id: node.id.as_str(),
                     kind: "separator",
-                    title: node.title.clone(),
+                    title: node.title.as_str(),
                     url: None,
                     icon_only: false,
                     children: Vec::new(),
@@ -625,28 +632,28 @@ fn build_bookmarks_subtree_dto(
             }
         }
     }
-    if depth == 0 {
-        // Place folders first on the left of the bookmarks bar, followed by root links
-        folders.extend(others);
-        folders
+    // Place folders first on the left of the bookmarks bar / submenu, followed by links & separators.
+    if folders.is_empty() {
+        others
     } else {
         folders.extend(others);
         folders
     }
 }
 
-fn build_bookmarks_bar_tree(
-    store: &crate::bookmarks_store::BookmarksStore,
-    fallback_bookmarks: &[BookmarkEntry],
-) -> Vec<BookmarksBarTreeNodeDto> {
+fn build_bookmarks_bar_tree<'a>(
+    store: &'a crate::bookmarks_store::BookmarksStore,
+    fallback_bookmarks: &'a [BookmarkEntry],
+) -> Vec<BookmarksBarTreeNodeDto<'a>> {
     let mut items = build_bookmarks_subtree_dto(store, crate::bookmarks_store::ROOT_BOOKMARK_BAR, 0);
     if items.is_empty() && !fallback_bookmarks.is_empty() {
+        items.reserve(fallback_bookmarks.len());
         for bm in fallback_bookmarks {
             items.push(BookmarksBarTreeNodeDto {
-                id: bm.id.clone(),
+                id: bm.id.as_str(),
                 kind: "url",
-                title: bm.title.clone(),
-                url: Some(bm.url.clone()),
+                title: bm.title.as_str(),
+                url: Some(bm.url.as_str()),
                 icon_only: false,
                 children: Vec::new(),
             });
@@ -1130,7 +1137,7 @@ fn dispatch_static_routes(
             if !cfg.verify_token_or_session_cookie(req) {
                 return HttpResponse::text("401 Unauthorized", "Authentication required");
             }
-            return handle_favicon_request(req, shell_mutex);
+            return handle_favicon_request_with_cfg(req, shell_mutex, Some(cfg));
         }
         "/api/extensions/icon" => {
             if req.method != "GET" {
@@ -1283,9 +1290,13 @@ fn dispatch_state_and_profile_routes(
             };
             let client_rev = params.get("rev").and_then(|s| s.parse::<u64>().ok());
             let fast_rev = STATE_REVISION.load(Ordering::Acquire);
-            // Lock-free fast-path: when `rev` is unchanged and the Vault is locked, auto-lock
-            // cannot fire so we can respond without acquiring `shell_mutex` or `window_sessions`.
-            if client_rev == Some(fast_rev) && !cfg.is_vault_unlocked_hint() {
+            let vault_unlocked_hint = cfg.is_vault_unlocked_hint();
+            let vault_safe_lockfree =
+                !vault_unlocked_hint || unix_now() < cfg.vault_autolock_deadline_unix();
+
+            // Lock-free fast-path: when `rev` is unchanged and vault auto-lock cannot fire yet,
+            // respond without acquiring `shell_mutex` or `window_sessions`.
+            if client_rev == Some(fast_rev) && vault_safe_lockfree {
                 #[derive(Serialize)]
                 struct UnchangedStateResp {
                     unchanged: bool,
@@ -1299,284 +1310,396 @@ fn dispatch_state_and_profile_routes(
                     },
                 );
             }
-            let pre_win_sess = if client_rev != Some(fast_rev) {
-                validated_wid.as_deref().and_then(|wid| {
-                    cfg.window_sessions
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(wid).cloned())
-                })
-            } else {
-                None
-            };
+
+            // Pre-compute off-lock Mullvad PC detection & check cached serialized `/api/state`
+            // `Arc<[u8]>` BEFORE acquiring `shell_mutex`.
+            let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cached();
+            let fast_sessions_rev = cfg.window_sessions_rev();
+            let cached_vault_has_file = cfg.vault_file_path_cache.get().map(|p| p.is_file());
+            if vault_safe_lockfree {
+                if let Some(vhf) = cached_vault_has_file {
+                    if let Some(shared_bytes) = cfg.get_cached_state_json(
+                        fast_rev,
+                        fast_sessions_rev,
+                        validated_wid.as_deref(),
+                        vhf,
+                        !vault_unlocked_hint,
+                        mullvad_pc_detected,
+                        mullvad_pc_path.as_deref(),
+                    ) {
+                        return HttpResponse::shared(
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            shared_bytes,
+                        );
+                    }
+                }
+            }
+
+            // Pre-warm `extensions` off-lock using our last-known `(root, pinned, lang)` hint so
+            // steady-state `/api/state` builds borrow directly from `shell` under `shell_mutex`
+            // without cloning bookmarks or running directory scans under lock.
+            let mut prepared_ext: Option<(
+                ExtensionsQueryHint,
+                Arc<[extensions::ChromeExtensionInfo]>,
+            )> = cfg
+                .ext_query_hint
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|hint| {
+                    let exts = extensions::list_extensions_cached_shared_for_lang(
+                        &hint.root,
+                        &hint.pinned,
+                        Some(hint.lang.as_str()),
+                    );
+                    (hint, exts)
+                });
+            let mut prepared_vault_has_file = cached_vault_has_file;
 
             #[derive(Serialize)]
-            struct StateResponseDto<E: Serialize, R: Serialize> {
+            struct StateResponseDto<'a, E: Serialize, R: Serialize> {
                 rev: u64,
                 version: &'static str,
-                roaming_dir: String,
+                roaming_dir: std::borrow::Cow<'a, str>,
                 onboarding_completed: bool,
                 tutorial_v1_completed: bool,
-                language: String,
-                theme_id: String,
-                surface_mode: String,
+                language: &'a str,
+                theme_id: &'a str,
+                surface_mode: &'a str,
                 power_saver_mode: bool,
-                download_dir: Option<String>,
-                effective_download_dir: String,
+                download_dir: Option<&'a str>,
+                effective_download_dir: std::borrow::Cow<'a, str>,
                 ask_where_to_save: bool,
-                auto_open_safe_extensions: Vec<String>,
-                default_search_engine: String,
+                auto_open_safe_extensions: &'a [String],
+                default_search_engine: &'a str,
                 restore_session: bool,
-                tab_unload_mode: String,
+                tab_unload_mode: &'a str,
                 tab_unload_custom_minutes: u64,
                 tab_unload_effective_seconds: u64,
                 extensions: E,
-                saved_tabs: Vec<SavedTabEntry>,
-                saved_tab_groups: Vec<SavedTabGroup>,
+                saved_tabs: &'a [SavedTabEntry],
+                saved_tab_groups: &'a [SavedTabGroup],
                 merged_windows_count: usize,
                 restored_windows_count: usize,
                 is_secondary_live_window: bool,
                 is_detached_handoff: bool,
                 active_tab_index: usize,
                 private_browsing: bool,
-                bookmarks: Vec<BookmarkEntry>,
-                bookmarks_bar_tree: Vec<BookmarksBarTreeNodeDto>,
+                bookmarks: &'a [BookmarkEntry],
+                bookmarks_bar_tree: Vec<BookmarksBarTreeNodeDto<'a>>,
                 mullvad_authenticated: bool,
                 mullvad_connected: bool,
                 mullvad_real_tunnel: bool,
                 mullvad_linked: bool,
                 mullvad_pc_detected: bool,
-                mullvad_pc_path: Option<String>,
+                mullvad_pc_path: Option<&'a str>,
                 mullvad_route: R,
-                mullvad_bypass_domains: Vec<String>,
-                adblock_disabled_domains: Vec<String>,
-                ignored_update_version: String,
-                password_never_save_domains: Vec<String>,
-                password_dismiss_counts: HashMap<String, u32>,
+                mullvad_bypass_domains: &'a [String],
+                adblock_disabled_domains: &'a [String],
+                ignored_update_version: &'a str,
+                password_never_save_domains: &'a [String],
+                password_dismiss_counts: &'a HashMap<String, u32>,
                 strict_killswitch: bool,
                 killswitch_blocked: bool,
                 blocked_requests: u64,
                 dropped_packets: u64,
                 encrypted_tokens_count: usize,
-                encrypted_providers: HashMap<String, usize>,
+                encrypted_providers: HashMap<&'a str, usize>,
                 vault_has_file: bool,
                 vault_locked: bool,
             }
 
-            let snap = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                enforce_vault_auto_lock_and_sync(&mut shell, cfg);
-                let cur_rev = STATE_REVISION.load(Ordering::Acquire);
-                if client_rev == Some(cur_rev) {
-                    drop(shell);
-                    #[derive(Serialize)]
-                    struct UnchangedStateResp {
-                        unchanged: bool,
-                        rev: u64,
+            enum StateBuildStep {
+                Unchanged(u64),
+                NeedPrepare {
+                    hint: ExtensionsQueryHint,
+                    vault_path: PathBuf,
+                },
+                Built {
+                    rev: u64,
+                    sessions_rev: u64,
+                    vault_has_file: bool,
+                    vault_locked: bool,
+                    bytes: Arc<[u8]>,
+                },
+            }
+
+            for attempt in 0..3 {
+                let step = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    enforce_vault_auto_lock_and_sync(&mut shell, cfg);
+                    let cur_rev = STATE_REVISION.load(Ordering::Acquire);
+                    if client_rev == Some(cur_rev) {
+                        StateBuildStep::Unchanged(cur_rev)
+                    } else {
+                        let ext_root = shell.roaming.root_dir();
+                        let vault_path_cached = cfg
+                            .vault_file_path_cache
+                            .get_or_init(|| shell.roaming.vault_file_path());
+                        let _ = cfg
+                            .favicons_dir_cache
+                            .get_or_init(|| shell.roaming.favicons_dir());
+
+                        let ext_matches = prepared_ext.as_ref().is_some_and(|(h, _)| {
+                            h.root.as_path() == ext_root
+                                && h.pinned.as_slice()
+                                    == shell.roaming.profile.pinned_extensions.as_slice()
+                                && h.lang.as_str() == shell.roaming.profile.language.as_str()
+                        });
+
+                        if (!ext_matches || prepared_vault_has_file.is_none()) && attempt < 2 {
+                            StateBuildStep::NeedPrepare {
+                                hint: ExtensionsQueryHint {
+                                    root: ext_root.to_path_buf(),
+                                    pinned: shell.roaming.profile.pinned_extensions.clone(),
+                                    lang: shell.roaming.profile.language.clone(),
+                                },
+                                vault_path: vault_path_cached.clone(),
+                            }
+                        } else {
+                            let fallback_exts: Arc<[extensions::ChromeExtensionInfo]>;
+                            let installed_exts: &[extensions::ChromeExtensionInfo] =
+                                if let Some((_, ref exts)) = prepared_ext {
+                                    if ext_matches {
+                                        exts.as_ref()
+                                    } else {
+                                        fallback_exts =
+                                            extensions::list_extensions_cached_shared_for_lang(
+                                                ext_root,
+                                                &shell.roaming.profile.pinned_extensions,
+                                                Some(shell.roaming.profile.language.as_str()),
+                                            );
+                                        fallback_exts.as_ref()
+                                    }
+                                } else {
+                                    fallback_exts =
+                                        extensions::list_extensions_cached_shared_for_lang(
+                                            ext_root,
+                                            &shell.roaming.profile.pinned_extensions,
+                                            Some(shell.roaming.profile.language.as_str()),
+                                        );
+                                    fallback_exts.as_ref()
+                                };
+                            let vault_has_file = prepared_vault_has_file
+                                .unwrap_or_else(|| vault_path_cached.is_file());
+
+                            let cur_sessions_rev = cfg.window_sessions_rev();
+                            let win_sessions_guard = if validated_wid.is_some() {
+                                cfg.window_sessions.lock().ok()
+                            } else {
+                                None
+                            };
+                            let win_sess_opt = validated_wid.as_deref().and_then(|wid| {
+                                win_sessions_guard.as_ref().and_then(|m| m.get(wid))
+                            });
+
+                            let (
+                                saved_tabs,
+                                saved_tab_groups,
+                                active_tab_index,
+                                restored_windows_count,
+                                is_secondary_live_window,
+                                is_detached_handoff,
+                            ) = if let Some(sess) = win_sess_opt {
+                                (
+                                    sess.saved_tabs.as_slice(),
+                                    sess.saved_tab_groups.as_slice(),
+                                    sess.active_tab_index,
+                                    sess.restored_windows_count,
+                                    sess.is_secondary_live_window,
+                                    sess.is_detached_handoff,
+                                )
+                            } else {
+                                (
+                                    shell.roaming.profile.saved_tabs.as_slice(),
+                                    shell.roaming.profile.saved_tab_groups.as_slice(),
+                                    shell.roaming.profile.active_tab_index,
+                                    shell.roaming.restored_windows_count,
+                                    shell.roaming.is_secondary_live_window,
+                                    shell.roaming.startup_handoff.is_some(),
+                                )
+                            };
+
+                            let ks = shell.core.mullvad_vpn.kill_switch();
+                            let mv_connected = shell.core.mullvad_vpn.is_tunnel_connected();
+                            let mv_real_tunnel = shell.core.mullvad_vpn.is_real_os_tunnel_active();
+                            let strict_killswitch = ks.is_strict_enabled();
+                            let ks_blocked = ks.is_emergency_lockdown()
+                                || (strict_killswitch && !ks.is_tunnel_established());
+                            let dropped_packets = ks.dropped_packets() as u64;
+
+                            let mut provider_counts: HashMap<&str, usize> =
+                                HashMap::with_capacity(shell.roaming.tokens.sessions.len().min(16));
+                            for s in &shell.roaming.tokens.sessions {
+                                *provider_counts.entry(s.provider.as_str()).or_insert(0) += 1;
+                            }
+
+                            let bookmarks_bar_tree = build_bookmarks_bar_tree(
+                                &shell.bookmarks_store,
+                                &shell.roaming.profile.bookmarks,
+                            );
+                            let eff_download_dir = effective_download_dir_cow(&shell);
+                            let vault_locked = shell.vault.is_locked();
+
+                            let dto = StateResponseDto {
+                                rev: cur_rev,
+                                version: env!("CARGO_PKG_VERSION"),
+                                roaming_dir: ext_root.to_string_lossy(),
+                                onboarding_completed: shell.roaming.profile.onboarding_completed,
+                                tutorial_v1_completed: shell.roaming.profile.tutorial_v1_completed,
+                                language: shell.roaming.profile.language.as_str(),
+                                theme_id: shell.roaming.profile.theme_id.as_str(),
+                                surface_mode: shell.roaming.profile.surface_mode.as_str(),
+                                power_saver_mode: shell.roaming.profile.power_saver_mode,
+                                download_dir: shell.roaming.profile.download_dir.as_deref(),
+                                effective_download_dir: eff_download_dir,
+                                ask_where_to_save: shell.roaming.profile.ask_where_to_save,
+                                auto_open_safe_extensions: shell
+                                    .roaming
+                                    .profile
+                                    .auto_open_safe_extensions
+                                    .as_slice(),
+                                default_search_engine: shell
+                                    .roaming
+                                    .profile
+                                    .default_search_engine
+                                    .as_str(),
+                                restore_session: shell.roaming.profile.restore_session,
+                                tab_unload_mode: shell.roaming.profile.tab_unload_mode.as_str(),
+                                tab_unload_custom_minutes: shell
+                                    .roaming
+                                    .profile
+                                    .tab_unload_custom_minutes,
+                                tab_unload_effective_seconds: shell
+                                    .roaming
+                                    .effective_tab_unload_seconds(),
+                                extensions: installed_exts,
+                                saved_tabs,
+                                saved_tab_groups,
+                                merged_windows_count: shell.roaming.merged_windows_count,
+                                restored_windows_count,
+                                is_secondary_live_window,
+                                is_detached_handoff,
+                                active_tab_index,
+                                private_browsing: shell.private_browsing_active,
+                                bookmarks: shell.roaming.profile.bookmarks.as_slice(),
+                                bookmarks_bar_tree,
+                                mullvad_authenticated: shell.core.mullvad_vpn.is_authenticated(),
+                                mullvad_connected: mv_connected,
+                                mullvad_real_tunnel: mv_real_tunnel,
+                                mullvad_linked: shell.roaming.profile.mullvad_linked,
+                                mullvad_pc_detected,
+                                mullvad_pc_path: mullvad_pc_path.as_deref(),
+                                mullvad_route: shell
+                                    .core
+                                    .mullvad_vpn
+                                    .active_route()
+                                    .toolbar_badge_label(),
+                                mullvad_bypass_domains: shell
+                                    .roaming
+                                    .profile
+                                    .mullvad_bypass_domains
+                                    .as_slice(),
+                                adblock_disabled_domains: shell
+                                    .roaming
+                                    .profile
+                                    .adblock_disabled_domains
+                                    .as_slice(),
+                                ignored_update_version: shell
+                                    .roaming
+                                    .profile
+                                    .ignored_update_version
+                                    .as_str(),
+                                password_never_save_domains: shell
+                                    .roaming
+                                    .profile
+                                    .password_never_save_domains
+                                    .as_slice(),
+                                password_dismiss_counts: &shell
+                                    .roaming
+                                    .profile
+                                    .password_dismiss_counts,
+                                strict_killswitch,
+                                killswitch_blocked: ks_blocked,
+                                blocked_requests: shell
+                                    .core
+                                    .adblocker
+                                    .total_blocked_requests()
+                                    as u64,
+                                dropped_packets,
+                                encrypted_tokens_count: shell.roaming.tokens.sessions.len(),
+                                encrypted_providers: provider_counts,
+                                vault_has_file,
+                                vault_locked,
+                            };
+                            let json_vec = serde_json::to_vec(&dto)
+                                .unwrap_or_else(|_| b"{}".to_vec());
+                            drop(win_sessions_guard);
+                            StateBuildStep::Built {
+                                rev: cur_rev,
+                                sessions_rev: cur_sessions_rev,
+                                vault_has_file,
+                                vault_locked,
+                                bytes: Arc::from(json_vec),
+                            }
+                        }
                     }
-                    return HttpResponse::json_serialize(
-                        "200 OK",
-                        &UnchangedStateResp {
-                            unchanged: true,
-                            rev: cur_rev,
-                        },
-                    );
-                }
-
-                let ext_root = shell.roaming.root_dir().to_path_buf();
-                let ext_pinned = shell.roaming.profile.pinned_extensions.clone();
-                let vault_path = shell.roaming.vault_file_path();
-
-                let ks = shell.core.mullvad_vpn.kill_switch();
-                let mv_connected = shell.core.mullvad_vpn.is_tunnel_connected();
-                let mv_real_tunnel = shell.core.mullvad_vpn.is_real_os_tunnel_active();
-                let strict_killswitch = ks.is_strict_enabled();
-                let ks_blocked = ks.is_emergency_lockdown()
-                    || (strict_killswitch && !ks.is_tunnel_established());
-                let dropped_packets = ks.dropped_packets() as u64;
-
-                let mut provider_counts: HashMap<String, usize> =
-                    HashMap::with_capacity(shell.roaming.tokens.sessions.len().min(16));
-                for s in &shell.roaming.tokens.sessions {
-                    *provider_counts.entry(s.provider.clone()).or_insert(0) += 1;
-                }
-
-                let (
-                    saved_tabs,
-                    saved_tab_groups,
-                    active_tab_index,
-                    restored_windows_count,
-                    is_secondary_live_window,
-                    is_detached_handoff,
-                    used_pre_sess,
-                ) = if let Some(sess) = pre_win_sess {
-                    (
-                        sess.saved_tabs,
-                        sess.saved_tab_groups,
-                        sess.active_tab_index,
-                        sess.restored_windows_count,
-                        sess.is_secondary_live_window,
-                        sess.is_detached_handoff,
-                        true,
-                    )
-                } else {
-                    (
-                        shell.roaming.profile.saved_tabs.clone(),
-                        shell.roaming.profile.saved_tab_groups.clone(),
-                        shell.roaming.profile.active_tab_index,
-                        shell.roaming.restored_windows_count,
-                        shell.roaming.is_secondary_live_window,
-                        shell.roaming.startup_handoff.is_some(),
-                        false,
-                    )
                 };
 
-                let bookmarks_bar_tree = build_bookmarks_bar_tree(
-                    &shell.bookmarks_store,
-                    &shell.roaming.profile.bookmarks,
-                );
-                let eff_download_dir = effective_download_dir_str(&shell);
-
-                let dto_partial = StateResponseDto {
-                    rev: cur_rev,
-                    version: env!("CARGO_PKG_VERSION"),
-                    roaming_dir: ext_root.to_string_lossy().into_owned(),
-                    onboarding_completed: shell.roaming.profile.onboarding_completed,
-                    tutorial_v1_completed: shell.roaming.profile.tutorial_v1_completed,
-                    language: shell.roaming.profile.language.clone(),
-                    theme_id: shell.roaming.profile.theme_id.clone(),
-                    surface_mode: shell.roaming.profile.surface_mode.clone(),
-                    power_saver_mode: shell.roaming.profile.power_saver_mode,
-                    download_dir: shell.roaming.profile.download_dir.clone(),
-                    effective_download_dir: eff_download_dir,
-                    ask_where_to_save: shell.roaming.profile.ask_where_to_save,
-                    auto_open_safe_extensions: shell
-                        .roaming
-                        .profile
-                        .auto_open_safe_extensions
-                        .clone(),
-                    default_search_engine: shell.roaming.profile.default_search_engine.clone(),
-                    restore_session: shell.roaming.profile.restore_session,
-                    tab_unload_mode: shell.roaming.profile.tab_unload_mode.clone(),
-                    tab_unload_custom_minutes: shell.roaming.profile.tab_unload_custom_minutes,
-                    tab_unload_effective_seconds: shell.roaming.effective_tab_unload_seconds(),
-                    extensions: (),
-                    saved_tabs,
-                    saved_tab_groups,
-                    merged_windows_count: shell.roaming.merged_windows_count,
-                    restored_windows_count,
-                    is_secondary_live_window,
-                    is_detached_handoff,
-                    active_tab_index,
-                    private_browsing: shell.private_browsing_active,
-                    bookmarks: shell.roaming.profile.bookmarks.clone(),
-                    bookmarks_bar_tree,
-                    mullvad_authenticated: shell.core.mullvad_vpn.is_authenticated(),
-                    mullvad_connected: mv_connected,
-                    mullvad_real_tunnel: mv_real_tunnel,
-                    mullvad_linked: shell.roaming.profile.mullvad_linked,
-                    mullvad_pc_detected: false,
-                    mullvad_pc_path: None,
-                    mullvad_route: shell.core.mullvad_vpn.active_route().toolbar_badge_label(),
-                    mullvad_bypass_domains: shell.roaming.profile.mullvad_bypass_domains.clone(),
-                    adblock_disabled_domains: shell
-                        .roaming
-                        .profile
-                        .adblock_disabled_domains
-                        .clone(),
-                    ignored_update_version: shell.roaming.profile.ignored_update_version.clone(),
-                    password_never_save_domains: shell
-                        .roaming
-                        .profile
-                        .password_never_save_domains
-                        .clone(),
-                    password_dismiss_counts: shell.roaming.profile.password_dismiss_counts.clone(),
-                    strict_killswitch,
-                    killswitch_blocked: ks_blocked,
-                    blocked_requests: shell.core.adblocker.total_blocked_requests() as u64,
-                    dropped_packets,
-                    encrypted_tokens_count: shell.roaming.tokens.sessions.len(),
-                    encrypted_providers: provider_counts,
-                    vault_has_file: false,
-                    vault_locked: shell.vault.is_locked(),
-                };
-                (ext_root, ext_pinned, vault_path, used_pre_sess, dto_partial)
-            };
-
-            let (ext_root, ext_pinned, vault_path, used_pre_sess, mut partial) = snap;
-            if !used_pre_sess {
-                if let Some(sess) = validated_wid.as_deref().and_then(|wid| {
-                    cfg.window_sessions
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(wid).cloned())
-                }) {
-                    partial.saved_tabs = sess.saved_tabs;
-                    partial.saved_tab_groups = sess.saved_tab_groups;
-                    partial.active_tab_index = sess.active_tab_index;
-                    partial.restored_windows_count = sess.restored_windows_count;
-                    partial.is_secondary_live_window = sess.is_secondary_live_window;
-                    partial.is_detached_handoff = sess.is_detached_handoff;
+                match step {
+                    StateBuildStep::Unchanged(cur_rev) => {
+                        #[derive(Serialize)]
+                        struct UnchangedStateResp {
+                            unchanged: bool,
+                            rev: u64,
+                        }
+                        return HttpResponse::json_serialize(
+                            "200 OK",
+                            &UnchangedStateResp {
+                                unchanged: true,
+                                rev: cur_rev,
+                            },
+                        );
+                    }
+                    StateBuildStep::NeedPrepare { hint, vault_path } => {
+                        let exts = extensions::list_extensions_cached_shared_for_lang(
+                            &hint.root,
+                            &hint.pinned,
+                            Some(hint.lang.as_str()),
+                        );
+                        if let Ok(mut g) = cfg.ext_query_hint.lock() {
+                            *g = Some(hint.clone());
+                        }
+                        prepared_ext = Some((hint, exts));
+                        prepared_vault_has_file = Some(vault_path.is_file());
+                    }
+                    StateBuildStep::Built {
+                        rev,
+                        sessions_rev,
+                        vault_has_file,
+                        vault_locked,
+                        bytes,
+                    } => {
+                        cfg.put_cached_state_json(CachedStateJson {
+                            rev,
+                            sessions_rev,
+                            wid: validated_wid,
+                            vault_has_file,
+                            vault_locked,
+                            mullvad_pc_detected,
+                            mullvad_pc_path,
+                            bytes: Arc::clone(&bytes),
+                        });
+                        return HttpResponse::shared(
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            bytes,
+                        );
+                    }
                 }
             }
-            let installed_exts = extensions::list_extensions_cached_shared_for_lang(
-                &ext_root,
-                &ext_pinned,
-                Some(partial.language.as_str()),
-            );
-            let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cached();
-            let dto = StateResponseDto {
-                rev: partial.rev,
-                version: partial.version,
-                roaming_dir: partial.roaming_dir,
-                onboarding_completed: partial.onboarding_completed,
-                tutorial_v1_completed: partial.tutorial_v1_completed,
-                language: partial.language,
-                theme_id: partial.theme_id,
-                surface_mode: partial.surface_mode,
-                power_saver_mode: partial.power_saver_mode,
-                download_dir: partial.download_dir,
-                effective_download_dir: partial.effective_download_dir,
-                ask_where_to_save: partial.ask_where_to_save,
-                auto_open_safe_extensions: partial.auto_open_safe_extensions,
-                default_search_engine: partial.default_search_engine,
-                restore_session: partial.restore_session,
-                tab_unload_mode: partial.tab_unload_mode,
-                tab_unload_custom_minutes: partial.tab_unload_custom_minutes,
-                tab_unload_effective_seconds: partial.tab_unload_effective_seconds,
-                extensions: installed_exts.as_ref(),
-                saved_tabs: partial.saved_tabs,
-                saved_tab_groups: partial.saved_tab_groups,
-                merged_windows_count: partial.merged_windows_count,
-                restored_windows_count: partial.restored_windows_count,
-                is_secondary_live_window: partial.is_secondary_live_window,
-                is_detached_handoff: partial.is_detached_handoff,
-                active_tab_index: partial.active_tab_index,
-                private_browsing: partial.private_browsing,
-                bookmarks: partial.bookmarks,
-                bookmarks_bar_tree: partial.bookmarks_bar_tree,
-                mullvad_authenticated: partial.mullvad_authenticated,
-                mullvad_connected: partial.mullvad_connected,
-                mullvad_real_tunnel: partial.mullvad_real_tunnel,
-                mullvad_linked: partial.mullvad_linked,
-                mullvad_pc_detected,
-                mullvad_pc_path,
-                mullvad_route: partial.mullvad_route,
-                mullvad_bypass_domains: partial.mullvad_bypass_domains,
-                adblock_disabled_domains: partial.adblock_disabled_domains,
-                ignored_update_version: partial.ignored_update_version,
-                password_never_save_domains: partial.password_never_save_domains,
-                password_dismiss_counts: partial.password_dismiss_counts,
-                strict_killswitch: partial.strict_killswitch,
-                killswitch_blocked: partial.killswitch_blocked,
-                blocked_requests: partial.blocked_requests,
-                dropped_packets: partial.dropped_packets,
-                encrypted_tokens_count: partial.encrypted_tokens_count,
-                encrypted_providers: partial.encrypted_providers,
-                vault_has_file: vault_path.is_file(),
-                vault_locked: partial.vault_locked,
-            };
-            HttpResponse::json_serialize("200 OK", &dto)
+            HttpResponse::json_bytes("500 Internal Server Error", b"{}")
         }
         "/api/profile/complete_onboarding" => {
             let body = match require_post_json(req) {
@@ -1679,6 +1802,7 @@ fn dispatch_state_and_profile_routes(
                 }
                 if let Some(pb) = private_mode_update {
                     shell.private_browsing_active = pb;
+                    cfg.set_private_browsing_hint(pb);
                 }
                 if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
                     if matches!(mode, "low" | "medium" | "hard" | "custom") {
@@ -2319,6 +2443,7 @@ fn dispatch_extensions_and_browsing_routes(
                         .min(clean_tabs.len().saturating_sub(1));
                     let off_lock_persist: Option<(PathBuf, String)> = {
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        cfg.set_private_browsing_hint(shell.private_browsing_active);
                         if shell.private_browsing_active || !shell.roaming.profile.restore_session {
                             None
                         } else if let Some(wid) = req_win_id {
@@ -2342,12 +2467,14 @@ fn dispatch_extensions_and_browsing_routes(
                                 shell.roaming.profile.active_tab_index = active_idx;
                                 shell.roaming.schedule_save_profile();
                             }
+                            cfg.bump_window_sessions_rev();
                             Some((shell.roaming.sessions_dir(), wid))
                         } else {
                             shell.roaming.profile.saved_tabs = clean_tabs;
                             shell.roaming.profile.saved_tab_groups = clean_groups;
                             shell.roaming.profile.active_tab_index = active_idx;
                             shell.roaming.schedule_save_profile();
+                            cfg.bump_window_sessions_rev();
                             None
                         }
                     };
@@ -2818,6 +2945,7 @@ fn dispatch_tokens_and_settings_routes(
                 match shell.core.settings.set(key, sv) {
                     Ok(_) => {
                         shell.sync_runtime_from_settings();
+                        cfg.sync_vault_hints_from_shell(&shell);
                         if let Ok(toml_str) = shell.core.settings.export_toml(true) {
                             let _ = shell.roaming.save_settings_toml(&toml_str);
                         }
@@ -2842,6 +2970,7 @@ fn dispatch_tokens_and_settings_routes(
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 let count = shell.core.settings.reset_all_to_defaults();
                 shell.sync_runtime_from_settings();
+                cfg.sync_vault_hints_from_shell(&shell);
                 if let Ok(toml_str) = shell.core.settings.export_toml(true) {
                     let _ = shell.roaming.save_settings_toml(&toml_str);
                 }
@@ -3495,7 +3624,7 @@ fn dispatch_vault_and_misc_routes(
                             shell.vault = candidate;
                             shell.sync_runtime_from_settings();
                             shell.set_verified_vault_master(master.as_bytes().to_vec());
-                            cfg.set_vault_unlocked_hint(true);
+                            cfg.note_vault_activity_and_unlock(&shell);
                         }
                         if let Ok(mut cache) = cfg.vault_session_cache.lock() {
                             *cache = Some(VaultSessionCache {
@@ -3564,12 +3693,12 @@ fn dispatch_vault_and_misc_routes(
                                 shell.vault = candidate;
                                 shell.sync_runtime_from_settings();
                                 shell.set_verified_vault_master(master.as_bytes().to_vec());
-                                cfg.set_vault_unlocked_hint(true);
+                                cfg.note_vault_activity_and_unlock(&shell);
                                 Ok(())
                             }
                             Err(e) => {
                                 shell.lock_vault();
-                                cfg.set_vault_unlocked_hint(false);
+                                cfg.mark_vault_locked();
                                 Err(e)
                             }
                         }
@@ -3592,7 +3721,7 @@ fn dispatch_vault_and_misc_routes(
                     }
                     Err(e) => {
                         cfg.clear_vault_session_cache();
-                        cfg.set_vault_unlocked_hint(false);
+                        cfg.mark_vault_locked();
                         HttpResponse::json(
                             "500 Internal Server Error",
                             &serde_json::json!({ "error": e }),
@@ -3612,7 +3741,7 @@ fn dispatch_vault_and_misc_routes(
             }
             cfg.clear_vault_session_cache();
             bump_state_revision();
-            cfg.set_vault_unlocked_hint(false);
+            cfg.mark_vault_locked();
             HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
         }
         "/api/vault/list" => {
@@ -3682,6 +3811,7 @@ fn dispatch_vault_and_misc_routes(
                 });
                 if found.is_some() {
                     shell.touch_vault_activity();
+                    cfg.note_vault_activity(shell.vault_auto_lock_secs);
                 }
                 found
             };
@@ -3766,6 +3896,7 @@ fn dispatch_vault_and_misc_routes(
                     );
                 }
                 shell.touch_vault_activity();
+                cfg.note_vault_activity(shell.vault_auto_lock_secs);
             }
 
             let persist_res = crate::api_v3::persist_unlocked_vault_off_lock(
@@ -3812,6 +3943,7 @@ fn dispatch_vault_and_misc_routes(
                     .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
                 let _ = shell.vault.remove_credential(&id);
                 shell.touch_vault_activity();
+                cfg.note_vault_activity(shell.vault_auto_lock_secs);
                 removed
             };
 
@@ -3867,6 +3999,7 @@ fn dispatch_vault_and_misc_routes(
                         return HttpResponse::text("400 Bad Request", "Vault is locked");
                     }
                     shell.touch_vault_activity();
+                    cfg.note_vault_activity(shell.vault_auto_lock_secs);
                     let creds = shell
                         .vault
                         .credentials()
@@ -3893,7 +4026,11 @@ fn dispatch_vault_and_misc_routes(
                 if shell.vault.is_locked() {
                     return HttpResponse::text("400 Bad Request", "Vault is locked");
                 }
-                shell.export_verified_vault().map(Zeroizing::new)
+                let res = shell.export_verified_vault().map(Zeroizing::new);
+                if res.is_ok() {
+                    cfg.note_vault_activity(shell.vault_auto_lock_secs);
+                }
+                res
             };
 
             match export_res {
@@ -4494,6 +4631,293 @@ mod opt09_routes_tests {
         let dup_resp = dispatch_http_request(&dup_req, &cfg, &shell);
         assert_eq!(dup_resp.status, "200 OK");
         assert_eq!(shell.lock().unwrap().bookmarks_store.undo_len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_opt06_state_lockfree_with_unlocked_vault_deadline_and_cached_arc_bytes() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-opt06-state-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let port = 54395u16;
+        let cfg = ServerConfig::new(port);
+        let wid = "win-opt06-main";
+
+        // Use low KDF parameters for fast deterministic test unlock & populate 2,000 bookmarks
+        // so we also verify exact field-by-field parity for large borrowed StateResponseDto payloads.
+        {
+            let mut sh = shell.lock().unwrap();
+            let _ = sh.core.settings.set("vault.kdf.argon2id_memory_kib", SettingValue::Int(4096));
+            let _ = sh.core.settings.set("vault.kdf.argon2id_iterations", SettingValue::Int(1));
+            let _ = sh.core.settings.set("vault.kdf.argon2id_parallelism", SettingValue::Int(1));
+            sh.sync_runtime_from_settings();
+            sh.roaming.profile.bookmarks.clear();
+            sh.bookmarks_store = crate::bookmarks_store::BookmarksStore::new();
+            let mut nodes = Vec::with_capacity(2000);
+            for i in 0..2000 {
+                let url = format!("https://opt06-bm-{i:04}.example.com/path?q={i}");
+                let title = format!("OPT06 Bookmark {i}");
+                sh.roaming.profile.bookmarks.push(BookmarkEntry {
+                    id: format!("bm-{i:04}"),
+                    title: title.clone(),
+                    url: url.clone(),
+                });
+                nodes.push(crate::bookmarks_store::BookmarkTreeNode {
+                    kind: crate::bookmarks_store::BookmarkNodeKind::Url,
+                    title,
+                    url: Some(url),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                    created_unix: Some(1_700_000_000 + i as u64),
+                    updated_unix: None,
+                    is_bookmark_bar: false,
+                    children: Vec::new(),
+                });
+            }
+            let _ = sh.bookmarks_store.import_tree_nodes(
+                &nodes,
+                crate::bookmarks_store::ROOT_BOOKMARK_BAR,
+                1_700_000_000,
+            );
+        }
+
+        // 1. Create & unlock vault -> `vault_unlocked_hint = true`, `vault_autolock_deadline_unix > unix_now()`.
+        let unlock_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/vault/unlock".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(br#"{"master":"S1ngularity!Opt06#Test"}"#.to_vec()),
+        };
+        let unlock_resp = dispatch_http_request(&unlock_req, &cfg, &shell);
+        assert_eq!(unlock_resp.status, "200 OK");
+        assert!(cfg.is_vault_unlocked_hint(), "vault_unlocked_hint must be true after unlock");
+        assert!(
+            cfg.vault_autolock_deadline_unix() > unix_now(),
+            "vault_autolock_deadline_unix must be in the future after unlock"
+        );
+
+        // 2. First full `/api/state` builds & caches `Arc<[u8]>` with all 2,000 bookmarks.
+        let full_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/state".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let first_full = dispatch_http_request(&full_req, &cfg, &shell);
+        assert_eq!(first_full.status, "200 OK");
+        let first_bytes = first_full.body.as_slice().to_vec();
+        let first_json: serde_json::Value =
+            serde_json::from_slice(&first_bytes).expect("first full /api/state json");
+        assert_eq!(first_json["vault_locked"].as_bool(), Some(false));
+        assert_eq!(first_json["vault_has_file"].as_bool(), Some(true));
+        let bookmarks_arr = first_json["bookmarks"].as_array().expect("bookmarks array");
+        assert_eq!(bookmarks_arr.len(), 2000);
+        assert_eq!(bookmarks_arr[0]["id"].as_str(), Some("bm-0000"));
+        assert_eq!(
+            bookmarks_arr[1999]["url"].as_str(),
+            Some("https://opt06-bm-1999.example.com/path?q=1999")
+        );
+        let bar_tree = first_json["bookmarks_bar_tree"]
+            .as_array()
+            .expect("bookmarks_bar_tree array");
+        assert_eq!(bar_tree.len(), 2000);
+        assert_eq!(bar_tree[0]["kind"].as_str(), Some("url"));
+        assert_eq!(bar_tree[0]["title"].as_str(), Some("OPT06 Bookmark 0"));
+        assert_eq!(
+            bar_tree[1999]["url"].as_str(),
+            Some("https://opt06-bm-1999.example.com/path?q=1999")
+        );
+        // Verify every expected top-level key is present for field-by-field parity.
+        for key in [
+            "rev",
+            "version",
+            "roaming_dir",
+            "onboarding_completed",
+            "tutorial_v1_completed",
+            "language",
+            "theme_id",
+            "surface_mode",
+            "power_saver_mode",
+            "download_dir",
+            "effective_download_dir",
+            "ask_where_to_save",
+            "auto_open_safe_extensions",
+            "default_search_engine",
+            "restore_session",
+            "tab_unload_mode",
+            "tab_unload_custom_minutes",
+            "tab_unload_effective_seconds",
+            "extensions",
+            "saved_tabs",
+            "saved_tab_groups",
+            "merged_windows_count",
+            "restored_windows_count",
+            "is_secondary_live_window",
+            "is_detached_handoff",
+            "active_tab_index",
+            "private_browsing",
+            "bookmarks",
+            "bookmarks_bar_tree",
+            "mullvad_authenticated",
+            "mullvad_connected",
+            "mullvad_real_tunnel",
+            "mullvad_linked",
+            "mullvad_pc_detected",
+            "mullvad_pc_path",
+            "mullvad_route",
+            "mullvad_bypass_domains",
+            "adblock_disabled_domains",
+            "ignored_update_version",
+            "password_never_save_domains",
+            "password_dismiss_counts",
+            "strict_killswitch",
+            "killswitch_blocked",
+            "blocked_requests",
+            "dropped_packets",
+            "encrypted_tokens_count",
+            "encrypted_providers",
+            "vault_has_file",
+            "vault_locked",
+        ] {
+            assert!(
+                first_json.get(key).is_some(),
+                "missing expected /api/state field: {key}"
+            );
+        }
+
+        // 3. While `shell_mutex` is held AND vault is unlocked before deadline:
+        //    (a) `/api/state?rev=<cur>` returns `200 OK { unchanged: true }` without blocking;
+        //    (b) Consecutive full `/api/state` on the same `(rev, wid)` hits `state_json_cache`
+        //        without blocking and returns byte-for-byte identical JSON!
+        let mut verified_unlocked_fastpaths = false;
+        for _ in 0..5 {
+            // Re-prime cache at the latest revision in case a parallel test bumped global STATE_REVISION.
+            let prime = dispatch_http_request(&full_req, &cfg, &shell);
+            assert_eq!(prime.status, "200 OK");
+            let prime_bytes = prime.body.as_slice().to_vec();
+            let prime_json: serde_json::Value =
+                serde_json::from_slice(&prime_bytes).expect("prime json");
+            let rev = prime_json["rev"].as_u64().expect("prime rev");
+
+            let held_shell = shell.lock().unwrap();
+
+            // (a) Lock-free `/api/state?rev=<rev>` with UNLOCKED vault before deadline
+            let (tx_rev, rx_rev) = std::sync::mpsc::channel();
+            let h_rev = {
+                let sh = Arc::clone(&shell);
+                let c = cfg.clone();
+                std::thread::spawn(move || {
+                    let req = ParsedHttpRequest {
+                        method: "GET".to_string(),
+                        path: "/api/state".to_string(),
+                        query: format!("rev={rev}"),
+                        headers: authed_headers(port, &c, Some(wid)),
+                        body: Zeroizing::new(Vec::new()),
+                    };
+                    let resp = dispatch_http_request(&req, &c, &sh);
+                    let _ = tx_rev.send((resp.status, resp.body.as_slice().to_vec()));
+                })
+            };
+
+            // (b) Lock-free cached full `/api/state` on the same `(rev, wid)`
+            let (tx_full, rx_full) = std::sync::mpsc::channel();
+            let h_full = {
+                let sh = Arc::clone(&shell);
+                let c = cfg.clone();
+                std::thread::spawn(move || {
+                    let req = ParsedHttpRequest {
+                        method: "GET".to_string(),
+                        path: "/api/state".to_string(),
+                        query: String::new(),
+                        headers: authed_headers(port, &c, Some(wid)),
+                        body: Zeroizing::new(Vec::new()),
+                    };
+                    let resp = dispatch_http_request(&req, &c, &sh);
+                    let _ = tx_full.send((resp.status, resp.body.as_slice().to_vec()));
+                })
+            };
+
+            let rev_res = rx_rev.recv_timeout(Duration::from_millis(300));
+            let full_res = rx_full.recv_timeout(Duration::from_millis(300));
+            let rev_changed = STATE_REVISION.load(Ordering::Acquire) != rev;
+            drop(held_shell);
+            let _ = h_rev.join();
+            let _ = h_full.join();
+
+            if let (Ok((s1, b1)), Ok((s2, b2))) = (rev_res, full_res) {
+                assert_eq!(s1, "200 OK");
+                let j1: serde_json::Value = serde_json::from_slice(&b1).expect("unchanged json");
+                assert_eq!(j1["unchanged"].as_bool(), Some(true));
+                assert_eq!(j1["rev"].as_u64(), Some(rev));
+
+                assert_eq!(s2, "200 OK");
+                assert_eq!(
+                    b2, prime_bytes,
+                    "cached full /api/state response must be byte-for-byte identical"
+                );
+                verified_unlocked_fastpaths = true;
+                break;
+            } else {
+                assert!(
+                    rev_changed,
+                    "/api/state blocked on shell_mutex even though rev did not change and vault deadline was in the future"
+                );
+            }
+        }
+        assert!(
+            verified_unlocked_fastpaths,
+            "failed to verify lock-free unlocked-vault /api/state fast paths"
+        );
+
+        // 4. Once deadline expires (`unix_now() >= deadline`), `/api/state?rev=<cur>` MUST acquire
+        //    `shell_mutex`, trigger auto-lock, bump `STATE_REVISION`, and return `vault_locked: true`!
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.vault_auto_lock_secs = 1;
+            cfg.sync_vault_hints_from_shell(&sh);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            unix_now() >= cfg.vault_autolock_deadline_unix(),
+            "vault auto-lock deadline must have expired after 1.2s"
+        );
+        let cur_rev_before_expire = STATE_REVISION.load(Ordering::Acquire);
+        let expired_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/state".to_string(),
+            query: format!("rev={cur_rev_before_expire}"),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let expired_resp = dispatch_http_request(&expired_req, &cfg, &shell);
+        assert_eq!(expired_resp.status, "200 OK");
+        let expired_json: serde_json::Value =
+            serde_json::from_slice(expired_resp.body.as_slice()).expect("expired state json");
+        assert!(
+            expired_json.get("unchanged").is_none(),
+            "expired vault auto-lock must not return unchanged:true"
+        );
+        assert_eq!(
+            expired_json["vault_locked"].as_bool(),
+            Some(true),
+            "expired deadline must trigger vault auto-lock on /api/state?rev=<cur>"
+        );
+        assert!(!cfg.is_vault_unlocked_hint());
+        assert_eq!(cfg.vault_autolock_deadline_unix(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
