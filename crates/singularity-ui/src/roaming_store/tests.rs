@@ -1222,4 +1222,148 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
+
+    #[test]
+    fn test_rotate_master_key_and_purge_stale_pre_update_backup_no_deadlock() {
+        let test_dir = unique_test_dir("singularity_bug05_rotate_purge_deadlock");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let now = unix_now();
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "Google::.google.com::__Secure-1PSID".into(),
+                provider: "Google".into(),
+                domain: ".google.com".into(),
+                path: "/".into(),
+                token_name: "__Secure-1PSID".into(),
+                secret_value: "bug05-concurrent-rotate-secret".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(now as i64 + 86_400),
+                updated_unix: now,
+                kind: "cookie_session".into(),
+            })
+            .unwrap();
+        store.save_pre_update_tokens_backup().unwrap();
+        let seed_pre_bytes = std::fs::read(store.tokens_pre_update_backup_file_path()).unwrap();
+
+        const ITERATIONS: usize = 15;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<RoamingSingularityStore, String>>();
+
+        let purger_dir = test_dir.clone();
+        let purger_barrier = std::sync::Arc::clone(&barrier);
+        let purger_handle = std::thread::spawn(move || {
+            let pre_path = purger_dir.join("tokens.pre-update.enc");
+            for _ in 0..ITERATIONS {
+                if !pre_path.is_file() {
+                    let _ = atomic_write(&pre_path, &seed_pre_bytes);
+                }
+                purger_barrier.wait();
+                purge_stale_pre_update_tokens_backup_at(&purger_dir);
+            }
+        });
+
+        let rotator_barrier = std::sync::Arc::clone(&barrier);
+        let rotator_handle = std::thread::spawn(move || {
+            for iter in 0..ITERATIONS {
+                rotator_barrier.wait();
+                if let Err(err) = store.rotate_master_key() {
+                    let _ = done_tx.send(Err(format!(
+                        "rotate_master_key failed on iteration {iter}: {err}"
+                    )));
+                    return;
+                }
+            }
+            let _ = done_tx.send(Ok(store));
+        });
+
+        let start = Instant::now();
+        let rotated_store = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent rotate_master_key and purge_stale_pre_update_tokens_backup_at must not deadlock")
+            .expect("rotate_master_key must never fail or time out acquiring .tokens.lock");
+        rotator_handle.join().expect("rotator thread panicked");
+        purger_handle.join().expect("purger thread panicked");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "15 concurrent rotate/purge iterations took unexpectedly long: {:?}",
+            start.elapsed()
+        );
+
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened.master_key, rotated_store.master_key);
+        assert_eq!(reopened.tokens.sessions.len(), 1);
+        assert_eq!(
+            reopened.tokens.sessions[0].secret_value,
+            "bug05-concurrent-rotate-secret"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_upsert_token_does_not_resurrect_revoked_token_at_equal_timestamp() {
+        let test_dir = unique_test_dir("singularity_bug05_token_tombstone_eq");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        let future_exp = unix_now() as i64 + 86_400;
+        let make_tok = |updated_unix: u64, secret: &str| EncryptedAuthTokenRecord {
+            id: "tok-1".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "__Secure-1PSID".into(),
+            secret_value: secret.into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: Some(future_exp),
+            updated_unix,
+            kind: "cookie_session".into(),
+        };
+
+        store.upsert_token(make_tok(2000, "initial-secret")).unwrap();
+        assert_eq!(store.tokens.sessions.len(), 1);
+
+        let removed = store.remove_tokens_by_provider_or_id("tok-1").unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.tokens.sessions.is_empty());
+
+        // An in-flight upsert carrying the revoked token at the exact same updated_unix must NOT resurrect it.
+        store.upsert_token(make_tok(2000, "initial-secret")).unwrap();
+        assert!(
+            store.tokens.sessions.is_empty(),
+            "upsert_token must not resurrect a revoked token at equal updated_unix"
+        );
+        let reopened = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert!(
+            reopened.tokens.sessions.is_empty(),
+            "reopened store must not contain a token resurrected at equal updated_unix"
+        );
+
+        // An older stale upsert must also remain rejected.
+        store.upsert_token(make_tok(1999, "older-secret")).unwrap();
+        assert!(store.tokens.sessions.is_empty());
+
+        // A strictly newer re-login (updated_unix = 2001) MUST succeed and persist to disk.
+        store.upsert_token(make_tok(2001, "relogin-secret")).unwrap();
+        assert_eq!(store.tokens.sessions.len(), 1);
+        assert_eq!(store.tokens.sessions[0].updated_unix, 2001);
+        assert_eq!(store.tokens.sessions[0].secret_value, "relogin-secret");
+
+        let reopened_after_relogin = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        assert_eq!(reopened_after_relogin.tokens.sessions.len(), 1);
+        assert_eq!(
+            reopened_after_relogin.tokens.sessions[0].secret_value,
+            "relogin-secret"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
 }
