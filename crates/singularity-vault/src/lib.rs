@@ -88,6 +88,7 @@ pub struct SingularityVault {
     kdf_config: Argon2idConfig,
     vault_id: String,
     v1_projection_cache: std::sync::OnceLock<VaultPlaintextPayload>,
+    domain_index_cache: std::sync::OnceLock<matcher::VaultDomainIndex>,
     unlocked_v2: Option<VaultPlaintextPayloadV2>,
     active_dek: Option<DataEncryptionKey>,
     dek_slots: Vec<WrappedDekSlot>,
@@ -122,6 +123,7 @@ impl SingularityVault {
             kdf_config,
             vault_id: generate_random_hex_id("vault"),
             v1_projection_cache: std::sync::OnceLock::new(),
+            domain_index_cache: std::sync::OnceLock::new(),
             unlocked_v2: Some(VaultPlaintextPayloadV2::default()),
             active_dek: Some(DataEncryptionKey::generate()),
             dek_slots: Vec::new(),
@@ -135,6 +137,7 @@ impl SingularityVault {
             kdf_config,
             vault_id: generate_random_hex_id("vault"),
             v1_projection_cache: std::sync::OnceLock::new(),
+            domain_index_cache: std::sync::OnceLock::new(),
             unlocked_v2: None,
             active_dek: None,
             dek_slots: Vec::new(),
@@ -159,6 +162,7 @@ impl SingularityVault {
     /// active DEK, and step-up reauth tokens in memory.
     pub fn lock(&mut self) {
         let _ = self.v1_projection_cache.take();
+        let _ = self.domain_index_cache.take();
         self.unlocked_v2 = None;
         self.active_dek = None;
         if let Some(ref mut g) = self.reauth_guard {
@@ -169,14 +173,17 @@ impl SingularityVault {
 
     pub fn reset_unlocked_empty(&mut self) {
         let _ = self.v1_projection_cache.take();
+        let _ = self.domain_index_cache.take();
         self.unlocked_v2 = Some(VaultPlaintextPayloadV2::default());
         self.active_dek = Some(DataEncryptionKey::generate());
         self.dek_slots.clear();
         self.reauth_guard = None;
     }
 
+    /// Invalidates all derived read caches (V1 projection + non-secret domain routing index).
     fn invalidate_v1_projection(&mut self) {
         let _ = self.v1_projection_cache.take();
+        let _ = self.domain_index_cache.take();
     }
 
     // ========================================================================
@@ -764,27 +771,19 @@ impl SingularityVault {
     // ========================================================================
 
     pub fn match_for_uri(&self, target_uri: &str) -> Result<Vec<UriMatchResult<'_>>, String> {
-        Ok(match_items_for_uri(&self.v2_payload()?.items, target_uri))
+        let v2 = self.v2_payload()?;
+        let index = self
+            .domain_index_cache
+            .get_or_init(|| matcher::VaultDomainIndex::build(&v2.items, &v2.passkeys));
+        Ok(index.match_items(&v2.items, target_uri))
     }
 
     pub fn assess_uri_phishing(&self, candidate_uri: &str) -> Result<PhishingAssessment, String> {
         let v2 = self.v2_payload()?;
-        let login_uris = v2.items.iter().filter(|item| !item.is_trashed()).flat_map(|item| {
-            if let VaultItemKind::Login(ref l) = item.kind {
-                l.uris.as_slice()
-            } else {
-                &[]
-            }
-        }).map(|u| u.uri.as_str());
-        let passkey_rps = v2
-            .passkeys
-            .iter()
-            .filter(|pk| !pk.is_trashed())
-            .map(|pk| pk.rp_id.as_str());
-        Ok(matcher::assess_phishing_risk_refs(
-            candidate_uri,
-            login_uris.chain(passkey_rps),
-        ))
+        let index = self
+            .domain_index_cache
+            .get_or_init(|| matcher::VaultDomainIndex::build(&v2.items, &v2.passkeys));
+        Ok(index.assess_phishing(candidate_uri))
     }
 
     pub fn search_items(
@@ -1837,5 +1836,460 @@ mod tests {
         assert!(matches!(err, Err(VaultCryptoError::StreamAttachmentError(_))));
         assert!(vault.v2_payload().unwrap().attachments.is_empty());
         assert!(vault.unseal_attachment("att-orphan").is_err());
+    }
+
+    #[test]
+    fn test_opt05_vault_domain_index_2000_logins_exact_parity_and_invalidation() {
+        let now = 1_760_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+        assert!(
+            vault.domain_index_cache.get().is_none(),
+            "domain_index_cache must start uninitialized"
+        );
+
+        let reference_phishing = |vault: &SingularityVault, candidate_uri: &str| {
+            let v2 = vault.v2_payload().unwrap();
+            let login_uris = v2
+                .items
+                .iter()
+                .filter(|item| !item.is_trashed())
+                .flat_map(|item| {
+                    if let VaultItemKind::Login(ref l) = item.kind {
+                        l.uris.as_slice()
+                    } else {
+                        &[]
+                    }
+                })
+                .map(|u| u.uri.as_str());
+            let passkey_rps = v2
+                .passkeys
+                .iter()
+                .filter(|pk| !pk.is_trashed())
+                .map(|pk| pk.rp_id.as_str());
+            matcher::assess_phishing_risk_refs(candidate_uri, login_uris.chain(passkey_rps))
+        };
+
+        let assert_query_parity = |vault: &SingularityVault, query: &str| {
+            let cached_matches = vault.match_for_uri(query).unwrap();
+            let ref_matches = match_items_for_uri(vault.items().unwrap(), query);
+            let cached_sig: Vec<(&str, &str, UriMatchRule, u16)> = cached_matches
+                .iter()
+                .map(|m| (m.item.id.as_str(), m.matched_uri.as_str(), m.match_rule, m.score))
+                .collect();
+            let ref_sig: Vec<(&str, &str, UriMatchRule, u16)> = ref_matches
+                .iter()
+                .map(|m| (m.item.id.as_str(), m.matched_uri.as_str(), m.match_rule, m.score))
+                .collect();
+            assert_eq!(
+                cached_sig, ref_sig,
+                "match_for_uri parity mismatch for query {:?}",
+                query
+            );
+
+            let cached_phish = vault.assess_uri_phishing(query).unwrap();
+            let ref_phish = reference_phishing(vault, query);
+            assert_eq!(
+                cached_phish, ref_phish,
+                "assess_uri_phishing parity mismatch for query {:?}",
+                query
+            );
+        };
+
+        let make_login = |id: &str, name: &str, uris: Vec<VaultUriEntry>, favorite: bool| {
+            let mut lp = LoginPayload::default();
+            lp.username = format!("user-{}@example.test", id);
+            lp.password = format!("Secret#{}!2026", id);
+            lp.uris = uris;
+            let mut item = VaultItem::new(id, name, VaultItemKind::Login(lp), now);
+            item.favorite = favorite;
+            item
+        };
+
+        // Anchor brand & edge-case logins covering every UriMatchRule, PSL, IP/localhost, Unicode, overflow len
+        let special_items = vec![
+            make_login(
+                "sp-github-base",
+                "GitHub Main",
+                vec![
+                    VaultUriEntry::new("https://github.com", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("https://never.github.com", UriMatchRule::Never),
+                ],
+                false,
+            ),
+            make_login(
+                "sp-github-exact",
+                "GitHub Gist Exact",
+                vec![
+                    VaultUriEntry::new("https://gist.github.com/login", UriMatchRule::Exact),
+                    VaultUriEntry::new("https://portal.github.com/admin", UriMatchRule::StartsWith),
+                ],
+                true,
+            ),
+            make_login(
+                "sp-github-tie-a",
+                "GitHub Tie",
+                vec![VaultUriEntry::new("https://github.com", UriMatchRule::BaseDomain)],
+                true,
+            ),
+            make_login(
+                "sp-github-tie-b",
+                "github tie",
+                vec![VaultUriEntry::new("https://github.com", UriMatchRule::BaseDomain)],
+                true,
+            ),
+            make_login(
+                "sp-paypal",
+                "PayPal Primary",
+                vec![
+                    VaultUriEntry::new("https://www.paypal.com/signin", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("https://never.paypal.com/x", UriMatchRule::Never),
+                ],
+                true,
+            ),
+            make_login(
+                "sp-apple",
+                "Apple ID",
+                vec![VaultUriEntry::new("https://apple.com", UriMatchRule::BaseDomain)],
+                false,
+            ),
+            make_login(
+                "sp-modern",
+                "Modern Portal",
+                vec![VaultUriEntry::new("https://modern.com", UriMatchRule::BaseDomain)],
+                false,
+            ),
+            make_login(
+                "sp-host-port",
+                "Host Port Service",
+                vec![
+                    VaultUriEntry::new("https://app.hostonly.example:8443", UriMatchRule::Host),
+                    VaultUriEntry::new("http://127.0.0.1:8080/admin", UriMatchRule::StartsWith),
+                    VaultUriEntry::new("https://[::1]:8443/app", UriMatchRule::Exact),
+                    VaultUriEntry::new("http://localhost:3000", UriMatchRule::Host),
+                ],
+                false,
+            ),
+            make_login(
+                "sp-glob",
+                "Corp Internal Glob",
+                vec![
+                    VaultUriEntry::new(
+                        "https://*.corp-internal.example/panel/*",
+                        UriMatchRule::GlobRegex,
+                    ),
+                    VaultUriEntry::new("https://github.com", UriMatchRule::BaseDomain),
+                ],
+                false,
+            ),
+            make_login(
+                "sp-regex",
+                "Edge Regex",
+                vec![VaultUriEntry::new(
+                    r"^https://(eu|us)\.edge\.example\.net/v[0-9]+/auth$",
+                    UriMatchRule::GlobRegex,
+                )],
+                false,
+            ),
+            make_login(
+                "sp-unicode-short",
+                "Unicode & Short",
+                vec![
+                    VaultUriEntry::new("https://münchen.de/login", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("https://io.dev", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("https://four.net", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("ftp://files.github.com/pub", UriMatchRule::BaseDomain),
+                ],
+                false,
+            ),
+            make_login(
+                "sp-overflow-len",
+                "Very Long Domain",
+                vec![VaultUriEntry::new(
+                    "https://abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345.example",
+                    UriMatchRule::BaseDomain,
+                )],
+                false,
+            ),
+            make_login(
+                "sp-trashed",
+                "Trashed Login",
+                vec![
+                    VaultUriEntry::new("https://trashed-only.example/login", UriMatchRule::BaseDomain),
+                    VaultUriEntry::new("https://github.com/trashed", UriMatchRule::Exact),
+                ],
+                true,
+            ),
+        ];
+
+        for item in special_items {
+            vault.upsert_item(item, now).unwrap();
+        }
+        assert!(vault.trash_item("sp-trashed", now + 1).unwrap());
+
+        // Populate remaining logins up to 2,000 total Login items across diverse rules, TLDs, PSLs
+        let bulk_count = 2_000usize - vault.items().unwrap().len();
+        for i in 0..bulk_count {
+            let (uri, rule) = match i % 7 {
+                0 => (
+                    format!("https://service{:04}.example.com/login", i),
+                    UriMatchRule::BaseDomain,
+                ),
+                1 => (
+                    format!("https://app.tenant{:04}.co.uk/auth", i),
+                    UriMatchRule::BaseDomain,
+                ),
+                2 => (
+                    format!("https://team{:04}.github.io/portal", i),
+                    UriMatchRule::Host,
+                ),
+                3 => (
+                    format!("https://vault{:04}.org/account/login", i),
+                    UriMatchRule::StartsWith,
+                ),
+                4 => (
+                    format!("https://exact{:04}.net/signin", i),
+                    UriMatchRule::Exact,
+                ),
+                5 => (
+                    format!("https://bucket{:04}.s3.amazonaws.com/console", i),
+                    UriMatchRule::BaseDomain,
+                ),
+                _ => (
+                    format!("https://never{:04}.invalid/login", i),
+                    UriMatchRule::Never,
+                ),
+            };
+            let fav = i % 13 == 0;
+            vault
+                .upsert_item(
+                    make_login(
+                        &format!("bulk-{:04}", i),
+                        &format!("Bulk Service {:04}", i),
+                        vec![VaultUriEntry::new(uri, rule)],
+                        fav,
+                    ),
+                    now + 2,
+                )
+                .unwrap();
+        }
+        assert_eq!(vault.items().unwrap().len(), 2_000);
+
+        // Add passkeys (including a trashed passkey)
+        vault
+            .enroll_passkey_v2(
+                "passkey-only.io",
+                "Passkey Only",
+                "alice@passkey-only.io",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                None,
+                now + 3,
+            )
+            .unwrap();
+        vault
+            .enroll_passkey_v2(
+                "webauthn-bank.com",
+                "WebAuthn Bank",
+                "alice@webauthn-bank.com",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                None,
+                now + 3,
+            )
+            .unwrap();
+        vault
+            .enroll_passkey_v2(
+                "github.com",
+                "GitHub",
+                "alice@github.com",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                Some("sp-github-base".into()),
+                now + 3,
+            )
+            .unwrap();
+        let trashed_pk = vault
+            .enroll_passkey_v2(
+                "trashed-pk.org",
+                "Trashed PK",
+                "alice@trashed-pk.org",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                None,
+                now + 3,
+            )
+            .unwrap();
+        assert!(vault
+            .signal_unknown_credential("trashed-pk.org", &trashed_pk.credential_id_hex, now + 4)
+            .unwrap());
+
+        // Cache must still be lazy (not built during 2,000 mutations!)
+        assert!(
+            vault.domain_index_cache.get().is_none(),
+            "mutations must never eagerly populate domain_index_cache"
+        );
+
+        let queries = [
+            "https://github.com/login",
+            "https://gist.github.com/login",
+            "https://gist.github.com/login/",
+            "https://portal.github.com/admin/users",
+            "https://portal.github.com/admin-evil",
+            "https://sub.github.com/org",
+            "http://github.com/login",
+            "https://www.paypal.com/signin",
+            "https://paypal.cm/login",
+            "https://github.evil/login",
+            "https://github.superlongspoofedtld/login",
+            "https://githab.com/login",
+            "https://githbu.com/login",
+            "https://githubcom/login",
+            "https://xn--pple-43d.com/signin",
+            "https://paypa1.com/login",
+            "https://rn0dern.com/login",
+            "https://app.hostonly.example:8443/dashboard",
+            "https://app.hostonly.example:9443/dashboard",
+            "http://127.0.0.1:8080/admin/panel",
+            "https://[::1]:8443/app",
+            "http://localhost:3000/dev",
+            "https://eu.corp-internal.example/panel/dash",
+            "https://us.edge.example.net/v42/auth",
+            "https://deep.sub.tenant0001.co.uk/home",
+            "https://team0002.github.io/portal",
+            "https://vault0003.org/account/login/step2",
+            "https://exact0004.net/signin",
+            "https://bucket0005.s3.amazonaws.com/console",
+            "https://never0006.invalid/login",
+            "https://xn--mnchen-3ya.de/login",
+            "https://xn--mnchen-3ya.org/login",
+            "https://four.org/login",
+            "https://foux.net/login",
+            "https://passkey-only.io/login",
+            "https://passkey-on1y.io/login",
+            "https://passkey-only.evil/login",
+            "https://webauthn-bamk.com/login",
+            "https://trashed-only.example/login",
+            "https://trashed-pk.evil/login",
+            "https://abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234X.example/login",
+            "https://completely-unknown-domain-99999.org/login",
+            "ftp://files.github.com/pub",
+            "not-a-valid-uri",
+            "",
+        ];
+
+        for query in queries {
+            assert_query_parity(&vault, query);
+        }
+        assert!(
+            vault.domain_index_cache.get().is_some(),
+            "queries must populate OnceLock<VaultDomainIndex>"
+        );
+
+        // Explicit Wave A BUG-04 TLD spoofing verification via cached VaultDomainIndex
+        assert!(vault.assess_uri_phishing("https://paypal.cm/login").unwrap().is_suspicious);
+        assert!(vault.assess_uri_phishing("https://github.evil/login").unwrap().is_suspicious);
+
+        // Mutation 1: upsert_item invalidates cache immediately and updates results
+        vault
+            .upsert_item(
+                make_login(
+                    "mut-fresh",
+                    "Fresh Added",
+                    vec![VaultUriEntry::new(
+                        "https://fresh-added.dev/login",
+                        UriMatchRule::Exact,
+                    )],
+                    true,
+                ),
+                now + 10,
+            )
+            .unwrap();
+        assert!(vault.domain_index_cache.get().is_none());
+        assert_eq!(
+            vault.match_for_uri("https://fresh-added.dev/login").unwrap().len(),
+            1
+        );
+        assert_query_parity(&vault, "https://fresh-added.dev/login");
+        assert_query_parity(&vault, "https://fresh-added.evil/login");
+        assert!(vault
+            .assess_uri_phishing("https://fresh-added.evil/login")
+            .unwrap()
+            .is_suspicious);
+
+        // Mutation 2: trash_item invalidates cache immediately
+        assert!(vault.trash_item("mut-fresh", now + 20).unwrap());
+        assert!(vault.domain_index_cache.get().is_none());
+        assert!(vault
+            .match_for_uri("https://fresh-added.dev/login")
+            .unwrap()
+            .is_empty());
+        assert_query_parity(&vault, "https://fresh-added.dev/login");
+        assert_query_parity(&vault, "https://fresh-added.evil/login");
+        assert!(!vault
+            .assess_uri_phishing("https://fresh-added.evil/login")
+            .unwrap()
+            .is_suspicious);
+
+        // Mutation 3: restore_item invalidates cache immediately
+        assert!(vault.restore_item("mut-fresh", now + 30).unwrap());
+        assert!(vault.domain_index_cache.get().is_none());
+        assert_eq!(
+            vault.match_for_uri("https://fresh-added.dev/login").unwrap().len(),
+            1
+        );
+        assert_query_parity(&vault, "https://fresh-added.dev/login");
+        assert_query_parity(&vault, "https://fresh-added.evil/login");
+
+        // Mutation 4: enroll_passkey_v2 invalidates cache immediately
+        let fresh_pk = vault
+            .enroll_passkey_v2(
+                "new-passkey-rp.dev",
+                "New Passkey RP",
+                "alice@new-passkey-rp.dev",
+                "Alice",
+                PasskeyAlgorithm::Ed25519,
+                None,
+                now + 40,
+            )
+            .unwrap();
+        assert!(vault.domain_index_cache.get().is_none());
+        assert_query_parity(&vault, "https://new-passkey-rp.evil/login");
+        assert!(vault
+            .assess_uri_phishing("https://new-passkey-rp.evil/login")
+            .unwrap()
+            .is_suspicious);
+
+        // Mutation 5: signal_unknown_credential (trash passkey) invalidates cache immediately
+        assert!(vault
+            .signal_unknown_credential(
+                "new-passkey-rp.dev",
+                &fresh_pk.credential_id_hex,
+                now + 50
+            )
+            .unwrap());
+        assert!(vault.domain_index_cache.get().is_none());
+        assert_query_parity(&vault, "https://new-passkey-rp.evil/login");
+        assert!(!vault
+            .assess_uri_phishing("https://new-passkey-rp.evil/login")
+            .unwrap()
+            .is_suspicious);
+
+        // Mutation 6: delete_item_permanently invalidates cache immediately
+        assert!(vault.delete_item_permanently("mut-fresh", now + 60).unwrap());
+        assert!(vault.domain_index_cache.get().is_none());
+        assert_query_parity(&vault, "https://fresh-added.dev/login");
+        assert_query_parity(&vault, "https://fresh-added.evil/login");
+
+        // Lock drops domain_index_cache completely (zero residual metadata after lock)
+        assert!(vault.domain_index_cache.get().is_some());
+        vault.lock();
+        assert!(vault.is_locked());
+        assert!(
+            vault.domain_index_cache.get().is_none(),
+            "lock() must immediately drop domain_index_cache"
+        );
+        assert!(vault.match_for_uri("https://github.com/login").is_err());
+        assert!(vault.assess_uri_phishing("https://github.com/login").is_err());
+        assert!(vault.domain_index_cache.get().is_none());
     }
 }

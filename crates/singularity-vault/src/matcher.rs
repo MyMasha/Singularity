@@ -2,10 +2,11 @@
 //! Anti-Phishing Engine, Levenshtein Typosquatting Detector, and Unlocked Vault Fuzzy Search.
 
 use crate::format::{VaultItem, VaultItemKind};
+use crate::passkey::StoredPasskeyCredential;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Matching strategy for a URI attached to a vault login item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -842,6 +843,47 @@ pub struct UriMatchResult<'a> {
     pub score: u16,
 }
 
+#[inline]
+fn evaluate_login_item_for_uri<'a>(
+    item: &'a VaultItem,
+    target_trimmed: &str,
+    target_parsed: Option<&ParsedUriRef<'_>>,
+    target_etld_str: Option<&str>,
+) -> Option<UriMatchResult<'a>> {
+    if item.is_trashed() {
+        return None;
+    }
+    let VaultItemKind::Login(ref login) = item.kind else {
+        return None;
+    };
+
+    let mut best: Option<(&str, UriMatchRule, u16)> = None;
+    for entry in &login.uris {
+        if matches_uri_rule_with_parsed_target(
+            &entry.uri,
+            entry.match_rule,
+            target_trimmed,
+            target_parsed,
+            target_etld_str,
+        ) {
+            let mut score = u16::from(entry.match_rule.specificity_score());
+            if item.favorite {
+                score += 10;
+            }
+            if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                best = Some((entry.uri.as_str(), entry.match_rule, score));
+            }
+        }
+    }
+
+    best.map(|(matched_uri, match_rule, score)| UriMatchResult {
+        item,
+        matched_uri: matched_uri.to_string(),
+        match_rule,
+        score,
+    })
+}
+
 /// Matches all active (non-trashed) `Login` items against `target_uri` across all their URIs,
 /// sorted by match specificity descending (with favorites boosted).
 pub fn match_items_for_uri<'a>(
@@ -855,39 +897,10 @@ pub fn match_items_for_uri<'a>(
 
     let mut results = Vec::new();
     for item in items {
-        if item.is_trashed() {
-            continue;
-        }
-        let VaultItemKind::Login(ref login) = item.kind else {
-            continue;
-        };
-
-        let mut best: Option<(&str, UriMatchRule, u16)> = None;
-        for entry in &login.uris {
-            if matches_uri_rule_with_parsed_target(
-                &entry.uri,
-                entry.match_rule,
-                target_trimmed,
-                target_parsed.as_ref(),
-                target_etld_str,
-            ) {
-                let mut score = u16::from(entry.match_rule.specificity_score());
-                if item.favorite {
-                    score += 10;
-                }
-                if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
-                    best = Some((entry.uri.as_str(), entry.match_rule, score));
-                }
-            }
-        }
-
-        if let Some((matched_uri, match_rule, score)) = best {
-            results.push(UriMatchResult {
-                item,
-                matched_uri: matched_uri.to_string(),
-                match_rule,
-                score,
-            });
+        if let Some(matched) =
+            evaluate_login_item_for_uri(item, target_trimmed, target_parsed.as_ref(), target_etld_str)
+        {
+            results.push(matched);
         }
     }
 
@@ -1277,20 +1290,59 @@ pub fn assess_phishing_risk(
     )
 }
 
-/// Zero-copy iterator variant of [`assess_phishing_risk`] avoiding `Vec<String>` cloning at callers.
-pub(crate) fn assess_phishing_risk_refs<'a>(
+#[inline]
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
+/// Computes a 64-bit ASCII character-presence bitmask for O(1) Levenshtein lower-bound filtering.
+/// Only used when both compared strings are ASCII.
+#[inline]
+fn ascii_char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        let bit = match b {
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'0'..=b'9' => 26 + u32::from(b - b'0'),
+            b'-' => 36,
+            b'.' => 37,
+            _ => 38,
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+#[inline]
+fn ascii_mask_lower_bound(a: u64, b: u64) -> usize {
+    let only_a = (a & !b).count_ones() as usize;
+    let only_b = (b & !a).count_ones() as usize;
+    only_a.max(only_b)
+}
+
+struct CandidatePhishingContext<'a> {
+    parsed: ParsedUriRef<'a>,
+    decoded_unicode_host: String,
+    risks: Vec<PhishingRiskKind>,
+    risk_score: u8,
+}
+
+fn prepare_candidate_phishing(
     candidate_uri: &str,
-    known_vault_domains: impl IntoIterator<Item = &'a str>,
-) -> PhishingAssessment {
+) -> Result<CandidatePhishingContext<'_>, PhishingAssessment> {
     let Some(parsed) = parse_uri_ref(candidate_uri) else {
-        return PhishingAssessment {
+        return Err(PhishingAssessment {
             candidate_host: candidate_uri.to_string(),
             decoded_unicode_host: candidate_uri.to_string(),
             normalized_skeleton: String::new(),
             is_suspicious: true,
             risk_score: 50,
             risks: Vec::new(),
-        };
+        });
     };
 
     let mut risks = Vec::new();
@@ -1365,20 +1417,30 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
         parsed.host.as_ref().to_string()
     };
 
-    let parsed_etld = parsed.etld_plus_one();
-    let decoded_etld = compute_etld_plus_one_cow(&decoded_unicode_host, parsed.is_ip);
+    Ok(CandidatePhishingContext {
+        parsed,
+        decoded_unicode_host,
+        risks,
+        risk_score,
+    })
+}
+
+/// Zero-copy iterator variant of [`assess_phishing_risk`] avoiding `Vec<String>` cloning at callers.
+pub(crate) fn assess_phishing_risk_refs<'a>(
+    candidate_uri: &str,
+    known_vault_domains: impl IntoIterator<Item = &'a str>,
+) -> PhishingAssessment {
+    let mut ctx = match prepare_candidate_phishing(candidate_uri) {
+        Ok(c) => c,
+        Err(early) => return early,
+    };
+
+    let parsed_etld = ctx.parsed.etld_plus_one();
+    let decoded_etld = compute_etld_plus_one_cow(&ctx.decoded_unicode_host, ctx.parsed.is_ip);
     let cand_skeleton = confusable_skeleton(decoded_etld.as_ref());
     let cand_label = decoded_etld.split('.').next().unwrap_or(decoded_etld.as_ref());
-    let cand_etld_chars = if decoded_etld.is_ascii() {
-        decoded_etld.len()
-    } else {
-        decoded_etld.chars().count()
-    };
-    let cand_label_chars = if cand_label.is_ascii() {
-        cand_label.len()
-    } else {
-        cand_label.chars().count()
-    };
+    let cand_etld_chars = char_len(decoded_etld.as_ref());
+    let cand_label_chars = char_len(cand_label);
 
     // Compare against known vault domains with O(1) dedup via HashSet<Cow<'a, str>>
     let mut seen_known: HashSet<Cow<'a, str>> = HashSet::new();
@@ -1397,18 +1459,14 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
         if parsed_etld.as_ref() != known_etld_str && decoded_etld.as_ref() != known_etld_str {
             confusable_skeleton_into(known_etld_str, &mut known_skeleton_buf);
             if !cand_skeleton.is_empty() && cand_skeleton == known_skeleton_buf {
-                risks.push(PhishingRiskKind::ConfusableSkeletonMatch {
+                ctx.risks.push(PhishingRiskKind::ConfusableSkeletonMatch {
                     legitimate_domain: known_etld_str.to_owned(),
                 });
-                risk_score = risk_score.saturating_add(80);
+                ctx.risk_score = ctx.risk_score.saturating_add(80);
             } else {
                 // Check Levenshtein typosquatting on the registrable label (before TLD) and full eTLD+1
                 let known_label = known_etld_str.split('.').next().unwrap_or(known_etld_str);
-                let known_label_chars = if known_label.is_ascii() {
-                    known_label.len()
-                } else {
-                    known_label.chars().count()
-                };
+                let known_label_chars = char_len(known_label);
                 let max_typo_dist = if known_label_chars >= 6 {
                     2
                 } else if known_label_chars >= 4 {
@@ -1417,11 +1475,7 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
                     0
                 };
                 if max_typo_dist > 0 {
-                    let known_etld_chars = if known_etld_str.is_ascii() {
-                        known_etld_str.len()
-                    } else {
-                        known_etld_str.chars().count()
-                    };
+                    let known_etld_chars = char_len(known_etld_str);
                     let full_dist = if cand_etld_chars.abs_diff(known_etld_chars) > max_typo_dist {
                         usize::MAX
                     } else {
@@ -1442,12 +1496,12 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
                         full_dist.min(label_dist)
                     };
                     if best_dist > 0 && best_dist <= max_typo_dist {
-                        risks.push(PhishingRiskKind::Typosquatting {
+                        ctx.risks.push(PhishingRiskKind::Typosquatting {
                             legitimate_domain: known_etld_str.to_owned(),
                             distance: best_dist,
                         });
-                        risk_score =
-                            risk_score.saturating_add(if best_dist == 1 { 60 } else { 40 });
+                        ctx.risk_score =
+                            ctx.risk_score.saturating_add(if best_dist == 1 { 60 } else { 40 });
                     }
                 }
             }
@@ -1456,14 +1510,460 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
         seen_known.insert(known_etld);
     }
 
-    let capped_score = risk_score.min(100);
+    let capped_score = ctx.risk_score.min(100);
     PhishingAssessment {
-        candidate_host: parsed.host.into_owned(),
-        decoded_unicode_host,
+        candidate_host: ctx.parsed.host.into_owned(),
+        decoded_unicode_host: ctx.decoded_unicode_host,
         normalized_skeleton: cand_skeleton,
-        is_suspicious: !risks.is_empty(),
+        is_suspicious: !ctx.risks.is_empty(),
         risk_score: capped_score,
-        risks,
+        risks: ctx.risks,
+    }
+}
+
+// --- Cached Non-Secret Vault Domain & Anti-Phishing Index ---
+
+const SMALL_LEN_BUCKET_MAX: usize = 64;
+
+#[derive(Default)]
+struct LengthBuckets {
+    small: Vec<Vec<usize>>,
+    overflow: HashMap<usize, Vec<usize>>,
+}
+
+impl LengthBuckets {
+    fn push(&mut self, len: usize, idx: usize) {
+        if len <= SMALL_LEN_BUCKET_MAX {
+            if self.small.len() <= len {
+                self.small.resize_with(len + 1, Vec::new);
+            }
+            self.small[len].push(idx);
+        } else {
+            self.overflow.entry(len).or_default().push(idx);
+        }
+    }
+
+    #[inline]
+    fn get(&self, len: usize) -> &[usize] {
+        if len <= SMALL_LEN_BUCKET_MAX {
+            self.small.get(len).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            self.overflow.get(&len).map(Vec::as_slice).unwrap_or(&[])
+        }
+    }
+}
+
+struct IndexedKnownDomain {
+    etld_plus_one: String,
+    label_len_bytes: usize,
+    etld_char_len: usize,
+    label_char_len: usize,
+    max_typo_dist: u8,
+    etld_ascii: bool,
+    label_ascii: bool,
+    etld_mask: u64,
+    label_mask: u64,
+    skeleton: String,
+}
+
+impl IndexedKnownDomain {
+    #[inline]
+    fn label(&self) -> &str {
+        &self.etld_plus_one[..self.label_len_bytes]
+    }
+}
+
+/// Cached non-secret domain routing and anti-phishing index for an unlocked vault.
+///
+/// Stores ONLY public URI/domain routing metadata (`eTLD+1`, length buckets, confusable skeletons,
+/// and item indices) — never usernames, passwords, TOTP seeds, notes, or cryptographic keys.
+pub(crate) struct VaultDomainIndex {
+    login_items_by_etld: HashMap<String, Vec<usize>>,
+    glob_regex_items: Vec<usize>,
+    known_domains: Vec<IndexedKnownDomain>,
+    skeleton_index: HashMap<String, Vec<usize>>,
+    by_etld_len: LengthBuckets,
+    by_label_len: LengthBuckets,
+}
+
+impl VaultDomainIndex {
+    pub(crate) fn build(items: &[VaultItem], passkeys: &[StoredPasskeyCredential]) -> Self {
+        let mut login_items_by_etld: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut glob_regex_items: Vec<usize> = Vec::new();
+        let mut known_domains: Vec<IndexedKnownDomain> = Vec::new();
+        let mut skeleton_index: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_etld_len = LengthBuckets::default();
+        let mut by_label_len = LengthBuckets::default();
+        let mut seen_known: HashSet<String> = HashSet::new();
+
+        let mut register_known_domain = |known_etld: Cow<'_, str>| {
+            if seen_known.contains(known_etld.as_ref()) {
+                return;
+            }
+            let etld_plus_one = known_etld.into_owned();
+            seen_known.insert(etld_plus_one.clone());
+
+            let label_len_bytes = etld_plus_one.find('.').unwrap_or(etld_plus_one.len());
+            let label = &etld_plus_one[..label_len_bytes];
+            let etld_ascii = etld_plus_one.is_ascii();
+            let label_ascii = label.is_ascii();
+            let etld_char_len = char_len(&etld_plus_one);
+            let label_char_len = char_len(label);
+            let max_typo_dist: u8 = if label_char_len >= 6 {
+                2
+            } else if label_char_len >= 4 {
+                1
+            } else {
+                0
+            };
+            let etld_mask = if etld_ascii {
+                ascii_char_mask(&etld_plus_one)
+            } else {
+                0
+            };
+            let label_mask = if label_ascii {
+                ascii_char_mask(label)
+            } else {
+                0
+            };
+            let skeleton = confusable_skeleton(&etld_plus_one);
+
+            let domain_idx = known_domains.len();
+            if !skeleton.is_empty() {
+                skeleton_index
+                    .entry(skeleton.clone())
+                    .or_default()
+                    .push(domain_idx);
+            }
+            if max_typo_dist > 0 {
+                by_etld_len.push(etld_char_len, domain_idx);
+                by_label_len.push(label_char_len, domain_idx);
+            }
+            known_domains.push(IndexedKnownDomain {
+                etld_plus_one,
+                label_len_bytes,
+                etld_char_len,
+                label_char_len,
+                max_typo_dist,
+                etld_ascii,
+                label_ascii,
+                etld_mask,
+                label_mask,
+                skeleton,
+            });
+        };
+
+        for (idx, item) in items.iter().enumerate() {
+            if item.is_trashed() {
+                continue;
+            }
+            let VaultItemKind::Login(ref login) = item.kind else {
+                continue;
+            };
+
+            let mut has_glob_regex = false;
+            for entry in &login.uris {
+                let parsed = parse_uri_ref(&entry.uri);
+                match entry.match_rule {
+                    UriMatchRule::Never => {}
+                    UriMatchRule::GlobRegex => {
+                        if !entry.uri.trim().is_empty() {
+                            has_glob_regex = true;
+                        }
+                    }
+                    UriMatchRule::BaseDomain
+                    | UriMatchRule::Host
+                    | UriMatchRule::StartsWith
+                    | UriMatchRule::Exact => {
+                        if let Some(ref p) = parsed {
+                            if matches!(p.scheme.as_deref(), Some("https") | Some("http") | None) {
+                                let etld = p.etld_plus_one();
+                                let bucket =
+                                    if let Some(b) = login_items_by_etld.get_mut(etld.as_ref()) {
+                                        b
+                                    } else {
+                                        login_items_by_etld
+                                            .entry(etld.into_owned())
+                                            .or_default()
+                                    };
+                                if bucket.last() != Some(&idx) {
+                                    bucket.push(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Register every parseable URI on active Login items in exact vault order.
+                if let Some(p) = parsed {
+                    register_known_domain(p.into_etld_plus_one());
+                }
+            }
+
+            if has_glob_regex {
+                glob_regex_items.push(idx);
+            }
+        }
+
+        for pk in passkeys {
+            if pk.is_trashed() {
+                continue;
+            }
+            if let Some(p) = parse_uri_ref(&pk.rp_id) {
+                register_known_domain(p.into_etld_plus_one());
+            }
+        }
+
+        Self {
+            login_items_by_etld,
+            glob_regex_items,
+            known_domains,
+            skeleton_index,
+            by_etld_len,
+            by_label_len,
+        }
+    }
+
+    /// Matches active `Login` items in `items` against `target_uri` using O(1) `eTLD+1` lookup
+    /// merged with `GlobRegex` candidates, preserving exact parity with [`match_items_for_uri`].
+    pub(crate) fn match_items<'a>(
+        &self,
+        items: &'a [VaultItem],
+        target_uri: &str,
+    ) -> Vec<UriMatchResult<'a>> {
+        let target_trimmed = target_uri.trim();
+        let target_parsed = parse_uri_ref(target_trimmed);
+        let target_etld = target_parsed.as_ref().map(|t| t.etld_plus_one());
+        let target_etld_str = target_etld.as_deref();
+
+        let etld_candidates: &[usize] = target_etld_str
+            .and_then(|etld| self.login_items_by_etld.get(etld))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let glob_candidates: &[usize] = self.glob_regex_items.as_slice();
+
+        let mut results = Vec::new();
+        let mut eval_idx = |idx: usize| {
+            if let Some(item) = items.get(idx) {
+                if let Some(matched) = evaluate_login_item_for_uri(
+                    item,
+                    target_trimmed,
+                    target_parsed.as_ref(),
+                    target_etld_str,
+                ) {
+                    results.push(matched);
+                }
+            }
+        };
+
+        // Two-pointer sorted merge over ascending index slices: zero-alloc deduplication and
+        // preserves original `items` order for deterministic tie-breaking under stable sort.
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < etld_candidates.len() && j < glob_candidates.len() {
+            let a = etld_candidates[i];
+            let b = glob_candidates[j];
+            match a.cmp(&b) {
+                Ordering::Less => {
+                    eval_idx(a);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    eval_idx(b);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    eval_idx(a);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        while i < etld_candidates.len() {
+            eval_idx(etld_candidates[i]);
+            i += 1;
+        }
+        while j < glob_candidates.len() {
+            eval_idx(glob_candidates[j]);
+            j += 1;
+        }
+
+        results.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
+        });
+        results
+    }
+
+    /// Evaluates phishing risk against pre-indexed known domains using O(1) skeleton lookup
+    /// and length-bucketed bounded Levenshtein, preserving exact parity with [`assess_phishing_risk_refs`].
+    pub(crate) fn assess_phishing(&self, candidate_uri: &str) -> PhishingAssessment {
+        let mut ctx = match prepare_candidate_phishing(candidate_uri) {
+            Ok(c) => c,
+            Err(early) => return early,
+        };
+
+        let parsed_etld = ctx.parsed.etld_plus_one();
+        let decoded_etld = compute_etld_plus_one_cow(&ctx.decoded_unicode_host, ctx.parsed.is_ip);
+        let cand_skeleton = confusable_skeleton(decoded_etld.as_ref());
+
+        if !self.known_domains.is_empty() {
+            let cand_label = decoded_etld.split('.').next().unwrap_or(decoded_etld.as_ref());
+            let cand_etld_ascii = decoded_etld.is_ascii();
+            let cand_label_ascii = cand_label.is_ascii();
+            let cand_etld_chars = char_len(decoded_etld.as_ref());
+            let cand_label_chars = char_len(cand_label);
+            let cand_etld_mask = if cand_etld_ascii {
+                ascii_char_mask(decoded_etld.as_ref())
+            } else {
+                0
+            };
+            let cand_label_mask = if cand_label_ascii {
+                ascii_char_mask(cand_label)
+            } else {
+                0
+            };
+
+            let mut matched: Vec<(usize, PhishingRiskKind, u8)> = Vec::new();
+
+            // 1) O(1) confusable skeleton lookup
+            if !cand_skeleton.is_empty() {
+                if let Some(indices) = self.skeleton_index.get(&cand_skeleton) {
+                    for &idx in indices {
+                        let known = &self.known_domains[idx];
+                        if parsed_etld.as_ref() != known.etld_plus_one
+                            && decoded_etld.as_ref() != known.etld_plus_one
+                        {
+                            matched.push((
+                                idx,
+                                PhishingRiskKind::ConfusableSkeletonMatch {
+                                    legitimate_domain: known.etld_plus_one.clone(),
+                                },
+                                80,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let eval_typo = |idx: usize, matched: &mut Vec<(usize, PhishingRiskKind, u8)>| {
+                let known = &self.known_domains[idx];
+                if parsed_etld.as_ref() == known.etld_plus_one
+                    || decoded_etld.as_ref() == known.etld_plus_one
+                {
+                    return;
+                }
+                if !cand_skeleton.is_empty() && cand_skeleton == known.skeleton {
+                    return;
+                }
+                if matched.iter().any(|m| m.0 == idx) {
+                    return;
+                }
+                let max_typo_dist = usize::from(known.max_typo_dist);
+                if max_typo_dist == 0 {
+                    return;
+                }
+                let full_dist = if cand_etld_chars.abs_diff(known.etld_char_len) > max_typo_dist
+                    || (cand_etld_ascii
+                        && known.etld_ascii
+                        && ascii_mask_lower_bound(cand_etld_mask, known.etld_mask)
+                            > max_typo_dist)
+                {
+                    usize::MAX
+                } else {
+                    levenshtein_bounded(decoded_etld.as_ref(), &known.etld_plus_one, max_typo_dist)
+                        .unwrap_or(usize::MAX)
+                };
+                let label_dist = if cand_label_chars.abs_diff(known.label_char_len) > max_typo_dist
+                    || (cand_label_ascii
+                        && known.label_ascii
+                        && ascii_mask_lower_bound(cand_label_mask, known.label_mask)
+                            > max_typo_dist)
+                {
+                    usize::MAX
+                } else {
+                    levenshtein_bounded(cand_label, known.label(), max_typo_dist)
+                        .unwrap_or(usize::MAX)
+                };
+                let best_dist = if label_dist == 0 {
+                    // Exact brand label on a different TLD (e.g. paypal.cm or github.evil):
+                    // never let label_dist == 0 mask TLD spoofing.
+                    full_dist.min(1)
+                } else {
+                    full_dist.min(label_dist)
+                };
+                if best_dist > 0 && best_dist <= max_typo_dist {
+                    matched.push((
+                        idx,
+                        PhishingRiskKind::Typosquatting {
+                            legitimate_domain: known.etld_plus_one.clone(),
+                            distance: best_dist,
+                        },
+                        if best_dist == 1 { 60 } else { 40 },
+                    ));
+                }
+            };
+
+            // 2) Length-bucketed label typosquatting & TLD spoofing lookup
+            let label_lo = cand_label_chars.saturating_sub(2).max(4);
+            let label_hi = cand_label_chars.saturating_add(2);
+            for len in label_lo..=label_hi {
+                for &idx in self.by_label_len.get(len) {
+                    let known = &self.known_domains[idx];
+                    let max_d = usize::from(known.max_typo_dist);
+                    if cand_label_chars.abs_diff(known.label_char_len) > max_d {
+                        continue;
+                    }
+                    if cand_label_ascii
+                        && known.label_ascii
+                        && ascii_mask_lower_bound(cand_label_mask, known.label_mask) > max_d
+                    {
+                        continue;
+                    }
+                    eval_typo(idx, &mut matched);
+                }
+            }
+
+            // 3) Length-bucketed full eTLD+1 typosquatting lookup
+            let etld_lo = cand_etld_chars.saturating_sub(2);
+            let etld_hi = cand_etld_chars.saturating_add(2);
+            for len in etld_lo..=etld_hi {
+                for &idx in self.by_etld_len.get(len) {
+                    let known = &self.known_domains[idx];
+                    let max_d = usize::from(known.max_typo_dist);
+                    if cand_etld_chars.abs_diff(known.etld_char_len) > max_d {
+                        continue;
+                    }
+                    if cand_etld_ascii
+                        && known.etld_ascii
+                        && ascii_mask_lower_bound(cand_etld_mask, known.etld_mask) > max_d
+                    {
+                        continue;
+                    }
+                    eval_typo(idx, &mut matched);
+                }
+            }
+
+            // Preserve exact insertion-order emission of `assess_phishing_risk_refs`
+            if matched.len() > 1 {
+                matched.sort_unstable_by_key(|m| m.0);
+            }
+            for (_, risk, delta) in matched {
+                ctx.risks.push(risk);
+                ctx.risk_score = ctx.risk_score.saturating_add(delta);
+            }
+        }
+
+        let capped_score = ctx.risk_score.min(100);
+        PhishingAssessment {
+            candidate_host: ctx.parsed.host.into_owned(),
+            decoded_unicode_host: ctx.decoded_unicode_host,
+            normalized_skeleton: cand_skeleton,
+            is_suspicious: !ctx.risks.is_empty(),
+            risk_score: capped_score,
+            risks: ctx.risks,
+        }
     }
 }
 
@@ -2400,5 +2900,88 @@ mod tests {
         let legitimate = assess_phishing_risk("https://github.com/login", &github_known);
         assert!(!legitimate.is_suspicious);
         assert_eq!(legitimate.risk_score, 0);
+    }
+
+    #[test]
+    fn test_opt05_vault_domain_index_buckets_and_multi_risk_ordering() {
+        use crate::format::LoginPayload;
+
+        let make_login = |id: &str, uris: Vec<VaultUriEntry>| {
+            let mut lp = LoginPayload::default();
+            lp.uris = uris;
+            VaultItem::new(id, id, VaultItemKind::Login(lp), 100)
+        };
+
+        let overflow_domain = format!("https://{}.example", "a".repeat(70));
+        let overflow_typo = format!("https://{}b.example", "a".repeat(69));
+
+        // Order intentionally puts typosquat target BEFORE confusable skeleton target
+        // to prove Pass 4 preserves exact vault insertion ordering across risk kinds.
+        let items = vec![
+            make_login(
+                "i-typo-first",
+                vec![VaultUriEntry::base_domain("https://paypaz.com")],
+            ),
+            make_login(
+                "i-skeleton-second",
+                vec![
+                    VaultUriEntry::base_domain("https://paypal.com"),
+                    VaultUriEntry::new("https://www.paypal.com/signin", UriMatchRule::Exact),
+                ],
+            ),
+            make_login(
+                "i-glob",
+                vec![
+                    VaultUriEntry::new("https://*.corp.test/*", UriMatchRule::GlobRegex),
+                    VaultUriEntry::base_domain("https://paypal.com"),
+                ],
+            ),
+            make_login(
+                "i-overflow",
+                vec![VaultUriEntry::base_domain(&overflow_domain)],
+            ),
+        ];
+
+        let index = VaultDomainIndex::build(&items, &[]);
+
+        // Verify eTLD+1 deduplication inside bucket (i-skeleton-second appears once despite 2 paypal URIs)
+        assert_eq!(index.login_items_by_etld.get("paypal.com"), Some(&vec![1, 2]));
+        assert_eq!(index.glob_regex_items, vec![2]);
+        // Overflow bucket populated for >64 char domain
+        assert!(!index.by_label_len.overflow.is_empty());
+        assert!(!index.by_etld_len.overflow.is_empty());
+
+        // Candidate `paypa1.com` triggers Typosquatting vs `paypaz.com` (idx 0) AND
+        // ConfusableSkeletonMatch vs `paypal.com` (idx 1) -> must preserve [idx 0, idx 1] order!
+        let known_refs = [
+            "https://paypaz.com",
+            "https://paypal.com",
+            "https://www.paypal.com/signin",
+            "https://*.corp.test/*",
+            "https://paypal.com",
+            overflow_domain.as_str(),
+        ];
+        for cand in [
+            "https://paypa1.com/login",
+            "https://paypal.cm/login",
+            "https://paypal.com/login",
+            overflow_typo.as_str(),
+        ] {
+            assert_eq!(
+                index.assess_phishing(cand),
+                assess_phishing_risk_refs(cand, known_refs.iter().copied()),
+                "VaultDomainIndex::assess_phishing mismatch for {:?}",
+                cand
+            );
+        }
+
+        // Verify exact two-pointer merge deduplication when an item is in BOTH etld & glob buckets
+        let m_idx = index.match_items(&items, "https://www.paypal.com/signin");
+        let m_ref = match_items_for_uri(&items, "https://www.paypal.com/signin");
+        assert_eq!(m_idx.len(), 2);
+        assert_eq!(
+            m_idx.iter().map(|r| (&r.item.id, r.score)).collect::<Vec<_>>(),
+            m_ref.iter().map(|r| (&r.item.id, r.score)).collect::<Vec<_>>()
+        );
     }
 }
