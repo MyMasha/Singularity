@@ -1509,20 +1509,89 @@ fn is_abp_separator(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'%')
 }
 
+/// Computes two independent 16-bit bit indices in `0..65_536` for a packed little-endian 4-gram.
 #[inline]
-fn hash4(gram: [u8; 4]) -> usize {
-    let mut h = u32::from_le_bytes(gram).wrapping_mul(0x9E37_79B1);
-    h ^= h >> 16;
-    (h as usize) & 4095
+fn hash4_pair(gram: u32) -> (usize, usize) {
+    let mut h1 = gram.wrapping_mul(0x9E37_79B1);
+    h1 ^= h1 >> 16;
+    let mut h2 = gram.wrapping_mul(0x85EB_CA77);
+    h2 ^= h2 >> 13;
+    h2 = h2.wrapping_mul(0xC2B2_AE3D);
+    h2 ^= h2 >> 16;
+    ((h1 as usize) & 65_535, (h2 as usize) & 65_535)
 }
 
-/// Pure-Rust L1 bitset + rarest-4-gram inverted index for substring network rules.
+/// Fast non-cryptographic hasher tuned for `u32` 4-gram keys in `SubstringRuleIndex`.
+/// Produces full 64-bit avalanche so both low bucket bits and top 7 SwissTable H2 tag bits mix well.
+#[derive(Debug, Default, Clone, Copy)]
+struct GramHasher(u64);
+
+impl std::hash::Hasher for GramHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ (b as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        let mut h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        self.0 = h;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct GramHashBuilder;
+
+impl std::hash::BuildHasher for GramHashBuilder {
+    type Hasher = GramHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        GramHasher(0)
+    }
+}
+
+/// Compact 8-byte posting storing the rule index and byte offset of its indexed 4-gram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GramPosting {
+    rule_idx: u32,
+    gram_offset: u32,
+}
+
+#[inline]
+fn matches_substring_candidate(url_lower: &str, pat: &str, exact_start: Option<usize>) -> bool {
+    match exact_start {
+        Some(start) => {
+            let pat_bytes = pat.as_bytes();
+            url_lower
+                .as_bytes()
+                .get(start..)
+                .is_some_and(|rest| rest.starts_with(pat_bytes))
+        }
+        None => url_lower.contains(pat),
+    }
+}
+
+/// Pure-Rust 64-Kbit dual-hash L1 bitset + rarest-4-gram inverted index with exact offset verification
+/// for substring network rules.
 /// Preserves exact linear-scan precedence (always returns the smallest matching `rule_idx`).
 #[derive(Debug)]
 struct SubstringRuleIndex {
     short_indices: Vec<usize>,
-    by_gram: HashMap<[u8; 4], Vec<usize>>,
-    gram_bitset: [u64; 64],
+    by_gram: HashMap<u32, Vec<GramPosting>, GramHashBuilder>,
+    gram_bitset: Box<[u64; 1024]>,
 }
 
 impl Default for SubstringRuleIndex {
@@ -1535,44 +1604,53 @@ impl SubstringRuleIndex {
     fn new() -> Self {
         Self {
             short_indices: Vec::new(),
-            by_gram: HashMap::new(),
-            gram_bitset: [0u64; 64],
+            by_gram: HashMap::with_hasher(GramHashBuilder),
+            gram_bitset: vec![0u64; 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("1024-word 64-Kbit bitset"),
         }
     }
 
     fn insert(&mut self, pattern: &str, rule_idx: usize) {
         let bytes = pattern.as_bytes();
-        if bytes.len() < 4 {
+        if bytes.len() < 4 || rule_idx > u32::MAX as usize || bytes.len() > u32::MAX as usize {
             self.short_indices.push(rule_idx);
             return;
         }
-        let mut best_gram = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let mut best_gram = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut best_offset = 0usize;
         let mut best_len = usize::MAX;
-        for win in bytes.windows(4) {
-            let gram = [win[0], win[1], win[2], win[3]];
+        for (offset, win) in bytes.windows(4).enumerate() {
+            let gram = u32::from_le_bytes([win[0], win[1], win[2], win[3]]);
             let len = self.by_gram.get(&gram).map_or(0, Vec::len);
             if len < best_len {
                 best_gram = gram;
+                best_offset = offset;
                 best_len = len;
                 if len == 0 {
                     break;
                 }
             }
         }
-        self.by_gram.entry(best_gram).or_default().push(rule_idx);
-        let bit = hash4(best_gram);
-        self.gram_bitset[bit >> 6] |= 1u64 << (bit & 63);
+        self.by_gram.entry(best_gram).or_default().push(GramPosting {
+            rule_idx: rule_idx as u32,
+            gram_offset: best_offset as u32,
+        });
+        let (b1, b2) = hash4_pair(best_gram);
+        self.gram_bitset[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.gram_bitset[b2 >> 6] |= 1u64 << (b2 & 63);
     }
 
     fn find_first_match<F>(&self, url_lower: &str, mut predicate: F) -> Option<usize>
     where
-        F: FnMut(usize) -> bool,
+        F: FnMut(usize, Option<usize>) -> bool,
     {
         let mut best_idx = usize::MAX;
 
         // Short patterns (< 4 bytes) are in ascending rule_idx order; stop at first match.
         for &idx in &self.short_indices {
-            if predicate(idx) {
+            if predicate(idx, None) {
                 best_idx = idx;
                 break;
             }
@@ -1581,19 +1659,26 @@ impl SubstringRuleIndex {
             return Some(0);
         }
 
-        if !self.by_gram.is_empty() && url_lower.len() >= 4 {
-            for win in url_lower.as_bytes().windows(4) {
-                let gram = [win[0], win[1], win[2], win[3]];
-                let bit = hash4(gram);
-                if (self.gram_bitset[bit >> 6] & (1u64 << (bit & 63))) == 0 {
+        let url_bytes = url_lower.as_bytes();
+        if !self.by_gram.is_empty() && url_bytes.len() >= 4 {
+            for (win_pos, win) in url_bytes.windows(4).enumerate() {
+                let gram = u32::from_le_bytes([win[0], win[1], win[2], win[3]]);
+                let (b1, b2) = hash4_pair(gram);
+                if (self.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+                    || (self.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63))) == 0
+                {
                     continue;
                 }
                 if let Some(bucket) = self.by_gram.get(&gram) {
-                    for &idx in bucket {
+                    for &posting in bucket {
+                        let idx = posting.rule_idx as usize;
                         if idx >= best_idx {
                             break;
                         }
-                        if predicate(idx) {
+                        let Some(start) = win_pos.checked_sub(posting.gram_offset as usize) else {
+                            continue;
+                        };
+                        if predicate(idx, Some(start)) {
                             best_idx = idx;
                             if best_idx == 0 {
                                 return Some(0);
@@ -2413,9 +2498,8 @@ impl UBlockNetworkEngine {
         let fp_hierarchy = DomainHierarchy::from_host(&fp_lower);
         let hierarchy = host_hierarchy.as_slice();
         let fp_slice = fp_hierarchy.as_slice();
-        let url_lower = to_ascii_lowercase_cow(request_url);
 
-        // 1. Check Per-Site Shields Policy before evaluating `$csp=` / `$removeparam=`
+        // 1. Check Per-Site Shields Policy before lowercasing URL or evaluating `$csp=` / `$removeparam=`
         let site_policy = self.lookup_site_policy(fp_slice);
         if let Some(policy) = site_policy {
             if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
@@ -2438,6 +2522,8 @@ impl UBlockNetworkEngine {
                 };
             }
         }
+
+        let url_lower = to_ascii_lowercase_cow(request_url);
 
         let csp_directives = if include_details {
             self.csp_directives_for_request(
@@ -2685,12 +2771,15 @@ impl UBlockNetworkEngine {
             }
         }
         if !self.exception_substrings.is_empty() {
-            if let Some(idx) = self.exception_substrings_index.find_first_match(&url_lower, |idx| {
-                let (pat, opts) = &self.exception_substrings[idx];
-                (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
-                    && opts.matches(is_third_party, resource_type, fp_slice)
-                    && url_lower.contains(pat.as_str())
-            }) {
+            if let Some(idx) = self.exception_substrings_index.find_first_match(
+                &url_lower,
+                |idx, exact_start| {
+                    let (pat, opts) = &self.exception_substrings[idx];
+                    opts.matches(is_third_party, resource_type, fp_slice)
+                        && matches_substring_candidate(&url_lower, pat, exact_start)
+                        && (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                },
+            ) {
                 let (pat, _) = &self.exception_substrings[idx];
                 let decision = FilterDecision::AllowByExceptionRule(pat.clone());
                 self.record_log_if_enabled(
@@ -2856,12 +2945,15 @@ impl UBlockNetworkEngine {
                 }
             }
         } else if !self.url_substrings.is_empty() {
-            if let Some(idx) = self.url_substrings_index.find_first_match(url_lower, |idx| {
-                let (pat, opts) = &self.url_substrings[idx];
-                (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
-                    && opts.matches(is_third_party, resource_type, fp_hierarchy)
-                    && url_lower.contains(pat.as_str())
-            }) {
+            if let Some(idx) =
+                self.url_substrings_index
+                    .find_first_match(url_lower, |idx, exact_start| {
+                        let (pat, opts) = &self.url_substrings[idx];
+                        opts.matches(is_third_party, resource_type, fp_hierarchy)
+                            && matches_substring_candidate(url_lower, pat, exact_start)
+                            && (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                    })
+            {
                 let (pat, opts) = &self.url_substrings[idx];
                 return Some((
                     FilterDecision::BlockedByPatternRule(pat.clone()),
@@ -5153,11 +5245,16 @@ mod tests {
             "rarest-gram index should fan out across many distinct 4-gram buckets"
         );
         for &gram in engine.url_substrings_index.by_gram.keys() {
-            let bit = hash4(gram);
+            let (b1, b2) = hash4_pair(gram);
             assert_ne!(
-                engine.url_substrings_index.gram_bitset[bit >> 6] & (1u64 << (bit & 63)),
+                engine.url_substrings_index.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63)),
                 0,
-                "L1 gram_bitset must have bit set for every indexed 4-gram"
+                "L1 gram_bitset must have first dual-hash bit set for every indexed 4-gram"
+            );
+            assert_ne!(
+                engine.url_substrings_index.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63)),
+                0,
+                "L1 gram_bitset must have second dual-hash bit set for every indexed 4-gram"
             );
         }
 
@@ -5848,5 +5945,422 @@ mod tests {
         assert!(!nested_ok.is_match(&"a".repeat(15)));
         assert!(nested_ok.is_match(&"a".repeat(16)));
         assert!(!nested_ok.is_match(&"a".repeat(17)));
+    }
+
+    #[test]
+    fn test_substring_index_5000_rules_exhaustive_parity() {
+        let mut patterns: Vec<String> = Vec::with_capacity(5_000);
+        let mut index = SubstringRuleIndex::new();
+
+        // Seed curated edge-case patterns across early indices:
+        // - <4-byte short patterns
+        // - exact 4-byte patterns
+        // - repeated 4-grams
+        // - patterns sharing common prefixes/4-grams for multi-match & false-occurrence tests
+        let curated = [
+            "/early-shared/target-alpha-01.js",
+            "q7x", // 3-byte short pattern
+            "/shared-prefix/aaaa_aaaa_end",
+            "abababab_marker",
+            "w9z4", // exact 4-byte pattern
+            "/false-trap-prefix/unique_tail_9988.js",
+            "/false-trap-prefix/unique_tail_9988.js?v=2",
+            "zz", // 2-byte short pattern
+            "/mid-gram/k3m9/suffix-one",
+            "/mid-gram/k3m9/suffix-two",
+            "/start-anchor-match",
+            "end-anchor-match.png",
+            "caf\u{00e9}-tracker-utf8",
+            "!", // 1-byte short pattern
+        ];
+        for pat in curated {
+            let idx = patterns.len();
+            index.insert(pat, idx);
+            patterns.push(pat.to_string());
+        }
+
+        // Fill up to 5,000 rules deterministically using an LCG over URL-safe characters.
+        let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789/_-.?=&";
+        let mut state: u64 = 0x51A9_01D7_C3B5_4E21;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *s
+        };
+
+        while patterns.len() < 5_000 {
+            let idx = patterns.len();
+            let pat = match idx % 40 {
+                // Inject additional <4-byte patterns at varied positions in rule order
+                0 if idx < 600 => {
+                    let c1 = alphabet[(next_u64(&mut state) >> 32) as usize % 26] as char;
+                    let c2 = alphabet[26 + ((next_u64(&mut state) >> 32) as usize % 10)] as char;
+                    format!("~{c1}{c2}")
+                }
+                // Patterns with repeated 4-gram cores
+                1 => {
+                    let g = format!("r{:03}", idx % 17);
+                    format!("/{g}{g}/rep_{idx}")
+                }
+                // Patterns sharing a common 4-gram bucket with distinct surrounding bytes
+                2 => format!("/bkt{}/core_shared/item_{idx}.js", idx % 5),
+                // Exact 4-byte patterns
+                3 => {
+                    let mut s = String::with_capacity(4);
+                    for _ in 0..4 {
+                        let ch = alphabet[(next_u64(&mut state) >> 33) as usize % 36] as char;
+                        s.push(ch);
+                    }
+                    s
+                }
+                // Varied 5..26 byte realistic URL substring patterns
+                _ => {
+                    let len = 5 + ((next_u64(&mut state) >> 32) as usize % 22);
+                    let mut s = String::with_capacity(len);
+                    s.push('/');
+                    for _ in 1..len {
+                        let ch =
+                            alphabet[(next_u64(&mut state) >> 33) as usize % alphabet.len()]
+                                as char;
+                        s.push(ch);
+                    }
+                    s
+                }
+            };
+            index.insert(&pat, idx);
+            patterns.push(pat);
+        }
+        assert_eq!(patterns.len(), 5_000);
+
+        // Structural & optimization invariants
+        assert_eq!(std::mem::size_of::<GramPosting>(), 8);
+        assert_eq!(index.gram_bitset.len(), 1024);
+        assert!(index.by_gram.len() >= 1_000);
+        for (&gram, bucket) in &index.by_gram {
+            let (b1, b2) = hash4_pair(gram);
+            assert_ne!(index.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63)), 0);
+            assert_ne!(index.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63)), 0);
+
+            let gram_bytes = gram.to_le_bytes();
+            let mut prev_idx: Option<u32> = None;
+            for &posting in bucket {
+                if let Some(prev) = prev_idx {
+                    assert!(
+                        posting.rule_idx > prev,
+                        "bucket postings must be strictly ascending by rule_idx"
+                    );
+                }
+                prev_idx = Some(posting.rule_idx);
+                let pat_bytes = patterns[posting.rule_idx as usize].as_bytes();
+                let off = posting.gram_offset as usize;
+                assert_eq!(
+                    &pat_bytes[off..off + 4],
+                    &gram_bytes,
+                    "posting gram_offset must point to the exact indexed 4-gram"
+                );
+            }
+        }
+
+        // Verify 64-Kbit dual-hash bitset rejects >95% of non-indexed random 4-grams
+        let mut rejected = 0usize;
+        let mut tested = 0usize;
+        for probe in 0u32..2_500 {
+            let gram = probe
+                .wrapping_mul(0x27D4_EB2D)
+                .wrapping_add(0x1656_67B1);
+            if index.by_gram.contains_key(&gram) {
+                continue;
+            }
+            tested += 1;
+            let (b1, b2) = hash4_pair(gram);
+            if (index.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+                || (index.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63))) == 0
+            {
+                rejected += 1;
+            }
+        }
+        assert!(tested >= 2_000);
+        assert!(
+            rejected * 100 / tested >= 95,
+            "64-Kbit dual-hash bitset should reject >=95% of absent 4-grams (rejected {rejected}/{tested})"
+        );
+
+        // Build 500 diverse test URLs covering start/middle/end, <4-byte, multi-match,
+        // false-gram-before-real-match, underflow offset traps, UTF-8, and non-matching URLs.
+        let mut urls: Vec<String> = Vec::with_capacity(500);
+        let hand_crafted_urls = [
+            "".to_string(),
+            "a".to_string(),
+            "zz".to_string(),
+            "q7x".to_string(),
+            "abc".to_string(),
+            "w9z4".to_string(),
+            // Pattern at exact start of URL
+            "/start-anchor-match/extra/path".to_string(),
+            // Pattern at exact end of URL
+            "https://cdn.example.test/assets/end-anchor-match.png".to_string(),
+            // False 4-gram occurrence at offset 0 (< gram_offset) and middle before real match
+            "9988/nope/unique_tail_9988/almost/false-trap-prefix/unique_tail_9988.js".to_string(),
+            // Multiple rules matching same URL: early long (idx 0) must beat later short (idx 1, 7)
+            "https://example.test/zz/q7x/early-shared/target-alpha-01.js".to_string(),
+            // Repeated 4-grams + false prefix before true match
+            "https://example.test/aaaa/aaaa_nope/shared-prefix/aaaa_aaaa_end?ok=1".to_string(),
+            "https://example.test/abab/abababab_no/abababab_marker".to_string(),
+            // Same bucket collision: earlier rule (idx 8) appears AFTER later rule (idx 9) in URL
+            "https://example.test/mid-gram/k3m9/suffix-two/and/mid-gram/k3m9/suffix-one".to_string(),
+            // UTF-8 substring match
+            "https://example.test/path/caf\u{00e9}-tracker-utf8/pixel.gif".to_string(),
+            // Completely clean non-matching URL
+            "https://clean.example.org/docs/getting-started/index.html".to_string(),
+        ];
+        urls.extend(hand_crafted_urls);
+
+        while urls.len() < 500 {
+            let u_idx = urls.len();
+            let url = match u_idx % 5 {
+                // Embed a single rule pattern at start, middle, or end
+                0 => {
+                    let rule_idx = (next_u64(&mut state) >> 32) as usize % patterns.len();
+                    let pat = &patterns[rule_idx];
+                    match u_idx % 3 {
+                        0 => format!("{pat}/tail/{u_idx}"),
+                        1 => format!("https://cdn{u_idx}.example.test/a/{pat}/b"),
+                        _ => format!("https://cdn{u_idx}.example.test/prefix/{pat}"),
+                    }
+                }
+                // Embed 2..4 patterns in reverse rule order to stress strict min-rule_idx precedence
+                1 => {
+                    let r1 = 100 + ((next_u64(&mut state) >> 32) as usize % 2_000);
+                    let r2 = 2_500 + ((next_u64(&mut state) >> 32) as usize % 2_400);
+                    let r3 = (next_u64(&mut state) >> 32) as usize % patterns.len();
+                    format!(
+                        "https://multi.test/{}/sep/{}/sep/{}",
+                        patterns[r2], patterns[r3], patterns[r1]
+                    )
+                }
+                // False-match 4-gram trap earlier in URL (both at byte 0 and mid-URL) before real match
+                2 => {
+                    let rule_idx = 20 + ((next_u64(&mut state) >> 32) as usize % (patterns.len() - 20));
+                    let pat = &patterns[rule_idx];
+                    if pat.len() >= 4 {
+                        let tail_gram = &pat[pat.len() - 4..];
+                        format!(
+                            "{tail_gram}__false__{tail_gram}/x/{pat}/end"
+                        )
+                    } else {
+                        format!("https://short.test/{pat}/x")
+                    }
+                }
+                // Clean / mostly non-matching URLs
+                3 => format!(
+                    "https://static.example.org/assets/bundle_{u_idx}/chunk_{}.css",
+                    (next_u64(&mut state) >> 40) % 999_999
+                ),
+                // Random URL strings that may accidentally hit short/4-byte rules
+                _ => {
+                    let len = 12 + ((next_u64(&mut state) >> 32) as usize % 80);
+                    let mut s = String::with_capacity(len + 16);
+                    s.push_str("https://rnd.test/");
+                    for _ in 0..len {
+                        let ch = alphabet[(next_u64(&mut state) >> 33) as usize % 36] as char;
+                        s.push(ch);
+                    }
+                    s
+                }
+            };
+            urls.push(url);
+        }
+        assert_eq!(urls.len(), 500);
+
+        for (case_idx, url) in urls.iter().enumerate() {
+            // 1. Unfiltered parity check
+            let expected = patterns.iter().position(|pat| url.contains(pat.as_str()));
+            let actual = index.find_first_match(url, |idx, exact_start| {
+                matches_substring_candidate(url, &patterns[idx], exact_start)
+            });
+            assert_eq!(
+                actual, expected,
+                "unfiltered parity mismatch on URL #{case_idx}: {url:?}"
+            );
+
+            // 2. Filtered parity check (only odd rule indices allowed, simulating options/badfilter)
+            let expected_odd = patterns
+                .iter()
+                .enumerate()
+                .position(|(idx, pat)| idx % 2 == 1 && url.contains(pat.as_str()));
+            let actual_odd = index.find_first_match(url, |idx, exact_start| {
+                idx % 2 == 1 && matches_substring_candidate(url, &patterns[idx], exact_start)
+            });
+            assert_eq!(
+                actual_odd, expected_odd,
+                "filtered parity mismatch on URL #{case_idx}: {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_substring_index_exact_offset_skip_and_false_gram_recovery() {
+        // Populate all 8 preceding 4-grams of "/prefix/_xyz" so rarest-4-gram selection
+        // picks "_xyz" at exact byte offset 8.
+        let seeded_patterns = [
+            "/prefix/aaaa", // indexes "/pre" (offset 0)
+            "/prefix/bbbb", // indexes "pref" (offset 1)
+            "/prefix/cccc", // indexes "refi" (offset 2)
+            "/prefix/dddd", // indexes "efix" (offset 3)
+            "/prefix/eeee", // indexes "fix/" (offset 4)
+            "/prefix/_xaa", // indexes "ix/_" (offset 5)
+            "/prefix/_xbb", // indexes "x/_x" (offset 6)
+            "/prefix/_xyc", // indexes "/_xy" (offset 7)
+            "/prefix/_xyz", // indexes "_xyz" (offset 8)
+            "ab",           // short (<4 bytes) pattern at idx 9
+        ];
+        let mut idx_only = SubstringRuleIndex::new();
+        for (i, pat) in seeded_patterns.iter().enumerate() {
+            idx_only.insert(pat, i);
+        }
+
+        let target_rule = 8usize;
+        let target_gram = u32::from_le_bytes(*b"_xyz");
+        let bucket = idx_only
+            .by_gram
+            .get(&target_gram)
+            .expect("rarest gram `_xyz` must be indexed");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(bucket[0].rule_idx, target_rule as u32);
+        assert_eq!(bucket[0].gram_offset, 8);
+
+        // When `_xyz` occurs at win_pos = 2 (< gram_offset = 8), checked_sub returns None
+        // and the predicate must NOT be invoked at all for rule 8.
+        let mut predicate_calls_for_target = 0usize;
+        let underflow_url = "aa_xyz/no_match";
+        let res = idx_only.find_first_match(underflow_url, |idx, exact_start| {
+            if idx == target_rule {
+                predicate_calls_for_target += 1;
+            }
+            matches_substring_candidate(underflow_url, seeded_patterns[idx], exact_start)
+        });
+        assert_eq!(res, None);
+        assert_eq!(
+            predicate_calls_for_target, 0,
+            "win_pos < gram_offset must skip predicate via checked_sub"
+        );
+
+        // When `_xyz` appears once at offset 0 (underflow), once at offset 11 (false surrounding bytes),
+        // and once at offset 28 (real match starting at byte 20), exact_start must recover the real match.
+        let recovery_url = "_xyz/wrong/_xyz/pad//prefix/_xyz/tail";
+        let mut observed_starts = Vec::new();
+        let res = idx_only.find_first_match(recovery_url, |idx, exact_start| {
+            if idx == target_rule {
+                observed_starts.push(exact_start);
+            }
+            matches_substring_candidate(recovery_url, seeded_patterns[idx], exact_start)
+        });
+        assert_eq!(res, Some(target_rule));
+        assert_eq!(
+            observed_starts,
+            vec![Some(3), Some(20)],
+            "first `_xyz` skipped by checked_sub, second tested at start=3 (false), third matched at start=20"
+        );
+
+        // Short pattern (<4 bytes) at idx 9 must invoke predicate with exact_start == None.
+        let mut short_exact_start = Some(999);
+        let short_res = idx_only.find_first_match("xxabyy", |idx, exact_start| {
+            if idx == 9 {
+                short_exact_start = exact_start;
+            }
+            matches_substring_candidate("xxabyy", seeded_patterns[idx], exact_start)
+        });
+        assert_eq!(short_res, Some(9));
+        assert_eq!(short_exact_start, None);
+    }
+
+    #[test]
+    fn test_site_policy_off_fast_path_uppercase_urls() {
+        let mut engine = UBlockNetworkEngine::new();
+        engine.set_logger_enabled(true);
+        engine.load_filter_list_text(
+            "||tracker.example.test^$script\n\
+             /ad-banner.js$script,important\n\
+             ||active.test^$csp=script-src 'self'\n\
+             ||offsite.test^$csp=script-src 'self'\n\
+             ||disabledsite.test^$csp=script-src 'self'\n\
+             $removeparam=utm_source\n",
+        );
+
+        engine.set_site_policy(
+            "offsite.test",
+            SiteShieldsPolicy {
+                enabled: true,
+                adblock_level: AdblockLevel::Off,
+                ..SiteShieldsPolicy::default()
+            },
+        );
+        engine.set_site_policy(
+            "disabledsite.test",
+            SiteShieldsPolicy {
+                enabled: false,
+                adblock_level: AdblockLevel::Aggressive,
+                ..SiteShieldsPolicy::default()
+            },
+        );
+
+        let upper_url = "HTTPS://TRACKER.EXAMPLE.TEST/PATH/AD-BANNER.JS?UTM_SOURCE=NEWS&ID=42";
+
+        // 1. AdblockLevel::Off allows uppercase URL without rewriting or CSP and logs original URL
+        assert_eq!(
+            engine.evaluate_request(
+                upper_url,
+                "TRACKER.EXAMPLE.TEST",
+                "OFFSITE.TEST",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::Allow
+        );
+        let off_detailed = engine.evaluate_request_detailed(
+            upper_url,
+            "TRACKER.EXAMPLE.TEST",
+            "OFFSITE.TEST",
+            NetworkResourceType::Script,
+        );
+        assert_eq!(off_detailed.decision, FilterDecision::Allow);
+        assert!(off_detailed.csp_directives.is_empty());
+        assert!(off_detailed.rewritten_url.is_none());
+        assert!(off_detailed.redirect_resource.is_none());
+
+        // 2. enabled == false also bypasses all rules cleanly for uppercase URL
+        let disabled_detailed = engine.evaluate_request_detailed(
+            upper_url,
+            "TRACKER.EXAMPLE.TEST",
+            "DISABLEDSITE.TEST",
+            NetworkResourceType::Script,
+        );
+        assert_eq!(disabled_detailed.decision, FilterDecision::Allow);
+        assert!(disabled_detailed.csp_directives.is_empty());
+        assert!(disabled_detailed.rewritten_url.is_none());
+
+        // Verify live logger preserved the original un-lowercased request URL
+        let logs = engine.recent_log_events();
+        assert!(
+            logs.iter()
+                .any(|e| e.first_party_host == "offsite.test" && e.request_url == upper_url),
+            "logger must record original uppercase request_url on Off fast-path"
+        );
+
+        // 3. Active site without Off policy still lowercases and blocks/rewrites the same uppercase URL
+        let active_detailed = engine.evaluate_request_detailed(
+            upper_url,
+            "TRACKER.EXAMPLE.TEST",
+            "ACTIVE.TEST",
+            NetworkResourceType::Script,
+        );
+        assert_eq!(
+            active_detailed.decision,
+            FilterDecision::BlockedByPatternRule("/ad-banner.js".to_string())
+        );
+        assert_eq!(
+            active_detailed.rewritten_url.as_deref(),
+            Some("HTTPS://TRACKER.EXAMPLE.TEST/PATH/AD-BANNER.JS?ID=42")
+        );
     }
 }
