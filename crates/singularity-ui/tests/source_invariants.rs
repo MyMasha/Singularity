@@ -1934,7 +1934,8 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(server.contains("\"/api/extensions/reload\""));
     assert!(server.contains("init_and_sync_dynamic_extensions_cef"));
     assert!(server.contains("dynamic_ext_ok"));
-    assert!(server.contains("Some(\"reload_ext\")"));
+    assert!(server.contains("\"open_ext_context_menu\""));
+    assert!(SINGULARITY_UI_HTML.contains("sendExtAct(\"reload_ext\")"));
 
     let cef = cef_src();
     assert!(cef.contains("remote-debugging-pipe"));
@@ -2296,3 +2297,45 @@ fn test_linux_shell_updater_posix_awk_and_crlf_compatibility() {
         );
     }
 }
+
+#[test]
+fn test_v3014_brave_downloads_ui_zero_native_win32_menus_and_fast_cef_pipeline() {
+    let server = server_src();
+    let cef = cef_src();
+
+    // 1. ZERO basic native Win32 popup menus (CreatePopupMenu / TrackPopupMenuEx) anywhere in server.
+    assert!(
+        !server.contains("TrackPopupMenuEx"),
+        "native Win32 TrackPopupMenuEx menus must stay removed"
+    );
+    assert!(
+        !server.contains("CreatePopupMenu"),
+        "native Win32 CreatePopupMenu menus must stay removed"
+    );
+    assert!(server.contains("\"open_tab_context_menu\""));
+    assert!(server.contains("\"open_ext_context_menu\""));
+    assert!(SINGULARITY_UI_HTML.contains("window.__sgOpenTabContextMenu"));
+    assert!(SINGULARITY_UI_HTML.contains("window.__sgOpenExtContextMenu"));
+    assert!(SINGULARITY_UI_HTML.contains("kind === \"tab_context_menu\""));
+    assert!(SINGULARITY_UI_HTML.contains("kind === \"ext_context_menu\""));
+
+    // 2. Brave-style dark OLED Downloads UI + zero-regeneration in-place updates + auto-reveal fallback.
+    assert!(SINGULARITY_UI_HTML.contains("function patchDownloadCardInPlace("));
+    assert!(SINGULARITY_UI_HTML.contains("sg-dl-card"));
+    assert!(SINGULARITY_UI_HTML.contains("blocked_executable"));
+    assert!(SINGULARITY_UI_HTML.contains("action: \"open_folder\""));
+    assert!(SINGULARITY_UI_HTML.contains("case \"show_toast\":"));
+    assert!(server.contains("open_downloads_folder"));
+    assert!(server.contains("is_unsafe_symlink_or_reparse"));
+
+    // 3. Fast CEF page-load pipeline: lock-free/RwLock adblock mirror, 8ms loading-tab pump,
+    //    preserved delayed timers, 5-minute extension domain cache, and 512 MiB disk cache.
+    assert!(cef.contains("crate::adblock_cache::evaluate_request"));
+    assert!(cef.contains("EXT_DOMAINS_TTL_MS: u64 = 300_000"));
+    assert!(cef.contains("(\"disk-cache-size\", \"536870912\")"));
+    assert!(cef.contains("BackForwardCache,RenderDocument,"));
+    assert!(server.contains("LOADING_CEF_PUMP_MS"));
+    assert!(server.contains("scheduled_cef_pump"));
+    assert!(server.contains("st.loading_tabs"));
+}
+

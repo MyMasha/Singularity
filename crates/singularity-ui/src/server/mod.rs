@@ -1124,18 +1124,21 @@ fn check_navigation_policy(
     let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
     let (host, _port) =
         parse_http_url_authority(&scrubbed_url).map_err(|reason| reason.to_string())?;
-    let shell = shell_mutex
-        .lock()
-        .map_err(|_| "Navigation blocked: security policy state unavailable.".to_string())?;
-    if let Err(ks_err) = shell
-        .core
-        .mullvad_vpn
-        .kill_switch()
-        .authorize_outbound_packet(&host)
     {
-        return Err(ks_err.to_string());
+        let shell = shell_mutex
+            .lock()
+            .map_err(|_| "Navigation blocked: security policy state unavailable.".to_string())?;
+        if let Err(ks_err) = shell
+            .core
+            .mullvad_vpn
+            .kill_switch()
+            .authorize_outbound_packet(&host)
+        {
+            return Err(ks_err.to_string());
+        }
     }
-    let decision = shell.core.adblocker.evaluate_request(
+    let decision = crate::adblock_cache::evaluate_request(
+        shell_mutex,
         &scrubbed_url,
         &host,
         &host,

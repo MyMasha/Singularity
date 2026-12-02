@@ -1123,6 +1123,7 @@ mod windows_drm {
                                     tab_id,
                                     can_go_back: pl_can_back.load(Ordering::Acquire),
                                     can_go_forward: pl_can_fwd.load(Ordering::Acquire),
+                                    is_loading: false,
                                 });
                             }
                         }
@@ -1279,6 +1280,7 @@ mod windows_drm {
                                 tab_id,
                                 can_go_back: back_ok,
                                 can_go_forward: fwd_ok,
+                                is_loading: false,
                             });
 
                             // Keep address bar in sync across SPA `history.pushState` transitions

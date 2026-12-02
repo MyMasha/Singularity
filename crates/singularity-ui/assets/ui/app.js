@@ -2717,7 +2717,9 @@
           is_unloaded: !!(tabObj && tabObj.unloaded),
           group_collapsed: !!(grpObj && grpObj.collapsed),
           groups: tabGroups.map(g => ({ id: g.id, title: g.title || L("Unnamed group", "Groupe sans nom") })),
-          lang: currentLang
+          lang: currentLang,
+          anchor_x: Math.round(ev.clientX || 0),
+          anchor_y: Math.round(ev.clientY || 0)
         });
       } else {
         openHtmlTabContextMenu(ev.clientX, ev.clientY, { kind, tabId, groupId });
@@ -5259,6 +5261,18 @@
       }
       return;
     }
+    if (msg.open_tab_context_menu) {
+      if (!IS_POPOVER_MODE && typeof window.__sgOpenTabContextMenu === "function") {
+        window.__sgOpenTabContextMenu(msg.open_tab_context_menu);
+      }
+      return;
+    }
+    if (msg.open_ext_context_menu) {
+      if (!IS_POPOVER_MODE && typeof window.__sgOpenExtContextMenu === "function") {
+        window.__sgOpenExtContextMenu(msg.open_ext_context_menu);
+      }
+      return;
+    }
     if (IS_POPOVER_MODE) return;
 
     if (msg.download_started && msg.download_started.filename) {
@@ -5781,12 +5795,15 @@
         const ext = installedExtensions.find(x => x.id === btn.dataset.extId);
         if (!ext) return;
         if (hasNativeIpc()) {
+          const rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
           sendNativeIpc({
             cmd: "show_extension_context_menu",
             ext_id: ext.id,
             has_popup: !!ext.popup_path,
             has_options: !!ext.options_path,
-            lang: currentLang
+            lang: currentLang,
+            anchor_x: rect ? Math.round(Math.max(8, rect.right - 240)) : Math.round(e.clientX || 0),
+            anchor_y: rect ? Math.round(Math.max(80, rect.bottom + 4)) : Math.round(e.clientY || 0)
           });
         } else {
           openSheet("extensions");
@@ -10629,10 +10646,48 @@
         } else if (sbTab === "downloads") {
           const r = await apiJson("/api/downloads/list");
           body.textContent = "";
-          body.appendChild(mk("div", "omni-item-sub", "Active: " + r.active_count + " · Queued: " + r.queued_count));
-          (r.records || []).forEach((d) => {
+          const hdr = mk("div", "omni-item-sub", L(`Active: ${r.active_count || 0} · Queued: ${r.queued_count || 0}`, `Actifs : ${r.active_count || 0} · En attente : ${r.queued_count || 0}`));
+          body.appendChild(hdr);
+          const recs = (Array.isArray(r.records) ? r.records.slice() : []).sort((a, b) => {
+            const at = Math.max(Number(a.updated_at_unix || 0), Number(a.created_at_unix || 0));
+            const bt = Math.max(Number(b.updated_at_unix || 0), Number(b.created_at_unix || 0));
+            return (bt - at) || (Number(b.id || 0) - Number(a.id || 0));
+          });
+          if (!recs.length) {
+            body.appendChild(mk("div", "omni-item-sub", L("No downloads yet.", "Aucun téléchargement pour le moment.")));
+          }
+          recs.slice(0, 30).forEach((d) => {
             const row = mk("div", "omni-item");
-            row.appendChild(mk("div", "omni-item-title", d.filename + " (" + d.state + ")"));
+            const main = mk("div", "omni-item-main");
+            main.appendChild(mk("div", "omni-item-title", d.filename || "download"));
+            main.appendChild(mk("div", "omni-item-sub", String(d.state || "")));
+            row.appendChild(main);
+            const acts = mk("div", "");
+            acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
+            if (String(d.state || "").toLowerCase() === "completed" && d.file_exists !== false) {
+              const bOpen = mk("button", "v3-chip-btn", L("Open", "Ouvrir"));
+              bOpen.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                const res = await apiPost("/api/downloads/action", { id: d.id, action: "open" }).then(x => x.json().catch(() => ({}))).catch(() => ({ ok: false }));
+                if (res && res.blocked_executable) {
+                  await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).catch(() => {});
+                  showToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
+                } else if (res && res.ok === false && res.error) {
+                  showToast(String(res.error));
+                }
+              });
+              acts.appendChild(bOpen);
+            }
+            if (d.file_exists !== false && d.destination_path) {
+              const bRev = mk("button", "v3-chip-btn", L("Folder", "Dossier"));
+              bRev.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                const res = await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).then(x => x.json().catch(() => ({}))).catch(() => ({ ok: false }));
+                if (res && res.ok === false && res.error) showToast(String(res.error));
+              });
+              acts.appendChild(bRev);
+            }
+            row.appendChild(acts);
             body.appendChild(row);
           });
         } else if (sbTab === "reading") {
@@ -10723,8 +10778,12 @@
       pop.appendChild(head);
 
       if (kind === "downloads") {
+        if (typeof window.__sgOpenFloatingPopover === "function") {
+          window.__sgOpenFloatingPopover(byId("btn-v3-downloads"), "downloads", 410, 490, {});
+          return;
+        }
         const r = await apiJson("/api/downloads/list");
-        pop.appendChild(mk("div", "omni-item-sub", "Active: " + r.active_count + " | Queued: " + r.queued_count + " | Max concurrent: " + r.max_concurrent));
+        pop.appendChild(mk("div", "omni-item-sub", "Active: " + r.active_count + " | Queued: " + r.queued_count));
         (r.records || []).slice(0, 12).forEach((d) => {
           const row = mk("div", "omni-item");
           row.appendChild(mk("div", "omni-item-title", d.filename + " [" + d.state + "]"));
@@ -10964,7 +11023,7 @@
     byId("btn-v3-split-view")?.addEventListener("click", toggleSplitView);
     byId("btn-v3-downloads")?.addEventListener("click", (e) => {
       if (typeof window.__sgOpenFloatingPopover === "function") {
-        window.__sgOpenFloatingPopover(e.currentTarget, "downloads", 380, 440, {});
+        window.__sgOpenFloatingPopover(e.currentTarget, "downloads", 410, 490, {});
       } else {
         openPopover("downloads");
       }
@@ -12191,20 +12250,78 @@
 
     let dlPopoverThrottleTimer = 0;
     let lastDlPopoverRenderMs = 0;
-    function flushDownloadsPopoverRender() {
-      lastDlPopoverRenderMs = performance.now();
+    function getOpenDownloadsPopoverRoot() {
       if (IS_POPOVER_MODE && currentPopoverKind === "downloads") {
-        renderPopoverContent(byId("floating-popover-root"), "downloads", currentPopoverPayload || {});
-      } else if (!hasNativeIpc()) {
+        return byId("floating-popover-root");
+      }
+      if (!hasNativeIpc()) {
         const pop = byId("v3-popover-panel");
         if (pop && pop.classList.contains("open") && pop.dataset.kind === "downloads") {
-          renderPopoverContent(pop, "downloads", currentPopoverPayload || {});
+          return pop;
         }
+      }
+      return null;
+    }
+    function patchDownloadCardInPlace(upd) {
+      if (!upd || typeof upd !== "object") return false;
+      const root = getOpenDownloadsPopoverRoot();
+      if (!root) return false;
+      const targetId = upd.id != null ? String(upd.id) : "";
+      const targetCefId = upd.cef_download_id != null ? String(upd.cef_download_id) : "";
+      let card = null;
+      const cards = root.querySelectorAll(".sg-dl-card[data-dl-id]");
+      for (let i = 0; i < cards.length; i++) {
+        const c = cards[i];
+        if ((targetId && c.dataset.dlId === targetId) || (targetCefId && c.dataset.cefId === targetCefId)) {
+          card = c;
+          break;
+        }
+      }
+      if (!card) return false;
+      const stStr = String(upd.state || (upd.is_complete ? "completed" : (upd.is_canceled ? "canceled" : (upd.is_paused ? "paused" : "inprogress")))).toLowerCase();
+      const nextPhase = stStr === "completed"
+        ? "completed"
+        : (stStr === "paused"
+          ? "paused"
+          : ((stStr === "inprogress" || stStr === "in_progress" || stStr === "queued") ? "active" : "other"));
+      // Only perform in-place patch while staying in the exact same phase (no button swap needed).
+      if (card.dataset.dlPhase !== nextPhase || (nextPhase !== "active" && nextPhase !== "paused")) {
+        return false;
+      }
+      const total = Number(upd.total_bytes || 0);
+      const recv = Number(upd.received_bytes || upd.bytes_downloaded || 0);
+      const pct = (typeof upd.percent === "number" && upd.percent >= 0)
+        ? Math.min(100, Math.max(0, Math.round(upd.percent)))
+        : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
+      const pctEl = card.querySelector(".sg-dl-pct");
+      if (pctEl) pctEl.textContent = pct + "%";
+      const fillEl = card.querySelector(".sg-dl-progress-fill");
+      if (fillEl) fillEl.style.width = pct + "%";
+      const subEl = card.querySelector(".sg-dl-sub");
+      if (subEl) {
+        const speedTxt = (nextPhase === "active" && Number(upd.speed_bps || 0) > 0)
+          ? ` · ${formatBytesShort(upd.speed_bps)}/s`
+          : "";
+        const sizeTxt = total > 0
+          ? `${formatBytesShort(recv)} / ${formatBytesShort(total)}`
+          : formatBytesShort(recv);
+        const stateLbl = nextPhase === "paused"
+          ? L("Paused", "En pause")
+          : L("Downloading", "Téléchargement");
+        subEl.textContent = `${sizeTxt}${speedTxt} · ${stateLbl}`;
+      }
+      return true;
+    }
+    function flushDownloadsPopoverRender() {
+      lastDlPopoverRenderMs = performance.now();
+      const root = getOpenDownloadsPopoverRoot();
+      if (root) {
+        renderPopoverContent(root, "downloads", currentPopoverPayload || {});
       }
     }
     function scheduleDownloadsPopoverRender() {
       const now = performance.now();
-      const wait = Math.max(0, 200 - (now - lastDlPopoverRenderMs));
+      const wait = Math.max(0, 220 - (now - lastDlPopoverRenderMs));
       if (wait === 0 && !dlPopoverThrottleTimer) {
         flushDownloadsPopoverRender();
         return;
@@ -12222,12 +12339,8 @@
         activeDownloadsMap.set(key, upd);
         syncDownloadsRing();
       }
-      const dlOpenInPopover = IS_POPOVER_MODE && currentPopoverKind === "downloads";
-      const dlOpenInline = !hasNativeIpc() && (() => {
-        const pop = byId("v3-popover-panel");
-        return !!(pop && pop.classList.contains("open") && pop.dataset.kind === "downloads");
-      })();
-      if (dlOpenInPopover || dlOpenInline) {
+      if (getOpenDownloadsPopoverRoot()) {
+        if (patchDownloadCardInPlace(upd)) return;
         scheduleDownloadsPopoverRender();
       }
     };
@@ -12826,16 +12939,108 @@
         footer.appendChild(mng);
       }
 
-      // --- POPOVER 6: DOWNLOADS (CHROME STYLE) ---
+      // --- POPOVER 6: DOWNLOADS (BRAVE-STYLE DARK OLED UI) ---
       else if (kind === "downloads") {
-        header.appendChild(el("div", "sg-pop-title", L("Recent downloads", "Téléchargements récents")));
-        const headRight = el("div", "");
-        headRight.style.cssText = "display:inline-flex;gap:5px;align-items:center;";
-        const clrBtn = el("button", "sg-dl-act", L("Clear", "Effacer"));
+        const SVG_NS = "http://www.w3.org/2000/svg";
+        const mkDlSvg = (paths, vb) => {
+          const svg = document.createElementNS(SVG_NS, "svg");
+          svg.setAttribute("viewBox", vb || "0 0 24 24");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "1.8");
+          svg.setAttribute("stroke-linecap", "round");
+          svg.setAttribute("stroke-linejoin", "round");
+          for (let i = 0; i < paths.length; i++) {
+            const pt = document.createElementNS(SVG_NS, "path");
+            pt.setAttribute("d", paths[i]);
+            svg.appendChild(pt);
+          }
+          return svg;
+        };
+        const dlTypeMeta = (filename) => {
+          const ext = String(filename || "").toLowerCase().split(".").pop() || "";
+          if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "odt", "epub"].includes(ext)) {
+            return { cls: "ico-doc", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"] };
+          }
+          if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico"].includes(ext)) {
+            return { cls: "ico-img", paths: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "M21 15l-5-5L5 21"] };
+          }
+          if (["mp4", "mkv", "webm", "mov", "avi", "m4v"].includes(ext)) {
+            return { cls: "ico-vid", paths: ["M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M10 9l5 3-5 3V9z"] };
+          }
+          if (["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"].includes(ext)) {
+            return { cls: "ico-aud", paths: ["M9 18V5l12-2v13", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"] };
+          }
+          if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst", "iso"].includes(ext)) {
+            return { cls: "ico-arc", paths: ["M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8", "M3 8l2-5h14l2 5", "M10 12h4"] };
+          }
+          if (["exe", "msi", "msix", "dmg", "pkg", "deb", "rpm", "appimage", "apk"].includes(ext)) {
+            return { cls: "ico-app", paths: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"] };
+          }
+          return { cls: "ico-bin", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6"] };
+        };
+        const notifyDlToast = (message) => {
+          if (!message) return;
+          sendPopoverAction("show_toast", { message: String(message) }, false);
+        };
+        const postDlAction = async (payload) => {
+          try {
+            const resp = await apiPost("/api/downloads/action", payload);
+            const data = await resp.json().catch(() => ({}));
+            return { httpOk: resp.ok, data };
+          } catch (_) {
+            return { httpOk: false, data: { ok: false, error: L("Download action failed.", "Échec de l'action de téléchargement.") } };
+          }
+        };
+        const renderEmptyState = (listHost) => {
+          listHost.textContent = "";
+          const empty = el("div", "sg-dl-empty");
+          const ico = el("div", "sg-dl-empty-ico");
+          ico.appendChild(mkDlSvg(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
+          empty.appendChild(ico);
+          empty.appendChild(el("div", "", L("No recent downloads", "Aucun téléchargement récent")));
+          listHost.appendChild(empty);
+        };
+
+        header.appendChild(el("div", "sg-pop-title", L("Downloads", "Téléchargements")));
+        const headRight = el("div", "sg-dl-head-actions");
+
+        const openDirBtn = el("button", "sg-dl-head-btn");
+        openDirBtn.type = "button";
+        openDirBtn.title = L("Open downloads folder", "Ouvrir le dossier des téléchargements");
+        openDirBtn.setAttribute("aria-label", openDirBtn.title);
+        openDirBtn.appendChild(mkDlSvg(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"]));
+        openDirBtn.addEventListener("click", async () => {
+          const { httpOk, data } = await postDlAction({ action: "open_folder" });
+          if (!httpOk || data.ok === false) {
+            notifyDlToast(data.error || L("Unable to open Downloads folder.", "Impossible d'ouvrir le dossier Téléchargements."));
+          }
+        });
+        headRight.appendChild(openDirBtn);
+
+        const listEl = el("div", "sg-dl-list");
+
+        const clrBtn = el("button", "sg-dl-head-btn");
         clrBtn.type = "button";
+        clrBtn.title = L("Clear completed downloads", "Effacer les téléchargements terminés");
+        clrBtn.setAttribute("aria-label", clrBtn.title);
+        clrBtn.appendChild(mkDlSvg(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"]));
         clrBtn.addEventListener("click", async () => {
-          await apiPost("/api/downloads/action", { action: "clear_completed" }).catch(() => {});
-          renderPopoverContent(root, "downloads", p);
+          const { httpOk, data } = await postDlAction({ action: "clear_completed" });
+          if (!httpOk || data.ok === false) {
+            notifyDlToast(data.error || L("Unable to clear downloads.", "Impossible d'effacer les téléchargements."));
+            return;
+          }
+          // Surgically remove finished cards in-place without regenerating the popover.
+          const cards = listEl.querySelectorAll(".sg-dl-card");
+          cards.forEach((c) => {
+            if (c.dataset.dlPhase !== "active" && c.dataset.dlPhase !== "paused") {
+              c.remove();
+            }
+          });
+          if (!listEl.querySelector(".sg-dl-card")) {
+            renderEmptyState(listEl);
+          }
         });
         headRight.appendChild(clrBtn);
         headRight.appendChild(closeBtn);
@@ -12843,103 +13048,193 @@
 
         const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
         if (mySeq !== popoverRenderSeq) return;
-        const records = Array.isArray(r.records) ? r.records : [];
+        const records = (Array.isArray(r.records) ? r.records.slice() : []).sort((a, b) => {
+          const at = Math.max(Number(a.updated_at_unix || 0), Number(a.created_at_unix || 0));
+          const bt = Math.max(Number(b.updated_at_unix || 0), Number(b.created_at_unix || 0));
+          return (bt - at) || (Number(b.created_at_unix || 0) - Number(a.created_at_unix || 0)) || (Number(b.id || 0) - Number(a.id || 0));
+        });
+
+        const localizeState = (stStr, missing) => {
+          if (missing) return L("Deleted", "Supprimé");
+          if (stStr === "completed") return L("Completed", "Terminé");
+          if (stStr === "paused") return L("Paused", "En pause");
+          if (stStr === "canceled" || stStr === "cancelled") return L("Canceled", "Annulé");
+          if (stStr === "failed") return L("Failed", "Échec");
+          if (stStr === "queued") return L("Queued", "En attente");
+          return L("Downloading", "Téléchargement");
+        };
+
         if (!records.length) {
-          body.appendChild(el("div", "sg-pop-sub", L("No downloads yet.", "Aucun téléchargement pour le moment.")));
+          renderEmptyState(listEl);
         } else {
-          records.slice(0, 20).forEach(d => {
+          records.slice(0, 25).forEach((d) => {
             const stStr = String(d.state || "").toLowerCase();
             const isActive = stStr === "inprogress" || stStr === "in_progress" || stStr === "queued";
             const isPaused = stStr === "paused";
             const isComplete = stStr === "completed";
             const missing = isComplete && d.file_exists === false;
+            const phase = isComplete ? "completed" : (isPaused ? "paused" : (isActive ? "active" : "other"));
 
-            const item = el("div", "sg-dl-item" + (missing ? " deleted" : ""));
-            const top = el("div", "sg-dl-head");
-            top.appendChild(el("div", "sg-dl-name", d.filename || "download"));
-            if (missing) {
-              top.appendChild(el("span", "omni-badge", L("Deleted", "Supprimé")));
-            } else if (isActive || isPaused) {
-              const pct = (typeof d.percent === "number" && d.percent >= 0)
-                ? d.percent
-                : (d.total_bytes > 0 ? Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100) : 0);
-              top.appendChild(el("span", "sg-dl-meta", pct + "%"));
+            const card = el("div", "sg-dl-card" + (missing ? " deleted" : ""));
+            card.dataset.dlId = String(d.id);
+            if (d.cef_download_id != null) card.dataset.cefId = String(d.cef_download_id);
+            card.dataset.dlPhase = phase;
+
+            const tMeta = dlTypeMeta(d.filename);
+            const ico = el("div", "sg-dl-ico " + tMeta.cls);
+            ico.appendChild(mkDlSvg(tMeta.paths));
+            card.appendChild(ico);
+
+            const canOpen = isComplete && !missing;
+            const main = el("div", "sg-dl-main" + (canOpen ? " clickable" : ""));
+            const titleRow = el("div", "sg-dl-title-row");
+            const titleEl = el("div", "sg-dl-title", d.filename || "download");
+            titleEl.title = d.filename || "download";
+            titleRow.appendChild(titleEl);
+            const pct = (typeof d.percent === "number" && d.percent >= 0)
+              ? Math.min(100, Math.max(0, Math.round(d.percent)))
+              : (d.total_bytes > 0 ? Math.min(100, Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100)) : 0);
+            if (isActive || isPaused) {
+              titleRow.appendChild(el("span", "sg-dl-pct", pct + "%"));
             }
-            item.appendChild(top);
+            main.appendChild(titleRow);
 
             const speedTxt = (isActive && d.speed_bps > 0) ? ` · ${formatBytesShort(d.speed_bps)}/s` : "";
             const sizeTxt = d.total_bytes > 0
-              ? `${formatBytesShort(d.received_bytes)} / ${formatBytesShort(d.total_bytes)}`
-              : formatBytesShort(d.received_bytes || d.bytes_downloaded);
-            item.appendChild(el("div", "sg-dl-meta", `${sizeTxt}${speedTxt} · ${d.state || ""}`));
+              ? (isComplete ? formatBytesShort(d.total_bytes) : `${formatBytesShort(d.received_bytes)} / ${formatBytesShort(d.total_bytes)}`)
+              : formatBytesShort(d.received_bytes || d.bytes_downloaded || 0);
+            main.appendChild(el("div", "sg-dl-sub", `${sizeTxt}${speedTxt} · ${localizeState(stStr, missing)}`));
 
             if (isActive || isPaused) {
-              const bar = el("div", "sg-dl-bar");
-              const fill = el("div", "sg-dl-bar-fill");
-              const pct = (typeof d.percent === "number" && d.percent >= 0)
-                ? d.percent
-                : (d.total_bytes > 0 ? Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100) : 15);
-              fill.style.width = Math.min(100, Math.max(0, pct)) + "%";
+              const bar = el("div", "sg-dl-progress");
+              const fill = el("div", "sg-dl-progress-fill");
+              fill.style.width = pct + "%";
               bar.appendChild(fill);
-              item.appendChild(bar);
+              main.appendChild(bar);
             }
 
-            const acts = el("div", "sg-dl-actions");
-            const dlAct = async (action, extra) => {
-              await apiPost("/api/downloads/action", Object.assign({ id: d.id, action }, extra || {})).catch(() => {});
-              renderPopoverContent(root, "downloads", p);
+            const runOpen = async () => {
+              const { httpOk, data } = await postDlAction({ id: d.id, action: "open" });
+              if (data && data.blocked_executable) {
+                await postDlAction({ id: d.id, action: "reveal" });
+                notifyDlToast(L(
+                  "Executable opened in folder for safety",
+                  "Fichier exécutable ouvert dans le dossier par sécurité"
+                ));
+                return;
+              }
+              if (!httpOk || data.ok === false) {
+                notifyDlToast(data.error || L("Unable to open file.", "Impossible d'ouvrir le fichier."));
+              }
             };
-            if (isComplete && !missing) {
-              const bOpen = el("button", "sg-dl-act", L("Open", "Ouvrir"));
-              bOpen.type = "button";
-              bOpen.addEventListener("click", () => dlAct("open"));
-              acts.appendChild(bOpen);
+            const runReveal = async () => {
+              const { httpOk, data } = await postDlAction({ id: d.id, action: "reveal" });
+              if (!httpOk || data.ok === false) {
+                notifyDlToast(data.error || L("Unable to show file in folder.", "Impossible d'afficher le fichier dans le dossier."));
+              }
+            };
+
+            if (canOpen) {
+              main.addEventListener("click", runOpen);
+            }
+            card.appendChild(main);
+
+            const acts = el("div", "sg-dl-card-acts");
+            const mkIconBtn = (paths, title, onClick, extraCls) => {
+              const b = el("button", "sg-dl-icon-btn" + (extraCls ? " " + extraCls : ""));
+              b.type = "button";
+              b.title = title;
+              b.setAttribute("aria-label", title);
+              b.appendChild(mkDlSvg(paths));
+              b.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                onClick(ev, b);
+              });
+              return b;
+            };
+
+            if (canOpen) {
+              acts.appendChild(mkIconBtn(
+                ["M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", "M15 3h6v6", "M10 14L21 3"],
+                L("Open file", "Ouvrir le fichier"),
+                runOpen
+              ));
             }
             if (isActive || isPaused) {
-              const bAuto = el("button", "sg-dl-act" + (d.auto_open ? " active" : ""), L("Auto-open", "Ouvrir auto"));
-              bAuto.type = "button";
-              bAuto.addEventListener("click", () => dlAct("toggle_auto_open", { auto_open: !d.auto_open, enabled: !d.auto_open }));
-              acts.appendChild(bAuto);
-
-              const bPause = el("button", "sg-dl-act", isPaused ? L("Resume", "Reprendre") : L("Pause", "Pause"));
-              bPause.type = "button";
-              bPause.addEventListener("click", () => dlAct(isPaused ? "resume" : "pause"));
-              acts.appendChild(bPause);
-
-              const bCancel = el("button", "sg-dl-act", L("Cancel", "Annuler"));
-              bCancel.type = "button";
-              bCancel.addEventListener("click", () => dlAct("cancel"));
-              acts.appendChild(bCancel);
+              acts.appendChild(mkIconBtn(
+                isPaused ? ["M6 4l14 8-14 8V4z"] : ["M6 4h4v16H6z", "M14 4h4v16h-4z"],
+                isPaused ? L("Resume", "Reprendre") : L("Pause", "Pause"),
+                async () => {
+                  const { httpOk, data } = await postDlAction({ id: d.id, action: isPaused ? "resume" : "pause" });
+                  if (!httpOk || data.ok === false) {
+                    notifyDlToast(data.error || L("Unable to update download.", "Impossible de mettre à jour le téléchargement."));
+                  } else {
+                    renderPopoverContent(root, "downloads", p);
+                  }
+                }
+              ));
+              acts.appendChild(mkIconBtn(
+                ["M18 6L6 18", "M6 6l12 12"],
+                L("Cancel download", "Annuler le téléchargement"),
+                async () => {
+                  const { httpOk, data } = await postDlAction({ id: d.id, action: "cancel" });
+                  if (!httpOk || data.ok === false) {
+                    notifyDlToast(data.error || L("Unable to cancel download.", "Impossible d'annuler le téléchargement."));
+                  } else {
+                    renderPopoverContent(root, "downloads", p);
+                  }
+                },
+                "danger"
+              ));
             }
             if (!missing && d.destination_path) {
-              const bRev = el("button", "sg-dl-act", L("Folder", "Dossier"));
-              bRev.type = "button";
-              bRev.addEventListener("click", () => dlAct("reveal"));
-              acts.appendChild(bRev);
+              acts.appendChild(mkIconBtn(
+                ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"],
+                L("Show in folder", "Afficher dans le dossier"),
+                runReveal
+              ));
             }
-            if (d.url) {
-              const bCopy = el("button", "sg-dl-act", L("Copy link", "Copier"));
-              bCopy.type = "button";
-              bCopy.addEventListener("click", () => {
-                sendNativeIpc({ cmd: "copy_text", text: d.url });
-                navigator.clipboard?.writeText(d.url).catch(() => {});
-              });
-              acts.appendChild(bCopy);
+            if (d.url && !isActive && !isPaused) {
+              acts.appendChild(mkIconBtn(
+                ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"],
+                L("Copy download link", "Copier le lien de téléchargement"),
+                () => {
+                  sendNativeIpc({ cmd: "copy_text", text: d.url });
+                  navigator.clipboard?.writeText(d.url).catch(() => {});
+                  notifyDlToast(L("Download link copied", "Lien de téléchargement copié"));
+                }
+              ));
             }
-            const bDel = el("button", "sg-dl-act", "✕");
-            bDel.type = "button";
-            bDel.title = L("Remove from list", "Retirer de la liste");
-            bDel.addEventListener("click", () => dlAct("remove"));
-            acts.appendChild(bDel);
+            if (!isActive && !isPaused) {
+              acts.appendChild(mkIconBtn(
+                ["M18 6L6 18", "M6 6l12 12"],
+                L("Remove from list", "Retirer de la liste"),
+                async () => {
+                  const { httpOk, data } = await postDlAction({ id: d.id, action: "remove" });
+                  if (!httpOk || data.ok === false) {
+                    notifyDlToast(data.error || L("Unable to remove entry.", "Impossible de retirer l'entrée."));
+                    return;
+                  }
+                  card.remove();
+                  if (!listEl.querySelector(".sg-dl-card")) {
+                    renderEmptyState(listEl);
+                  }
+                },
+                "danger"
+              ));
+            }
 
-            item.appendChild(acts);
-            body.appendChild(item);
+            card.appendChild(acts);
+            listEl.appendChild(card);
           });
         }
+        body.appendChild(listEl);
 
         hasFooter = true;
-        const allBtn = el("button", "sg-pop-item", L("Show all downloads (browser://downloads)", "Afficher tous les téléchargements"));
+        const allBtn = el("button", "sg-dl-footer-btn");
         allBtn.type = "button";
+        allBtn.appendChild(el("span", "", L("Show all downloads", "Afficher tous les téléchargements")));
+        allBtn.appendChild(el("span", "sg-pctx-kbd", "Ctrl+J"));
         allBtn.addEventListener("click", () => sendPopoverAction("open_downloads_page", {}, true));
         footer.appendChild(allBtn);
       }
@@ -13527,6 +13822,141 @@
         addCtxRow(L("Inspect", "Inspecter"), "", () => sendPopoverAction("page_ctx_action", { action: "inspect", x: p.inspect_x, y: p.inspect_y }, true));
       }
 
+      // --- POPOVER 11B: BRAVE/CHROME-STYLE DARK TAB / GROUP / STRIP CONTEXT MENU ---
+      else if (kind === "tab_context_menu") {
+        body.classList.add("sg-page-ctx");
+        const tabId = p.tab_id != null ? Number(p.tab_id) : null;
+        const groupId = p.group_id != null ? String(p.group_id) : null;
+        const menuKind = String(p.kind || "strip");
+        const groups = Array.isArray(p.groups) ? p.groups : [];
+        const otherWindows = Array.isArray(p.other_window_ids) ? p.other_window_ids : [];
+        const sendTabAct = (action, extra) => sendPopoverAction(
+          "tab_ctx_action",
+          Object.assign({ action, tab_id: tabId, group_id: groupId }, extra || {}),
+          true
+        );
+        const addMenuRow = (label, shortcut, onClick, opts) => {
+          const o = opts || {};
+          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : "") + (o.danger ? " danger" : ""));
+          btn.type = "button";
+          if (o.disabled) btn.disabled = true;
+          const left = el("span", "sg-pctx-left");
+          left.appendChild(el("span", "sg-pctx-label", label));
+          btn.appendChild(left);
+          if (shortcut) btn.appendChild(el("span", "sg-pctx-kbd", shortcut));
+          if (!o.disabled && typeof onClick === "function") btn.addEventListener("click", onClick);
+          body.appendChild(btn);
+          return btn;
+        };
+        const addMenuSep = () => body.appendChild(el("div", "sg-pctx-sep"));
+
+        if (menuKind === "tab") {
+          addMenuRow(L("New tab to the right", "Nouvel onglet à droite"), "", () => sendTabAct("new_tab_right"));
+          addMenuRow(L("Duplicate tab", "Dupliquer l'onglet"), "", () => sendTabAct("duplicate_tab"));
+          addMenuRow(L("Reload", "Recharger"), "Ctrl+R", () => sendTabAct("reload_tab"));
+          addMenuRow(
+            p.is_unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)"),
+            "",
+            () => sendTabAct("unload_tab")
+          );
+          addMenuSep();
+          addMenuRow(L("Move tab to new window", "Déplacer dans une nouvelle fenêtre"), "", () => sendTabAct("move_tab_new_window"));
+          if (otherWindows.length > 0) {
+            const wSub = el("div", "sg-pctx-sub");
+            wSub.style.display = "none";
+            const wToggle = addMenuRow(L("Move tab to another window", "Déplacer vers une autre fenêtre"), "▸", () => {
+              wSub.style.display = wSub.style.display === "none" ? "flex" : "none";
+            });
+            otherWindows.slice(0, 12).forEach((widStr, idx) => {
+              const wb = el("button", "sg-pctx-row");
+              wb.type = "button";
+              wb.appendChild(el("span", "sg-pctx-label", L(`Singularity Window #${idx + 1}`, `Fenêtre Singularity #${idx + 1}`)));
+              wb.addEventListener("click", () => sendTabAct("move_tab_to_window", { target_window_id: String(widStr) }));
+              wSub.appendChild(wb);
+            });
+            wToggle.insertAdjacentElement("afterend", wSub);
+          }
+          const gSub = el("div", "sg-pctx-sub");
+          gSub.style.display = "none";
+          const gToggle = addMenuRow(L("Add tab to group", "Ajouter à un groupe"), "▸", () => {
+            gSub.style.display = gSub.style.display === "none" ? "flex" : "none";
+          });
+          const gNew = el("button", "sg-pctx-row");
+          gNew.type = "button";
+          gNew.appendChild(el("span", "sg-pctx-label", L("+ New group...", "+ Nouveau groupe...")));
+          gNew.addEventListener("click", () => sendTabAct("add_to_new_group"));
+          gSub.appendChild(gNew);
+          groups.slice(0, 24).forEach((g) => {
+            const gb = el("button", "sg-pctx-row");
+            gb.type = "button";
+            gb.appendChild(el("span", "sg-pctx-label", String(g.title || L("Unnamed group", "Groupe sans nom"))));
+            gb.addEventListener("click", () => sendTabAct("add_to_group", { target_group_id: String(g.id) }));
+            gSub.appendChild(gb);
+          });
+          if (p.tab_in_group) {
+            const gRem = el("button", "sg-pctx-row danger");
+            gRem.type = "button";
+            gRem.appendChild(el("span", "sg-pctx-label", L("Remove from group", "Retirer du groupe")));
+            gRem.addEventListener("click", () => sendTabAct("remove_from_group"));
+            gSub.appendChild(gRem);
+          }
+          gToggle.insertAdjacentElement("afterend", gSub);
+
+          addMenuSep();
+          addMenuRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
+          addMenuSep();
+          addMenuRow(L("Close tab", "Fermer l'onglet"), "Ctrl+W", () => sendTabAct("close_tab"), { danger: true });
+          addMenuRow(L("Close other tabs", "Fermer les autres onglets"), "", () => sendTabAct("close_other_tabs"));
+          addMenuRow(L("Close tabs to the right", "Fermer les onglets à droite"), "", () => sendTabAct("close_tabs_right"));
+        } else if (menuKind === "group") {
+          addMenuRow(L("Rename / Group color...", "Renommer / Couleur du groupe..."), "", () => sendTabAct("edit_group"));
+          addMenuRow(L("New tab in group", "Nouvel onglet dans ce groupe"), "", () => sendTabAct("new_tab_in_group"));
+          addMenuRow(
+            p.group_collapsed ? L("Expand group", "Déplier le groupe") : L("Collapse group", "Réduire le groupe"),
+            "",
+            () => sendTabAct("toggle_group_collapse")
+          );
+          addMenuSep();
+          addMenuRow(L("Ungroup", "Dissocier le groupe"), "", () => sendTabAct("ungroup"));
+          addMenuRow(L("Close group", "Fermer le groupe"), "", () => sendTabAct("close_group"), { danger: true });
+        } else {
+          addMenuRow(L("New tab", "Nouvel onglet"), "Ctrl+T", () => sendTabAct("new_tab"));
+          addMenuRow(L("New window", "Nouvelle fenêtre"), "Ctrl+N", () => sendTabAct("new_window"));
+          addMenuRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
+          addMenuSep();
+          addMenuRow(L("Create new group", "Créer un nouveau groupe"), "", () => sendTabAct("new_group_empty"));
+          addMenuRow(L("Sleep inactive tabs", "Mettre en veille les onglets inactifs"), "", () => sendTabAct("unload_inactive"));
+          addMenuSep();
+          addMenuRow(L("Singularity Settings", "Paramètres Singularity"), "Ctrl+,", () => sendTabAct("open_settings"));
+        }
+      }
+
+      // --- POPOVER 11C: BRAVE/CHROME-STYLE DARK EXTENSION TOOLBAR CONTEXT MENU ---
+      else if (kind === "ext_context_menu") {
+        body.classList.add("sg-page-ctx");
+        const extId = String(p.ext_id || "");
+        const sendExtAct = (action) => sendPopoverAction("ext_ctx_action", { action, ext_id: extId }, true);
+        const addExtRow = (label, onClick, opts) => {
+          const o = opts || {};
+          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : "") + (o.danger ? " danger" : ""));
+          btn.type = "button";
+          if (o.disabled) btn.disabled = true;
+          btn.appendChild(el("span", "sg-pctx-label", label));
+          if (!o.disabled && typeof onClick === "function") btn.addEventListener("click", onClick);
+          body.appendChild(btn);
+        };
+        addExtRow(L("Open extension popup", "Ouvrir le menu de l'extension"), () => sendExtAct("open_popup"), { disabled: !p.has_popup && !p.has_options });
+        if (p.has_options) {
+          addExtRow(L("Extension options", "Options de l'extension"), () => sendExtAct("open_options"));
+        }
+        addExtRow(L("Reload extension", "Actualiser l'extension"), () => sendExtAct("reload_ext"));
+        body.appendChild(el("div", "sg-pctx-sep"));
+        addExtRow(L("Unpin from toolbar", "Détacher de la barre d'outils"), () => sendExtAct("unpin_ext"));
+        addExtRow(L("Disable extension", "Désactiver l'extension"), () => sendExtAct("disable_ext"), { danger: true });
+        body.appendChild(el("div", "sg-pctx-sep"));
+        addExtRow(L("Manage extensions...", "Gérer les extensions..."), () => sendExtAct("manage_ext"));
+      }
+
       // --- POPOVER 12: CAST ---
       else if (kind === "cast_page") {
         header.appendChild(el("div", "sg-pop-title", L("Cast", "Caster")));
@@ -13608,6 +14038,34 @@
       openFloatingPopover(null, "page_context_menu", 324, estHeight, ctx, {
         anchorX: typeof ctx.anchor_x === "number" ? ctx.anchor_x : 120,
         anchorY: typeof ctx.anchor_y === "number" ? ctx.anchor_y : 120,
+        autoDismiss: true,
+        forceReopen: true
+      });
+    };
+
+    window.__sgOpenTabContextMenu = (ctx) => {
+      if (!ctx || typeof ctx !== "object") return;
+      const k = String(ctx.kind || "strip");
+      const rows = k === "tab"
+        ? (10 + (Array.isArray(ctx.other_window_ids) && ctx.other_window_ids.length ? 1 : 0))
+        : (k === "group" ? 5 : 6);
+      const seps = k === "tab" ? 3 : (k === "group" ? 1 : 2);
+      const estHeight = Math.min(540, Math.max(185, rows * 33 + seps * 11 + 20));
+      openFloatingPopover(null, "tab_context_menu", 296, estHeight, ctx, {
+        anchorX: typeof ctx.anchor_x === "number" ? ctx.anchor_x : 80,
+        anchorY: typeof ctx.anchor_y === "number" ? ctx.anchor_y : 42,
+        autoDismiss: true,
+        forceReopen: true
+      });
+    };
+
+    window.__sgOpenExtContextMenu = (ctx) => {
+      if (!ctx || typeof ctx !== "object") return;
+      const rows = 5 + (ctx.has_options ? 1 : 0);
+      const estHeight = rows * 33 + 2 * 11 + 20;
+      openFloatingPopover(null, "ext_context_menu", 252, estHeight, ctx, {
+        anchorX: typeof ctx.anchor_x === "number" ? ctx.anchor_x : 120,
+        anchorY: typeof ctx.anchor_y === "number" ? ctx.anchor_y : 80,
         autoDismiss: true,
         forceReopen: true
       });
@@ -13714,6 +14172,29 @@
             x: typeof p.x === "number" ? Math.round(p.x) : null,
             y: typeof p.y === "number" ? Math.round(p.y) : null
           });
+          break;
+        case "tab_ctx_action":
+          if (p.action === "new_window") {
+            openNewBrowserWindow();
+          } else if (typeof executeTabContextAction === "function") {
+            executeTabContextAction(
+              String(p.action || ""),
+              p.tab_id != null ? Number(p.tab_id) : null,
+              p.group_id != null ? String(p.group_id) : null,
+              p.target_group_id != null ? String(p.target_group_id) : null,
+              p.target_window_id != null ? String(p.target_window_id) : null
+            );
+          }
+          break;
+        case "ext_ctx_action":
+          if (typeof executeExtensionContextAction === "function") {
+            executeExtensionContextAction(String(p.action || ""), String(p.ext_id || ""));
+          }
+          break;
+        case "show_toast":
+          if (p.message) {
+            showToast(String(p.message), null, typeof p.duration_ms === "number" ? p.duration_ms : 4000);
+          }
           break;
         case "open_qr_popover": {
           const tab = getActiveTab();

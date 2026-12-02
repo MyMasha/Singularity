@@ -1587,7 +1587,7 @@ fn matches_substring_candidate(url_lower: &str, pat: &str, exact_start: Option<u
 /// Pure-Rust 64-Kbit dual-hash L1 bitset + rarest-4-gram inverted index with exact offset verification
 /// for substring network rules.
 /// Preserves exact linear-scan precedence (always returns the smallest matching `rule_idx`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SubstringRuleIndex {
     short_indices: Vec<usize>,
     by_gram: HashMap<u32, Vec<GramPosting>, GramHashBuilder>,
@@ -1816,6 +1816,51 @@ pub struct UBlockNetworkEngine {
     logger_enabled: AtomicBool,
     log_buffer: Mutex<VecDeque<ShieldLogEvent>>,
     blocked_count: AtomicU64,
+}
+
+impl Clone for UBlockNetworkEngine {
+    fn clone(&self) -> Self {
+        Self {
+            blocked_domains: self.blocked_domains.clone(),
+            blocked_domain_paths: self.blocked_domain_paths.clone(),
+            exception_domains: self.exception_domains.clone(),
+            exception_domain_paths: self.exception_domain_paths.clone(),
+            url_substrings: self.url_substrings.clone(),
+            url_substrings_index: self.url_substrings_index.clone(),
+            important_url_substring_indices: self.important_url_substring_indices.clone(),
+            exception_substrings: self.exception_substrings.clone(),
+            exception_substrings_index: self.exception_substrings_index.clone(),
+            badfilter_keys: self.badfilter_keys.clone(),
+            has_important_rules: self.has_important_rules,
+            csp_rules: self.csp_rules.clone(),
+            csp_by_domain: self.csp_by_domain.clone(),
+            csp_by_fp_domain: self.csp_by_fp_domain.clone(),
+            generic_csp_indices: self.generic_csp_indices.clone(),
+            has_csp_exceptions: self.has_csp_exceptions,
+            removeparam_rules: self.removeparam_rules.clone(),
+            removeparam_by_domain: self.removeparam_by_domain.clone(),
+            removeparam_by_fp_domain: self.removeparam_by_fp_domain.clone(),
+            generic_removeparam_indices: self.generic_removeparam_indices.clone(),
+            cosmetic_rules: self.cosmetic_rules.clone(),
+            cosmetic_by_domain: self.cosmetic_by_domain.clone(),
+            generic_cosmetic_indices: self.generic_cosmetic_indices.clone(),
+            cosmetic_exceptions: self.cosmetic_exceptions.clone(),
+            cosmetic_exc_by_domain: self.cosmetic_exc_by_domain.clone(),
+            generic_cosmetic_exc_indices: self.generic_cosmetic_exc_indices.clone(),
+            procedural_rules: self.procedural_rules.clone(),
+            procedural_by_domain: self.procedural_by_domain.clone(),
+            generic_procedural_indices: self.generic_procedural_indices.clone(),
+            scriptlet_rules: self.scriptlet_rules.clone(),
+            scriptlet_by_domain: self.scriptlet_by_domain.clone(),
+            generic_scriptlet_indices: self.generic_scriptlet_indices.clone(),
+            subscriptions: self.subscriptions.clone(),
+            dynamic_matrix: self.dynamic_matrix.clone(),
+            site_policies: self.site_policies.clone(),
+            logger_enabled: AtomicBool::new(self.logger_enabled.load(Ordering::Relaxed)),
+            log_buffer: Mutex::new(VecDeque::new()),
+            blocked_count: AtomicU64::new(self.blocked_count.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Default for UBlockNetworkEngine {

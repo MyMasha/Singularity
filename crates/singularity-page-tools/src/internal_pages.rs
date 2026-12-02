@@ -4296,10 +4296,21 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       payload.enabled = nextVal;
     }}
     const res = await sgInternalApi("POST", "/api/downloads/action", payload);
+    if (res && res.data && res.data.blocked_executable && action === "open") {{
+      await sgInternalApi("POST", "/api/downloads/action", {{ id, action: "reveal" }});
+      showToast(IS_FR
+        ? "Fichier exécutable ouvert dans le dossier par sécurité"
+        : "Executable opened in folder for safety");
+      return;
+    }}
     if (res && res.ok && res.data && res.data.ok === false) {{
       showToast(String(res.data.error || (IS_FR ? "Action impossible" : "Action failed")));
+    }} else if (res && !res.ok) {{
+      showToast(String((res.data && res.data.error) || (IS_FR ? "Action impossible" : "Action failed")));
     }}
-    await loadDownloads(true);
+    if (action !== "open" && action !== "reveal") {{
+      await loadDownloads(true);
+    }}
   }});
 
   if (clearBtn) {{

@@ -58,7 +58,7 @@ pub(super) fn handle(
                 max_concurrent: usize,
                 rules: &'a [DownloadRoutingRule],
             }
-            let enriched: Vec<EnrichedDownloadRecord<'_>> = raw_records
+            let mut enriched: Vec<EnrichedDownloadRecord<'_>> = raw_records
                 .iter()
                 .map(|r| EnrichedDownloadRecord {
                     id: r.id,
@@ -86,6 +86,14 @@ pub(super) fn handle(
                     file_exists: cached_download_file_exists(&r.destination_path),
                 })
                 .collect();
+            // Always order newest downloads first (active/most-recently-updated at top, tie-broken by creation time and id desc).
+            enriched.sort_by(|a, b| {
+                let a_ts = a.updated_at_unix.max(a.created_at_unix);
+                let b_ts = b.updated_at_unix.max(b.created_at_unix);
+                b_ts.cmp(&a_ts)
+                    .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
             ok_json(&DownloadsListResp {
                 records: enriched,
                 active_count,
@@ -138,6 +146,16 @@ pub(super) fn handle(
             let explicit_path = body.get("path").and_then(|v| v.as_str()).map(str::to_string);
 
             match action {
+                "open_folder" => {
+                    let custom_dir = {
+                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        shell.roaming.profile.download_dir.clone()
+                    };
+                    match invoke_open_downloads_folder(custom_dir.as_deref()) {
+                        Ok(()) => ok_true(),
+                        Err(e) => err_json("400 Bad Request", e),
+                    }
+                }
                 "open" | "reveal" => {
                     let (target_path, allowed_dirs, tracked_paths) = {
                         let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,13 +171,7 @@ pub(super) fn handle(
                         if id != 0 && from_rec.is_none() {
                             return Some(err_json("404 Not Found", "Download record not found."));
                         }
-                        let resolved = if action == "open" {
-                            // Never allow opening an untracked arbitrary path; if `id` was omitted,
-                            // `explicit_path` is still strictly matched against `tracked_paths` below.
-                            from_rec.or(explicit_path).unwrap_or_default()
-                        } else {
-                            from_rec.or(explicit_path).unwrap_or_default()
-                        };
+                        let resolved = from_rec.or(explicit_path).unwrap_or_default();
                         let mut dirs = Vec::with_capacity(3);
                         dirs.push(
                             crate::server::resolve_downloads_dir()
@@ -192,7 +204,22 @@ pub(super) fn handle(
                     };
                     match res {
                         Ok(()) => ok_true(),
-                        Err(e) => err_json("400 Bad Request", e),
+                        Err(e) => {
+                            let is_exec_blocked = action == "open"
+                                && is_blocked_open_download_path(&target_path);
+                            if is_exec_blocked {
+                                HttpResponse::json(
+                                    "400 Bad Request",
+                                    &serde_json::json!({
+                                        "ok": false,
+                                        "error": e,
+                                        "blocked_executable": true
+                                    }),
+                                )
+                            } else {
+                                err_json("400 Bad Request", e)
+                            }
+                        }
                     }
                 }
                 "remove" => {

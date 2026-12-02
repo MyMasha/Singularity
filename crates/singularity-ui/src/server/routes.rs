@@ -298,6 +298,7 @@ fn sync_adblock_disabled_domains(shell: &mut SingularityBrowserShell, prev_disab
         pol.adblock_level = singularity_core::AdblockLevel::Off;
         shell.core.adblocker.set_site_policy(dom, pol);
     }
+    crate::adblock_cache::invalidate();
     #[cfg(target_os = "windows")]
     crate::cef_runtime::invalidate_adblock_disabled_domains_cache();
 }
@@ -748,6 +749,7 @@ fn ensure_download_fs_hooks_registered() {
                         tracked_paths,
                     )
                 }),
+                Arc::new(|custom_dir| super::win32_native::open_downloads_folder(custom_dir)),
             );
         });
     }
@@ -3280,6 +3282,7 @@ fn dispatch_mullvad_and_adblock_routes(
                     shell.core.adblocker.set_site_policy(&norm_domain, pol);
                 }
                 let _ = shell.roaming.save_profile();
+                crate::adblock_cache::invalidate();
                 #[cfg(target_os = "windows")]
                 crate::cef_runtime::invalidate_adblock_disabled_domains_cache();
                 (

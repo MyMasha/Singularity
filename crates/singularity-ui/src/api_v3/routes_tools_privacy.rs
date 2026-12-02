@@ -309,6 +309,7 @@ pub(super) fn handle(
                     pol.forgetful_browsing = v;
                 }
                 shell.core.adblocker.set_site_policy(site, pol.clone());
+                crate::adblock_cache::invalidate();
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
                 let site = params.get("site").map(String::as_str).unwrap_or("");
@@ -317,7 +318,7 @@ pub(super) fn handle(
                 ok_json(&serde_json::json!({
                     "site": site,
                     "policy": pol,
-                    "total_blocked": shell.core.adblocker.total_blocked_requests(),
+                    "total_blocked": shell.core.adblocker.total_blocked_requests().saturating_add(crate::adblock_cache::mirror_blocked_count()),
                 }))
             }
         }
@@ -351,6 +352,7 @@ pub(super) fn handle(
             if body.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
                 shell.core.adblocker.clear_log();
             }
+            crate::adblock_cache::set_logger_active(enabled);
             ok_json(&serde_json::json!({ "ok": true, "enabled": enabled }))
         }
         "/api/shields/threat_check" => {
@@ -470,6 +472,7 @@ pub(super) fn handle(
             }
             shell.core.hsts_store.purge_partition(&norm);
             shell.core.adblocker.remove_site_policy(&norm);
+            crate::adblock_cache::invalidate();
             let _ = shell.save_history_store();
             let _ = shell.save_permissions();
             if shell.roaming.profile.history.len() < prof_before {

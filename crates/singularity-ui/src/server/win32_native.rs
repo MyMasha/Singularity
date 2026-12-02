@@ -1,4 +1,4 @@
-use super::windows_state::{BrowserWindowState, CtxGroupItem};
+use super::windows_state::BrowserWindowState;
 use super::*;
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowId};
@@ -20,30 +20,8 @@ pub(super) struct WinRect {
 #[link(name = "user32")]
 extern "system" {
     pub(super) fn GetAsyncKeyState(vkey: i32) -> i16;
-    pub(super) fn CreatePopupMenu() -> *mut core::ffi::c_void;
-    pub(super) fn AppendMenuW(
-        hmenu: *mut core::ffi::c_void,
-        uflags: u32,
-        uid_new_item: usize,
-        lp_new_item: *const u16,
-    ) -> i32;
-    pub(super) fn TrackPopupMenuEx(
-        hmenu: *mut core::ffi::c_void,
-        fu_flags: u32,
-        x: i32,
-        y: i32,
-        hwnd: *mut core::ffi::c_void,
-        lptpm: *mut core::ffi::c_void,
-    ) -> i32;
-    pub(super) fn DestroyMenu(hmenu: *mut core::ffi::c_void) -> i32;
     pub(super) fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
     pub(super) fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
-    pub(super) fn PostMessageW(
-        hwnd: *mut core::ffi::c_void,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> i32;
     pub(super) fn GetWindowRect(hwnd: *mut core::ffi::c_void, lp_rect: *mut WinRect) -> i32;
     pub(super) fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
     pub(super) fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
@@ -570,20 +548,12 @@ fn verify_local_path_no_symlinks_or_reparse(
     } else {
         meta.file_type().is_dir()
     };
-    if meta.file_type().is_symlink() || !expected_kind_ok {
+    if crate::api_v3::is_unsafe_symlink_or_reparse(target, &meta) || !expected_kind_ok {
         return Err(if expect_file {
             "Download target must be an existing regular file.".to_string()
         } else {
             "Allowed download root must be an existing directory.".to_string()
         });
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err("Reparse points are not permitted.".to_string());
-        }
     }
     for anc in target.ancestors().skip(1) {
         if anc.as_os_str().is_empty() || anc.parent().is_none() {
@@ -591,16 +561,8 @@ fn verify_local_path_no_symlinks_or_reparse(
         }
         let ameta = std::fs::symlink_metadata(anc)
             .map_err(|_| "Download parent directory not accessible.".to_string())?;
-        if ameta.file_type().is_symlink() {
-            return Err("Symbolic links in download path are not permitted.".to_string());
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (ameta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err("Reparse points in download path are not permitted.".to_string());
-            }
+        if crate::api_v3::is_unsafe_symlink_or_reparse(anc, &ameta) {
+            return Err("Symbolic links or unsafe reparse points in download path are not permitted.".to_string());
         }
     }
 
@@ -801,6 +763,62 @@ pub fn reveal_download_in_explorer_with_allowed(
         Ok(())
     } else {
         Err(format!("Failed to reveal file in Explorer (code {}).", res))
+    }
+}
+
+/// Safely opens the user's configured or default Downloads folder in Windows Explorer.
+pub fn open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> {
+    let dir_path = custom_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(resolve_user_downloads_dir);
+    let canon = verify_local_path_no_symlinks_or_reparse(&dir_path.to_string_lossy(), false)?;
+    let clean_dir = strip_win32_verbatim_prefix(&canon)?;
+    let (explorer_exe, win_dir) = resolve_system_explorer_exe()
+        .ok_or_else(|| "Unable to locate system explorer.exe.".to_string())?;
+
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let exe: Vec<u16> = explorer_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let dir: Vec<u16> = win_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_str = format!("\"{}\"", clean_dir);
+    let params: Vec<u16> = std::ffi::OsStr::new(&params_str)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            op.as_ptr(),
+            exe.as_ptr(),
+            params.as_ptr(),
+            dir.as_ptr(),
+            1,
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(format!("Failed to open Downloads folder (code {}).", res))
     }
 }
 
@@ -2359,326 +2377,6 @@ pub(super) fn find_peer_in_process_window(
         }
     }
     None
-}
-
-pub(super) fn encode_menu_wide(label: &str) -> Vec<u16> {
-    let mut out = Vec::with_capacity(label.len().min(80) + 1);
-    let mut buf = [0u16; 2];
-    for c in label
-        .chars()
-        .filter(|&c| c != '\0' && (!c.is_control() || c == '\t'))
-        .take(80)
-    {
-        out.extend_from_slice(c.encode_utf16(&mut buf));
-    }
-    out.push(0);
-    out
-}
-
-pub(super) fn escape_menu_ampersand(s: &str, is_fr: bool) -> String {
-    let clean: String = s
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(40)
-        .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        if is_fr {
-            "Groupe sans nom".to_string()
-        } else {
-            "Unnamed group".to_string()
-        }
-    } else {
-        trimmed.replace('&', "&&")
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn show_native_tab_context_menu(
-    hwnd: *mut core::ffi::c_void,
-    kind: &str,
-    tab_in_group: bool,
-    can_reopen: bool,
-    is_unloaded: bool,
-    group_collapsed: bool,
-    groups: &[CtxGroupItem],
-    other_window_ids: &[String],
-    is_fr: bool,
-) -> Option<(&'static str, Option<String>)> {
-    const MF_STRING: u32 = 0x0000;
-    const MF_GRAYED: u32 = 0x0001;
-    const MF_POPUP: u32 = 0x0010;
-    const MF_SEPARATOR: u32 = 0x0800;
-    const TPM_LEFTALIGN: u32 = 0x0000;
-    const TPM_TOPALIGN: u32 = 0x0000;
-    const TPM_RIGHTBUTTON: u32 = 0x0002;
-    const TPM_RETURNCMD: u32 = 0x0100;
-    const WM_NULL: u32 = 0x0000;
-
-    let t = |en: &'static str, fr: &'static str| if is_fr { fr } else { en };
-
-    unsafe {
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
-            return None;
-        }
-        let add_item = |m: *mut core::ffi::c_void, id: usize, label: &str, disabled: bool| {
-            let wide = encode_menu_wide(label);
-            let flags = if disabled {
-                MF_STRING | MF_GRAYED
-            } else {
-                MF_STRING
-            };
-            AppendMenuW(m, flags, id, wide.as_ptr());
-        };
-        let add_sep = |m: *mut core::ffi::c_void| {
-            AppendMenuW(m, MF_SEPARATOR, 0, core::ptr::null());
-        };
-
-        let mut group_id_map: Vec<(usize, String)> = Vec::new();
-        let mut win_id_map: Vec<(usize, String)> = Vec::new();
-
-        match kind {
-            "tab" => {
-                add_item(hmenu, 101, t("New tab to the right", "Nouvel onglet à droite"), false);
-                add_item(hmenu, 102, t("Duplicate tab", "Dupliquer l'onglet"), false);
-                add_item(hmenu, 103, t("Reload\tCtrl+R", "Recharger\tCtrl+R"), false);
-                add_item(
-                    hmenu,
-                    104,
-                    if is_unloaded {
-                        t("Wake tab", "Réveiller l'onglet")
-                    } else {
-                        t("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)")
-                    },
-                    false,
-                );
-                add_sep(hmenu);
-                add_item(
-                    hmenu,
-                    109,
-                    t("Move tab to new window", "Déplacer dans une nouvelle fenêtre"),
-                    false,
-                );
-                if !other_window_ids.is_empty() {
-                    let wsub = CreatePopupMenu();
-                    if !wsub.is_null() {
-                        for (idx, wid_str) in other_window_ids.iter().take(12).enumerate() {
-                            let cmd_id = 601 + idx;
-                            let label = if is_fr {
-                                format!("Fenêtre Singularity #{}", idx + 1)
-                            } else {
-                                format!("Singularity Window #{}", idx + 1)
-                            };
-                            add_item(wsub, cmd_id, &label, false);
-                            win_id_map.push((cmd_id, wid_str.clone()));
-                        }
-                        let wsub_label = encode_menu_wide(t(
-                            "Move tab to another window",
-                            "Déplacer vers une autre fenêtre",
-                        ));
-                        AppendMenuW(hmenu, MF_POPUP, wsub as usize, wsub_label.as_ptr());
-                    }
-                }
-
-                let sub = CreatePopupMenu();
-                if !sub.is_null() {
-                    add_item(sub, 200, t("+ New group...", "+ Nouveau groupe..."), false);
-                    if !groups.is_empty() {
-                        add_sep(sub);
-                        for (idx, g) in groups.iter().take(24).enumerate() {
-                            let cmd_id = 201 + idx;
-                            let safe_title = escape_menu_ampersand(&g.title, is_fr);
-                            add_item(sub, cmd_id, &safe_title, false);
-                            group_id_map.push((cmd_id, g.id.clone()));
-                        }
-                    }
-                    if tab_in_group {
-                        add_sep(sub);
-                        add_item(sub, 299, t("Remove from group", "Retirer du groupe"), false);
-                    }
-                    let sub_label = encode_menu_wide(t("Add tab to group", "Ajouter à un groupe"));
-                    AppendMenuW(hmenu, MF_POPUP, sub as usize, sub_label.as_ptr());
-                }
-
-                add_sep(hmenu);
-                add_item(
-                    hmenu,
-                    105,
-                    t("Reopen closed tab\tCtrl+Shift+T", "Rouvrir l'onglet fermé\tCtrl+Shift+T"),
-                    !can_reopen,
-                );
-                add_sep(hmenu);
-                add_item(hmenu, 106, t("Close tab\tCtrl+W", "Fermer l'onglet\tCtrl+W"), false);
-                add_item(hmenu, 107, t("Close other tabs", "Fermer les autres onglets"), false);
-                add_item(hmenu, 108, t("Close tabs to the right", "Fermer les onglets à droite"), false);
-            }
-            "group" => {
-                add_item(hmenu, 301, t("Rename / Group color...", "Renommer / Couleur du groupe..."), false);
-                add_item(hmenu, 302, t("New tab in group", "Nouvel onglet dans ce groupe"), false);
-                add_item(
-                    hmenu,
-                    303,
-                    if group_collapsed {
-                        t("Expand group", "Déplier le groupe")
-                    } else {
-                        t("Collapse group", "Réduire le groupe")
-                    },
-                    false,
-                );
-                add_sep(hmenu);
-                add_item(hmenu, 304, t("Ungroup", "Dissocier le groupe"), false);
-                add_item(hmenu, 305, t("Close group", "Fermer le groupe"), false);
-            }
-            _ => {
-                add_item(hmenu, 401, t("New tab\tCtrl+T", "Nouvel onglet\tCtrl+T"), false);
-                add_item(hmenu, 406, t("New window\tCtrl+N", "Nouvelle fenêtre\tCtrl+N"), false);
-                add_item(
-                    hmenu,
-                    402,
-                    t("Reopen closed tab\tCtrl+Shift+T", "Rouvrir l'onglet fermé\tCtrl+Shift+T"),
-                    !can_reopen,
-                );
-                add_sep(hmenu);
-                add_item(hmenu, 403, t("Create new group", "Créer un nouveau groupe"), false);
-                add_item(hmenu, 404, t("Sleep inactive tabs", "Mettre en veille les onglets inactifs"), false);
-                add_sep(hmenu);
-                add_item(hmenu, 405, t("Singularity Settings\tCtrl+,", "Paramètres Singularity\tCtrl+,"), false);
-            }
-        }
-
-        let mut pt = WinPoint { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let selected = TrackPopupMenuEx(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            hwnd,
-            core::ptr::null_mut(),
-        ) as usize;
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-        let _ = DestroyMenu(hmenu);
-
-        if selected == 0 {
-            return None;
-        }
-        if let Some((_, gid)) = group_id_map.into_iter().find(|(id, _)| *id == selected) {
-            return Some(("add_to_group", Some(gid)));
-        }
-        if let Some((_, wid)) = win_id_map.into_iter().find(|(id, _)| *id == selected) {
-            return Some(("move_tab_to_window", Some(wid)));
-        }
-        let action = match selected {
-            101 => "new_tab_right",
-            102 => "duplicate_tab",
-            103 => "reload_tab",
-            104 => "unload_tab",
-            105 => "reopen_closed_tab",
-            106 => "close_tab",
-            107 => "close_other_tabs",
-            108 => "close_tabs_right",
-            109 => "move_tab_new_window",
-            200 => "add_to_new_group",
-            299 => "remove_from_group",
-            301 => "edit_group",
-            302 => "new_tab_in_group",
-            303 => "toggle_group_collapse",
-            304 => "ungroup",
-            305 => "close_group",
-            401 => "new_tab",
-            402 => "reopen_closed_tab",
-            403 => "new_group_empty",
-            404 => "unload_inactive",
-            405 => "open_settings",
-            406 => "new_window",
-            _ => return None,
-        };
-        Some((action, None))
-    }
-}
-
-pub(super) fn show_native_extension_context_menu(
-    hwnd: *mut core::ffi::c_void,
-    has_popup: bool,
-    has_options: bool,
-    is_fr: bool,
-) -> Option<&'static str> {
-    const MF_STRING: u32 = 0x0000;
-    const MF_GRAYED: u32 = 0x0001;
-    const MF_SEPARATOR: u32 = 0x0800;
-    const TPM_LEFTALIGN: u32 = 0x0000;
-    const TPM_TOPALIGN: u32 = 0x0000;
-    const TPM_RIGHTBUTTON: u32 = 0x0002;
-    const TPM_RETURNCMD: u32 = 0x0100;
-    const WM_NULL: u32 = 0x0000;
-
-    let t = |en: &'static str, fr: &'static str| if is_fr { fr } else { en };
-
-    unsafe {
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
-            return None;
-        }
-        let add_item = |m: *mut core::ffi::c_void, id: usize, label: &str, disabled: bool| {
-            let wide = encode_menu_wide(label);
-            let flags = if disabled {
-                MF_STRING | MF_GRAYED
-            } else {
-                MF_STRING
-            };
-            AppendMenuW(m, flags, id, wide.as_ptr());
-        };
-        let add_sep = |m: *mut core::ffi::c_void| {
-            AppendMenuW(m, MF_SEPARATOR, 0, core::ptr::null());
-        };
-
-        add_item(
-            hmenu,
-            501,
-            t("Open extension popup", "Ouvrir le menu de l'extension"),
-            !has_popup && !has_options,
-        );
-        if has_options {
-            add_item(hmenu, 502, t("Extension options", "Options de l'extension"), false);
-        }
-        add_item(
-            hmenu,
-            506,
-            t("Reload extension", "Actualiser l'extension"),
-            false,
-        );
-        add_sep(hmenu);
-        add_item(hmenu, 503, t("Unpin from toolbar", "Détacher de la barre d'outils"), false);
-        add_item(hmenu, 504, t("Disable extension", "Désactiver l'extension"), false);
-        add_sep(hmenu);
-        add_item(hmenu, 505, t("Manage extensions...", "Gérer les extensions..."), false);
-
-        let mut pt = WinPoint { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let selected = TrackPopupMenuEx(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            hwnd,
-            core::ptr::null_mut(),
-        ) as usize;
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-        let _ = DestroyMenu(hmenu);
-
-        match selected {
-            501 => Some("open_popup"),
-            502 => Some("open_options"),
-            503 => Some("unpin_ext"),
-            504 => Some("disable_ext"),
-            505 => Some("manage_ext"),
-            506 => Some("reload_ext"),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]

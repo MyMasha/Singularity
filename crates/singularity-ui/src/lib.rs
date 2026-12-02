@@ -1,6 +1,7 @@
 //! `singularity-ui` — OLED Pure Black (`#000000`) 200Hz+ Native UI Shell,
 //! Custom Cursor Engine, Black Hole WGSL Shader, Vim Modal Navigation, and 2,165+ Virtualized Settings UI.
 
+pub(crate) mod adblock_cache;
 pub mod api_v3;
 pub mod crash_guard;
 pub mod drm_webview;

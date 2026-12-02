@@ -1232,5 +1232,128 @@ mod fix04_security_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_v3014_downloads_newest_first_and_manual_open_policy() {
+        let dir = temp_test_dir("v3014-dl-order-open");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        let old_zip = dir.join("old-archive.zip");
+        let mid_docx = dir.join("report.docx");
+        let new_exe = dir.join("installer.exe");
+        std::fs::write(&old_zip, b"PK\x03\x04old").expect("write zip");
+        std::fs::write(&mid_docx, b"PK\x03\x04doc").expect("write docx");
+        std::fs::write(&new_exe, b"MZ\x90\x00exe").expect("write exe");
+
+        let (id_old, id_mid, id_new) = {
+            let mut s = shell.lock().unwrap();
+            let id1 = s.core.download_manager.enqueue_download(
+                "https://cdn.example.test/old-archive.zip",
+                "old-archive.zip",
+                None,
+                Some("application/zip"),
+                Some(100),
+                false,
+                None,
+                1_700_000_001,
+            );
+            let id2 = s.core.download_manager.enqueue_download(
+                "https://cdn.example.test/report.docx",
+                "report.docx",
+                None,
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+                Some(200),
+                false,
+                None,
+                1_700_000_010,
+            );
+            let id3 = s.core.download_manager.enqueue_download(
+                "https://cdn.example.test/installer.exe",
+                "installer.exe",
+                None,
+                Some("application/octet-stream"),
+                Some(300),
+                false,
+                None,
+                1_700_000_050,
+            );
+            let mut r1 = s.core.download_manager.get(id1).cloned().unwrap();
+            r1.destination_path = old_zip.to_string_lossy().into_owned();
+            r1.updated_at_unix = 1_700_000_001;
+            let mut r2 = s.core.download_manager.get(id2).cloned().unwrap();
+            r2.destination_path = mid_docx.to_string_lossy().into_owned();
+            r2.updated_at_unix = 1_700_000_010;
+            let mut r3 = s.core.download_manager.get(id3).cloned().unwrap();
+            r3.destination_path = new_exe.to_string_lossy().into_owned();
+            r3.updated_at_unix = 1_700_000_050;
+            s.core.download_manager.remove_record(id1);
+            s.core.download_manager.remove_record(id2);
+            s.core.download_manager.remove_record(id3);
+            s.core.download_manager.import_records(vec![r1, r2, r3]);
+            (id1, id2, id3)
+        };
+
+        // 1. /api/downloads/list MUST return newest download first (id_new -> id_mid -> id_old).
+        let list_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/downloads/list".to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let list_resp =
+            try_handle_v3_route(&list_req, &HashMap::new(), &shell).expect("downloads list");
+        assert_eq!(list_resp.status, "200 OK");
+        let list_json: serde_json::Value = serde_json::from_slice(&list_resp.body).unwrap();
+        let ids: Vec<u64> = list_json["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![id_new, id_mid, id_old],
+            "/api/downloads/list must order newest downloads first"
+        );
+
+        // 2. Manual open policy allows archives & Office docs (not blocked by is_blocked_open_download_path)
+        //    while strictly blocking executables and returning `blocked_executable: true` via API.
+        assert!(!is_blocked_open_download_path(&old_zip.to_string_lossy()));
+        assert!(!is_blocked_open_download_path(&mid_docx.to_string_lossy()));
+        assert!(is_blocked_open_download_path(&new_exe.to_string_lossy()));
+
+        let open_exe_req = make_post_json(
+            "/api/downloads/action",
+            serde_json::json!({ "id": id_new, "action": "open" }),
+        );
+        let open_exe_resp =
+            try_handle_v3_route(&open_exe_req, &HashMap::new(), &shell).expect("open exe resp");
+        assert_eq!(open_exe_resp.status, "400 Bad Request");
+        let open_exe_json: serde_json::Value = serde_json::from_slice(&open_exe_resp.body).unwrap();
+        assert_eq!(open_exe_json["ok"], serde_json::json!(false));
+        assert_eq!(
+            open_exe_json["blocked_executable"],
+            serde_json::json!(true),
+            "opening blocked executable must return blocked_executable: true so UI can auto-reveal in folder"
+        );
+
+        // 3. Auto-open MUST STILL reject non-allowlisted extensions like .zip (unattended safety preserved!).
+        let auto_zip_req = make_post_json(
+            "/api/downloads/action",
+            serde_json::json!({ "id": id_old, "action": "toggle_auto_open", "auto_open": true }),
+        );
+        let auto_zip_resp =
+            try_handle_v3_route(&auto_zip_req, &HashMap::new(), &shell).expect("auto-open zip");
+        assert_eq!(
+            auto_zip_resp.status, "403 Forbidden",
+            "unattended auto_open must remain restricted to SAFE_AUTO_OPEN_EXTENSIONS"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
 

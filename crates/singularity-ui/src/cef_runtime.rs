@@ -243,6 +243,7 @@ pub enum CefCallbackEvent {
         tab_id: u64,
         can_go_back: bool,
         can_go_forward: bool,
+        is_loading: bool,
     },
     NativeShortcut {
         tab_id: u64,
@@ -429,11 +430,17 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("path", path)
                 .field("success", success)
                 .finish(),
-            Self::NavigationStateChanged { tab_id, can_go_back, can_go_forward } => f
+            Self::NavigationStateChanged {
+                tab_id,
+                can_go_back,
+                can_go_forward,
+                is_loading,
+            } => f
                 .debug_struct("NavigationStateChanged")
                 .field("tab_id", tab_id)
                 .field("can_go_back", can_go_back)
                 .field("can_go_forward", can_go_forward)
+                .field("is_loading", is_loading)
                 .finish(),
             Self::NativeShortcut { tab_id, action } => f
                 .debug_struct("NativeShortcut")
@@ -2510,8 +2517,8 @@ wrap_app! {
                 ("disable-blink-features", "AutomationControlled"),
                 ("autoplay-policy", "no-user-gesture-required"),
                 ("js-flags", "--max-semi-space-size=32"),
-                ("disk-cache-size", "67108864"),
-                ("media-cache-size", "268435456"),
+                ("disk-cache-size", "536870912"),
+                ("media-cache-size", "536870912"),
             ];
             for (k, v) in kv_switches {
                 cmd.append_switch_with_value(Some(&CefString::from(k)), Some(&CefString::from(v)));
@@ -2864,13 +2871,14 @@ impl Drop for PumpReentrantReset {
     }
 }
 
-/// Runs a single re-entrancy-safe iteration of CEF's external message pump on the main UI thread.
+/// Runs re-entrancy-safe iterations of CEF's external message pump on the main UI thread,
+/// draining up to 8 immediate follow-up bursts when Chromium requests re-entrant work.
 pub fn pump_cef_message_loop() {
     if IN_CEF_PUMP.with(|f| f.get()) {
         PUMP_AGAIN.with(|f| f.set(true));
         return;
     }
-    for _ in 0..2 {
+    for _ in 0..8 {
         PUMP_AGAIN.with(|f| f.set(false));
         IN_CEF_PUMP.with(|f| f.set(true));
         let _reset = PumpReentrantReset;
@@ -2987,7 +2995,7 @@ fn update_adblock_disabled_domains_cache(domains: &[String], now_ms: u64) {
 fn cached_adblock_disabled_domains(
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> Arc<Vec<String>> {
-    const ADBLOCK_DISABLED_TTL_MS: u64 = 250;
+    const ADBLOCK_DISABLED_TTL_MS: u64 = 5_000;
     let now = monotonic_millis();
     let lock =
         ADBLOCK_DISABLED_DOMAINS_CACHE.get_or_init(|| RwLock::new((0, Arc::new(Vec::new()))));
@@ -3017,10 +3025,10 @@ fn invalidate_extension_host_domains_cache() {
 }
 
 /// Returns the enabled extensions' declared host domains as a shared `Arc<Vec<String>>` using a
-/// concurrent `RwLock` with a 2-second TTL (invalidated immediately on dynamic load/unload) so
-/// Chromium's IO thread never contends on `shell_mutex` or clones `Vec<String>` per subresource.
+/// concurrent `RwLock` with a 5-minute TTL (invalidated immediately on dynamic load/unload) so
+/// Chromium's IO thread never performs periodic disk scans or contends on `shell_mutex`.
 fn cached_extension_host_domains(roaming_root: &Path) -> Arc<Vec<String>> {
-    const EXT_DOMAINS_TTL_MS: u64 = 2_000;
+    const EXT_DOMAINS_TTL_MS: u64 = 300_000;
     let now = monotonic_millis();
     let lock = EXT_DOMAINS_CACHE.get_or_init(|| RwLock::new(None));
     if let Ok(guard) = lock.read() {
@@ -3064,18 +3072,28 @@ fn read_privacy_flags_from_shell(shell: &SingularityBrowserShell) -> (bool, bool
     (gpc, https_only)
 }
 
-fn cached_gpc_enabled(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> bool {
-    const PRIVACY_TTL_MS: u64 = 250;
+fn cached_privacy_flags(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> (bool, bool) {
+    const PRIVACY_TTL_MS: u64 = 5_000;
     let now = monotonic_millis();
     let updated = PRIVACY_CACHE_UPDATED_MS.load(Ordering::Acquire);
     if updated != 0 && now.saturating_sub(updated) < PRIVACY_TTL_MS {
-        return CACHED_GPC_ENABLED.load(Ordering::Relaxed);
+        return (
+            CACHED_GPC_ENABLED.load(Ordering::Relaxed),
+            CACHED_HTTPS_ONLY.load(Ordering::Relaxed),
+        );
     }
     if let Ok(shell) = shared_shell.lock() {
-        read_privacy_flags_from_shell(&shell).0
+        read_privacy_flags_from_shell(&shell)
     } else {
-        CACHED_GPC_ENABLED.load(Ordering::Relaxed)
+        (
+            CACHED_GPC_ENABLED.load(Ordering::Relaxed),
+            CACHED_HTTPS_ONLY.load(Ordering::Relaxed),
+        )
     }
+}
+
+fn cached_gpc_enabled(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> bool {
+    cached_privacy_flags(shared_shell).0
 }
 
 #[derive(Clone, Debug)]
@@ -3196,22 +3214,16 @@ impl ClientConfig {
         if crate::extensions::host_matches_extension_domains(&host, &ext_domains) {
             return false;
         }
-        if let Ok(shell) = self.shared_shell.lock() {
-            if is_adblock_disabled_for_host(&host, &shell.roaming.profile.adblock_disabled_domains)
-            {
-                return false;
-            }
-            return matches!(
-                shell.core.adblocker.evaluate_request(
-                    url,
-                    &host,
-                    &host,
-                    NetworkResourceType::MainFrameDocument,
-                ),
-                FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
-            );
-        }
-        false
+        matches!(
+            crate::adblock_cache::evaluate_request(
+                &self.shared_shell,
+                url,
+                &host,
+                &host,
+                NetworkResourceType::MainFrameDocument,
+            ),
+            FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
+        )
     }
 
     fn record_user_gesture(&self) {
@@ -3236,7 +3248,7 @@ impl ClientConfig {
     }
 
     fn has_verified_user_gesture(&self, url: &str, original_url: &str) -> bool {
-        const USER_GESTURE_WINDOW_MS: u64 = 5_000;
+        const USER_GESTURE_WINDOW_MS: u64 = 15_000;
         let now = monotonic_millis();
         let last = self.last_user_gesture_ms.load(Ordering::Acquire);
         if last == 0 || now.saturating_sub(last) > USER_GESTURE_WINDOW_MS {
@@ -3272,16 +3284,15 @@ wrap_context_menu_handler! {
             if !self.cfg.is_ui {
                 self.cfg.record_user_gesture();
             }
+            // Always clear Chromium's default Win32 context menu so basic native Windows menus
+            // never appear anywhere in Singularity (main UI, tabs, extension popups, or popups).
+            if let Some(m) = model {
+                let _ = m.clear();
+            }
             if self.cfg.is_ui {
-                if let Some(m) = model {
-                    let _ = m.clear();
-                }
                 return;
             }
             if !self.cfg.is_ext_popup && !self.cfg.is_standalone_popup {
-                if let Some(m) = model {
-                    let _ = m.clear();
-                }
                 let (x, y, mut page_url, link_url, src_url, raw_sel, is_editable) =
                     if let Some(p) = params {
                         (
@@ -3890,7 +3901,7 @@ wrap_load_handler! {
         fn on_loading_state_change(
             &self,
             _browser: Option<&mut Browser>,
-            _is_loading: ::std::os::raw::c_int,
+            is_loading: ::std::os::raw::c_int,
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
@@ -3901,6 +3912,7 @@ wrap_load_handler! {
                 tab_id: self.cfg.tab_id,
                 can_go_back: can_go_back != 0,
                 can_go_forward: can_go_forward != 0,
+                is_loading: is_loading != 0,
             });
         }
 
@@ -4220,9 +4232,6 @@ wrap_resource_request_handler! {
             let rtype = req.resource_type();
             if rtype == ResourceType::MAIN_FRAME {
                 self.cfg.tab_adblocked_count.store(0, Ordering::Release);
-                // Single lock for main-frame navigation: refresh privacy flags (updating the
-                // atomic subresource cache + adblock_disabled_domains cache) and evaluate the
-                // adblocker without redundant locks.
                 let mut effective_url = url;
                 let parsed_host = parse_http_host_port(&effective_url).map(|(h, _)| h);
                 let is_local_or_ext = parsed_host.as_deref().map_or(true, |h| {
@@ -4232,39 +4241,31 @@ wrap_resource_request_handler! {
                             &cached_extension_host_domains(&self.cfg.roaming_root),
                         )
                 });
-                let (gpc_enabled, https_only_enabled, site_adblock_disabled, blocked_before_upgrade) =
-                    self.cfg
-                        .shared_shell
-                        .lock()
-                        .map(|shell| {
-                            let (gpc, https_only) = read_privacy_flags_from_shell(&shell);
-                            let site_disabled = parsed_host.as_deref().is_some_and(|h| {
-                                is_adblock_disabled_for_host(
-                                    h,
-                                    &shell.roaming.profile.adblock_disabled_domains,
-                                )
-                            });
-                            let blocked = if !https_only && !is_local_or_ext && !site_disabled {
-                                if let Some(ref host) = parsed_host {
-                                    matches!(
-                                        shell.core.adblocker.evaluate_request(
-                                            &effective_url,
-                                            host,
-                                            host,
-                                            NetworkResourceType::MainFrameDocument,
-                                        ),
-                                        FilterDecision::BlockedByDomainRule(_)
-                                            | FilterDecision::BlockedByPatternRule(_)
-                                    )
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            (gpc, https_only, site_disabled, blocked)
-                        })
-                        .unwrap_or((true, false, false, false));
+                let (gpc_enabled, https_only_enabled) = cached_privacy_flags(&self.cfg.shared_shell);
+                let disabled_domains = cached_adblock_disabled_domains(&self.cfg.shared_shell);
+                let site_adblock_disabled = parsed_host
+                    .as_deref()
+                    .is_some_and(|h| is_adblock_disabled_for_host(h, &disabled_domains));
+                let blocked_before_upgrade =
+                    if !https_only_enabled && !is_local_or_ext && !site_adblock_disabled {
+                        if let Some(ref host) = parsed_host {
+                            matches!(
+                                crate::adblock_cache::evaluate_request(
+                                    &self.cfg.shared_shell,
+                                    &effective_url,
+                                    host,
+                                    host,
+                                    NetworkResourceType::MainFrameDocument,
+                                ),
+                                FilterDecision::BlockedByDomainRule(_)
+                                    | FilterDecision::BlockedByPatternRule(_)
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                 if gpc_enabled {
                     req.set_header_by_name(
                         Some(&CefString::from("Sec-GPC")),
@@ -4381,23 +4382,19 @@ wrap_resource_request_handler! {
             if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
                 return ReturnValue::CONTINUE;
             }
-            // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) and emit
-            // real-time per-tab AdBlocked events so the shield badge updates live.
+            // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) via the
+            // concurrent RwLock read mirror so Chromium's IO thread never stalls on `shared_shell`.
             let res_type = map_cef_resource_type(rtype);
-            let blocked_by_native = self
-                .cfg
-                .shared_shell
-                .lock()
-                .map(|shell| {
-                    !matches!(
-                        shell
-                            .core
-                            .adblocker
-                            .evaluate_request(&url, &req_host, &doc_host, res_type),
-                        FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
-                    )
-                })
-                .unwrap_or(false);
+            let blocked_by_native = !matches!(
+                crate::adblock_cache::evaluate_request(
+                    &self.cfg.shared_shell,
+                    &url,
+                    &req_host,
+                    &doc_host,
+                    res_type,
+                ),
+                FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
+            );
             if blocked_by_native {
                 self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
                 if self.cfg.tab_id != 0 {
@@ -6277,18 +6274,17 @@ wrap_cookie_visitor! {
                     {
                         let clean_dom = domain.trim_start_matches('.');
                         let probe_url = format!("https://{}/", clean_dom);
-                        if let Ok(shell) = self.fin.shared_shell.lock() {
-                            if matches!(
-                                shell.core.adblocker.evaluate_request(
-                                    &probe_url,
-                                    clean_dom,
-                                    clean_dom,
-                                    NetworkResourceType::Image,
-                                ),
-                                FilterDecision::BlockedByDomainRule(_)
-                            ) {
-                                threat = Some(CookieThreatKind::Tracker);
-                            }
+                        if matches!(
+                            crate::adblock_cache::evaluate_request(
+                                &self.fin.shared_shell,
+                                &probe_url,
+                                clean_dom,
+                                clean_dom,
+                                NetworkResourceType::Image,
+                            ),
+                            FilterDecision::BlockedByDomainRule(_)
+                        ) {
+                            threat = Some(CookieThreatKind::Tracker);
                         }
                     }
                     if let Some(kind) = threat {

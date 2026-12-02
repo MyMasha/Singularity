@@ -88,10 +88,12 @@ const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
 
 type CefDownloadControlHook = Arc<dyn Fn(u32, &str) + Send + Sync>;
 type DownloadFsHook = Arc<dyn Fn(&str, &[String], &[String]) -> Result<(), String> + Send + Sync>;
+type DownloadOpenDirHook = Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
 
 static CEF_DOWNLOAD_CONTROL_HOOK: OnceLock<CefDownloadControlHook> = OnceLock::new();
 static DOWNLOAD_OPEN_HOOK: OnceLock<DownloadFsHook> = OnceLock::new();
 static DOWNLOAD_REVEAL_HOOK: OnceLock<DownloadFsHook> = OnceLock::new();
+static DOWNLOAD_OPEN_DIR_HOOK: OnceLock<DownloadOpenDirHook> = OnceLock::new();
 
 /// Registers the live CEF download control callback (`(cef_download_id, action)` where `action`
 /// is `"pause" | "resume" | "cancel"`). Called by `windows_loop.rs` on Windows startup.
@@ -99,11 +101,16 @@ pub fn register_cef_download_control_hook(cb: Arc<dyn Fn(u32, &str) + Send + Syn
     let _ = CEF_DOWNLOAD_CONTROL_HOOK.set(cb);
 }
 
-/// Registers the native OS open/reveal hooks (backed by `win32_native` on Windows).
+/// Registers the native OS open/reveal/open-folder hooks (backed by `win32_native` on Windows).
 #[cfg(target_os = "windows")]
-pub(crate) fn register_download_fs_hooks(open_fn: DownloadFsHook, reveal_fn: DownloadFsHook) {
+pub(crate) fn register_download_fs_hooks(
+    open_fn: DownloadFsHook,
+    reveal_fn: DownloadFsHook,
+    open_dir_fn: DownloadOpenDirHook,
+) {
     let _ = DOWNLOAD_OPEN_HOOK.set(open_fn);
     let _ = DOWNLOAD_REVEAL_HOOK.set(reveal_fn);
+    let _ = DOWNLOAD_OPEN_DIR_HOOK.set(open_dir_fn);
 }
 
 const PENDING_PASSWORD_PROMPT_TTL_SECS: u64 = 300;
@@ -287,7 +294,7 @@ fn verify_safe_local_path(
     } else {
         meta.file_type().is_dir()
     };
-    if is_symlink_or_reparse_meta(&meta) || !expected_kind_ok {
+    if is_unsafe_symlink_or_reparse(target, &meta) || !expected_kind_ok {
         return Err(if expect_file {
             "Target must be an existing regular file.".to_string()
         } else {
@@ -308,7 +315,7 @@ fn verify_safe_local_path(
         }
         let ameta = std::fs::symlink_metadata(anc)
             .map_err(|_| "Parent directory is not accessible.".to_string())?;
-        if is_symlink_or_reparse_meta(&ameta) {
+        if is_unsafe_symlink_or_reparse(anc, &ameta) {
             return Err("Symbolic links or reparse points in path are not permitted.".to_string());
         }
     }
@@ -383,7 +390,7 @@ fn invoke_open_download_file(
     allowed_dirs: &[String],
     tracked_paths: &[String],
 ) -> Result<(), String> {
-    if is_blocked_open_download_path(path) || is_dangerous_auto_open_filename(path) {
+    if is_blocked_open_download_path(path) {
         return Err(
             "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
                 .to_string(),
@@ -394,7 +401,7 @@ fn invoke_open_download_file(
     }
     let canon = validate_fallback_download_target(path, tracked_paths)?;
     let canon_str = canon.to_string_lossy();
-    if is_blocked_open_download_path(&canon_str) || is_dangerous_auto_open_filename(&canon_str) {
+    if is_blocked_open_download_path(&canon_str) {
         return Err(
             "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
                 .to_string(),
@@ -461,6 +468,33 @@ fn invoke_reveal_download_file(
     }
 }
 
+fn invoke_open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> {
+    if let Some(hook) = DOWNLOAD_OPEN_DIR_HOOK.get() {
+        return hook(custom_dir);
+    }
+    let fallback_dir = custom_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::server::resolve_downloads_dir);
+    let dir_str = fallback_dir.to_string_lossy().into_owned();
+    let canon = verify_safe_local_path(&dir_str, false, None, None)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let opener = resolve_verified_os_opener()?;
+        std::process::Command::new(opener)
+            .arg(&canon)
+            .spawn()
+            .map_err(|e| format!("Failed to open downloads folder: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = canon;
+        Err("Native downloads folder hook not registered.".to_string())
+    }
+}
+
 fn is_dangerous_auto_open_filename(filename: &str) -> bool {
     !is_safe_auto_open_filename(filename)
 }
@@ -484,7 +518,76 @@ fn has_parent_dir_component(raw: &str) -> bool {
             .any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+#[cfg(target_os = "windows")]
+fn is_benign_windows_reparse_tag(tag: u32) -> bool {
+    // Cloud Files / OneDrive Known Folder Move (`IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`)
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0000;
+    const IO_REPARSE_TAG_CLOUD_PREFIX: u32 = 0x9000_0000;
+    // Windows Overlay Filter (NTFS compact compression) & Data Deduplication
+    const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+    const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_PREFIX
+        || tag == IO_REPARSE_TAG_WOF
+        || tag == IO_REPARSE_TAG_DEDUP
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct Win32FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[repr(C)]
+    struct Win32FindDataW {
+        dw_file_attributes: u32,
+        ft_creation_time: Win32FileTime,
+        ft_last_access_time: Win32FileTime,
+        ft_last_write_time: Win32FileTime,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        dw_reserved0: u32,
+        dw_reserved1: u32,
+        c_file_name: [u16; 260],
+        c_alternate_file_name: [u16; 14],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> isize;
+        fn FindClose(h_find_file: isize) -> i32;
+    }
+
+    // `FindFirstFileW` rejects trailing backslashes on directories (except drive roots).
+    let raw = path.to_string_lossy();
+    let trimmed = if raw.len() > 3 {
+        raw.trim_end_matches(['\\', '/'])
+    } else {
+        raw.as_ref()
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == -1isize || handle == 0 {
+        return None;
+    }
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    Some(data.dw_reserved0)
+}
+
+/// Returns `true` if `path`/`meta` is a symlink, NTFS junction/mount-point, or unknown/unsafe
+/// Windows reparse point. Permits verified benign OS filesystem reparse tags on Windows (OneDrive
+/// Cloud Files, WOF compression, Dedup) so user Downloads folders synced with OneDrive work.
+pub(crate) fn is_unsafe_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -493,9 +596,14 @@ fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
+            return match query_windows_reparse_tag(path) {
+                Some(tag) => !is_benign_windows_reparse_tag(tag),
+                None => true,
+            };
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = path;
     false
 }
 
