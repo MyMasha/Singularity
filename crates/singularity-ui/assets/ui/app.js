@@ -67,6 +67,7 @@
   let activeSurfaceMode = "trou_noir";
   let toastClickActionCb = null;
   let toastAnimRaf = 0;
+  let relayingPopoverToast = false;
 
   function showToast(msg, onClickOrDur, durationOrOpts) {
     const text = String(msg == null ? "" : msg);
@@ -91,6 +92,41 @@
       opts = onClickOrDur;
       if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
       if (typeof opts.onClick === "function") onClick = opts.onClick;
+    } else if (typeof durationOrOpts === "number" && durationOrOpts > 0) {
+      durationMs = durationOrOpts;
+    } else if (durationOrOpts && typeof durationOrOpts === "object") {
+      opts = durationOrOpts;
+      if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
+      if (typeof opts.onClick === "function") onClick = opts.onClick;
+    }
+
+    const isPopoverMode =
+      (typeof IS_POPOVER_MODE !== "undefined" && IS_POPOVER_MODE) ||
+      !!(typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("popover-mode"));
+    if (isPopoverMode && !relayingPopoverToast) {
+      const relayFn =
+        typeof sendPopoverAction === "function"
+          ? sendPopoverAction
+          : (typeof window !== "undefined" && typeof window.__sgSendPopoverAction === "function"
+              ? window.__sgSendPopoverAction
+              : null);
+      if (relayFn) {
+        relayingPopoverToast = true;
+        try {
+          const relayPayload = {
+            message: text,
+            duration_ms: Math.max(800, Math.round(durationMs))
+          };
+          if (opts.actionKind) {
+            relayPayload.action_kind = String(opts.actionKind);
+            relayPayload.action_arg = String(opts.actionArg || "");
+          }
+          relayFn("show_toast", relayPayload, false);
+        } finally {
+          relayingPopoverToast = false;
+        }
+        return;
+      }
     }
 
     toastClickActionCb = typeof onClick === "function" ? onClick : null;
@@ -12940,6 +12976,7 @@
         }
       }
     }
+    window.__sgSendPopoverAction = sendPopoverAction;
 
     function openFloatingPopover(anchorEl, kind, width, height, payload, opts) {
       const w = Math.max(220, Math.round(Number(width || 340)));
@@ -14933,7 +14970,12 @@
           break;
         case "show_toast":
           if (p.message) {
-            showToast(String(p.message), null, typeof p.duration_ms === "number" ? p.duration_ms : 4000);
+            const toastOpts = { durationMs: typeof p.duration_ms === "number" ? p.duration_ms : 4000 };
+            if (p.action_kind) {
+              toastOpts.actionKind = String(p.action_kind);
+              toastOpts.actionArg = String(p.action_arg || "");
+            }
+            showToast(String(p.message), null, toastOpts);
           }
           break;
         case "open_qr_popover": {

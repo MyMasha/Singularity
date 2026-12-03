@@ -3111,3 +3111,169 @@ const apiJson = async (url) => {{
     }
 }
 
+#[test]
+fn test_bug_24_show_toast_relays_from_floating_popover_without_closing() {
+    let js = app_js();
+
+    // 1. Source-level invariants: showToast popover relay, window.__sgSendPopoverAction export, and main handler
+    let show_toast_src = slice_between(
+        &js,
+        "let activeSurfaceMode = \"trou_noir\";",
+        "/* ============================================================================\n   * LIVE INTERNATIONALIZATION ENGINE",
+    );
+    assert!(
+        show_toast_src.contains("window.__sgSendPopoverAction")
+            && show_toast_src.contains("popover-mode")
+            && show_toast_src.contains("\"show_toast\""),
+        "showToast must detect popover mode and relay via show_toast action"
+    );
+
+    let send_popover_src = slice_between(
+        &js,
+        "function sendPopoverAction(action, payload, close) {",
+        "function openFloatingPopover(",
+    );
+    assert!(
+        send_popover_src.contains("window.__sgSendPopoverAction = sendPopoverAction;"),
+        "sendPopoverAction must be exposed on window.__sgSendPopoverAction for outer-scope showToast"
+    );
+
+    let show_toast_case = slice_between(&js, "case \"show_toast\":", "case \"open_qr_popover\":");
+    assert!(
+        show_toast_case.contains("showToast(String(p.message)"),
+        "handlePopoverActionInMain must handle case \"show_toast\" by calling showToast"
+    );
+
+    // 2. Runtime Node behavioral probe on extracted showToast + sendPopoverAction
+    let probe = format!(
+        r#"
+"use strict";
+let IS_POPOVER_MODE = true;
+let nativeEnabled = true;
+const sentNative = [];
+const bodyClasses = new Set(["popover-mode"]);
+const toastClasses = new Set();
+const toastEl = {{
+  classList: {{
+    add: (c) => toastClasses.add(c),
+    remove: (...cs) => cs.forEach((c) => toastClasses.delete(c)),
+    contains: (c) => toastClasses.has(c)
+  }},
+  textContent: "",
+  onclick: null
+}};
+const toastMsgEl = {{ textContent: "" }};
+const toastFillEl = {{ style: {{ transform: "" }} }};
+
+const document = {{
+  body: {{
+    classList: {{
+      contains: (c) => bodyClasses.has(c)
+    }}
+  }},
+  getElementById: (id) => {{
+    if (id === "toast") return toastEl;
+    if (id === "toast-msg") return toastMsgEl;
+    if (id === "toast-progress-fill") return toastFillEl;
+    return null;
+  }}
+}};
+const window = {{
+  ipc: {{
+    postMessage: (raw) => sentNative.push(JSON.parse(raw))
+  }}
+}};
+const performance = {{ now: () => 0 }};
+const requestAnimationFrame = () => 1;
+const cancelAnimationFrame = () => {{}};
+
+function hasNativeIpc() {{
+  return nativeEnabled && !!(window.ipc && typeof window.ipc.postMessage === "function");
+}}
+function sendNativeIpc(payload) {{
+  if (hasNativeIpc()) {{
+    window.ipc.postMessage(JSON.stringify(payload));
+    return true;
+  }}
+  return false;
+}}
+
+let mainHandled = [];
+function handlePopoverActionInMain(action, payload) {{
+  mainHandled.push({{ action, payload }});
+  if (action === "show_toast" && payload && payload.message) {{
+    showToast(String(payload.message), null, {{ durationMs: payload.duration_ms || 4000 }});
+  }}
+}}
+
+{show_toast_src}
+
+// Define sendPopoverAction inside an isolated scope, just like initSingularityPhase3Controller()
+(function initPopoverScope() {{
+{send_popover_src}
+}})();
+
+// a) Popover mode + native IPC: showToast("Copied!") relays popover_action(show_toast, close=false)
+showToast("Copied!");
+if (sentNative.length !== 1) {{
+  throw new Error("Expected 1 native IPC message in popover mode, got: " + JSON.stringify(sentNative));
+}}
+const msg0 = sentNative[0];
+if (msg0.cmd !== "popover_action" || msg0.action !== "show_toast" || msg0.close !== false || !msg0.payload || msg0.payload.message !== "Copied!") {{
+  throw new Error("Unexpected popover toast relay payload: " + JSON.stringify(msg0));
+}}
+if (toastClasses.has("show") || toastMsgEl.textContent !== "") {{
+  throw new Error("Hidden #toast DOM element must not be mutated when relayed from popover");
+}}
+
+// b) Custom duration is preserved on relay and popover remains open
+showToast("Saved!", 4200);
+if (sentNative.length !== 2 || sentNative[1].close !== false || sentNative[1].payload.duration_ms !== 4200) {{
+  throw new Error("Expected duration_ms=4200 and close=false, got: " + JSON.stringify(sentNative[1]));
+}}
+
+// c) Fallback body.popover-mode detection even if IS_POPOVER_MODE is false
+IS_POPOVER_MODE = false;
+bodyClasses.add("popover-mode");
+let customRelays = [];
+const prevRelay = window.__sgSendPopoverAction;
+window.__sgSendPopoverAction = (action, payload, close) => customRelays.push({{ action, payload, close }});
+showToast("Via body class");
+window.__sgSendPopoverAction = prevRelay;
+if (customRelays.length !== 1 || customRelays[0].action !== "show_toast" || customRelays[0].payload.message !== "Via body class" || customRelays[0].close !== false) {{
+  throw new Error("Expected body.popover-mode relay with close=false, got: " + JSON.stringify(customRelays));
+}}
+
+// d) Main window mode: sends direct native show_toast (not popover_action)
+IS_POPOVER_MODE = false;
+bodyClasses.delete("popover-mode");
+showToast("Main toast", null, {{ durationMs: 3500 }});
+const msgMain = sentNative[sentNative.length - 1];
+if (msgMain.cmd !== "show_toast" || msgMain.msg !== "Main toast" || msgMain.duration_ms !== 3500) {{
+  throw new Error("Expected direct native show_toast in main window, got: " + JSON.stringify(msgMain));
+}}
+
+// e) Non-native degenerate case (IS_POPOVER_MODE=true, hasNativeIpc=false): no infinite recursion
+IS_POPOVER_MODE = true;
+bodyClasses.add("popover-mode");
+nativeEnabled = false;
+showToast("No recursion");
+if (mainHandled.length !== 1 || mainHandled[0].action !== "show_toast" || toastMsgEl.textContent !== "No recursion") {{
+  throw new Error("Expected single non-recursive fallback handle, got: " + JSON.stringify(mainHandled));
+}}
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-24 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-24 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
