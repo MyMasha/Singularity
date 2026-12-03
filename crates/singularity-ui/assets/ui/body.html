@@ -206,6 +206,14 @@
       <div id="topbar-update-line"><div id="topbar-update-fill" class="update-progress-fill"></div></div>
     </header>
 
+    <!-- PERSISTENT WEB-PAGE BOOKMARKS BAR (32px, visible ONLY in bar-only mode when visibility_mode === "always") -->
+    <nav id="chrome-bookmarks-bar" aria-label="Bookmarks bar" data-i18n-aria="bm_bar_aria">
+      <div class="ntp-bm-scroll chrome-bm-scroll" id="chrome-bookmarks-strip"></div>
+      <div class="ntp-bm-actions chrome-bm-actions">
+        <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-chrome-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more">»</button>
+      </div>
+    </nav>
+
     <!-- SPLIT VIEW CONTROL BAR (34px, only visible when Split View is active) -->
     <div id="v3-split-bar" aria-label="Split View controls">
       <div class="split-pane-ctrl" id="split-left-ctrl" data-split-side="left">

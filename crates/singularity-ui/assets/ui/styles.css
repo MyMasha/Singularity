@@ -1670,6 +1670,35 @@
     z-index: 4;
   }
 
+  /* Persistent Web-Page Bookmarks Bar: 32px chrome strip visible ONLY in bar-only mode when visibility_mode === "always" */
+  #chrome-bookmarks-bar {
+    position: fixed;
+    top: var(--bar-height);
+    left: 0;
+    right: 0;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 12px;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    background: var(--bar-toolbar-bg, var(--glass-panel));
+    border-bottom: 1px solid var(--border-subtle, var(--border-hairline));
+    z-index: 29;
+    contain: layout style;
+  }
+  body.bar-only.v3-bm-bar-always #chrome-bookmarks-bar {
+    display: flex;
+  }
+  #chrome-bookmarks-bar .ntp-bm-item {
+    height: 24px;
+    font-size: 11.5px;
+  }
+  #chrome-bookmarks-bar .ntp-bm-actions {
+    padding-left: 6px;
+    border-left: none;
+  }
+
   .ntp-bm-scroll {
     flex: 1;
     min-width: 0;
@@ -3410,7 +3439,7 @@
 
 #v3-sidebar {
   position: fixed;
-  top: var(--bar-height);
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px));
   left: 0;
   bottom: 0;
   width: 340px;
@@ -3559,6 +3588,7 @@
 /* In bar-only webview mode, dock as a sleek 42px strip below Row 2 (and #v3-split-bar when active), aligned with the left chrome inset so #v3-split-bar, #v3-sidebar, #v3-vertical-rail, and live page matches stay 100% unobstructed! */
 body.bar-only #find-in-page-bar {
   top: calc(var(--bar-height) + var(--v3-split-top-offset, 0px));
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px) + var(--v3-split-top-offset, 0px));
   left: var(--v3-left-inset, 0px);
   right: 0;
   height: 42px;
@@ -3574,6 +3604,7 @@ body.bar-only #find-in-page-bar {
 }
 body.bar-only.v3-split-active #find-in-page-bar {
   top: calc(var(--bar-height) + var(--v3-split-top-offset, 34px));
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px) + var(--v3-split-top-offset, 34px));
   left: var(--v3-left-inset, 0px);
 }
 #find-in-page-input {
@@ -3639,7 +3670,7 @@ body.bar-only.v3-split-active #find-in-page-bar {
 body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.22s var(--ease-silk) both; }
 #v3-vertical-rail {
   position: fixed;
-  top: var(--bar-height);
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px));
   left: 0;
   bottom: 0;
   width: 230px;
@@ -4317,6 +4348,12 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 body.split-view-active #v3-split-bar {
   display: flex;
 }
+body.bar-only #v3-split-bar {
+  position: fixed;
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px));
+  left: 0;
+  right: 0;
+}
 .split-pane-ctrl {
   flex: 1 1 0;
   min-width: 0;
@@ -4376,7 +4413,7 @@ body.split-view-active #v3-split-bar {
 #v3-split-right-picker {
   display: none;
   position: fixed;
-  top: calc(var(--bar-height) + 34px);
+  top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px) + 34px);
   right: 0;
   bottom: 0;
   width: calc((100vw - var(--v3-left-inset, 0px)) / 2);
