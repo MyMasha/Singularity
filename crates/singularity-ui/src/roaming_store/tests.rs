@@ -342,6 +342,7 @@ mod tests {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         });
         store_b.profile.saved_tabs.push(SavedTabEntry {
             title: "Beta".into(),
@@ -350,6 +351,7 @@ mod tests {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         });
 
         // Back-to-back async schedules for distinct windows must BOTH converge on disk.
@@ -978,6 +980,7 @@ mod tests {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         });
 
         // 1. Enqueue async profile snapshot with history, then immediately clear history and
@@ -1148,6 +1151,7 @@ mod tests {
             scroll_y: Some(100),
             group_id: None,
             favicon_url: None,
+            pinned: false,
         }];
         store.save_profile().unwrap();
 
@@ -1191,6 +1195,7 @@ mod tests {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         });
         store.schedule_save_profile();
         store.flush_async_persistence();
@@ -1363,6 +1368,69 @@ mod tests {
             reopened_after_relogin.tokens.sessions[0].secret_value,
             "relogin-secret"
         );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_feat01_saved_tab_entry_pinned_serde_and_legacy_compat() {
+        // 1. Legacy JSON without `pinned` deserializes with `pinned == false`
+        let legacy_json = r#"{"title":"Legacy","url":"https://legacy.example/page","scroll_y":120}"#;
+        let legacy: SavedTabEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.title, "Legacy");
+        assert_eq!(legacy.url, "https://legacy.example/page");
+        assert_eq!(legacy.scroll_y, Some(120));
+        assert!(!legacy.pinned, "legacy SavedTabEntry JSON without `pinned` must default to false");
+
+        // 2. JSON with `pinned: true` round-trips cleanly
+        let pinned_entry = SavedTabEntry {
+            title: "Dashboard".into(),
+            url: "https://dash.example/app".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: Some("https://dash.example/favicon.ico".into()),
+            pinned: true,
+        };
+        let serialized = serde_json::to_string(&pinned_entry).unwrap();
+        assert!(serialized.contains("\"pinned\":true"));
+        let decoded: SavedTabEntry = serde_json::from_str(&serialized).unwrap();
+        assert!(decoded.pinned);
+        assert_eq!(decoded.url, "https://dash.example/app");
+
+        // 3. Session persistence round-trips pinned flag on disk and ignores legacy `pinned_tab_urls`
+        let test_dir = unique_test_dir("singularity_feat01_pinned_tabs");
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+        store.profile.saved_tabs = vec![
+            pinned_entry,
+            SavedTabEntry {
+                title: "Normal".into(),
+                url: "https://normal.example/".into(),
+                media_time_sec: None,
+                scroll_y: None,
+                group_id: None,
+                favicon_url: None,
+                pinned: false,
+            },
+        ];
+        store.save_profile().unwrap();
+
+        let loaded = load_profile(&test_dir).unwrap();
+        assert_eq!(loaded.saved_tabs.len(), 2);
+        assert!(loaded.saved_tabs[0].pinned);
+        assert!(!loaded.saved_tabs[1].pinned);
+
+        // Old profile JSON containing removed orphan `pinned_tab_urls` still deserializes cleanly
+        let mut legacy_profile_val = serde_json::to_value(&loaded).unwrap();
+        legacy_profile_val
+            .as_object_mut()
+            .unwrap()
+            .insert("pinned_tab_urls".to_string(), serde_json::json!(["https://old.example"]));
+        let parsed_legacy: UserProfile = serde_json::from_value(legacy_profile_val).unwrap();
+        assert_eq!(parsed_legacy.saved_tabs.len(), 2);
+        assert!(parsed_legacy.saved_tabs[0].pinned);
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

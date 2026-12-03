@@ -283,6 +283,8 @@ pub struct SavedTabEntry {
     pub group_id: Option<String>,
     #[serde(default)]
     pub favicon_url: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -713,8 +715,6 @@ pub struct UserProfile {
     #[serde(default)]
     pub muted_origins: Vec<String>,
     #[serde(default)]
-    pub pinned_tab_urls: Vec<String>,
-    #[serde(default)]
     pub extension_blocked_sites: Vec<String>,
     #[serde(default)]
     pub developer_mode: bool,
@@ -773,7 +773,6 @@ impl Default for UserProfile {
             default_zoom_percent: default_zoom_percent(),
             text_only_zoom: false,
             muted_origins: Vec::new(),
-            pinned_tab_urls: Vec::new(),
             extension_blocked_sites: Vec::new(),
             developer_mode: false,
             pinned_extensions: Vec::new(),
@@ -1085,6 +1084,7 @@ impl RoamingSingularityStore {
                     scroll_y: h.scroll_y,
                     group_id: None,
                     favicon_url: h.favicon_url.clone(),
+                    pinned: false,
                 });
             }
         } else if let Some(rp) = restore_payload {

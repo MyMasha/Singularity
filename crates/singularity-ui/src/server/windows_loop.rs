@@ -5206,6 +5206,7 @@ pub(super) fn run_windows_frameless_browser(
                                             scroll_y: live_sy,
                                             group_id: None,
                                             favicon_url: clean_favicon,
+                                            pinned: false,
                                         });
                                     }
                                     let new_sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
@@ -5317,6 +5318,7 @@ pub(super) fn run_windows_frameless_browser(
                                 tab_in_group,
                                 can_reopen,
                                 is_unloaded,
+                                is_pinned,
                                 group_collapsed,
                                 groups,
                                 lang,
@@ -5378,6 +5380,7 @@ pub(super) fn run_windows_frameless_browser(
                                                 "tab_in_group": tab_in_group,
                                                 "can_reopen": can_reopen,
                                                 "is_unloaded": is_unloaded,
+                                                "is_pinned": is_pinned,
                                                 "group_collapsed": group_collapsed,
                                                 "groups": groups_json,
                                                 "other_window_ids": other_window_ids,

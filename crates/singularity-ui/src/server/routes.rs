@@ -409,6 +409,7 @@ pub(super) fn import_tabs_into_saved_tabs(
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             };
             saved_tabs.push(entry.clone());
             imported_tabs_out.push(entry);
@@ -2419,15 +2420,17 @@ fn dispatch_extensions_and_browsing_routes(
                                 .scroll_y
                                 .filter(|&y| y > 0)
                                 .map(|y| y.min(10_000_000));
-                            t.group_id = t
-                                .group_id
-                                .and_then(|gid| {
+                            t.group_id = if t.pinned {
+                                None
+                            } else {
+                                t.group_id.and_then(|gid| {
                                     if valid_group_ids.contains(&gid) {
                                         Some(gid)
                                     } else {
                                         None
                                     }
-                                });
+                                })
+                            };
                             t.favicon_url = t.favicon_url.and_then(|u| {
                                 let trimmed = u.trim();
                                 if trimmed.len() <= 512 && parse_http_url_authority(trimmed).is_ok()

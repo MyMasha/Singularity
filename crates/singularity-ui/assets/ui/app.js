@@ -805,7 +805,7 @@
     { hex: "#ec4899", nameEn: "Pink", nameFr: "Rose" },
     { hex: "#f97316", nameEn: "Orange", nameFr: "Orange" }
   ];
-  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, isPrivate: false, drmEngine: false, drmService: null, audioMuted: false }];
+  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, pinned: false, isPrivate: false, drmEngine: false, drmService: null, audioMuted: false }];
   let tabGroups = [];
   let closedTabsStack = [];
   let editingGroupId = null;
@@ -1330,10 +1330,10 @@
     const activeWebIdx = Math.max(0, webTabs.findIndex(t => t.id === activeTabId));
     const usedGroupIds = new Set();
     const clean = webTabs.map(t => {
-      const entry = { title: t.title || t.url, url: t.url };
+      const entry = { title: t.title || t.url, url: t.url, pinned: !!t.pinned };
       if (t.mediaTimeSec && t.mediaTimeSec >= 2) entry.media_time_sec = Math.floor(t.mediaTimeSec);
       if (t.scrollY && t.scrollY > 0) entry.scroll_y = Math.floor(t.scrollY);
-      if (t.groupId) {
+      if (t.groupId && !t.pinned) {
         entry.group_id = t.groupId;
         usedGroupIds.add(t.groupId);
       }
@@ -1768,8 +1768,51 @@
     }
   }
 
+  function normalizePinnedTabsOrder() {
+    if (!tabs.length) return;
+    const pinnedList = [];
+    const unpinnedList = [];
+    for (let i = 0; i < tabs.length; i++) {
+      const t = tabs[i];
+      if (t.pinned) {
+        if (t.groupId) t.groupId = null;
+        pinnedList.push(t);
+      } else {
+        unpinnedList.push(t);
+      }
+    }
+    if (pinnedList.length === 0 || unpinnedList.length === 0) return;
+    const merged = pinnedList.concat(unpinnedList);
+    let changed = false;
+    for (let i = 0; i < tabs.length; i++) {
+      if (tabs[i] !== merged[i]) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) tabs = merged;
+  }
+
+  function togglePinTab(tabId) {
+    const tab = tabs.find(t => t.id === tabId);
+    if (!tab) return false;
+    tab.pinned = !tab.pinned;
+    if (tab.pinned) {
+      tab.groupId = null;
+    }
+    normalizePinnedTabsOrder();
+    pruneEmptyGroups();
+    normalizeTabGroupContiguity();
+    renderTabs(false);
+    updateSingleTabPill(tab);
+    persistOpenTabsIfEnabled(false);
+    showToast(tab.pinned ? L("Tab pinned", "Onglet épinglé") : L("Tab unpinned", "Onglet désépinglé"));
+    return tab.pinned;
+  }
+
   function normalizeTabGroupContiguity() {
     if (!tabs.length) return;
+    normalizePinnedTabsOrder();
     if (!tabGroups.length) {
       for (let i = 0; i < tabs.length; i++) {
         if (tabs[i].groupId) tabs[i].groupId = null;
@@ -1781,7 +1824,7 @@
     const grouped = new Map();
     for (let i = 0; i < tabs.length; i++) {
       const t = tabs[i];
-      if (t.groupId && validIds.has(t.groupId)) {
+      if (!t.pinned && t.groupId && validIds.has(t.groupId)) {
         let arr = grouped.get(t.groupId);
         if (!arr) {
           arr = [];
@@ -1824,6 +1867,7 @@
   function createTabGroupForTab(tabId, openEditorNow) {
     const tab = tabs.find(t => t.id === tabId);
     if (!tab) return null;
+    if (tab.pinned) tab.pinned = false;
     const grp = {
       id: "grp-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e5).toString(36),
       title: "",
@@ -1847,6 +1891,7 @@
     const grp = findTabGroup(groupId);
     if (idx === -1 || !grp) return;
     const [tab] = tabs.splice(idx, 1);
+    tab.pinned = false;
     tab.groupId = grp.id;
     let lastInGrp = -1;
     for (let i = 0; i < tabs.length; i++) {
@@ -1931,7 +1976,7 @@
     if (editingGroupId === groupId) closeGroupEditor();
     if (tabs.length === 0) {
       const nid = nextTabId++;
-      tabs = [{ id: nid, title: L("New Tab", "Nouvel onglet"), url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, drmEngine: false, drmService: null }];
+      tabs = [{ id: nid, title: L("New Tab", "Nouvel onglet"), url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, pinned: false, drmEngine: false, drmService: null }];
       activeTabId = nid;
       for (const m of members) {
         cleanupClosedTabResources(m);
@@ -2195,6 +2240,7 @@
       if (!t) return;
       addBtn(L("New tab to the right", "Nouvel onglet à droite"), "", () => executeTabContextAction("new_tab_right", t.id, null, null));
       addBtn(L("Duplicate tab", "Dupliquer l'onglet"), "", () => executeTabContextAction("duplicate_tab", t.id, null, null));
+      addBtn(t.pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"), "", () => executeTabContextAction("toggle_pin_tab", t.id, null, null));
       addBtn(L("Reload", "Recharger"), "Ctrl+R", () => executeTabContextAction("reload_tab", t.id, null, null));
       addBtn(t.unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (RAM)", "Mettre en veille (RAM)"), "", () => executeTabContextAction("unload_tab", t.id, null, null));
       addSep();
@@ -2230,7 +2276,7 @@
       addBtn(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => executeTabContextAction("reopen_closed_tab", null, null, null), closedTabsStack.length === 0);
       addSep();
       addBtn(L("Close tab", "Fermer l'onglet"), "Ctrl+W", () => executeTabContextAction("close_tab", t.id, null, null), false, true);
-      addBtn(L("Close other tabs", "Fermer les autres onglets"), "", () => executeTabContextAction("close_other_tabs", t.id, null, null), tabs.length <= 1);
+      addBtn(L("Close other tabs", "Fermer les autres onglets"), "", () => executeTabContextAction("close_other_tabs", t.id, null, null), !tabs.some(x => x.id !== t.id && !x.pinned));
       addBtn(L("Close tabs to the right", "Fermer les onglets à droite"), "", () => executeTabContextAction("close_tabs_right", t.id, null, null));
     } else if (opts.kind === "group") {
       const g = findTabGroup(opts.groupId);
@@ -2360,9 +2406,12 @@
         const idx = tabs.findIndex(t => t.id === tabId);
         if (idx === -1) return;
         const src = tabs[idx];
-        createNewTab(src.url || "", src.title || "", { insertIndex: idx + 1, groupId: src.groupId || null });
+        createNewTab(src.url || "", src.title || "", { insertIndex: idx + 1, groupId: src.pinned ? null : (src.groupId || null) });
         break;
       }
+      case "toggle_pin_tab":
+        if (tabId) togglePinTab(tabId);
+        break;
       case "reload_tab":
         if (tabId && tabId !== activeTabId) activateTab(tabId);
         reloadActivePage();
@@ -2424,15 +2473,20 @@
       case "close_other_tabs": {
         const keep = tabs.find(t => t.id === tabId);
         if (!keep) return;
+        const kept = [];
         const removed = [];
         for (let i = tabs.length - 1; i >= 0; i--) {
-          if (tabs[i].id !== keep.id) {
+          if (tabs[i].id !== keep.id && !tabs[i].pinned) {
             pushClosedTab(tabs[i], i);
             sendNativeIpc({ cmd: "close_tab", tab_id: tabs[i].id });
             removed.push(tabs[i]);
           }
         }
-        tabs = [keep];
+        if (removed.length === 0) return;
+        for (let i = 0; i < tabs.length; i++) {
+          if (tabs[i].id === keep.id || tabs[i].pinned) kept.push(tabs[i]);
+        }
+        tabs = kept;
         pruneEmptyGroups();
         activeTabId = keep.id;
         for (const t of removed) {
@@ -2444,9 +2498,21 @@
       case "close_tabs_right": {
         const idx = tabs.findIndex(t => t.id === tabId);
         if (idx === -1 || idx >= tabs.length - 1) return;
-        const removed = tabs.splice(idx + 1);
+        const kept = tabs.slice(0, idx + 1);
+        const removed = [];
+        const removedIndices = [];
+        for (let i = idx + 1; i < tabs.length; i++) {
+          if (tabs[i].pinned) {
+            kept.push(tabs[i]);
+          } else {
+            removed.push(tabs[i]);
+            removedIndices.push(i);
+          }
+        }
+        if (removed.length === 0) return;
+        tabs = kept;
         for (let i = 0; i < removed.length; i++) {
-          pushClosedTab(removed[i], idx + 1 + i);
+          pushClosedTab(removed[i], removedIndices[i]);
           sendNativeIpc({ cmd: "close_tab", tab_id: removed[i].id });
           cleanupClosedTabResources(removed[i]);
         }
@@ -2590,12 +2656,16 @@
       st.barTop = r.top;
       st.barBottom = r.bottom;
       st.winWidth = window.innerWidth;
+      const draggedTab = tabs.find(t => t.id === st.tabId);
+      const draggedPinned = !!(draggedTab && draggedTab.pinned);
       const pills = strip.querySelectorAll(".tab-pill");
       const cached = [];
       for (let i = 0; i < pills.length; i++) {
         const p = pills[i];
         const pid = Number(p.dataset.tabId || 0);
         if (!pid || pid === st.tabId) continue;
+        const candidateTab = tabs.find(t => t.id === pid);
+        if (candidateTab && !!candidateTab.pinned !== draggedPinned) continue;
         const pr = p.getBoundingClientRect();
         cached.push({ pill: p, tabId: pid, mid: (pr.left + pr.right) * 0.5 });
       }
@@ -2688,11 +2758,20 @@
         const fromIdx = tabs.findIndex(t => t.id === st.tabId);
         const toIdxOrig = tabs.findIndex(t => t.id === st.targetTabId);
         if (fromIdx !== -1 && toIdxOrig !== -1 && fromIdx !== toIdxOrig) {
-          const targetGroup = tabs[toIdxOrig].groupId || null;
+          if (!!tabs[fromIdx].pinned !== !!tabs[toIdxOrig].pinned) {
+            return;
+          }
+          const targetGroup = tabs[fromIdx].pinned ? null : (tabs[toIdxOrig].groupId || null);
           const [moved] = tabs.splice(fromIdx, 1);
           let insertIdx = tabs.findIndex(t => t.id === st.targetTabId);
           if (insertIdx === -1) insertIdx = tabs.length;
           else if (st.insertAfter) insertIdx += 1;
+          const pinnedCount = tabs.filter(t => t.pinned).length;
+          if (moved.pinned) {
+            insertIdx = Math.max(0, Math.min(insertIdx, pinnedCount));
+          } else {
+            insertIdx = Math.max(pinnedCount, Math.min(insertIdx, tabs.length));
+          }
           moved.groupId = targetGroup;
           tabs.splice(insertIdx, 0, moved);
           pruneEmptyGroups();
@@ -2795,6 +2874,7 @@
           tab_in_group: !!(tabObj && tabObj.groupId),
           can_reopen: closedTabsStack.length > 0,
           is_unloaded: !!(tabObj && tabObj.unloaded),
+          is_pinned: !!(tabObj && tabObj.pinned),
           group_collapsed: !!(grpObj && grpObj.collapsed),
           groups: tabGroups.map(g => ({ id: g.id, title: g.title || L("Unnamed group", "Groupe sans nom") })),
           lang: currentLang,
@@ -2860,7 +2940,9 @@
       ? L(` · resumes at ${formatMediaTimestamp(t.mediaTimeSec)}`, ` · reprise à ${formatMediaTimestamp(t.mediaTimeSec)}`)
       : "";
     const grpHint = grp && grp.title ? ` [${grp.title}]` : "";
+    const pinHint = t.pinned ? L(" (pinned)", " (épinglé)") : "";
     return (t.title || L("New Tab", "Nouvel onglet"))
+      + pinHint
       + grpHint
       + timeHint
       + (t.unloaded ? L(" (sleeping / RAM freed — click to wake)", " (en veille / RAM libérée — cliquez pour charger)") : "")
@@ -2874,9 +2956,10 @@
   function syncTabPillElement(pill, t, grp) {
     const isAct = t.id === activeTabId;
     pill.classList.toggle("active", isAct);
+    pill.classList.toggle("pinned", !!t.pinned);
     pill.classList.toggle("sleeping", !!t.unloaded);
     pill.classList.toggle("muted", !!t.audioMuted);
-    pill.classList.toggle("in-group", !!grp);
+    pill.classList.toggle("in-group", !t.pinned && !!grp);
     if (grp) {
       pill.style.setProperty("--group-color", grp.color || "#f0b254");
     } else {
@@ -3486,21 +3569,24 @@
       : deriveTitleFromUrl(finalUrl);
     const activeIdx = tabs.findIndex(t => t.id === openerId);
     const opener = activeIdx >= 0 ? tabs[activeIdx] : null;
+    const pinnedCount = tabs.filter(t => t.pinned).length;
     let insertIdx = activeIdx >= 0 ? activeIdx + 1 : tabs.length;
     while (insertIdx < tabs.length && tabs[insertIdx].openerTabId === openerId) {
       insertIdx++;
     }
+    insertIdx = Math.max(pinnedCount, insertIdx);
     tabs.splice(insertIdx, 0, {
       id,
       title,
       url: finalUrl,
       mediaTimeSec: 0,
       scrollY: 0,
-      groupId: opener ? (opener.groupId || null) : null,
+      groupId: (opener && !opener.pinned) ? (opener.groupId || null) : null,
       faviconUrl: "",
       openerTabId: openerId,
       lastActiveAt: Date.now(),
       unloaded: true,
+      pinned: false,
       isPrivate: !!privateMode,
       drmEngine: false,
       drmService: null
@@ -3535,6 +3621,7 @@
       const prev = getActiveTab();
       if (prev) prev.lastActiveAt = Date.now();
       const id = nextTabId++;
+      const isPinned = !!(opts && opts.pinned);
       const label = (initialTitle && initialTitle.trim())
         ? initialTitle.trim()
         : (finalUrl ? deriveTitleFromUrl(finalUrl) : L("New Tab", "Nouvel onglet"));
@@ -3544,17 +3631,22 @@
         url: finalUrl || "",
         mediaTimeSec: 0,
         scrollY: 0,
-        groupId: opts && opts.groupId ? opts.groupId : null,
+        groupId: isPinned ? null : (opts && opts.groupId ? opts.groupId : null),
         faviconUrl: "",
         lastActiveAt: Date.now(),
         unloaded: false,
+        pinned: isPinned,
         isPrivate: !!privateMode,
         drmEngine: false,
         drmService: null
       };
+      const pinnedCount = tabs.filter(t => t.pinned).length;
       if (opts && typeof opts.insertIndex === "number") {
-        const idx = Math.max(0, Math.min(opts.insertIndex, tabs.length));
+        let idx = Math.max(0, Math.min(opts.insertIndex, tabs.length));
+        idx = entry.pinned ? Math.min(idx, pinnedCount) : Math.max(pinnedCount, idx);
         tabs.splice(idx, 0, entry);
+      } else if (entry.pinned) {
+        tabs.splice(pinnedCount, 0, entry);
       } else {
         tabs.push(entry);
       }
@@ -3604,8 +3696,9 @@
       url: tab.url,
       mediaTimeSec: tab.mediaTimeSec || 0,
       scrollY: tab.scrollY || 0,
-      groupId: tab.groupId || null,
+      groupId: tab.pinned ? null : (tab.groupId || null),
       faviconUrl: tab.faviconUrl || "",
+      pinned: !!tab.pinned,
       closedIndex: Math.max(0, closedIndex || 0),
       isPrivate: false
     });
@@ -3634,10 +3727,13 @@
       }
       finalUrl = verdict.url;
     }
-    const grp = findTabGroup(item.groupId);
+    const isPinned = !!item.pinned;
+    const grp = isPinned ? null : findTabGroup(item.groupId);
     if (grp) grp.collapsed = false;
     const id = nextTabId++;
-    const idx = Math.max(0, Math.min(item.closedIndex, tabs.length));
+    const pinnedCount = tabs.filter(t => t.pinned).length;
+    let idx = Math.max(0, Math.min(item.closedIndex, tabs.length));
+    idx = isPinned ? Math.min(idx, pinnedCount) : Math.max(pinnedCount, idx);
     tabs.splice(idx, 0, {
       id,
       title: item.title,
@@ -3648,6 +3744,7 @@
       faviconUrl: item.faviconUrl || "",
       lastActiveAt: Date.now(),
       unloaded: false,
+      pinned: isPinned,
       isPrivate: !!privateMode,
       drmEngine: false,
       drmService: null
@@ -3731,7 +3828,7 @@
         break;
       case "move_tab_left": {
         const idx = tabs.findIndex(t => t.id === activeTabId);
-        if (idx > 0) {
+        if (idx > 0 && !!tabs[idx].pinned === !!tabs[idx - 1].pinned) {
           const [m] = tabs.splice(idx, 1);
           tabs.splice(idx - 1, 0, m);
           renderTabs(true);
@@ -3741,7 +3838,7 @@
       }
       case "move_tab_right": {
         const idx = tabs.findIndex(t => t.id === activeTabId);
-        if (idx >= 0 && idx < tabs.length - 1) {
+        if (idx >= 0 && idx < tabs.length - 1 && !!tabs[idx].pinned === !!tabs[idx + 1].pinned) {
           const [m] = tabs.splice(idx, 1);
           tabs.splice(idx + 1, 0, m);
           renderTabs(true);
@@ -3832,6 +3929,7 @@
       onlyTab.groupId = null;
       onlyTab.faviconUrl = "";
       onlyTab.unloaded = false;
+      onlyTab.pinned = false;
       onlyTab.isPrivate = !!privateMode;
       onlyTab.drmEngine = false;
       onlyTab.drmService = null;
@@ -4322,13 +4420,27 @@
     return 12;
   }
 
+  function isPinnedFreezeExceptionEnabled() {
+    if (typeof visualRegistryState === "object" && visualRegistryState
+        && Object.prototype.hasOwnProperty.call(visualRegistryState, "performance.tabs.freeze_exceptions_pinned")) {
+      const raw = visualRegistryState["performance.tabs.freeze_exceptions_pinned"];
+      if (typeof raw === "boolean") return raw;
+      if (raw !== undefined && raw !== null && raw !== "") {
+        return String(raw).toLowerCase() !== "false";
+      }
+    }
+    return true;
+  }
+
   function sweepInactiveTabsForRam() {
     const thresholdMs = Math.max(60, tabUnloadEffectiveSeconds) * 1000;
     const now = Date.now();
+    const protectPinned = isPinnedFreezeExceptionEnabled();
     let unloadedNow = 0;
     const liveBackground = [];
     for (const t of tabs) {
       if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
+      if (protectPinned && t.pinned) continue;
       if (now - (t.lastActiveAt || now) >= thresholdMs) {
         t.unloaded = true;
         sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
@@ -4355,9 +4467,11 @@
   }
 
   function unloadInactiveTabsNow() {
+    const protectPinned = isPinnedFreezeExceptionEnabled();
     let count = 0;
     for (const t of tabs) {
       if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
+      if (protectPinned && t.pinned) continue;
       t.unloaded = true;
       sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
       count++;
@@ -5048,12 +5162,13 @@
               faviconUrl: "",
               lastActiveAt: now,
               unloaded: true,
+              pinned: false,
               drmEngine: false,
               drmService: null
             });
           }
           if (tabs.length === 0) {
-            tabs.push({ id: nextTabId++, title: L("New Tab", "Nouvel onglet"), url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: now, unloaded: false, drmEngine: false, drmService: null });
+            tabs.push({ id: nextTabId++, title: L("New Tab", "Nouvel onglet"), url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: now, unloaded: false, pinned: false, drmEngine: false, drmService: null });
           }
           if (hadOnlyBlank && tabs.length > 0) {
             activeTabId = tabs[0].id;
@@ -5242,6 +5357,7 @@
         faviconUrl: (ext.favicon_url && /^https?:\/\//i.test(ext.favicon_url)) ? ext.favicon_url : "",
         lastActiveAt: Date.now(),
         unloaded: false,
+        pinned: false,
         isPrivate: !!privateMode,
         drmEngine: !!ext.drm_engine,
         drmService: (typeof ext.drm_service === "string" && ext.drm_service.trim()) ? ext.drm_service.trim() : null
@@ -6492,6 +6608,7 @@
           faviconUrl: "",
           lastActiveAt: Date.now(),
           unloaded: false,
+          pinned: false,
           isPrivate: !!privateMode,
           drmEngine: false,
           drmService: null
@@ -8442,10 +8559,11 @@
             url: t.url,
             mediaTimeSec: Math.max(0, Math.floor(Number(t.media_time_sec || 0))),
             scrollY: Math.max(0, Math.floor(Number(t.scroll_y || 0))),
-            groupId: (t.group_id && validGroupIds.has(t.group_id)) ? t.group_id : null,
+            groupId: (!t.pinned && t.group_id && validGroupIds.has(t.group_id)) ? t.group_id : null,
             faviconUrl: (t.favicon_url && /^https?:\/\//i.test(t.favicon_url)) ? t.favicon_url : "",
             lastActiveAt: now,
             unloaded: hadUserTabs ? true : (idx !== savedActiveIdx),
+            pinned: !!t.pinned,
             startPaused: !isDetachedHandoff,
             isPrivate: false,
             drmEngine: false,
@@ -10478,10 +10596,7 @@
           break;
         case "tab.pin_toggle":
           if (activeTab) {
-            activeTab.pinned = !activeTab.pinned;
-            renderTabs(true);
-            persistOpenTabsIfEnabled(false);
-            showToast(activeTab.pinned ? L("Tab pinned", "Onglet épinglé") : L("Tab unpinned", "Onglet désépinglé"));
+            togglePinTab(activeTab.id);
           }
           break;
         case "tab.mute_toggle":
@@ -15169,6 +15284,11 @@
         if (menuKind === "tab") {
           addMenuRow(L("New tab to the right", "Nouvel onglet à droite"), "", () => sendTabAct("new_tab_right"));
           addMenuRow(L("Duplicate tab", "Dupliquer l'onglet"), "", () => sendTabAct("duplicate_tab"));
+          addMenuRow(
+            p.is_pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"),
+            "",
+            () => sendTabAct("toggle_pin_tab")
+          );
           addMenuRow(L("Reload", "Recharger"), "Ctrl+R", () => sendTabAct("reload_tab"));
           addMenuRow(
             p.is_unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)"),
@@ -15363,7 +15483,7 @@
       if (!ctx || typeof ctx !== "object") return;
       const k = String(ctx.kind || "strip");
       const rows = k === "tab"
-        ? (10 + (Array.isArray(ctx.other_window_ids) && ctx.other_window_ids.length ? 1 : 0))
+        ? (11 + (Array.isArray(ctx.other_window_ids) && ctx.other_window_ids.length ? 1 : 0))
         : (k === "group" ? 5 : 6);
       const seps = k === "tab" ? 3 : (k === "group" ? 1 : 2);
       const estHeight = Math.min(540, Math.max(185, rows * 33 + seps * 11 + 20));

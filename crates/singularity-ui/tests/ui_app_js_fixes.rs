@@ -5033,4 +5033,242 @@ if (!offEnabled || offEnabled.body.val !== "false") {{
     );
 }
 
+#[test]
+fn test_feat01_pinned_tabs_behavior_and_persistence() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let win_state = read_ui_asset("src/server/windows_state.rs");
+    let win_loop = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. Structural & CSS invariants
+    assert!(
+        css.contains(".tab-strip-row .tab-pill.pinned {"),
+        "styles.css must define .tab-strip-row .tab-pill.pinned"
+    );
+    let pinned_rule = slice_between(&css, ".tab-strip-row .tab-pill.pinned {", "}");
+    for prop in [
+        "flex: 0 0 38px;",
+        "width: 38px;",
+        "max-width: 38px;",
+        "min-width: 38px;",
+        "justify-content: center;",
+        "padding: 0;",
+    ] {
+        assert!(
+            pinned_rule.contains(prop),
+            ".tab-strip-row .tab-pill.pinned missing `{prop}`"
+        );
+    }
+    assert!(css.contains(".tab-pill.pinned .tab-label"));
+    assert!(css.contains(".tab-pill.pinned .tab-close-btn"));
+    assert!(css.contains(".tab-pill.pinned.active::before"));
+    assert!(css.contains("var(--gold-core)"));
+
+    // 2. Native context menu IPC propagation
+    assert!(win_state.contains("is_pinned: bool"));
+    assert!(win_loop.contains("\"is_pinned\": is_pinned"));
+    assert!(js.contains("is_pinned: !!(tabObj && tabObj.pinned)"));
+    assert!(js.contains("p.is_pinned ? L(\"Unpin tab\", \"Désépingler l'onglet\") : L(\"Pin tab\", \"Épingler l'onglet\")"));
+    assert!(js.contains("sendTabAct(\"toggle_pin_tab\")"));
+    assert!(js.contains("executeTabContextAction(\"toggle_pin_tab\""));
+
+    // 3. Extract real app.js functions and verify behavior in Node.js
+    let save_payload_fn = slice_between(&js, "function buildSaveTabsPayload() {", "function flushOpenTabsNow(");
+    let pin_and_group_fns = slice_between(
+        &js,
+        "function normalizePinnedTabsOrder() {",
+        "function nextGroupColor() {",
+    );
+    let ctx_action_fn = slice_between(
+        &js,
+        "function executeTabContextAction(",
+        "let suppressTabClickUntil = 0;",
+    );
+    let ram_fns = slice_between(
+        &js,
+        "function maxActiveBackgroundTabsForMode() {",
+        "function unloadInactiveTabsNow() {",
+    );
+    let drag_fns = slice_between(
+        &js,
+        "function captureDragGeometry(st) {",
+        "strip.addEventListener(\"pointerdown\",",
+    );
+
+    let probe = format!(
+        r##"
+let tabs = [
+  {{ id: 1, title: "Alpha", url: "https://alpha.example", groupId: "g1", pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }},
+  {{ id: 2, title: "Beta",  url: "https://beta.example",  groupId: "g1", pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }},
+  {{ id: 3, title: "Gamma", url: "https://gamma.example", groupId: null, pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }},
+  {{ id: 4, title: "Delta", url: "https://delta.example", groupId: null, pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }},
+];
+let tabGroups = [{{ id: "g1", title: "Work", color: "#f0b254", collapsed: false }}];
+let activeTabId = 4;
+let tabUnloadMode = "medium";
+let tabUnloadEffectiveSeconds = 60;
+const visualRegistryState = {{}};
+const closedTabs = [];
+const ipcSent = [];
+let renderCount = 0;
+let persistCount = 0;
+let updatedPills = [];
+let toastLog = [];
+
+const L = (en, _fr) => en;
+const isInternalUiUrl = (u) => !u || u.startsWith("singularity://");
+function findTabGroup(id) {{ return tabGroups.find(g => g.id === id) || null; }}
+function pruneEmptyGroups() {{
+  const used = new Set(tabs.map(t => t.groupId).filter(Boolean));
+  tabGroups = tabGroups.filter(g => used.has(g.id));
+}}
+function renderTabs() {{ renderCount++; }}
+function updateSingleTabPill(t) {{ updatedPills.push(t.id); }}
+function persistOpenTabsIfEnabled() {{ persistCount++; }}
+function showToast(msg) {{ toastLog.push(msg); }}
+function sendNativeIpc(msg) {{ ipcSent.push(msg); }}
+function pushClosedTab(t, idx) {{ closedTabs.push({{ id: t.id, idx }}); }}
+function cleanupClosedTabResources() {{}}
+function syncViewportToActiveTab() {{ renderCount++; }}
+function closeGroupEditor() {{}}
+let editingGroupId = null;
+let suppressTabClickUntil = 0;
+const performance = {{ now: () => 1000 }};
+
+{save_payload_fn}
+{pin_and_group_fns}
+{ctx_action_fn}
+{ram_fns}
+
+// A) togglePinTab pins Beta (from group g1): detaches groupId, moves to index 0, persists, updates pill
+executeTabContextAction("toggle_pin_tab", 2, null, null);
+if (!tabs[0] || tabs[0].id !== 2 || !tabs[0].pinned || tabs[0].groupId !== null) {{
+  throw new Error("Expected Beta (id=2) pinned at index 0 with groupId=null, got: " + JSON.stringify(tabs));
+}}
+if (renderCount === 0 || persistCount === 0 || !updatedPills.includes(2)) {{
+  throw new Error("Expected renderTabs, persistOpenTabsIfEnabled, and updateSingleTabPill to run on pin");
+}}
+
+// B) Pin Delta (id=4): both pinned tabs stay grouped at head in relative order [2, 4, 1, 3]
+togglePinTab(4);
+const idsAfterSecondPin = tabs.map(t => t.id).join(",");
+if (idsAfterSecondPin !== "2,4,1,3") {{
+  throw new Error("Expected pinned tabs at head in relative order [2,4,1,3], got: " + idsAfterSecondPin);
+}}
+
+// C) buildSaveTabsPayload preserves pinned flags and omits group_id on pinned entries
+const payload = buildSaveTabsPayload();
+if (payload.tabs.length !== 4 || payload.tabs[0].pinned !== true || payload.tabs[1].pinned !== true || payload.tabs[2].pinned !== false) {{
+  throw new Error("buildSaveTabsPayload pinned mismatch: " + JSON.stringify(payload.tabs));
+}}
+if (payload.tabs[0].group_id !== undefined) {{
+  throw new Error("Pinned tab in buildSaveTabsPayload must not carry group_id");
+}}
+
+// D) sweepInactiveTabsForRam respects freeze_exceptions_pinned (default ON)
+activeTabId = 1;
+for (const t of tabs) {{ t.lastActiveAt = 1; t.unloaded = false; }}
+sweepInactiveTabsForRam();
+if (tabs.find(t => t.id === 2).unloaded || tabs.find(t => t.id === 4).unloaded) {{
+  throw new Error("Pinned tabs must NOT be unloaded when freeze_exceptions_pinned defaults to true");
+}}
+if (!tabs.find(t => t.id === 3).unloaded) {{
+  throw new Error("Unpinned inactive tab (id=3) MUST be unloaded by sweepInactiveTabsForRam");
+}}
+
+// E) Turning freeze_exceptions_pinned off allows sweeping pinned inactive tabs
+visualRegistryState["performance.tabs.freeze_exceptions_pinned"] = "false";
+sweepInactiveTabsForRam();
+if (!tabs.find(t => t.id === 2).unloaded || !tabs.find(t => t.id === 4).unloaded) {{
+  throw new Error("Pinned inactive tabs MUST be unloaded when freeze_exceptions_pinned is false");
+}}
+
+// F) Drag-and-drop boundary: unpinned tab cannot target pinned tabs, pinned tab cannot target unpinned tabs
+let dragState = null;
+let dragRafId = 0;
+function clearDropMarkers() {{}}
+function setDropMarker() {{}}
+function detachTabToWindow() {{}}
+const window = {{ innerWidth: 1200 }};
+const barWrap = {{ getBoundingClientRect: () => ({{ top: 0, bottom: 40 }}) }};
+function makePill(id, left, right) {{
+  return {{
+    dataset: {{ tabId: String(id) }},
+    classList: {{ toggle() {{}}, remove() {{}}, add() {{}} }},
+    getBoundingClientRect: () => ({{ left, right }})
+  }};
+}}
+const strip = {{
+  querySelectorAll: () => tabs.map((t, i) => makePill(t.id, i * 100, i * 100 + 80)),
+  hasPointerCapture: () => false
+}};
+{drag_fns}
+
+const stUnpinned = {{ tabId: 1, started: true, detaching: false, targetTabId: 2, insertAfter: false, pointerId: 1, pill: makePill(1, 200, 280) }};
+captureDragGeometry(stUnpinned);
+if (stUnpinned.cachedPills.some(c => c.tabId === 2 || c.tabId === 4)) {{
+  throw new Error("Dragging unpinned tab must exclude pinned tabs from cachedPills");
+}}
+dragState = stUnpinned;
+finishTabDrag(false);
+if (tabs.map(t => t.id).join(",") !== "2,4,1,3") {{
+  throw new Error("Dropping unpinned tab onto pinned target must be blocked, got: " + tabs.map(t => t.id).join(","));
+}}
+
+const stPinned = {{ tabId: 2, started: true, detaching: false, targetTabId: 3, insertAfter: true, pointerId: 2, pill: makePill(2, 0, 38) }};
+captureDragGeometry(stPinned);
+if (stPinned.cachedPills.some(c => c.tabId === 1 || c.tabId === 3)) {{
+  throw new Error("Dragging pinned tab must exclude unpinned tabs from cachedPills");
+}}
+dragState = stPinned;
+finishTabDrag(false);
+if (tabs.map(t => t.id).join(",") !== "2,4,1,3") {{
+  throw new Error("Dropping pinned tab onto unpinned target must be blocked, got: " + tabs.map(t => t.id).join(","));
+}}
+
+// Valid reorder within pinned partition: drag 2 after 4 -> [4, 2, 1, 3]
+dragState = {{ tabId: 2, started: true, detaching: false, targetTabId: 4, insertAfter: true, pointerId: 3, pill: makePill(2, 0, 38) }};
+finishTabDrag(false);
+if (tabs.map(t => t.id).join(",") !== "4,2,1,3") {{
+  throw new Error("Reordering within pinned partition should yield [4,2,1,3], got: " + tabs.map(t => t.id).join(","));
+}}
+
+// G) close_tabs_right from pinned tab 4 protects pinned tab 2 and closes unpinned 1 and 3
+executeTabContextAction("close_tabs_right", 4, null, null);
+if (tabs.map(t => t.id).join(",") !== "4,2") {{
+  throw new Error("close_tabs_right must protect pinned tab 2 and close unpinned 1 & 3, got: " + tabs.map(t => t.id).join(","));
+}}
+
+// H) close_other_tabs keeps target unpinned tab AND all pinned tabs
+tabs.push(
+  {{ id: 5, title: "Eps",  url: "https://eps.example",  groupId: null, pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }},
+  {{ id: 6, title: "Zeta", url: "https://zeta.example", groupId: null, pinned: false, lastActiveAt: 1000, unloaded: false, isPrivate: false }}
+);
+executeTabContextAction("close_other_tabs", 5, null, null);
+if (tabs.map(t => t.id).join(",") !== "4,2,5") {{
+  throw new Error("close_other_tabs must protect pinned tabs [4,2] while keeping 5, got: " + tabs.map(t => t.id).join(","));
+}}
+
+// I) Unpinning tab 4 places it right after remaining pinned tab 2 -> [2, 4, 5]
+togglePinTab(4);
+if (tabs.map(t => t.id).join(",") !== "2,4,5" || tabs[1].pinned !== false) {{
+  throw new Error("Unpinning tab 4 should yield [2,4,5] with tab 4 unpinned, got: " + JSON.stringify(tabs));
+}}
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-01 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-01 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

@@ -296,6 +296,7 @@ mod u1_api_v3_security_tests {
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             });
         }
         let fallback_req = make_post(
