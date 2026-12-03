@@ -4660,12 +4660,7 @@ pub(super) fn run_windows_frameless_browser(
                                 let active_tab_meta: Option<ActiveTabMeta> = {
                                     let is_safe_ext_active_url = |u: &str| -> bool {
                                         let trimmed = u.trim();
-                                        let is_http = trimmed.len() > 7
-                                            && (trimmed[..7].eq_ignore_ascii_case("http://")
-                                                || (trimmed.len() > 8
-                                                    && trimmed[..8]
-                                                        .eq_ignore_ascii_case("https://")));
-                                        is_http
+                                        is_nonempty_http_url_prefix(trimmed)
                                             && !cef_runtime::is_blocked_local_ipc_url(
                                                 trimmed, bind_port,
                                             )

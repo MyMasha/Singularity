@@ -721,6 +721,23 @@ pub fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Returns `true` if `url` (after trimming surrounding whitespace) begins with an ASCII
+/// case-insensitive `http://` or `https://` scheme followed by at least one byte.
+/// Uses byte-slice inspection (`as_bytes().get(..)`) so multi-byte UTF-8 inputs whose
+/// character boundaries straddle byte offsets 7 or 8 never panic.
+pub fn is_nonempty_http_url_prefix(url: &str) -> bool {
+    let trimmed = url.trim();
+    let bytes = trimmed.as_bytes();
+    (bytes.len() > 7
+        && bytes
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://")))
+        || (bytes.len() > 8
+            && bytes
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://")))
+}
+
 /// Strictly parses an HTTP(S) URL authority into `(host, port)`.
 /// Rejects non-HTTP(S) schemes, embedded credentials (`user@host`), backslashes, whitespace,
 /// control characters, empty hosts, and invalid ports, while properly supporting IPv6 literals `[::1]`.
