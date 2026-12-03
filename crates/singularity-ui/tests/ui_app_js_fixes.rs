@@ -1552,6 +1552,127 @@ const document = {{
     }
 }
 
+#[test]
+fn test_bug_16_group_editor_bar_closes_on_window_blur_and_viewport_sync() {
+    let js = app_js();
 
+    // 1. wireGroupEditor must register a window blur listener closing #group-editor-bar when open
+    let wire_group_editor = slice_between(
+        &js,
+        "function closeGroupEditor() {",
+        "// Clean monogram letter-badge fallbacks",
+    );
+    assert!(
+        wire_group_editor.contains("window.addEventListener(\"blur\", () => {"),
+        "wireGroupEditor must register a window blur listener to dismiss #group-editor-bar when clicking in a child CEF HWND"
+    );
+    let blur_block = slice_between(
+        wire_group_editor,
+        "window.addEventListener(\"blur\", () => {",
+        "})();",
+    );
+    assert!(
+        blur_block.contains("document.getElementById(\"group-editor-bar\")")
+            && blur_block.contains("bar.classList.contains(\"open\")")
+            && blur_block.contains("closeGroupEditor();"),
+        "window blur listener must check #group-editor-bar.classList.contains(\"open\") and call closeGroupEditor()"
+    );
 
+    // 2. syncViewportToActiveTab must close #group-editor-bar when open
+    let sync_vp = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "function openBackgroundLazyTab(",
+    );
+    assert!(
+        sync_vp.contains("document.getElementById(\"group-editor-bar\")")
+            && sync_vp.contains("groupEditorBar.classList.contains(\"open\")")
+            && sync_vp.contains("closeGroupEditor();"),
+        "syncViewportToActiveTab must close #group-editor-bar when open"
+    );
 
+    // 3. Runtime Node behavioral probe on extracted closeGroupEditor + wireGroupEditor
+    let probe = format!(
+        r#"
+const IS_POPOVER_MODE = false;
+let editingGroupId = null;
+let persistCalls = [];
+let winListeners = {{}};
+let docListeners = {{}};
+let barOpen = false;
+const insideChild = {{ id: "color-dot" }};
+const outsideEl = {{ id: "outside" }};
+
+const bar = {{
+  classList: {{
+    contains: (c) => c === "open" && barOpen,
+    remove: (c) => {{ if (c === "open") barOpen = false; }},
+    add: (c) => {{ if (c === "open") barOpen = true; }}
+  }},
+  contains: (node) => node === bar || node === insideChild
+}};
+const inp = {{
+  value: "",
+  addEventListener: () => {{}}
+}};
+const document = {{
+  getElementById: (id) => (id === "group-editor-bar" ? bar : id === "group-editor-name" ? inp : null),
+  addEventListener: (ev, fn) => {{ (docListeners[ev] ||= []).push(fn); }}
+}};
+const window = {{
+  addEventListener: (ev, fn) => {{ (winListeners[ev] ||= []).push(fn); }}
+}};
+const findTabGroup = () => null;
+const renderTabs = () => {{}};
+const ungroupTabs = () => {{}};
+const persistOpenTabsIfEnabled = (debounced) => {{ persistCalls.push(debounced); }};
+
+{wire_group_editor}
+
+if (!Array.isArray(winListeners.blur) || winListeners.blur.length !== 1) {{
+  throw new Error("Expected exactly 1 window blur listener from wireGroupEditor");
+}}
+
+// a) Blur when closed is a no-op
+barOpen = false;
+editingGroupId = null;
+winListeners.blur.forEach((fn) => fn());
+if (persistCalls.length !== 0) {{
+  throw new Error("Blur while closed must not persist");
+}}
+
+// b) Blur while open (e.g. click into child CEF HWND) closes #group-editor-bar and resets editingGroupId
+barOpen = true;
+editingGroupId = "grp-42";
+winListeners.blur.forEach((fn) => fn());
+if (barOpen !== false || editingGroupId !== null) {{
+  throw new Error("window blur must close #group-editor-bar and clear editingGroupId");
+}}
+if (persistCalls.length !== 1 || persistCalls[0] !== false) {{
+  throw new Error("window blur closing open bar must flush persistOpenTabsIfEnabled(false)");
+}}
+
+// c) Mousedown inside bar keeps it open; mousedown outside closes it
+persistCalls = [];
+barOpen = true;
+editingGroupId = "grp-43";
+docListeners.mousedown.forEach((fn) => fn({{ target: insideChild }}));
+if (barOpen !== true || editingGroupId !== "grp-43") {{
+  throw new Error("mousedown inside #group-editor-bar must not close it");
+}}
+docListeners.mousedown.forEach((fn) => fn({{ target: outsideEl }}));
+if (barOpen !== false || editingGroupId !== null) {{
+  throw new Error("mousedown outside #group-editor-bar must close it");
+}}
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-16 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
