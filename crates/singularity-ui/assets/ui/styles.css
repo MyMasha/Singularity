@@ -2792,6 +2792,7 @@
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
   .sg-radio-option {
+    position: relative;
     min-height: 42px;
     padding: 7px 18px;
     display: flex;
@@ -2801,6 +2802,10 @@
     transition: background 0.13s ease;
   }
   .sg-radio-option:hover { background: rgba(255, 255, 255, 0.025); }
+  .sg-radio-option:has(> input:focus-visible) {
+    outline: 2px solid var(--gold-bright, var(--gold-core));
+    outline-offset: 2px;
+  }
   .sg-radio-option input[type="radio"] {
     position: absolute;
     opacity: 0;
@@ -2848,6 +2853,7 @@
   }
   .sg-sub-checks.dimmed { opacity: 0.48; }
   .sg-check-row {
+    position: relative;
     min-height: 36px;
     padding: 4px 6px;
     border-radius: 7px;
@@ -2860,6 +2866,10 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
   .sg-check-row:hover { background: rgba(255, 255, 255, 0.03); color: var(--text-primary); }
+  .sg-check-row:has(> input:focus-visible) {
+    outline: 2px solid var(--gold-bright, var(--gold-core));
+    outline-offset: 2px;
+  }
   .sg-check-row input[type="checkbox"] {
     position: absolute;
     opacity: 0;
