@@ -2372,3 +2372,52 @@ fn test_v3016_default_browser_registration_and_relaunch_handoff() {
     assert!(installer.contains("RegisteredApplications"));
     assert!(installer.contains("SingularityURL"));
 }
+
+#[test]
+fn test_bug23_radio_and_checkbox_labels_position_relative_and_focus_visible() {
+    let css = read_repo_file("assets/ui/styles.css");
+
+    let extract_block = |selector: &str| -> String {
+        let needle = format!("{} {{", selector);
+        let start = css
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing CSS rule `{}` in styles.css", needle));
+        let body_start = start + needle.len();
+        let rel_end = css[body_start..]
+            .find('}')
+            .unwrap_or_else(|| panic!("unterminated CSS rule `{}` in styles.css", needle));
+        css[body_start..body_start + rel_end].to_string()
+    };
+
+    for selector in [".sg-radio-option", ".sg-check-row"] {
+        let base_block = extract_block(selector);
+        assert!(
+            base_block.contains("position: relative;"),
+            "`{}` must set `position: relative;` to anchor its absolutely positioned hidden input",
+            selector
+        );
+
+        let focus_selector = format!("{}:has(> input:focus-visible)", selector);
+        let alt_focus_selector = format!("{}:has(input:focus-visible)", selector);
+        let focus_block = if css.contains(&format!("{} {{", focus_selector)) {
+            extract_block(&focus_selector)
+        } else {
+            extract_block(&alt_focus_selector)
+        };
+        assert!(
+            focus_block.contains("outline: 2px solid var(--gold-bright, var(--gold-core));"),
+            "`{}` :focus-visible rule must draw the gold focus outline",
+            selector
+        );
+        assert!(
+            focus_block.contains("outline-offset: 2px;"),
+            "`{}` :focus-visible rule must set `outline-offset: 2px;`",
+            selector
+        );
+    }
+
+    // Ensure embedded UI bundle reflects the updated stylesheet.
+    assert!(SINGULARITY_UI_HTML.contains(".sg-radio-option:has(> input:focus-visible)"));
+    assert!(SINGULARITY_UI_HTML.contains(".sg-check-row:has(> input:focus-visible)"));
+}
+
