@@ -11341,6 +11341,7 @@
       renderVerticalRail,
       updateSingleVerticalTab,
       closeAllV3Popups,
+      syncOverlayState,
       syncChromeInsets,
       refreshNtpRecentLinks,
       recordUrlUsage,
@@ -12459,6 +12460,7 @@
       pop.style.bottom = "auto";
       pop.style.padding = "0";
       pop.classList.add("open");
+      if (window.__v3 && window.__v3.syncOverlayState) window.__v3.syncOverlayState(false);
       currentPopoverKind = kind;
       currentPopoverPayload = enrichedPayload;
       renderPopoverContent(pop, kind, enrichedPayload);
