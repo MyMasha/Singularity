@@ -3903,4 +3903,159 @@ if (dispatchKeybindCommand("nonexistent.command.id") !== false) {{
     );
 }
 
+#[test]
+fn test_bug_15_toggle_bookmarks_bar_preserves_always_and_new_tab_only_modes() {
+    let js = app_js();
+
+    let state_decl_src = slice_between(
+        &js,
+        "const visualRegistryState = {};",
+        "let visualRegistryHydrated = false;",
+    );
+    assert!(
+        state_decl_src.contains("let lastVisibleBookmarksBarMode"),
+        "app.js must declare dedicated lastVisibleBookmarksBarMode variable"
+    );
+
+    let live_effect_src = slice_between(
+        &js,
+        "function applyLiveVisualSettingEffect(key, val) {",
+        "let liveVisualRegistryHydrated = false;",
+    );
+    assert!(
+        live_effect_src.contains("lastVisibleBookmarksBarMode")
+            && live_effect_src.contains("window.__sgBookmarksBarMode"),
+        "applyLiveVisualSettingEffect must update lastVisibleBookmarksBarMode and window.__sgBookmarksBarMode"
+    );
+
+    let toggle_case_src = slice_between(
+        &js,
+        "case \"toggle_bookmarks_bar\":",
+        "case \"open_reader_mode\":",
+    );
+    assert!(
+        toggle_case_src.contains("lastVisibleBookmarksBarMode")
+            && toggle_case_src.contains("window.__sgBookmarksBarMode"),
+        "toggle_bookmarks_bar must use lastVisibleBookmarksBarMode and sync window.__sgBookmarksBarMode"
+    );
+
+    let probe = format!(
+        r#"
+"use strict";
+const posts = [];
+let refreshSelectCalls = 0;
+let syncInsetsCalls = 0;
+
+const bmBar = {{ style: {{ display: "" }} }};
+const bmSelect = {{
+  tagName: "SELECT",
+  value: "new_tab_only",
+  classList: {{ contains: () => false }}
+}};
+
+const window = {{
+  __sgOmniPrefs: {{}},
+  __sgRefreshSelect: () => {{ refreshSelectCalls++; }},
+  __v3: {{ syncChromeInsets: () => {{ syncInsetsCalls++; }} }}
+}};
+
+const document = {{
+  body: {{ classList: {{ toggle: () => {{}} }} }},
+  getElementById: (id) => {{
+    if (id === "ntp-bookmarks-bar") return bmBar;
+    if (id === "sg-bm-bar-mode") return bmSelect;
+    return null;
+  }}
+}};
+
+function byId(id) {{ return document.getElementById(id); }}
+function apiPost(url, body) {{
+  posts.push({{ url, body }});
+  return Promise.resolve({{ ok: true }});
+}}
+
+{state_decl_src}
+{live_effect_src}
+
+function runAction(action) {{
+  switch (action) {{
+{toggle_case_src}
+  }}
+}}
+
+function assertEq(actual, expected, msg) {{
+  if (actual !== expected) {{
+    throw new Error(msg + " (expected=" + JSON.stringify(expected) + ", actual=" + JSON.stringify(actual) + ")");
+  }}
+}}
+
+// 1. Round-trip from "always" -> "never" -> "always"
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "always");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "always", "initial always in state");
+assertEq(window.__sgBookmarksBarMode, "always", "initial always on window");
+assertEq(bmBar.style.display, "", "bar visible in always mode");
+
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "never", "first toggle hides bar");
+assertEq(window.__sgBookmarksBarMode, "never", "window mode synced to never");
+assertEq(bmBar.style.display, "none", "bar hidden after first toggle");
+assertEq(bmSelect.value, "never", "settings select synced to never");
+assertEq(posts[posts.length - 1].body.val, "never", "persisted never");
+
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "always", "second toggle restores always");
+assertEq(window.__sgBookmarksBarMode, "always", "window mode restored to always");
+assertEq(bmBar.style.display, "", "bar shown after restore");
+assertEq(bmSelect.value, "always", "settings select restored to always");
+assertEq(posts[posts.length - 1].body.val, "always", "persisted always");
+
+// 2. Round-trip from "new_tab_only" -> "never" -> "new_tab_only"
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "new_tab_only");
+assertEq(window.__sgBookmarksBarMode, "new_tab_only", "switched to new_tab_only");
+
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "never", "hide from new_tab_only");
+assertEq(window.__sgBookmarksBarMode, "never", "window mode never from new_tab_only");
+assertEq(bmSelect.value, "never", "select synced to never from new_tab_only");
+
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "new_tab_only", "restore new_tab_only");
+assertEq(window.__sgBookmarksBarMode, "new_tab_only", "window mode restored to new_tab_only");
+assertEq(bmSelect.value, "new_tab_only", "select restored to new_tab_only");
+assertEq(posts[posts.length - 1].body.val, "new_tab_only", "persisted new_tab_only");
+
+// 3. Settings changed to "always", then Settings changed to "never", then toggle restores "always"
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "always");
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "never");
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "always", "toggle after settings=never restores previous always");
+assertEq(window.__sgBookmarksBarMode, "always", "window mode restored to always after settings=never");
+
+// 4. Direct state update to "always" (without prior applyLiveVisualSettingEffect) still preserved across toggle
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "new_tab_only");
+visualRegistryState["bookmarks.bar.visibility_mode"] = "always";
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "never", "toggle hides direct always state");
+runAction("toggle_bookmarks_bar");
+assertEq(visualRegistryState["bookmarks.bar.visibility_mode"], "always", "toggle restores direct always state");
+
+if (refreshSelectCalls < 6 || syncInsetsCalls < 6) {{
+  throw new Error("Expected settings select refresh and chrome insets sync on each toggle");
+}}
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-15 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-15 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
