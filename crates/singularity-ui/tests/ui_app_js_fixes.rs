@@ -4058,4 +4058,393 @@ if (refreshSelectCalls < 6 || syncInsetsCalls < 6) {{
     );
 }
 
+#[test]
+fn test_bug_19_sidebar_render_race_guard_and_interactive_items() {
+    let js = app_js();
+    let routes_tools = read_ui_asset("src/api_v3/routes_tools_privacy.rs");
+
+    let sb_block = slice_between(&js, "let sbRenderSeq = 0;", "function toggleSidebar()");
+
+    // 1. Source invariants for sequence guard & backend routes
+    assert!(
+        sb_block.contains("const mySeq = ++sbRenderSeq;")
+            && sb_block.matches("if (mySeq !== sbRenderSeq) return;").count() >= 7,
+        "renderSidebarPanel must guard every async continuation and catch block with mySeq !== sbRenderSeq"
+    );
+    assert!(
+        sb_block.contains("body.replaceChildren()"),
+        "renderSidebarPanel must clear #v3-sb-body via body.replaceChildren() only after passing the sequence guard"
+    );
+    for route in [
+        "/api/reading_list/delete",
+        "/api/notes/delete",
+        "/api/notes/update",
+        "/api/collections/delete",
+        "/api/collections/remove_item",
+    ] {
+        assert!(
+            sb_block.contains(route),
+            "renderSidebarPanel must wire {route}"
+        );
+        assert!(
+            routes_tools.contains(&format!("\"{route}\"")),
+            "routes_tools_privacy.rs must implement backend route {route}"
+        );
+    }
+
+    // 2. Behavioral Node test: concurrent tab-switch race + interactivity for all 4 sections
+    let probe = format!(
+        r#"
+"use strict";
+
+function makeEl(tag) {{
+  const el = {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    dataset: {{}},
+    attrs: {{}},
+    style: {{}},
+    children: [],
+    listeners: {{}},
+    value: "",
+    type: "",
+    title: "",
+    _text: "",
+    get textContent() {{
+      if (this.children.length > 0) return this.children.map((c) => c.textContent).join(" ");
+      return this._text;
+    }},
+    set textContent(v) {{
+      this.children = [];
+      this._text = String(v == null ? "" : v);
+    }},
+    classList: {{
+      _set: new Set(),
+      toggle(c, force) {{
+        if (force === undefined) {{
+          if (this._set.has(c)) this._set.delete(c);
+          else this._set.add(c);
+        }} else if (force) {{
+          this._set.add(c);
+        }} else {{
+          this._set.delete(c);
+        }}
+      }},
+      contains(c) {{ return this._set.has(c); }}
+    }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    appendChild(child) {{ this.children.push(child); return child; }},
+    replaceChildren(...nodes) {{
+      this._text = "";
+      this.children = nodes.slice();
+    }},
+    addEventListener(ev, fn) {{
+      if (!this.listeners[ev]) this.listeners[ev] = [];
+      this.listeners[ev].push(fn);
+    }},
+    async click() {{
+      const fns = this.listeners.click || [];
+      let stopped = false;
+      const ev = {{ stopPropagation() {{ stopped = true; }}, preventDefault() {{}} }};
+      for (const fn of fns) {{
+        await fn(ev);
+      }}
+      return stopped;
+    }},
+    findAll(pred, out = []) {{
+      if (pred(this)) out.push(this);
+      for (const c of this.children) c.findAll(pred, out);
+      return out;
+    }}
+  }};
+  return el;
+}}
+
+const bodyEl = makeEl("div");
+const tabBtns = ["bookmarks", "history", "downloads", "reading", "notes", "collections"].map((name) => {{
+  const b = makeEl("button");
+  b.dataset.sb = name;
+  return b;
+}});
+const document = {{
+  createElement: (tag) => makeEl(tag),
+  getElementById: (id) => (id === "v3-sb-body" ? bodyEl : null),
+  querySelectorAll: (sel) => (sel === ".v3-sb-tab[data-sb]" ? tabBtns : [])
+}};
+const byId = (id) => document.getElementById(id);
+const mk = (tag, cls, text) => {{
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}};
+const L = (en) => en;
+
+let sbTab = "bookmarks";
+const navigated = [];
+const openedTabs = [];
+const toasts = [];
+const copied = [];
+const apiCalls = [];
+const navigator = {{
+  clipboard: {{
+    writeText: async (txt) => {{ copied.push(txt); }}
+  }}
+}};
+const getActiveTab = () => ({{ url: "https://active.example", title: "Active Page" }});
+const navigateInput = (url) => navigated.push(url);
+const createNewTab = (url, title) => openedTabs.push({{ url, title }});
+const showToast = (msg) => toasts.push(msg);
+const apiPost = async () => ({{ json: async () => ({{ ok: true }}) }});
+
+function deferred() {{
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+  return {{ promise, resolve, reject }};
+}}
+
+let apiHandler = null;
+async function apiJson(url, method, payload) {{
+  apiCalls.push({{ url, method: method || "GET", payload }});
+  if (apiHandler) return apiHandler(url, method || "GET", payload);
+  return {{}};
+}}
+
+{sb_block}
+
+(async () => {{
+  // === 1. Race condition: call #1 (bookmarks) resolves AFTER call #2 (reading) ===
+  const dSlowBm = deferred();
+  const dFastRead = deferred();
+  apiHandler = (url) => {{
+    if (url === "/api/bookmarks/tree") return dSlowBm.promise;
+    if (url === "/api/reading_list/list") return dFastRead.promise;
+    return Promise.resolve({{}});
+  }};
+
+  const p1 = renderSidebarPanel("bookmarks");
+  const p2 = renderSidebarPanel("reading");
+
+  // Resolve second call first
+  dFastRead.resolve({{
+    items: [{{ id: "rl_1", title: "Fast Read Article", url: "https://read.example/fast" }}]
+  }});
+  await p2;
+  if (!bodyEl.textContent.includes("Fast Read Article")) {{
+    throw new Error("Expected Fast Read Article after p2, got: " + bodyEl.textContent);
+  }}
+
+  // Now resolve stale first call — MUST be discarded by sbRenderSeq guard
+  dSlowBm.resolve({{
+    children: [{{ id: "bm_stale", kind: "url", title: "Stale Bookmark", url: "https://stale.example" }}]
+  }});
+  await p1;
+  if (bodyEl.textContent.includes("Stale Bookmark") || !bodyEl.textContent.includes("Fast Read Article")) {{
+    throw new Error("Race condition leaked stale bookmarks into reading panel: " + bodyEl.textContent);
+  }}
+
+  // Also test stale rejection in catch block does not clobber newer tab
+  const dSlowFail = deferred();
+  const dFastOk = deferred();
+  apiHandler = (url) => {{
+    if (url === "/api/history/query?limit=40") return dSlowFail.promise;
+    if (url === "/api/notes/list") return dFastOk.promise;
+    return Promise.resolve({{}});
+  }};
+  const pFail = renderSidebarPanel("history");
+  const pOk = renderSidebarPanel("notes");
+  dFastOk.resolve({{ notes: [{{ id: "n_ok", title: "Safe Note", markdown: "body" }}] }});
+  await pOk;
+  dSlowFail.reject(new Error("Stale network failure"));
+  await pFail;
+  if (bodyEl.textContent.includes("Stale network failure") || !bodyEl.textContent.includes("Safe Note")) {{
+    throw new Error("Stale error overwrote active tab: " + bodyEl.textContent);
+  }}
+
+  // === 2. Bookmarks: recursive expandable/collapsible folders ===
+  apiHandler = (url) => {{
+    if (url === "/api/bookmarks/tree") {{
+      return Promise.resolve({{
+        children: [
+          {{ id: "f_work", kind: "folder", title: "Work" }},
+          {{ id: "b_root", kind: "url", title: "Root Link", url: "https://root.example" }}
+        ]
+      }});
+    }}
+    if (url === "/api/bookmarks/tree?parent_id=f_work") {{
+      return Promise.resolve({{
+        children: [
+          {{ id: "f_sub", kind: "folder", title: "Subfolder" }},
+          {{ id: "b_doc", kind: "url", title: "Docs", url: "https://docs.example" }}
+        ]
+      }});
+    }}
+    if (url === "/api/bookmarks/tree?parent_id=f_sub") {{
+      return Promise.resolve({{
+        children: [{{ id: "b_deep", kind: "url", title: "Deep Page", url: "https://deep.example" }}]
+      }});
+    }}
+    return Promise.resolve({{}});
+  }};
+  await renderSidebarPanel("bookmarks");
+  const workFolderRow = bodyEl.findAll((el) => el.dataset.folderId === "f_work")[0];
+  if (!workFolderRow || workFolderRow.getAttribute("aria-expanded") !== "false") {{
+    throw new Error("Expected collapsed Work folder row");
+  }}
+  await workFolderRow.click();
+  if (workFolderRow.getAttribute("aria-expanded") !== "true") {{
+    throw new Error("Expected Work folder to expand on click");
+  }}
+  const subFolderRow = bodyEl.findAll((el) => el.dataset.folderId === "f_sub")[0];
+  if (!subFolderRow) throw new Error("Expected nested Subfolder after expanding Work");
+  await subFolderRow.click();
+  const deepRow = bodyEl.findAll((el) => el.className === "omni-item" && el.textContent.includes("Deep Page"))[0];
+  if (!deepRow) throw new Error("Expected Deep Page after expanding nested Subfolder");
+  await deepRow.click();
+  if (navigated[navigated.length - 1] !== "https://deep.example") {{
+    throw new Error("Clicking nested bookmark did not navigate: " + JSON.stringify(navigated));
+  }}
+  // Collapse Work folder again
+  await workFolderRow.click();
+  if (workFolderRow.getAttribute("aria-expanded") !== "false") {{
+    throw new Error("Expected Work folder to collapse on second click");
+  }}
+
+  // === 3. Reading list: click opens in new tab, × deletes & re-renders ===
+  let rlItems = [{{ id: "rl_42", title: "Rust Async Guide", url: "https://rust.example/async" }}];
+  apiHandler = (url, method, payload) => {{
+    if (url === "/api/reading_list/list") return Promise.resolve({{ items: rlItems.slice() }});
+    if (url === "/api/reading_list/delete" && method === "POST") {{
+      rlItems = rlItems.filter((x) => x.id !== payload.id);
+      return Promise.resolve({{ ok: true, deleted: true }});
+    }}
+    return Promise.resolve({{}});
+  }};
+  await renderSidebarPanel("reading");
+  const rlRow = bodyEl.findAll((el) => el.className === "omni-item")[0];
+  if (!rlRow) throw new Error("Expected reading list row");
+  await rlRow.click();
+  if (openedTabs.length !== 1 || openedTabs[0].url !== "https://rust.example/async") {{
+    throw new Error("Clicking reading list item must open in new tab: " + JSON.stringify(openedTabs));
+  }}
+  const rlDelBtn = rlRow.findAll((el) => el.tagName === "BUTTON" && el.textContent === "×")[0];
+  if (!rlDelBtn) throw new Error("Expected × delete button on reading list item");
+  await rlDelBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  if (rlItems.length !== 0 || bodyEl.textContent.includes("Rust Async Guide")) {{
+    throw new Error("Reading list delete did not remove item and re-render");
+  }}
+
+  // === 4. Notes: expand/edit, copy, and delete ===
+  let notesData = [{{ id: "note_7", title: "Meeting", markdown: "Line 1\nLine 2" }}];
+  apiHandler = (url, method, payload) => {{
+    if (url === "/api/notes/list") return Promise.resolve({{ notes: notesData.slice() }});
+    if (url === "/api/notes/update" && method === "POST") {{
+      notesData = notesData.map((n) => (n.id === payload.id ? {{ ...n, title: payload.title, markdown: payload.markdown }} : n));
+      return Promise.resolve({{ ok: true }});
+    }}
+    if (url === "/api/notes/delete" && method === "POST") {{
+      notesData = notesData.filter((n) => n.id !== payload.id);
+      return Promise.resolve({{ ok: true, deleted: true }});
+    }}
+    return Promise.resolve({{}});
+  }};
+  await renderSidebarPanel("notes");
+  const noteRow = bodyEl.findAll((el) => el.className === "omni-item")[0];
+  if (!noteRow) throw new Error("Expected note row");
+  const copyBtn = noteRow.findAll((el) => el.tagName === "BUTTON" && el.textContent === "Copy")[0];
+  if (!copyBtn) throw new Error("Expected Copy button on note row");
+  await copyBtn.click();
+  if (copied[0] !== "Line 1\nLine 2") {{
+    throw new Error("Copy button did not copy note markdown: " + JSON.stringify(copied));
+  }}
+  await noteRow.click();
+  if (noteRow.getAttribute("aria-expanded") !== "true") {{
+    throw new Error("Clicking note row must expand detail editor");
+  }}
+  const noteEditTa = bodyEl.findAll((el) => el.tagName === "TEXTAREA")[1];
+  const noteSaveBtn = bodyEl.findAll((el) => el.tagName === "BUTTON" && el.textContent === "Save Changes")[0];
+  if (!noteEditTa || !noteSaveBtn) throw new Error("Expected inline note editor and Save Changes button");
+  noteEditTa.value = "Updated Title\nUpdated Body";
+  await noteSaveBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  if (!bodyEl.textContent.includes("Updated Title")) {{
+    throw new Error("Updating note did not persist and re-render");
+  }}
+  const updatedNoteRow = bodyEl.findAll((el) => el.className === "omni-item")[0];
+  const noteDelBtn = updatedNoteRow.findAll((el) => el.tagName === "BUTTON" && el.textContent === "×")[0];
+  await noteDelBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  if (notesData.length !== 0 || bodyEl.textContent.includes("Updated Title")) {{
+    throw new Error("Deleting note did not remove it and re-render");
+  }}
+
+  // === 5. Collections: expand items, open item URL, remove item, delete collection ===
+  let colsData = [{{
+    id: "col_1",
+    title: "AI Papers",
+    items: [{{
+      id: "ci_1",
+      kind: {{ kind: "page_link", url: "https://arxiv.example/1234", title: "Attention Paper" }}
+    }}]
+  }}];
+  apiHandler = (url, method, payload) => {{
+    if (url === "/api/collections/list") return Promise.resolve({{ collections: JSON.parse(JSON.stringify(colsData)) }});
+    if (url === "/api/collections/remove_item" && method === "POST") {{
+      colsData = colsData.map((c) => c.id === payload.collection_id ? {{ ...c, items: c.items.filter((i) => i.id !== payload.item_id) }} : c);
+      return Promise.resolve({{ ok: true, deleted: true }});
+    }}
+    if (url === "/api/collections/delete" && method === "POST") {{
+      colsData = colsData.filter((c) => c.id !== payload.id);
+      return Promise.resolve({{ ok: true, deleted: true }});
+    }}
+    return Promise.resolve({{}});
+  }};
+  await renderSidebarPanel("collections");
+  const colRow = bodyEl.findAll((el) => el.className === "omni-item" && el.textContent.includes("AI Papers"))[0];
+  if (!colRow || colRow.getAttribute("aria-expanded") !== "false") {{
+    throw new Error("Expected collapsed AI Papers collection row");
+  }}
+  await colRow.click();
+  if (colRow.getAttribute("aria-expanded") !== "true") {{
+    throw new Error("Expected AI Papers collection to expand on click");
+  }}
+  const itemRow = bodyEl.findAll((el) => el.className === "omni-item" && el.textContent.includes("Attention Paper"))[0];
+  if (!itemRow) throw new Error("Expected Attention Paper item row inside expanded collection");
+  await itemRow.click();
+  if (!openedTabs.some((t) => t.url === "https://arxiv.example/1234")) {{
+    throw new Error("Clicking collection item did not open URL: " + JSON.stringify(openedTabs));
+  }}
+  const itemDelBtn = itemRow.findAll((el) => el.tagName === "BUTTON" && el.textContent === "×")[0];
+  await itemDelBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  if (colsData[0].items.length !== 0) {{
+    throw new Error("Removing collection item did not call /api/collections/remove_item");
+  }}
+  const colRowAfter = bodyEl.findAll((el) => el.className === "omni-item" && el.textContent.includes("AI Papers (0)"))[0];
+  if (!colRowAfter) throw new Error("Expected collection count updated to (0)");
+  const colDelBtn = colRowAfter.findAll((el) => el.tagName === "BUTTON" && el.textContent === "×")[0];
+  await colDelBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  if (colsData.length !== 0 || bodyEl.textContent.includes("AI Papers")) {{
+    throw new Error("Deleting collection did not remove it and re-render");
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-19 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-19 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 

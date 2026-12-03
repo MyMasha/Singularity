@@ -11233,49 +11233,139 @@
     });
 
     // --- 5. DOCKABLE SIDEBAR (6 NATIVE PANELS) ---
+    let sbRenderSeq = 0;
+    const sbExpandedBookmarkFolders = new Set();
+    const sbExpandedCollections = new Set();
+
+    function openSidebarUrl(url, title, inNewTab) {
+      if (!url) return;
+      if (inNewTab && typeof createNewTab === "function") {
+        createNewTab(url, title || "");
+      } else if (typeof navigateInput === "function") {
+        navigateInput(url);
+      } else if (typeof createNewTab === "function") {
+        createNewTab(url, title || "");
+      }
+    }
+
     async function renderSidebarPanel(kind) {
+      const mySeq = ++sbRenderSeq;
       sbTab = kind || sbTab;
       document.querySelectorAll(".v3-sb-tab[data-sb]").forEach((b) => b.classList.toggle("active", b.dataset.sb === sbTab));
       const body = byId("v3-sb-body");
       if (!body) return;
-      body.textContent = "Loading...";
+      body.textContent = L("Loading...", "Chargement...");
       try {
         if (sbTab === "bookmarks") {
           const r = await apiJson("/api/bookmarks/tree");
-          body.textContent = "";
-          const addBtn = mk("button", "v3-chip-btn", "+ Bookmark Active Tab");
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
+          const addBtn = mk("button", "v3-chip-btn", L("+ Bookmark Active Tab", "+ Ajouter l'onglet actif"));
+          addBtn.type = "button";
           addBtn.addEventListener("click", async () => {
             const t = getActiveTab();
             if (t && t.url) {
               await apiJson("/api/bookmarks/add", "POST", { title: t.title || t.url, url: t.url });
+              if (mySeq !== sbRenderSeq) return;
               renderSidebarPanel("bookmarks");
             }
           });
           body.appendChild(addBtn);
-          (r.children || []).forEach((n) => {
-            const row = mk("div", "omni-item");
-            row.appendChild(mk("div", "omni-item-title", (n.kind === "folder" ? "📁 " : "★ ") + (n.title || n.url || "")));
-            row.addEventListener("click", () => { if (n.url && typeof navigateInput === "function") navigateInput(n.url); });
-            body.appendChild(row);
-          });
+          const renderBookmarkNodes = (nodes, container, depth) => {
+            (nodes || []).forEach((n) => {
+              if (!n || n.kind === "separator") return;
+              const isFolder = n.kind === "folder" || !n.url;
+              if (isFolder) {
+                const wrap = mk("div", "");
+                const row = mk("div", "omni-item");
+                row.setAttribute("role", "button");
+                if (n.id) row.dataset.folderId = String(n.id);
+                if (depth > 0) row.style.paddingLeft = (10 + depth * 14) + "px";
+                let expanded = !!(n.id && sbExpandedBookmarkFolders.has(n.id));
+                let loaded = false;
+                const folderLabel = n.title || L("Folder", "Dossier");
+                const titleEl = mk("div", "omni-item-title", (expanded ? "▾ 📁 " : "▸ 📁 ") + folderLabel);
+                row.setAttribute("aria-expanded", expanded ? "true" : "false");
+                row.appendChild(titleEl);
+                const childBox = mk("div", "");
+                childBox.style.cssText = "display:flex;flex-direction:column;gap:4px;";
+                childBox.style.display = expanded ? "flex" : "none";
+                const loadChildren = async () => {
+                  loaded = true;
+                  if (Array.isArray(n.children)) {
+                    childBox.replaceChildren();
+                    if (!n.children.length) {
+                      const emptyEl = mk("div", "omni-item-sub", L("Empty folder", "Dossier vide"));
+                      emptyEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
+                      childBox.appendChild(emptyEl);
+                    } else {
+                      renderBookmarkNodes(n.children, childBox, depth + 1);
+                    }
+                    return;
+                  }
+                  if (!n.id) return;
+                  const loadingEl = mk("div", "omni-item-sub", L("Loading...", "Chargement..."));
+                  loadingEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
+                  childBox.replaceChildren(loadingEl);
+                  const sub = await apiJson("/api/bookmarks/tree?parent_id=" + encodeURIComponent(n.id));
+                  if (mySeq !== sbRenderSeq) return;
+                  const kids = Array.isArray(sub && sub.children) ? sub.children : [];
+                  childBox.replaceChildren();
+                  if (!kids.length) {
+                    const emptyEl = mk("div", "omni-item-sub", L("Empty folder", "Dossier vide"));
+                    emptyEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
+                    childBox.appendChild(emptyEl);
+                  } else {
+                    renderBookmarkNodes(kids, childBox, depth + 1);
+                  }
+                };
+                if (expanded) loadChildren();
+                row.addEventListener("click", async () => {
+                  expanded = !expanded;
+                  if (n.id) {
+                    if (expanded) sbExpandedBookmarkFolders.add(n.id);
+                    else sbExpandedBookmarkFolders.delete(n.id);
+                  }
+                  row.setAttribute("aria-expanded", expanded ? "true" : "false");
+                  titleEl.textContent = (expanded ? "▾ 📁 " : "▸ 📁 ") + folderLabel;
+                  childBox.style.display = expanded ? "flex" : "none";
+                  if (expanded && !loaded) {
+                    await loadChildren();
+                  }
+                });
+                wrap.appendChild(row);
+                wrap.appendChild(childBox);
+                container.appendChild(wrap);
+              } else {
+                const row = mk("div", "omni-item");
+                if (depth > 0) row.style.paddingLeft = (10 + depth * 14) + "px";
+                row.appendChild(mk("div", "omni-item-title", "★ " + (n.title || n.url || "")));
+                row.addEventListener("click", () => openSidebarUrl(n.url, n.title, false));
+                container.appendChild(row);
+              }
+            });
+          };
+          renderBookmarkNodes((r && r.children) || [], body, 0);
         } else if (sbTab === "history") {
           const r = await apiJson("/api/history/query?limit=40");
-          body.textContent = "";
-          (r.items || []).forEach((h) => {
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
+          ((r && r.items) || []).forEach((h) => {
             const row = mk("div", "omni-item");
             const main = mk("div", "omni-item-main");
             main.appendChild(mk("div", "omni-item-title", h.title || h.url));
             main.appendChild(mk("div", "omni-item-sub", h.domain || h.url));
             row.appendChild(main);
-            row.addEventListener("click", () => { if (typeof navigateInput === "function") navigateInput(h.url); });
+            row.addEventListener("click", () => openSidebarUrl(h.url, h.title, false));
             body.appendChild(row);
           });
         } else if (sbTab === "downloads") {
           const r = await apiJson("/api/downloads/list");
-          body.textContent = "";
-          const hdr = mk("div", "omni-item-sub", L(`Active: ${r.active_count || 0} · Queued: ${r.queued_count || 0}`, `Actifs : ${r.active_count || 0} · En attente : ${r.queued_count || 0}`));
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
+          const hdr = mk("div", "omni-item-sub", L(`Active: ${(r && r.active_count) || 0} · Queued: ${(r && r.queued_count) || 0}`, `Actifs : ${(r && r.active_count) || 0} · En attente : ${(r && r.queued_count) || 0}`));
           body.appendChild(hdr);
-          const recs = (Array.isArray(r.records) ? r.records.slice() : []).sort((a, b) => {
+          const recs = (Array.isArray(r && r.records) ? r.records.slice() : []).sort((a, b) => {
             const at = Math.max(Number(a.updated_at_unix || 0), Number(a.created_at_unix || 0));
             const bt = Math.max(Number(b.updated_at_unix || 0), Number(b.created_at_unix || 0));
             return (bt - at) || (Number(b.id || 0) - Number(a.id || 0));
@@ -11319,56 +11409,267 @@
           });
         } else if (sbTab === "reading") {
           const r = await apiJson("/api/reading_list/list");
-          body.textContent = "";
-          const addBtn = mk("button", "v3-chip-btn", "+ Save Active Page Offline");
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
+          const addBtn = mk("button", "v3-chip-btn", L("+ Save Active Page Offline", "+ Sauvegarder la page"));
+          addBtn.type = "button";
           addBtn.addEventListener("click", async () => {
             const t = getActiveTab();
             if (t && t.url) {
               await apiJson("/api/reading_list/add", "POST", { url: t.url, title: t.title || t.url });
+              if (mySeq !== sbRenderSeq) return;
               renderSidebarPanel("reading");
             }
           });
           body.appendChild(addBtn);
-          (r.items || []).forEach((it) => {
+          const items = (r && r.items) || [];
+          if (!items.length) {
+            body.appendChild(mk("div", "omni-item-sub", L("Reading list is empty.", "La liste de lecture est vide.")));
+          }
+          items.forEach((it) => {
             const row = mk("div", "omni-item");
-            row.appendChild(mk("div", "omni-item-title", it.title || it.url));
+            const main = mk("div", "omni-item-main");
+            main.appendChild(mk("div", "omni-item-title", it.title || it.url || ""));
+            if (it.url) main.appendChild(mk("div", "omni-item-sub", it.url));
+            row.appendChild(main);
+            row.addEventListener("click", () => openSidebarUrl(it.url, it.title, true));
+            const delBtn = mk("button", "v3-chip-btn", "×");
+            delBtn.type = "button";
+            delBtn.title = L("Remove from Reading List", "Retirer de la liste de lecture");
+            delBtn.setAttribute("aria-label", delBtn.title);
+            delBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const res = await apiJson("/api/reading_list/delete", "POST", { id: it.id });
+              if (mySeq !== sbRenderSeq) return;
+              if (res && res.ok === false && res.error) {
+                if (typeof showToast === "function") showToast(String(res.error));
+                return;
+              }
+              renderSidebarPanel("reading");
+            });
+            row.appendChild(delBtn);
             body.appendChild(row);
           });
         } else if (sbTab === "notes") {
           const r = await apiJson("/api/notes/list");
-          body.textContent = "";
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
           const ta = mk("textarea", "sheet-search");
           ta.rows = 3;
-          ta.placeholder = "Quick Markdown note...";
-          const btn = mk("button", "v3-chip-btn", "Save Note");
+          ta.placeholder = L("Quick Markdown note...", "Note Markdown rapide...");
+          const btn = mk("button", "v3-chip-btn", L("Save Note", "Enregistrer la note"));
+          btn.type = "button";
           btn.addEventListener("click", async () => {
             if (!ta.value.trim()) return;
-            await apiJson("/api/notes/create", "POST", { title: ta.value.slice(0, 36), markdown: ta.value });
+            await apiJson("/api/notes/create", "POST", { title: ta.value.trim().slice(0, 36), markdown: ta.value });
+            if (mySeq !== sbRenderSeq) return;
             renderSidebarPanel("notes");
           });
           body.appendChild(ta);
           body.appendChild(btn);
-          (r.notes || []).forEach((n) => {
+          const notes = (r && r.notes) || [];
+          if (!notes.length) {
+            body.appendChild(mk("div", "omni-item-sub", L("No notes yet.", "Aucune note pour le moment.")));
+          }
+          notes.forEach((n) => {
+            const wrap = mk("div", "");
             const row = mk("div", "omni-item");
-            row.appendChild(mk("div", "omni-item-title", n.title));
-            body.appendChild(row);
+            row.setAttribute("role", "button");
+            row.setAttribute("aria-expanded", "false");
+            const main = mk("div", "omni-item-main");
+            main.appendChild(mk("div", "omni-item-title", n.title || L("Untitled Note", "Note sans titre")));
+            if (n.markdown) {
+              main.appendChild(mk("div", "omni-item-sub", String(n.markdown).replace(/\s+/g, " ").slice(0, 80)));
+            }
+            row.appendChild(main);
+            const acts = mk("div", "");
+            acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
+            const copyBtn = mk("button", "v3-chip-btn", L("Copy", "Copier"));
+            copyBtn.type = "button";
+            copyBtn.title = L("Copy note", "Copier la note");
+            copyBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const text = n.markdown || n.title || "";
+              if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text).catch(() => {});
+              }
+              if (typeof showToast === "function") showToast(L("Note copied", "Note copiée"));
+            });
+            acts.appendChild(copyBtn);
+            const delBtn = mk("button", "v3-chip-btn", "×");
+            delBtn.type = "button";
+            delBtn.title = L("Delete note", "Supprimer la note");
+            delBtn.setAttribute("aria-label", delBtn.title);
+            delBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const res = await apiJson("/api/notes/delete", "POST", { id: n.id });
+              if (mySeq !== sbRenderSeq) return;
+              if (res && res.ok === false && res.error) {
+                if (typeof showToast === "function") showToast(String(res.error));
+                return;
+              }
+              renderSidebarPanel("notes");
+            });
+            acts.appendChild(delBtn);
+            row.appendChild(acts);
+
+            const detail = mk("div", "");
+            detail.style.cssText = "display:none;flex-direction:column;gap:6px;padding:6px 8px;";
+            const editTa = mk("textarea", "sheet-search");
+            editTa.rows = 4;
+            editTa.value = n.markdown || "";
+            const saveEditBtn = mk("button", "v3-chip-btn", L("Save Changes", "Enregistrer"));
+            saveEditBtn.type = "button";
+            saveEditBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const nextMd = editTa.value;
+              const firstLine = nextMd.trim().split("\n")[0];
+              const nextTitle = (firstLine || n.title || L("Untitled Note", "Note sans titre")).slice(0, 36);
+              const res = await apiJson("/api/notes/update", "POST", { id: n.id, title: nextTitle, markdown: nextMd });
+              if (mySeq !== sbRenderSeq) return;
+              if (res && res.ok === false && res.error) {
+                if (typeof showToast === "function") showToast(String(res.error));
+                return;
+              }
+              renderSidebarPanel("notes");
+            });
+            detail.appendChild(editTa);
+            detail.appendChild(saveEditBtn);
+
+            let openNote = false;
+            row.addEventListener("click", () => {
+              openNote = !openNote;
+              row.setAttribute("aria-expanded", openNote ? "true" : "false");
+              detail.style.display = openNote ? "flex" : "none";
+            });
+            wrap.appendChild(row);
+            wrap.appendChild(detail);
+            body.appendChild(wrap);
           });
         } else if (sbTab === "collections") {
           const r = await apiJson("/api/collections/list");
-          body.textContent = "";
-          const btn = mk("button", "v3-chip-btn", "+ New Collection");
+          if (mySeq !== sbRenderSeq) return;
+          body.replaceChildren();
+          const btn = mk("button", "v3-chip-btn", L("+ New Collection", "+ Nouvelle collection"));
+          btn.type = "button";
           btn.addEventListener("click", async () => {
             await apiJson("/api/collections/create", "POST", { title: "Research " + new Date().toLocaleTimeString() });
+            if (mySeq !== sbRenderSeq) return;
             renderSidebarPanel("collections");
           });
           body.appendChild(btn);
-          (r.collections || []).forEach((c) => {
+          const cols = (r && r.collections) || [];
+          if (!cols.length) {
+            body.appendChild(mk("div", "omni-item-sub", L("No collections yet.", "Aucune collection pour le moment.")));
+          }
+          cols.forEach((c) => {
+            const wrap = mk("div", "");
+            const items = Array.isArray(c.items) ? c.items : [];
+            let expanded = !!(c.id && sbExpandedCollections.has(c.id));
             const row = mk("div", "omni-item");
-            row.appendChild(mk("div", "omni-item-title", c.title + " (" + (c.items || []).length + ")"));
-            body.appendChild(row);
+            row.setAttribute("role", "button");
+            row.setAttribute("aria-expanded", expanded ? "true" : "false");
+            const colLabel = (c.title || L("Collection", "Collection")) + " (" + items.length + ")";
+            const titleEl = mk("div", "omni-item-title", (expanded ? "▾ " : "▸ ") + colLabel);
+            const main = mk("div", "omni-item-main");
+            main.appendChild(titleEl);
+            row.appendChild(main);
+            const acts = mk("div", "");
+            acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
+            const addPageBtn = mk("button", "v3-chip-btn", "+");
+            addPageBtn.type = "button";
+            addPageBtn.title = L("Add active tab to collection", "Ajouter l'onglet actif à la collection");
+            addPageBtn.setAttribute("aria-label", addPageBtn.title);
+            addPageBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const t = typeof getActiveTab === "function" ? getActiveTab() : null;
+              if (!t || !t.url) return;
+              await apiJson("/api/collections/add_item", "POST", {
+                collection_id: c.id,
+                kind: "page_link",
+                url: t.url,
+                title: t.title || t.url
+              });
+              if (mySeq !== sbRenderSeq) return;
+              if (c.id) sbExpandedCollections.add(c.id);
+              renderSidebarPanel("collections");
+            });
+            acts.appendChild(addPageBtn);
+            const delColBtn = mk("button", "v3-chip-btn", "×");
+            delColBtn.type = "button";
+            delColBtn.title = L("Delete collection", "Supprimer la collection");
+            delColBtn.setAttribute("aria-label", delColBtn.title);
+            delColBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              const res = await apiJson("/api/collections/delete", "POST", { id: c.id });
+              if (mySeq !== sbRenderSeq) return;
+              if (res && res.ok === false && res.error) {
+                if (typeof showToast === "function") showToast(String(res.error));
+                return;
+              }
+              if (c.id) sbExpandedCollections.delete(c.id);
+              renderSidebarPanel("collections");
+            });
+            acts.appendChild(delColBtn);
+            row.appendChild(acts);
+
+            const itemsBox = mk("div", "");
+            itemsBox.style.cssText = "display:flex;flex-direction:column;gap:4px;padding-left:14px;";
+            itemsBox.style.display = expanded ? "flex" : "none";
+            if (!items.length) {
+              itemsBox.appendChild(mk("div", "omni-item-sub", L("Empty collection", "Collection vide")));
+            } else {
+              items.forEach((it) => {
+                const k = (it && it.kind && typeof it.kind === "object") ? it.kind : {};
+                const itemUrl = k.url || k.source_url || k.image_url || it.url || "";
+                const itemTitle = k.title || k.source_title || k.alt || k.text || k.markdown || it.title || itemUrl || it.id || "";
+                const itemRow = mk("div", "omni-item");
+                const itemMain = mk("div", "omni-item-main");
+                itemMain.appendChild(mk("div", "omni-item-title", itemTitle));
+                if (itemUrl) itemMain.appendChild(mk("div", "omni-item-sub", itemUrl));
+                itemRow.appendChild(itemMain);
+                if (itemUrl) {
+                  itemRow.addEventListener("click", () => openSidebarUrl(itemUrl, itemTitle, true));
+                }
+                const delItemBtn = mk("button", "v3-chip-btn", "×");
+                delItemBtn.type = "button";
+                delItemBtn.title = L("Remove item", "Retirer l'élément");
+                delItemBtn.setAttribute("aria-label", delItemBtn.title);
+                delItemBtn.addEventListener("click", async (ev) => {
+                  ev.stopPropagation();
+                  const res = await apiJson("/api/collections/remove_item", "POST", {
+                    collection_id: c.id,
+                    item_id: it.id
+                  });
+                  if (mySeq !== sbRenderSeq) return;
+                  if (res && res.ok === false && res.error) {
+                    if (typeof showToast === "function") showToast(String(res.error));
+                    return;
+                  }
+                  renderSidebarPanel("collections");
+                });
+                itemRow.appendChild(delItemBtn);
+                itemsBox.appendChild(itemRow);
+              });
+            }
+
+            row.addEventListener("click", () => {
+              expanded = !expanded;
+              if (c.id) {
+                if (expanded) sbExpandedCollections.add(c.id);
+                else sbExpandedCollections.delete(c.id);
+              }
+              row.setAttribute("aria-expanded", expanded ? "true" : "false");
+              titleEl.textContent = (expanded ? "▾ " : "▸ ") + colLabel;
+              itemsBox.style.display = expanded ? "flex" : "none";
+            });
+            wrap.appendChild(row);
+            wrap.appendChild(itemsBox);
+            body.appendChild(wrap);
           });
         }
       } catch (e) {
+        if (mySeq !== sbRenderSeq) return;
         body.textContent = String(e);
       }
     }

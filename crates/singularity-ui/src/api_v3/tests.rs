@@ -1955,6 +1955,148 @@ mod bug21_sync_persistence_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_bug_19_sidebar_crud_routes_reading_notes_collections() {
+        let dir = unique_dir("bug19-sidebar-crud");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        // 1. Reading list add -> delete
+        let rl_add = make_req(
+            "POST",
+            "/api/reading_list/add",
+            Some(serde_json::json!({ "url": "https://example.com/a", "title": "Article A" })),
+        );
+        let rl_add_resp =
+            try_handle_v3_route(&rl_add, &HashMap::new(), &shell).expect("rl add routed");
+        assert_eq!(rl_add_resp.status, "200 OK");
+        let rl_id = serde_json::from_slice::<serde_json::Value>(&rl_add_resp.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let rl_del = make_req(
+            "POST",
+            "/api/reading_list/delete",
+            Some(serde_json::json!({ "id": rl_id })),
+        );
+        let rl_del_resp =
+            try_handle_v3_route(&rl_del, &HashMap::new(), &shell).expect("rl del routed");
+        assert_eq!(rl_del_resp.status, "200 OK");
+        let rl_list = try_handle_v3_route(
+            &make_req("GET", "/api/reading_list/list", None),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("rl list");
+        let rl_list_json: serde_json::Value = serde_json::from_slice(&rl_list.body).unwrap();
+        assert_eq!(rl_list_json["items"].as_array().unwrap().len(), 0);
+
+        // 2. Notes create -> update -> delete
+        let n_create = make_req(
+            "POST",
+            "/api/notes/create",
+            Some(serde_json::json!({ "title": "Init", "markdown": "v1" })),
+        );
+        let n_create_resp =
+            try_handle_v3_route(&n_create, &HashMap::new(), &shell).expect("notes create");
+        assert_eq!(n_create_resp.status, "200 OK");
+        let note_id =
+            serde_json::from_slice::<serde_json::Value>(&n_create_resp.body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        let n_upd = make_req(
+            "POST",
+            "/api/notes/update",
+            Some(serde_json::json!({ "id": note_id, "title": "Edited", "markdown": "v2" })),
+        );
+        let n_upd_resp =
+            try_handle_v3_route(&n_upd, &HashMap::new(), &shell).expect("notes update");
+        assert_eq!(n_upd_resp.status, "200 OK");
+
+        let n_del = make_req(
+            "POST",
+            "/api/notes/delete",
+            Some(serde_json::json!({ "id": note_id })),
+        );
+        let n_del_resp =
+            try_handle_v3_route(&n_del, &HashMap::new(), &shell).expect("notes delete");
+        assert_eq!(n_del_resp.status, "200 OK");
+        let n_list = try_handle_v3_route(
+            &make_req("GET", "/api/notes/list", None),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("notes list");
+        let n_list_json: serde_json::Value = serde_json::from_slice(&n_list.body).unwrap();
+        assert_eq!(n_list_json["notes"].as_array().unwrap().len(), 0);
+
+        // 3. Collections create -> add_item -> remove_item -> delete
+        let c_create = make_req(
+            "POST",
+            "/api/collections/create",
+            Some(serde_json::json!({ "title": "Col 1" })),
+        );
+        let c_create_resp =
+            try_handle_v3_route(&c_create, &HashMap::new(), &shell).expect("col create");
+        assert_eq!(c_create_resp.status, "200 OK");
+        let col_id =
+            serde_json::from_slice::<serde_json::Value>(&c_create_resp.body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        let ci_add = make_req(
+            "POST",
+            "/api/collections/add_item",
+            Some(serde_json::json!({
+                "collection_id": col_id,
+                "kind": "page_link",
+                "url": "https://example.com/item",
+                "title": "Item 1"
+            })),
+        );
+        let ci_add_resp =
+            try_handle_v3_route(&ci_add, &HashMap::new(), &shell).expect("col add_item");
+        assert_eq!(ci_add_resp.status, "200 OK");
+        let item_id =
+            serde_json::from_slice::<serde_json::Value>(&ci_add_resp.body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        let ci_rem = make_req(
+            "POST",
+            "/api/collections/remove_item",
+            Some(serde_json::json!({ "collection_id": col_id, "item_id": item_id })),
+        );
+        let ci_rem_resp =
+            try_handle_v3_route(&ci_rem, &HashMap::new(), &shell).expect("col remove_item");
+        assert_eq!(ci_rem_resp.status, "200 OK");
+
+        let c_del = make_req(
+            "POST",
+            "/api/collections/delete",
+            Some(serde_json::json!({ "id": col_id })),
+        );
+        let c_del_resp =
+            try_handle_v3_route(&c_del, &HashMap::new(), &shell).expect("col delete");
+        assert_eq!(c_del_resp.status, "200 OK");
+        let c_list = try_handle_v3_route(
+            &make_req("GET", "/api/collections/list", None),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("col list");
+        let c_list_json: serde_json::Value = serde_json::from_slice(&c_list.body).unwrap();
+        assert_eq!(c_list_json["collections"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 
