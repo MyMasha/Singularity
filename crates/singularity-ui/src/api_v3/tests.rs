@@ -1463,4 +1463,222 @@ mod fix04_security_tests {
     }
 }
 
+#[cfg(test)]
+mod bug21_sync_persistence_tests {
+    use super::*;
+
+    fn make_req(method: &str, path: &str, payload: Option<serde_json::Value>) -> ParsedHttpRequest {
+        let body = match payload {
+            Some(v) => Zeroizing::new(serde_json::to_vec(&v).expect("serialize")),
+            None => Zeroizing::new(Vec::new()),
+        };
+        ParsedHttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body,
+        }
+    }
+
+    fn unique_dir(prefix: &str) -> PathBuf {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        std::env::temp_dir().join(format!(
+            "singularity-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            hex::encode(rnd)
+        ))
+    }
+
+    #[test]
+    fn test_sync_chain_persists_encrypted_restores_on_restart_and_deletes_on_leave() {
+        let dir = unique_dir("bug21-sync-persist");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell 1"),
+        ));
+        assert!(shell.lock().unwrap().sync_engine.is_none());
+
+        // 1. Create a sync chain -> must persist encrypted sync_chain.enc
+        let create_req = make_req(
+            "POST",
+            "/api/sync/create_chain",
+            Some(serde_json::json!({ "device_name": "Singularity-BUG21-Node" })),
+        );
+        let create_resp =
+            try_handle_v3_route(&create_req, &HashMap::new(), &shell).expect("create_chain routed");
+        assert_eq!(create_resp.status, "200 OK");
+        let create_json: serde_json::Value = serde_json::from_slice(&create_resp.body).unwrap();
+        let chain_id = create_json["chain_id"].as_str().unwrap().to_string();
+        let device_id = create_json["device_id"].as_str().unwrap().to_string();
+        let permanent_24 = create_json["permanent_24_words"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let daily_25 = create_json["daily_25_words"].as_str().unwrap().to_string();
+
+        // Toggle Bookmarks off so we verify persisted state survives restart too
+        let toggle_req = make_req(
+            "POST",
+            "/api/sync/types",
+            Some(serde_json::json!({ "collection": "Bookmarks", "enabled": false })),
+        );
+        let toggle_resp =
+            try_handle_v3_route(&toggle_req, &HashMap::new(), &shell).expect("sync types routed");
+        assert_eq!(toggle_resp.status, "200 OK");
+
+        let sync_file = dir.join("sync_chain.enc");
+        assert!(sync_file.is_file(), "sync_chain.enc must be persisted on disk");
+        let raw_on_disk = std::fs::read_to_string(&sync_file).expect("read sync_chain.enc");
+        assert!(
+            raw_on_disk.contains("SINGULARITY-ROAMING-SYNC-CHAIN-V1-XCHACHA20-POLY1305"),
+            "sync_chain.enc must carry domain-separated AEAD magic header"
+        );
+        assert!(
+            !raw_on_disk.contains(&permanent_24),
+            "permanent 24-word mnemonic must NEVER appear in plaintext on disk"
+        );
+        assert!(
+            !raw_on_disk.contains(&daily_25),
+            "daily 25-word mnemonic must NEVER appear in plaintext on disk"
+        );
+        assert!(
+            !raw_on_disk.contains("Singularity-BUG21-Node"),
+            "device metadata inside sync_chain.enc must be encrypted, not plaintext"
+        );
+        let first_two_words: String = permanent_24
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !raw_on_disk.contains(&first_two_words),
+            "mnemonic word pairs must NEVER appear in plaintext on disk"
+        );
+
+        // 2. Drop shell & relaunch -> sync_engine must be automatically restored with same IDs & prefs
+        drop(shell);
+        let restarted = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch shell 2"),
+        ));
+        {
+            let s = restarted.lock().unwrap();
+            let engine = s
+                .sync_engine
+                .as_ref()
+                .expect("sync_engine must be restored from sync_chain.enc on restart");
+            assert_eq!(engine.chain_id(), chain_id);
+            assert_eq!(engine.local_device_id(), device_id);
+            assert!(
+                !engine.is_collection_enabled(SyncCollectionKind::Bookmarks),
+                "collection prefs must survive restart"
+            );
+        }
+        let status_req = make_req("GET", "/api/sync/status", None);
+        let status_resp =
+            try_handle_v3_route(&status_req, &HashMap::new(), &restarted).expect("status routed");
+        assert_eq!(status_resp.status, "200 OK");
+        let status_json: serde_json::Value = serde_json::from_slice(&status_resp.body).unwrap();
+        assert_eq!(status_json["linked"], true);
+        assert_eq!(status_json["chain_id"], chain_id);
+        assert_eq!(status_json["device_id"], device_id);
+
+        // 3. Master key rotation must re-encrypt sync_chain.enc so restart still succeeds
+        restarted
+            .lock()
+            .unwrap()
+            .roaming
+            .rotate_master_key()
+            .expect("rotate_master_key with sync_chain.enc");
+        drop(restarted);
+        let after_rotate = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch after rotate"),
+        ));
+        assert_eq!(
+            after_rotate
+                .lock()
+                .unwrap()
+                .sync_engine
+                .as_ref()
+                .expect("sync_engine restored after master key rotation")
+                .chain_id(),
+            chain_id
+        );
+
+        // 4. Leave chain -> clears RAM & deletes sync_chain.enc -> next restart is unlinked
+        let leave_req = make_req("POST", "/api/sync/leave_chain", Some(serde_json::json!({})));
+        let leave_resp =
+            try_handle_v3_route(&leave_req, &HashMap::new(), &after_rotate).expect("leave routed");
+        assert_eq!(leave_resp.status, "200 OK");
+        assert!(after_rotate.lock().unwrap().sync_engine.is_none());
+        assert!(
+            !sync_file.exists(),
+            "leave_chain must delete sync_chain.enc from disk"
+        );
+        drop(after_rotate);
+
+        let after_leave = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch after leave"),
+        ));
+        assert!(
+            after_leave.lock().unwrap().sync_engine.is_none(),
+            "after leave_chain, restart must boot unlinked"
+        );
+
+        // 5. Join chain via 25-word daily phrase -> persists encrypted & restores across restart
+        let join_req = make_req(
+            "POST",
+            "/api/sync/join_chain",
+            Some(serde_json::json!({
+                "phrase": daily_25,
+                "device_name": "Singularity-Joined-Node"
+            })),
+        );
+        let join_resp =
+            try_handle_v3_route(&join_req, &HashMap::new(), &after_leave).expect("join routed");
+        assert_eq!(join_resp.status, "200 OK");
+        assert!(sync_file.is_file(), "join_chain must persist sync_chain.enc");
+        drop(after_leave);
+
+        let after_join_restart = SingularityBrowserShell::launch_at_dir(dir.clone())
+            .expect("relaunch after join");
+        assert_eq!(
+            after_join_restart
+                .sync_engine
+                .as_ref()
+                .expect("joined chain must restore on restart")
+                .chain_id(),
+            chain_id
+        );
+        drop(after_join_restart);
+
+        // 6. Private browsing must NOT persist sync_chain.enc on create_chain or join_chain
+        let priv_dir = unique_dir("bug21-sync-private");
+        let priv_shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(priv_dir.clone()).expect("launch private shell"),
+        ));
+        priv_shell.lock().unwrap().private_browsing_active = true;
+        let priv_create = try_handle_v3_route(&create_req, &HashMap::new(), &priv_shell)
+            .expect("private create routed");
+        assert_eq!(priv_create.status, "200 OK");
+        assert!(priv_shell.lock().unwrap().sync_engine.is_some());
+        assert!(
+            !priv_dir.join("sync_chain.enc").exists(),
+            "private browsing create_chain must NOT write sync_chain.enc"
+        );
+        let priv_join = try_handle_v3_route(&join_req, &HashMap::new(), &priv_shell)
+            .expect("private join routed");
+        assert_eq!(priv_join.status, "200 OK");
+        assert!(
+            !priv_dir.join("sync_chain.enc").exists(),
+            "private browsing join_chain must NOT write sync_chain.enc"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&priv_dir);
+    }
+}
+
+
 
