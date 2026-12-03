@@ -896,6 +896,29 @@ mod feat04_security_tests {
         assert_eq!(classify_url_security("https://expired.badssl.com", 1 << 1), "cert_error");
         assert_eq!(classify_url_security("https://self-signed.badssl.com", 0x04), "cert_error");
     }
+    }
+}
+
+/// Converts a human-readable page zoom percentage (`25..=500`, default `100`) into CEF's
+/// logarithmic zoom level (`level = ln(pct / 100) / ln(1.2)`).
+pub fn pct_to_cef_zoom(pct: u16) -> f64 {
+    let clamped = pct.clamp(25, 500);
+    if clamped == 100 {
+        return 0.0;
+    }
+    (f64::from(clamped) / 100.0).ln() / 1.2_f64.ln()
+}
+
+/// Converts a CEF logarithmic zoom level (`1.2^level`) back into a rounded zoom percentage
+/// clamped to `25..=500` (non-finite inputs default to `100`).
+pub fn cef_zoom_to_pct(level: f64) -> u16 {
+    if !level.is_finite() {
+        return 100;
+    }
+    let clamped_level = level.clamp(-8.0, 9.0);
+    (1.2_f64.powf(clamped_level) * 100.0)
+        .round()
+        .clamp(25.0, 500.0) as u16
 }
 
 #[cfg(test)]
@@ -958,6 +981,74 @@ mod opt09_http_tests {
         assert!(second.body.is_empty());
 
         client_handle.join().expect("client join");
+    }
+
+    #[test]
+    fn test_feat11_pct_to_cef_zoom_roundtrip_and_bounds() {
+        assert_eq!(pct_to_cef_zoom(100), 0.0);
+        assert_eq!(cef_zoom_to_pct(0.0), 100);
+        assert!((pct_to_cef_zoom(120) - 1.0).abs() < 1e-12);
+        assert_eq!(cef_zoom_to_pct(1.0), 120);
+
+        for pct in [25u16, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500] {
+            let level = pct_to_cef_zoom(pct);
+            assert!(level.is_finite(), "zoom level for {pct}% must be finite");
+            assert_eq!(
+                cef_zoom_to_pct(level),
+                pct,
+                "roundtrip mismatch for {pct}% (level={level})"
+            );
+        }
+
+        // Clamping & non-finite safety
+        assert_eq!(cef_zoom_to_pct(pct_to_cef_zoom(0)), 25);
+        assert_eq!(cef_zoom_to_pct(pct_to_cef_zoom(999)), 500);
+        assert_eq!(cef_zoom_to_pct(f64::NAN), 100);
+        assert_eq!(cef_zoom_to_pct(f64::INFINITY), 100);
+        assert_eq!(cef_zoom_to_pct(f64::NEG_INFINITY), 100);
+    }
+
+    #[test]
+    fn test_feat11_customization_site_zoom_persistence_and_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_feat11_site_zoom_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("customization.json");
+
+        let mut store = crate::CustomizationStore::default();
+        assert_eq!(store.site_zoom("example.com"), None);
+
+        // Set per-site zoom with mixed case & port normalization
+        store.set_site_zoom("Example.COM:443", 125);
+        assert_eq!(store.site_zoom("example.com"), Some(125));
+        assert_eq!(store.site_zoom("EXAMPLE.COM"), Some(125));
+
+        // Clamp extremes
+        store.set_site_zoom("tiny.example", 5);
+        assert_eq!(store.site_zoom("tiny.example"), Some(25));
+        store.set_site_zoom("huge.example", 900);
+        assert_eq!(store.site_zoom("huge.example"), Some(500));
+
+        // Save and reload from disk
+        store.save_to_path(&path).expect("save customization");
+        let mut reloaded =
+            crate::CustomizationStore::load_from_path(&path).expect("load customization");
+        assert_eq!(reloaded.site_zoom("example.com"), Some(125));
+        assert_eq!(reloaded.site_zoom("tiny.example"), Some(25));
+        assert_eq!(reloaded.site_zoom("huge.example"), Some(500));
+
+        // Reset to 100% removes the override cleanly
+        reloaded.set_site_zoom("example.com", 100);
+        assert_eq!(reloaded.site_zoom("example.com"), None);
+        reloaded.save_to_path(&path).expect("resave customization");
+        let reloaded2 =
+            crate::CustomizationStore::load_from_path(&path).expect("reload customization");
+        assert_eq!(reloaded2.site_zoom("example.com"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

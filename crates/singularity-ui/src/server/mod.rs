@@ -69,7 +69,8 @@ mod tests;
 
 use favicon::*;
 pub use http::{
-    classify_url_security, is_nonempty_http_url_prefix, parse_http_url_authority, url_decode,
+    cef_zoom_to_pct, classify_url_security, is_nonempty_http_url_prefix, parse_http_url_authority,
+    pct_to_cef_zoom, url_decode,
 };
 pub(crate) use http::{HttpResponse, ParsedHttpRequest};
 #[cfg(test)]

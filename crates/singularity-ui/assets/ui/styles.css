@@ -6136,6 +6136,84 @@ select.sg-select-native {
   }
 }
 
+/* FEAT-11: Find-in-Page match counter, case toggle, omnibar zoom pill & zoom popover */
+.find-count-badge {
+  min-width: 44px;
+  padding: 0 5px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+.find-count-badge.no-match {
+  color: #f87171;
+  font-weight: 600;
+}
+#btn-find-case {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 28px;
+}
+#btn-find-case[aria-pressed="true"] {
+  background: var(--gold-soft-bg);
+  border-color: var(--border-warm);
+  color: var(--gold-bright);
+}
+.omnibar-act-btn.omnibar-zoom-pill {
+  width: auto;
+  min-width: 36px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  line-height: 1;
+}
+.omnibar-act-btn.omnibar-zoom-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: var(--gold-bright);
+  transform: none;
+}
+:root[data-surface="soleil_light"] .omnibar-act-btn.omnibar-zoom-pill {
+  border-color: rgba(15, 23, 42, 0.18);
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
+}
+.sg-zoom-pop .sg-pop-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+}
+.sg-zoom-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sg-zoom-pop-val {
+  flex: 1;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.sg-zoom-reset-btn {
+  width: 100%;
+  justify-content: center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

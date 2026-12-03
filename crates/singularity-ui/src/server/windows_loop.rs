@@ -2683,7 +2683,7 @@ pub(super) fn run_windows_frameless_browser(
                                     );
                                 }
                                 "zoom_in" | "zoom_out" | "zoom_reset" => {
-                                    perform_tab_zoom(st, action_str);
+                                    perform_tab_zoom(st, action_str, &shared_shell);
                                 }
                                 "devtools_toggle" | "devtools_inspect" | "devtools_console" => {
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
@@ -2749,6 +2749,28 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                 }
                                 _ => {}
+                            }
+                        }
+                    }
+                    CefCallbackEvent::FindResult {
+                        tab_id,
+                        count,
+                        active_match_ordinal,
+                        final_update,
+                    } => {
+                        if let Some(st) = windows.get(&wid) {
+                            if tab_id == st.active_tab_id {
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &UiFindResultSync {
+                                        tab_id,
+                                        find_result: UiFindResultPayload {
+                                            count,
+                                            active_match_ordinal,
+                                            final_update,
+                                        },
+                                    },
+                                );
                             }
                         }
                     }
@@ -2889,6 +2911,7 @@ pub(super) fn run_windows_frameless_browser(
                             if tab_id == st.active_tab_id {
                                 emit_tab_nav_state(st, tab_id);
                             }
+                            apply_site_zoom_for_url(st, tab_id, &url, &shared_shell, true);
                             maybe_upgrade_tab_to_drm(
                                 wid,
                                 st,
@@ -2975,6 +2998,7 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                 }
                             }
+                            apply_site_zoom_for_url(st, tab_id, &url, &shared_shell, false);
                             maybe_upgrade_tab_to_drm(
                                 wid,
                                 st,
@@ -4414,6 +4438,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.tab_last_urls.remove(&tab_id);
                                     st.tab_last_titles.remove(&tab_id);
                                     st.tab_security_info.remove(&tab_id);
+                                    st.tab_last_zoom_hosts.remove(&tab_id);
                                     st.blocked_ads_by_tab.remove(&tab_id);
                                     st.tab_nav_history.remove(&tab_id);
                                     st.tab_media_times.remove(&tab_id);
@@ -4472,6 +4497,7 @@ pub(super) fn run_windows_frameless_browser(
                                         if let Ok(mut shell) = shared_shell.lock() {
                                             shell.media_sessions.remove_tab(tab_id);
                                         }
+                                        st.tab_last_zoom_hosts.remove(&tab_id);
                                         let mut payload = serde_json::json!({
                                             "tab_id": tab_id,
                                             "unloaded": true,
@@ -5054,7 +5080,7 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::WebZoom { action } => {
                                 if let Some(st) = windows.get(&wid) {
-                                    perform_tab_zoom(st, action.as_str());
+                                    perform_tab_zoom(st, action.as_str(), &shared_shell);
                                 }
                             }
                             UiIpcCmd::WebReload => {
@@ -5441,6 +5467,7 @@ pub(super) fn run_windows_frameless_browser(
                                         st.tab_last_urls.remove(&tab_id);
                                         st.tab_last_titles.remove(&tab_id);
                                         st.tab_security_info.remove(&tab_id);
+                                        st.tab_last_zoom_hosts.remove(&tab_id);
                                         st.blocked_ads_by_tab.remove(&tab_id);
                                         st.tab_media_times.remove(&tab_id);
                                         st.tab_scroll_ys.remove(&tab_id);

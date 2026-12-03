@@ -2097,6 +2097,54 @@ impl CustomizationStore {
             .unwrap_or(&self.global_dark_mode)
     }
 
+    fn normalize_site_zoom_host(host: &str) -> Cow<'_, str> {
+        let trimmed = host.trim();
+        let clean = if trimmed.starts_with('[') {
+            if let Some(end) = trimmed.find(']') {
+                &trimmed[..=end]
+            } else {
+                ""
+            }
+        } else {
+            normalize_host_slice(trimmed)
+        };
+        if clean.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(clean.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(clean)
+        }
+    }
+
+    /// Returns the persisted per-site zoom percentage (`25..=500`) for `host`,
+    /// or `None` when no custom zoom override is stored for that host.
+    pub fn site_zoom(&self, host: &str) -> Option<u16> {
+        let key = Self::normalize_site_zoom_host(host);
+        if key.is_empty() {
+            return None;
+        }
+        self.zoom
+            .per_origin
+            .get(key.as_ref())
+            .copied()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| (f.clamp(0.25, 5.0) * 100.0).round() as u16)
+    }
+
+    /// Persists a per-site zoom percentage (`25..=500`) for `host`.
+    /// Setting `100` removes the override so the site returns to default zoom.
+    pub fn set_site_zoom(&mut self, host: &str, pct: u16) {
+        let key = Self::normalize_site_zoom_host(host);
+        if key.is_empty() {
+            return;
+        }
+        let clamped_pct = pct.clamp(25, 500);
+        if clamped_pct == 100 {
+            self.zoom.reset(key.as_ref());
+        } else {
+            self.zoom.set(key.as_ref(), f64::from(clamped_pct) / 100.0);
+        }
+    }
+
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
         atomic_write_json(path, self)
     }
