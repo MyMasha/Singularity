@@ -6243,4 +6243,166 @@ async function apiPost(url, payload) {{
     );
 }
 
+#[test]
+fn feat14_custom_search_engines_specific_startup_urls_and_chrome_shortcuts() {
+    let body = read_ui_asset("assets/ui/body.html");
+    let js = app_js();
+    let cef = read_ui_asset("src/cef_runtime.rs");
+
+    // 1. HTML controls in #pane-general
+    for id in [
+        "id=\"sg-startup-specific\"",
+        "id=\"sg-startup-urls-panel\"",
+        "id=\"sg-startup-urls-list\"",
+        "id=\"sg-startup-url-input\"",
+        "id=\"btn-startup-url-add\"",
+        "id=\"btn-startup-use-current\"",
+        "id=\"gen-private-engine-select\"",
+        "id=\"sg-custom-engines-list\"",
+        "id=\"sg-se-name\"",
+        "id=\"sg-se-keyword\"",
+        "id=\"sg-se-url\"",
+        "id=\"btn-se-add\"",
+    ] {
+        assert!(body.contains(id), "body.html must contain {id}");
+    }
+
+    // 2. CEF keyboard handler consults cross-platform keybind snapshot before hardcoded shortcuts
+    let resolve_pos = cef
+        .find("resolve_global_cef_keybind")
+        .expect("cef_runtime.rs must call resolve_global_cef_keybind");
+    let native_pos = cef
+        .find("let native_action: Option<&'static str>")
+        .expect("cef_runtime.rs must have native_action block");
+    assert!(
+        resolve_pos < native_pos,
+        "CEF must consult global keybind snapshot BEFORE hardcoded shortcuts"
+    );
+
+    // 3. Boot logic handles startup_mode === "specific_urls"
+    assert!(
+        js.contains("startupMode === \"specific_urls\" && startupUrls.length > 0 && !privateMode && !isDetachedHandoff"),
+        "app.js boot must open startup_urls when startup_mode === specific_urls outside private/handoff"
+    );
+
+    // 4. Node behavioral test: keyword prefix search, custom engine template, private search engine, and Chrome shortcuts
+    let search_slice = slice_between(
+        &js,
+        "const SEARCH_ENGINES_CATALOG = [",
+        "function updateNavArrowsState(",
+    );
+    let keydown_slice = slice_between(
+        &js,
+        "if (!IS_POPOVER_MODE) {\n  window.addEventListener(\"keydown\", (e) => {",
+        "// Mouse side buttons (XButton1",
+    );
+
+    let probe = format!(
+        r##"
+const IS_POPOVER_MODE = false;
+let privateMode = false;
+let tutorialMandatoryLock = false;
+const opened = [];
+const shortcuts = [];
+const nativeIpc = [];
+const listeners = {{}};
+const window = {{
+  addEventListener: (ev, fn) => {{ listeners[ev] = fn; }}
+}};
+const document = {{
+  body: {{ classList: {{ contains: () => false }} }},
+  activeElement: null,
+  getElementById: (id) => id === "search-engine" ? {{ value: "google" }} : null,
+  querySelector: () => null
+}};
+const anyModalOpen = () => false;
+const hasNativeIpc = () => true;
+const sendNativeIpc = (m) => nativeIpc.push(m);
+const handleBrowserShortcut = (a, n) => shortcuts.push([a, n]);
+const isInternalImageUrl = () => false;
+const openHomeInActiveTab = () => opened.push("home");
+const openSheet = (s) => opened.push("sheet:" + s);
+const sectionFromInternalUrl = (u) => u;
+const openUrlInActiveTab = (u) => opened.push(u);
+const L = (en) => en;
+const showToast = () => {{}};
+
+{search_slice}
+
+// Hydrate custom engines (including MDN + custom %s engine)
+customSearchEngines = [
+  {{ id: "mdn", name: "MDN Web Docs", keyword: "mdn", search_url_template: "https://developer.mozilla.org/en-US/search?q={{searchTerms}}", enabled: true }},
+  {{ id: "custom_ghr", name: "GitHub Repos", keyword: "ghr", search_url_template: "https://github.com/search?q=%s&type=repositories", enabled: true }},
+  {{ id: "startpage", name: "Startpage", keyword: "sp", search_url_template: "https://www.startpage.com/sp/search?query={{searchTerms}}", enabled: true }}
+];
+defaultPrivateSearchEngine = "startpage";
+
+// A) Keyword prefix searches in navigateInput()
+navigateInput("mdn fetch");
+navigateInput("ghr rust async");
+if (opened[0] !== "https://developer.mozilla.org/en-US/search?q=fetch") {{
+  throw new Error("Expected mdn prefix search, got: " + opened[0]);
+}}
+if (opened[1] !== "https://github.com/search?q=rust%20async&type=repositories") {{
+  throw new Error("Expected custom %s prefix search, got: " + opened[1]);
+}}
+
+// B) Private browsing uses private search engine
+privateMode = true;
+navigateInput("zero knowledge");
+if (opened[2] !== "https://www.startpage.com/sp/search?query=zero%20knowledge") {{
+  throw new Error("Expected private search engine startpage, got: " + opened[2]);
+}}
+
+// C) Missing Chrome shortcuts in UI keydown listener
+{keydown_slice}
+}}
+
+const fire = (ev) => {{
+  let prevented = false;
+  listeners.keydown(Object.assign({{
+    ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, key: "", code: "",
+    preventDefault: () => {{ prevented = true; }},
+    stopPropagation: () => {{}},
+    stopImmediatePropagation: () => {{}}
+  }}, ev));
+  return prevented;
+}};
+
+const cases = [
+  [{{ ctrlKey: true, shiftKey: true, key: "R", code: "KeyR" }}, "hard_reload_tab"],
+  [{{ ctrlKey: true, key: "F5", code: "F5" }}, "hard_reload_tab"],
+  [{{ ctrlKey: true, key: "p", code: "KeyP" }}, "print_page"],
+  [{{ ctrlKey: true, key: "u", code: "KeyU" }}, "view_source"],
+  [{{ key: "F12", code: "F12" }}, "devtools_toggle"],
+  [{{ ctrlKey: true, shiftKey: true, key: "I", code: "KeyI" }}, "devtools_toggle"],
+  [{{ ctrlKey: true, shiftKey: true, key: "C", code: "KeyC" }}, "devtools_inspect"],
+  [{{ ctrlKey: true, key: "s", code: "KeyS" }}, "save_page"],
+  [{{ ctrlKey: true, shiftKey: true, key: "Delete", code: "Delete" }}, "open_clear_data"]
+];
+
+for (const [ev, expected] of cases) {{
+  shortcuts.length = 0;
+  const ok = fire(ev);
+  if (!ok || shortcuts.length !== 1 || shortcuts[0][0] !== expected) {{
+    throw new Error("Shortcut " + JSON.stringify(ev) + " expected " + expected + ", got " + JSON.stringify(shortcuts));
+  }}
+}}
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-14 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-14 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

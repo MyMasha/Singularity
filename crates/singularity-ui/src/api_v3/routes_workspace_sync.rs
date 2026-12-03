@@ -326,6 +326,7 @@ pub(super) fn handle(
             };
             match res {
                 Ok(()) => {
+                    shell.sync_keybind_snapshot();
                     let _ = shell.save_keybinds();
                     let bindings: HashMap<String, String> = shell
                         .keybinds
@@ -361,6 +362,7 @@ pub(super) fn handle(
             } else if let Some(cid) = cmd_id {
                 shell.keybinds.reset_override(cid);
             }
+            shell.sync_keybind_snapshot();
             let _ = shell.save_keybinds();
             let bindings: HashMap<String, String> = shell
                 .keybinds
@@ -392,6 +394,7 @@ pub(super) fn handle(
             };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shell.keybinds = crate::keybinds::KeymapTable::from_preset(preset);
+            shell.sync_keybind_snapshot();
             let _ = shell.save_keybinds();
             ok_json(&serde_json::json!({ "ok": true, "preset": preset }))
         }

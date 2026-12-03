@@ -4,9 +4,10 @@ use crate::bookmarks_store::BookmarksStore;
 use crate::cursor::CustomCursorEngine;
 use crate::history_store::HistoryStore;
 use crate::keybinds::{
-    CommandChainStore, CommandRegistry, KeymapTable, MouseGestureRecognizer, MruTabCycler,
+    CommandChainStore, CommandRegistry, KeyChord, KeymapPreset, KeymapTable,
+    MouseGestureRecognizer, MruTabCycler,
 };
-use crate::omnibox::OmniboxEngine;
+use crate::omnibox::{OmniboxEngine, SearchEngineRegistry};
 use crate::page_tools::{CollectionsStore, NotesStore, PdfAnnotationStore, ReadingListStore};
 use crate::profiles::{
     ContainerRegistry, CustomizationStore, ProfileRegistry, SitePermissionsStore,
@@ -33,7 +34,8 @@ use singularity_settings_registry::{
 use singularity_sync::SingularitySyncEngine;
 use singularity_translate::{OfflineTranslationEngine, TranslationPrefs};
 use singularity_vault::{Argon2idConfig, SingularityVault};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -166,6 +168,7 @@ impl SingularityBrowserShell {
             customization,
             userscripts,
             pwas,
+            search_engines,
         ) = {
             let roaming_ref = &roaming;
             let root_ref = root_dir.as_path();
@@ -202,6 +205,8 @@ impl SingularityBrowserShell {
                         ReadingListStore::load_from_path(&root_ref.join("reading_list.json"))
                             .unwrap_or_else(|_| ReadingListStore::new());
                     let keybinds = KeymapTable::load_or_default(&root_ref.join("keybinds.json"));
+                    let search_engines =
+                        load_search_engines_or_default(&root_ref.join("search_engines.json"));
                     let command_chains =
                         CommandChainStore::load_from_path(&root_ref.join("command_chains.json"))
                             .unwrap_or_else(|_| CommandChainStore::new());
@@ -250,6 +255,7 @@ impl SingularityBrowserShell {
                         customization,
                         userscripts,
                         pwas,
+                        search_engines,
                     ))
                 });
 
@@ -273,6 +279,7 @@ impl SingularityBrowserShell {
                     customization,
                     userscripts,
                     pwas,
+                    search_engines,
                 ) = h_aux_stores
                     .join()
                     .map_err(|_| "Aux stores boot thread panicked".to_string())??;
@@ -298,6 +305,7 @@ impl SingularityBrowserShell {
                     customization,
                     userscripts,
                     pwas,
+                    search_engines,
                 ))
             })?
         };
@@ -635,7 +643,11 @@ impl SingularityBrowserShell {
             sync_engine,
             translate_engine,
             cast_controller: OptInCastController::new(),
-            omnibox: OmniboxEngine::default(),
+            omnibox: {
+                let mut ob = OmniboxEngine::default();
+                ob.search_engines = search_engines;
+                ob
+            },
             history_store,
             bookmarks_store,
             collections,
@@ -663,6 +675,7 @@ impl SingularityBrowserShell {
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
         };
         shell.sync_runtime_from_settings();
+        shell.sync_keybind_snapshot();
         Ok(shell)
     }
 
@@ -1020,9 +1033,38 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_keybinds(&self) -> Result<(), String> {
+        self.sync_keybind_snapshot();
         self.keybinds
             .save_to_path(&self.roaming.root_dir().join("keybinds.json"))
             .map_err(|e| e.to_string())
+    }
+
+    pub fn sync_keybind_snapshot(&self) {
+        update_global_keybind_snapshot(&self.keybinds);
+    }
+
+    pub fn save_search_engines(&self) -> Result<(), String> {
+        let path = self.roaming.root_dir().join("search_engines.json");
+        let bytes = serde_json::to_vec_pretty(&self.omnibox.search_engines)
+            .map_err(|e| format!("Failed to serialize search_engines.json: {e}"))?;
+        atomic_write_file(&path, &bytes)
+    }
+
+    pub fn load_search_engines(&mut self) -> Result<(), String> {
+        let path = self.roaming.root_dir().join("search_engines.json");
+        if !path.is_file() {
+            self.omnibox.search_engines = SearchEngineRegistry::with_builtins();
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let parsed: SearchEngineRegistry = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed parsing {}: {e}", path.display()))?;
+        if parsed.engines.is_empty() {
+            return Err("search_engines.json contains no engines".to_string());
+        }
+        self.omnibox.search_engines = parsed;
+        Ok(())
     }
 
     pub fn save_command_chains(&self) -> Result<(), String> {
@@ -1073,6 +1115,293 @@ impl SingularityBrowserShell {
 
     pub fn verified_vault_master_bytes(&self) -> Option<&[u8]> {
         self.verified_vault_master.as_deref().map(|v| v.as_slice())
+    }
+}
+
+fn load_search_engines_or_default(path: &std::path::Path) -> SearchEngineRegistry {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<SearchEngineRegistry>(&raw) {
+            if !parsed.engines.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    SearchEngineRegistry::with_builtins()
+}
+
+/// Validates a custom search engine URL template:
+/// - must use `https://` or `http://` with a non-empty host
+/// - must contain `%s` or `{searchTerms}` placeholder
+/// - must not contain control characters or raw whitespace
+pub fn validate_search_engine_url_template(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("Search URL template must be 1..=2048 characters.");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err("Search URL template must not contain whitespace or control characters.");
+    }
+    let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err("Search URL template must start with https:// or http://.");
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return Err("Search URL template must include a valid host.");
+    }
+    if !trimmed.contains("%s") && !trimmed.contains("{searchTerms}") {
+        return Err("Search URL template must contain %s or {searchTerms}.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolution outcome when checking a CEF keyboard event against the global user keybind snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CefKeybindDecision {
+    /// A user override or non-default preset maps this chord to the returned command ID.
+    DispatchCommand(String),
+    /// The default command for this chord was explicitly unbound or remapped away; do NOT run hardcoded fallback.
+    Suppressed,
+    /// No override or preset difference affects this chord; fall through to CEF defaults.
+    FallbackToDefault,
+}
+
+/// Target dispatch route in CEF for a resolved command ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CefResolvedShortcut {
+    /// Handled directly by the native CEF/Win32 event loop (e.g. `web_back`, `print_page`, `devtools_toggle`).
+    Native(&'static str),
+    /// Dispatched via `ui_shortcut:{"k":"shortcut","a":...}` to the UI shell (`handleBrowserShortcut`).
+    UiShortcut { action: String, index: Option<u8> },
+}
+
+/// Cross-platform snapshot of active keybind overrides/preset deltas consulted by CEF before hardcoded shortcuts.
+#[derive(Debug, Clone, Default)]
+pub struct CefKeybindSnapshot {
+    pub preset: KeymapPreset,
+    override_by_chord: HashMap<KeyChord, String>,
+    suppressed_default_chords: HashSet<KeyChord>,
+}
+
+impl CefKeybindSnapshot {
+    pub fn from_keymap(table: &KeymapTable) -> Self {
+        let mut override_by_chord: HashMap<KeyChord, String> = HashMap::new();
+        let mut suppressed_default_chords: HashSet<KeyChord> = HashSet::new();
+        let chrome_defaults = KeymapTable::preset_bindings_ref(KeymapPreset::ChromeEdge);
+        let preset_defaults = KeymapTable::preset_bindings_ref(table.preset);
+
+        // 1. If a non-ChromeEdge preset is active, record all deltas vs ChromeEdge hardcoded defaults.
+        if table.preset != KeymapPreset::ChromeEdge {
+            let effective = table.effective_bindings();
+            for (cmd_id, chrome_seq) in chrome_defaults {
+                if effective.get(cmd_id) != Some(chrome_seq) && chrome_seq.chords.len() == 1 {
+                    suppressed_default_chords.insert(chrome_seq.chords[0].clone());
+                }
+            }
+            for (cmd_id, eff_seq) in effective {
+                if chrome_defaults.get(&cmd_id) != Some(&eff_seq) && eff_seq.chords.len() == 1 {
+                    override_by_chord.insert(eff_seq.chords[0].clone(), cmd_id);
+                }
+            }
+        }
+
+        // 2. Apply explicit user overrides (remaps & unbinds) on top.
+        for (cmd_id, override_opt) in &table.user_overrides {
+            if let Some(def_seq) = preset_defaults.get(cmd_id) {
+                if def_seq.chords.len() == 1 {
+                    suppressed_default_chords.insert(def_seq.chords[0].clone());
+                }
+            }
+            if let Some(def_seq) = chrome_defaults.get(cmd_id) {
+                if def_seq.chords.len() == 1 {
+                    suppressed_default_chords.insert(def_seq.chords[0].clone());
+                }
+            }
+            if let Some(seq) = override_opt {
+                if seq.chords.len() == 1 {
+                    override_by_chord.insert(seq.chords[0].clone(), cmd_id.clone());
+                }
+            }
+        }
+
+        Self {
+            preset: table.preset,
+            override_by_chord,
+            suppressed_default_chords,
+        }
+    }
+
+    pub fn resolve(&self, chord: &KeyChord) -> CefKeybindDecision {
+        // Never hijack plain unmodified typing keys inside web pages; only match shortcuts with
+        // modifiers (Ctrl/Alt/Meta), function keys (F1..F24), or Shift+Escape.
+        let is_fn_key = chord.key.starts_with('F')
+            && chord.key.len() >= 2
+            && chord.key[1..].bytes().all(|b| b.is_ascii_digit());
+        let is_shift_esc = chord.shift && chord.key == "Escape";
+        if !chord.ctrl && !chord.alt && !chord.meta && !is_fn_key && !is_shift_esc {
+            return CefKeybindDecision::FallbackToDefault;
+        }
+        if let Some(cmd_id) = self.override_by_chord.get(chord) {
+            return CefKeybindDecision::DispatchCommand(cmd_id.clone());
+        }
+        if self.suppressed_default_chords.contains(chord) {
+            return CefKeybindDecision::Suppressed;
+        }
+        CefKeybindDecision::FallbackToDefault
+    }
+}
+
+static GLOBAL_CEF_KEYBIND_SNAPSHOT: OnceLock<RwLock<CefKeybindSnapshot>> = OnceLock::new();
+
+fn global_keybind_snapshot_lock() -> &'static RwLock<CefKeybindSnapshot> {
+    GLOBAL_CEF_KEYBIND_SNAPSHOT.get_or_init(|| RwLock::new(CefKeybindSnapshot::default()))
+}
+
+/// Refreshes the cross-platform keybind snapshot read by CEF keyboard hooks.
+pub fn update_global_keybind_snapshot(table: &KeymapTable) {
+    let snap = CefKeybindSnapshot::from_keymap(table);
+    if let Ok(mut guard) = global_keybind_snapshot_lock().write() {
+        *guard = snap;
+    }
+}
+
+/// Resolves a single keyboard event against the global keybind snapshot before CEF hardcoded shortcuts.
+pub fn resolve_global_cef_keybind(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+    key: &str,
+) -> CefKeybindDecision {
+    let Ok(chord) = KeyChord::new(ctrl, alt, shift, meta, key) else {
+        return CefKeybindDecision::FallbackToDefault;
+    };
+    let Ok(guard) = global_keybind_snapshot_lock().read() else {
+        return CefKeybindDecision::FallbackToDefault;
+    };
+    guard.resolve(&chord)
+}
+
+/// Maps a Singularity command ID (e.g. `"tab.new"`, `"page.print"`, `"vault.open"`) to a CEF dispatch target.
+pub fn map_keybind_command_to_cef_shortcut(cmd_id: &str) -> CefResolvedShortcut {
+    match cmd_id {
+        "nav.back" => CefResolvedShortcut::Native("web_back"),
+        "nav.forward" => CefResolvedShortcut::Native("web_forward"),
+        "zoom.in" => CefResolvedShortcut::Native("zoom_in"),
+        "zoom.out" => CefResolvedShortcut::Native("zoom_out"),
+        "zoom.reset" => CefResolvedShortcut::Native("zoom_reset"),
+        "devtools.toggle" => CefResolvedShortcut::Native("devtools_toggle"),
+        "devtools.elements" => CefResolvedShortcut::Native("devtools_inspect"),
+        "devtools.console" => CefResolvedShortcut::Native("devtools_console"),
+        "page.print" => CefResolvedShortcut::Native("print_page"),
+        "page.view_source" => CefResolvedShortcut::Native("view_source"),
+        "tab.mute_toggle" => CefResolvedShortcut::Native("toggle_mute_tab"),
+        "tab.new" => CefResolvedShortcut::UiShortcut {
+            action: "new_tab".into(),
+            index: None,
+        },
+        "tab.close" => CefResolvedShortcut::UiShortcut {
+            action: "close_active_tab".into(),
+            index: None,
+        },
+        "tab.reopen_closed" => CefResolvedShortcut::UiShortcut {
+            action: "reopen_closed_tab".into(),
+            index: None,
+        },
+        "tab.next" => CefResolvedShortcut::UiShortcut {
+            action: "next_tab".into(),
+            index: None,
+        },
+        "tab.prev" => CefResolvedShortcut::UiShortcut {
+            action: "prev_tab".into(),
+            index: None,
+        },
+        "tab.jump_last" => CefResolvedShortcut::UiShortcut {
+            action: "jump_tab".into(),
+            index: Some(9),
+        },
+        "nav.focus_omnibox" => CefResolvedShortcut::UiShortcut {
+            action: "focus_omnibar".into(),
+            index: None,
+        },
+        "nav.reload" => CefResolvedShortcut::UiShortcut {
+            action: "reload_tab".into(),
+            index: None,
+        },
+        "nav.hard_reload" => CefResolvedShortcut::UiShortcut {
+            action: "hard_reload_tab".into(),
+            index: None,
+        },
+        "page.find_in_page" => CefResolvedShortcut::UiShortcut {
+            action: "find_in_page".into(),
+            index: None,
+        },
+        "ui.command_palette" => CefResolvedShortcut::UiShortcut {
+            action: "open_command_palette".into(),
+            index: None,
+        },
+        "tab.search" => CefResolvedShortcut::UiShortcut {
+            action: "open_tab_search".into(),
+            index: None,
+        },
+        "sidebar.bookmarks" => CefResolvedShortcut::UiShortcut {
+            action: "open_bookmarks_manager".into(),
+            index: None,
+        },
+        "sidebar.history" => CefResolvedShortcut::UiShortcut {
+            action: "open_history".into(),
+            index: None,
+        },
+        "sidebar.downloads" => CefResolvedShortcut::UiShortcut {
+            action: "open_downloads".into(),
+            index: None,
+        },
+        "sidebar.toggle" => CefResolvedShortcut::UiShortcut {
+            action: "toggle_sidebar".into(),
+            index: None,
+        },
+        "window.new" => CefResolvedShortcut::UiShortcut {
+            action: "new_window".into(),
+            index: None,
+        },
+        "window.new_private" => CefResolvedShortcut::UiShortcut {
+            action: "new_private_window".into(),
+            index: None,
+        },
+        "window.fullscreen" | "window.zen_mode" => CefResolvedShortcut::UiShortcut {
+            action: "toggle_fullscreen".into(),
+            index: None,
+        },
+        "internal.settings" => CefResolvedShortcut::UiShortcut {
+            action: "open_settings".into(),
+            index: None,
+        },
+        "internal.process_manager" => CefResolvedShortcut::UiShortcut {
+            action: "open_task_manager".into(),
+            index: None,
+        },
+        "reader.toggle" => CefResolvedShortcut::UiShortcut {
+            action: "toggle_reader_mode".into(),
+            index: None,
+        },
+        "shield.clear_browsing_data" => CefResolvedShortcut::UiShortcut {
+            action: "open_clear_data".into(),
+            index: None,
+        },
+        "nav.save_page" => CefResolvedShortcut::UiShortcut {
+            action: "save_page".into(),
+            index: None,
+        },
+        other => CefResolvedShortcut::UiShortcut {
+            action: other.to_string(),
+            index: None,
+        },
     }
 }
 
@@ -1590,5 +1919,149 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_engines_json_roundtrip_and_url_template_validation() {
+        assert!(
+            validate_search_engine_url_template("https://developer.mozilla.org/en-US/search?q=%s")
+                .is_ok()
+        );
+        assert!(
+            validate_search_engine_url_template("http://intranet.local/find?q={searchTerms}")
+                .is_ok()
+        );
+        assert!(validate_search_engine_url_template("https://example.com/search?q=static").is_err());
+        assert!(validate_search_engine_url_template("javascript:alert('%s')").is_err());
+        assert!(validate_search_engine_url_template("file:///etc/passwd?q=%s").is_err());
+        assert!(validate_search_engine_url_template("https://example.com/search?q= %s").is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "singularity_feat14_search_engines_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        {
+            let mut shell = SingularityBrowserShell::launch_at_dir(root.clone())
+                .expect("launch_at_dir");
+            let custom = crate::omnibox::SearchEngineEntry {
+                id: "custom_rustdoc".into(),
+                name: "Rust Docs".into(),
+                keyword: "rs".into(),
+                search_url_template: "https://docs.rs/releases/search?query=%s".into(),
+                suggest_url_template: None,
+                method: Default::default(),
+                post_params: Vec::new(),
+                favicon_url: None,
+                show_in_one_off_bar: true,
+                enabled: true,
+                is_builtin: false,
+                host: Some("docs.rs".into()),
+            };
+            shell
+                .omnibox
+                .search_engines
+                .add_engine(custom)
+                .expect("add custom engine");
+            shell
+                .omnibox
+                .search_engines
+                .set_default_engine("custom_rustdoc", false)
+                .expect("set default normal");
+            shell
+                .omnibox
+                .search_engines
+                .set_default_engine("brave", true)
+                .expect("set default private");
+            shell.save_search_engines().expect("save_search_engines");
+            assert!(
+                root.join("search_engines.json").is_file(),
+                "search_engines.json must be persisted atomically"
+            );
+        }
+
+        let reloaded = SingularityBrowserShell::launch_at_dir(root.clone())
+            .expect("reloaded shell");
+        let found = reloaded
+            .omnibox
+            .search_engines
+            .get_engine("custom_rustdoc")
+            .expect("custom engine must survive restart");
+        assert_eq!(found.keyword, "rs");
+        assert_eq!(
+            found.build_search_url("tokio spawn"),
+            "https://docs.rs/releases/search?query=tokio%20spawn"
+        );
+        assert_eq!(
+            reloaded.omnibox.search_engines.default_engine_id,
+            "custom_rustdoc"
+        );
+        assert_eq!(
+            reloaded.omnibox.search_engines.default_private_engine_id,
+            "brave"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_cef_keybind_snapshot_remaps_unbinds_and_presets() {
+        let mut table = KeymapTable::from_preset(KeymapPreset::ChromeEdge);
+        table
+            .bind_override_str("tab.new", "Ctrl+Shift+Y")
+            .expect("remap tab.new");
+        table.unbind("tab.close");
+        update_global_keybind_snapshot(&table);
+
+        // Remapped chord dispatches tab.new -> UiShortcut("new_tab")
+        assert_eq!(
+            resolve_global_cef_keybind(true, false, true, false, "Y"),
+            CefKeybindDecision::DispatchCommand("tab.new".into())
+        );
+        assert_eq!(
+            map_keybind_command_to_cef_shortcut("tab.new"),
+            CefResolvedShortcut::UiShortcut {
+                action: "new_tab".into(),
+                index: None,
+            }
+        );
+        // Old default Ctrl+T for remapped tab.new is suppressed
+        assert_eq!(
+            resolve_global_cef_keybind(true, false, false, false, "T"),
+            CefKeybindDecision::Suppressed
+        );
+        // Explicitly unbound Ctrl+W is suppressed
+        assert_eq!(
+            resolve_global_cef_keybind(true, false, false, false, "W"),
+            CefKeybindDecision::Suppressed
+        );
+        // Untouched Ctrl+R falls back to CEF hardcoded default
+        assert_eq!(
+            resolve_global_cef_keybind(true, false, false, false, "R"),
+            CefKeybindDecision::FallbackToDefault
+        );
+        // Plain typing key without modifiers never hijacks web inputs
+        assert_eq!(
+            resolve_global_cef_keybind(false, false, false, false, "A"),
+            CefKeybindDecision::FallbackToDefault
+        );
+        // Native shortcut mapping
+        assert_eq!(
+            map_keybind_command_to_cef_shortcut("page.print"),
+            CefResolvedShortcut::Native("print_page")
+        );
+
+        // Preset switch to Vivaldi maps F2 -> ui.command_palette
+        let vivaldi = KeymapTable::from_preset(KeymapPreset::Vivaldi);
+        update_global_keybind_snapshot(&vivaldi);
+        assert_eq!(
+            resolve_global_cef_keybind(false, false, false, false, "F2"),
+            CefKeybindDecision::DispatchCommand("ui.command_palette".into())
+        );
+
+        // Restore clean default snapshot
+        update_global_keybind_snapshot(&KeymapTable::default());
     }
 }
