@@ -2666,6 +2666,132 @@ mod bug21_sync_persistence_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+
+    #[test]
+    fn test_feat14_search_engines_persistence_and_keybinds_snapshot_routes() {
+        let (shell, dir) = temp_shell("feat14-api");
+        let empty = HashMap::new();
+
+        // 1. Reject invalid search URL template (missing %s / {searchTerms} or unsafe scheme)
+        for bad_url in [
+            "https://example.com/search?q=no_placeholder",
+            "javascript:alert('%s')",
+            "ftp://files.example.com/q=%s",
+        ] {
+            let req = make_post(
+                "/api/search_engines/upsert",
+                serde_json::json!({
+                    "id": "bad_eng",
+                    "name": "Bad Engine",
+                    "keyword": "bad",
+                    "search_url_template": bad_url
+                }),
+            );
+            let resp = try_handle_v3_route(&req, &empty, &shell).expect("routed");
+            assert_eq!(resp.status, "400 Bad Request", "must reject {bad_url}");
+        }
+
+        // 2. Upsert valid %s search engine -> persists to search_engines.json
+        let upsert_req = make_post(
+            "/api/search_engines/upsert",
+            serde_json::json!({
+                "id": "custom_mdn_fr",
+                "name": "MDN FR",
+                "keyword": "mdnfr",
+                "search_url_template": "https://developer.mozilla.org/fr/search?q=%s"
+            }),
+        );
+        let upsert_resp = try_handle_v3_route(&upsert_req, &empty, &shell).expect("routed");
+        assert_eq!(upsert_resp.status, "200 OK");
+        assert!(dir.join("search_engines.json").is_file());
+
+        // 3. Set as private default -> updates search_engines.json and profile.private_search_engine
+        let def_req = make_post(
+            "/api/search_engines/set_default",
+            serde_json::json!({ "id": "custom_mdn_fr", "private": true }),
+        );
+        let def_resp = try_handle_v3_route(&def_req, &empty, &shell).expect("routed");
+        assert_eq!(def_resp.status, "200 OK");
+
+        // Reload shell from disk to verify persistence
+        let reloaded = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("reload");
+        assert!(reloaded
+            .omnibox
+            .search_engines
+            .get_engine("custom_mdn_fr")
+            .is_some());
+        assert_eq!(
+            reloaded.omnibox.search_engines.default_private_engine_id,
+            "custom_mdn_fr"
+        );
+        assert_eq!(
+            reloaded.roaming.profile.private_search_engine,
+            "custom_mdn_fr"
+        );
+
+        // Switch private default back to duckduckgo so custom_mdn_fr can be deleted
+        let reset_def_req = make_post(
+            "/api/search_engines/set_default",
+            serde_json::json!({ "id": "ddg", "private": true }),
+        );
+        let reset_def_resp = try_handle_v3_route(&reset_def_req, &empty, &shell).expect("routed");
+        assert_eq!(reset_def_resp.status, "200 OK");
+
+        let del_req = make_post(
+            "/api/search_engines/delete",
+            serde_json::json!({ "id": "custom_mdn_fr" }),
+        );
+        let del_resp = try_handle_v3_route(&del_req, &empty, &shell).expect("routed");
+        assert_eq!(del_resp.status, "200 OK");
+
+        let reloaded2 = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("reload2");
+        assert!(reloaded2
+            .omnibox
+            .search_engines
+            .get_engine("custom_mdn_fr")
+            .is_none());
+
+        // 4. Keybind routes invalidate/refresh the global CEF keybind snapshot
+        let kb_set = make_post(
+            "/api/keybinds/set",
+            serde_json::json!({ "command_id": "page.print", "sequence": "Ctrl+Shift+P" }),
+        );
+        let kb_set_resp = try_handle_v3_route(&kb_set, &empty, &shell).expect("routed");
+        assert_eq!(kb_set_resp.status, "200 OK");
+        assert_eq!(
+            crate::shell::resolve_global_cef_keybind(true, false, true, false, "P"),
+            crate::shell::CefKeybindDecision::DispatchCommand("page.print".into())
+        );
+        assert_eq!(
+            crate::shell::resolve_global_cef_keybind(true, false, false, false, "P"),
+            crate::shell::CefKeybindDecision::Suppressed
+        );
+
+        let kb_reset = make_post("/api/keybinds/reset", serde_json::json!({ "all": true }));
+        let kb_reset_resp = try_handle_v3_route(&kb_reset, &empty, &shell).expect("routed");
+        assert_eq!(kb_reset_resp.status, "200 OK");
+        assert_eq!(
+            crate::shell::resolve_global_cef_keybind(true, false, false, false, "P"),
+            crate::shell::CefKeybindDecision::FallbackToDefault
+        );
+
+        let kb_preset = make_post("/api/keybinds/preset", serde_json::json!({ "preset": "vivaldi" }));
+        let kb_preset_resp = try_handle_v3_route(&kb_preset, &empty, &shell).expect("routed");
+        assert_eq!(kb_preset_resp.status, "200 OK");
+        assert_eq!(
+            crate::shell::resolve_global_cef_keybind(false, false, false, false, "F2"),
+            crate::shell::CefKeybindDecision::DispatchCommand("ui.command_palette".into())
+        );
+
+        // Reset global snapshot back to ChromeEdge default
+        let kb_chrome = make_post(
+            "/api/keybinds/preset",
+            serde_json::json!({ "preset": "chrome_edge" }),
+        );
+        let _ = try_handle_v3_route(&kb_chrome, &empty, &shell);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

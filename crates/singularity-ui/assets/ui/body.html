@@ -659,7 +659,7 @@
             </div>
           </section>
 
-          <section class="sg-group" data-search-keywords="startup tabs restore session launch new tab demarrage onglets">
+          <section class="sg-group" data-search-keywords="startup tabs restore session launch new tab specific pages urls demarrage onglets pages specifiques">
             <h2 class="sg-section-title" data-i18n="gen_on_startup_title">On startup</h2>
             <div class="sg-card">
               <div class="sg-radio-group" role="radiogroup" aria-label="On startup">
@@ -673,6 +673,19 @@
                   <span class="sg-radio-dot" aria-hidden="true"></span>
                   <span class="sg-radio-label" data-i18n="gen_startup_restore">Continue where you left off</span>
                 </label>
+                <label class="sg-radio-option">
+                  <input type="radio" name="sg-startup-mode" id="sg-startup-specific" value="specific_urls" />
+                  <span class="sg-radio-dot" aria-hidden="true"></span>
+                  <span class="sg-radio-label" data-i18n="gen_startup_specific">Open a specific page or set of pages</span>
+                </label>
+              </div>
+              <div id="sg-startup-urls-panel" class="sg-row-col" style="display:none;gap:10px;">
+                <div id="sg-startup-urls-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+                <div class="sg-inline-form" style="flex-wrap:wrap;gap:8px;">
+                  <input id="sg-startup-url-input" class="text-field" style="flex:1;min-width:220px;" type="url" placeholder="https://example.com" />
+                  <button type="button" id="btn-startup-url-add" class="btn-gold sg-btn-sm" data-i18n="btn_add_page">Add a new page</button>
+                  <button type="button" id="btn-startup-use-current" class="btn-subtle sg-btn-sm" data-i18n="btn_use_current_pages">Use current pages</button>
+                </div>
               </div>
               <div class="sg-row">
                 <div class="sg-row-text">
@@ -695,7 +708,7 @@
             </div>
           </section>
 
-          <section class="sg-group" data-search-keywords="language english francais search engine google duckduckgo brave qwant startpage import browser wizard">
+          <section class="sg-group" data-search-keywords="language english francais search engine google duckduckgo brave qwant startpage private import browser wizard">
             <h2 class="sg-section-title" data-i18n="gen_startup_card">Language, Search &amp; Browser Import</h2>
             <div class="sg-card">
               <div class="sg-row">
@@ -732,12 +745,48 @@
               </div>
               <div class="sg-row">
                 <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="gen_private_engine_row">Private browsing search engine</div>
+                  <div class="sg-row-desc" data-i18n="gen_private_engine_desc">Used in Private Windows and ephemeral sessions.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <select id="gen-private-engine-select" class="engine-pill-select">
+                    <option value="ddg">DuckDuckGo</option>
+                    <option value="startpage">Startpage</option>
+                    <option value="brave">Brave Search</option>
+                    <option value="qwant">Qwant</option>
+                    <option value="ecosia">Ecosia</option>
+                    <option value="google">Google</option>
+                    <option value="bing">Bing (Edge)</option>
+                    <option value="kagi">Kagi</option>
+                    <option value="yahoo">Yahoo</option>
+                    <option value="perplexity">Perplexity</option>
+                  </select>
+                </div>
+              </div>
+              <div class="sg-row">
+                <div class="sg-row-text">
                   <div class="sg-row-title" data-i18n="gen_import_row">Import bookmarks and open tabs</div>
                   <div class="sg-row-desc" data-i18n="gen_import_desc">Bring over tabs and bookmarks from Chrome, Brave, Edge, Firefox, Vivaldi or Opera.</div>
                 </div>
                 <div class="sg-row-ctrl">
                   <button type="button" class="btn-subtle" data-i18n="btn_import_tabs" data-reopen-tuto="1">Import...</button>
                   <button type="button" class="btn-subtle" data-i18n="btn_reopen_wizard" data-reopen-tuto="0">Setup wizard</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="sg-group" data-search-keywords="custom search engines keyword shortcut omnibar moteurs personnalises mot cle url %s">
+            <h2 class="sg-section-title" data-i18n="gen_custom_engines_title">Custom search engines &amp; site search</h2>
+            <div class="sg-card">
+              <div class="sg-row-col" style="gap:10px;">
+                <div class="sg-row-desc" data-i18n="gen_custom_engines_desc">Type a keyword followed by a space in the address bar (e.g. mdn fetch) to search directly with any engine.</div>
+                <div id="sg-custom-engines-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+                <div class="sg-inline-form" style="flex-wrap:wrap;gap:8px;margin-top:4px;">
+                  <input id="sg-se-name" class="text-field" style="flex:1;min-width:130px;" type="text" placeholder="Name (e.g. MDN)" data-i18n-ph="gen_se_name_ph" />
+                  <input id="sg-se-keyword" class="text-field" style="width:110px;" type="text" placeholder="Keyword (mdn)" data-i18n-ph="gen_se_kw_ph" />
+                  <input id="sg-se-url" class="text-field" style="flex:2;min-width:220px;" type="url" placeholder="https://example.com/search?q=%s" data-i18n-ph="gen_se_url_ph" />
+                  <button type="button" id="btn-se-add" class="btn-gold sg-btn-sm" data-i18n="btn_se_add">Add engine</button>
                 </div>
               </div>
             </div>

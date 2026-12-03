@@ -301,6 +301,9 @@
     gen_on_startup_title: "Au démarrage",
     gen_startup_ntp: "Ouvrir la page Nouvel onglet",
     gen_startup_restore: "Reprendre là où vous vous êtes arrêté",
+    gen_startup_specific: "Ouvrir une page ou un ensemble de pages spécifiques",
+    btn_add_page: "Ajouter une page",
+    btn_use_current_pages: "Utiliser les onglets actuels",
     gen_restore_desc: "Conserve chaque onglet ouvert et la seconde exacte de lecture vidéo après un redémarrage.",
     gen_lazy_restore_title: "Charger les onglets restaurés à la demande",
     gen_lazy_restore_desc: "Seul l'onglet actif se charge au démarrage ; les autres s'activent au clic pour économiser la RAM.",
@@ -312,6 +315,14 @@
     gen_lang_desc: "S'applique instantanément à toute l'interface du navigateur.",
     gen_engine_row: "Moteur de recherche par défaut",
     gen_engine_desc: "Utilisé dans la barre d'adresse et sur la page Nouvel onglet.",
+    gen_private_engine_row: "Moteur de recherche en Navigation Privée",
+    gen_private_engine_desc: "Utilisé dans les fenêtres de navigation privée et les sessions éphémères.",
+    gen_custom_engines_title: "Moteurs de recherche personnalisés",
+    gen_custom_engines_desc: "Saisissez un mot-clé suivi d'un espace dans la barre d'adresse (ex. mdn fetch) pour rechercher directement.",
+    gen_se_name_ph: "Nom (ex. MDN)",
+    gen_se_kw_ph: "Mot-clé (mdn)",
+    gen_se_url_ph: "https://exemple.com/search?q=%s",
+    btn_se_add: "Ajouter",
     gen_restore_row: "Restaurer les onglets et le moment exact des vidéos après redémarrage ou coupure PC",
     gen_import_row: "Importer les favoris et les onglets ouverts",
     gen_import_desc: "Récupérez vos onglets et favoris depuis Chrome, Brave, Edge, Firefox, Vivaldi ou Opera.",
@@ -4067,6 +4078,32 @@
       case "toggle_bookmarks_bar":
         toggleBookmarksBarVisibility();
         break;
+      case "print_page":
+        sendNativeIpc({ cmd: "print_page" });
+        break;
+      case "view_source":
+        sendNativeIpc({ cmd: "view_source" });
+        break;
+      case "devtools_inspect":
+        sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
+        break;
+      case "save_page":
+        if (window.__v3 && typeof window.__v3.executePaletteCommand === "function") {
+          window.__v3.executePaletteCommand("nav.save_page");
+        }
+        break;
+      case "open_clear_data":
+        if (window.__v3 && typeof window.__v3.executePaletteCommand === "function") {
+          window.__v3.executePaletteCommand("shield.clear_browsing_data");
+        } else {
+          openSheet("general");
+        }
+        break;
+      default:
+        if (action && typeof window.__sgDispatchKeybindCommand === "function") {
+          window.__sgDispatchKeybindCommand(action);
+        }
+        break;
     }
   }
 
@@ -4194,21 +4231,89 @@
   }
 
   const SEARCH_ENGINES_CATALOG = [
-    { id: "ecosia", name: "Ecosia", recommended: true, url: "https://www.ecosia.org/search?q=" },
-    { id: "google", name: "Google", url: "https://www.google.com/search?q=" },
-    { id: "brave", name: "Brave Search", url: "https://search.brave.com/search?q=" },
-    { id: "bing", name: "Bing (Edge)", url: "https://www.bing.com/search?q=" },
-    { id: "ddg", name: "DuckDuckGo", url: "https://duckduckgo.com/?q=" },
-    { id: "qwant", name: "Qwant", url: "https://www.qwant.com/?q=" },
-    { id: "startpage", name: "Startpage", url: "https://www.startpage.com/sp/search?query=" },
-    { id: "kagi", name: "Kagi", url: "https://kagi.com/search?q=" },
-    { id: "yahoo", name: "Yahoo", url: "https://search.yahoo.com/search?p=" },
-    { id: "perplexity", name: "Perplexity", url: "https://www.perplexity.ai/search?q=" }
+    { id: "ecosia", name: "Ecosia", keyword: "eco", recommended: true, url: "https://www.ecosia.org/search?q=" },
+    { id: "google", name: "Google", keyword: "g", url: "https://www.google.com/search?q=" },
+    { id: "brave", name: "Brave Search", keyword: "br", url: "https://search.brave.com/search?q=" },
+    { id: "bing", name: "Bing (Edge)", keyword: "bing", url: "https://www.bing.com/search?q=" },
+    { id: "ddg", name: "DuckDuckGo", keyword: "ddg", url: "https://duckduckgo.com/?q=" },
+    { id: "qwant", name: "Qwant", keyword: "qw", url: "https://www.qwant.com/?q=" },
+    { id: "startpage", name: "Startpage", keyword: "sp", url: "https://www.startpage.com/sp/search?query=" },
+    { id: "kagi", name: "Kagi", keyword: "kagi", url: "https://kagi.com/search?q=" },
+    { id: "yahoo", name: "Yahoo", keyword: "yahoo", url: "https://search.yahoo.com/search?p=" },
+    { id: "perplexity", name: "Perplexity", keyword: "perplexity", url: "https://www.perplexity.ai/search?q=" }
   ];
+
+  let customSearchEngines = [];
+  let defaultPrivateSearchEngine = "ddg";
+  let defaultNormalSearchEngineId = "duckduckgo";
+  let defaultPrivateSearchEngineId = "startpage";
+  let startupMode = "restore";
+  let startupUrls = [];
+
+  function expandSearchTemplate(template, query) {
+    const q = encodeURIComponent(String(query || ""));
+    const tmpl = String(template || "");
+    if (!tmpl) return "https://duckduckgo.com/?q=" + q;
+    if (tmpl.includes("{searchTerms}")) return tmpl.replace(/\{searchTerms\}/g, q);
+    if (tmpl.includes("{query}")) return tmpl.replace(/\{query\}/g, q);
+    if (tmpl.includes("%s")) return tmpl.replace(/%s/g, q);
+    return tmpl + q;
+  }
+
+  function findRegisteredSearchEngine(idOrKeyword) {
+    const clean = String(idOrKeyword || "").trim().toLowerCase();
+    if (!clean) return null;
+    if (Array.isArray(customSearchEngines) && customSearchEngines.length > 0) {
+      const hit = customSearchEngines.find((e) => {
+        if (!e || e.enabled === false) return false;
+        const eid = String(e.id || "").toLowerCase();
+        const ekw = String(e.keyword || "").toLowerCase();
+        if (eid === clean || ekw === clean) return true;
+        if (clean === "ddg" && eid === "duckduckgo") return true;
+        if (clean === "duckduckgo" && eid === "ddg") return true;
+        return false;
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function resolveKeywordPrefixSearch(rawText) {
+    const trimmed = String(rawText || "").trim();
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx <= 0) return null;
+    const kw = trimmed.slice(0, spaceIdx).trim().toLowerCase();
+    const rest = trimmed.slice(spaceIdx + 1).trim();
+    if (!kw || !rest || /[/:.]/.test(kw)) return null;
+    if (Array.isArray(customSearchEngines) && customSearchEngines.length > 0) {
+      const hit = customSearchEngines.find(
+        (e) => e && e.enabled !== false && String(e.keyword || "").trim().toLowerCase() === kw
+      );
+      if (hit && hit.search_url_template) {
+        return expandSearchTemplate(hit.search_url_template, rest);
+      }
+    }
+    const fallbackBuiltin = SEARCH_ENGINES_CATALOG.find((e) => e.keyword === kw);
+    if (fallbackBuiltin) {
+      return fallbackBuiltin.url + encodeURIComponent(rest);
+    }
+    return null;
+  }
+
+  function getActiveSearchEngineId() {
+    if (privateMode && defaultPrivateSearchEngine) {
+      return defaultPrivateSearchEngine;
+    }
+    return document.getElementById("search-engine")?.value || "ddg";
+  }
 
   function searchUrlForEngine(query, eng) {
     const q = encodeURIComponent(query);
     const clean = String(eng || "ddg").toLowerCase();
+    const regHit = findRegisteredSearchEngine(clean);
+    if (regHit && regHit.search_url_template) {
+      return expandSearchTemplate(regHit.search_url_template, query);
+    }
     if (clean === "duckduckgo") return "https://duckduckgo.com/?q=" + q;
     const found = SEARCH_ENGINES_CATALOG.find(e => e.id === clean);
     if (found) return found.url + q;
@@ -4245,11 +4350,14 @@
     let url = val;
     let isDirectUrl = /^https?:\/\//i.test(url);
     if (!isDirectUrl) {
-      if (url.includes(".") && !url.includes(" ")) {
+      const kwUrl = resolveKeywordPrefixSearch(url);
+      if (kwUrl) {
+        url = kwUrl;
+      } else if (url.includes(".") && !url.includes(" ")) {
         url = "https://" + url;
         isDirectUrl = true;
       } else {
-        const eng = document.getElementById("search-engine").value || "ddg";
+        const eng = getActiveSearchEngineId();
         url = searchUrlForEngine(url, eng);
       }
     }
@@ -4266,7 +4374,12 @@
       navigateInput(query);
       return;
     }
-    const eng = document.getElementById("search-engine").value || "ddg";
+    const kwUrl = resolveKeywordPrefixSearch(query);
+    if (kwUrl) {
+      openUrlInActiveTab(kwUrl, query);
+      return;
+    }
+    const eng = getActiveSearchEngineId();
     openUrlInActiveTab(searchUrlForEngine(query, eng), query);
   }
 
@@ -4422,34 +4535,334 @@
   }
 
   async function saveDefaultEngine(eng) {
-    const clean = String(eng || "ddg").toLowerCase();
+    const clean = String(eng || "ddg").trim().toLowerCase();
     const s1 = document.getElementById("search-engine");
     const s2 = document.getElementById("gen-engine-select");
     if (s1) { s1.value = clean; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s1); }
     if (s2) { s2.value = clean; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s2); }
     await apiPost("/api/profile/update_prefs", { engine: clean });
+    const regId = clean === "ddg" ? "duckduckgo" : clean;
+    await apiPost("/api/search_engines/set_default", { id: regId, private: false }).catch(() => {});
+    defaultNormalSearchEngineId = regId;
+    renderCustomSearchEnginesList();
+  }
+
+  async function savePrivateSearchEngine(eng) {
+    const clean = String(eng || "ddg").trim().toLowerCase();
+    defaultPrivateSearchEngine = clean;
+    const sp = document.getElementById("gen-private-engine-select");
+    if (sp) { sp.value = clean; if (window.__sgRefreshSelect) window.__sgRefreshSelect(sp); }
+    await apiPost("/api/profile/update_prefs", { private_search_engine: clean });
+    const regId = clean === "ddg" ? "duckduckgo" : clean;
+    await apiPost("/api/search_engines/set_default", { id: regId, private: true }).catch(() => {});
+    defaultPrivateSearchEngineId = regId;
+    renderCustomSearchEnginesList();
+    showToast(L("Private search engine updated", "Moteur de recherche privé mis à jour"));
+  }
+
+  function syncSearchEngineSelectOptions(selectEl, engines, selectedVal) {
+    if (!selectEl || !Array.isArray(engines)) return;
+    const existingVals = new Set(Array.from(selectEl.options || []).map((o) => String(o.value || "").toLowerCase()));
+    for (const eng of engines) {
+      if (!eng || !eng.id || eng.enabled === false) continue;
+      const val = eng.id === "duckduckgo" ? "ddg" : String(eng.id).toLowerCase();
+      if (!existingVals.has(val)) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = eng.name || val;
+        selectEl.appendChild(opt);
+        existingVals.add(val);
+      }
+    }
+    if (selectedVal) {
+      const normalized = selectedVal === "duckduckgo" ? "ddg" : String(selectedVal).toLowerCase();
+      if (existingVals.has(normalized)) {
+        selectEl.value = normalized;
+      }
+    }
+    if (window.__sgRefreshSelect) window.__sgRefreshSelect(selectEl);
+  }
+
+  function renderCustomSearchEnginesList() {
+    const list = document.getElementById("sg-custom-engines-list");
+    if (!list) return;
+    list.replaceChildren();
+    const engines = Array.isArray(customSearchEngines) ? customSearchEngines : [];
+    if (engines.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sg-row-desc";
+      empty.textContent = L("No search engines loaded yet.", "Aucun moteur de recherche chargé.");
+      list.appendChild(empty);
+      return;
+    }
+    for (const eng of engines) {
+      if (!eng || !eng.id) continue;
+      const row = document.createElement("div");
+      row.className = "sg-row";
+      row.style.padding = "8px 0";
+      row.style.borderBottom = "1px solid rgba(255,255,255,0.06)";
+
+      const info = document.createElement("div");
+      info.className = "sg-row-text";
+
+      const titleLine = document.createElement("div");
+      titleLine.className = "sg-row-title";
+      titleLine.style.display = "flex";
+      titleLine.style.alignItems = "center";
+      titleLine.style.gap = "8px";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = eng.name || eng.id;
+      titleLine.appendChild(nameSpan);
+
+      if (eng.keyword) {
+        const kwBadge = document.createElement("span");
+        kwBadge.className = "sg-title-meta";
+        kwBadge.textContent = eng.keyword;
+        titleLine.appendChild(kwBadge);
+      }
+
+      const isDefNormal = eng.id === defaultNormalSearchEngineId;
+      const isDefPrivate = eng.id === defaultPrivateSearchEngineId;
+      if (isDefNormal) {
+        const b = document.createElement("span");
+        b.className = "sg-title-meta";
+        b.textContent = L("Default", "Par défaut");
+        titleLine.appendChild(b);
+      }
+      if (isDefPrivate) {
+        const b = document.createElement("span");
+        b.className = "sg-title-meta";
+        b.textContent = L("Private", "Privé");
+        titleLine.appendChild(b);
+      }
+
+      const desc = document.createElement("div");
+      desc.className = "sg-row-desc";
+      desc.textContent = eng.search_url_template || "";
+
+      info.appendChild(titleLine);
+      info.appendChild(desc);
+
+      const ctrl = document.createElement("div");
+      ctrl.className = "sg-row-ctrl";
+      ctrl.style.gap = "6px";
+
+      if (!isDefNormal) {
+        const btnDef = document.createElement("button");
+        btnDef.type = "button";
+        btnDef.className = "btn-subtle sg-btn-sm";
+        btnDef.textContent = L("Set default", "Définir par défaut");
+        btnDef.addEventListener("click", async () => {
+          const r = await apiPost("/api/search_engines/set_default", { id: eng.id, private: false });
+          const j = await r.json().catch(() => ({}));
+          if (j && j.ok) {
+            const profileVal = eng.id === "duckduckgo" ? "ddg" : eng.id;
+            const s1 = document.getElementById("search-engine");
+            const s2 = document.getElementById("gen-engine-select");
+            if (s1) { s1.value = profileVal; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s1); }
+            if (s2) { s2.value = profileVal; if (window.__sgRefreshSelect) window.__sgRefreshSelect(s2); }
+            await hydrateSearchEnginesFromApi();
+            showToast(L("Default search engine updated", "Moteur par défaut mis à jour"));
+          } else {
+            showToast((j && j.error) || L("Could not update default engine", "Impossible de définir par défaut"));
+          }
+        });
+        ctrl.appendChild(btnDef);
+      }
+
+      if (!isDefNormal && !isDefPrivate) {
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn-subtle sg-btn-sm";
+        btnDel.textContent = L("Delete", "Supprimer");
+        btnDel.addEventListener("click", async () => {
+          const r = await apiPost("/api/search_engines/delete", { id: eng.id });
+          const j = await r.json().catch(() => ({}));
+          if (j && j.ok) {
+            await hydrateSearchEnginesFromApi();
+            showToast(L("Search engine removed", "Moteur de recherche supprimé"));
+          } else {
+            showToast((j && j.error) || L("Could not delete engine", "Impossible de supprimer le moteur"));
+          }
+        });
+        ctrl.appendChild(btnDel);
+      }
+
+      row.appendChild(info);
+      row.appendChild(ctrl);
+      list.appendChild(row);
+    }
+  }
+
+  async function hydrateSearchEnginesFromApi() {
+    try {
+      const res = await apiFetch("/api/search_engines/list");
+      const data = await res.json();
+      if (!data || !Array.isArray(data.engines)) return;
+      customSearchEngines = data.engines;
+      if (data.default_normal && data.default_normal.id) {
+        defaultNormalSearchEngineId = data.default_normal.id;
+      }
+      if (data.default_private && data.default_private.id) {
+        defaultPrivateSearchEngineId = data.default_private.id;
+      }
+      syncSearchEngineSelectOptions(
+        document.getElementById("search-engine"),
+        customSearchEngines,
+        document.getElementById("search-engine")?.value || defaultNormalSearchEngineId
+      );
+      syncSearchEngineSelectOptions(
+        document.getElementById("gen-engine-select"),
+        customSearchEngines,
+        document.getElementById("gen-engine-select")?.value || defaultNormalSearchEngineId
+      );
+      syncSearchEngineSelectOptions(
+        document.getElementById("gen-private-engine-select"),
+        customSearchEngines,
+        defaultPrivateSearchEngine || defaultPrivateSearchEngineId
+      );
+      renderCustomSearchEnginesList();
+    } catch (_) {}
+  }
+
+  async function addCustomSearchEngineFromForm() {
+    const nameEl = document.getElementById("sg-se-name");
+    const kwEl = document.getElementById("sg-se-keyword");
+    const urlEl = document.getElementById("sg-se-url");
+    const name = String(nameEl?.value || "").trim();
+    const keyword = String(kwEl?.value || "").trim().toLowerCase();
+    const url = String(urlEl?.value || "").trim();
+    if (!name || !keyword || !url) {
+      showToast(L("Fill in name, keyword, and search URL (%s)", "Remplissez le nom, le mot-clé et l'URL (%s)"));
+      return;
+    }
+    if (!/^https?:\/\//i.test(url) || (!url.includes("%s") && !url.includes("{searchTerms}"))) {
+      showToast(L("URL must start with https:// or http:// and contain %s or {searchTerms}", "L'URL doit commencer par https:// ou http:// et contenir %s ou {searchTerms}"));
+      return;
+    }
+    const slug = keyword.replace(/[^a-z0-9_-]/g, "") || ("custom_" + Date.now());
+    const id = "custom_" + slug;
+    try {
+      const res = await apiPost("/api/search_engines/upsert", {
+        id,
+        name,
+        keyword,
+        search_url_template: url,
+        enabled: true,
+        is_builtin: false,
+        show_in_one_off_bar: true
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data && data.ok) {
+        if (nameEl) nameEl.value = "";
+        if (kwEl) kwEl.value = "";
+        if (urlEl) urlEl.value = "";
+        await hydrateSearchEnginesFromApi();
+        showToast(L("Custom search engine saved", "Moteur de recherche personnalisé enregistré"));
+      } else {
+        showToast((data && data.error) || L("Invalid search engine", "Moteur de recherche invalide"));
+      }
+    } catch (_) {
+      showToast(L("Could not save custom search engine", "Impossible d'enregistrer le moteur"));
+    }
+  }
+
+  function renderStartupUrlsList() {
+    const list = document.getElementById("sg-startup-urls-list");
+    if (!list) return;
+    list.replaceChildren();
+    if (!Array.isArray(startupUrls) || startupUrls.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sg-row-desc";
+      empty.textContent = L("No startup pages configured yet.", "Aucune page de démarrage configurée.");
+      list.appendChild(empty);
+      return;
+    }
+    startupUrls.forEach((u, idx) => {
+      const row = document.createElement("div");
+      row.className = "sg-row";
+      row.style.padding = "6px 0";
+      row.style.borderBottom = "1px solid rgba(255,255,255,0.06)";
+
+      const txt = document.createElement("div");
+      txt.className = "sg-row-text";
+      const urlDiv = document.createElement("div");
+      urlDiv.className = "sg-row-desc";
+      urlDiv.style.wordBreak = "break-all";
+      urlDiv.textContent = u;
+      txt.appendChild(urlDiv);
+
+      const ctrl = document.createElement("div");
+      ctrl.className = "sg-row-ctrl";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-subtle sg-btn-sm";
+      delBtn.textContent = L("Remove", "Supprimer");
+      delBtn.addEventListener("click", () => removeStartupUrl(idx));
+      ctrl.appendChild(delBtn);
+
+      row.appendChild(txt);
+      row.appendChild(ctrl);
+      list.appendChild(row);
+    });
   }
 
   function syncStartupModeUI() {
+    const mode = (startupMode === "ntp" || startupMode === "specific_urls" || startupMode === "restore")
+      ? startupMode
+      : (restoreSessionEnabled ? "restore" : "ntp");
     const btn = document.getElementById("btn-restore-session");
     if (btn) {
-      btn.classList.toggle("on", !!restoreSessionEnabled);
-      btn.textContent = restoreSessionEnabled ? "ON" : "OFF";
+      btn.classList.toggle("on", mode === "restore");
+      btn.textContent = mode === "restore" ? "ON" : "OFF";
     }
     const rNtp = document.getElementById("sg-startup-ntp");
     const rRes = document.getElementById("sg-startup-restore");
-    if (rNtp) rNtp.checked = !restoreSessionEnabled;
-    if (rRes) rRes.checked = !!restoreSessionEnabled;
+    const rSpec = document.getElementById("sg-startup-specific");
+    if (rNtp) rNtp.checked = mode === "ntp";
+    if (rRes) rRes.checked = mode === "restore";
+    if (rSpec) rSpec.checked = mode === "specific_urls";
+    const panel = document.getElementById("sg-startup-urls-panel");
+    if (panel) panel.style.display = mode === "specific_urls" ? "flex" : "none";
+    renderStartupUrlsList();
   }
 
-  async function setRestoreSessionEnabled(nextVal) {
-    restoreSessionEnabled = !!nextVal;
+  async function persistStartupUrls() {
+    const res = await apiPost("/api/profile/update_prefs", {
+      startup_mode: startupMode,
+      startup_urls: startupUrls,
+      restore_session: startupMode === "restore"
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data && Array.isArray(data.startup_urls)) {
+      startupUrls = data.startup_urls;
+    }
     syncStartupModeUI();
-    await apiPost("/api/profile/update_prefs", { restore_session: restoreSessionEnabled });
-    if (restoreSessionEnabled) {
+    return res.ok && data && data.ok;
+  }
+
+  async function setStartupMode(nextMode) {
+    const cleanMode = (nextMode === "ntp" || nextMode === "specific_urls" || nextMode === "restore")
+      ? nextMode
+      : "restore";
+    startupMode = cleanMode;
+    restoreSessionEnabled = cleanMode === "restore";
+    syncStartupModeUI();
+    await apiPost("/api/profile/update_prefs", {
+      startup_mode: cleanMode,
+      restore_session: restoreSessionEnabled
+    });
+    if (cleanMode === "restore") {
       lastSavedTabsJson = "";
       persistOpenTabsIfEnabled(false);
       showToast(L("Automatic tab & video timestamp restore enabled", "Sauvegarde automatique des onglets et positions vidéo activée"));
+    } else if (cleanMode === "specific_urls") {
+      lastSavedTabsJson = "";
+      if (persistTabsTimer) {
+        clearTimeout(persistTabsTimer);
+        persistTabsTimer = null;
+      }
+      showToast(L("Startup set to specific pages", "Démarrage défini sur des pages spécifiques"));
     } else {
       lastSavedTabsJson = "";
       if (persistTabsTimer) {
@@ -4460,8 +4873,67 @@
     }
   }
 
+  async function addStartupUrl(rawUrl) {
+    let val = String(rawUrl || "").trim();
+    if (!val) return;
+    if (!/^https?:\/\//i.test(val) && val.includes(".") && !val.includes(" ")) {
+      val = "https://" + val;
+    }
+    if (!/^https?:\/\//i.test(val) || /\s/.test(val)) {
+      showToast(L("Enter a valid http:// or https:// URL", "Saisissez une URL http:// ou https:// valide"));
+      return;
+    }
+    if (startupUrls.length >= 20) {
+      showToast(L("Maximum 20 startup URLs reached", "Maximum de 20 URLs de démarrage atteint"));
+      return;
+    }
+    if (!startupUrls.includes(val)) {
+      startupUrls = startupUrls.concat([val]);
+    }
+    startupMode = "specific_urls";
+    restoreSessionEnabled = false;
+    const ok = await persistStartupUrls();
+    if (ok) {
+      const inp = document.getElementById("sg-startup-url-input");
+      if (inp) inp.value = "";
+      showToast(L("Startup page added", "Page de démarrage ajoutée"));
+    } else {
+      showToast(L("Invalid startup URL", "URL de démarrage invalide"));
+    }
+  }
+
+  async function removeStartupUrl(idx) {
+    if (idx < 0 || idx >= startupUrls.length) return;
+    startupUrls = startupUrls.filter((_, i) => i !== idx);
+    await persistStartupUrls();
+  }
+
+  async function useCurrentTabsAsStartupUrls() {
+    const current = [];
+    for (const t of tabs) {
+      const u = String(t && t.url ? t.url : "").trim();
+      if (/^https?:\/\//i.test(u) && !current.includes(u)) {
+        current.push(u);
+        if (current.length >= 20) break;
+      }
+    }
+    if (current.length === 0) {
+      showToast(L("No open web pages to add", "Aucun onglet web ouvert à ajouter"));
+      return;
+    }
+    startupUrls = current;
+    startupMode = "specific_urls";
+    restoreSessionEnabled = false;
+    await persistStartupUrls();
+    showToast(L(`Saved ${current.length} current page(s) for startup`, `${current.length} onglet(s) actuel(s) enregistré(s) pour le démarrage`));
+  }
+
+  async function setRestoreSessionEnabled(nextVal) {
+    await setStartupMode(nextVal ? "restore" : "ntp");
+  }
+
   async function toggleRestoreSession() {
-    await setRestoreSessionEnabled(!restoreSessionEnabled);
+    await setStartupMode(startupMode === "restore" ? "ntp" : "restore");
   }
 
   /* --- 4-MODE RAM TAB UNLOADER (LOW / MEDIUM 24H / HARD 1H30 / CUSTOM) --- */
@@ -6015,9 +6487,20 @@
     const k = String(e.key || "").toLowerCase();
     const code = String(e.code || "");
 
+    // Yield to user-remapped or explicitly unbound keybinds in the live keymap table.
+    if (typeof window.__sgHasUserKeybindOverride === "function" && window.__sgHasUserKeybindOverride(e)) {
+      return;
+    }
+
     if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (code === "F11" || e.key === "F11")) {
       e.preventDefault();
       handleBrowserShortcut("toggle_fullscreen", 0);
+    } else if ((!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (code === "F12" || e.key === "F12")) || (ctrl && e.shiftKey && (k === "i" || code === "KeyI"))) {
+      e.preventDefault();
+      handleBrowserShortcut("devtools_toggle", 0);
+    } else if (ctrl && e.shiftKey && (k === "c" || code === "KeyC")) {
+      e.preventDefault();
+      handleBrowserShortcut("devtools_inspect", 0);
     } else if (ctrl && e.shiftKey && (k === "t" || code === "KeyT")) {
       e.preventDefault();
       handleBrowserShortcut("reopen_closed_tab", 0);
@@ -6042,9 +6525,24 @@
     } else if ((ctrl && !e.shiftKey && (k === "l" || code === "KeyL")) || (alt && !e.shiftKey && (k === "d" || code === "KeyD")) || (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && code === "F6")) {
       e.preventDefault();
       handleBrowserShortcut("focus_omnibar", 0);
-    } else if ((ctrl && !e.shiftKey && (k === "r" || code === "KeyR")) || (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && code === "F5")) {
+    } else if ((ctrl && e.shiftKey && (k === "r" || code === "KeyR")) || (ctrl && !e.shiftKey && (code === "F5" || e.key === "F5"))) {
+      e.preventDefault();
+      handleBrowserShortcut("hard_reload_tab", 0);
+    } else if ((ctrl && !e.shiftKey && (k === "r" || code === "KeyR")) || (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (code === "F5" || e.key === "F5"))) {
       e.preventDefault();
       handleBrowserShortcut("reload_tab", 0);
+    } else if (ctrl && !e.shiftKey && (k === "p" || code === "KeyP")) {
+      e.preventDefault();
+      handleBrowserShortcut("print_page", 0);
+    } else if (ctrl && !e.shiftKey && (k === "u" || code === "KeyU")) {
+      e.preventDefault();
+      handleBrowserShortcut("view_source", 0);
+    } else if (ctrl && !e.shiftKey && (k === "s" || code === "KeyS")) {
+      e.preventDefault();
+      handleBrowserShortcut("save_page", 0);
+    } else if (ctrl && e.shiftKey && (k === "delete" || code === "Delete")) {
+      e.preventDefault();
+      handleBrowserShortcut("open_clear_data", 0);
     } else if (ctrl && !e.shiftKey && (k === "d" || code === "KeyD")) {
       e.preventDefault();
       handleBrowserShortcut("toggle_bookmark", 0);
@@ -9316,6 +9814,13 @@
         currentBookmarks = st.bookmarks || [];
         if (Array.isArray(st.bookmarks_bar_tree)) bookmarksBarTree = st.bookmarks_bar_tree;
         restoreSessionEnabled = !!st.restore_session;
+        startupMode = (st.startup_mode === "ntp" || st.startup_mode === "restore" || st.startup_mode === "specific_urls")
+          ? st.startup_mode
+          : (restoreSessionEnabled ? "restore" : "ntp");
+        restoreSessionEnabled = startupMode === "restore";
+        startupUrls = Array.isArray(st.startup_urls)
+          ? st.startup_urls.filter((u) => typeof u === "string" && /^https?:\/\//i.test(u.trim())).slice(0, 20)
+          : [];
         privateMode = !!st.private_browsing;
         const bootLang = (st.language === "fr") ? "fr" : "en";
         if (bootLang !== "en") {
@@ -9334,11 +9839,15 @@
         applyCosmicTheme(st.theme_id || "singularity");
         applyPrivateWindowChrome(privateMode);
         const eng = st.default_search_engine || "ecosia";
+        defaultPrivateSearchEngine = st.private_search_engine || eng || "ddg";
         onboardEngine = eng;
         const se = document.getElementById("search-engine");
         const ge = document.getElementById("gen-engine-select");
+        const pe = document.getElementById("gen-private-engine-select");
         if (se) { se.value = eng; if (window.__sgRefreshSelect) window.__sgRefreshSelect(se); }
         if (ge) { ge.value = eng; if (window.__sgRefreshSelect) window.__sgRefreshSelect(ge); }
+        if (pe) { pe.value = defaultPrivateSearchEngine; if (window.__sgRefreshSelect) window.__sgRefreshSelect(pe); }
+        hydrateSearchEnginesFromApi();
         syncStartupModeUI();
         syncAppearanceLiveToggles();
         hydrateVisualRegistrySettings(false, true);
@@ -9350,6 +9859,7 @@
 
         let restoredCount = 0;
         let restoredActiveMedia = 0;
+        let openedSpecificStartupUrls = false;
         const restoredWins = Math.floor(Number(st.restored_windows_count || 0));
         const isDetachedHandoff = !!st.is_detached_handoff;
         const preBootManualTabs = tabs.filter(t => !!t.url || t.id !== 1);
@@ -9405,6 +9915,30 @@
             restoredActiveMedia = activeRestoredTab.mediaTimeSec;
             lastSavedTabsJson = JSON.stringify(buildSaveTabsPayload());
           }
+        } else if (startupMode === "specific_urls" && startupUrls.length > 0 && !privateMode && !isDetachedHandoff && !hadUserTabs) {
+          const now = Date.now();
+          const specificTabs = startupUrls.map((u, idx) => ({
+            id: nextTabId++,
+            title: deriveTitleFromUrl(u),
+            url: u,
+            mediaTimeSec: 0,
+            scrollY: 0,
+            groupId: null,
+            faviconUrl: "",
+            lastActiveAt: now,
+            unloaded: idx !== 0,
+            pinned: false,
+            startPaused: false,
+            isPrivate: false,
+            drmEngine: false,
+            drmService: null
+          }));
+          if (specificTabs.length > 0) {
+            tabs = specificTabs;
+            activeTabId = specificTabs[0].id;
+            restoredCount = tabs.length;
+            openedSpecificStartupUrls = true;
+          }
         }
 
         if (!st.onboarding_completed || !st.tutorial_v1_completed) {
@@ -9416,7 +9950,7 @@
           } else {
             syncViewportToActiveTab("activate");
           }
-          if (!isDetachedHandoff) {
+          if (!isDetachedHandoff && !openedSpecificStartupUrls) {
             const mediaNote = restoredActiveMedia >= 3
               ? L(` · video paused at ${formatMediaTimestamp(restoredActiveMedia)}`, ` · vidéo en pause à ${formatMediaTimestamp(restoredActiveMedia)}`)
               : "";
@@ -10279,8 +10813,15 @@
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goAbout(); }
       });
     }
-    onId("sg-startup-ntp", "change", (e) => { if (e.currentTarget.checked) setRestoreSessionEnabled(false); });
-    onId("sg-startup-restore", "change", (e) => { if (e.currentTarget.checked) setRestoreSessionEnabled(true); });
+    onId("sg-startup-ntp", "change", (e) => { if (e.currentTarget.checked) setStartupMode("ntp"); });
+    onId("sg-startup-restore", "change", (e) => { if (e.currentTarget.checked) setStartupMode("restore"); });
+    onId("sg-startup-specific", "change", (e) => { if (e.currentTarget.checked) setStartupMode("specific_urls"); });
+    onClick("btn-startup-url-add", () => {
+      const inp = document.getElementById("sg-startup-url-input");
+      if (inp) addStartupUrl(inp.value);
+    });
+    onEnter("sg-startup-url-input", (el) => addStartupUrl(el.value));
+    onClick("btn-startup-use-current", () => useCurrentTabsAsStartupUrls());
 
     onClick("sg-toggle-vertical-tabs", async () => {
       if (window.__v3 && window.__v3.toggleVerticalTabs) {
@@ -10337,6 +10878,9 @@
     onClick("btn-trigger-update", () => triggerUpdate());
     onId("gen-language-select", "change", (e) => selectLanguage(e.currentTarget.value));
     onId("gen-engine-select", "change", (e) => saveDefaultEngine(e.currentTarget.value));
+    onId("gen-private-engine-select", "change", (e) => savePrivateSearchEngine(e.currentTarget.value));
+    onClick("btn-se-add", () => addCustomSearchEngineFromForm());
+    onEnter("sg-se-url", () => addCustomSearchEngineFromForm());
     onClick("btn-restore-session", () => toggleRestoreSession());
     document.querySelectorAll("[data-reopen-tuto]").forEach(el => {
       el.addEventListener("click", () => reopenTutorialAtStep(Number(el.dataset.reopenTuto)));
@@ -18221,6 +18765,7 @@
 
     function rebuildUserKeybindMap(kb) {
       userKeybindMap.clear();
+      const overriddenCombos = new Set();
       const bindings = (kb && kb.bindings) || {};
       const overrides = (kb && kb.user_overrides) || {};
       for (const [cmdId, combo] of Object.entries(bindings)) {
@@ -18230,10 +18775,19 @@
       }
       for (const [cmdId, combo] of Object.entries(overrides)) {
         const norm = normalizeComboString(combo);
-        if (norm) userKeybindMap.set(norm, cmdId);
+        if (norm) {
+          userKeybindMap.set(norm, cmdId);
+          overriddenCombos.add(norm);
+        }
       }
+      userKeybindMap._overriddenCombos = overriddenCombos;
     }
     window.__sgRebuildUserKeybindMap = rebuildUserKeybindMap;
+    window.__sgHasUserKeybindOverride = function (e) {
+      if (!userKeybindMap._overriddenCombos || userKeybindMap._overriddenCombos.size === 0) return false;
+      const combo = normalizeEventToCombo(e).toLowerCase();
+      return !!combo && userKeybindMap._overriddenCombos.has(combo);
+    };
 
     function cancelActiveKeybindCapture(restoreLabel = true) {
       if (!activeKeybindCapture) return false;
@@ -19153,7 +19707,7 @@
       }).catch(() => {});
 
       window.addEventListener("keydown", (e) => {
-        if (activeKeybindCapture || (tutorialMandatoryLock && anyModalOpen())) return;
+        if (e.defaultPrevented || activeKeybindCapture || (tutorialMandatoryLock && anyModalOpen())) return;
         const ae = document.activeElement;
         const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
         if (ae && (tag === "INPUT" || tag === "TEXTAREA" || ae.isContentEditable) && !e.ctrlKey && !e.altKey && !e.metaKey) return;

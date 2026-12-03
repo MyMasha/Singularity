@@ -94,13 +94,75 @@ pub(super) fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let Ok(entry) = serde_json::from_value::<SearchEngineEntry>(body) else {
+            let Ok(mut entry) = serde_json::from_value::<SearchEngineEntry>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid SearchEngineEntry JSON"));
             };
+            entry.id = entry.id.trim().to_string();
+            entry.name = entry.name.trim().to_string();
+            entry.keyword = entry.keyword.trim().to_ascii_lowercase();
+            if entry.id.is_empty()
+                || entry.id.len() > 64
+                || !entry
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Some(err_json("400 Bad Request", "Invalid search engine id."));
+            }
+            if entry.name.is_empty()
+                || entry.name.len() > 80
+                || entry.name.chars().any(|c| c.is_control())
+            {
+                return Some(err_json("400 Bad Request", "Invalid search engine name."));
+            }
+            if entry.keyword.is_empty()
+                || entry.keyword.len() > 32
+                || entry
+                    .keyword
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Some(err_json("400 Bad Request", "Invalid search engine keyword."));
+            }
+            match crate::shell::validate_search_engine_url_template(&entry.search_url_template) {
+                Ok(valid_url) => entry.search_url_template = valid_url,
+                Err(msg) => return Some(err_json("400 Bad Request", msg)),
+            }
+            if let Some(ref suggest_raw) = entry.suggest_url_template {
+                let st = suggest_raw.trim();
+                if st.is_empty() {
+                    entry.suggest_url_template = None;
+                } else {
+                    let valid_scheme = (st.len() > 8 && st[..8].eq_ignore_ascii_case("https://"))
+                        || (st.len() > 7 && st[..7].eq_ignore_ascii_case("http://"));
+                    if !valid_scheme
+                        || st.len() > 2048
+                        || st.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
+                    {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Suggest URL template must use https:// or http://.",
+                        ));
+                    }
+                    entry.suggest_url_template = Some(st.to_string());
+                }
+            }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = shell.omnibox.search_engines.remove_engine(&entry.id);
-            match shell.omnibox.search_engines.add_engine(entry) {
-                Ok(()) => ok_true(),
+            let res = if shell.omnibox.search_engines.get_engine(&entry.id).is_some() {
+                shell.omnibox.search_engines.update_engine(entry)
+            } else {
+                shell.omnibox.search_engines.add_engine(entry)
+            };
+            match res {
+                Ok(()) => {
+                    let _ = shell.save_search_engines();
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "engines": shell.omnibox.search_engines.engines,
+                        "default_normal": shell.omnibox.search_engines.default_engine(false),
+                        "default_private": shell.omnibox.search_engines.default_engine(true),
+                    }))
+                }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
@@ -109,10 +171,13 @@ pub(super) fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.omnibox.search_engines.remove_engine(id) {
-                Ok(_) => ok_true(),
+                Ok(_) => {
+                    let _ = shell.save_search_engines();
+                    ok_true()
+                }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
@@ -121,14 +186,41 @@ pub(super) fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let is_private = body
                 .get("private")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell.omnibox.search_engines.set_default_engine(id, is_private) {
-                Ok(()) => ok_true(),
+            let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_some() {
+                raw_id.to_string()
+            } else if raw_id.eq_ignore_ascii_case("ddg")
+                && shell.omnibox.search_engines.get_engine("duckduckgo").is_some()
+            {
+                "duckduckgo".to_string()
+            } else {
+                raw_id.to_string()
+            };
+            match shell
+                .omnibox
+                .search_engines
+                .set_default_engine(&resolved_id, is_private)
+            {
+                Ok(()) => {
+                    let _ = shell.save_search_engines();
+                    let profile_eng = if resolved_id == "duckduckgo" {
+                        "ddg".to_string()
+                    } else {
+                        resolved_id
+                    };
+                    if is_private {
+                        shell.roaming.profile.private_search_engine = profile_eng;
+                    } else {
+                        shell.roaming.profile.default_search_engine = profile_eng;
+                    }
+                    let _ = shell.roaming.save_profile();
+                    ok_true()
+                }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }

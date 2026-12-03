@@ -662,6 +662,13 @@ fn default_zoom_percent() -> u16 {
     100
 }
 
+fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub onboarding_completed: bool,
@@ -676,12 +683,12 @@ pub struct UserProfile {
     #[serde(default)]
     pub power_saver_mode: bool,
     pub default_search_engine: String,
-    #[serde(default)]
-    pub private_search_engine: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
+    pub private_search_engine: String,
     #[serde(default = "default_startup_mode")]
     pub startup_mode: String,
-    #[serde(default)]
-    pub startup_custom_urls: Vec<String>,
+    #[serde(default, alias = "startup_custom_urls")]
+    pub startup_urls: Vec<String>,
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
     #[serde(default)]
@@ -754,9 +761,9 @@ impl Default for UserProfile {
             surface_mode: default_surface_mode(),
             power_saver_mode: false,
             default_search_engine: "ddg".to_string(),
-            private_search_engine: Some("ddg".to_string()),
+            private_search_engine: "ddg".to_string(),
             startup_mode: default_startup_mode(),
-            startup_custom_urls: Vec::new(),
+            startup_urls: Vec::new(),
             restore_session: true,
             session_restore_v2_migrated: true,
             active_tab_index: 0,

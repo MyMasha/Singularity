@@ -5493,6 +5493,81 @@ wrap_download_handler! {
     }
 }
 
+fn vk_to_keybind_name(vk: i32) -> Option<&'static str> {
+    match vk {
+        0x08 => Some("Backspace"),
+        0x09 => Some("Tab"),
+        0x0D => Some("Enter"),
+        0x1B => Some("Escape"),
+        0x20 => Some("Space"),
+        0x21 => Some("PageUp"),
+        0x22 => Some("PageDown"),
+        0x23 => Some("End"),
+        0x24 => Some("Home"),
+        0x25 => Some("ArrowLeft"),
+        0x26 => Some("ArrowUp"),
+        0x27 => Some("ArrowRight"),
+        0x28 => Some("ArrowDown"),
+        0x2D => Some("Insert"),
+        0x2E => Some("Delete"),
+        0x30 | 0x60 => Some("0"),
+        0x31 | 0x61 => Some("1"),
+        0x32 | 0x62 => Some("2"),
+        0x33 | 0x63 => Some("3"),
+        0x34 | 0x64 => Some("4"),
+        0x35 | 0x65 => Some("5"),
+        0x36 | 0x66 => Some("6"),
+        0x37 | 0x67 => Some("7"),
+        0x38 | 0x68 => Some("8"),
+        0x39 | 0x69 => Some("9"),
+        0x41 => Some("A"),
+        0x42 => Some("B"),
+        0x43 => Some("C"),
+        0x44 => Some("D"),
+        0x45 => Some("E"),
+        0x46 => Some("F"),
+        0x47 => Some("G"),
+        0x48 => Some("H"),
+        0x49 => Some("I"),
+        0x4A => Some("J"),
+        0x4B => Some("K"),
+        0x4C => Some("L"),
+        0x4D => Some("M"),
+        0x4E => Some("N"),
+        0x4F => Some("O"),
+        0x50 => Some("P"),
+        0x51 => Some("Q"),
+        0x52 => Some("R"),
+        0x53 => Some("S"),
+        0x54 => Some("T"),
+        0x55 => Some("U"),
+        0x56 => Some("V"),
+        0x57 => Some("W"),
+        0x58 => Some("X"),
+        0x59 => Some("Y"),
+        0x5A => Some("Z"),
+        0x6B => Some("+"),
+        0x6D | 0xBD => Some("-"),
+        0x70 => Some("F1"),
+        0x71 => Some("F2"),
+        0x72 => Some("F3"),
+        0x73 => Some("F4"),
+        0x74 => Some("F5"),
+        0x75 => Some("F6"),
+        0x76 => Some("F7"),
+        0x77 => Some("F8"),
+        0x78 => Some("F9"),
+        0x79 => Some("F10"),
+        0x7A => Some("F11"),
+        0x7B => Some("F12"),
+        0xBB => Some("="),
+        0xBC => Some(","),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        _ => None,
+    }
+}
+
 wrap_keyboard_handler! {
     struct SingularityKeyboardHandler {
         cfg: ClientConfig,
@@ -5595,6 +5670,49 @@ wrap_keyboard_handler! {
             }
             if self.cfg.is_standalone_popup {
                 return 0;
+            }
+
+            // Consult the global user keybind snapshot (`shell.keybinds`) BEFORE hardcoded CEF shortcuts
+            // so user remaps, unbinds, and preset switches apply seamlessly inside web tabs.
+            if !self.cfg.is_ui && self.cfg.tab_id != 0 && !altgr {
+                if let Some(key_name) = vk_to_keybind_name(vk) {
+                    match crate::shell::resolve_global_cef_keybind(
+                        ctrl, alt, shift, meta, key_name,
+                    ) {
+                        crate::shell::CefKeybindDecision::DispatchCommand(cmd_id) => {
+                            let resolved =
+                                crate::shell::map_keybind_command_to_cef_shortcut(&cmd_id);
+                            let action = match resolved {
+                                crate::shell::CefResolvedShortcut::Native(native) => {
+                                    native.to_string()
+                                }
+                                crate::shell::CefResolvedShortcut::UiShortcut { action, index } => {
+                                    let payload = match index {
+                                        Some(n) => serde_json::json!({
+                                            "k": "shortcut",
+                                            "a": action,
+                                            "n": n
+                                        }),
+                                        None => serde_json::json!({
+                                            "k": "shortcut",
+                                            "a": action
+                                        }),
+                                    };
+                                    format!("ui_shortcut:{payload}")
+                                }
+                            };
+                            (self.cfg.sink)(CefCallbackEvent::NativeShortcut {
+                                tab_id: self.cfg.tab_id,
+                                action,
+                            });
+                            return 1;
+                        }
+                        crate::shell::CefKeybindDecision::Suppressed => {
+                            return 0;
+                        }
+                        crate::shell::CefKeybindDecision::FallbackToDefault => {}
+                    }
+                }
             }
 
             // Native navigation, zoom, DevTools, print & mute shortcuts (dispatched via `NativeShortcut`).

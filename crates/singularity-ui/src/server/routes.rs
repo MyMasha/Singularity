@@ -664,6 +664,72 @@ fn build_bookmarks_bar_tree<'a>(
     items
 }
 
+fn sanitize_startup_urls(arr: &[serde_json::Value]) -> Result<Vec<String>, &'static str> {
+    let mut out: Vec<String> = Vec::with_capacity(arr.len().min(20));
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err("Invalid startup_urls entry: expected string.");
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 2048
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err("Invalid startup URL: must be <= 2048 chars with no whitespace or control characters.");
+        }
+        let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            &trimmed[8..]
+        } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            &trimmed[7..]
+        } else {
+            return Err("Invalid startup URL: only http:// and https:// URLs are allowed.");
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid startup URL: missing host.");
+        }
+        if !out.iter().any(|u| u == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sync_omnibox_default_engine(shell: &mut SingularityBrowserShell, eng: &str, is_private: bool) {
+    let trimmed = eng.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let resolved = if shell.omnibox.search_engines.get_engine(trimmed).is_some() {
+        trimmed.to_string()
+    } else if trimmed.eq_ignore_ascii_case("ddg")
+        && shell
+            .omnibox
+            .search_engines
+            .get_engine("duckduckgo")
+            .is_some()
+    {
+        "duckduckgo".to_string()
+    } else {
+        return;
+    };
+    if shell
+        .omnibox
+        .search_engines
+        .set_default_engine(&resolved, is_private)
+        .is_ok()
+    {
+        let _ = shell.save_search_engines();
+    }
+}
+
 fn apply_extended_profile_prefs(
     body: &serde_json::Value,
     shell: &mut SingularityBrowserShell,
@@ -709,6 +775,34 @@ fn apply_extended_profile_prefs(
         } else if let Some(raw) = iv.as_str() {
             shell.roaming.profile.ignored_update_version = validate_ignored_update_version(raw)?;
         }
+    }
+    if let Some(pse) = body.get("private_search_engine") {
+        if pse.is_null() {
+            shell.roaming.profile.private_search_engine.clear();
+        } else if let Some(raw) = pse.as_str() {
+            let clean = raw.trim();
+            if clean.len() > 64 || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err("Invalid private_search_engine identifier.");
+            }
+            shell.roaming.profile.private_search_engine = clean.to_string();
+            sync_omnibox_default_engine(shell, clean, true);
+        }
+    }
+    if let Some(mode_val) = body.get("startup_mode") {
+        let Some(mode) = mode_val.as_str() else {
+            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
+        };
+        if !matches!(mode, "ntp" | "restore" | "specific_urls") {
+            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
+        }
+        shell.roaming.profile.startup_mode = mode.to_string();
+        shell.roaming.profile.restore_session = mode == "restore";
+    }
+    if let Some(urls_val) = body.get("startup_urls") {
+        let Some(arr) = urls_val.as_array() else {
+            return Err("Invalid startup_urls; expected JSON array.");
+        };
+        shell.roaming.profile.startup_urls = sanitize_startup_urls(arr)?;
     }
     if let Some(arr) = body
         .get("adblock_disabled_domains")
@@ -1414,6 +1508,9 @@ fn dispatch_state_and_profile_routes(
                 ask_where_to_save: bool,
                 auto_open_safe_extensions: &'a [String],
                 default_search_engine: &'a str,
+                private_search_engine: &'a str,
+                startup_mode: &'a str,
+                startup_urls: &'a [String],
                 restore_session: bool,
                 tab_unload_mode: &'a str,
                 tab_unload_custom_minutes: u64,
@@ -1606,6 +1703,13 @@ fn dispatch_state_and_profile_routes(
                                     .profile
                                     .default_search_engine
                                     .as_str(),
+                                private_search_engine: shell
+                                    .roaming
+                                    .profile
+                                    .private_search_engine
+                                    .as_str(),
+                                startup_mode: shell.roaming.profile.startup_mode.as_str(),
+                                startup_urls: shell.roaming.profile.startup_urls.as_slice(),
                                 restore_session: shell.roaming.profile.restore_session,
                                 tab_unload_mode: shell.roaming.profile.tab_unload_mode.as_str(),
                                 tab_unload_custom_minutes: shell
@@ -1827,7 +1931,9 @@ fn dispatch_state_and_profile_routes(
                 }
                 if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
                     if !eng.trim().is_empty() {
-                        shell.roaming.profile.default_search_engine = eng.trim().to_string();
+                        let clean = eng.trim();
+                        shell.roaming.profile.default_search_engine = clean.to_string();
+                        sync_omnibox_default_engine(&mut shell, clean, false);
                     }
                 }
                 if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
@@ -1840,6 +1946,13 @@ fn dispatch_state_and_profile_routes(
                 }
                 if let Some(rs) = body.get("restore_session").and_then(|v| v.as_bool()) {
                     shell.roaming.profile.restore_session = rs;
+                    if body.get("startup_mode").is_none() {
+                        if rs {
+                            shell.roaming.profile.startup_mode = "restore".to_string();
+                        } else if shell.roaming.profile.startup_mode == "restore" {
+                            shell.roaming.profile.startup_mode = "ntp".to_string();
+                        }
+                    }
                 }
                 if let Some(pb) = private_mode_update {
                     shell.private_browsing_active = pb;
@@ -1869,6 +1982,11 @@ fn dispatch_state_and_profile_routes(
                         "theme_id": shell.roaming.profile.theme_id,
                         "surface_mode": shell.roaming.profile.surface_mode,
                         "power_saver_mode": shell.roaming.profile.power_saver_mode,
+                        "default_search_engine": shell.roaming.profile.default_search_engine,
+                        "private_search_engine": shell.roaming.profile.private_search_engine,
+                        "startup_mode": shell.roaming.profile.startup_mode,
+                        "startup_urls": shell.roaming.profile.startup_urls,
+                        "restore_session": shell.roaming.profile.restore_session,
                         "download_dir": shell.roaming.profile.download_dir,
                         "effective_download_dir": eff_dl,
                         "ask_where_to_save": shell.roaming.profile.ask_where_to_save,
@@ -4849,6 +4967,9 @@ mod opt09_routes_tests {
             "ask_where_to_save",
             "auto_open_safe_extensions",
             "default_search_engine",
+            "private_search_engine",
+            "startup_mode",
+            "startup_urls",
             "restore_session",
             "tab_unload_mode",
             "tab_unload_custom_minutes",
@@ -5116,6 +5237,109 @@ mod opt09_routes_tests {
             assert_eq!(loaded.len(), 1);
             assert_eq!(loaded[0].filename, "keep_me.pdf");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat14_startup_specific_urls_and_private_search_engine_prefs() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-feat14-prefs-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let port = 54414u16;
+        let cfg = ServerConfig::new(port);
+        let wid = "win-feat14";
+
+        // 1. Valid update: startup_mode=specific_urls, startup_urls, private_search_engine
+        let ok_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/update_prefs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "startup_mode": "specific_urls",
+                    "startup_urls": [
+                        "https://example.com",
+                        "http://rust-lang.org/learn",
+                        "https://example.com"
+                    ],
+                    "private_search_engine": "startpage"
+                }))
+                .unwrap(),
+            ),
+        };
+        let ok_resp = dispatch_http_request(&ok_req, &cfg, &shell);
+        assert_eq!(ok_resp.status, "200 OK");
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_resp.body).unwrap();
+        assert_eq!(ok_json["startup_mode"], "specific_urls");
+        assert_eq!(ok_json["restore_session"], false);
+        assert_eq!(ok_json["private_search_engine"], "startpage");
+        assert_eq!(
+            ok_json["startup_urls"],
+            serde_json::json!(["https://example.com", "http://rust-lang.org/learn"])
+        );
+
+        // 2. Verify /api/state exposes startup_mode, startup_urls, private_search_engine
+        let state_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/state".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(Vec::new()),
+        };
+        let state_resp = dispatch_http_request(&state_req, &cfg, &shell);
+        assert_eq!(state_resp.status, "200 OK");
+        let state_json: serde_json::Value = serde_json::from_slice(&state_resp.body).unwrap();
+        assert_eq!(state_json["startup_mode"], "specific_urls");
+        assert_eq!(state_json["private_search_engine"], "startpage");
+        assert_eq!(
+            state_json["startup_urls"],
+            serde_json::json!(["https://example.com", "http://rust-lang.org/learn"])
+        );
+
+        // 3. Reject invalid startup_mode and unsafe URL schemes
+        for bad_body in [
+            serde_json::json!({ "startup_mode": "unknown_mode" }),
+            serde_json::json!({ "startup_urls": ["javascript:alert(1)"] }),
+            serde_json::json!({ "startup_urls": ["file:///etc/passwd"] }),
+        ] {
+            let bad_req = ParsedHttpRequest {
+                method: "POST".to_string(),
+                path: "/api/profile/update_prefs".to_string(),
+                query: String::new(),
+                headers: authed_headers(port, &cfg, Some(wid)),
+                body: Zeroizing::new(serde_json::to_vec(&bad_body).unwrap()),
+            };
+            let bad_resp = dispatch_http_request(&bad_req, &cfg, &shell);
+            assert_eq!(bad_resp.status, "400 Bad Request");
+        }
+
+        // 4. Max 20 URLs cap
+        let many_urls: Vec<String> = (1..=25)
+            .map(|i| format!("https://site{i}.example.com"))
+            .collect();
+        let cap_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/update_prefs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({ "startup_urls": many_urls })).unwrap(),
+            ),
+        };
+        let cap_resp = dispatch_http_request(&cap_req, &cfg, &shell);
+        assert_eq!(cap_resp.status, "200 OK");
+        let cap_json: serde_json::Value = serde_json::from_slice(&cap_resp.body).unwrap();
+        assert_eq!(cap_json["startup_urls"].as_array().unwrap().len(), 20);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
