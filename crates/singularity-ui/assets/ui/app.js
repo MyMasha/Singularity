@@ -10018,6 +10018,14 @@
           if (inp) inp.value = targetUrl;
         }
         if (typeof navigateInput === "function") navigateInput(targetUrl);
+      } else if (it.kind === "search_suggestion" && it.title) {
+        if (ctx && ctx.inputEl) {
+          ctx.inputEl.value = ctx.isTopBar ? it.title : "";
+        } else {
+          const inp = byId("omnibar-input");
+          if (inp) inp.value = it.title;
+        }
+        if (typeof navigateInput === "function") navigateInput(it.title);
       }
     }
 
@@ -10027,6 +10035,10 @@
       const state = {
         timer: null,
         abort: null,
+        remoteTimer: null,
+        remoteAbort: null,
+        remoteSeq: 0,
+        pendingRemote: null,
         seq: 0,
         idx: -1,
         items: [],
@@ -10043,10 +10055,54 @@
         }
       };
 
+      const abortRemoteInFlight = () => {
+        clearTimeout(state.remoteTimer);
+        state.remoteTimer = null;
+        if (state.remoteAbort) {
+          try { state.remoteAbort.abort(); } catch (_) {}
+          state.remoteAbort = null;
+        }
+      };
+
+      const shouldFetchRemoteSuggest = (rawVal) => {
+        const omniPrefs = (typeof window !== "undefined" && window.__sgOmniPrefs) || {};
+        if (!omniPrefs.search_autocomplete || omniPrefs.inline_enabled === false) return false;
+        if (typeof privateMode !== "undefined" && privateMode) return false;
+        const q = String(rawVal || "").trim();
+        if (q.length < 2 || q.length > 160) return false;
+        if (q.startsWith("!") || q.startsWith("@") || q.startsWith(">")) return false;
+        if (q.includes("://")) return false;
+        const lower = q.toLowerCase();
+        if (
+          lower === "localhost" ||
+          lower.startsWith("localhost:") ||
+          lower.startsWith("localhost/") ||
+          lower.includes(".localhost") ||
+          lower.startsWith("browser:") ||
+          lower.startsWith("singularity:") ||
+          lower.startsWith("chrome:") ||
+          lower.startsWith("about:") ||
+          lower.startsWith("file:") ||
+          lower.startsWith("data:") ||
+          lower.startsWith("javascript:") ||
+          lower.startsWith("mailto:") ||
+          lower.startsWith("www.")
+        ) {
+          return false;
+        }
+        if (!/\s/.test(q) && /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(q)) {
+          return false;
+        }
+        return true;
+      };
+
       const closeDropdown = () => {
         clearTimeout(state.timer);
         state.timer = null;
         abortInFlight();
+        abortRemoteInFlight();
+        state.remoteSeq++;
+        state.pendingRemote = null;
         const wasOpen = dropdownEl.classList.contains("open");
         dropdownEl.classList.remove("open");
         state.idx = -1;
@@ -10068,7 +10124,9 @@
         rows[state.idx]?.scrollIntoView({ block: "nearest" });
         const picked = state.items[state.idx];
         if (picked) {
-          const preview = picked.url || picked.target_url || picked.title || "";
+          const preview = (picked.kind === "search_suggestion" || picked.kind === "search")
+            ? (picked.title || picked.url || picked.target_url || "")
+            : (picked.url || picked.target_url || picked.title || "");
           if (preview && picked.kind !== "instant_answer") {
             inputEl.value = preview;
             state.activeInline = "";
@@ -10106,6 +10164,90 @@
         state.activeInline = completed;
       };
 
+      const createOmniItemRow = (it, i, bmKeys) => {
+        const row = mk("div", "omni-item");
+        row.setAttribute("role", "option");
+        row.appendChild(createOmniLeadingIconNode(it));
+        const main = mk("div", "omni-item-main");
+        main.appendChild(mk("div", "omni-item-title", it.title || it.text || it.url || ""));
+        main.appendChild(mk("div", "omni-item-sub", it.subtitle || it.url || ""));
+        row.appendChild(main);
+
+        const right = mk("div", "omni-item-right");
+        const itemUrl = it.url || it.target_url || "";
+        const isBm = !!(it.is_bookmark || it.kind === "bookmark" || (itemUrl && bmKeys.has(normalizeCanonicalUrlKey(itemUrl))));
+        if (isBm) {
+          right.appendChild(createInlineStarSvg("omni-star-badge"));
+        }
+        right.appendChild(mk("span", "omni-badge", labelForOmniKind(it.kind)));
+        row.appendChild(right);
+
+        row.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          activateOmniboxSuggestion(it, { inputEl, isTopBar, closeDropdown });
+        });
+        row.dataset.idx = String(i);
+        return row;
+      };
+
+      const mergeRemoteSuggestions = (typedVal, remoteItems) => {
+        if (!Array.isArray(remoteItems) || !remoteItems.length) return;
+        if (!shouldFetchRemoteSuggest(typedVal)) return;
+        if (state.lastTyped !== typedVal) return;
+        if (document.activeElement !== inputEl) return;
+
+        const existingTitles = new Set();
+        const existingUrls = new Set();
+        for (const it of state.items) {
+          if (!it) continue;
+          const t = String(it.title || it.text || "").trim().toLowerCase();
+          if (t) existingTitles.add(t);
+          const u = it.url || it.target_url || "";
+          if (u) existingUrls.add(normalizeCanonicalUrlKey(u));
+        }
+
+        const toAppend = [];
+        for (const cand of remoteItems) {
+          if (toAppend.length >= 5) break;
+          if (!cand) continue;
+          const title = String(cand.title || "").trim();
+          if (!title) continue;
+          const normTitle = title.toLowerCase();
+          const url = String(cand.url || cand.target_url || "").trim();
+          const normUrl = url ? normalizeCanonicalUrlKey(url) : "";
+          if (existingTitles.has(normTitle) || (normUrl && existingUrls.has(normUrl))) {
+            continue;
+          }
+          existingTitles.add(normTitle);
+          if (normUrl) existingUrls.add(normUrl);
+          toAppend.push({
+            kind: "search_suggestion",
+            title,
+            subtitle: cand.subtitle || "Search suggestion",
+            url,
+            __remoteSuggest: true
+          });
+        }
+        if (!toAppend.length) return;
+
+        // Append at the bottom without replacing existing rows or disturbing state.idx (selectedIndex).
+        const bmKeys = buildBookmarkKeySet();
+        const startIdx = state.items.length;
+        for (let k = 0; k < toAppend.length; k++) {
+          const item = toAppend[k];
+          const idx = startIdx + k;
+          state.items.push(item);
+          dropdownEl.appendChild(createOmniItemRow(item, idx, bmKeys));
+        }
+        if (isTopBar) {
+          omniItems = state.items;
+        }
+        if (!dropdownEl.classList.contains("open")) {
+          dropdownEl.classList.add("open");
+          if (isTopBar) syncOverlayState(false);
+        }
+      };
+
       const renderDropdown = (resp, typedVal) => {
         dropdownEl.replaceChildren();
         const omniPrefs = window.__sgOmniPrefs || {};
@@ -10133,37 +10275,18 @@
         if (resp && resp.inline_completion) {
           applyInlineCompletion(typedVal, resp.inline_completion);
         }
+        const bmKeys = buildBookmarkKeySet();
+        state.items.forEach((it, i) => {
+          dropdownEl.appendChild(createOmniItemRow(it, i, bmKeys));
+        });
+        if (state.pendingRemote && state.pendingRemote.query === typedVal) {
+          mergeRemoteSuggestions(typedVal, state.pendingRemote.items);
+        }
         if (!state.items.length) {
           dropdownEl.classList.remove("open");
           if (isTopBar) syncOverlayState(false);
           return;
         }
-        const bmKeys = buildBookmarkKeySet();
-        state.items.forEach((it, i) => {
-          const row = mk("div", "omni-item");
-          row.setAttribute("role", "option");
-          row.appendChild(createOmniLeadingIconNode(it));
-          const main = mk("div", "omni-item-main");
-          main.appendChild(mk("div", "omni-item-title", it.title || it.text || it.url || ""));
-          main.appendChild(mk("div", "omni-item-sub", it.subtitle || it.url || ""));
-          row.appendChild(main);
-
-          const right = mk("div", "omni-item-right");
-          const itemUrl = it.url || it.target_url || "";
-          const isBm = !!(it.is_bookmark || it.kind === "bookmark" || (itemUrl && bmKeys.has(normalizeCanonicalUrlKey(itemUrl))));
-          if (isBm) {
-            right.appendChild(createInlineStarSvg("omni-star-badge"));
-          }
-          right.appendChild(mk("span", "omni-badge", labelForOmniKind(it.kind)));
-          row.appendChild(right);
-
-          row.addEventListener("mousedown", (e) => {
-            e.preventDefault();
-            activateOmniboxSuggestion(it, { inputEl, isTopBar, closeDropdown });
-          });
-          row.dataset.idx = String(i);
-          dropdownEl.appendChild(row);
-        });
         dropdownEl.classList.add("open");
         if (isTopBar) syncOverlayState(false);
       };
@@ -10187,6 +10310,62 @@
         }
       };
 
+      const fetchRemoteSuggestions = async (typedVal) => {
+        if (!shouldFetchRemoteSuggest(typedVal)) return;
+        const myRemoteSeq = ++state.remoteSeq;
+        if (state.remoteAbort) {
+          try { state.remoteAbort.abort(); } catch (_) {}
+          state.remoteAbort = null;
+        }
+        const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+        state.remoteAbort = ctrl;
+        try {
+          const url = "/api/omnibox/remote_suggest?q=" + encodeURIComponent(typedVal);
+          const res = await apiFetch(url, {
+            method: "GET",
+            signal: ctrl ? ctrl.signal : undefined
+          });
+          if (!res || !res.ok || myRemoteSeq !== state.remoteSeq) return;
+          const data = await res.json();
+          if (!data || data.disabled || myRemoteSeq !== state.remoteSeq) return;
+          if (document.activeElement !== inputEl || state.lastTyped !== typedVal) return;
+          const engineName = data.engine_name ? ("Search with " + data.engine_name) : "Search suggestion";
+          let normalized = [];
+          if (Array.isArray(data.items) && data.items.length) {
+            normalized = data.items.map((it) => ({
+              kind: "search_suggestion",
+              title: String((it && it.title) || "").trim(),
+              subtitle: (it && it.subtitle) || engineName,
+              url: String((it && it.url) || "").trim()
+            }));
+          } else if (Array.isArray(data.suggestions) && data.suggestions.length) {
+            normalized = data.suggestions.map((s) => ({
+              kind: "search_suggestion",
+              title: String(s || "").trim(),
+              subtitle: engineName,
+              url: ""
+            }));
+          }
+          if (!normalized.length) return;
+          state.pendingRemote = { query: typedVal, items: normalized };
+          mergeRemoteSuggestions(typedVal, normalized);
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        } finally {
+          if (state.remoteAbort === ctrl) state.remoteAbort = null;
+        }
+      };
+
+      const scheduleRemoteSuggestions = (typedVal) => {
+        abortRemoteInFlight();
+        state.pendingRemote = null;
+        if (!shouldFetchRemoteSuggest(typedVal)) return;
+        state.remoteTimer = setTimeout(() => {
+          state.remoteTimer = null;
+          fetchRemoteSuggestions(typedVal);
+        }, 120);
+      };
+
       inputEl.addEventListener("compositionstart", () => { state.isComposing = true; });
       inputEl.addEventListener("compositionend", () => { state.isComposing = false; });
 
@@ -10194,17 +10373,21 @@
         clearTimeout(state.timer);
         state.timer = null;
         abortInFlight();
+        abortRemoteInFlight();
+        state.pendingRemote = null;
         const val = inputEl.value || "";
         state.lastTyped = val;
         state.activeInline = "";
         if (!val.trim()) {
           state.seq++;
+          state.remoteSeq++;
           closeDropdown();
           return;
         }
         state.timer = setTimeout(() => {
           fetchSuggestions(val, false);
         }, 55);
+        scheduleRemoteSuggestions(val);
       });
 
       inputEl.addEventListener("keydown", (e) => {
@@ -10280,7 +10463,9 @@
           clearTimeout(state.timer);
           state.timer = null;
           abortInFlight();
+          abortRemoteInFlight();
           state.seq++;
+          state.remoteSeq++;
           if (ddOpen || hasInlineSel || state.idx >= 0) {
             e.preventDefault();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();

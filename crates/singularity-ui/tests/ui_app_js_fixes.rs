@@ -5033,4 +5033,254 @@ if (!offEnabled || offEnabled.body.val !== "false") {{
     );
 }
 
+#[test]
+fn test_feat05_omnibox_remote_suggest_parallel_abort_and_merge() {
+    let js = app_js();
+    let api_fetch_fn = slice_between(&js, "function apiFetch(url, opts) {", "function apiPost(");
+    let api_json_fn = slice_between(
+        &js,
+        "async function apiJson(url, method, payload, signal) {",
+        "function syncChromeInsets()",
+    );
+    let attach_auto_fn = slice_between(
+        &js,
+        "function attachAutocompleteInput({ inputEl, dropdownEl, isTopBar }) {",
+        "\n    attachAutocompleteInput({",
+    );
+
+    assert!(
+        attach_auto_fn.contains("/api/omnibox/remote_suggest?q=")
+            && attach_auto_fn.contains("remoteAbort")
+            && attach_auto_fn.contains("120")
+            && attach_auto_fn.contains("search_autocomplete"),
+        "attachAutocompleteInput must wire debounced 120ms /api/omnibox/remote_suggest with AbortController and search_autocomplete guard"
+    );
+
+    let probe = format!(
+        r##"
+const SINGULARITY_IPC_TOKEN = "tok-feat05";
+const WINDOW_SESSION_ID = "win-feat05";
+let privateMode = false;
+let omniIdx = -1;
+let omniItems = [];
+
+const fetchCalls = [];
+global.fetch = (url, opts) => {{
+  const rec = {{ url, signal: opts && opts.signal, resolve: null }};
+  fetchCalls.push(rec);
+  return new Promise((resolve, reject) => {{
+    rec.resolve = resolve;
+    if (rec.signal) {{
+      rec.signal.addEventListener("abort", () => {{
+        const e = new Error("Aborted");
+        e.name = "AbortError";
+        reject(e);
+      }});
+    }}
+  }});
+}};
+
+{api_fetch_fn}
+{api_json_fn}
+
+const listeners = {{}};
+const mockInput = {{
+  value: "",
+  selectionStart: 0,
+  selectionEnd: 0,
+  setSelectionRange: () => {{}},
+  addEventListener: (evt, fn) => {{ (listeners[evt] = listeners[evt] || []).push(fn); }}
+}};
+
+const makeRowEl = (tag, cls, text) => {{
+  const classes = new Set((cls || "").split(/\s+/).filter(Boolean));
+  return {{
+    tagName: tag.toUpperCase(),
+    className: cls || "",
+    textContent: text || "",
+    children: [],
+    dataset: {{}},
+    classList: {{
+      contains: (c) => classes.has(c),
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => {{
+        if (force === undefined) {{
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        }} else if (force) {{
+          classes.add(c);
+        }} else {{
+          classes.delete(c);
+        }}
+      }}
+    }},
+    setAttribute: () => {{}},
+    appendChild(child) {{ this.children.push(child); return child; }},
+    addEventListener: () => {{}},
+    scrollIntoView: () => {{}}
+  }};
+}};
+
+const dropdownClasses = new Set();
+const dropdownRows = [];
+const mockDropdown = {{
+  classList: {{
+    contains: (c) => dropdownClasses.has(c),
+    add: (c) => dropdownClasses.add(c),
+    remove: (c) => dropdownClasses.delete(c)
+  }},
+  replaceChildren: () => {{ dropdownRows.length = 0; }},
+  appendChild: (r) => {{ dropdownRows.push(r); return r; }},
+  querySelectorAll: (sel) => sel === ".omni-item" ? dropdownRows.slice() : []
+}};
+
+global.document = {{ activeElement: mockInput }};
+global.window = {{ __sgOmniPrefs: {{ inline_enabled: true, search_autocomplete: false }} }};
+const syncOverlayState = () => {{}};
+const buildBookmarkKeySet = () => new Set();
+const normalizeCanonicalUrlKey = (u) => String(u || "").toLowerCase();
+const createOmniLeadingIconNode = () => makeRowEl("span", "omni-item-icon", "");
+const createInlineStarSvg = () => makeRowEl("span", "omni-star-badge", "");
+const labelForOmniKind = (k) => k;
+const mk = (tag, cls, text) => makeRowEl(tag, cls, text);
+const activateOmniboxSuggestion = () => {{}};
+const openInternalPage = () => {{}};
+
+{attach_auto_fn}
+
+const ctrl = attachAutocompleteInput({{ inputEl: mockInput, dropdownEl: mockDropdown, isTopBar: true }});
+
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+(async () => {{
+  // 1. Disabled by default -> zero remote_suggest requests
+  mockInput.value = "rust";
+  listeners.input[0]();
+  await wait(170);
+  if (fetchCalls.some(c => c.url.includes("/api/omnibox/remote_suggest"))) {{
+    throw new Error("remote_suggest must NOT fire when search_autocomplete is false");
+  }}
+
+  // 2. Enabled, but privateMode = true -> zero remote_suggest requests
+  fetchCalls.length = 0;
+  window.__sgOmniPrefs.search_autocomplete = true;
+  privateMode = true;
+  mockInput.value = "rust book";
+  listeners.input[0]();
+  await wait(170);
+  if (fetchCalls.some(c => c.url.includes("/api/omnibox/remote_suggest"))) {{
+    throw new Error("remote_suggest must NOT fire in privateMode");
+  }}
+
+  // 3. Enabled & non-private, but URL or bang -> zero remote_suggest requests
+  privateMode = false;
+  for (const blocked of ["https://example.com", "localhost:8080", "browser://settings", "singularity://home", "!g rust"]) {{
+    fetchCalls.length = 0;
+    mockInput.value = blocked;
+    listeners.input[0]();
+    await wait(170);
+    if (fetchCalls.some(c => c.url.includes("/api/omnibox/remote_suggest"))) {{
+      throw new Error("remote_suggest must NOT fire for blocked query: " + blocked);
+    }}
+  }}
+
+  // 4. Normal query fires local (/api/omnibox/suggest) & parallel remote (/api/omnibox/remote_suggest) after 120ms;
+  //    subsequent typing aborts prior remote AbortSignal;
+  //    merging up to 5 deduplicated remote suggestions preserves current keyboard selection (omniIdx === 0)!
+  fetchCalls.length = 0;
+  mockInput.value = "rust";
+  listeners.input[0]();
+  await wait(150);
+  const firstRemote = fetchCalls.find(c => c.url.includes("/api/omnibox/remote_suggest?q=rust"));
+  if (!firstRemote || !firstRemote.signal || firstRemote.signal.aborted) {{
+    throw new Error("Expected active remote_suggest call for 'rust'");
+  }}
+
+  // Next keystroke MUST immediately abort firstRemote
+  mockInput.value = "rust lang";
+  listeners.input[0]();
+  if (!firstRemote.signal.aborted) {{
+    throw new Error("Typing next keystroke MUST abort previous remote_suggest AbortSignal");
+  }}
+
+  // Wait for local (55ms) to fire, resolve local BEFORE remote (120ms) finishes
+  await wait(80);
+  const localCall = fetchCalls.find(c => c.url.includes("/api/omnibox/suggest") && c.url.includes("rust%20lang"));
+  if (!localCall) throw new Error("Expected local /api/omnibox/suggest call for 'rust lang'");
+  const localPayload = {{
+    items: [
+      {{ kind: "search", title: "rust lang", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang" }},
+      {{ kind: "history", title: "Rust Programming", subtitle: "https://www.rust-lang.org", url: "https://www.rust-lang.org" }}
+    ]
+  }};
+  localCall.resolve({{
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify(localPayload),
+    json: async () => localPayload
+  }});
+  await wait(10);
+
+  // User presses ArrowDown -> selects index 0 (selectedIndex === 0)
+  listeners.keydown[0]({{ key: "ArrowDown", preventDefault: () => {{}} }});
+  if (omniIdx !== 0 || !dropdownRows[0].classList.contains("active")) {{
+    throw new Error("Expected keyboard selection at index 0 before remote merge, got omniIdx=" + omniIdx);
+  }}
+
+  // Wait for remote (120ms) to fire, then resolve with 7 items (1 duplicate of local "rust lang" + 6 new -> capped to 5)
+  await wait(90);
+  const secondRemote = fetchCalls.find(c => c.url.includes("/api/omnibox/remote_suggest?q=rust%20lang"));
+  if (!secondRemote) throw new Error("Expected remote_suggest call for 'rust lang'");
+  secondRemote.resolve({{
+    ok: true,
+    status: 200,
+    json: async () => ({{
+      suggestions: ["rust lang", "rust lang book", "rust lang playground", "rust lang cargo", "rust lang async", "rust lang wasm", "rust lang extra6"],
+      items: [
+        {{ kind: "search_suggestion", title: "rust lang", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang" }},
+        {{ kind: "search_suggestion", title: "rust lang book", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20book" }},
+        {{ kind: "search_suggestion", title: "rust lang playground", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20playground" }},
+        {{ kind: "search_suggestion", title: "rust lang cargo", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20cargo" }},
+        {{ kind: "search_suggestion", title: "rust lang async", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20async" }},
+        {{ kind: "search_suggestion", title: "rust lang wasm", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20wasm" }},
+        {{ kind: "search_suggestion", title: "rust lang extra6", subtitle: "Search with DuckDuckGo", url: "https://duckduckgo.com/?q=rust%20lang%20extra6" }}
+      ],
+      engine_name: "DuckDuckGo"
+    }})
+  }});
+  await wait(20);
+
+  // Verify: 2 local + 5 deduplicated remote = 7 total rows, keyboard selection preserved at 0!
+  if (omniItems.length !== 7 || dropdownRows.length !== 7) {{
+    throw new Error("Expected 2 local + 5 deduped remote = 7 items, got items=" + omniItems.length + " rows=" + dropdownRows.length);
+  }}
+  if (omniIdx !== 0 || !dropdownRows[0].classList.contains("active")) {{
+    throw new Error("Remote merge MUST NOT disturb active keyboard selection (expected omniIdx=0 & row 0 active), got omniIdx=" + omniIdx);
+  }}
+  if (omniItems[2].title !== "rust lang book" || omniItems[6].title !== "rust lang wasm") {{
+    throw new Error("Unexpected merged remote suggestion titles: " + JSON.stringify(omniItems.map(x => x.title)));
+  }}
+
+  ctrl.closeDropdown();
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-05 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-05 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
