@@ -2372,3 +2372,92 @@ fn test_v3016_default_browser_registration_and_relaunch_handoff() {
     assert!(installer.contains("RegisteredApplications"));
     assert!(installer.contains("SingularityURL"));
 }
+
+#[test]
+fn test_bug_22_ergonomic_hitboxes_on_small_controls() {
+    let css = read_repo_file("assets/ui/styles.css").replace("\r\n", "\n");
+
+    let extract_rule = |selector: &str| -> String {
+        let marker = format!("{selector} {{");
+        let start = css
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing CSS rule for `{selector}`"));
+        let rest = &css[start..];
+        let end = rest
+            .find('}')
+            .unwrap_or_else(|| panic!("unterminated CSS rule for `{selector}`"));
+        rest[..=end].to_string()
+    };
+
+    // 1. Traffic light dots: preserve 12x12 visual size + relative positioning, expand via ::after
+    let tl_dot = extract_rule(".tl-dot");
+    assert!(tl_dot.contains("width: 12px;") && tl_dot.contains("height: 12px;"));
+    assert!(tl_dot.contains("position: relative;"));
+    let tl_dot_after = extract_rule(".tl-dot::after");
+    assert!(tl_dot_after.contains("content: \"\";"));
+    assert!(tl_dot_after.contains("position: absolute;"));
+    assert!(tl_dot_after.contains("inset: -5px -3px;"));
+
+    // 2. Dot-only tab group pill: preserve 16x16 visual circle, allow ::after overflow, expand via ::after
+    let dot_only = extract_rule(".tab-group-pill.dot-only");
+    assert!(dot_only.contains("width: 16px;") && dot_only.contains("height: 16px;"));
+    assert!(dot_only.contains("position: relative;"));
+    assert!(dot_only.contains("overflow: visible;"));
+    let dot_only_after = extract_rule(".tab-group-pill.dot-only::after");
+    assert!(dot_only_after.contains("content: \"\";"));
+    assert!(dot_only_after.contains("position: absolute;"));
+    assert!(dot_only_after.contains("inset: -4px;"));
+
+    // 3. Tab close button: preserve 16x16 visual size + compact/very-compact vertical-centering invariants
+    let close_btn = extract_rule(".tab-close-btn");
+    assert!(close_btn.contains("width: 16px;") && close_btn.contains("height: 16px;"));
+    assert!(close_btn.contains("position: relative;"));
+    let close_btn_after = extract_rule(".tab-close-btn::after");
+    assert!(close_btn_after.contains("content: \"\";"));
+    assert!(close_btn_after.contains("position: absolute;"));
+    assert!(close_btn_after.contains("inset: -4px;"));
+
+    for compact_sel in [
+        ".tabs-strip.compact-tabs .tab-pill:not(.active) .tab-close-btn",
+        ".tabs-strip.very-compact .tab-pill .tab-close-btn",
+    ] {
+        let rule = extract_rule(compact_sel);
+        assert!(rule.contains("position: absolute;"), "{compact_sel} must keep position: absolute");
+        assert!(rule.contains("top: 0;"), "{compact_sel} must keep top: 0");
+        assert!(rule.contains("bottom: 0;"), "{compact_sel} must keep bottom: 0");
+        assert!(rule.contains("margin: auto 0;"), "{compact_sel} must keep margin: auto 0");
+    }
+
+    // 4. Group color swatch dot: preserve 14x14 visual size + expand via ::after
+    let grp_dot = extract_rule(".grp-color-dot");
+    assert!(grp_dot.contains("width: 14px;") && grp_dot.contains("height: 14px;"));
+    assert!(grp_dot.contains("position: relative;"));
+    let grp_dot_after = extract_rule(".grp-color-dot::after");
+    assert!(grp_dot_after.contains("content: \"\";"));
+    assert!(grp_dot_after.contains("position: absolute;"));
+    assert!(grp_dot_after.contains("inset: -6px -4px;"));
+
+    // 5. Domain chip remove button: >= 22x22 hitbox with compensating negative margin
+    let chip_btn = extract_rule(".sg-domain-chip button");
+    assert!(chip_btn.contains("padding: 4px 6px;"));
+    assert!(chip_btn.contains("margin: -4px -6px;"));
+    assert!(chip_btn.contains("min-width: 22px;"));
+    assert!(chip_btn.contains("min-height: 22px;"));
+    assert!(chip_btn.contains("display: inline-flex;"));
+    assert!(chip_btn.contains("align-items: center;"));
+    assert!(chip_btn.contains("justify-content: center;"));
+
+    // Verify no conflicting ::before rules exist on the pseudo-element hitbox controls
+    for forbidden in [
+        ".tl-dot::before",
+        ".tab-group-pill.dot-only::before",
+        ".tab-close-btn::before",
+        ".grp-color-dot::before",
+    ] {
+        assert!(
+            !css.contains(forbidden),
+            "unexpected conflicting pseudo-element rule `{forbidden}`"
+        );
+    }
+}
+
