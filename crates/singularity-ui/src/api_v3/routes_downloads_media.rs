@@ -116,6 +116,7 @@ pub(super) fn handle(
             let mime = body.get("mime").and_then(|v| v.as_str());
             let total = body.get("total_bytes").and_then(|v| v.as_u64());
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let is_private = shell.private_browsing_active;
             let core = &mut shell.core;
             let danger = classify_download_danger(
                 filename,
@@ -133,6 +134,9 @@ pub(super) fn handle(
                 Some(&core.threat_guard),
                 unix_now(),
             );
+            if is_private {
+                core.download_manager.mark_ephemeral_private(id);
+            }
             let rec = core.download_manager.get(id).cloned();
             ok_json(&serde_json::json!({ "ok": true, "id": id, "record": rec, "danger": danger }))
         }
@@ -225,11 +229,15 @@ pub(super) fn handle(
                 "remove" => {
                     let ok = {
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let is_ephemeral = shell
+                            .core
+                            .download_manager
+                            .get(id)
+                            .is_some_and(|r| r.ephemeral_private);
                         let removed = shell.core.download_manager.remove_record(id);
-                        if removed {
-                            shell
-                                .roaming
-                                .schedule_save_downloads_history(shell.core.download_manager.records());
+                        if removed && !is_ephemeral && !shell.private_browsing_active {
+                            let persistent = shell.core.download_manager.persistent_records();
+                            shell.roaming.schedule_save_downloads_history(&persistent);
                         }
                         removed
                     };
@@ -239,9 +247,10 @@ pub(super) fn handle(
                     let cleared = {
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                         let n = shell.core.download_manager.clear_completed();
-                        shell
-                            .roaming
-                            .schedule_save_downloads_history(shell.core.download_manager.records());
+                        if !shell.private_browsing_active {
+                            let persistent = shell.core.download_manager.persistent_records();
+                            shell.roaming.schedule_save_downloads_history(&persistent);
+                        }
                         n
                     };
                     ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
@@ -276,10 +285,9 @@ pub(super) fn handle(
                             }
                         }
                         let ok = shell.core.download_manager.set_auto_open(id, next);
-                        if ok {
-                            shell
-                                .roaming
-                                .schedule_save_downloads_history(shell.core.download_manager.records());
+                        if ok && !rec.ephemeral_private && !shell.private_browsing_active {
+                            let persistent = shell.core.download_manager.persistent_records();
+                            shell.roaming.schedule_save_downloads_history(&persistent);
                         }
                         (ok, next)
                     };
@@ -288,11 +296,12 @@ pub(super) fn handle(
                 "pause" | "resume" | "cancel" | "retry" => {
                     let (ok, cef_id) = {
                         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        let cef_id = shell
+                        let (cef_id, is_ephemeral) = shell
                             .core
                             .download_manager
                             .get(id)
-                            .and_then(|r| r.cef_download_id);
+                            .map(|r| (r.cef_download_id, r.ephemeral_private))
+                            .unwrap_or((None, false));
                         let now = unix_now();
                         let ok = match action {
                             "pause" => shell.core.download_manager.pause(id, now),
@@ -301,10 +310,9 @@ pub(super) fn handle(
                             "retry" => shell.core.download_manager.retry(id, now),
                             _ => false,
                         };
-                        if ok {
-                            shell
-                                .roaming
-                                .schedule_save_downloads_history(shell.core.download_manager.records());
+                        if ok && !is_ephemeral && !shell.private_browsing_active {
+                            let persistent = shell.core.download_manager.persistent_records();
+                            shell.roaming.schedule_save_downloads_history(&persistent);
                         }
                         (ok, cef_id)
                     };

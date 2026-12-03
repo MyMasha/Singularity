@@ -1354,6 +1354,113 @@ mod fix04_security_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_bug04_private_mode_downloads_never_persist_to_disk() {
+        let dir = temp_test_dir("bug04-private-dl");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        // 1. Seed a pre-existing normal download and persist it to downloads_history.json
+        let normal_id = {
+            let mut s = shell.lock().unwrap();
+            let id = s.core.download_manager.enqueue_download(
+                "https://example.org/normal.pdf",
+                "normal.pdf",
+                None,
+                Some("application/pdf"),
+                Some(2048),
+                false,
+                None,
+                unix_now(),
+            );
+            let persistent = s.core.download_manager.persistent_records();
+            s.roaming
+                .save_downloads_history(&persistent)
+                .expect("save normal download");
+            id
+        };
+
+        // 2. Enter private browsing mode and enqueue a private download via /api/downloads/enqueue
+        shell.lock().unwrap().private_browsing_active = true;
+        let enq_req = make_post_json(
+            "/api/downloads/enqueue",
+            serde_json::json!({
+                "url": "https://secret.example.test/confidential.pdf",
+                "filename": "confidential.pdf",
+                "mime": "application/pdf",
+                "total_bytes": 4096
+            }),
+        );
+        let enq_resp =
+            try_handle_v3_route(&enq_req, &HashMap::new(), &shell).expect("enqueue private dl");
+        assert_eq!(enq_resp.status, "200 OK");
+        let enq_json: serde_json::Value = serde_json::from_slice(&enq_resp.body).unwrap();
+        let priv_id = enq_json["id"].as_u64().expect("private download id");
+
+        // Trigger mutating download actions while in private mode (pause, resume, toggle_auto_open, cancel)
+        for payload in [
+            serde_json::json!({ "id": priv_id, "action": "pause" }),
+            serde_json::json!({ "id": priv_id, "action": "resume" }),
+            serde_json::json!({ "id": priv_id, "action": "toggle_auto_open", "auto_open": true }),
+            serde_json::json!({ "id": priv_id, "action": "cancel" }),
+        ] {
+            let req = make_post_json("/api/downloads/action", payload);
+            let resp = try_handle_v3_route(&req, &HashMap::new(), &shell).expect("dl action");
+            assert_eq!(resp.status, "200 OK");
+        }
+
+        // Flush any async writes and inspect both persistent_records() and downloads_history.json
+        {
+            let s = shell.lock().unwrap();
+            assert!(
+                s.core
+                    .download_manager
+                    .get(priv_id)
+                    .expect("private rec in RAM")
+                    .ephemeral_private,
+                "download created in private mode must be marked ephemeral_private"
+            );
+            let persistent = s.core.download_manager.persistent_records();
+            assert_eq!(persistent.len(), 1);
+            assert_eq!(persistent[0].id, normal_id);
+
+            s.roaming.flush_async_persistence();
+            let raw_disk = std::fs::read_to_string(s.roaming.downloads_history_file_path())
+                .expect("read downloads_history.json");
+            assert!(raw_disk.contains("normal.pdf"));
+            assert!(
+                !raw_disk.contains("confidential.pdf"),
+                "private download leaked into downloads_history.json: {raw_disk}"
+            );
+            assert!(
+                !raw_disk.contains("secret.example.test"),
+                "private download URL leaked into downloads_history.json: {raw_disk}"
+            );
+
+            // Even calling save_downloads_history directly with all records must filter ephemeral_private
+            s.roaming
+                .save_downloads_history(s.core.download_manager.records())
+                .expect("save downloads history defense-in-depth");
+            let loaded = s.roaming.load_downloads_history();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].filename, "normal.pdf");
+        }
+
+        // 3. Purge on private-mode exit removes private download from RAM while keeping normal one
+        {
+            let mut s = shell.lock().unwrap();
+            s.private_browsing_active = false;
+            let purged = s.core.download_manager.purge_ephemeral_private();
+            assert_eq!(purged, 1);
+            assert_eq!(s.core.download_manager.records().len(), 1);
+            assert!(s.core.download_manager.get(priv_id).is_none());
+            assert!(s.core.download_manager.get(normal_id).is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

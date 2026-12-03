@@ -1805,6 +1805,9 @@ fn dispatch_state_and_profile_routes(
                 if let Some(pb) = private_mode_update {
                     shell.private_browsing_active = pb;
                     cfg.set_private_browsing_hint(pb);
+                    if !pb {
+                        shell.core.download_manager.purge_ephemeral_private();
+                    }
                 }
                 if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
                     if matches!(mode, "low" | "medium" | "hard" | "custom") {
@@ -4964,6 +4967,112 @@ mod opt09_routes_tests {
         );
         assert!(!cfg.is_vault_unlocked_hint());
         assert_eq!(cfg.vault_autolock_deadline_unix(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bug04_profile_update_exiting_private_mode_purges_ephemeral_downloads() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-bug04-private-exit-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let port = 54399u16;
+        let cfg = ServerConfig::new(port);
+        let wid = "win-bug04";
+
+        // 1. Create a normal download before entering private mode
+        let normal_id = {
+            let mut sh = shell.lock().unwrap();
+            let id = sh.core.download_manager.enqueue_download(
+                "https://example.org/keep_me.pdf",
+                "keep_me.pdf",
+                None,
+                Some("application/pdf"),
+                Some(1024),
+                false,
+                None,
+                unix_now(),
+            );
+            let persistent = sh.core.download_manager.persistent_records();
+            sh.roaming
+                .save_downloads_history(&persistent)
+                .expect("save normal download");
+            id
+        };
+
+        // 2. Enable private browsing via /api/profile/update
+        let enable_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/update_prefs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({ "private_browsing": true })).unwrap(),
+            ),
+        };
+        let enable_resp = dispatch_http_request(&enable_req, &cfg, &shell);
+        assert_eq!(enable_resp.status, "200 OK");
+        assert!(shell.lock().unwrap().private_browsing_active);
+
+        // 3. Create a private download via /api/downloads/enqueue (routed through dispatch_http_request)
+        let enq_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/downloads/enqueue".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "url": "https://private.example.org/ephemeral.pdf",
+                    "filename": "ephemeral.pdf",
+                    "mime": "application/pdf",
+                    "total_bytes": 2048
+                }))
+                .unwrap(),
+            ),
+        };
+        let enq_resp = dispatch_http_request(&enq_req, &cfg, &shell);
+        assert_eq!(enq_resp.status, "200 OK");
+        let enq_json: serde_json::Value = serde_json::from_slice(&enq_resp.body).unwrap();
+        let priv_id = enq_json["id"].as_u64().expect("priv id");
+        {
+            let sh = shell.lock().unwrap();
+            assert_eq!(sh.core.download_manager.records().len(), 2);
+            assert_eq!(sh.core.download_manager.persistent_records().len(), 1);
+            assert!(sh.core.download_manager.get(priv_id).unwrap().ephemeral_private);
+        }
+
+        // 4. Exit private browsing via /api/profile/update -> must purge ephemeral private downloads
+        let disable_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/update_prefs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(wid)),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({ "private_browsing": false })).unwrap(),
+            ),
+        };
+        let disable_resp = dispatch_http_request(&disable_req, &cfg, &shell);
+        assert_eq!(disable_resp.status, "200 OK");
+
+        {
+            let sh = shell.lock().unwrap();
+            assert!(!sh.private_browsing_active);
+            assert_eq!(sh.core.download_manager.records().len(), 1);
+            assert!(sh.core.download_manager.get(priv_id).is_none());
+            assert!(sh.core.download_manager.get(normal_id).is_some());
+            sh.roaming.flush_async_persistence();
+            let loaded = sh.roaming.load_downloads_history();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].filename, "keep_me.pdf");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

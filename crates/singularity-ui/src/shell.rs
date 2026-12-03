@@ -1518,9 +1518,10 @@ mod tests {
                 None,
                 1_700_000_000,
             );
+            let persistent = shell.core.download_manager.persistent_records();
             shell
                 .roaming
-                .save_downloads_history(shell.core.download_manager.records())
+                .save_downloads_history(&persistent)
                 .expect("save downloads history");
             shell.roaming.save_profile().expect("save profile");
         }

@@ -659,6 +659,9 @@ pub(super) fn apply_private_mode_all_windows(
     {
         let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
         shell.private_browsing_active = enabled;
+        if !enabled {
+            shell.core.download_manager.purge_ephemeral_private();
+        }
     }
     bump_state_revision();
     if !enabled {

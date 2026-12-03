@@ -195,6 +195,8 @@ pub struct DownloadRecord {
     pub percent: i32,
     #[serde(default)]
     pub auto_open: bool,
+    #[serde(default, skip_serializing)]
+    pub ephemeral_private: bool,
 }
 
 /// Result returned by [`write_mark_of_the_web`].
@@ -1525,6 +1527,7 @@ impl DownloadManager {
             speed_bps: 0,
             percent: -1,
             auto_open: false,
+            ephemeral_private: false,
         });
         id
     }
@@ -1850,6 +1853,7 @@ impl DownloadManager {
             speed_bps: effective_speed,
             percent: effective_percent,
             auto_open: false,
+            ephemeral_private: false,
         });
         id
     }
@@ -2012,6 +2016,43 @@ impl DownloadManager {
 
     pub fn records(&self) -> &[DownloadRecord] {
         &self.records
+    }
+
+    /// Returns a cloned list of records excluding ephemeral private-browsing downloads.
+    /// Always use this instead of [`records`] when persisting download history to disk.
+    pub fn persistent_records(&self) -> Vec<DownloadRecord> {
+        self.records
+            .iter()
+            .filter(|r| !r.ephemeral_private)
+            .cloned()
+            .collect()
+    }
+
+    /// Marks an existing download record as belonging to an ephemeral private-browsing session
+    /// so it is never persisted to disk and is purged from memory when private mode exits.
+    pub fn mark_ephemeral_private(&mut self, id: u64) -> bool {
+        if let Some(rec) = self.records.iter_mut().find(|r| r.id == id) {
+            rec.ephemeral_private = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes all ephemeral private-browsing download records from memory and returns the count
+    /// removed.
+    pub fn purge_ephemeral_private(&mut self) -> usize {
+        let before = self.records.len();
+        let had_active_ephemeral = self
+            .records
+            .iter()
+            .any(|r| r.ephemeral_private && r.state == DownloadState::InProgress);
+        self.records.retain(|r| !r.ephemeral_private);
+        let removed = before - self.records.len();
+        if had_active_ephemeral {
+            self.promote_queued_downloads(0);
+        }
+        removed
     }
 }
 
@@ -3025,5 +3066,94 @@ mod tests {
             None
         )
         .is_safe());
+    }
+
+    #[test]
+    fn test_bug04_ephemeral_private_downloads_filtered_and_purged() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl-private", 2);
+        let now = 1_700_300_000;
+
+        // 1. Normal download
+        let public_id = mgr.enqueue_download(
+            "https://example.org/public.pdf",
+            "public.pdf",
+            None,
+            Some("application/pdf"),
+            Some(2048),
+            false,
+            None,
+            now,
+        );
+
+        // 2. Private download (enqueued) + private CEF download (upserted)
+        let priv_enqueued_id = mgr.enqueue_download(
+            "https://secret.example.org/private_report.pdf",
+            "private_report.pdf",
+            None,
+            Some("application/pdf"),
+            Some(4096),
+            false,
+            None,
+            now + 1,
+        );
+        assert!(mgr.mark_ephemeral_private(priv_enqueued_id));
+        assert!(!mgr.mark_ephemeral_private(999_999));
+
+        // 3. Queued normal download (waiting behind 2 active slots: public + priv_enqueued)
+        let queued_public_id = mgr.enqueue_download(
+            "https://example.org/queued.zip",
+            "queued.zip",
+            None,
+            Some("application/zip"),
+            Some(1024),
+            false,
+            None,
+            now + 2,
+        );
+        assert_eq!(mgr.get(queued_public_id).unwrap().state, DownloadState::Queued);
+
+        let priv_cef_id = mgr.upsert_cef_download(
+            42,
+            "https://secret.example.org/cef_secret.bin",
+            "cef_secret.bin",
+            "/tmp/singularity-dl-private/cef_secret.bin",
+            512,
+            Some(512),
+            0,
+            100,
+            false,
+            true,
+            false,
+            now + 3,
+        );
+        assert!(mgr.mark_ephemeral_private(priv_cef_id));
+
+        // All 4 records exist in RAM, but persistent_records() excludes the 2 ephemeral private ones.
+        assert_eq!(mgr.records().len(), 4);
+        let persistent = mgr.persistent_records();
+        assert_eq!(persistent.len(), 2);
+        assert!(persistent.iter().any(|r| r.id == public_id));
+        assert!(persistent.iter().any(|r| r.id == queued_public_id));
+        assert!(persistent.iter().all(|r| !r.ephemeral_private));
+        assert!(!persistent.iter().any(|r| r.id == priv_enqueued_id || r.id == priv_cef_id));
+
+        // `ephemeral_private` is skipped during serialization and defaults to false on deserialize.
+        let priv_json = serde_json::to_string(mgr.get(priv_enqueued_id).unwrap()).unwrap();
+        assert!(!priv_json.contains("ephemeral_private"));
+        let deserialized: DownloadRecord = serde_json::from_str(&priv_json).unwrap();
+        assert!(!deserialized.ephemeral_private);
+
+        // Exiting private mode purges all ephemeral private downloads from RAM and promotes queued.
+        let purged = mgr.purge_ephemeral_private();
+        assert_eq!(purged, 2);
+        assert_eq!(mgr.records().len(), 2);
+        assert!(mgr.get(priv_enqueued_id).is_none());
+        assert!(mgr.get(priv_cef_id).is_none());
+        assert!(mgr.get(public_id).is_some());
+        assert_eq!(
+            mgr.get(queued_public_id).unwrap().state,
+            DownloadState::InProgress
+        );
+        assert_eq!(mgr.purge_ephemeral_private(), 0);
     }
 }
