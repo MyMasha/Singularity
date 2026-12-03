@@ -2165,3 +2165,329 @@ if (barOpen !== false || editingGroupId !== null) {{
         );
     }
 }
+
+#[test]
+fn test_bug_18_palette_tab_search_keyboard_nav_f2_closed_tabs_and_dispatch() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+
+    // 1. Existing active highlight style + section header exist in styles.css
+    assert!(
+        css.contains(".omni-item:hover, .omni-item.active")
+            && css.contains(".v3-modal-section-hdr"),
+        "styles.css must provide .omni-item.active highlight and .v3-modal-section-hdr"
+    );
+
+    // 2. Keyboard navigation state & helpers in app.js
+    let pal_and_search = slice_between(
+        &js,
+        "// --- 2. COMMAND PALETTE (Ctrl+K / F2) ---",
+        "// --- 4. VERTICAL TABS & SPLIT VIEW ---",
+    );
+    assert!(
+        js.contains("let palSelIdx = -1;") && js.contains("let tabSearchSelIdx = -1;"),
+        "app.js must track palSelIdx and tabSearchSelIdx"
+    );
+    assert!(
+        pal_and_search.contains("e.key === \"ArrowDown\"")
+            && pal_and_search.contains("e.key === \"ArrowUp\"")
+            && pal_and_search.contains("e.key === \"Enter\"")
+            && pal_and_search.contains("e.preventDefault()")
+            && pal_and_search.contains("scrollIntoView({ block: \"nearest\" })")
+            && pal_and_search.contains("row.classList.toggle(\"active\", isAct)"),
+        "palette/tab-search modal navigation must handle ArrowDown/ArrowUp/Enter with preventDefault, .active highlight, and scrollIntoView"
+    );
+
+    // 3. Input keydown wiring for both #command-palette-input and #tab-search-input
+    let input_wiring = slice_between(
+        &js,
+        "byId(\"command-palette-input\")?.addEventListener(\"input\",",
+        "byId(\"command-palette-modal\")?.addEventListener(\"click\",",
+    );
+    assert!(
+        input_wiring.contains("byId(\"command-palette-input\")?.addEventListener(\"keydown\"")
+            && input_wiring.contains("byId(\"tab-search-input\")?.addEventListener(\"keydown\""),
+        "both #command-palette-input and #tab-search-input must wire keydown navigation"
+    );
+
+    // 4. F2 shortcut wired outside editable fields without modifiers
+    let doc_keydown = slice_between(
+        &js,
+        "document.addEventListener(\"keydown\", (e) => {\n      if (tutorialMandatoryLock && anyModalOpen()) {",
+        "window.__v3 = {",
+    );
+    assert!(
+        doc_keydown.contains("e.key === \"F2\" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey")
+            && doc_keydown.contains("tag === \"INPUT\"")
+            && doc_keydown.contains("tag === \"TEXTAREA\"")
+            && doc_keydown.contains("tgt.isContentEditable")
+            && doc_keydown.contains("openPalette();"),
+        "document keydown must bind F2 (without modifiers, outside input/textarea/contentEditable) to openPalette()"
+    );
+
+    // 5. Tab Search renders filtered closedTabsStack section and reopens via reopenLastClosedTab(recentIdx)
+    let tab_search_fn = slice_between(
+        &js,
+        "function renderTabSearch(q) {",
+        "function openTabSearch() {",
+    );
+    assert!(
+        tab_search_fn.contains("closedTabsStack")
+            && tab_search_fn.contains("Récemment fermés")
+            && tab_search_fn.contains("reopenLastClosedTab(recentIdx)"),
+        "renderTabSearch must filter closedTabsStack into a Recently closed section and reopen via reopenLastClosedTab(recentIdx)"
+    );
+
+    // 6. Full CommandRegistry dispatch coverage in executePaletteCommand
+    let exec_fn = slice_between(
+        &js,
+        "function executePaletteCommand(cmdId) {",
+        "function openPalette() {",
+    );
+    let registry = singularity_ui::CommandRegistry::new();
+    for cmd in registry.all() {
+        let needle = format!("case \"{}\":", cmd.id);
+        assert!(
+            exec_fn.contains(&needle),
+            "executePaletteCommand is missing dispatch handler for CommandRegistry id `{}`",
+            cmd.id
+        );
+    }
+
+    // 7. Behavioral Node.js probe: ArrowDown/ArrowUp/Enter on Palette & Tab Search (open + closedTabsStack),
+    //    F2 editable/modifier guards, and real command dispatch
+    let probe = format!(
+        r#"
+let currentLang = "fr";
+let paletteSeq = 0;
+let paletteDebounceTimer = 0;
+let paletteAbort = null;
+let palSelIdx = -1;
+let palEntries = [];
+let tabSearchSelIdx = -1;
+let tabSearchEntries = [];
+let sbOpen = false;
+let sbTab = "bookmarks";
+let splitActive = false;
+let splitLeftTabId = null;
+let splitRightTabId = null;
+let tutorialMandatoryLock = false;
+let activeTabId = 1;
+let activeThemeId = "singularity";
+const COSMIC_THEMES = [{{ id: "singularity" }}, {{ id: "pulsar" }}];
+let tabs = [
+  {{ id: 1, title: "Docs Rust", url: "https://doc.rust-lang.org" }},
+  {{ id: 2, title: "Singularity Repo", url: "https://github.com/MyMasha/Singularity" }}
+];
+let closedTabsStack = [
+  {{ title: "Older Closed", url: "https://older.example" }},
+  {{ title: "Rust Book Closed", url: "https://doc.rust-lang.org/book/" }}
+];
+
+const calls = [];
+const scrollLog = [];
+function makeEl(tag, cls, text) {{
+  const attrs = {{}};
+  const listeners = {{}};
+  const classes = new Set(cls ? String(cls).split(/\s+/).filter(Boolean) : []);
+  const el = {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: cls || "",
+    textContent: text !== undefined && text !== null ? String(text) : "",
+    children: [],
+    value: "",
+    classList: {{
+      add(c) {{ classes.add(c); }},
+      remove(c) {{ classes.delete(c); }},
+      contains(c) {{ return classes.has(c); }},
+      toggle(c, force) {{
+        if (force === undefined) {{ if (classes.has(c)) classes.delete(c); else classes.add(c); }}
+        else if (force) classes.add(c);
+        else classes.delete(c);
+      }}
+    }},
+    setAttribute(k, v) {{ attrs[k] = String(v); }},
+    getAttribute(k) {{ return attrs[k]; }},
+    appendChild(child) {{
+      if (child && child.__isFragment) {{ this.children.push(...child.children); }}
+      else this.children.push(child);
+      return child;
+    }},
+    replaceChildren(node) {{
+      this.children = [];
+      this.appendChild(node);
+    }},
+    addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+    dispatch(ev, payload) {{ (listeners[ev] || []).forEach(fn => fn(payload)); }},
+    focus() {{ calls.push(["focus", this.id || this.tagName]); }},
+    click() {{ calls.push(["click", this.id || this.tagName]); }},
+    scrollIntoView(opts) {{ scrollLog.push({{ text: this.textContent, opts }}); }}
+  }};
+  return el;
+}}
+
+const domEls = {{
+  "command-palette-modal": makeEl("div"),
+  "command-palette-input": makeEl("input"),
+  "command-palette-list": makeEl("div"),
+  "tab-search-modal": makeEl("div"),
+  "tab-search-input": makeEl("input"),
+  "tab-search-list": makeEl("div")
+}};
+Object.entries(domEls).forEach(([id, el]) => {{ el.id = id; }});
+const byId = (id) => domEls[id] || null;
+const mk = (tag, cls, text) => makeEl(tag, cls, text);
+const L = (en, fr) => (currentLang === "fr" ? fr : en);
+
+const docListeners = {{}};
+const document = {{
+  activeElement: null,
+  createDocumentFragment() {{ return {{ __isFragment: true, children: [], appendChild(c) {{ this.children.push(c); return c; }} }}; }},
+  addEventListener(ev, fn) {{ (docListeners[ev] ||= []).push(fn); }}
+}};
+const window = {{}};
+const hasNativeIpc = () => false;
+const sendNativeIpc = (m) => calls.push(["ipc", m.cmd, m.action || ""]);
+const anyModalOpen = () => false;
+const getActiveTab = () => tabs.find(t => t.id === activeTabId) || null;
+const syncOverlayState = () => {{}};
+const closeAllV3Popups = () => calls.push(["closeAllV3Popups"]);
+const closeFindBar = () => {{}};
+const closeInternalPage = () => {{}};
+const handleBrowserShortcut = (a, idx) => calls.push(["shortcut", a, idx]);
+const executeTabContextAction = (a, id) => calls.push(["tabCtx", a, id]);
+const openHomeInActiveTab = () => calls.push(["home"]);
+const openSheet = (sec) => calls.push(["sheet", sec]);
+const openInternalPage = (slug) => calls.push(["internal", slug]);
+const openPopover = (kind) => calls.push(["popover", kind]);
+const openReaderPreview = () => calls.push(["reader"]);
+const openFindBar = () => calls.push(["findBar"]);
+const toggleSplitView = () => {{ splitActive = !splitActive; calls.push(["toggleSplitView", splitActive]); }};
+const toggleSidebar = () => {{ sbOpen = !sbOpen; calls.push(["toggleSidebar", sbOpen]); }};
+const toggleVerticalTabs = () => calls.push(["toggleVerticalTabs"]);
+const togglePrivateMode = () => calls.push(["togglePrivateMode"]);
+const renderSidebarPanel = (k) => calls.push(["sidebarPanel", k]);
+const applySplitLayoutNow = () => calls.push(["applySplit"]);
+const activateTab = (id) => calls.push(["activateTab", id]);
+const reopenLastClosedTab = (recentIdx) => calls.push(["reopenClosed", recentIdx]);
+const showToast = (msg) => calls.push(["toast", msg]);
+const renderTabs = () => {{}};
+const persistOpenTabsIfEnabled = () => {{}};
+const clearBrowsingDataUI = () => calls.push(["clearData"]);
+const lockVaultUI = () => calls.push(["lockVault"]);
+const toggleKillSwitch = () => calls.push(["killSwitch"]);
+const selectCosmicTheme = (id) => calls.push(["theme", id]);
+const apiJson = async (url) => {{
+  if (url.startsWith("/api/palette/query")) {{
+    return {{
+      commands: [
+        {{ id: "tab.new", label_en: "New Tab", label_fr: "Nouvel onglet", shortcut: "Ctrl+T" }},
+        {{ id: "internal.settings", label_en: "Open Settings", label_fr: "Ouvrir les paramètres", shortcut: "Ctrl+," }},
+        {{ id: "split.vertical", label_en: "Split View", label_fr: "Vue scindée", shortcut: "Ctrl+Alt+V" }}
+      ]
+    }};
+  }}
+  return {{ ok: true }};
+}};
+
+{pal_and_search}
+{input_wiring}
+{doc_keydown}
+
+(async () => {{
+  // A. Palette keyboard navigation: queryPalette selects index 0, ArrowDown -> 1 (scrollIntoView), Enter -> executePaletteCommand("internal.settings")
+  await queryPalette("");
+  if (palSelIdx !== 0 || !palEntries[0].row.classList.contains("active")) {{
+    throw new Error("Expected initial palette selection at index 0 with .active");
+  }}
+  let prevented = false;
+  domEls["command-palette-input"].dispatch("keydown", {{ key: "ArrowDown", preventDefault() {{ prevented = true; }} }});
+  if (!prevented || palSelIdx !== 1 || !palEntries[1].row.classList.contains("active") || palEntries[0].row.classList.contains("active")) {{
+    throw new Error("ArrowDown failed to advance palette selection");
+  }}
+  if (scrollLog.length !== 1 || scrollLog[0].opts.block !== "nearest") {{
+    throw new Error("ArrowDown must call scrollIntoView({{ block: 'nearest' }})");
+  }}
+  // ArrowUp back to 0, then ArrowUp wraps to 2
+  domEls["command-palette-input"].dispatch("keydown", {{ key: "ArrowUp", preventDefault() {{}} }});
+  domEls["command-palette-input"].dispatch("keydown", {{ key: "ArrowUp", preventDefault() {{}} }});
+  if (palSelIdx !== 2 || !palEntries[2].row.classList.contains("active")) {{
+    throw new Error("ArrowUp failed to wrap to last palette item");
+  }}
+  // Enter executes split.vertical -> toggleSplitView()
+  prevented = false;
+  domEls["command-palette-input"].dispatch("keydown", {{ key: "Enter", preventDefault() {{ prevented = true; }} }});
+  if (!prevented || !calls.some(c => c[0] === "toggleSplitView" && c[1] === true)) {{
+    throw new Error("Enter on palette item did not dispatch split.vertical: " + JSON.stringify(calls));
+  }}
+
+  // B. Verify key CommandRegistry commands dispatch to real actions (never toast)
+  calls.length = 0;
+  executePaletteCommand("internal.settings");
+  executePaletteCommand("sidebar.toggle");
+  executePaletteCommand("tabs.toggle_vertical");
+  executePaletteCommand("toggle_power_saver");
+  executePaletteCommand("window.new_private");
+  executePaletteCommand("page.find_in_page");
+  executePaletteCommand("theme.cycle");
+  if (calls.some(c => c[0] === "toast")) {{
+    throw new Error("Known commands must not fall back to toast: " + JSON.stringify(calls));
+  }}
+  if (!calls.some(c => c[0] === "sheet" && c[1] === "general")
+      || !calls.some(c => c[0] === "toggleSidebar")
+      || !calls.some(c => c[0] === "toggleVerticalTabs")
+      || !calls.some(c => c[0] === "shortcut" && c[1] === "toggle_power_saver")
+      || !calls.some(c => c[0] === "togglePrivateMode")
+      || !calls.some(c => c[0] === "findBar")
+      || !calls.some(c => c[0] === "theme" && c[1] === "pulsar")) {{
+    throw new Error("Missing expected command dispatches: " + JSON.stringify(calls));
+  }}
+
+  // C. Tab Search renders open tabs + filtered closedTabsStack section and reopens via Enter
+  calls.length = 0;
+  renderTabSearch("rust");
+  const hdr = domEls["tab-search-list"].children.find(ch => ch.classList.contains("v3-modal-section-hdr"));
+  if (!hdr || hdr.textContent !== "Récemment fermés") {{
+    throw new Error("Expected 'Récemment fermés' section header in Tab Search");
+  }}
+  // Matching items: [open: "Docs Rust", closed: "Rust Book Closed" (recentIdx = 0)]
+  if (tabSearchEntries.length !== 2 || tabSearchEntries[0].kind !== "open" || tabSearchEntries[1].kind !== "closed") {{
+    throw new Error("Unexpected filtered tabSearchEntries: " + JSON.stringify(tabSearchEntries.map(e => e.kind)));
+  }}
+  domEls["tab-search-input"].dispatch("keydown", {{ key: "ArrowDown", preventDefault() {{}} }});
+  if (tabSearchSelIdx !== 1 || !tabSearchEntries[1].row.classList.contains("active")) {{
+    throw new Error("ArrowDown in Tab Search must step onto closed tab entry");
+  }}
+  domEls["tab-search-input"].dispatch("keydown", {{ key: "Enter", preventDefault() {{}} }});
+  if (!calls.some(c => c[0] === "reopenClosed" && c[1] === 0)) {{
+    throw new Error("Enter on recently closed tab must call reopenLastClosedTab(0): " + JSON.stringify(calls));
+  }}
+
+  // D. F2 opens palette on non-editable target, ignored on INPUT/TEXTAREA/contentEditable/with modifiers
+  domEls["command-palette-modal"].classList.remove("open");
+  let f2Prev = false;
+  docListeners.keydown.forEach(fn => fn({{ key: "F2", target: {{ tagName: "INPUT" }}, preventDefault() {{ f2Prev = true; }} }}));
+  docListeners.keydown.forEach(fn => fn({{ key: "F2", target: {{ tagName: "TEXTAREA" }}, preventDefault() {{ f2Prev = true; }} }}));
+  docListeners.keydown.forEach(fn => fn({{ key: "F2", target: {{ tagName: "DIV", isContentEditable: true }}, preventDefault() {{ f2Prev = true; }} }}));
+  docListeners.keydown.forEach(fn => fn({{ key: "F2", ctrlKey: true, target: {{ tagName: "BODY" }}, preventDefault() {{ f2Prev = true; }} }}));
+  if (f2Prev || domEls["command-palette-modal"].classList.contains("open")) {{
+    throw new Error("F2 must NOT open palette inside editable fields or with modifiers");
+  }}
+  docListeners.keydown.forEach(fn => fn({{ key: "F2", target: {{ tagName: "BODY" }}, preventDefault() {{ f2Prev = true; }} }}));
+  if (!f2Prev || !domEls["command-palette-modal"].classList.contains("open")) {{
+    throw new Error("Plain F2 on BODY must preventDefault and open Command Palette");
+  }}
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-18 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+

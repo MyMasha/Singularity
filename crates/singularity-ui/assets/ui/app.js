@@ -5549,6 +5549,7 @@
       const kLock = String(e.key || "").toLowerCase();
       if (
         e.key === "Escape"
+        || e.key === "F2"
         || e.key === "F4"
         || e.key === "F9"
         || ((e.ctrlKey || e.metaKey) && !e.altKey && (kLock === "k" || kLock === "a" || kLock === "f" || kLock === "j"))
@@ -9349,6 +9350,10 @@
     let paletteSeq = 0;
     let paletteDebounceTimer = 0;
     let paletteAbort = null;
+    let palSelIdx = -1;
+    let palEntries = [];
+    let tabSearchSelIdx = -1;
+    let tabSearchEntries = [];
 
     const byId = (id) => document.getElementById(id);
     const mk = (tag, cls, text) => {
@@ -10129,6 +10134,44 @@
     });
 
     // --- 2. COMMAND PALETTE (Ctrl+K / F2) ---
+    function applyModalListSelection(entries, idx, scroll) {
+      for (let i = 0; i < entries.length; i++) {
+        const row = entries[i].row;
+        const isAct = i === idx;
+        row.classList.toggle("active", isAct);
+        row.setAttribute("aria-selected", isAct ? "true" : "false");
+        if (isAct && scroll && typeof row.scrollIntoView === "function") {
+          row.scrollIntoView({ block: "nearest" });
+        }
+      }
+    }
+
+    function handleModalListKeydown(e, getEntries, getIdx, setIdx) {
+      const entries = getEntries();
+      if (!entries.length) {
+        if (e.key === "Enter") e.preventDefault();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const cur = getIdx();
+        const next = cur < 0 ? 0 : (cur + 1) % entries.length;
+        setIdx(next);
+        applyModalListSelection(entries, next, true);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const cur = getIdx();
+        const next = cur <= 0 ? (entries.length - 1) : (cur - 1);
+        setIdx(next);
+        applyModalListSelection(entries, next, true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const cur = getIdx();
+        const target = entries[cur >= 0 && cur < entries.length ? cur : 0];
+        if (target && typeof target.activate === "function") target.activate();
+      }
+    }
+
     async function queryPalette(q) {
       const list = byId("command-palette-list");
       if (!list) return;
@@ -10147,19 +10190,33 @@
         );
         if (!resp || resp.aborted || mySeq !== paletteSeq) return;
         const frag = document.createDocumentFragment();
-        (resp.commands || []).forEach((cmd) => {
+        const nextEntries = [];
+        (resp.commands || []).forEach((cmd, idx) => {
           const row = mk("div", "omni-item");
+          row.setAttribute("role", "option");
           const main = mk("div", "omni-item-main");
           main.appendChild(mk("div", "omni-item-title", currentLang === "fr" ? cmd.label_fr : cmd.label_en));
           main.appendChild(mk("div", "omni-item-sub", cmd.id));
           row.appendChild(main);
           if (cmd.shortcut) row.appendChild(mk("span", "v3-kbd", cmd.shortcut));
-          row.addEventListener("click", () => {
+          const activate = () => {
             closeAllV3Popups();
             executePaletteCommand(cmd.id);
+          };
+          row.addEventListener("click", activate);
+          row.addEventListener("mouseenter", () => {
+            palSelIdx = idx;
+            applyModalListSelection(palEntries, palSelIdx, false);
           });
+          nextEntries.push({ row, cmd, activate });
           frag.appendChild(row);
         });
+        palEntries = nextEntries;
+        palSelIdx = palEntries.length > 0 ? 0 : -1;
+        applyModalListSelection(palEntries, palSelIdx, false);
+        if (palEntries.length === 0) {
+          frag.appendChild(mk("div", "omni-item-sub", L("No matching commands", "Aucune commande correspondante")));
+        }
         list.replaceChildren(frag);
       } catch (err) {
         if (err && err.name === "AbortError") return;
@@ -10169,24 +10226,374 @@
     }
 
     function executePaletteCommand(cmdId) {
-      if (cmdId === "tabs.new") createNewTab();
-      else if (cmdId === "tabs.close") closeTab(activeTabId);
-      else if (cmdId === "tabs.reopen_closed") reopenLastClosedTab();
-      else if (cmdId === "tabs.search") openTabSearch();
-      else if (cmdId === "tabs.toggle_vertical") toggleVerticalTabs();
-      else if (cmdId === "tabs.split_toggle") toggleSplitView();
-      else if (cmdId === "view.toggle_sidebar") toggleSidebar();
-      else if (cmdId === "view.reader_mode") openReaderPreview();
-      else if (cmdId === "devtools.toggle") sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
-      else if (cmdId === "page.find") openFindBar();
-      else if (cmdId === "page.print") sendNativeIpc({ cmd: "print_page" });
-      else if (cmdId === "page.view_source") sendNativeIpc({ cmd: "view_source" });
-      else if (cmdId === "app.settings") openSheet("general");
-      else if (cmdId === "app.flags") openInternalPage("flags");
-      else if (cmdId === "app.task_manager") openInternalPage("process-manager");
-      else if (cmdId === "downloads.open") openPopover("downloads");
-      else if (cmdId === "media.equalizer") openPopover("media");
-      else showToast(cmdId);
+      const id = String(cmdId || "");
+      const activeTab = typeof getActiveTab === "function" ? getActiveTab() : null;
+      const openSidebarTab = (kind) => {
+        sbTab = kind;
+        if (!sbOpen) toggleSidebar();
+        else renderSidebarPanel(kind);
+      };
+      switch (id) {
+        // --- Navigation ---
+        case "nav.back":
+          handleBrowserShortcut("web_back", 0);
+          break;
+        case "nav.forward":
+          handleBrowserShortcut("web_forward", 0);
+          break;
+        case "nav.reload":
+          handleBrowserShortcut("reload_tab", 0);
+          break;
+        case "nav.hard_reload":
+          handleBrowserShortcut("hard_reload_tab", 0);
+          break;
+        case "nav.stop":
+          sendNativeIpc({ cmd: "stop_load" });
+          break;
+        case "nav.home":
+          openHomeInActiveTab();
+          break;
+        case "nav.focus_omnibox":
+          handleBrowserShortcut("focus_omnibar", 0);
+          break;
+        case "nav.copy_url": {
+          const url = (activeTab && activeTab.url) || "";
+          if (!url) {
+            showToast(L("No active page URL to copy", "Aucune URL active à copier"));
+          } else {
+            if (hasNativeIpc()) sendNativeIpc({ cmd: "copy_text", text: url });
+            else if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).catch(() => {});
+            showToast(L("URL copied to clipboard", "URL copiée dans le presse-papiers"));
+          }
+          break;
+        }
+        case "nav.open_file":
+          handleBrowserShortcut("focus_omnibar", 0);
+          break;
+        case "nav.save_page":
+          sendNativeIpc({ cmd: "page_context_action", action: "save_as", url: (activeTab && activeTab.url) || null });
+          break;
+
+        // --- Tabs ---
+        case "tab.new":
+        case "tabs.new":
+          handleBrowserShortcut("new_tab", 0);
+          break;
+        case "tab.close":
+        case "tabs.close":
+          handleBrowserShortcut("close_active_tab", 0);
+          break;
+        case "tab.reopen_closed":
+        case "tabs.reopen_closed":
+          handleBrowserShortcut("reopen_closed_tab", 0);
+          break;
+        case "tab.duplicate":
+          executeTabContextAction("duplicate_tab", activeTabId, null, null);
+          break;
+        case "tab.pin_toggle":
+          if (activeTab) {
+            activeTab.pinned = !activeTab.pinned;
+            renderTabs(true);
+            persistOpenTabsIfEnabled(false);
+            showToast(activeTab.pinned ? L("Tab pinned", "Onglet épinglé") : L("Tab unpinned", "Onglet désépinglé"));
+          }
+          break;
+        case "tab.mute_toggle":
+          handleBrowserShortcut("toggle_mute_tab", 0);
+          break;
+        case "tab.next":
+          handleBrowserShortcut("next_tab", 0);
+          break;
+        case "tab.prev":
+        case "tab.mru_next":
+          handleBrowserShortcut("prev_tab", 0);
+          break;
+        case "tab.move_left":
+        case "move_tab_left":
+          handleBrowserShortcut("move_tab_left", 0);
+          break;
+        case "tab.move_right":
+        case "move_tab_right":
+          handleBrowserShortcut("move_tab_right", 0);
+          break;
+        case "tab.close_others":
+          executeTabContextAction("close_other_tabs", activeTabId, null, null);
+          break;
+        case "tab.close_right":
+          executeTabContextAction("close_tabs_right", activeTabId, null, null);
+          break;
+        case "tab.hibernate":
+          executeTabContextAction("unload_inactive", activeTabId, null, null);
+          break;
+        case "tab.group_new":
+          executeTabContextAction("add_to_new_group", activeTabId, null, null);
+          break;
+        case "tab.group_toggle_collapse":
+          if (activeTab && activeTab.groupId) {
+            executeTabContextAction("toggle_group_collapse", activeTabId, activeTab.groupId, null);
+          } else {
+            showToast(L("Active tab is not in a group", "L'onglet actif n'est pas dans un groupe"));
+          }
+          break;
+        case "tab.search":
+        case "tabs.search":
+          openTabSearch();
+          break;
+        case "tab.jump_last":
+          handleBrowserShortcut("jump_tab", 9);
+          break;
+        case "tab.toggle_vertical":
+        case "tabs.toggle_vertical":
+          toggleVerticalTabs();
+          break;
+
+        // --- Split View ---
+        case "split.vertical":
+        case "split.horizontal":
+        case "split.grid":
+        case "tabs.split_toggle":
+        case "toggle_split_view":
+          toggleSplitView();
+          break;
+        case "split.swap":
+          if (splitActive) {
+            const tmp = splitLeftTabId;
+            splitLeftTabId = splitRightTabId || splitLeftTabId;
+            splitRightTabId = tmp === splitLeftTabId ? null : tmp;
+            applySplitLayoutNow();
+          } else {
+            toggleSplitView();
+          }
+          break;
+        case "split.close":
+          if (splitActive) toggleSplitView();
+          break;
+
+        // --- Workspaces ---
+        case "workspace.picker":
+        case "workspace.next":
+        case "workspace.prev":
+        case "workspace.new":
+        case "workspace.move_tab":
+          openSheet("profiles");
+          break;
+
+        // --- Sidebar ---
+        case "sidebar.toggle":
+        case "sidebar.web_panel":
+        case "view.toggle_sidebar":
+          toggleSidebar();
+          break;
+        case "sidebar.bookmarks":
+          openSidebarTab("bookmarks");
+          break;
+        case "sidebar.history":
+          openSidebarTab("history");
+          break;
+        case "sidebar.downloads":
+        case "downloads.open":
+        case "open_downloads":
+          openPopover("downloads");
+          break;
+        case "sidebar.notes":
+          openSidebarTab("notes");
+          break;
+        case "sidebar.reading_list":
+          openSidebarTab("reading");
+          break;
+
+        // --- Zoom ---
+        case "zoom.in":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
+          break;
+        case "zoom.out":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_out" });
+          break;
+        case "zoom.reset":
+          sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
+          break;
+
+        // --- Reader / Translate / TTS ---
+        case "reader.toggle":
+        case "view.reader_mode":
+          openReaderPreview();
+          break;
+        case "translate.page":
+        case "translate.selection":
+          if (typeof window.__sgOpenFloatingPopover === "function") {
+            window.__sgOpenFloatingPopover(
+              byId("btn-main-menu"),
+              "translate_page",
+              360,
+              300,
+              { url: (activeTab && activeTab.url) || "", text: "" },
+              { forceReopen: true }
+            );
+          } else {
+            openSheet("ecosystem");
+          }
+          break;
+        case "tts.read_aloud":
+          apiJson("/api/media/tts/control", "POST", { action: "play" }).catch(() => {});
+          openPopover("media");
+          break;
+        case "tts.stop":
+          apiJson("/api/media/tts/control", "POST", { action: "stop" }).catch(() => {});
+          showToast(L("Read Aloud stopped", "Lecture vocale arrêtée"));
+          break;
+
+        // --- Capture & Print ---
+        case "capture.visible":
+        case "capture.full_page":
+        case "capture.region":
+        case "capture.open_editor":
+          openSheet("ecosystem");
+          break;
+        case "page.print":
+        case "page.export_pdf":
+          sendNativeIpc({ cmd: "print_page" });
+          break;
+        case "page.find":
+        case "page.find_in_page":
+          openFindBar();
+          break;
+
+        // --- DevTools ---
+        case "devtools.toggle":
+        case "devtools.elements":
+        case "devtools.console":
+        case "devtools.network":
+          sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
+          break;
+        case "page.view_source":
+          sendNativeIpc({ cmd: "view_source" });
+          break;
+
+        // --- Profiles & Window ---
+        case "profile.switch":
+        case "profile.new_guest":
+          openSheet("profiles");
+          break;
+        case "window.new":
+          handleBrowserShortcut("new_window", 0);
+          break;
+        case "window.new_private":
+        case "open_private_window":
+          if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window" });
+          else togglePrivateMode();
+          break;
+        case "window.toggle_private":
+        case "privacy.toggle_private":
+          togglePrivateMode();
+          break;
+        case "window.fullscreen":
+        case "window.zen_mode":
+          handleBrowserShortcut("toggle_fullscreen", 0);
+          break;
+        case "window.pip":
+          openPopover("media");
+          break;
+        case "toggle_power_saver":
+        case "perf.power_saver":
+          handleBrowserShortcut("toggle_power_saver", 0);
+          break;
+
+        // --- Vault ---
+        case "vault.open":
+        case "vault.autofill":
+        case "vault.generate_password":
+          openSheet("vault");
+          break;
+        case "vault.lock":
+          if (typeof lockVaultUI === "function") lockVaultUI(false);
+          else openSheet("vault");
+          break;
+
+        // --- Shield ---
+        case "shield.toggle_site":
+        case "shield.element_zapper": {
+          const btn = byId("btn-addr-adblock");
+          if (btn) btn.click();
+          else openSheet("mullvad");
+          break;
+        }
+        case "shield.clear_browsing_data":
+          clearBrowsingDataUI(false);
+          break;
+        case "shield.toggle_dark_reader":
+          openSheet("appearance");
+          break;
+
+        // --- Mullvad VPN ---
+        case "mullvad.toggle":
+        case "mullvad.quick_hop": {
+          const btn = byId("btn-v3-vpn-shield");
+          if (btn) btn.click();
+          else openSheet("mullvad");
+          break;
+        }
+        case "mullvad.toggle_killswitch":
+          if (typeof toggleKillSwitch === "function") toggleKillSwitch();
+          else openSheet("mullvad");
+          break;
+
+        // --- Sync & Themes ---
+        case "sync.now":
+        case "sync.settings":
+          openSheet("sync");
+          break;
+        case "theme.cycle":
+          if (Array.isArray(COSMIC_THEMES) && COSMIC_THEMES.length > 0 && typeof selectCosmicTheme === "function") {
+            const curIdx = COSMIC_THEMES.findIndex(t => t.id === activeThemeId);
+            const nextTheme = COSMIC_THEMES[(curIdx + 1) % COSMIC_THEMES.length];
+            if (nextTheme) selectCosmicTheme(nextTheme.id, false);
+          } else {
+            openSheet("appearance");
+          }
+          break;
+        case "theme.open_customizer":
+          openSheet("appearance");
+          break;
+
+        // --- Flags, Internal Pages & Task Manager ---
+        case "ui.command_palette":
+          openPalette();
+          break;
+        case "ui.shortcuts_help":
+          openSheet("internals");
+          break;
+        case "internal.settings":
+        case "app.settings":
+          openSheet("general");
+          break;
+        case "internal.flags":
+        case "app.flags":
+          openInternalPage("flags");
+          break;
+        case "internal.urls":
+          openInternalPage("urls");
+          break;
+        case "internal.extensions":
+          openSheet("extensions");
+          break;
+        case "internal.userscripts":
+        case "internal.apps":
+          openSheet("ecosystem");
+          break;
+        case "internal.process_manager":
+        case "app.task_manager":
+          openInternalPage("process-manager");
+          break;
+        case "internal.performance":
+          openSheet("performance");
+          break;
+        case "media.equalizer":
+          openPopover("media");
+          break;
+        default:
+          showToast(L("Unknown command: ", "Commande inconnue : ") + id);
+          break;
+      }
     }
 
     function openPalette() {
@@ -10195,6 +10602,8 @@
       if (!m || !inp) return;
       clearTimeout(paletteDebounceTimer);
       paletteDebounceTimer = 0;
+      palEntries = [];
+      palSelIdx = -1;
       closeAllV3Popups(true);
       m.classList.add("open");
       syncOverlayState(false);
@@ -10207,29 +10616,81 @@
     function renderTabSearch(q) {
       const list = byId("tab-search-list");
       if (!list) return;
-      list.textContent = "";
+      const frag = document.createDocumentFragment();
+      const nextEntries = [];
       const needle = String(q || "").trim().toLowerCase();
       tabs.forEach((t) => {
         const hay = ((t.title || "") + " " + (t.url || "")).toLowerCase();
         if (needle && !hay.includes(needle)) return;
         const row = mk("div", "omni-item");
+        row.setAttribute("role", "option");
         const main = mk("div", "omni-item-main");
         main.appendChild(mk("div", "omni-item-title", t.title || L("New Tab", "Nouvel onglet")));
         main.appendChild(mk("div", "omni-item-sub", t.url || "singularity://newtab"));
         row.appendChild(main);
-        row.appendChild(mk("span", "omni-badge", t.id === activeTabId ? "Active" : "Tab"));
-        row.addEventListener("click", () => {
+        row.appendChild(mk("span", "omni-badge", t.id === activeTabId ? L("Active", "Actif") : L("Tab", "Onglet")));
+        const idx = nextEntries.length;
+        const activate = () => {
           closeAllV3Popups();
           activateTab(t.id);
+        };
+        row.addEventListener("click", activate);
+        row.addEventListener("mouseenter", () => {
+          tabSearchSelIdx = idx;
+          applyModalListSelection(tabSearchEntries, tabSearchSelIdx, false);
         });
-        list.appendChild(row);
+        nextEntries.push({ row, kind: "open", tabId: t.id, activate });
+        frag.appendChild(row);
       });
+      const closedMatches = [];
+      if (Array.isArray(closedTabsStack) && closedTabsStack.length > 0) {
+        for (let recentIdx = 0; recentIdx < closedTabsStack.length; recentIdx++) {
+          const item = closedTabsStack[closedTabsStack.length - 1 - recentIdx];
+          if (!item) continue;
+          const hay = ((item.title || "") + " " + (item.url || "")).toLowerCase();
+          if (needle && !hay.includes(needle)) continue;
+          closedMatches.push({ item, recentIdx });
+        }
+      }
+      if (closedMatches.length > 0) {
+        frag.appendChild(mk("div", "v3-modal-section-hdr", L("Recently closed", "Récemment fermés")));
+        closedMatches.forEach(({ item, recentIdx }) => {
+          const row = mk("div", "omni-item");
+          row.setAttribute("role", "option");
+          const main = mk("div", "omni-item-main");
+          main.appendChild(mk("div", "omni-item-title", item.title || item.url || L("Closed Tab", "Onglet fermé")));
+          main.appendChild(mk("div", "omni-item-sub", item.url || ""));
+          row.appendChild(main);
+          row.appendChild(mk("span", "omni-badge", L("Closed", "Fermé")));
+          const idx = nextEntries.length;
+          const activate = () => {
+            closeAllV3Popups();
+            reopenLastClosedTab(recentIdx);
+          };
+          row.addEventListener("click", activate);
+          row.addEventListener("mouseenter", () => {
+            tabSearchSelIdx = idx;
+            applyModalListSelection(tabSearchEntries, tabSearchSelIdx, false);
+          });
+          nextEntries.push({ row, kind: "closed", recentIdx, activate });
+          frag.appendChild(row);
+        });
+      }
+      tabSearchEntries = nextEntries;
+      tabSearchSelIdx = tabSearchEntries.length > 0 ? 0 : -1;
+      applyModalListSelection(tabSearchEntries, tabSearchSelIdx, false);
+      if (tabSearchEntries.length === 0) {
+        frag.appendChild(mk("div", "omni-item-sub", L("No matching tabs", "Aucun onglet correspondant")));
+      }
+      list.replaceChildren(frag);
     }
 
     function openTabSearch() {
       const m = byId("tab-search-modal");
       const inp = byId("tab-search-input");
       if (!m || !inp) return;
+      tabSearchEntries = [];
+      tabSearchSelIdx = -1;
       closeAllV3Popups(true);
       m.classList.add("open");
       syncOverlayState(false);
@@ -11094,7 +11555,13 @@
         queryPalette(qVal);
       }, 120);
     });
+    byId("command-palette-input")?.addEventListener("keydown", (e) => {
+      handleModalListKeydown(e, () => palEntries, () => palSelIdx, (i) => { palSelIdx = i; });
+    });
     byId("tab-search-input")?.addEventListener("input", (e) => renderTabSearch(e.currentTarget.value));
+    byId("tab-search-input")?.addEventListener("keydown", (e) => {
+      handleModalListKeydown(e, () => tabSearchEntries, () => tabSearchSelIdx, (i) => { tabSearchSelIdx = i; });
+    });
     byId("command-palette-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("tab-search-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("v3-internal-frame-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeInternalPage(); });
@@ -11311,6 +11778,19 @@
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         openPalette();
+      } else if (e.key === "F2" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        const tgt = e.target || document.activeElement;
+        const tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : "";
+        const isEditable = !!(tgt && (
+          tag === "INPUT"
+          || tag === "TEXTAREA"
+          || tgt.isContentEditable
+          || (typeof tgt.closest === "function" && tgt.closest("[contenteditable='true'],[contenteditable='']"))
+        ));
+        if (!isEditable) {
+          e.preventDefault();
+          openPalette();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a") {
         e.preventDefault();
         openTabSearch();
