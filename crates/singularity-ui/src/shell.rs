@@ -679,6 +679,7 @@ impl SingularityBrowserShell {
         };
         shell.load_persisted_adblock_lists_and_rules();
         shell.sync_runtime_from_settings();
+        #[cfg(not(test))]
         shell.sync_keybind_snapshot();
         Ok(shell)
     }
@@ -1424,6 +1425,9 @@ impl CefKeybindSnapshot {
 }
 
 static GLOBAL_CEF_KEYBIND_SNAPSHOT: OnceLock<RwLock<CefKeybindSnapshot>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) static GLOBAL_KEYBIND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn global_keybind_snapshot_lock() -> &'static RwLock<CefKeybindSnapshot> {
     GLOBAL_CEF_KEYBIND_SNAPSHOT.get_or_init(|| RwLock::new(CefKeybindSnapshot::default()))
@@ -2174,6 +2178,9 @@ mod tests {
 
     #[test]
     fn test_cef_keybind_snapshot_remaps_unbinds_and_presets() {
+        let _guard = GLOBAL_KEYBIND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut table = KeymapTable::from_preset(KeymapPreset::ChromeEdge);
         table
             .bind_override_str("tab.new", "Ctrl+Shift+Y")

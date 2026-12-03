@@ -2760,6 +2760,9 @@ mod bug21_sync_persistence_tests {
             .is_none());
 
         // 4. Keybind routes invalidate/refresh the global CEF keybind snapshot
+        let _kb_guard = crate::shell::GLOBAL_KEYBIND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let kb_set = make_post(
             "/api/keybinds/set",
             serde_json::json!({ "command_id": "page.print", "sequence": "Ctrl+Shift+P" }),
