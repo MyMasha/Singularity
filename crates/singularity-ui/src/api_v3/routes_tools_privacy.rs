@@ -91,6 +91,59 @@ pub(super) fn handle(
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
+        "/api/collections/delete" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing collection id"));
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shell.collections.delete_collection(id) {
+                let _ = shell.save_collections();
+                ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
+            } else {
+                err_json("404 Not Found", "Collection not found")
+            }
+        }
+        "/api/collections/remove_item" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let col_id = body
+                .get("collection_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let item_id = body
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if col_id.is_empty() || item_id.is_empty() {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing collection_id or item_id",
+                ));
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            match shell.collections.remove_item(col_id, item_id, unix_now()) {
+                Ok(true) => {
+                    let _ = shell.save_collections();
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "deleted": true,
+                        "collection_id": col_id,
+                        "item_id": item_id
+                    }))
+                }
+                Ok(false) => err_json("404 Not Found", "Collection item not found"),
+                Err(e) => err_json("404 Not Found", e.to_string()),
+            }
+        }
         "/api/notes/list" => {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let notes: Vec<_> = shell
@@ -122,6 +175,47 @@ pub(super) fn handle(
             let _ = shell.save_notes();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
+        "/api/notes/update" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing note id"));
+            }
+            let title = body.get("title").and_then(|v| v.as_str());
+            let markdown = body.get("markdown").and_then(|v| v.as_str());
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            match shell
+                .notes
+                .update_note(id, title, markdown, None, unix_now())
+            {
+                Ok(()) => {
+                    let _ = shell.save_notes();
+                    ok_json(&serde_json::json!({ "ok": true, "id": id }))
+                }
+                Err(e) => err_json("404 Not Found", e.to_string()),
+            }
+        }
+        "/api/notes/delete" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing note id"));
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            match shell.notes.trash_note(id, unix_now()) {
+                Ok(()) => {
+                    let _ = shell.save_notes();
+                    ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
+                }
+                Err(e) => err_json("404 Not Found", e.to_string()),
+            }
+        }
         "/api/notes/render_markdown" => {
             let body = match require_post(req) {
                 Ok(v) => v,
@@ -149,6 +243,23 @@ pub(super) fn handle(
             let id = shell.reading_list.add_or_update(url, title, html, unix_now());
             let _ = shell.save_reading_list();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
+        }
+        "/api/reading_list/delete" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing reading list item id"));
+            }
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shell.reading_list.remove(id) {
+                let _ = shell.save_reading_list();
+                ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
+            } else {
+                err_json("404 Not Found", "Reading list item not found")
+            }
         }
         "/api/reader/extract" => {
             let body = match require_post(req) {
