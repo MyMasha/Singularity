@@ -906,7 +906,7 @@
     return (bytes / (1024 * 1024)).toFixed(2) + " MB";
   }
 
-  function releaseLocalImageEntry(imgId) {
+  function releaseLocalImageEntry(imgId, opts) {
     if (!imgId) return;
     const rec = localImageRegistry.get(imgId);
     if (!rec) return;
@@ -914,18 +914,32 @@
     if (rec.isObjectUrl && rec.src && rec.src.startsWith("blob:")) {
       try { URL.revokeObjectURL(rec.src); } catch (_) {}
     }
-    if (rec.serverMediaId && /^[0-9a-f]{32}$/.test(rec.serverMediaId)) {
+    const keepServerMedia = !!(opts && opts.keepServerMedia);
+    if (!keepServerMedia && rec.serverMediaId && /^[0-9a-f]{32}$/.test(rec.serverMediaId)) {
       sendNativeIpc({ cmd: "release_local_media", id: rec.serverMediaId });
     }
   }
 
-  function releaseLocalImageForTab(tab) {
+  function releaseLocalImageForTab(tab, opts) {
     if (!tab || !isInternalImageUrl(tab.url)) return;
     const imgId = extractInternalImageId(tab.url);
     if (!imgId) return;
     const stillUsedElsewhere = tabs.some(t => t.id !== tab.id && extractInternalImageId(t.url) === imgId);
     if (!stillUsedElsewhere) {
-      releaseLocalImageEntry(imgId);
+      releaseLocalImageEntry(imgId, opts);
+    }
+  }
+
+  function cleanupClosedTabResources(tab, { keepLocalImage = false, keepServerMedia = false } = {}) {
+    if (!tab) return;
+    if (!keepLocalImage) {
+      releaseLocalImageForTab(tab, keepServerMedia ? { keepServerMedia: true } : undefined);
+    }
+    if (typeof window.__sgCleanupTabTelemetry === "function") {
+      window.__sgCleanupTabTelemetry(tab.id);
+    }
+    if (window.__v3 && typeof window.__v3.onTabClosedInSplit === "function") {
+      window.__v3.onTabClosedInSplit(tab.id);
     }
   }
 
@@ -1869,7 +1883,6 @@
     if (members.length === 0) return;
     for (const m of members) {
       pushClosedTab(m, tabs.indexOf(m));
-      if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(m.id);
       sendNativeIpc({ cmd: "close_tab", tab_id: m.id });
     }
     tabs = tabs.filter(t => t.groupId !== groupId);
@@ -1879,9 +1892,15 @@
       const nid = nextTabId++;
       tabs = [{ id: nid, title: L("New Tab", "Nouvel onglet"), url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, drmEngine: false, drmService: null }];
       activeTabId = nid;
+      for (const m of members) {
+        cleanupClosedTabResources(m);
+      }
       syncViewportToActiveTab("view");
       focusSearchForNewTab();
       return;
+    }
+    for (const m of members) {
+      cleanupClosedTabResources(m);
     }
     if (!tabs.some(t => t.id === activeTabId)) {
       activeTabId = tabs[0].id;
@@ -2233,12 +2252,14 @@
   function removeDetachedTabFromList(tabId) {
     const idx = tabs.findIndex(t => t.id === tabId);
     if (idx === -1) return;
-    if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(tabId);
+    const detachedTab = tabs[idx];
     if (tabs.length <= 1) {
+      cleanupClosedTabResources(detachedTab, { keepServerMedia: true });
       sendNativeIpc({ cmd: "close" });
       return;
     }
     tabs.splice(idx, 1);
+    cleanupClosedTabResources(detachedTab, { keepServerMedia: true });
     pruneEmptyGroups();
     if (activeTabId === tabId) {
       const next = tabs[Math.min(idx, tabs.length - 1)];
@@ -2360,16 +2381,20 @@
       case "close_other_tabs": {
         const keep = tabs.find(t => t.id === tabId);
         if (!keep) return;
+        const removed = [];
         for (let i = tabs.length - 1; i >= 0; i--) {
           if (tabs[i].id !== keep.id) {
             pushClosedTab(tabs[i], i);
-            if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(tabs[i].id);
             sendNativeIpc({ cmd: "close_tab", tab_id: tabs[i].id });
+            removed.push(tabs[i]);
           }
         }
         tabs = [keep];
         pruneEmptyGroups();
         activeTabId = keep.id;
+        for (const t of removed) {
+          cleanupClosedTabResources(t);
+        }
         syncViewportToActiveTab("activate");
         break;
       }
@@ -2379,8 +2404,8 @@
         const removed = tabs.splice(idx + 1);
         for (let i = 0; i < removed.length; i++) {
           pushClosedTab(removed[i], idx + 1 + i);
-          if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(removed[i].id);
           sendNativeIpc({ cmd: "close_tab", tab_id: removed[i].id });
+          cleanupClosedTabResources(removed[i]);
         }
         pruneEmptyGroups();
         if (!tabs.some(t => t.id === activeTabId)) {
@@ -3737,36 +3762,35 @@
 
   function closeTab(id) {
     if (tabs.length <= 1) {
-      releaseLocalImageForTab(tabs[0]);
-      pushClosedTab(tabs[0], 0);
-      if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(tabs[0].id);
-      sendNativeIpc({ cmd: "close_tab", tab_id: tabs[0].id });
-      tabs[0].url = "";
-      tabs[0].title = L("New Tab", "Nouvel onglet");
-      tabs[0].mediaTimeSec = 0;
-      tabs[0].scrollY = 0;
-      tabs[0].groupId = null;
-      tabs[0].faviconUrl = "";
-      tabs[0].unloaded = false;
-      tabs[0].isPrivate = !!privateMode;
-      tabs[0].drmEngine = false;
-      tabs[0].drmService = null;
-      tabs[0].lastActiveAt = Date.now();
+      const onlyTab = tabs[0];
+      if (!onlyTab) return;
+      const closedSnapshot = { id: onlyTab.id, url: onlyTab.url };
+      pushClosedTab(onlyTab, 0);
+      sendNativeIpc({ cmd: "close_tab", tab_id: onlyTab.id });
+      onlyTab.url = "";
+      onlyTab.title = L("New Tab", "Nouvel onglet");
+      onlyTab.mediaTimeSec = 0;
+      onlyTab.scrollY = 0;
+      onlyTab.groupId = null;
+      onlyTab.faviconUrl = "";
+      onlyTab.unloaded = false;
+      onlyTab.isPrivate = !!privateMode;
+      onlyTab.drmEngine = false;
+      onlyTab.drmService = null;
+      onlyTab.lastActiveAt = Date.now();
+      cleanupClosedTabResources(closedSnapshot);
       pruneEmptyGroups();
       syncViewportToActiveTab("view");
       return;
     }
     const idx = tabs.findIndex(t => t.id === id);
     if (idx === -1) return;
-    releaseLocalImageForTab(tabs[idx]);
-    pushClosedTab(tabs[idx], idx);
-    if (typeof window.__sgCleanupTabTelemetry === "function") window.__sgCleanupTabTelemetry(id);
+    const closedTab = tabs[idx];
+    pushClosedTab(closedTab, idx);
     sendNativeIpc({ cmd: "close_tab", tab_id: id });
     tabs.splice(idx, 1);
+    cleanupClosedTabResources(closedTab);
     pruneEmptyGroups();
-    if (window.__v3 && window.__v3.onTabClosedInSplit) {
-      window.__v3.onTabClosedInSplit(id);
-    }
     if (activeTabId === id) {
       const next = tabs[Math.min(idx, tabs.length - 1)];
       activeTabId = next.id;
