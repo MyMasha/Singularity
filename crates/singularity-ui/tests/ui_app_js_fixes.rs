@@ -1825,3 +1825,114 @@ if (document.listenerCount("keydown", true) !== 0) throw new Error("Disconnected
     }
 }
 
+#[test]
+fn test_bug_07_open_floating_popover_fallback_syncs_overlay_scrim() {
+    let js = app_js();
+
+    // 1. window.__v3 must expose syncOverlayState so cross-IIFE callers (openFloatingPopover) can invoke it
+    let v3_exports = slice_between(&js, "window.__v3 = {", "toggleActiveMute:");
+    assert!(
+        v3_exports.contains("syncOverlayState,"),
+        "window.__v3 must export syncOverlayState"
+    );
+
+    // 2. Non-native fallback path of openFloatingPopover must call syncOverlayState(false) AFTER pop.classList.add("open")
+    let fallback_block = slice_between(
+        &js,
+        "// Non-native fallback: render same UI inline inside #v3-popover-panel positioned near anchor",
+        "window.__sgOpenFloatingPopover = openFloatingPopover;",
+    );
+    let add_open_pos = fallback_block
+        .find("pop.classList.add(\"open\");")
+        .expect("pop.classList.add(\"open\") missing in openFloatingPopover fallback");
+    let sync_pos = fallback_block
+        .find("if (window.__v3 && window.__v3.syncOverlayState) window.__v3.syncOverlayState(false);")
+        .expect("window.__v3.syncOverlayState(false) missing in openFloatingPopover fallback");
+    assert!(
+        add_open_pos < sync_pos,
+        "openFloatingPopover fallback must call window.__v3.syncOverlayState(false) AFTER pop.classList.add(\"open\")"
+    );
+
+    // 3. Runtime Node behavioral probe: non-native fallback activates both #v3-popover-panel and #v3-overlay-scrim
+    let sync_fn = slice_between(&js, "function syncOverlayState(silent) {", "function openInternalPage(");
+    let close_fn = slice_between(&js, "function closeAllV3Popups(silent) {", "const SVG_NS =");
+    let open_fn = slice_between(
+        &js,
+        "function openFloatingPopover(anchorEl, kind, width, height, payload, opts) {",
+        "window.__sgOpenFloatingPopover = openFloatingPopover;",
+    );
+
+    let probe = format!(
+        r#"
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => (force ? set.add(c) : set.delete(c)),
+  }};
+}}
+function makeEl() {{
+  return {{ classList: makeClassList(), dataset: {{}}, style: {{}} }};
+}}
+const els = {{
+  "omnibox-dropdown": makeEl(),
+  "ntp-omnibox-dropdown": makeEl(),
+  "command-palette-modal": makeEl(),
+  "tab-search-modal": makeEl(),
+  "v3-popover-panel": makeEl(),
+  "v3-overlay-scrim": makeEl(),
+}};
+const byId = (id) => els[id] || null;
+const anyOverlayActive = () => els["v3-popover-panel"].classList.contains("open");
+const ipcLog = [];
+const sendNativeIpc = (msg) => ipcLog.push(msg);
+const hasNativeIpc = () => false;
+let paletteDebounceTimer = 0;
+let paletteAbort = null;
+let omniIdx = -1;
+let currentLang = "en";
+let activeSurfaceMode = "dark";
+let activeThemeId = "obsidian";
+let currentPopoverKind = "";
+let currentPopoverPayload = null;
+const rendered = [];
+const renderPopoverContent = (pop, kind, payload) => rendered.push({{ pop, kind, payload }});
+const window = {{ innerWidth: 1280, innerHeight: 800, __v3: {{}} }};
+
+{sync_fn}
+{close_fn}
+window.__v3.closeAllV3Popups = closeAllV3Popups;
+window.__v3.syncOverlayState = syncOverlayState;
+{open_fn}
+
+openFloatingPopover(null, "downloads", 340, 360, {{}}, {{}});
+if (!els["v3-popover-panel"].classList.contains("open")) {{
+  throw new Error("Expected #v3-popover-panel to have .open");
+}}
+if (!els["v3-overlay-scrim"].classList.contains("open")) {{
+  throw new Error("Expected #v3-overlay-scrim to have .open after fallback openFloatingPopover");
+}}
+if (rendered.length !== 1 || rendered[0].kind !== "downloads") {{
+  throw new Error("Expected renderPopoverContent to be called for downloads");
+}}
+
+// Outside scrim click calls closeAllV3Popups(false) -> closes both popover and scrim
+window.__v3.closeAllV3Popups(false);
+if (els["v3-popover-panel"].classList.contains("open") || els["v3-overlay-scrim"].classList.contains("open")) {{
+  throw new Error("Expected outside dismiss to close both #v3-popover-panel and #v3-overlay-scrim");
+}}
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-07 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
