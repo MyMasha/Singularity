@@ -33,7 +33,7 @@ use crate::page_tools::{
 };
 use crate::profiles::{
     ContainerTabProfile, CustomThemeManifest, PermissionDecision, PermissionKind, PermissionScope,
-    SiteBoostRule, WebPanelConfig, WorkspaceRecord,
+    SiteBoostRule, SitePermissionsStore, WebPanelConfig, WorkspaceRecord,
 };
 use crate::roaming_store::{is_valid_theme_id, unix_now};
 use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
@@ -83,6 +83,11 @@ mod routes_workspace_sync;
 mod tests;
 
 pub(crate) use internal_pages::handle_browser_internal_page;
+pub use routes_tools_privacy::{
+    apply_permission_prompt_decision, evaluate_site_permissions, evaluate_site_permissions_at,
+    map_cef_media_permissions_mask, map_cef_prompt_permissions_mask, normalize_permission_origin,
+    parse_permission_kind, permission_kind_to_str, PermissionEvalOutcome,
+};
 #[cfg(test)]
 use routes_browsing::{parse_remote_search_suggestions, validate_remote_suggest_url};
 

@@ -1526,6 +1526,33 @@
             </div>
           </section>
 
+          <section class="sg-group" id="shields-permissions-section" data-search-keywords="permissions site camera microphone notifications geolocation clipboard autoplay allow block ask">
+            <h2 class="sg-section-title" data-i18n="sh_perms_section_title">Site Permissions</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="sh_perms_title">Permissions by site</div>
+                  <div class="sg-row-desc" id="sh-perms-summary" data-i18n="sh_perms_desc">Manage camera, microphone, notifications, location, clipboard and autoplay access per website.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <button type="button" id="btn-sh-perms-reset-all" class="btn-subtle btn-danger" data-i18n="sh_perms_reset_all">Reset all</button>
+                </div>
+              </div>
+              <div class="sg-row-col">
+                <div id="sh-perms-filter-bar" class="sg-inline-form" style="flex-wrap:wrap;gap:6px;">
+                  <button type="button" class="v3-chip-btn active" data-perm-filter="all" data-i18n="sh_perms_filter_all">All</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="camera" data-i18n="sh_perms_filter_camera">Camera</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="microphone" data-i18n="sh_perms_filter_microphone">Microphone</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="notifications" data-i18n="sh_perms_filter_notifications">Notifications</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="geolocation" data-i18n="sh_perms_filter_geolocation">Geolocation</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="clipboard_read" data-i18n="sh_perms_filter_clipboard">Clipboard</button>
+                  <button type="button" class="v3-chip-btn" data-perm-filter="autoplay" data-i18n="sh_perms_filter_autoplay">Autoplay</button>
+                </div>
+                <div id="sh-perms-sites-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="mullvad pc client link split tunnel bypass exceptions domain netflix">
             <h2 class="sg-section-title" data-i18n="mv_pc_split_title">Mullvad PC Link &amp; Split-Tunnel Exceptions</h2>
             <div class="sg-card">

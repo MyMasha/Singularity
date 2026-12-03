@@ -2541,6 +2541,34 @@ pub(super) fn run_windows_frameless_browser(
                             }
                         }
                     }
+                    CefCallbackEvent::PermissionRequested {
+                        tab_id,
+                        prompt_id,
+                        origin,
+                        kinds,
+                    } => {
+                        let is_active_visible_tab = windows
+                            .get(&wid)
+                            .is_some_and(|st| st.web_visible && st.active_tab_id == tab_id);
+                        if !is_active_visible_tab {
+                            let _ =
+                                cef_runtime::cef_resolve_permission_prompt(prompt_id, "dismiss");
+                            return;
+                        }
+                        if let Some(st) = windows.get(&wid) {
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &serde_json::json!({
+                                    "permission_prompt": {
+                                        "tab_id": tab_id,
+                                        "prompt_id": prompt_id,
+                                        "origin": origin,
+                                        "kinds": kinds,
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     CefCallbackEvent::NavigationStateChanged {
                         tab_id,
                         can_go_back,
@@ -4420,6 +4448,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::CloseTab { tab_id } => {
+                                cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                 if let Some(st) = windows.get_mut(&wid) {
                                     if tab_id == st.active_tab_id && st.html_fullscreen {
                                         st.html_fullscreen = false;
@@ -4483,6 +4512,7 @@ pub(super) fn run_windows_frameless_browser(
                                     {
                                         return;
                                     }
+                                    cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                     if let Some(b) = st.tab_browsers.remove(&tab_id) {
                                         let exact_url = read_live_http_url(&b)
                                             .or_else(|| st.tab_last_urls.get(&tab_id).cloned());
@@ -6264,6 +6294,37 @@ pub(super) fn run_windows_frameless_browser(
                                 if !spawned {
                                     let _ = proxy.send_event(WinEvent::OpenNewWindowInProcess);
                                     let _ = proxy.send_event(WinEvent::ApplyPrivateMode(true));
+                                }
+                            }
+                            UiIpcCmd::PermissionPromptDecision {
+                                prompt_id,
+                                origin,
+                                kinds,
+                                decision,
+                                remember,
+                            } => {
+                                let resolved_meta = cef_runtime::cef_resolve_permission_prompt(
+                                    prompt_id, &decision,
+                                );
+                                let (eff_origin, eff_kinds) =
+                                    resolved_meta.unwrap_or((origin, kinds));
+                                if let Ok(mut shell) = shared_shell.lock() {
+                                    let _ = crate::api_v3::apply_permission_prompt_decision(
+                                        &mut shell,
+                                        &eff_origin,
+                                        &eff_kinds,
+                                        &decision,
+                                        remember,
+                                    );
+                                }
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    if st
+                                        .floating_popover
+                                        .as_ref()
+                                        .is_some_and(|fp| fp.current_kind == "permission_prompt")
+                                    {
+                                        st.hide_floating_popover();
+                                    }
                                 }
                             }
                         }
