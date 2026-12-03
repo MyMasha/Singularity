@@ -4150,8 +4150,6 @@
         ? L("PRIVATE WINDOW", "NAVIGATION PRIVÉE")
         : "SINGULARITY";
     }
-    const oldBtn = document.getElementById("btn-private-mode");
-    if (oldBtn) oldBtn.classList.toggle("active-gold", !!isPriv);
   }
 
   async function togglePrivateMode() {
@@ -8310,16 +8308,6 @@
       document.getElementById("gen-roaming-dir").textContent = st.roaming_dir || "";
       document.getElementById("gen-blocked-count").textContent = st.blocked_requests || 0;
 
-      const tokBadge = document.getElementById("tokens-count-badge");
-      if (tokBadge) {
-        if (st.encrypted_tokens_count > 0) {
-          tokBadge.style.display = "inline-flex";
-          tokBadge.textContent = st.encrypted_tokens_count;
-        } else {
-          tokBadge.style.display = "none";
-        }
-      }
-
       const dot = document.getElementById("vpn-dot");
       const kdot = document.getElementById("ntp-kicker-dot");
       const lbl = document.getElementById("vpn-label");
@@ -9221,7 +9209,6 @@
     document.querySelectorAll("[data-open-sheet]").forEach(el => {
       el.addEventListener("click", () => openSheet(el.dataset.openSheet));
     });
-    onClick("btn-private-mode", () => togglePrivateMode());
 
     onEnter("ntp-search-input", (el) => executeNtpSearch(el.value));
     onId("search-engine", "change", (e) => saveDefaultEngine(e.currentTarget.value));
@@ -12125,7 +12112,6 @@
         openPopover("media");
       }
     });
-    byId("btn-v3-palette")?.addEventListener("click", openPalette);
     byId("btn-qr-share")?.addEventListener("click", (e) => {
       if (typeof window.__sgOpenFloatingPopover === "function") {
         const t = getActiveTab();

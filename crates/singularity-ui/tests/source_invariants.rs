@@ -2748,4 +2748,30 @@ fn test_bug09_split_right_picker_uses_left_inset_var() {
     );
 }
 
+#[test]
+fn test_bug29_no_orphan_dom_ids_in_ui_assets() {
+    let js = read_repo_file("assets/ui/app.js");
+    let css = read_repo_file("assets/ui/styles.css");
+    let body = read_repo_file("assets/ui/body.html");
+
+    for orphan_id in ["btn-private-mode", "btn-v3-palette", "tokens-count-badge"] {
+        assert!(
+            !body.contains(orphan_id),
+            "expected removed control `{}` to remain absent from body.html",
+            orphan_id
+        );
+        assert!(
+            !js.contains(orphan_id),
+            "orphan DOM ID `{}` must not reappear in assets/ui/app.js",
+            orphan_id
+        );
+        assert!(
+            !css.contains(orphan_id),
+            "orphan DOM ID `{}` must not reappear in assets/ui/styles.css",
+            orphan_id
+        );
+    }
+}
+
+
 
