@@ -931,6 +931,19 @@ impl TabBrowser {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct SiteSecurityInfo {
+    pub(super) status: &'static str,
+    pub(super) scheme: String,
+    pub(super) is_secure: bool,
+    pub(super) cert_status_bits: u32,
+    pub(super) tls_version: String,
+    pub(super) subject: String,
+    pub(super) issuer: String,
+    pub(super) valid_start_unix: i64,
+    pub(super) valid_expiry_unix: i64,
+}
+
 pub(super) struct BrowserWindowState {
     pub(super) session_id: String,
     // Drop order matters on Windows: child browsers & owned popups (`ui_browser`, `tab_browsers`,
@@ -947,6 +960,7 @@ pub(super) struct BrowserWindowState {
     pub(super) loading_tabs: HashSet<u64>,
     pub(super) tab_last_urls: HashMap<u64, String>,
     pub(super) tab_last_titles: HashMap<u64, String>,
+    pub(super) tab_security_info: HashMap<u64, SiteSecurityInfo>,
     pub(super) blocked_ads_by_tab: HashMap<u64, (u32, Vec<String>)>,
     pub(super) tab_nav_history: HashMap<u64, TabNavHistory>,
     pub(super) tab_media_times: HashMap<u64, u64>,
@@ -1485,6 +1499,12 @@ pub(super) struct UiTabTitleSync<'a> {
 pub(super) struct UiFaviconSync<'a> {
     pub(super) tab_id: u64,
     pub(super) favicon_url: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiSecurityInfoSync<'a> {
+    pub(super) tab_id: u64,
+    pub(super) security_info: &'a SiteSecurityInfo,
 }
 
 #[derive(Serialize)]
@@ -2079,6 +2099,7 @@ pub(super) fn create_browser_window(
         loading_tabs: HashSet::new(),
         tab_last_urls: HashMap::new(),
         tab_last_titles: HashMap::new(),
+        tab_security_info: HashMap::new(),
         blocked_ads_by_tab: HashMap::new(),
         tab_nav_history: HashMap::new(),
         tab_media_times: HashMap::new(),

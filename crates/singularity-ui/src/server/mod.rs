@@ -68,7 +68,9 @@ mod windows_tabs;
 mod tests;
 
 use favicon::*;
-pub use http::{is_nonempty_http_url_prefix, parse_http_url_authority, url_decode};
+pub use http::{
+    classify_url_security, is_nonempty_http_url_prefix, parse_http_url_authority, url_decode,
+};
 pub(crate) use http::{HttpResponse, ParsedHttpRequest};
 #[cfg(test)]
 use http::read_http_request;

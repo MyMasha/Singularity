@@ -6243,4 +6243,280 @@ async function apiPost(url, payload) {{
     );
 }
 
+#[test]
+fn test_feat_04_site_security_indicator_and_site_info_popover() {
+    let body = read_ui_asset("assets/ui/body.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let js = app_js();
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. Structural assertions across HTML, CSS, CEF runtime, Windows state/loop, and Rust classifier
+    assert!(
+        body.contains("<button type=\"button\" class=\"omnibar-lead-icon")
+            && body.contains("id=\"btn-site-info\""),
+        "body.html must replace static omnibar-lead-icon span with clickable #btn-site-info button"
+    );
+    for cls in [
+        ".omnibar-lead-icon.site-sec-secure",
+        ".omnibar-lead-icon.site-sec-insecure",
+        ".omnibar-lead-icon.site-sec-cert-error",
+        ".omnibar-lead-icon.site-sec-internal",
+        ".sg-site-cert-details",
+        ".sg-site-perm-row",
+    ] {
+        assert!(css.contains(cls), "styles.css missing FEAT-04 selector: {cls}");
+    }
+    assert!(
+        cef_src.contains("SecurityInfoChanged {")
+            && cef_src.contains("visible_navigation_entry()")
+            && cef_src.contains("sslstatus()")
+            && cef_src.contains("x509_certificate()"),
+        "cef_runtime.rs must emit SecurityInfoChanged via visible_navigation_entry -> sslstatus -> x509_certificate"
+    );
+    assert!(
+        state_src.contains("tab_security_info: HashMap<u64, SiteSecurityInfo>")
+            && loop_src.contains("CefCallbackEvent::SecurityInfoChanged {")
+            && loop_src.contains("UiSecurityInfoSync"),
+        "windows_state.rs / windows_loop.rs must store tab_security_info and relay via emit_ui_sync"
+    );
+    assert_eq!(singularity_ui::server::classify_url_security("https://example.com", 0), "secure");
+    assert_eq!(singularity_ui::server::classify_url_security("http://example.com", 0), "insecure");
+    assert_eq!(singularity_ui::server::classify_url_security("http://127.0.0.1:8080", 0), "secure");
+    assert_eq!(singularity_ui::server::classify_url_security("browser://settings", 0), "internal");
+    assert_eq!(singularity_ui::server::classify_url_security("https://example.com", 2), "cert_error");
+
+    // 2. Runtime Node behavioral probe: indicator states + site_info popover cert & permissions flow
+    let sec_helpers = slice_between(
+        &js,
+        "function classifyUrlSecurityClient(rawUrl, certStatusBits) {",
+        "function formatBytesShort(bytes) {",
+    );
+    let site_info_branch = slice_between(
+        &js,
+        "// --- POPOVER 14: SITE INFO / HTTPS CERTIFICATE & PERMISSIONS ---",
+        "if (mySeq !== popoverRenderSeq) return;\n      if (header.childNodes.length > 0)",
+    );
+
+    let probe = format!(
+        r#"
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c))),
+  }};
+}}
+function makeNode(tag, className) {{
+  const listeners = {{}};
+  const attrs = {{}};
+  const node = {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: className || "",
+    classList: makeClassList(),
+    dataset: {{}},
+    style: {{}},
+    attrs,
+    childNodes: [],
+    textContent: "",
+    open: false,
+    title: "",
+    type: "",
+    setAttribute(k, v) {{ attrs[k] = String(v); }},
+    getAttribute(k) {{ return attrs[k]; }},
+    appendChild(child) {{ this.childNodes.push(child); return child; }},
+    replaceChildren(...items) {{ this.childNodes = items.slice(); }},
+    addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    async dispatch(ev) {{
+      for (const fn of (listeners[ev] || [])) await fn({{ currentTarget: this }});
+    }},
+    findAll(pred, out = []) {{
+      if (pred(this)) out.push(this);
+      for (const c of this.childNodes) {{
+        if (c && typeof c.findAll === "function") c.findAll(pred, out);
+      }}
+      return out;
+    }},
+    allText() {{
+      let t = this.textContent || "";
+      for (const c of this.childNodes) {{
+        if (c && typeof c.allText === "function") t += " " + c.allText();
+      }}
+      return t;
+    }}
+  }};
+  if (className) className.split(/\s+/).forEach((c) => node.classList.add(c));
+  return node;
+}}
+
+const document = {{
+  createElement: (tag) => makeNode(tag, ""),
+  createElementNS: (_ns, tag) => makeNode(tag, ""),
+}};
+const el = (tag, cls, txt) => {{
+  const n = makeNode(tag, cls || "");
+  if (txt !== undefined) n.textContent = String(txt);
+  return n;
+}};
+const L = (en, _fr) => en;
+let currentLang = "en";
+let popoverRenderSeq = 1;
+const mySeq = 1;
+const window = {{}};
+const TAB_TELEMETRY_MAX = 256;
+const securityInfoByTab = new Map();
+function setBoundedMapEntry(map, k, v) {{ map.set(k, v); }}
+
+const btnSiteInfo = makeNode("button", "omnibar-lead-icon site-sec-internal");
+const icoWrap = makeNode("span", "site-info-ico");
+const lblEl = makeNode("span", "site-info-label");
+const byIdMap = {{ "btn-site-info": btnSiteInfo, "site-info-icon": icoWrap, "site-info-label": lblEl }};
+const byId = (id) => byIdMap[id] || null;
+let activeTab = {{ id: 1, url: "" }};
+const getActiveTab = () => activeTab;
+
+{sec_helpers}
+
+// A. Verify client-side URL classification fallback + 4 visual indicator states
+if (classifyUrlSecurityClient("https://example.com", 0) !== "secure") throw new Error("https should be secure");
+if (classifyUrlSecurityClient("http://example.com", 0) !== "insecure") throw new Error("public http should be insecure");
+if (classifyUrlSecurityClient("http://127.0.0.1:8080/app", 0) !== "secure") throw new Error("127.0.0.1 should be secure");
+if (classifyUrlSecurityClient("http://[::1]:5173", 0) !== "secure") throw new Error("[::1] should be secure");
+if (classifyUrlSecurityClient("browser://settings", 0) !== "internal") throw new Error("browser:// should be internal");
+if (classifyUrlSecurityClient("https://example.com", 4) !== "cert_error") throw new Error("cert_status != 0 should be cert_error");
+
+activeTab = {{ id: 1, url: "http://example.com/page" }};
+updateSiteSecurityIndicator(activeTab);
+if (btnSiteInfo.dataset.securityState !== "insecure" || !btnSiteInfo.classList.contains("site-sec-insecure") || lblEl.textContent !== "Not secure") {{
+  throw new Error("Expected insecure state with 'Not secure' label");
+}}
+
+activeTab = {{ id: 2, url: "https://secure.example.org" }};
+setTabSecurityInfo(2, {{
+  status: "secure",
+  scheme: "https",
+  is_secure: true,
+  cert_status_bits: 0,
+  tls_version: "TLS 1.3",
+  subject: "secure.example.org",
+  issuer: "Let's Encrypt R11",
+  valid_start_unix: 1735689600,
+  valid_expiry_unix: 1767225600
+}}, activeTab.url);
+updateSiteSecurityIndicator(activeTab);
+if (btnSiteInfo.dataset.securityState !== "secure" || !btnSiteInfo.classList.contains("site-sec-secure") || lblEl.textContent !== "") {{
+  throw new Error("Expected secure state with empty label");
+}}
+
+activeTab = {{ id: 3, url: "https://expired.badssl.com" }};
+setTabSecurityInfo(3, {{ status: "cert_error", cert_status_bits: 2, issuer: "BadSSL", subject: "expired.badssl.com", tls_version: "TLS 1.2" }}, activeTab.url);
+updateSiteSecurityIndicator(activeTab);
+if (btnSiteInfo.dataset.securityState !== "cert_error" || !btnSiteInfo.classList.contains("site-sec-cert-error") || lblEl.textContent !== "Cert error") {{
+  throw new Error("Expected cert_error state with 'Cert error' label");
+}}
+
+activeTab = {{ id: 4, url: "singularity://settings/mullvad" }};
+updateSiteSecurityIndicator(activeTab);
+if (btnSiteInfo.dataset.securityState !== "internal" || !btnSiteInfo.classList.contains("site-sec-internal")) {{
+  throw new Error("Expected internal state for singularity:// URL");
+}}
+
+// B. Verify site_info floating popover renders cert details, fetches permissions, updates & resets permissions, and exposes shortcuts
+const fetchedUrls = [];
+const postedCalls = [];
+const popoverActions = [];
+const apiFetch = async (url) => {{
+  fetchedUrls.push(url);
+  return {{
+    json: async () => ({{
+      origin: "https://secure.example.org",
+      grants: {{
+        camera: {{ decision: "deny" }},
+        notifications: {{ decision: "allow" }}
+      }}
+    }})
+  }};
+}};
+const apiPost = async (url, payload) => {{
+  postedCalls.push({{ url, payload }});
+  return {{ json: async () => ({{ ok: true }}) }};
+}};
+const sendPopoverAction = (action, payload, close) => popoverActions.push({{ action, payload, close }});
+
+(async () => {{
+  const kind = "site_info";
+  const p = {{
+    url: "https://secure.example.org/dashboard",
+    origin: "https://secure.example.org",
+    host: "secure.example.org",
+    security_info: securityInfoByTab.get(2)
+  }};
+  const header = el("div", "sg-pop-header");
+  const body = el("div", "sg-pop-body");
+  const footer = el("div", "sg-pop-footer");
+  const closeBtn = el("button", "sg-dl-act", "✕");
+  let hasFooter = false;
+
+  if (false) {{
+  }} {site_info_branch}
+
+  if (!fetchedUrls.includes("/api/permissions/list?origin=https%3A%2F%2Fsecure.example.org")) {{
+    throw new Error("Expected GET /api/permissions/list for origin, got: " + JSON.stringify(fetchedUrls));
+  }}
+  const bodyTxt = body.allText();
+  if (!bodyTxt.includes("Connection is secure") || !bodyTxt.includes("Let's Encrypt R11") || !bodyTxt.includes("TLS 1.3")) {{
+    throw new Error("Missing expected certificate/status text in site_info popover: " + bodyTxt);
+  }}
+  const detailsNodes = body.findAll((n) => n.tagName === "DETAILS");
+  if (detailsNodes.length !== 1) throw new Error("Expected collapsible <details> Certificate block");
+
+  const permRows = body.findAll((n) => n.classList.contains("sg-site-perm-row"));
+  if (permRows.length !== 6) throw new Error("Expected 6 permission rows, got " + permRows.length);
+
+  const camRow = permRows.find((r) => r.dataset.permissionKind === "camera");
+  const camAllowBtn = camRow.findAll((n) => n.dataset.decision === "allow")[0];
+  await camAllowBtn.dispatch("click");
+  if (!postedCalls.some((c) => c.url === "/api/permissions/set" && c.payload.origin === "https://secure.example.org" && c.payload.kind === "camera" && c.payload.decision === "allow")) {{
+    throw new Error("Clicking Allow on camera must POST /api/permissions/set");
+  }}
+
+  const resetBtn = body.findAll((n) => n.classList.contains("sg-site-perm-reset"))[0];
+  await resetBtn.dispatch("click");
+  if (!postedCalls.some((c) => c.url === "/api/permissions/reset_site" && c.payload.origin === "https://secure.example.org")) {{
+    throw new Error("Clicking Reset site must POST /api/permissions/reset_site");
+  }}
+
+  if (!hasFooter || footer.childNodes.length < 2) throw new Error("Expected Shields & Cookies shortcut buttons in footer");
+  await footer.childNodes[0].dispatch("click");
+  await footer.childNodes[1].dispatch("click");
+  if (!popoverActions.some((a) => a.action === "open_settings" && a.payload.section === "mullvad")) {{
+    throw new Error("Expected Shields shortcut to open mullvad settings");
+  }}
+  if (!popoverActions.some((a) => a.action === "open_settings" && a.payload.section === "tokens")) {{
+    throw new Error("Expected Cookies shortcut to open tokens settings");
+  }}
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-04 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-04 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

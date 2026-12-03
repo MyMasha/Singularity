@@ -3125,6 +3125,61 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
+                    CefCallbackEvent::SecurityInfoChanged {
+                        tab_id,
+                        scheme,
+                        is_secure,
+                        cert_status_bits,
+                        tls_version,
+                        subject,
+                        issuer,
+                        valid_start_unix,
+                        valid_expiry_unix,
+                    } => {
+                        if let Some(st) = windows.get_mut(&wid) {
+                            if tab_id == 0 || tab_id == FLOATING_POPOVER_TAB_ID {
+                                return;
+                            }
+                            let url_for_classify = st
+                                .tab_last_urls
+                                .get(&tab_id)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let status = if !url_for_classify.is_empty() {
+                                classify_url_security(url_for_classify, cert_status_bits)
+                            } else if cert_status_bits != 0 {
+                                "cert_error"
+                            } else if is_secure || scheme.eq_ignore_ascii_case("https") {
+                                "secure"
+                            } else if scheme.eq_ignore_ascii_case("http") {
+                                "insecure"
+                            } else {
+                                "internal"
+                            };
+                            let info = SiteSecurityInfo {
+                                status,
+                                scheme,
+                                is_secure: status == "secure",
+                                cert_status_bits,
+                                tls_version,
+                                subject,
+                                issuer,
+                                valid_start_unix,
+                                valid_expiry_unix,
+                            };
+                            let changed = st.tab_security_info.get(&tab_id) != Some(&info);
+                            if changed {
+                                st.tab_security_info.insert(tab_id, info.clone());
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &UiSecurityInfoSync {
+                                        tab_id,
+                                        security_info: &info,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     CefCallbackEvent::FullscreenChanged { tab_id, enabled } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             if enabled
@@ -4233,6 +4288,15 @@ pub(super) fn run_windows_frameless_browser(
                                     if !emitted_nav_state {
                                         emit_tab_nav_state(st, tab_id);
                                     }
+                                    if let Some(sec_info) = st.tab_security_info.get(&tab_id) {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &UiSecurityInfoSync {
+                                                tab_id,
+                                                security_info: sec_info,
+                                            },
+                                        );
+                                    }
                                     if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                             b.focus();
@@ -4270,6 +4334,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.remove_hot_tab(tab_id);
                                     st.tab_last_urls.remove(&tab_id);
                                     st.tab_last_titles.remove(&tab_id);
+                                    st.tab_security_info.remove(&tab_id);
                                     st.blocked_ads_by_tab.remove(&tab_id);
                                     st.tab_nav_history.remove(&tab_id);
                                     st.tab_media_times.remove(&tab_id);
@@ -5286,6 +5351,7 @@ pub(super) fn run_windows_frameless_browser(
                                         st.layout_cache.invalidate_tab(Some(tab_id));
                                         st.tab_last_urls.remove(&tab_id);
                                         st.tab_last_titles.remove(&tab_id);
+                                        st.tab_security_info.remove(&tab_id);
                                         st.blocked_ads_by_tab.remove(&tab_id);
                                         st.tab_media_times.remove(&tab_id);
                                         st.tab_scroll_ys.remove(&tab_id);

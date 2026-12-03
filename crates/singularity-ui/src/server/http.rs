@@ -829,6 +829,75 @@ pub(super) fn extract_origin_base(url: &str) -> String {
     url.to_string()
 }
 
+/// Classifies a navigation URL and CEF certificate error bitmask into one of the four UI
+/// security indicator states: `"secure"`, `"insecure"`, `"cert_error"`, or `"internal"`.
+pub fn classify_url_security(url: &str, cert_status_bits: u32) -> &'static str {
+    if cert_status_bits != 0 {
+        return "cert_error";
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return "internal";
+    }
+    let starts_icase = |prefix: &str| {
+        trimmed.len() >= prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    if starts_icase("singularity://")
+        || starts_icase("browser://")
+        || starts_icase("about:")
+        || starts_icase("chrome-extension://")
+        || starts_icase("chrome://")
+        || starts_icase("data:")
+        || starts_icase("blob:")
+        || starts_icase("file://")
+    {
+        return "internal";
+    }
+    if starts_icase("https://") {
+        return "secure";
+    }
+    if starts_icase("http://") {
+        if let Ok((host, _port)) = parse_http_url_authority(trimmed) {
+            let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+            let is_loopback = bare_host == "localhost"
+                || bare_host.ends_with(".localhost")
+                || bare_host
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if is_loopback {
+                return "secure";
+            }
+        }
+        return "insecure";
+    }
+    "internal"
+}
+
+#[cfg(test)]
+mod feat04_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_url_security_states() {
+        assert_eq!(classify_url_security("https://example.com/path", 0), "secure");
+        assert_eq!(classify_url_security("HTTPS://EXAMPLE.COM", 0), "secure");
+        assert_eq!(classify_url_security("http://example.com", 0), "insecure");
+        assert_eq!(classify_url_security("http://93.184.216.34/login", 0), "insecure");
+        assert_eq!(classify_url_security("http://127.0.0.1:8080/api", 0), "secure");
+        assert_eq!(classify_url_security("http://localhost:3000", 0), "secure");
+        assert_eq!(classify_url_security("http://[::1]:5173/", 0), "secure");
+        assert_eq!(classify_url_security("browser://settings", 0), "internal");
+        assert_eq!(classify_url_security("singularity://settings/mullvad", 0), "internal");
+        assert_eq!(classify_url_security("about:blank", 0), "internal");
+        assert_eq!(classify_url_security("", 0), "internal");
+        assert_eq!(classify_url_security("   ", 0), "internal");
+        assert_eq!(classify_url_security("https://expired.badssl.com", 1 << 1), "cert_error");
+        assert_eq!(classify_url_security("https://self-signed.badssl.com", 0x04), "cert_error");
+    }
+}
+
 #[cfg(test)]
 mod opt09_http_tests {
     use super::*;
