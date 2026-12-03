@@ -3793,9 +3793,11 @@ fn dispatch_vault_and_misc_routes(
                 })
             };
             let Some(items) = items else {
-                return HttpResponse::json_bytes("200 OK", b"[]");
+                return HttpResponse::json_bytes("200 OK", b"[]")
+                    .with_header("X-Vault-Locked", "1");
             };
             HttpResponse::json_serialize("200 OK", &items)
+                .with_header("X-Vault-Locked", "0")
         }
         "/api/vault/secret" => {
             let body = match require_post_json(req) {
