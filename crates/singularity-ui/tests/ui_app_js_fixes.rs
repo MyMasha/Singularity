@@ -3277,3 +3277,337 @@ if (mainHandled.length !== 1 || mainHandled[0].action !== "show_toast" || toastM
     );
 }
 
+#[test]
+fn test_bug_12_escape_consumes_single_overlay_layer_with_stop_immediate_propagation() {
+    let js = app_js();
+
+    // 1. Source-level invariants across all key Escape handlers and close helpers
+    let close_helpers = slice_between(&js, "function closeInternalPage() {", "const SVG_NS =");
+    assert!(
+        close_helpers.contains("return wasOpen;")
+            && close_helpers.contains("let closedAny = false;")
+            && close_helpers.contains("return closedAny;"),
+        "closeInternalPage, closeFindBar, and closeAllV3Popups must return booleans indicating whether an open overlay was closed"
+    );
+
+    let img_keydown = slice_between(
+        &js,
+        "window.addEventListener(\"keydown\", (e) => {\n      if (!stage.classList.contains(\"open\")) return;",
+        "  })();\n\n  function sectionFromInternalUrl(",
+    );
+    assert!(
+        img_keydown.contains("if (e.defaultPrevented) return;")
+            && img_keydown.contains("e.stopImmediatePropagation();")
+            && img_keydown.contains("e.stopPropagation();"),
+        "Image Viewer Escape listener must guard on defaultPrevented and stop immediate propagation"
+    );
+
+    let win_keydown = slice_between(
+        &js,
+        "window.addEventListener(\"keydown\", (e) => {\n    if (tutorialMandatoryLock && anyModalOpen()) {",
+        "  // Mouse side buttons (XButton1",
+    );
+    assert!(
+        win_keydown.contains("window.__sgCloseCustomSelectMenus")
+            && win_keydown.contains("if (closeSheet()) {")
+            && win_keydown.matches("e.stopImmediatePropagation();").count() >= 10,
+        "Main window capture Escape handler must enforce overlay priority and call e.stopImmediatePropagation()"
+    );
+
+    let doc_keydown = slice_between(
+        &js,
+        "document.addEventListener(\"keydown\", (e) => {\n      if (tutorialMandatoryLock && anyModalOpen()) {",
+        "window.__v3 = {",
+    );
+    assert!(
+        doc_keydown.contains("if (closeAllV3Popups(false) || closeFindBar(false) || closeInternalPage()) {")
+            && doc_keydown.contains("e.preventDefault();")
+            && doc_keydown.contains("e.stopImmediatePropagation();")
+            && doc_keydown.contains("e.stopPropagation();"),
+        "document keydown Escape handler must short-circuit one layer at a time and stop propagation"
+    );
+
+    let popover_keydown = slice_between(
+        &js,
+        "if (IS_POPOVER_MODE) {\n      window.addEventListener(\"keydown\",",
+        "if (window.__sgPendingPopover)",
+    );
+    assert!(
+        popover_keydown.contains("if (e.defaultPrevented) return;")
+            && popover_keydown.contains("e.stopImmediatePropagation();")
+            && popover_keydown.contains("e.stopPropagation();"),
+        "Floating popover Escape listener must respect defaultPrevented and stop propagation"
+    );
+
+    // 2. Runtime Node behavioral probe with W3C capture/bubble dispatch executing the real extracted handlers
+    let probe = format!(
+        r#"
+"use strict";
+const IS_POPOVER_MODE = false;
+const tutorialMandatoryLock = false;
+let paletteDebounceTimer = 0;
+let paletteAbort = null;
+let findBarOpen = false;
+let omniIdx = -1;
+let settingsOpen = false;
+let imageViewerClosedCount = 0;
+let selectMenuOpen = false;
+const log = [];
+
+function makeEl(id, tag = "DIV") {{
+  const set = new Set();
+  const attrs = {{}};
+  return {{
+    id,
+    tagName: tag,
+    isContentEditable: false,
+    classList: {{
+      add: (...cs) => cs.forEach((c) => c && set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      contains: (c) => set.has(c),
+      toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c)))
+    }},
+    setAttribute(k, v) {{ attrs[k] = String(v); }},
+    removeAttribute(k) {{ delete attrs[k]; }},
+    blur() {{
+      log.push("blur:" + id);
+      if (document.activeElement === this) document.activeElement = null;
+    }}
+  }};
+}}
+
+const dom = {{
+  "image-viewer-stage": makeEl("image-viewer-stage"),
+  "tab-context-menu": makeEl("tab-context-menu"),
+  "group-editor-bar": makeEl("group-editor-bar"),
+  "crash-report-modal": makeEl("crash-report-modal"),
+  "onboarding-overlay": makeEl("onboarding-overlay"),
+  "v3-internal-frame-modal": makeEl("v3-internal-frame-modal"),
+  "v3-internal-iframe": makeEl("v3-internal-iframe", "IFRAME"),
+  "omnibox-dropdown": makeEl("omnibox-dropdown"),
+  "ntp-omnibox-dropdown": makeEl("ntp-omnibox-dropdown"),
+  "command-palette-modal": makeEl("command-palette-modal"),
+  "tab-search-modal": makeEl("tab-search-modal"),
+  "v3-popover-panel": makeEl("v3-popover-panel"),
+  "find-in-page-bar": makeEl("find-in-page-bar"),
+  "v3-overlay-scrim": makeEl("v3-overlay-scrim"),
+  "url-input": makeEl("url-input", "INPUT")
+}};
+const stage = dom["image-viewer-stage"];
+const byId = (id) => dom[id] || null;
+
+const winListeners = {{ capture: [], bubble: [] }};
+const docListeners = {{ capture: [], bubble: [] }};
+
+const document = {{
+  activeElement: null,
+  body: makeEl("body", "BODY"),
+  getElementById: (id) => dom[id] || null,
+  querySelector: (sel) => {{
+    if (sel === ".sg-select-menu.open") return selectMenuOpen ? {{}} : null;
+    return null;
+  }},
+  addEventListener: (ev, fn, cap) => {{
+    if (ev === "keydown") (cap ? docListeners.capture : docListeners.bubble).push(fn);
+  }}
+}};
+
+const window = {{
+  __sgCloseCustomSelectMenus: () => {{
+    if (!selectMenuOpen) return false;
+    selectMenuOpen = false;
+    log.push("closeCustomSelect");
+    return true;
+  }},
+  addEventListener: (ev, fn, cap) => {{
+    if (ev === "keydown") (cap ? winListeners.capture : winListeners.bubble).push(fn);
+  }}
+}};
+
+const anyModalOpen = () => false;
+const hasNativeIpc = () => false;
+const sendNativeIpc = () => {{}};
+const syncOverlayState = () => {{}};
+const syncChromeInsets = () => {{}};
+const handleBrowserShortcut = () => {{}};
+const persistOpenTabsIfEnabled = () => {{}};
+const openPalette = () => {{}};
+const openTabSearch = () => {{}};
+const toggleSidebar = () => {{}};
+const openFindBar = () => {{}};
+const openPopover = () => {{}};
+const openReaderPreview = () => {{}};
+const stepImageViewerZoom = () => {{}};
+const applyImageViewerTransform = () => {{}};
+const imageViewerState = {{ fitMode: true, scale: 1, tx: 0, ty: 0, rotation: 0 }};
+
+function closeHtmlTabContextMenu() {{
+  dom["tab-context-menu"].classList.remove("open");
+  log.push("closeCtxMenu");
+}}
+function closeGroupEditor() {{
+  dom["group-editor-bar"].classList.remove("open");
+  log.push("closeGroupEditor");
+}}
+function closeCrashReportModal() {{
+  dom["crash-report-modal"].classList.remove("open");
+  log.push("closeCrashModal");
+}}
+function closeSheet() {{
+  if (!settingsOpen) return false;
+  settingsOpen = false;
+  // Closing settings tab immediately reveals the underlying Image Viewer tab
+  stage.classList.add("open");
+  log.push("closeSheet");
+  return true;
+}}
+function closeOrReturnFromImageViewer() {{
+  stage.classList.remove("open");
+  imageViewerClosedCount++;
+  log.push("closeImageViewer");
+}}
+
+{close_helpers}
+window.__v3 = {{ closeInternalPage, closeFindBar, closeAllV3Popups }};
+
+// Register listeners in the exact same order as app.js:
+// 1) Image Viewer window bubble
+{img_keydown}
+// 2) Main window capture
+{win_keydown}
+// 3) Document bubble
+{doc_keydown}
+
+function dispatchEscape({{ skipWindowCapture = false }} = {{}}) {{
+  const evt = {{
+    key: "Escape",
+    code: "Escape",
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    repeat: false,
+    defaultPrevented: false,
+    _stopped: false,
+    _stoppedImmediate: false,
+    preventDefault() {{ this.defaultPrevented = true; }},
+    stopPropagation() {{ this._stopped = true; }},
+    stopImmediatePropagation() {{ this._stoppedImmediate = true; this._stopped = true; }}
+  }};
+
+  const runTarget = (list) => {{
+    evt._stoppedImmediate = false;
+    for (const fn of list) {{
+      fn(evt);
+      if (evt._stoppedImmediate) break;
+    }}
+  }};
+
+  if (!skipWindowCapture) {{
+    runTarget(winListeners.capture);
+    if (evt._stopped) return evt;
+  }}
+  runTarget(docListeners.capture);
+  if (evt._stopped) return evt;
+  runTarget(docListeners.bubble);
+  if (evt._stopped) return evt;
+  runTarget(winListeners.bubble);
+  return evt;
+}}
+
+// Scenario A: Palette + FindBar + Image Viewer open -> 3 separate Escape presses required
+stage.classList.add("open");
+dom["command-palette-modal"].classList.add("open");
+dom["find-in-page-bar"].classList.add("open");
+findBarOpen = true;
+
+dispatchEscape();
+if (dom["command-palette-modal"].classList.contains("open")) throw new Error("1st Escape must close Palette");
+if (!dom["find-in-page-bar"].classList.contains("open")) throw new Error("1st Escape must leave FindBar open");
+if (!stage.classList.contains("open") || imageViewerClosedCount !== 0) throw new Error("1st Escape must leave Image Viewer open");
+
+dispatchEscape();
+if (dom["find-in-page-bar"].classList.contains("open") || findBarOpen) throw new Error("2nd Escape must close FindBar");
+if (!stage.classList.contains("open") || imageViewerClosedCount !== 0) throw new Error("2nd Escape must leave Image Viewer open");
+
+dispatchEscape();
+if (stage.classList.contains("open") || imageViewerClosedCount !== 1) throw new Error("3rd Escape must close Image Viewer");
+
+// Scenario B: Direct document bubble -> window bubble (without window capture) with Palette + Image Viewer, then FindBar + Image Viewer
+stage.classList.add("open");
+dom["command-palette-modal"].classList.add("open");
+dispatchEscape({{ skipWindowCapture: true }});
+if (dom["command-palette-modal"].classList.contains("open")) throw new Error("doc bubble Escape must close Palette");
+if (!stage.classList.contains("open") || imageViewerClosedCount !== 1) throw new Error("doc bubble Escape with Palette must NOT cascade to Image Viewer");
+
+dom["find-in-page-bar"].classList.add("open");
+findBarOpen = true;
+dispatchEscape({{ skipWindowCapture: true }});
+if (dom["find-in-page-bar"].classList.contains("open") || findBarOpen) throw new Error("doc bubble Escape must close FindBar");
+if (!stage.classList.contains("open") || imageViewerClosedCount !== 1) throw new Error("doc bubble Escape with FindBar must NOT cascade to Image Viewer");
+
+dispatchEscape({{ skipWindowCapture: true }});
+if (stage.classList.contains("open") || imageViewerClosedCount !== 2) throw new Error("Next doc->window Escape must close Image Viewer");
+
+// Scenario C: Context menu + Group Editor + Image Viewer -> closes strictly one layer per press
+stage.classList.add("open");
+dom["tab-context-menu"].classList.add("open");
+dom["group-editor-bar"].classList.add("open");
+dispatchEscape();
+if (dom["tab-context-menu"].classList.contains("open") || !dom["group-editor-bar"].classList.contains("open") || !stage.classList.contains("open")) {{
+  throw new Error("Context menu Escape must close ONLY context menu");
+}}
+dispatchEscape();
+if (dom["group-editor-bar"].classList.contains("open") || !stage.classList.contains("open")) {{
+  throw new Error("Group editor Escape must close ONLY group editor");
+}}
+dispatchEscape();
+if (stage.classList.contains("open") || imageViewerClosedCount !== 3) {{
+  throw new Error("Following Escape must close Image Viewer");
+}}
+
+// Scenario D: Custom <select> dropdown over Settings sheet revealing Image Viewer -> 3 presses, no cascade
+stage.classList.remove("open");
+settingsOpen = true;
+selectMenuOpen = true;
+dispatchEscape();
+if (selectMenuOpen || !settingsOpen || stage.classList.contains("open")) {{
+  throw new Error("1st Escape must close ONLY custom <select> menu");
+}}
+dispatchEscape();
+if (settingsOpen || !stage.classList.contains("open") || imageViewerClosedCount !== 3) {{
+  throw new Error("2nd Escape must close Settings sheet without cascading into newly revealed Image Viewer");
+}}
+dispatchEscape();
+if (stage.classList.contains("open") || imageViewerClosedCount !== 4) {{
+  throw new Error("3rd Escape must close revealed Image Viewer");
+}}
+
+// Scenario E: Focused input over Image Viewer -> 1st Escape blurs input ONLY, 2nd closes Image Viewer
+stage.classList.add("open");
+document.activeElement = dom["url-input"];
+dispatchEscape();
+if (document.activeElement !== null || !stage.classList.contains("open") || imageViewerClosedCount !== 4) {{
+  throw new Error("1st Escape with focused input must blur input without closing Image Viewer");
+}}
+dispatchEscape();
+if (stage.classList.contains("open") || imageViewerClosedCount !== 5) {{
+  throw new Error("2nd Escape after blur must close Image Viewer");
+}}
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-12 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-12 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
