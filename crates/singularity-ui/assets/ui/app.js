@@ -469,6 +469,34 @@
     sh_custom_rules_title: "Règles personnalisées (Réseau & Cosmétique)",
     sh_custom_rules_desc: "Une règle uBlock / Adblock Plus par ligne (ex. ||tracker.example^ ou example.com##.ad-banner).",
     sh_custom_rules_save: "Enregistrer les règles",
+    priv_cookies_section_title: "Cookies par Site & Données de Navigation",
+    priv_cookies_title: "Cookies stockés par site (métadonnées uniquement)",
+    priv_cookies_desc: "Consultez le nombre de cookies et les attributs par domaine sans jamais exposer leurs valeurs.",
+    priv_cookies_search_ph: "Filtrer par domaine (ex. github.com)...",
+    btn_refresh: "Actualiser",
+    cd_btn_open: "Effacer les données...",
+    cd_title: "Effacer les données de navigation",
+    cd_sub: "Choisissez la plage temporelle et les catégories de données à supprimer de Singularity.",
+    cd_range_label: "Plage temporelle",
+    cd_range_1h: "Dernière heure",
+    cd_range_24h: "Dernières 24 heures",
+    cd_range_7d: "7 derniers jours",
+    cd_range_4w: "4 dernières semaines",
+    cd_range_all: "Depuis le début",
+    cd_chk_history: "Historique de navigation",
+    cd_chk_history_desc: "URL visitées, horodatages et liens récents.",
+    cd_chk_downloads: "Historique des téléchargements",
+    cd_chk_downloads_desc: "Liste des téléchargements terminés (les fichiers sur disque sont conservés).",
+    cd_chk_cookies: "Cookies et données de site",
+    cd_chk_cookies_desc: "Vous déconnecte de la plupart des sites web et efface les cookies.",
+    cd_chk_cache: "Images, fichiers en cache et cache DNS",
+    cd_chk_cache_desc: "Vide le cache Chromium, le cache RAM et le cache DNS chiffré.",
+    cd_chk_perms: "Permissions des sites",
+    cd_chk_perms_desc: "Réinitialise caméra, micro, géolocalisation et notifications.",
+    cd_chk_tokens: "Jetons de session chiffrés (.singularity)",
+    cd_chk_tokens_desc: "Supprime les sauvegardes chiffrées de session dans Roaming.",
+    cd_btn_confirm: "Effacer les données",
+    btn_cancel: "Annuler",
     opt_aggressive: "Agressif",
     opt_standard: "Standard",
     opt_strict: "Strict",
@@ -3417,7 +3445,7 @@
 
   function anyOverlayActive() {
     if (anyModalOpen()) return true;
-    const ids = ["omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel", "v3-internal-frame-modal"];
+    const ids = ["omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel", "v3-internal-frame-modal", "clear-data-modal"];
     for (let i = 0; i < ids.length; i++) {
       const el = document.getElementById(ids[i]);
       if (el && el.classList.contains("open")) return true;
@@ -4093,11 +4121,7 @@
         }
         break;
       case "open_clear_data":
-        if (window.__v3 && typeof window.__v3.executePaletteCommand === "function") {
-          window.__v3.executePaletteCommand("shield.clear_browsing_data");
-        } else {
-          openSheet("general");
-        }
+        openClearDataModal();
         break;
       default:
         if (action && typeof window.__sgDispatchKeybindCommand === "function") {
@@ -6560,7 +6584,7 @@
       handleBrowserShortcut("open_settings", 0);
     } else if (ctrl && e.shiftKey && (k === "n" || code === "KeyN")) {
       e.preventDefault();
-      handleBrowserShortcut("toggle_private", 0);
+      handleBrowserShortcut("open_private_window", 0);
     } else if (ctrl && (k === "+" || code === "NumpadAdd" || (!e.shiftKey && (k === "=" || code === "Equal")))) {
       e.preventDefault();
       sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
@@ -6635,6 +6659,14 @@
         e.stopImmediatePropagation();
         e.stopPropagation();
         closeCrashReportModal();
+        return;
+      }
+      const clearDataModal = document.getElementById("clear-data-modal");
+      if (clearDataModal && clearDataModal.classList.contains("open")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        closeClearDataModal();
         return;
       }
       const onboardOverlay = document.getElementById("onboarding-overlay");
@@ -8114,6 +8146,94 @@
       showToast(clearTokens
         ? L("History and encrypted sessions cleared", "Historique et sessions chiffrées effacés")
         : L("Trackers, ad cookies, and malicious cookies purged (sessions kept)", "Nettoyage trackers/pubs/malveillants terminé (sessions conservées)"));
+    }
+  }
+
+  function openClearDataModal() {
+    const modal = document.getElementById("clear-data-modal");
+    if (!modal) return;
+    if (window.__v3 && typeof window.__v3.closeAllV3Popups === "function") {
+      window.__v3.closeAllV3Popups(true);
+    }
+    const statusEl = document.getElementById("clear-data-status");
+    if (statusEl) statusEl.textContent = "";
+    const confirmBtn = document.getElementById("btn-clear-data-confirm");
+    if (confirmBtn) confirmBtn.disabled = false;
+    modal.classList.add("open");
+    document.body.classList.remove("bar-only");
+    if (window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+      window.__v3.syncOverlayState(false);
+    } else {
+      sendNativeIpc({ cmd: "set_overlay", open: true });
+    }
+    const rangeSel = document.getElementById("clear-data-range");
+    if (rangeSel && typeof window.__sgRefreshSelect === "function") {
+      window.__sgRefreshSelect(rangeSel);
+    }
+    setTimeout(() => {
+      try { (confirmBtn || rangeSel)?.focus(); } catch (_) {}
+    }, 30);
+  }
+
+  function closeClearDataModal() {
+    const modal = document.getElementById("clear-data-modal");
+    if (!modal || !modal.classList.contains("open")) return false;
+    modal.classList.remove("open");
+    if (window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+      window.__v3.syncOverlayState(false);
+    } else {
+      sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive() });
+    }
+    const settingsOpen = !!document.getElementById("settings-modal")?.classList.contains("open");
+    if (!settingsOpen && !anyOverlayActive()) {
+      syncViewportToActiveTab("activate");
+    }
+    return true;
+  }
+
+  async function submitClearBrowsingDataModal() {
+    const rangeSel = document.getElementById("clear-data-range");
+    const range = (rangeSel && rangeSel.value) ? String(rangeSel.value) : "all";
+    const payload = {
+      range,
+      history: !!document.getElementById("cd-chk-history")?.checked,
+      downloads: !!document.getElementById("cd-chk-downloads")?.checked,
+      cookies: !!document.getElementById("cd-chk-cookies")?.checked,
+      cache: !!document.getElementById("cd-chk-cache")?.checked,
+      site_permissions: !!document.getElementById("cd-chk-site-permissions")?.checked,
+      auth_tokens: !!document.getElementById("cd-chk-auth-tokens")?.checked,
+    };
+    const statusEl = document.getElementById("clear-data-status");
+    if (!payload.history && !payload.downloads && !payload.cookies && !payload.cache && !payload.site_permissions && !payload.auth_tokens) {
+      if (statusEl) statusEl.textContent = L("Select at least one category to clear.", "Sélectionnez au moins une catégorie à effacer.");
+      return null;
+    }
+    const confirmBtn = document.getElementById("btn-clear-data-confirm");
+    if (confirmBtn) confirmBtn.disabled = true;
+    try {
+      const res = await apiPost("/api/privacy/clear_browsing_data", payload);
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!data || data.ok === false) {
+        if (statusEl) statusEl.textContent = (data && data.error) || L("Failed to clear browsing data.", "Échec de l'effacement des données.");
+        return data;
+      }
+      if (payload.history && window.__v3 && typeof window.__v3.refreshNtpRecentLinks === "function") {
+        window.__v3.refreshNtpRecentLinks("clear");
+      }
+      if (typeof refreshHeaderState === "function") {
+        await refreshHeaderState();
+      }
+      if (typeof window.__sgLoadPrivacyCookies === "function") {
+        window.__sgLoadPrivacyCookies();
+      }
+      closeClearDataModal();
+      showToast(L("Selected browsing data cleared", "Données de navigation sélectionnées effacées"));
+      return data;
+    } catch (_) {
+      if (statusEl) statusEl.textContent = L("Failed to clear browsing data.", "Échec de l'effacement des données.");
+      return null;
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
     }
   }
 
@@ -10983,6 +11103,16 @@
 
     onClick("btn-crash-copy", () => copyCrashReport());
     onClick("btn-crash-close", () => closeCrashReportModal());
+
+    onClick("btn-clear-data-close", () => closeClearDataModal());
+    onClick("btn-clear-data-cancel", () => closeClearDataModal());
+    onClick("btn-clear-data-confirm", () => submitClearBrowsingDataModal());
+    const clearDataModalEl = document.getElementById("clear-data-modal");
+    if (clearDataModalEl) {
+      clearDataModalEl.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeClearDataModal();
+      });
+    }
   })();
 
   if (!IS_POPOVER_MODE) {
@@ -12424,7 +12554,8 @@
           break;
         }
         case "shield.clear_browsing_data":
-          clearBrowsingDataUI(false);
+          if (typeof openClearDataModal === "function") openClearDataModal();
+          else clearBrowsingDataUI(false);
           break;
         case "shield.toggle_dark_reader":
           openSheet("appearance");
@@ -18269,7 +18400,7 @@
           reopenLastClosedTab(p.index);
           break;
         case "clear_browsing_data":
-          clearBrowsingDataUI(!!p.clear_tokens);
+          openClearDataModal();
           break;
         case "zoom_in":
           if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
@@ -18639,6 +18770,147 @@
         shieldsListsLoading = false;
       }
     }
+
+    let privacyCookiesLoading = false;
+    let privacyCookiesCache = [];
+
+    function renderPrivacyCookiesPanel(domains) {
+      const box = byId("priv-cookies-domains-list");
+      const badge = byId("priv-cookies-count-badge");
+      const sumEl = byId("priv-cookies-summary");
+      const searchEl = byId("priv-cookies-search");
+      if (!box) return;
+      const source = Array.isArray(domains) ? domains : privacyCookiesCache;
+      const needle = String((searchEl && searchEl.value) || "").trim().toLowerCase();
+      const filtered = source.filter((entry) => {
+        if (!entry || !entry.domain) return false;
+        if (!needle) return true;
+        if (String(entry.domain).toLowerCase().includes(needle)) return true;
+        const list = Array.isArray(entry.cookies) ? entry.cookies : [];
+        return list.some((c) => c && String(c.name || "").toLowerCase().includes(needle));
+      });
+      const totalDomains = filtered.length;
+      const totalCookies = filtered.reduce((acc, d) => acc + (Number(d.count) || (Array.isArray(d.cookies) ? d.cookies.length : 0)), 0);
+      if (badge) {
+        badge.textContent = L(
+          `${totalCookies} cookie(s) · ${totalDomains} site(s)`,
+          `${totalCookies} cookie(s) · ${totalDomains} site(s)`
+        );
+      }
+      if (sumEl) {
+        sumEl.textContent = L(
+          `${totalDomains} site(s), ${totalCookies} stored cookie(s) (metadata only, values never exposed).`,
+          `${totalDomains} site(s), ${totalCookies} cookie(s) stocké(s) (métadonnées seules, valeurs jamais exposées).`
+        );
+      }
+      box.replaceChildren();
+      if (!filtered.length) {
+        box.appendChild(el("div", "sg-row-desc", needle
+          ? L("No matching site cookies.", "Aucun cookie correspondant à ce filtre.")
+          : L("No site cookies stored.", "Aucun cookie de site enregistré.")));
+        return;
+      }
+      filtered.forEach((entry) => {
+        const det = el("details", "sg-cookie-domain-details");
+        det.dataset.cookieDomain = String(entry.domain);
+        const sum = el("summary", "sg-cookie-domain-summary");
+        const meta = el("div", "sg-cookie-domain-meta");
+        meta.appendChild(el("span", "mono-val", String(entry.domain)));
+        const cnt = Number(entry.count) || (Array.isArray(entry.cookies) ? entry.cookies.length : 0);
+        meta.appendChild(el("span", "v3-kbd", String(cnt)));
+        sum.appendChild(meta);
+
+        const delDomBtn = el("button", "btn-subtle btn-danger sg-btn-sm", L("Delete site", "Supprimer le site"));
+        delDomBtn.type = "button";
+        delDomBtn.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          delDomBtn.disabled = true;
+          const r = await apiPost("/api/privacy/cookies/delete_domain", { domain: entry.domain })
+            .then(x => x.json())
+            .catch(() => ({ ok: false }));
+          delDomBtn.disabled = false;
+          if (r && r.ok !== false) {
+            privacyCookiesCache = privacyCookiesCache.filter((d) => d && d.domain !== entry.domain);
+            renderPrivacyCookiesPanel(privacyCookiesCache);
+            showToast(L(`Deleted cookies for ${entry.domain}`, `Cookies supprimés pour ${entry.domain}`));
+          } else {
+            showToast((r && r.error) || L("Failed to delete site cookies", "Échec de suppression des cookies"));
+          }
+        });
+        sum.appendChild(delDomBtn);
+        det.appendChild(sum);
+
+        const wrap = el("div", "sg-cookie-items-wrap");
+        const cookies = Array.isArray(entry.cookies) ? entry.cookies : [];
+        cookies.forEach((ck) => {
+          if (!ck || !ck.name) return;
+          const row = el("div", "sg-cookie-item-row");
+          const info = el("div", "sg-cookie-item-info");
+          const ckPath = String(ck.path || "/");
+          info.appendChild(el("div", "sg-cookie-item-name", `${ck.name} (${ckPath})`));
+          const flags = [];
+          if (ck.secure) flags.push("Secure");
+          if (ck.http_only) flags.push("HttpOnly");
+          if (ck.same_site) flags.push(`SameSite=${ck.same_site}`);
+          if (ck.expires_unix) {
+            flags.push(new Date(Number(ck.expires_unix) * 1000).toLocaleDateString());
+          } else {
+            flags.push(L("Session", "Session"));
+          }
+          info.appendChild(el("div", "sg-cookie-item-flags", flags.join(" · ")));
+          row.appendChild(info);
+
+          const delOneBtn = el("button", "btn-subtle btn-danger sg-btn-sm", "×");
+          delOneBtn.type = "button";
+          delOneBtn.title = L("Delete cookie", "Supprimer ce cookie");
+          delOneBtn.addEventListener("click", async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            delOneBtn.disabled = true;
+            const ckDomain = String(ck.domain || entry.domain);
+            const r = await apiPost("/api/privacy/cookies/delete_one", {
+              domain: ckDomain,
+              name: String(ck.name),
+              path: ckPath
+            }).then(x => x.json()).catch(() => ({ ok: false }));
+            delOneBtn.disabled = false;
+            if (r && r.ok !== false) {
+              entry.cookies = cookies.filter((item) => !(item.name === ck.name && String(item.path || "/") === ckPath && String(item.domain || entry.domain) === ckDomain));
+              entry.count = entry.cookies.length;
+              if (entry.count === 0) {
+                privacyCookiesCache = privacyCookiesCache.filter((d) => d && d.domain !== entry.domain);
+              }
+              renderPrivacyCookiesPanel(privacyCookiesCache);
+              showToast(L(`Deleted cookie ${ck.name}`, `Cookie ${ck.name} supprimé`));
+            } else {
+              showToast((r && r.error) || L("Failed to delete cookie", "Échec de suppression du cookie"));
+            }
+          });
+          row.appendChild(delOneBtn);
+          wrap.appendChild(row);
+        });
+        det.appendChild(wrap);
+        box.appendChild(det);
+      });
+    }
+
+    async function loadPrivacyCookiesPanel() {
+      if (privacyCookiesLoading || IS_POPOVER_MODE) return;
+      const box = byId("priv-cookies-domains-list");
+      if (!box) return;
+      privacyCookiesLoading = true;
+      try {
+        const res = await apiFetch("/api/privacy/cookies").then(x => x.json()).catch(() => null);
+        if (res && Array.isArray(res.domains)) {
+          privacyCookiesCache = res.domains;
+          renderPrivacyCookiesPanel(privacyCookiesCache);
+        }
+      } finally {
+        privacyCookiesLoading = false;
+      }
+    }
+    window.__sgLoadPrivacyCookies = loadPrivacyCookiesPanel;
 
     function renderVaultNeverSaveSettings() {
       const box = byId("vault-never-save-list");
@@ -19396,6 +19668,7 @@
           dirtyExtMullvad = false;
         }
         loadShieldsFilterListsAndCustomRules();
+        loadPrivacyCookiesPanel();
       } else if (sectionHint === "vault" && dirtyExtVault) {
         renderVaultNeverSaveSettings();
         dirtyExtVault = false;
@@ -19405,6 +19678,7 @@
         if (dirtyExtMullvad) { renderMullvadExtendedSettings(); dirtyExtMullvad = false; }
         if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; }
         loadShieldsFilterListsAndCustomRules();
+        loadPrivacyCookiesPanel();
       }
     }
     window.__sgFlushExtendedSettings = flushExtendedSettingsIfDirty;
@@ -19686,6 +19960,17 @@
         } else {
           showToast((r && r.error) || L("Failed to save custom rules", "Échec d'enregistrement des règles"));
         }
+      });
+
+      // Site Cookies Manager & Clear Browsing Data controls (#pane-mullvad)
+      byId("priv-cookies-search")?.addEventListener("input", () => {
+        renderPrivacyCookiesPanel(privacyCookiesCache);
+      });
+      byId("btn-priv-cookies-refresh")?.addEventListener("click", () => {
+        loadPrivacyCookiesPanel();
+      });
+      byId("btn-priv-open-clear-data")?.addEventListener("click", () => {
+        openClearDataModal();
       });
 
       // Keybind filter & Reset All

@@ -44,6 +44,10 @@ pub(super) enum WinEvent {
         win_id: WindowId,
         path: String,
     },
+    ClearCefBrowsingData {
+        clear_cookies: bool,
+        clear_cache: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]

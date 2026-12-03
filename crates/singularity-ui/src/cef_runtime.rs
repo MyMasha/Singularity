@@ -8153,6 +8153,432 @@ pub fn clear_all_cookies_cef() {
     }
 }
 
+struct CookieListFinalize {
+    grouped: Mutex<std::collections::BTreeMap<String, Vec<crate::api_v3::CookieMetadataItem>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for CookieListFinalize {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+wrap_cookie_visitor! {
+    /// Metadata-only CEF cookie visitor for `/api/privacy/cookies`.
+    /// SECURITY: NEVER reads `c.value`; only collects domain, name, path, flags, and expiry.
+    struct SingularityCookieVisitor {
+        fin: Arc<CookieListFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            _delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let raw_domain = c.domain.to_string();
+                let name = c.name.to_string();
+                let raw_path = c.path.to_string();
+                let path = if raw_path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    raw_path
+                };
+                let group_domain = raw_domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if group_domain.is_empty() || name.trim().is_empty() {
+                    return 1;
+                }
+                let same_site = if c.same_site == CookieSameSite::STRICT_MODE {
+                    "strict".to_string()
+                } else if c.same_site == CookieSameSite::LAX_MODE {
+                    "lax".to_string()
+                } else if c.same_site == CookieSameSite::NO_RESTRICTION {
+                    "none".to_string()
+                } else {
+                    "unspecified".to_string()
+                };
+                let expires_unix = if c.has_expires != 0 && c.expires.val > WINDOWS_TO_UNIX_EPOCH_US
+                {
+                    Some((c.expires.val - WINDOWS_TO_UNIX_EPOCH_US) / 1_000_000)
+                } else {
+                    None
+                };
+                let item = crate::api_v3::CookieMetadataItem {
+                    name,
+                    domain: raw_domain,
+                    path,
+                    secure: c.secure != 0,
+                    http_only: c.httponly != 0,
+                    same_site,
+                    expires_unix,
+                };
+                if let Ok(mut map) = self.fin.grouped.lock() {
+                    map.entry(group_domain).or_default().push(item);
+                }
+            }
+            1
+        }
+    }
+}
+
+wrap_delete_cookies_callback! {
+    struct SingularityDeleteCookiesNotify {
+        remaining: Arc<AtomicUsize>,
+        deleted: Arc<AtomicUsize>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl DeleteCookiesCallback {
+        fn on_complete(&self, num_deleted: ::std::os::raw::c_int) {
+            if num_deleted > 0 {
+                self.deleted.fetch_add(num_deleted as usize, Ordering::AcqRel);
+            }
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let (lock, cvar) = &*self.done;
+                if let Ok(mut finished) = lock.lock() {
+                    *finished = true;
+                    cvar.notify_all();
+                }
+            }
+        }
+    }
+}
+
+struct CookieDeleteVisitorFinalize {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for CookieDeleteVisitorFinalize {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularityDomainDeleteVisitor {
+        target_domain: String,
+        deleted: Arc<AtomicUsize>,
+        _fin: Arc<CookieDeleteVisitorFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let dom = c.domain.to_string();
+                let clean = dom.trim().trim_start_matches('.').to_ascii_lowercase();
+                let matches = clean == self.target_domain
+                    || (clean.len() > self.target_domain.len()
+                        && clean.ends_with(&self.target_domain)
+                        && clean.as_bytes()[clean.len() - self.target_domain.len() - 1] == b'.');
+                if matches {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                        self.deleted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularitySingleCookieDeleteVisitor {
+        target_domain: String,
+        target_name: String,
+        target_path: String,
+        deleted: Arc<AtomicUsize>,
+        _fin: Arc<CookieDeleteVisitorFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let dom = c
+                    .domain
+                    .to_string()
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                let name = c.name.to_string();
+                let raw_path = c.path.to_string();
+                let path = if raw_path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    raw_path.trim().to_string()
+                };
+                if dom == self.target_domain
+                    && name.eq_ignore_ascii_case(&self.target_name)
+                    && path == self.target_path
+                {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                        self.deleted.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
+fn wait_condvar_flag(pair: &Arc<(Mutex<bool>, Condvar)>, timeout: std::time::Duration) {
+    let (lock, cvar) = &**pair;
+    let Ok(mut finished) = lock.lock() else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    while !*finished {
+        let Some(rem) = timeout.checked_sub(start.elapsed()) else {
+            break;
+        };
+        let Ok((next, _)) = cvar.wait_timeout(finished, rem) else {
+            break;
+        };
+        finished = next;
+    }
+}
+
+/// Lists all Chromium cookies grouped by domain (STRICTLY metadata only — NEVER reads `value`).
+/// Safe to invoke from background HTTP server threads via `Condvar` synchronization.
+pub fn list_cookies_metadata_cef_sync(
+    timeout: std::time::Duration,
+) -> Vec<crate::api_v3::CookieDomainSummary> {
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return Vec::new();
+    };
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let fin = Arc::new(CookieListFinalize {
+        grouped: Mutex::new(std::collections::BTreeMap::new()),
+        done: Arc::clone(&done),
+    });
+    let fin_reader = Arc::clone(&fin);
+    let mut visitor = SingularityCookieVisitor::new(fin);
+    if mgr.visit_all_cookies(Some(&mut visitor)) == 0 {
+        return Vec::new();
+    }
+    drop(visitor);
+    wait_condvar_flag(&done, timeout);
+
+    let Ok(mut map) = fin_reader.grouped.lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (domain, mut cookies) in std::mem::take(&mut *map) {
+        cookies.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        let count = cookies.len();
+        out.push(crate::api_v3::CookieDomainSummary {
+            domain,
+            count,
+            cookies,
+        });
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+    out
+}
+
+/// Deletes all Chromium cookies for `domain` (and its subdomains) via `delete_cookies(url, None)`
+/// plus a subdomain visitor pass, returning the total number of deleted cookies.
+pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Duration) -> u32 {
+    let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean_dom.is_empty() {
+        return 0;
+    }
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return 0;
+    };
+
+    let start = std::time::Instant::now();
+    let cb_deleted = Arc::new(AtomicUsize::new(0));
+    let remaining = Arc::new(AtomicUsize::new(1));
+    let cb_done = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let urls = [
+        format!("https://{}/", clean_dom),
+        format!("http://{}/", clean_dom),
+    ];
+    for u in &urls {
+        remaining.fetch_add(1, Ordering::AcqRel);
+        let mut cb = SingularityDeleteCookiesNotify::new(
+            Arc::clone(&remaining),
+            Arc::clone(&cb_deleted),
+            Arc::clone(&cb_done),
+        );
+        if mgr.delete_cookies(Some(&CefString::from(u.as_str())), None, Some(&mut cb)) == 0 {
+            remaining.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let (lock, cvar) = &*cb_done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+    if let Some(rem) = timeout.checked_sub(start.elapsed()) {
+        wait_condvar_flag(&cb_done, rem);
+    }
+
+    // Subdomain & path sweep for any cookies scoped to `.domain` or `sub.domain`.
+    let vis_deleted = Arc::new(AtomicUsize::new(0));
+    if let Some(rem) = timeout.checked_sub(start.elapsed()) {
+        let vis_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let fin = Arc::new(CookieDeleteVisitorFinalize {
+            done: Arc::clone(&vis_done),
+        });
+        let mut visitor = SingularityDomainDeleteVisitor::new(
+            clean_dom,
+            Arc::clone(&vis_deleted),
+            fin,
+        );
+        if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+            drop(visitor);
+            wait_condvar_flag(&vis_done, rem);
+        }
+    }
+
+    let _ = mgr.flush_store(None);
+    let total = cb_deleted
+        .load(Ordering::Acquire)
+        .saturating_add(vis_deleted.load(Ordering::Acquire));
+    total.min(u32::MAX as usize) as u32
+}
+
+/// Deletes a single Chromium cookie identified by `(domain, name, path)` using `delete_cookies(url, name)`
+/// with a fallback exact-match visitor pass.
+pub fn delete_single_cookie_cef_sync(
+    domain: &str,
+    name: &str,
+    path: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let clean_name = name.trim();
+    if clean_dom.is_empty() || clean_name.is_empty() {
+        return false;
+    }
+    let eff_path = {
+        let p = path.trim();
+        if p.is_empty() {
+            "/".to_string()
+        } else if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("/{}", p)
+        }
+    };
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return false;
+    };
+
+    let start = std::time::Instant::now();
+    let cb_deleted = Arc::new(AtomicUsize::new(0));
+    let remaining = Arc::new(AtomicUsize::new(1));
+    let cb_done = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let urls = [
+        format!("https://{}{}", clean_dom, eff_path),
+        format!("http://{}{}", clean_dom, eff_path),
+    ];
+    let name_cef = CefString::from(clean_name);
+    for u in &urls {
+        remaining.fetch_add(1, Ordering::AcqRel);
+        let mut cb = SingularityDeleteCookiesNotify::new(
+            Arc::clone(&remaining),
+            Arc::clone(&cb_deleted),
+            Arc::clone(&cb_done),
+        );
+        if mgr.delete_cookies(
+            Some(&CefString::from(u.as_str())),
+            Some(&name_cef),
+            Some(&mut cb),
+        ) == 0
+        {
+            remaining.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let (lock, cvar) = &*cb_done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+    if let Some(rem) = timeout.checked_sub(start.elapsed()) {
+        wait_condvar_flag(&cb_done, rem);
+    }
+
+    let mut total = cb_deleted.load(Ordering::Acquire);
+    if total == 0 {
+        if let Some(rem) = timeout.checked_sub(start.elapsed()) {
+            let vis_deleted = Arc::new(AtomicUsize::new(0));
+            let vis_done = Arc::new((Mutex::new(false), Condvar::new()));
+            let fin = Arc::new(CookieDeleteVisitorFinalize {
+                done: Arc::clone(&vis_done),
+            });
+            let mut visitor = SingularitySingleCookieDeleteVisitor::new(
+                clean_dom,
+                clean_name.to_string(),
+                eff_path,
+                Arc::clone(&vis_deleted),
+                fin,
+            );
+            if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+                drop(visitor);
+                wait_condvar_flag(&vis_done, rem);
+            }
+            total = total.saturating_add(vis_deleted.load(Ordering::Acquire));
+        }
+    }
+
+    if total > 0 {
+        let _ = mgr.flush_store(None);
+    }
+    total > 0
+}
+
+/// Clears Chromium cookies and/or HTTP browser cache on explicit user request.
+pub fn clear_all_cookies_and_cache_cef(clear_cookies: bool, clear_cache: bool) {
+    if clear_cookies {
+        clear_all_cookies_cef();
+    }
+    if clear_cache {
+        let _ = cdp_call(
+            "Network.clearBrowserCache",
+            serde_json::json!({}),
+            std::time::Duration::from_millis(600),
+            false,
+        );
+    }
+}
+
 // =================================================================================================
 // Zero-Restart Dynamic Chrome Extensions Bridge (Private In-Process Anonymous Win32 CDP Pipes)
 // =================================================================================================

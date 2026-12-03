@@ -797,6 +797,460 @@ pub(super) fn handle(
             let cleared = shell.core.dns_resolver.clear_cache();
             ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
         }
+        "/api/privacy/cookies" => {
+            let filter_q = params
+                .get("q")
+                .or_else(|| params.get("domain"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            // Fetch live CEF cookie metadata OUTSIDE `shell_mutex` to avoid holding the lock during IPC.
+            let cef_groups = get_cef_cookie_control_hook()
+                .map(|hook| hook.list_cookies())
+                .unwrap_or_default();
+
+            let roaming_meta: Vec<CookieMetadataItem> = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .roaming
+                    .tokens
+                    .sessions
+                    .iter()
+                    .filter(|tok| !tok.domain.trim().is_empty() && !tok.token_name.trim().is_empty())
+                    .map(|tok| {
+                        // SECURITY: Read metadata ONLY — NEVER touch `tok.secret_value`.
+                        let eff_path = if tok.path.trim().is_empty() {
+                            "/".to_string()
+                        } else {
+                            tok.path.clone()
+                        };
+                        CookieMetadataItem {
+                            name: tok.token_name.clone(),
+                            domain: tok.domain.clone(),
+                            path: eff_path,
+                            secure: tok.secure,
+                            http_only: tok.http_only,
+                            same_site: tok
+                                .same_site
+                                .clone()
+                                .unwrap_or_else(|| "unspecified".to_string()),
+                            expires_unix: tok.expires_unix,
+                        }
+                    })
+                    .collect()
+            };
+
+            let mut grouped: std::collections::BTreeMap<String, Vec<CookieMetadataItem>> =
+                std::collections::BTreeMap::new();
+            let mut seen: std::collections::HashSet<(String, String, String)> =
+                std::collections::HashSet::new();
+
+            let mut push_cookie = |item: CookieMetadataItem| {
+                let group_dom = item
+                    .domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if group_dom.is_empty() || item.name.trim().is_empty() {
+                    return;
+                }
+                let eff_path = if item.path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    item.path.clone()
+                };
+                let dedup_key = (
+                    item.domain.trim().to_ascii_lowercase(),
+                    item.name.trim().to_ascii_lowercase(),
+                    eff_path.clone(),
+                );
+                if !seen.insert(dedup_key) {
+                    return;
+                }
+                grouped.entry(group_dom).or_default().push(CookieMetadataItem {
+                    name: item.name,
+                    domain: item.domain,
+                    path: eff_path,
+                    secure: item.secure,
+                    http_only: item.http_only,
+                    same_site: item.same_site,
+                    expires_unix: item.expires_unix,
+                });
+            };
+
+            for grp in cef_groups {
+                for item in grp.cookies {
+                    push_cookie(item);
+                }
+            }
+            for item in roaming_meta {
+                push_cookie(item);
+            }
+
+            let mut domains: Vec<CookieDomainSummary> = grouped
+                .into_iter()
+                .filter_map(|(domain, mut cookies)| {
+                    if !filter_q.is_empty()
+                        && !domain.contains(&filter_q)
+                        && !cookies
+                            .iter()
+                            .any(|c| c.name.to_ascii_lowercase().contains(&filter_q))
+                    {
+                        return None;
+                    }
+                    cookies.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+                    let count = cookies.len();
+                    Some(CookieDomainSummary {
+                        domain,
+                        count,
+                        cookies,
+                    })
+                })
+                .collect();
+            domains.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+            let total_cookies: usize = domains.iter().map(|d| d.count).sum();
+
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "total_domains": domains.len(),
+                "total_cookies": total_cookies,
+                "domains": domains,
+            }))
+        }
+        "/api/privacy/cookies/delete_domain" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let raw_domain = body
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_domain.is_empty()
+                || raw_domain.len() > 255
+                || raw_domain.bytes().any(|b| b <= 0x1f || b == 0x7f)
+            {
+                return Some(err_json("400 Bad Request", "Invalid or missing domain"));
+            }
+            let norm = normalize_history_domain(raw_domain);
+            if norm.is_empty() {
+                return Some(err_json("400 Bad Request", "Missing domain"));
+            }
+
+            let cef_deleted = get_cef_cookie_control_hook()
+                .map(|hook| hook.delete_domain(&norm))
+                .unwrap_or(0);
+
+            let roaming_deleted = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let matching_ids: Vec<String> = shell
+                    .roaming
+                    .tokens
+                    .sessions
+                    .iter()
+                    .filter(|t| {
+                        let host = normalize_history_domain(&t.domain);
+                        !host.is_empty() && host_matches_domain(&host, &norm)
+                    })
+                    .map(|t| t.id.clone())
+                    .collect();
+                let mut removed = 0usize;
+                for id in matching_ids {
+                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
+                        removed += n;
+                    }
+                }
+                removed
+            };
+
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "domain": norm,
+                "deleted": (cef_deleted as usize).saturating_add(roaming_deleted),
+                "cef_deleted": cef_deleted,
+                "roaming_deleted": roaming_deleted,
+            }))
+        }
+        "/api/privacy/cookies/delete_one" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let raw_domain = body
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_path = body
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/")
+                .trim();
+            let cookie_path = if raw_path.is_empty() { "/" } else { raw_path };
+
+            if raw_domain.is_empty()
+                || raw_domain.len() > 255
+                || name.is_empty()
+                || name.len() > 255
+                || cookie_path.len() > 1024
+                || raw_domain.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || cookie_path.bytes().any(|b| b <= 0x1f || b == 0x7f)
+            {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid or missing domain, name, or path",
+                ));
+            }
+
+            let cef_deleted = get_cef_cookie_control_hook()
+                .map(|hook| hook.delete_one(raw_domain, name, cookie_path))
+                .unwrap_or(false);
+
+            let norm_target_dom = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+            let roaming_deleted = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let matching_ids: Vec<String> = shell
+                    .roaming
+                    .tokens
+                    .sessions
+                    .iter()
+                    .filter(|t| {
+                        let tok_dom = t.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                        let tok_path = if t.path.trim().is_empty() {
+                            "/"
+                        } else {
+                            t.path.trim()
+                        };
+                        tok_dom == norm_target_dom
+                            && t.token_name.eq_ignore_ascii_case(name)
+                            && tok_path == cookie_path
+                    })
+                    .map(|t| t.id.clone())
+                    .collect();
+                let mut removed = 0usize;
+                for id in matching_ids {
+                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
+                        removed += n;
+                    }
+                }
+                removed
+            };
+
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "deleted": cef_deleted || roaming_deleted > 0,
+                "domain": raw_domain,
+                "name": name,
+                "path": cookie_path,
+            }))
+        }
+        "/api/privacy/clear_browsing_data" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let range_str = body
+                .get("range")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .trim();
+            let now = unix_now();
+            let cutoff: Option<u64> = match range_str {
+                "1h" => Some(now.saturating_sub(3_600)),
+                "24h" => Some(now.saturating_sub(86_400)),
+                "7d" => Some(now.saturating_sub(7 * 86_400)),
+                "4w" => Some(now.saturating_sub(28 * 86_400)),
+                "all" => None,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid range (expected '1h', '24h', '7d', '4w', or 'all')",
+                    ));
+                }
+            };
+
+            let clear_history = body.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear_downloads = body
+                .get("downloads")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let clear_cookies = body.get("cookies").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear_cache = body.get("cache").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear_site_permissions = body
+                .get("site_permissions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let clear_auth_tokens = body
+                .get("auth_tokens")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let (
+                history_removed,
+                downloads_removed,
+                permissions_removed,
+                auth_tokens_removed,
+                cache_entries_removed,
+            ) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+                let hist_removed = if clear_history {
+                    let removed = if let Some(since_ts) = cutoff {
+                        let r = shell.history_store.delete_since(since_ts);
+                        let prof_before = shell.roaming.profile.history.len();
+                        shell
+                            .roaming
+                            .profile
+                            .history
+                            .retain(|h| h.visited_unix < since_ts);
+                        let prof_removed = prof_before.saturating_sub(shell.roaming.profile.history.len());
+                        r.max(prof_removed)
+                    } else {
+                        let count = shell
+                            .history_store
+                            .visit_count()
+                            .max(shell.roaming.profile.history.len());
+                        shell.history_store.clear_all();
+                        shell.roaming.profile.history.clear();
+                        count
+                    };
+                    let _ = shell.save_history_store();
+                    let _ = shell.roaming.save_profile();
+                    removed
+                } else {
+                    0
+                };
+
+                let dl_removed = if clear_downloads {
+                    let removed = if let Some(since_ts) = cutoff {
+                        let target_ids: Vec<u64> = shell
+                            .core
+                            .download_manager
+                            .records()
+                            .iter()
+                            .filter(|r| {
+                                !matches!(r.state, DownloadState::InProgress | DownloadState::Queued)
+                                    && (r.updated_at_unix >= since_ts || r.created_at_unix >= since_ts)
+                            })
+                            .map(|r| r.id)
+                            .collect();
+                        let mut n = 0usize;
+                        for id in target_ids {
+                            if shell.core.download_manager.remove_record(id) {
+                                n += 1;
+                            }
+                        }
+                        n
+                    } else {
+                        shell.core.download_manager.clear_completed()
+                    };
+                    if !shell.private_browsing_active {
+                        let persistent: Vec<_> = shell
+                            .core
+                            .download_manager
+                            .records()
+                            .iter()
+                            .filter(|r| !r.ephemeral_private)
+                            .cloned()
+                            .collect();
+                        let _ = shell.roaming.save_downloads_history(&persistent);
+                    }
+                    removed
+                } else {
+                    0
+                };
+
+                let perm_removed = if clear_site_permissions {
+                    let removed = if let Some(since_ts) = cutoff {
+                        let mut n = 0usize;
+                        for per_origin in shell.permissions.grants.values_mut() {
+                            let before = per_origin.len();
+                            per_origin.retain(|_, g| g.updated_unix < since_ts);
+                            n += before.saturating_sub(per_origin.len());
+                        }
+                        shell.permissions.grants.retain(|_, m| !m.is_empty());
+                        n
+                    } else {
+                        let total: usize = shell
+                            .permissions
+                            .grants
+                            .values()
+                            .map(|m| m.len())
+                            .sum();
+                        shell.permissions.grants.clear();
+                        total
+                    };
+                    let _ = shell.save_permissions();
+                    removed
+                } else {
+                    0
+                };
+
+                let tok_removed = if clear_auth_tokens {
+                    if let Some(since_ts) = cutoff {
+                        let target_ids: Vec<String> = shell
+                            .roaming
+                            .tokens
+                            .sessions
+                            .iter()
+                            .filter(|t| t.updated_unix >= since_ts)
+                            .map(|t| t.id.clone())
+                            .collect();
+                        let mut n = 0usize;
+                        for id in target_ids {
+                            if let Ok(r) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
+                                n += r;
+                            }
+                        }
+                        n
+                    } else {
+                        let total = shell.roaming.tokens.sessions.len();
+                        let _ = shell.roaming.clear_all_tokens();
+                        total
+                    }
+                } else {
+                    0
+                };
+
+                let cache_removed = if clear_cache {
+                    let dns_n = shell.core.dns_resolver.clear_cache();
+                    let ram_n = shell.core.asset_cache.purge_older_than(u64::MAX);
+                    dns_n.saturating_add(ram_n)
+                } else {
+                    0
+                };
+
+                (hist_removed, dl_removed, perm_removed, tok_removed, cache_removed)
+            };
+
+            if clear_cookies || clear_cache {
+                if let Some(hook) = get_cef_cookie_control_hook() {
+                    hook.clear_all_cookies_and_cache(clear_cookies, clear_cache);
+                }
+            }
+
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "range": range_str,
+                "since_unix": cutoff,
+                "cleared": {
+                    "history": history_removed,
+                    "downloads": downloads_removed,
+                    "cookies": clear_cookies,
+                    "cache": clear_cache,
+                    "cache_entries": cache_entries_removed,
+                    "site_permissions": permissions_removed,
+                    "auth_tokens": auth_tokens_removed,
+                }
+            }))
+        }
         "/api/privacy/shred_site" => {
             let body = match require_post(req) {
                 Ok(v) => v,
@@ -811,40 +1265,66 @@ pub(super) fn handle(
             if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let hist_removed = shell.history_store.delete_domain(&norm);
-            let prof_before = shell.roaming.profile.history.len();
-            shell.roaming.profile.history.retain(|h| {
-                let host = normalize_history_domain(&h.url);
-                !host_matches_domain(&host, &norm)
-            });
-            let mut perm_removed = shell
-                .permissions
-                .reset_origin(&format!("https://{}", norm));
-            perm_removed += shell
-                .permissions
-                .reset_origin(&format!("http://{}", norm));
-            if !norm.starts_with("www.") {
+            let (hist_removed, perm_removed, tokens_removed) = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let hist_removed = shell.history_store.delete_domain(&norm);
+                let prof_before = shell.roaming.profile.history.len();
+                shell.roaming.profile.history.retain(|h| {
+                    let host = normalize_history_domain(&h.url);
+                    !host_matches_domain(&host, &norm)
+                });
+                let mut perm_removed = shell
+                    .permissions
+                    .reset_origin(&format!("https://{}", norm));
                 perm_removed += shell
                     .permissions
-                    .reset_origin(&format!("https://www.{}", norm));
-                perm_removed += shell
-                    .permissions
-                    .reset_origin(&format!("http://www.{}", norm));
-            }
-            shell.core.hsts_store.purge_partition(&norm);
-            shell.core.adblocker.remove_site_policy(&norm);
-            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
-            let _ = shell.save_history_store();
-            let _ = shell.save_permissions();
-            if shell.roaming.profile.history.len() < prof_before {
-                let _ = shell.roaming.save_profile();
-            }
+                    .reset_origin(&format!("http://{}", norm));
+                if !norm.starts_with("www.") {
+                    perm_removed += shell
+                        .permissions
+                        .reset_origin(&format!("https://www.{}", norm));
+                    perm_removed += shell
+                        .permissions
+                        .reset_origin(&format!("http://www.{}", norm));
+                }
+                let tok_ids: Vec<String> = shell
+                    .roaming
+                    .tokens
+                    .sessions
+                    .iter()
+                    .filter(|t| {
+                        let host = normalize_history_domain(&t.domain);
+                        !host.is_empty() && host_matches_domain(&host, &norm)
+                    })
+                    .map(|t| t.id.clone())
+                    .collect();
+                let mut tokens_removed = 0usize;
+                for id in tok_ids {
+                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
+                        tokens_removed += n;
+                    }
+                }
+                shell.core.hsts_store.purge_partition(&norm);
+                shell.core.asset_cache.purge_first_party_partition(&norm);
+                shell.core.adblocker.remove_site_policy(&norm);
+                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+                let _ = shell.save_history_store();
+                let _ = shell.save_permissions();
+                if shell.roaming.profile.history.len() < prof_before {
+                    let _ = shell.roaming.save_profile();
+                }
+                (hist_removed, perm_removed, tokens_removed)
+            };
+            let cookies_removed = get_cef_cookie_control_hook()
+                .map(|hook| hook.delete_domain(&norm))
+                .unwrap_or(0);
             ok_json(&serde_json::json!({
                 "ok": true,
                 "domain": norm,
                 "history_removed": hist_removed,
                 "permissions_removed": perm_removed,
+                "cookies_removed": cookies_removed,
+                "tokens_removed": tokens_removed,
             }))
         }
 
@@ -1304,3 +1784,536 @@ mod feat06_shields_routes_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod feat07_privacy_routes_tests {
+    use super::*;
+    use crate::roaming_store::{EncryptedAuthTokenRecord, HistoryItem};
+    use std::sync::Mutex as StdMutex;
+
+    static COOKIE_HOOK_TEST_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+    struct HookGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl Drop for HookGuard<'_> {
+        fn drop(&mut self) {
+            clear_cef_cookie_control_hook();
+        }
+    }
+
+    fn lock_cookie_hook() -> HookGuard<'static> {
+        let m = COOKIE_HOOK_TEST_LOCK.get_or_init(|| StdMutex::new(()));
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        clear_cef_cookie_control_hook();
+        HookGuard { _lock: guard }
+    }
+
+    struct MockCefCookieHook {
+        cookies: StdMutex<Vec<CookieMetadataItem>>,
+        deleted_domains: StdMutex<Vec<String>>,
+        deleted_ones: StdMutex<Vec<(String, String, String)>>,
+        cleared_calls: StdMutex<Vec<(bool, bool)>>,
+    }
+
+    impl MockCefCookieHook {
+        fn new(items: Vec<CookieMetadataItem>) -> Self {
+            Self {
+                cookies: StdMutex::new(items),
+                deleted_domains: StdMutex::new(Vec::new()),
+                deleted_ones: StdMutex::new(Vec::new()),
+                cleared_calls: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CefCookieControlHook for MockCefCookieHook {
+        fn list_cookies(&self) -> Vec<CookieDomainSummary> {
+            let items = self.cookies.lock().unwrap().clone();
+            let mut grouped: std::collections::BTreeMap<String, Vec<CookieMetadataItem>> =
+                std::collections::BTreeMap::new();
+            for item in items {
+                let dom = item
+                    .domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                grouped.entry(dom).or_default().push(item);
+            }
+            grouped
+                .into_iter()
+                .map(|(domain, cookies)| CookieDomainSummary {
+                    count: cookies.len(),
+                    domain,
+                    cookies,
+                })
+                .collect()
+        }
+
+        fn delete_domain(&self, domain: &str) -> u32 {
+            let norm = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            self.deleted_domains.lock().unwrap().push(norm.clone());
+            let mut guard = self.cookies.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|c| {
+                let cd = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                !(cd == norm || cd.ends_with(&format!(".{}", norm)))
+            });
+            (before - guard.len()) as u32
+        }
+
+        fn delete_one(&self, domain: &str, name: &str, path: &str) -> bool {
+            let norm = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            self.deleted_ones
+                .lock()
+                .unwrap()
+                .push((norm.clone(), name.to_string(), path.to_string()));
+            let mut guard = self.cookies.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|c| {
+                let cd = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                !(cd == norm && c.name == name && c.path == path)
+            });
+            guard.len() < before
+        }
+
+        fn clear_all_cookies_and_cache(&self, clear_cookies: bool, clear_cache: bool) {
+            self.cleared_calls
+                .lock()
+                .unwrap()
+                .push((clear_cookies, clear_cache));
+            if clear_cookies {
+                self.cookies.lock().unwrap().clear();
+            }
+        }
+    }
+
+    fn test_shell(tag: &str) -> (PathBuf, Arc<Mutex<SingularityBrowserShell>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-feat07-routes-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        (dir, Arc::new(Mutex::new(sh)))
+    }
+
+    fn make_req(method: &str, path: &str, body: &str) -> ParsedHttpRequest {
+        ParsedHttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(body.as_bytes().to_vec()),
+        }
+    }
+
+    fn assert_json_has_no_value_key(v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map {
+                    assert!(
+                        k != "value" && k != "secret_value",
+                        "SECURITY VIOLATION: cookie API must NEVER expose '{}' field",
+                        k
+                    );
+                    assert_json_has_no_value_key(val);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    assert_json_has_no_value_key(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_feat07_cookies_list_never_exposes_value_and_supports_delete_domain_and_one() {
+        let _guard = lock_cookie_hook();
+        let (dir, shell) = test_shell("cookies-crud");
+
+        let mock = Arc::new(MockCefCookieHook::new(vec![
+            CookieMetadataItem {
+                name: "session_id".into(),
+                domain: ".github.com".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                same_site: "lax".into(),
+                expires_unix: Some(1_900_000_000),
+            },
+            CookieMetadataItem {
+                name: "theme_pref".into(),
+                domain: "github.com".into(),
+                path: "/settings".into(),
+                secure: true,
+                http_only: false,
+                same_site: "strict".into(),
+                expires_unix: None,
+            },
+            CookieMetadataItem {
+                name: "tracker_id".into(),
+                domain: ".tracker.example".into(),
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                same_site: "none".into(),
+                expires_unix: None,
+            },
+        ]));
+        register_cef_cookie_control_hook(mock.clone());
+
+        // Also seed an encrypted roaming token with a secret_value to prove secret_value NEVER leaks.
+        let secret_sentinel = "SUPER_SECRET_AUTH_TOKEN_DO_NOT_LEAK_998877";
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.roaming.tokens.sessions.push(EncryptedAuthTokenRecord {
+                id: "tok-roaming-1".into(),
+                provider: "GitHub".into(),
+                domain: ".github.com".into(),
+                path: "/".into(),
+                token_name: "roaming_auth".into(),
+                secret_value: secret_sentinel.into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: Some(1_950_000_000),
+                updated_unix: unix_now(),
+                kind: "cookie_session".into(),
+            });
+        }
+
+        // 1. GET /api/privacy/cookies groups CEF + roaming metadata and NEVER exposes any value/secret_value
+        let req_get = make_req("GET", "/api/privacy/cookies", "");
+        let resp = handle("/api/privacy/cookies", &req_get, &HashMap::new(), &shell, None)
+            .expect("cookies list handled");
+        assert_eq!(resp.status, "200 OK");
+        let raw_str = std::str::from_utf8(&resp.body).unwrap();
+        assert!(
+            !raw_str.contains(secret_sentinel),
+            "cookie secret_value must NEVER appear in /api/privacy/cookies response"
+        );
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_json_has_no_value_key(&j);
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["total_domains"], 2);
+        assert_eq!(j["total_cookies"], 4);
+
+        // 2. POST /api/privacy/cookies/delete_one deletes only the targeted cookie
+        let req_one = make_req(
+            "POST",
+            "/api/privacy/cookies/delete_one",
+            r#"{"domain":"github.com","name":"theme_pref","path":"/settings"}"#,
+        );
+        let resp_one = handle(
+            "/api/privacy/cookies/delete_one",
+            &req_one,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("delete_one handled");
+        assert_eq!(resp_one.status, "200 OK");
+        let j_one: serde_json::Value = serde_json::from_slice(&resp_one.body).unwrap();
+        assert_eq!(j_one["ok"], true);
+        assert_eq!(j_one["deleted"], true);
+
+        // Verify remaining github.com cookies = 2 (session_id + roaming_auth)
+        let resp_after_one = handle("/api/privacy/cookies", &req_get, &HashMap::new(), &shell, None)
+            .expect("cookies list after delete_one");
+        let j_after_one: serde_json::Value = serde_json::from_slice(&resp_after_one.body).unwrap();
+        assert_eq!(j_after_one["total_cookies"], 3);
+
+        // 3. POST /api/privacy/cookies/delete_domain deletes CEF + roaming cookies for github.com
+        let req_dom = make_req(
+            "POST",
+            "/api/privacy/cookies/delete_domain",
+            r#"{"domain":"github.com"}"#,
+        );
+        let resp_dom = handle(
+            "/api/privacy/cookies/delete_domain",
+            &req_dom,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("delete_domain handled");
+        assert_eq!(resp_dom.status, "200 OK");
+        let j_dom: serde_json::Value = serde_json::from_slice(&resp_dom.body).unwrap();
+        assert_eq!(j_dom["ok"], true);
+        assert_eq!(j_dom["cef_deleted"], 1);
+        assert_eq!(j_dom["roaming_deleted"], 1);
+        assert_eq!(j_dom["deleted"], 2);
+
+        // Only tracker.example remains
+        let resp_after_dom = handle("/api/privacy/cookies", &req_get, &HashMap::new(), &shell, None)
+            .expect("cookies list after delete_domain");
+        let j_after_dom: serde_json::Value = serde_json::from_slice(&resp_after_dom.body).unwrap();
+        assert_eq!(j_after_dom["total_domains"], 1);
+        assert_eq!(j_after_dom["total_cookies"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat07_clear_browsing_data_ranges_and_categories() {
+        let _guard = lock_cookie_hook();
+        let (dir, shell) = test_shell("clear-browsing-data");
+
+        let mock = Arc::new(MockCefCookieHook::new(vec![CookieMetadataItem {
+            name: "sid".into(),
+            domain: ".example.org".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: "lax".into(),
+            expires_unix: None,
+        }]));
+        register_cef_cookie_control_hook(mock.clone());
+
+        let now = unix_now();
+        let recent_ts = now.saturating_sub(600); // 10 minutes ago (inside 1h)
+        let old_ts = now.saturating_sub(3 * 86_400); // 3 days ago (outside 1h / 24h, inside 7d)
+
+        {
+            let mut sh = shell.lock().unwrap();
+            // Seed recent + old history
+            sh.history_store.record_visit(
+                "https://recent.example.test/page",
+                "Recent",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                recent_ts,
+            );
+            sh.history_store.record_visit(
+                "https://old.example.test/page",
+                "Old",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                old_ts,
+            );
+            sh.roaming.profile.history.push(HistoryItem {
+                title: "Recent".into(),
+                url: "https://recent.example.test/page".into(),
+                visited_unix: recent_ts,
+            });
+            sh.roaming.profile.history.push(HistoryItem {
+                title: "Old".into(),
+                url: "https://old.example.test/page".into(),
+                visited_unix: old_ts,
+            });
+
+            // Seed recent + old completed downloads
+            let d1 = sh.core.download_manager.enqueue_download(
+                "https://cdn.example.test/recent.txt",
+                "recent.txt",
+                None,
+                Some("text/plain"),
+                Some(16),
+                false,
+                None,
+                recent_ts,
+            );
+            let d2 = sh.core.download_manager.enqueue_download(
+                "https://cdn.example.test/old.txt",
+                "old.txt",
+                None,
+                Some("text/plain"),
+                Some(16),
+                false,
+                None,
+                old_ts,
+            );
+            let mut r1 = sh.core.download_manager.get(d1).cloned().unwrap();
+            r1.state = DownloadState::Completed;
+            r1.updated_at_unix = recent_ts;
+            let mut r2 = sh.core.download_manager.get(d2).cloned().unwrap();
+            r2.state = DownloadState::Completed;
+            r2.updated_at_unix = old_ts;
+            sh.core.download_manager.remove_record(d1);
+            sh.core.download_manager.remove_record(d2);
+            sh.core.download_manager.import_records(vec![r1, r2]);
+
+            // Seed recent + old site permissions
+            sh.permissions.set_permission(
+                "https://recent.example.test",
+                PermissionKind::Camera,
+                PermissionDecision::Allow,
+                PermissionScope::Permanent,
+                recent_ts,
+            );
+            sh.permissions.set_permission(
+                "https://old.example.test",
+                PermissionKind::Notifications,
+                PermissionDecision::Deny,
+                PermissionScope::Permanent,
+                old_ts,
+            );
+
+            // Seed auth token
+            sh.roaming.tokens.sessions.push(EncryptedAuthTokenRecord {
+                id: "tok-clear-1".into(),
+                provider: "Example".into(),
+                domain: ".example.org".into(),
+                path: "/".into(),
+                token_name: "auth".into(),
+                secret_value: "secret".into(),
+                http_only: true,
+                secure: true,
+                same_site: Some("lax".into()),
+                host_only: false,
+                expires_unix: None,
+                updated_unix: old_ts,
+                kind: "cookie_session".into(),
+            });
+        }
+
+        // Invalid range must return 400
+        let req_bad = make_req(
+            "POST",
+            "/api/privacy/clear_browsing_data",
+            r#"{"range":"99y","history":true}"#,
+        );
+        let resp_bad = handle(
+            "/api/privacy/clear_browsing_data",
+            &req_bad,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("bad range handled");
+        assert_eq!(resp_bad.status, "400 Bad Request");
+
+        // 1. Clear "1h" for history + downloads + site_permissions ONLY (keeps old entries & tokens)
+        let req_1h = make_req(
+            "POST",
+            "/api/privacy/clear_browsing_data",
+            r#"{"range":"1h","history":true,"downloads":true,"cookies":false,"cache":false,"site_permissions":true,"auth_tokens":false}"#,
+        );
+        let resp_1h = handle(
+            "/api/privacy/clear_browsing_data",
+            &req_1h,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("clear 1h handled");
+        assert_eq!(resp_1h.status, "200 OK");
+        let j_1h: serde_json::Value = serde_json::from_slice(&resp_1h.body).unwrap();
+        assert_eq!(j_1h["ok"], true);
+        assert_eq!(j_1h["range"], "1h");
+        assert_eq!(j_1h["cleared"]["history"], 1);
+        assert_eq!(j_1h["cleared"]["downloads"], 1);
+        assert_eq!(j_1h["cleared"]["site_permissions"], 1);
+        assert_eq!(j_1h["cleared"]["auth_tokens"], 0);
+        assert!(mock.cleared_calls.lock().unwrap().is_empty());
+
+        {
+            let sh = shell.lock().unwrap();
+            assert_eq!(sh.history_store.visit_count(), 1, "old history entry must survive 1h clear");
+            assert_eq!(sh.core.download_manager.records().len(), 1, "old download must survive 1h clear");
+            assert_eq!(sh.permissions.grants.len(), 1, "old permission must survive 1h clear");
+            assert_eq!(sh.roaming.tokens.sessions.len(), 1, "token must survive when auth_tokens=false");
+        }
+
+        // 2. Clear "all" across every category including cookies, cache, auth_tokens
+        let req_all = make_req(
+            "POST",
+            "/api/privacy/clear_browsing_data",
+            r#"{"range":"all","history":true,"downloads":true,"cookies":true,"cache":true,"site_permissions":true,"auth_tokens":true}"#,
+        );
+        let resp_all = handle(
+            "/api/privacy/clear_browsing_data",
+            &req_all,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("clear all handled");
+        assert_eq!(resp_all.status, "200 OK");
+        let j_all: serde_json::Value = serde_json::from_slice(&resp_all.body).unwrap();
+        assert_eq!(j_all["ok"], true);
+        assert_eq!(j_all["range"], "all");
+        assert_eq!(j_all["cleared"]["history"], 1);
+        assert_eq!(j_all["cleared"]["downloads"], 1);
+        assert_eq!(j_all["cleared"]["site_permissions"], 1);
+        assert_eq!(j_all["cleared"]["auth_tokens"], 1);
+        assert_eq!(j_all["cleared"]["cookies"], true);
+        assert_eq!(j_all["cleared"]["cache"], true);
+        assert_eq!(*mock.cleared_calls.lock().unwrap(), vec![(true, true)]);
+        assert!(mock.cookies.lock().unwrap().is_empty());
+
+        {
+            let sh = shell.lock().unwrap();
+            assert_eq!(sh.history_store.visit_count(), 0);
+            assert!(sh.roaming.profile.history.is_empty());
+            assert!(sh.core.download_manager.records().is_empty());
+            assert!(sh.permissions.grants.is_empty());
+            assert!(sh.roaming.tokens.sessions.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat07_shred_site_invokes_cookie_hook_delete_domain() {
+        let _guard = lock_cookie_hook();
+        let (dir, shell) = test_shell("shred-site-cookies");
+
+        let mock = Arc::new(MockCefCookieHook::new(vec![
+            CookieMetadataItem {
+                name: "ad_id".into(),
+                domain: ".evil-shred.test".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                same_site: "none".into(),
+                expires_unix: None,
+            },
+            CookieMetadataItem {
+                name: "keep_me".into(),
+                domain: ".good.test".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                same_site: "lax".into(),
+                expires_unix: None,
+            },
+        ]));
+        register_cef_cookie_control_hook(mock.clone());
+
+        let req_shred = make_req(
+            "POST",
+            "/api/privacy/shred_site",
+            r#"{"domain":"https://evil-shred.test/tracking"}"#,
+        );
+        let resp = handle(
+            "/api/privacy/shred_site",
+            &req_shred,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("shred_site handled");
+        assert_eq!(resp.status, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["domain"], "evil-shred.test");
+        assert_eq!(j["cookies_removed"], 1);
+        assert_eq!(*mock.deleted_domains.lock().unwrap(), vec!["evil-shred.test"]);
+        assert_eq!(mock.cookies.lock().unwrap().len(), 1);
+        assert_eq!(mock.cookies.lock().unwrap()[0].name, "keep_me");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

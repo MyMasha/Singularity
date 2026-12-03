@@ -103,6 +103,60 @@ pub fn register_cef_download_control_hook(cb: Arc<dyn Fn(u32, &str) + Send + Syn
     let _ = CEF_DOWNLOAD_CONTROL_HOOK.set(cb);
 }
 
+/// Metadata-only cookie descriptor exposed to the UI and `/api/privacy/cookies`.
+/// SECURITY: Intentionally omits `value` so cookie secrets can never be read, serialized, or logged.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CookieMetadataItem {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: String,
+    pub expires_unix: Option<i64>,
+}
+
+/// Domain-grouped cookie metadata summary (never carries cookie values).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CookieDomainSummary {
+    pub domain: String,
+    pub count: usize,
+    pub cookies: Vec<CookieMetadataItem>,
+}
+
+/// Thread-safe cross-platform hook for listing/deleting CEF cookies (metadata only) and clearing cache.
+pub trait CefCookieControlHook: Send + Sync {
+    fn list_cookies(&self) -> Vec<CookieDomainSummary>;
+    fn delete_domain(&self, domain: &str) -> u32;
+    fn delete_one(&self, domain: &str, name: &str, path: &str) -> bool;
+    fn clear_all_cookies_and_cache(&self, clear_cookies: bool, clear_cache: bool);
+}
+
+static CEF_COOKIE_CONTROL_HOOK: OnceLock<std::sync::RwLock<Option<Arc<dyn CefCookieControlHook>>>> =
+    OnceLock::new();
+
+/// Registers the live CEF cookie & cache control hook. Called by `windows_loop.rs` on Windows startup.
+pub fn register_cef_cookie_control_hook(hook: Arc<dyn CefCookieControlHook>) {
+    let lock = CEF_COOKIE_CONTROL_HOOK.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(hook);
+    }
+}
+
+pub(crate) fn get_cef_cookie_control_hook() -> Option<Arc<dyn CefCookieControlHook>> {
+    let lock = CEF_COOKIE_CONTROL_HOOK.get()?;
+    lock.read().ok().and_then(|g| g.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_cef_cookie_control_hook() {
+    if let Some(lock) = CEF_COOKIE_CONTROL_HOOK.get() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    }
+}
+
 /// Registers the native OS open/reveal/open-folder hooks (backed by `win32_native` on Windows).
 #[cfg(target_os = "windows")]
 pub(crate) fn register_download_fs_hooks(

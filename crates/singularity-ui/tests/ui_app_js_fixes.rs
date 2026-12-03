@@ -7288,4 +7288,333 @@ for (const [ev, expected] of cases) {{
     );
 }
 
+#[test]
+fn test_feat07_clear_data_modal_cookies_manager_and_private_window_shortcut() {
+    let js = app_js();
+    let body = read_ui_asset("assets/ui/body.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. HTML + CSS + CEF structural verification
+    for expected in [
+        "id=\"clear-data-modal\"",
+        "id=\"btn-clear-data-close\"",
+        "id=\"clear-data-range\"",
+        "value=\"1h\"",
+        "value=\"24h\"",
+        "value=\"7d\"",
+        "value=\"4w\"",
+        "value=\"all\"",
+        "id=\"cd-chk-history\"",
+        "id=\"cd-chk-downloads\"",
+        "id=\"cd-chk-cookies\"",
+        "id=\"cd-chk-cache\"",
+        "id=\"cd-chk-site-permissions\"",
+        "id=\"cd-chk-auth-tokens\"",
+        "id=\"btn-clear-data-confirm\"",
+        "id=\"privacy-cookies-section\"",
+        "id=\"priv-cookies-search\"",
+        "id=\"priv-cookies-count-badge\"",
+        "id=\"priv-cookies-domains-list\"",
+    ] {
+        assert!(body.contains(expected), "body.html must contain {expected}");
+    }
+    for sel in [
+        "#clear-data-modal",
+        ".clear-data-card",
+        ".sg-cookies-domains-list",
+        ".sg-cookie-item-row",
+    ] {
+        assert!(css.contains(sel), "styles.css must contain {sel}");
+    }
+    assert!(
+        cef_src.contains("struct SingularityCookieVisitor")
+            && cef_src.contains("list_cookies_metadata_cef_sync")
+            && cef_src.contains("delete_cookies_for_domain_cef_sync")
+            && cef_src.contains("delete_single_cookie_cef_sync")
+            && cef_src.contains("clear_all_cookies_and_cache_cef"),
+        "cef_runtime.rs must implement SingularityCookieVisitor and cookie/cache helpers"
+    );
+    let visitor_block = slice_between(
+        &cef_src,
+        "struct SingularityCookieVisitor {",
+        "wrap_delete_cookies_callback!",
+    );
+    assert!(
+        !visitor_block.contains("c.value"),
+        "SECURITY: SingularityCookieVisitor must NEVER access c.value"
+    );
+    assert!(
+        state_src.contains("ClearCefBrowsingData {")
+            && loop_src.contains("register_cef_cookie_control_hook")
+            && loop_src.contains("WinEvent::ClearCefBrowsingData"),
+        "windows_state.rs / windows_loop.rs must register CefCookieControlHook and handle ClearCefBrowsingData"
+    );
+
+    // 2. Main menu clear_browsing_data opens #clear-data-modal (never silent purge)
+    let menu_case = slice_between(&js, "case \"clear_browsing_data\":", "case \"zoom_in\":");
+    assert!(
+        menu_case.contains("openClearDataModal()") && !menu_case.contains("clearBrowsingDataUI("),
+        "main_menu clear_browsing_data must open #clear-data-modal instead of silent purge"
+    );
+
+    // 3. Extract real app.js slices and execute in Node
+    let keydown_slice = slice_between(
+        &js,
+        "window.addEventListener(\"keydown\", (e) => {\n    if (tutorialMandatoryLock && anyModalOpen()) {",
+        "const onboardOverlay = document.getElementById(\"onboarding-overlay\");",
+    );
+    let modal_fns = slice_between(
+        &js,
+        "function openClearDataModal() {",
+        "/* --- TAB 2: ENCRYPTED ROAMING",
+    );
+    let cookies_fns = slice_between(
+        &js,
+        "let privacyCookiesLoading = false;",
+        "window.__sgLoadPrivacyCookies = loadPrivacyCookiesPanel;",
+    );
+
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, f) => (f === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (f ? set.add(c) : set.delete(c))),
+  }};
+}}
+function makeEl(tag, cls) {{
+  const listeners = {{}};
+  const node = {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: cls || "",
+    classList: makeClassList(),
+    dataset: {{}},
+    style: {{}},
+    childNodes: [],
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    title: "",
+    type: "",
+    focus() {{}},
+    appendChild(c) {{ this.childNodes.push(c); return c; }},
+    replaceChildren(...xs) {{ this.childNodes = xs.slice(); }},
+    addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    async dispatch(ev, extra) {{
+      let stopped = false, immediate = false, prevented = false;
+      const e = Object.assign({{
+        target: this,
+        currentTarget: this,
+        preventDefault() {{ prevented = true; }},
+        stopPropagation() {{ stopped = true; }},
+        stopImmediatePropagation() {{ immediate = true; }},
+      }}, extra || {{}});
+      for (const fn of (listeners[ev] || [])) await fn(e);
+      return {{ stopped, immediate, prevented }};
+    }},
+    findAll(pred, out = []) {{
+      if (pred(this)) out.push(this);
+      for (const c of this.childNodes) if (c && c.findAll) c.findAll(pred, out);
+      return out;
+    }},
+    allText() {{
+      let s = this.textContent || "";
+      for (const c of this.childNodes) if (c && c.allText) s += " " + c.allText();
+      return s;
+    }}
+  }};
+  if (cls) cls.split(/\s+/).forEach((c) => node.classList.add(c));
+  return node;
+}}
+
+const els = {{
+  "clear-data-modal": makeEl("div"),
+  "clear-data-status": makeEl("div"),
+  "clear-data-range": makeEl("select"),
+  "btn-clear-data-confirm": makeEl("button"),
+  "cd-chk-history": makeEl("input"),
+  "cd-chk-downloads": makeEl("input"),
+  "cd-chk-cookies": makeEl("input"),
+  "cd-chk-cache": makeEl("input"),
+  "cd-chk-site-permissions": makeEl("input"),
+  "cd-chk-auth-tokens": makeEl("input"),
+  "priv-cookies-domains-list": makeEl("div"),
+  "priv-cookies-count-badge": makeEl("span"),
+  "priv-cookies-summary": makeEl("div"),
+  "priv-cookies-search": makeEl("input"),
+  "settings-modal": makeEl("div"),
+}};
+els["clear-data-range"].value = "7d";
+els["cd-chk-history"].checked = true;
+els["cd-chk-downloads"].checked = false;
+els["cd-chk-cookies"].checked = true;
+els["cd-chk-cache"].checked = true;
+els["cd-chk-site-permissions"].checked = true;
+els["cd-chk-auth-tokens"].checked = false;
+
+const listeners = {{}};
+const shortcuts = [];
+const posts = [];
+const toasts = [];
+const overlaySyncs = [];
+const IS_POPOVER_MODE = false;
+const tutorialMandatoryLock = false;
+const window = {{
+  addEventListener: (ev, fn) => {{ listeners[ev] = fn; }},
+  __v3: {{
+    closeAllV3Popups: () => {{}},
+    syncOverlayState: (s) => overlaySyncs.push(s),
+    refreshNtpRecentLinks: () => {{}},
+  }}
+}};
+const document = {{
+  body: makeEl("body"),
+  activeElement: null,
+  getElementById: (id) => els[id] || null,
+  querySelector: () => null,
+  createElement: (t) => makeEl(t),
+}};
+const byId = (id) => els[id] || null;
+const el = (t, c, txt) => {{ const n = makeEl(t, c); if (txt !== undefined) n.textContent = String(txt); return n; }};
+const L = (en) => en;
+const anyModalOpen = () => false;
+const anyOverlayActive = () => els["clear-data-modal"].classList.contains("open");
+const hasNativeIpc = () => true;
+const sendNativeIpc = () => true;
+const syncViewportToActiveTab = () => {{}};
+const refreshHeaderState = async () => {{}};
+const showToast = (m) => toasts.push(m);
+const handleBrowserShortcut = (a, n) => shortcuts.push([a, n]);
+const closeHtmlTabContextMenu = () => {{}};
+const closeGroupEditor = () => {{}};
+const persistOpenTabsIfEnabled = () => {{}};
+const closeCrashReportModal = () => {{}};
+const mockCookieDomains = [
+  {{
+    domain: "github.com",
+    count: 2,
+    cookies: [
+      {{ name: "user_session", domain: ".github.com", path: "/", secure: true, http_only: true, same_site: "lax", expires_unix: null }},
+      {{ name: "tz", domain: "github.com", path: "/settings", secure: true, http_only: false, same_site: "strict", expires_unix: null }}
+    ]
+  }},
+  {{
+    domain: "tracker.example",
+    count: 1,
+    cookies: [
+      {{ name: "_ga", domain: ".tracker.example", path: "/", secure: false, http_only: false, same_site: "none", expires_unix: null }}
+    ]
+  }}
+];
+const apiFetch = async () => ({{ json: async () => ({{ ok: true, domains: JSON.parse(JSON.stringify(mockCookieDomains)) }}) }});
+const apiPost = async (url, payload) => {{
+  posts.push({{ url, payload }});
+  return {{ json: async () => ({{ ok: true, deleted: 1 }}) }};
+}};
+
+{modal_fns}
+{cookies_fns}
+window.__sgLoadPrivacyCookies = loadPrivacyCookiesPanel;
+
+{keydown_slice}
+    }}
+  }}, true);
+
+// A) Ctrl+Shift+N must call open_private_window (not toggle_private); Ctrl+Shift+Delete -> open_clear_data
+const fireKey = (ev) => {{
+  let prevented = false, stopped = false, immediate = false;
+  listeners.keydown(Object.assign({{
+    ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, key: "", code: "",
+    preventDefault() {{ prevented = true; }},
+    stopPropagation() {{ stopped = true; }},
+    stopImmediatePropagation() {{ immediate = true; }},
+  }}, ev));
+  return {{ prevented, stopped, immediate }};
+}};
+
+shortcuts.length = 0;
+fireKey({{ ctrlKey: true, shiftKey: true, key: "N", code: "KeyN" }});
+assert.deepStrictEqual(shortcuts, [["open_private_window", 0]], "Ctrl+Shift+N must invoke open_private_window");
+
+shortcuts.length = 0;
+fireKey({{ ctrlKey: true, shiftKey: true, key: "Delete", code: "Delete" }});
+assert.deepStrictEqual(shortcuts, [["open_clear_data", 0]], "Ctrl+Shift+Delete must invoke open_clear_data");
+
+// B) Open modal -> Escape closes with stopImmediatePropagation
+openClearDataModal();
+assert.strictEqual(els["clear-data-modal"].classList.contains("open"), true);
+const escRes = fireKey({{ key: "Escape" }});
+assert.strictEqual(escRes.immediate, true, "Escape on #clear-data-modal must call stopImmediatePropagation()");
+assert.strictEqual(els["clear-data-modal"].classList.contains("open"), false, "Escape must close #clear-data-modal");
+
+// C) Confirm clear browsing data posts exact range & 6 categories
+(async () => {{
+  openClearDataModal();
+  await submitClearBrowsingDataModal();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(posts.length, 1);
+  assert.strictEqual(posts[0].url, "/api/privacy/clear_browsing_data");
+  assert.deepStrictEqual(posts[0].payload, {{
+    range: "7d",
+    history: true,
+    downloads: false,
+    cookies: true,
+    cache: true,
+    site_permissions: true,
+    auth_tokens: false
+  }});
+  assert.strictEqual(els["clear-data-modal"].classList.contains("open"), false);
+
+  // D) Site Cookies Manager: load, search filter, metadata-only display, single delete, domain delete
+  await loadPrivacyCookiesPanel();
+  assert.strictEqual(els["priv-cookies-domains-list"].childNodes.length, 2);
+  assert.ok(els["priv-cookies-count-badge"].textContent.includes("3 cookie(s)"));
+
+  // Filter by domain
+  els["priv-cookies-search"].value = "github";
+  renderPrivacyCookiesPanel(privacyCookiesCache);
+  assert.strictEqual(els["priv-cookies-domains-list"].childNodes.length, 1);
+
+  // Delete single cookie "tz"
+  const oneBtns = els["priv-cookies-domains-list"].findAll((n) => n.tagName === "BUTTON" && n.textContent === "×");
+  assert.strictEqual(oneBtns.length, 2);
+  await oneBtns[1].dispatch("click");
+  assert.ok(posts.some((p) => p.url === "/api/privacy/cookies/delete_one" && p.payload.name === "tz" && p.payload.path === "/settings"));
+
+  // Delete whole domain "github.com"
+  const domBtns = els["priv-cookies-domains-list"].findAll((n) => n.tagName === "BUTTON" && n.textContent === "Delete site");
+  assert.strictEqual(domBtns.length, 1);
+  await domBtns[0].dispatch("click");
+  assert.ok(posts.some((p) => p.url === "/api/privacy/cookies/delete_domain" && p.payload.domain === "github.com"));
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-07 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-07 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

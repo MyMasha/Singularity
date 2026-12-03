@@ -429,6 +429,43 @@ pub(super) fn run_windows_frameless_browser(
         });
     }));
 
+    struct WindowsCefCookieControlHook {
+        proxy: tao::event_loop::EventLoopProxy<WinEvent>,
+    }
+
+    impl crate::api_v3::CefCookieControlHook for WindowsCefCookieControlHook {
+        fn list_cookies(&self) -> Vec<crate::api_v3::CookieDomainSummary> {
+            let _ = self.proxy.send_event(WinEvent::CefPump(0));
+            cef_runtime::list_cookies_metadata_cef_sync(Duration::from_millis(2500))
+        }
+
+        fn delete_domain(&self, domain: &str) -> u32 {
+            let _ = self.proxy.send_event(WinEvent::CefPump(0));
+            cef_runtime::delete_cookies_for_domain_cef_sync(domain, Duration::from_millis(2500))
+        }
+
+        fn delete_one(&self, domain: &str, name: &str, path: &str) -> bool {
+            let _ = self.proxy.send_event(WinEvent::CefPump(0));
+            cef_runtime::delete_single_cookie_cef_sync(
+                domain,
+                name,
+                path,
+                Duration::from_millis(2500),
+            )
+        }
+
+        fn clear_all_cookies_and_cache(&self, clear_cookies: bool, clear_cache: bool) {
+            let _ = self.proxy.send_event(WinEvent::ClearCefBrowsingData {
+                clear_cookies,
+                clear_cache,
+            });
+        }
+    }
+
+    crate::api_v3::register_cef_cookie_control_hook(Arc::new(WindowsCefCookieControlHook {
+        proxy: proxy.clone(),
+    }));
+
     let launched_private = smoke_opt.is_none()
         && std::env::args().any(|a| a == "--private" || a == "--incognito");
     let track_global_process_lifecycle = smoke_opt.is_none() && !launched_private;
@@ -1942,6 +1979,16 @@ pub(super) fn run_windows_frameless_browser(
                 }
                 WinEvent::DownloadControl { cef_id, action } => {
                     let _ = cef_runtime::cef_control_download(cef_id, &action);
+                }
+                WinEvent::ClearCefBrowsingData {
+                    clear_cookies,
+                    clear_cache,
+                } => {
+                    cef_runtime::clear_all_cookies_and_cache_cef(clear_cookies, clear_cache);
+                    if clear_cookies || clear_cache {
+                        crate::drm_webview::clear_drm_webview_storage(&root_dir);
+                    }
+                    cef_runtime::pump_cef_message_loop();
                 }
                 WinEvent::DownloadDirPicked { win_id, path } => {
                     if let Some(clean_dir) = validate_picked_download_dir(&path) {
