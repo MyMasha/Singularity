@@ -6869,4 +6869,60 @@ const sendPopoverAction = (action, payload, close) => popoverActions.push({{ act
     );
 }
 
+#[test]
+fn test_feat06_shields_adblock_popover_and_filter_lists_ui() {
+    let js = app_js();
+    let body = read_ui_asset("assets/ui/body.html");
 
+    // 1. #pane-mullvad contains Filter Lists & Custom Rules card using existing OLED classes
+    let mullvad_pane = slice_between(&body, "id=\"pane-mullvad\"", "<!-- TAB 8:");
+    for expected in [
+        "id=\"shields-lists-section\"",
+        "id=\"btn-sh-update-lists\"",
+        "id=\"sh-filter-lists-container\"",
+        "id=\"sh-custom-rules-input\"",
+        "id=\"sh-custom-rules-status\"",
+        "id=\"btn-sh-save-custom-rules\"",
+    ] {
+        assert!(
+            mullvad_pane.contains(expected),
+            "#pane-mullvad must contain {expected}"
+        );
+    }
+    // 2. Adblock popover contains collapsible per-site advanced controls wired to /api/shields/site_policy
+    let adblock_pop = slice_between(
+        &js,
+        "// --- POPOVER 1: ADBLOCK SHIELD PER-SITE ---",
+        "// --- POPOVER 2: PASSWORD SAVE PROMPT",
+    );
+    for expected in [
+        "sg-adblock-adv-toggle",
+        "sg-adblock-adv-panel",
+        "/api/shields/site_policy?site=",
+        "apiPost(\"/api/shields/site_policy\"",
+        "adblock_level",
+        "fingerprint_level",
+        "cookie_level",
+        "block_all_scripts",
+        "forgetful_browsing",
+    ] {
+        assert!(
+            adblock_pop.contains(expected),
+            "adblock popover must contain {expected}"
+        );
+    }
+
+    // 3. app.js wires filter_lists GET/toggle/update and custom_rules GET/POST
+    for expected in [
+        "apiFetch(\"/api/shields/filter_lists\")",
+        "apiPost(\"/api/shields/filter_lists/toggle\"",
+        "apiPost(\"/api/shields/filter_lists/update\"",
+        "apiFetch(\"/api/shields/custom_rules\")",
+        "apiPost(\"/api/shields/custom_rules\"",
+    ] {
+        assert!(
+            js.contains(expected),
+            "app.js must wire {expected}"
+        );
+    }
+}

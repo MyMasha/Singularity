@@ -1449,6 +1449,33 @@
             </div>
           </section>
 
+          <section class="sg-group" id="shields-lists-section" data-search-keywords="shields filter lists easylist easyprivacy ublock custom rules adblock">
+            <h2 class="sg-section-title" data-i18n="sh_lists_section_title">Filter Lists (EasyList / EasyPrivacy) &amp; Custom Rules</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="sh_lists_title">Subscribed Filter Lists</div>
+                  <div class="sg-row-desc" id="sh-lists-summary" data-i18n="sh_lists_desc">EasyList, EasyPrivacy and uBlock filters run natively in Rust on Chromium's network layer.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <button type="button" id="btn-sh-update-lists" class="btn-gold" data-i18n="sh_lists_update">Update lists</button>
+                </div>
+              </div>
+              <div class="sg-row-col">
+                <div id="sh-filter-lists-container" style="display:flex;flex-direction:column;gap:8px;"></div>
+              </div>
+              <div class="sg-row-col">
+                <div class="sg-subhead" data-i18n="sh_custom_rules_title">Custom Adblock &amp; Cosmetic Rules</div>
+                <div class="sg-row-desc" data-i18n="sh_custom_rules_desc">One uBlock / Adblock Plus rule per line (e.g. ||tracker.example^ or example.com##.ad-banner).</div>
+                <textarea id="sh-custom-rules-input" class="text-field sg-mono-input" rows="5" spellcheck="false" style="width:100%;min-height:96px;resize:vertical;font-size:12px;line-height:1.45;padding:8px 10px;" placeholder="||ads.example.com^&#10;example.com##.promo-banner"></textarea>
+                <div class="sg-inline-form" style="justify-content:space-between;align-items:center;">
+                  <span id="sh-custom-rules-status" class="sg-row-desc"></span>
+                  <button type="button" id="btn-sh-save-custom-rules" class="btn-gold" data-i18n="sh_custom_rules_save">Save custom rules</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="mullvad pc client link split tunnel bypass exceptions domain netflix">
             <h2 class="sg-section-title" data-i18n="mv_pc_split_title">Mullvad PC Link &amp; Split-Tunnel Exceptions</h2>
             <div class="sg-card">

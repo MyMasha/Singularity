@@ -18,7 +18,10 @@ use crate::theme::SingularityThemeManifest;
 use crate::userscripts::UserscriptManager;
 use crate::vim::VimModalEngine;
 use singularity_cast::OptInCastController;
-use singularity_core::SingularityCoreOrchestrator;
+use singularity_core::{
+    AdblockLevel, CookieBlockingLevel, FingerprintProtectionLevel, SingularityCoreOrchestrator,
+    SiteShieldsPolicy,
+};
 use singularity_media::{
     DirectStreamRecorder, LiveCaptionsConfig, LiveCaptionsEngine, MediaSessionRegistry,
     OledMediaPlayer, PerTabAudioDspManager, ReadAloudSession, TenBandParametricEqualizer,
@@ -662,6 +665,7 @@ impl SingularityBrowserShell {
             vault_last_activity: Instant::now(),
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
         };
+        shell.load_persisted_adblock_lists_and_rules();
         shell.sync_runtime_from_settings();
         Ok(shell)
     }
@@ -807,9 +811,71 @@ impl SingularityBrowserShell {
         }
     }
 
+    /// Restores persisted filter-list subscription states, cached `.singularity/filter_lists/*.txt`
+    /// downloads, and `.singularity/custom_adblock_rules.txt` into `core.adblocker`.
+    pub fn load_persisted_adblock_lists_and_rules(&mut self) {
+        let root = self.roaming.root_dir().to_path_buf();
+        let lists_dir = root.join("filter_lists");
+
+        // 1. Restore enabled/disabled flags for built-in subscriptions if persisted
+        let state_path = lists_dir.join("subscriptions_state.json");
+        if let Ok(raw) = std::fs::read_to_string(&state_path) {
+            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, bool>>(&raw) {
+                for (id, enabled) in map {
+                    let _ = self.core.adblocker.set_subscription_enabled(&id, enabled);
+                }
+            }
+        }
+
+        // 2. Load cached filter lists for enabled subscriptions (bounded to 12 MiB per file)
+        let enabled_ids: Vec<String> = self
+            .core
+            .adblocker
+            .subscriptions()
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in enabled_ids {
+            if !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                continue;
+            }
+            let file_path = lists_dir.join(format!("{}.txt", id));
+            if let Ok(meta) = std::fs::metadata(&file_path) {
+                if meta.is_file() && meta.len() <= 12 * 1024 * 1024 {
+                    if let Ok(content) = std::fs::read_to_string(&file_path) {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let _ = self.core.adblocker.update_subscription_content(
+                            &id, &content, None, None, mtime,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Load user custom adblock & cosmetic rules (bounded to 512 KiB)
+        let custom_path = root.join("custom_adblock_rules.txt");
+        if let Ok(meta) = std::fs::metadata(&custom_path) {
+            if meta.is_file() && meta.len() <= 512 * 1024 {
+                if let Ok(content) = std::fs::read_to_string(&custom_path) {
+                    let _ = self.core.adblocker.ingest_filter_list(&content);
+                }
+            }
+        }
+    }
+
     /// Synchronizes live subsystem settings (media EQ boost, tab freezer timeout, vault KDF, auto-lock,
-    /// downloads preferences, and Mullvad kill-switch profile persistence) from the 2,165 Settings
-    /// Registry so UI changes take immediate runtime effect and survive restarts coherently.
+    /// downloads preferences, Brave/Singularity Privacy Shields, and Mullvad kill-switch profile
+    /// persistence) from the 2,165 Settings Registry so UI changes take immediate runtime effect
+    /// and survive restarts coherently.
     pub fn sync_runtime_from_settings(&mut self) {
         self.sync_settings_to_profile();
         if let Some(boost) = self
@@ -865,6 +931,102 @@ impl SingularityBrowserShell {
                 self.vault_auto_lock_secs = (mins as u64).saturating_mul(60);
             }
         }
+
+        // Synchronize the 7 Singularity Privacy Shields (`shields.*`) keys into `core.adblocker`
+        // and publish a fresh lock-free snapshot into `adblock_cache`.
+        let shields_enabled = self
+            .core
+            .settings
+            .get("shields.global.enabled")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true);
+        let adblock_level = match self
+            .core
+            .settings
+            .get("shields.global.trackers_ads_blocking_level")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("standard")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "disabled" | "off" => AdblockLevel::Off,
+            "aggressive" => AdblockLevel::Aggressive,
+            _ => AdblockLevel::Standard,
+        };
+        let cookie_level = match self
+            .core
+            .settings
+            .get("shields.global.cookie_blocking_policy")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("block_third_party")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "allow_all" => CookieBlockingLevel::AllowAll,
+            "block_all" => CookieBlockingLevel::BlockAll,
+            _ => CookieBlockingLevel::BlockThirdParty,
+        };
+        let fingerprint_level = match self
+            .core
+            .settings
+            .get("shields.global.fingerprinting_protection_level")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("strict")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "disabled" | "off" => FingerprintProtectionLevel::Off,
+            "standard" => FingerprintProtectionLevel::Standard,
+            _ => FingerprintProtectionLevel::Strict,
+        };
+        let https_upgrade_mode = self
+            .core
+            .settings
+            .get("shields.global.upgrade_connections_to_https")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("strict")
+            .to_string();
+        let block_cookie_notices = self
+            .core
+            .settings
+            .get("shields.cosmetic.block_cookie_consent_banners")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true);
+        let bounce_auto_purge = self
+            .core
+            .settings
+            .get("shields.bounce_tracking.auto_purge_enabled")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true);
+        let block_scripts_default = self
+            .core
+            .settings
+            .get("shields.global.block_scripts_default")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(false);
+
+        let global_policy = SiteShieldsPolicy {
+            enabled: shields_enabled,
+            adblock_level,
+            fingerprint_level,
+            cookie_level,
+            block_all_scripts: block_scripts_default,
+            allowed_script_domains: Vec::new(),
+            forgetful_browsing: false,
+            block_cookie_notices,
+        };
+        self.core.adblocker.set_global_policy(global_policy);
+        self.core.adblocker.set_https_upgrade_mode(https_upgrade_mode);
+        self.core
+            .adblocker
+            .set_bounce_tracking_auto_purge(bounce_auto_purge);
+        crate::adblock_cache::sync_from_engine(&self.core.adblocker);
+        #[cfg(target_os = "windows")]
+        crate::cef_runtime::invalidate_privacy_flags_cache();
+
         let ks_strict = self.core.mullvad_vpn.kill_switch().is_strict_enabled();
         if self.roaming.profile.strict_mullvad_killswitch != ks_strict {
             self.roaming.profile.strict_mullvad_killswitch = ks_strict;
