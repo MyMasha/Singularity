@@ -6523,6 +6523,10 @@
       window.__sgOmniPrefs.bangs = val === "true" || val === true;
     } else if (key === "omnibox.suggestions.search_autocomplete_enabled") {
       window.__sgOmniPrefs.search_autocomplete = val === "true" || val === true;
+    } else if (key === "ui.sidebar.enabled" || key === "ui.sidebar.auto_hide_enabled") {
+      if (window.__v3 && typeof window.__v3.syncSidebarModeFromRegistry === "function") {
+        window.__v3.syncSidebarModeFromRegistry(visualRegistryState);
+      }
     }
   }
 
@@ -8158,7 +8162,12 @@
     });
     const d = await res.json();
     if (d.error) showToast(d.error);
-    else await querySettings(false, true);
+    else {
+      if (key === "ui.sidebar.enabled" || key === "ui.sidebar.auto_hide_enabled") {
+        applyLiveVisualSettingEffect(key, String(nextVal));
+      }
+      await querySettings(false, true);
+    }
   }
 
   async function exportSettingsToml() {
@@ -9412,7 +9421,20 @@
    * ============================================================================ */
   (function initSingularityV3Shell() {
     if (IS_POPOVER_MODE) return;
+    const SIDEBAR_MODE_STORAGE_KEY = "sg_sidebar_mode";
+    function normalizeSidebarMode(mode) {
+      const m = String(mode || "").trim().toLowerCase();
+      return (m === "on" || m === "auto" || m === "off") ? m : "auto";
+    }
+    function readPersistedSidebarMode() {
+      try {
+        const saved = localStorage.getItem(SIDEBAR_MODE_STORAGE_KEY);
+        if (saved === "on" || saved === "auto" || saved === "off") return saved;
+      } catch (_) {}
+      return null;
+    }
     let sbOpen = false;
+    let sbMode = readPersistedSidebarMode() || "auto";
     let sbTab = "bookmarks";
     let verticalMode = false;
     let splitActive = false;
@@ -11307,14 +11329,91 @@
       }
     }
 
-    function toggleSidebar() {
-      sbOpen = !sbOpen;
+    function setSidebarOpen(nextOpen) {
+      const want = !!nextOpen;
+      const changed = sbOpen !== want;
+      sbOpen = want;
       const sb = byId("v3-sidebar");
       if (sb) sb.classList.toggle("open", sbOpen);
       document.body.classList.toggle("v3-sb-open", sbOpen);
       byId("btn-v3-sidebar")?.classList.toggle("active-gold", sbOpen);
-      if (sbOpen) renderSidebarPanel(sbTab);
-      syncChromeInsets();
+      if (changed) {
+        if (sbOpen) renderSidebarPanel(sbTab);
+        syncChromeInsets();
+      }
+      return sbOpen;
+    }
+
+    function toggleSidebar() {
+      return setSidebarOpen(!sbOpen);
+    }
+
+    function setSidebarMode(mode, opts) {
+      const options = opts || {};
+      const next = normalizeSidebarMode(mode);
+      sbMode = next;
+      if (document.body && document.body.dataset) {
+        document.body.dataset.sidebarMode = next;
+      }
+      if (options.persist !== false) {
+        try { localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, next); } catch (_) {}
+      }
+      if (options.syncRegistry !== false && typeof apiPost === "function") {
+        const enabledVal = next === "off" ? "false" : "true";
+        const autoHideVal = next === "auto" ? "true" : "false";
+        if (typeof visualRegistryState === "object" && visualRegistryState) {
+          visualRegistryState["ui.sidebar.enabled"] = enabledVal;
+          visualRegistryState["ui.sidebar.auto_hide_enabled"] = autoHideVal;
+        }
+        apiPost("/api/settings/set", {
+          key: "ui.sidebar.enabled",
+          type: "Bool",
+          val: enabledVal
+        }).catch(() => {});
+        apiPost("/api/settings/set", {
+          key: "ui.sidebar.auto_hide_enabled",
+          type: "Bool",
+          val: autoHideVal
+        }).catch(() => {});
+      }
+      if (options.applyVisibility !== false) {
+        if (next === "on") {
+          setSidebarOpen(true);
+        } else if (next === "off") {
+          setSidebarOpen(false);
+        } else if (next === "auto" && sbOpen) {
+          setSidebarOpen(false);
+        }
+      }
+      return next;
+    }
+
+    function syncSidebarModeFromRegistry(regState) {
+      if (!regState || typeof regState !== "object") return sbMode;
+      const hasEnabled = Object.prototype.hasOwnProperty.call(regState, "ui.sidebar.enabled");
+      const hasAutoHide = Object.prototype.hasOwnProperty.call(regState, "ui.sidebar.auto_hide_enabled");
+      if (!hasEnabled && !hasAutoHide) return sbMode;
+      const enabled = hasEnabled
+        ? (regState["ui.sidebar.enabled"] === true || regState["ui.sidebar.enabled"] === "true")
+        : (sbMode !== "off");
+      const autoHide = hasAutoHide
+        ? (regState["ui.sidebar.auto_hide_enabled"] === true || regState["ui.sidebar.auto_hide_enabled"] === "true")
+        : (sbMode === "auto");
+      const derived = !enabled ? "off" : (autoHide ? "auto" : "on");
+      return setSidebarMode(derived, { persist: true, syncRegistry: false, applyVisibility: true });
+    }
+
+    function maybeAutoCollapseSidebar(target) {
+      if (sbMode !== "auto" || !sbOpen) return false;
+      const sb = byId("v3-sidebar");
+      const sbBtn = byId("btn-v3-sidebar");
+      if (target) {
+        if (sb && typeof sb.contains === "function" && sb.contains(target)) return false;
+        if (sbBtn && typeof sbBtn.contains === "function" && sbBtn.contains(target)) return false;
+        if (typeof target.closest === "function" && target.closest("#v3-sidebar, #btn-v3-sidebar")) return false;
+      }
+      setSidebarOpen(false);
+      return true;
     }
 
     // --- 6. POPOVER HUB (DOWNLOADS, MEDIA/EQ/TTS/CAST, QR, READER) ---
@@ -11580,6 +11679,29 @@
     byId("btn-tab-search-chevron")?.addEventListener("click", openTabSearch);
     byId("btn-v3-sidebar")?.addEventListener("click", toggleSidebar);
     byId("btn-v3-sb-close")?.addEventListener("click", toggleSidebar);
+    document.addEventListener("mousedown", (ev) => {
+      maybeAutoCollapseSidebar(ev && ev.target);
+    });
+    window.addEventListener("blur", () => {
+      if (sbMode === "auto" && sbOpen) {
+        setSidebarOpen(false);
+      }
+    });
+    setSidebarMode(sbMode, { persist: false, syncRegistry: false, applyVisibility: true });
+    if (!readPersistedSidebarMode()) {
+      apiJson("/api/settings/query?cat=&q=ui.sidebar.&scroll=0&height=400&row_h=40").then((vp) => {
+        if (!vp || !Array.isArray(vp.rows)) return;
+        let anyMod = false;
+        const reg = {};
+        for (const row of vp.rows) {
+          if (row && (row.key === "ui.sidebar.enabled" || row.key === "ui.sidebar.auto_hide_enabled")) {
+            reg[row.key] = row.val_raw;
+            if (row.is_modified) anyMod = true;
+          }
+        }
+        if (anyMod) syncSidebarModeFromRegistry(reg);
+      }).catch(() => {});
+    }
     byId("btn-v3-vertical-tabs")?.addEventListener("click", toggleVerticalTabs);
     byId("btn-v3-split-view")?.addEventListener("click", toggleSplitView);
     byId("btn-v3-downloads")?.addEventListener("click", (e) => {
@@ -11894,6 +12016,12 @@
       openPalette,
       openTabSearch,
       toggleSidebar,
+      setSidebarOpen,
+      setSidebarMode,
+      getSidebarMode: () => sbMode,
+      isSidebarOpen: () => !!sbOpen,
+      syncSidebarModeFromRegistry,
+      maybeAutoCollapseSidebar,
       toggleVerticalTabs,
       toggleSplitView,
       syncSplitBarTabs,
@@ -12658,7 +12786,22 @@
     let askWhereToSave = false;
     let autoOpenSafeExtensions = [];
     let effectiveDownloadDir = "";
-    let sidebarMode = "auto";
+    const SIDEBAR_MODE_STORAGE_KEY = "sg_sidebar_mode";
+    function normalizeSidebarModeValue(mode) {
+      const m = String(mode || "").trim().toLowerCase();
+      return (m === "on" || m === "auto" || m === "off") ? m : "auto";
+    }
+    function readSidebarModeValue() {
+      if (window.__v3 && typeof window.__v3.getSidebarMode === "function") {
+        return normalizeSidebarModeValue(window.__v3.getSidebarMode());
+      }
+      try {
+        const saved = localStorage.getItem(SIDEBAR_MODE_STORAGE_KEY);
+        if (saved === "on" || saved === "auto" || saved === "off") return saved;
+      } catch (_) {}
+      return "auto";
+    }
+    let sidebarMode = readSidebarModeValue();
 
     // Per-tab live telemetry (cleaned up on tab close/detach & bounded as defense-in-depth)
     const TAB_TELEMETRY_MAX = 256;
@@ -14284,16 +14427,29 @@
         sbLeft.appendChild(el("span", "sg-bm-label", L("Sidebar", "Barre latérale")));
         sbRow.appendChild(sbLeft);
         const seg = el("div", "sg-bm-seg");
+        const activeSidebarMode = normalizeSidebarModeValue(p.sidebar_mode || p.sidebarMode || readSidebarModeValue());
+        sidebarMode = activeSidebarMode;
         [
           { id: "on", lbl: L("On", "Activé") },
           { id: "auto", lbl: "Auto" },
           { id: "off", lbl: L("Off", "Désactivé") }
         ].forEach(opt => {
-          const sbBtn = el("button", (p.sidebar_mode || sidebarMode) === opt.id ? "active" : "", opt.lbl);
+          const isActive = activeSidebarMode === opt.id;
+          const sbBtn = el("button", isActive ? "active" : "", opt.lbl);
           sbBtn.type = "button";
+          sbBtn.dataset.sidebarMode = opt.id;
+          sbBtn.setAttribute("aria-pressed", isActive ? "true" : "false");
           sbBtn.addEventListener("click", () => {
-            seg.querySelectorAll("button").forEach(x => x.classList.remove("active"));
+            seg.querySelectorAll("button").forEach(x => {
+              x.classList.remove("active");
+              x.setAttribute("aria-pressed", "false");
+            });
             sbBtn.classList.add("active");
+            sbBtn.setAttribute("aria-pressed", "true");
+            sidebarMode = opt.id;
+            p.sidebar_mode = opt.id;
+            p.sidebarMode = opt.id;
+            try { localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, opt.id); } catch (_) {}
             sendPopoverAction("set_sidebar_mode", { mode: opt.id }, false);
           });
           seg.appendChild(sbBtn);
@@ -14890,14 +15046,32 @@
         case "open_history_page":
           if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("history");
           break;
-        case "set_sidebar_mode":
-          sidebarMode = p.mode || "auto";
-          if (window.__v3 && window.__v3.toggleSidebar) {
-            const isOpen = document.body.classList.contains("v3-sb-open");
-            if (sidebarMode === "on" && !isOpen) window.__v3.toggleSidebar();
-            else if (sidebarMode === "off" && isOpen) window.__v3.toggleSidebar();
+        case "set_sidebar_mode": {
+          const nextMode = normalizeSidebarModeValue(p.mode);
+          sidebarMode = nextMode;
+          if (window.__v3 && typeof window.__v3.setSidebarMode === "function") {
+            sidebarMode = window.__v3.setSidebarMode(nextMode, { persist: true, syncRegistry: true, applyVisibility: true });
+          } else {
+            try { localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, nextMode); } catch (_) {}
+            if (document.body && document.body.dataset) {
+              document.body.dataset.sidebarMode = nextMode;
+            }
+            if (window.__v3 && window.__v3.toggleSidebar) {
+              const isOpen = document.body.classList.contains("v3-sb-open");
+              if (nextMode === "on" && !isOpen) window.__v3.toggleSidebar();
+              else if ((nextMode === "off" || nextMode === "auto") && isOpen) window.__v3.toggleSidebar();
+            }
+          }
+          if (lastMainMenuPopoverPayload) {
+            lastMainMenuPopoverPayload.sidebar_mode = sidebarMode;
+            lastMainMenuPopoverPayload.sidebarMode = sidebarMode;
+          }
+          if (currentPopoverKind === "main_menu" && currentPopoverPayload) {
+            currentPopoverPayload.sidebar_mode = sidebarMode;
+            currentPopoverPayload.sidebarMode = sidebarMode;
           }
           break;
+        }
         case "history_delete_range": {
           const mins = Number(p.minutes || 5);
           const r = await apiPost("/api/history/delete_range", { minutes: mins }).then(x => x.json()).catch(() => ({}));
@@ -15746,10 +15920,12 @@
         const activeTab = getActiveTab();
         const activeZoomPct = (activeTab && typeof activeTab.zoomPct === "number") ? activeTab.zoomPct : currentZoomPct;
         currentZoomPct = activeZoomPct;
+        sidebarMode = readSidebarModeValue();
         const menuPayload = {
           zoom_pct: activeZoomPct,
           zoomPct: activeZoomPct,
           sidebar_mode: sidebarMode,
+          sidebarMode: sidebarMode,
           recent_closed: closedTabsStack.slice(-8).reverse(),
           bookmarks: flatBms,
           bookmarks_bar_visible: bmBarVisible
