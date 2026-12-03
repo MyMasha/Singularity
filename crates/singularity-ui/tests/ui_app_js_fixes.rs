@@ -1462,6 +1462,96 @@ for (const [actual, expected] of cases) {{
     }
 }
 
+#[test]
+fn test_bug_26_refresh_vault_entries_locks_ui_on_x_vault_locked_header() {
+    let js = app_js();
+    let refresh_fn = slice_between(
+        &js,
+        "async function refreshVaultEntries() {",
+        "async function copyVaultPassword(",
+    );
+
+    assert!(
+        refresh_fn.contains("res.headers.get(\"X-Vault-Locked\") === \"1\""),
+        "refreshVaultEntries must inspect X-Vault-Locked response header from /api/vault/list"
+    );
+    let header_pos = refresh_fn
+        .find("res.headers.get(\"X-Vault-Locked\") === \"1\"")
+        .expect("X-Vault-Locked check missing");
+    let lock_pos = refresh_fn
+        .find("await lockVaultUI(true);")
+        .expect("refreshVaultEntries must await lockVaultUI(true) when locked");
+    let json_pos = refresh_fn
+        .find("const items = await res.json();")
+        .expect("res.json() missing in refreshVaultEntries");
+    assert!(
+        header_pos < lock_pos && lock_pos < json_pos,
+        "refreshVaultEntries must lock UI and return before parsing/rendering empty credential list"
+    );
+
+    // Runtime Node behavioral probe verifying locked vs unlocked empty responses
+    let probe = format!(
+        r#"
+let lockCalls = [];
+let appendedNodes = [];
+let replacedCalls = 0;
+let nextHeader = "1";
+let nextItems = [];
+
+const L = (en, _fr) => en;
+const apiFetch = async (_url) => ({{
+  headers: {{ get: (k) => (k.toLowerCase() === "x-vault-locked" ? nextHeader : null) }},
+  json: async () => nextItems
+}});
+const lockVaultUI = async (fromAutoLock) => {{ lockCalls.push(fromAutoLock); }};
+const box = {{
+  replaceChildren: () => {{ replacedCalls++; appendedNodes = []; }},
+  appendChild: (node) => {{ appendedNodes.push(node); }}
+}};
+const document = {{
+  getElementById: (id) => (id === "vault-entries" ? box : null),
+  createElement: (tag) => ({{ tag, style: {{}}, textContent: "" }})
+}};
+
+{refresh_fn}
+
+(async () => {{
+  // 1. Auto-locked response (200 OK [] with X-Vault-Locked: 1) must invoke lockVaultUI(true) and NOT render empty state
+  nextHeader = "1";
+  nextItems = [];
+  await refreshVaultEntries();
+  if (lockCalls.length !== 1 || lockCalls[0] !== true) {{
+    throw new Error("Expected lockVaultUI(true) to be called once, got: " + JSON.stringify(lockCalls));
+  }}
+  if (replacedCalls !== 0 || appendedNodes.length !== 0) {{
+    throw new Error("Locked response must not touch #vault-entries or render empty state");
+  }}
+
+  // 2. Unlocked empty vault (200 OK [] with X-Vault-Locked: 0) must NOT lock UI and MUST render empty state
+  lockCalls = [];
+  nextHeader = "0";
+  nextItems = [];
+  await refreshVaultEntries();
+  if (lockCalls.length !== 0) {{
+    throw new Error("Unlocked empty vault must not trigger lockVaultUI");
+  }}
+  if (replacedCalls !== 1 || appendedNodes.length !== 1 || appendedNodes[0].textContent !== "No credentials saved yet.") {{
+    throw new Error("Unlocked empty vault should render empty message, got: " + JSON.stringify(appendedNodes));
+  }}
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-26 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 
 
 

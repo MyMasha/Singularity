@@ -1804,4 +1804,80 @@ fn test_import_tabs_deduplicates_existing_and_repeated_urls() {
     assert_eq!(imported_flood.len(), 147);
 }
 
+#[test]
+fn test_bug_26_vault_list_sets_x_vault_locked_header() {
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "singularity-bug26-vault-list-{}",
+        hex::encode(rnd)
+    ));
+    let shell = Arc::new(Mutex::new(
+        SingularityBrowserShell::launch_at_dir(tmp_dir.clone()).expect("Launch isolated shell"),
+    ));
+    let cfg = ServerConfig::new(54337);
+    let host = "127.0.0.1:54337";
+    let tok = Some(cfg.ipc_token.as_str());
+
+    let header_val = |resp: &HttpResponse, name: &str| -> Option<String> {
+        resp.extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    // 1. Locked by default -> 200 OK [] + X-Vault-Locked: 1
+    let list_req = make_req("GET", "/api/vault/list", "", host, tok, None, "");
+    let locked_resp = dispatch_http_request(&list_req, &cfg, &shell);
+    assert_eq!(locked_resp.status, "200 OK");
+    assert_eq!(locked_resp.body.as_slice(), b"[]");
+    assert_eq!(
+        header_val(&locked_resp, "X-Vault-Locked").as_deref(),
+        Some("1"),
+        "GET /api/vault/list must set X-Vault-Locked: 1 while vault is locked"
+    );
+
+    // 2. Unlocked (even with 0 entries) -> 200 OK [] + X-Vault-Locked: 0
+    let unlock_req = make_req(
+        "POST",
+        "/api/vault/unlock",
+        "",
+        host,
+        tok,
+        None,
+        r#"{"master":"Bug26!Master#Pass"}"#,
+    );
+    assert_eq!(
+        dispatch_http_request(&unlock_req, &cfg, &shell).status,
+        "200 OK"
+    );
+
+    let unlocked_resp = dispatch_http_request(&list_req, &cfg, &shell);
+    assert_eq!(unlocked_resp.status, "200 OK");
+    assert_eq!(unlocked_resp.body.as_slice(), b"[]");
+    assert_eq!(
+        header_val(&unlocked_resp, "X-Vault-Locked").as_deref(),
+        Some("0"),
+        "GET /api/vault/list must set X-Vault-Locked: 0 while vault is unlocked"
+    );
+
+    // 3. After inactivity auto-lock -> 200 OK [] + X-Vault-Locked: 1
+    {
+        let mut s = shell.lock().unwrap();
+        s.vault_auto_lock_secs = 1;
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let autolocked_resp = dispatch_http_request(&list_req, &cfg, &shell);
+    assert_eq!(autolocked_resp.status, "200 OK");
+    assert_eq!(autolocked_resp.body.as_slice(), b"[]");
+    assert_eq!(
+        header_val(&autolocked_resp, "X-Vault-Locked").as_deref(),
+        Some("1"),
+        "GET /api/vault/list must set X-Vault-Locked: 1 after inactivity auto-lock"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 

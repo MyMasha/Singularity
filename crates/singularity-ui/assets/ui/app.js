@@ -7650,6 +7650,10 @@
 
   async function refreshVaultEntries() {
     const res = await apiFetch("/api/vault/list");
+    if (res && res.headers && typeof res.headers.get === "function" && res.headers.get("X-Vault-Locked") === "1") {
+      await lockVaultUI(true);
+      return;
+    }
     const items = await res.json();
     const box = document.getElementById("vault-entries");
     box.replaceChildren();
