@@ -2372,3 +2372,89 @@ fn test_v3016_default_browser_registration_and_relaunch_handoff() {
     assert!(installer.contains("RegisteredApplications"));
     assert!(installer.contains("SingularityURL"));
 }
+
+#[test]
+fn test_bug10_soleil_light_selector_and_theme_tokens() {
+    let css = read_repo_file("assets/ui/styles.css").replace("\r\n", "\n");
+    let body = read_repo_file("assets/ui/body.html").replace("\r\n", "\n");
+
+    // 1. Dead selector `:root[data-surface="soleil_light"] html` must be gone and replaced with `:root[data-surface="soleil_light"],`
+    assert!(
+        !css.contains(":root[data-surface=\"soleil_light\"] html"),
+        "dead CSS selector `:root[data-surface=\"soleil_light\"] html` must not exist"
+    );
+    let assembled = [
+        "assets/ui/head.html",
+        "assets/ui/styles.css",
+        "assets/ui/body.html",
+        "assets/ui/app.js",
+        "assets/ui/tail.html",
+    ]
+    .iter()
+    .map(|rel| read_repo_file(rel))
+    .collect::<String>();
+    assert!(
+        !assembled.contains(":root[data-surface=\"soleil_light\"] html"),
+        "assembled UI HTML must not contain dead selector `:root[data-surface=\"soleil_light\"] html`"
+    );
+    assert!(
+        css.contains(":root[data-surface=\"soleil_light\"],\n  :root[data-surface=\"soleil_light\"] body"),
+        "soleil_light root/body surface rule must target :root[data-surface=\"soleil_light\"] directly"
+    );
+
+    // 2. `.sg-dl-title` must use a CSS theme token instead of raw hardcoded `#f3f4f6`
+    let dl_title_start = css
+        .find("\n.sg-dl-title {")
+        .expect("missing .sg-dl-title rule in styles.css");
+    let dl_title_rest = &css[dl_title_start..];
+    let dl_title_end = dl_title_rest
+        .find('}')
+        .expect("unclosed .sg-dl-title rule");
+    let dl_title_block = &dl_title_rest[..=dl_title_end];
+    assert!(
+        dl_title_block.contains("var(--text-primary"),
+        ".sg-dl-title must use var(--text-primary, ...) theme token, got:\n{}",
+        dl_title_block
+    );
+    assert!(
+        !dl_title_block.contains("color: #f3f4f6;"),
+        ".sg-dl-title must not hardcode `color: #f3f4f6;` without a CSS token"
+    );
+
+    // 3. Light-surface overrides exist for overlays, modals, category sidebar, and compact tab close buttons
+    for marker in [
+        ":root[data-surface=\"soleil_light\"] #omnibox-dropdown",
+        ":root[data-surface=\"soleil_light\"] #find-in-page-bar",
+        ":root[data-surface=\"soleil_light\"] #find-in-page-input",
+        ":root[data-surface=\"soleil_light\"] .v3-modal-card",
+        ":root[data-surface=\"soleil_light\"] .v3-modal-input",
+        ":root[data-surface=\"soleil_light\"] #v3-popover-panel",
+        ":root[data-surface=\"soleil_light\"] .cat-btn.active",
+        ":root[data-surface=\"soleil_light\"] .tabs-strip.compact-tabs .tab-pill:not(.active) .tab-close-btn",
+        ":root[data-surface=\"soleil_light\"] .tabs-strip.very-compact .tab-pill .tab-close-btn",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing soleil_light contrast override: {}",
+            marker
+        );
+    }
+
+    // 4. Update percentage readouts in body.html use var(--text-primary) instead of hardcoded #ffffff
+    assert!(body.contains("id=\"update-progress-pct\""));
+    assert!(body.contains("id=\"update-floating-pct\""));
+    assert!(
+        !body.contains("id=\"update-progress-pct\" class=\"sg-tabular\" style=\"font-size:12px;font-family:var(--font-mono);color:#ffffff;\""),
+        "#update-progress-pct must not hardcode color:#ffffff"
+    );
+    assert!(
+        !body.contains("id=\"update-floating-pct\" style=\"font-size:11.5px;font-family:var(--font-mono);color:#ffffff;\""),
+        "#update-floating-pct must not hardcode color:#ffffff"
+    );
+
+    // 5. CSS braces stay strictly balanced
+    let open = css.bytes().filter(|&b| b == b'{').count();
+    let close = css.bytes().filter(|&b| b == b'}').count();
+    assert_eq!(open, close, "styles.css braces must be balanced");
+}
+
