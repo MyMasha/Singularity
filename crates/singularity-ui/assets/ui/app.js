@@ -805,7 +805,7 @@
     { hex: "#ec4899", nameEn: "Pink", nameFr: "Rose" },
     { hex: "#f97316", nameEn: "Orange", nameFr: "Orange" }
   ];
-  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, isPrivate: false, drmEngine: false, drmService: null }];
+  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, isPrivate: false, drmEngine: false, drmService: null, audioMuted: false }];
   let tabGroups = [];
   let closedTabsStack = [];
   let editingGroupId = null;
@@ -823,6 +823,7 @@
   }
   let powerSaverMode = false;
   let currentZoomPct = 100;
+  let activeMuted = false;
   let bhCanvasSizeDirty = true;
   let activeTabId = 1;
   let nextTabId = 2;
@@ -2868,6 +2869,7 @@
     const isAct = t.id === activeTabId;
     pill.classList.toggle("active", isAct);
     pill.classList.toggle("sleeping", !!t.unloaded);
+    pill.classList.toggle("muted", !!t.audioMuted);
     pill.classList.toggle("in-group", !!grp);
     if (grp) {
       pill.style.setProperty("--group-color", grp.color || "#f0b254");
@@ -3228,6 +3230,17 @@
     }
   }
 
+  function syncActiveMuteVisualState(tab) {
+    const t = tab || getActiveTab();
+    const muted = !!(t && t.audioMuted);
+    activeMuted = muted;
+    const mediaBtn = document.getElementById("btn-v3-media");
+    if (mediaBtn) {
+      mediaBtn.classList.toggle("muted", muted);
+      mediaBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+    }
+  }
+
   // `actionMode`: "navigate" (new URL in active tab), "activate" (zero-reload tab switch), or "view" (overlay/home)
   function syncViewportToActiveTab(actionMode, opts) {
     const syncSeq = ++viewportSyncSeq;
@@ -3241,6 +3254,8 @@
     const tab = getActiveTab();
     tab.lastActiveAt = Date.now();
     currentZoomPct = (tab && typeof tab.zoomPct === "number") ? tab.zoomPct : 100;
+    activeMuted = !!(tab && tab.audioMuted);
+    syncActiveMuteVisualState(tab);
     const grp = findTabGroup(tab.groupId);
     if (grp && grp.collapsed) grp.collapsed = false;
     const tutorialOpen = anyModalOpen();
@@ -3813,6 +3828,7 @@
       onlyTab.isPrivate = !!privateMode;
       onlyTab.drmEngine = false;
       onlyTab.drmService = null;
+      onlyTab.audioMuted = false;
       onlyTab.lastActiveAt = Date.now();
       cleanupClosedTabResources(closedSnapshot);
       pruneEmptyGroups();
@@ -3853,6 +3869,7 @@
     tab.isPrivate = !!privateMode;
     tab.drmEngine = false;
     tab.drmService = null;
+    tab.audioMuted = false;
     tab.lastActiveAt = Date.now();
     syncViewportToActiveTab("view");
     focusSearchForNewTab();
@@ -5418,6 +5435,20 @@
       }
       showToast(L(`Zoom ${msg.zoom_pct}%`, `Zoom ${msg.zoom_pct} %`), null, 1100);
       return;
+    }
+
+    if (typeof msg.audio_muted === "boolean") {
+      const targetTabId = (typeof msg.tab_id === "number" && msg.tab_id > 0) ? msg.tab_id : activeTabId;
+      const targetTab = tabs.find(t => t.id === targetTabId);
+      if (targetTab) {
+        targetTab.audioMuted = msg.audio_muted;
+        updateSingleTabPill(targetTab);
+      }
+      if (targetTabId === activeTabId) {
+        activeMuted = msg.audio_muted;
+        syncActiveMuteVisualState(targetTab);
+      }
+      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web) return;
     }
 
     if (msg.drm_fallback === true) {
@@ -9417,7 +9448,6 @@
     let verticalMode = false;
     let splitActive = false;
     let findBarOpen = false;
-    let activeMuted = false;
     let omniTimer = null;
     let omniIdx = -1;
     let omniItems = [];
@@ -11598,7 +11628,8 @@
           id: t.id,
           title: t.title || deriveTitleFromUrl(t.url),
           url: t.url,
-          host: extractCleanHost(t.url)
+          host: extractCleanHost(t.url),
+          muted: !!t.audioMuted
         }));
         window.__sgOpenFloatingPopover(e.currentTarget, "media", 360, 400, { media_tabs: mediaHints });
       } else {
@@ -11928,9 +11959,17 @@
         showToast("Bookmarked " + (r.count || 0) + " tabs");
       },
       toggleActiveMute: () => {
-        activeMuted = !activeMuted;
-        sendNativeIpc({ cmd: "set_tab_audio_muted", tab_id: activeTabId, muted: activeMuted });
-        showToast(activeMuted ? "Tab muted" : "Tab unmuted");
+        const activeTab = getActiveTab();
+        const tabId = activeTab ? activeTab.id : activeTabId;
+        const nextMuted = !(activeTab ? !!activeTab.audioMuted : !!activeMuted);
+        if (activeTab) {
+          activeTab.audioMuted = nextMuted;
+          updateSingleTabPill(activeTab);
+        }
+        activeMuted = nextMuted;
+        syncActiveMuteVisualState(activeTab);
+        sendNativeIpc({ cmd: "set_tab_audio_muted", tab_id: tabId, muted: nextMuted });
+        showToast(nextMuted ? L("Tab muted", "Onglet coupé") : L("Tab unmuted", "Son de l'onglet rétabli"));
       }
     };
   })();
@@ -13990,7 +14029,7 @@
               title: t.title || t.url || `Tab #${tid}`,
               artist: t.host || "",
               playing: true,
-              muted: false,
+              muted: !!t.muted,
               volume: 1.0
             });
           }
@@ -14007,7 +14046,6 @@
             titleBtn.appendChild(el("span", "sg-dl-name", m.title));
             titleBtn.appendChild(el("span", "sg-pop-kbd", L("Go →", "Aller →")));
             titleBtn.addEventListener("click", () => {
-              sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action: "focus" });
               sendPopoverAction("activate_tab", { tab_id: m.tab_id }, true);
             });
             card.appendChild(titleBtn);
@@ -14018,7 +14056,10 @@
               const b = el("button", "sg-dl-act", label);
               b.type = "button";
               b.addEventListener("click", () => {
-                sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action, value });
+                if (action === "toggle_mute") {
+                  m.muted = !m.muted;
+                  b.textContent = m.muted ? "🔊" : "🔇";
+                }
                 sendPopoverAction("media_control", { tab_id: m.tab_id, action, value }, false);
               });
               return b;
@@ -14027,7 +14068,7 @@
             ctrls.appendChild(ctl("-10s", "seek_rel", -10));
             ctrls.appendChild(ctl("↺", "replay"));
             ctrls.appendChild(ctl("+10s", "seek_rel", 10));
-            ctrls.appendChild(ctl("🔇", "toggle_mute"));
+            ctrls.appendChild(ctl(m.muted ? "🔊" : "🔇", "toggle_mute"));
             const closeTabBtn = ctl("✕ " + L("Close", "Fermer"), "close");
             closeTabBtn.style.marginLeft = "auto";
             ctrls.appendChild(closeTabBtn);
@@ -14044,7 +14085,7 @@
             slider.style.flex = "1";
             slider.addEventListener("input", () => {
               volLbl.textContent = slider.value + "%";
-              sendNativeIpc({ cmd: "media_tab_control", tab_id: m.tab_id, action: "volume", value: Number(slider.value) / 100 });
+              sendPopoverAction("media_control", { tab_id: m.tab_id, action: "volume", value: Number(slider.value) / 100 }, false);
             });
             volRow.appendChild(el("span", "sg-dl-meta", L("Vol", "Vol")));
             volRow.appendChild(slider);
@@ -14871,6 +14912,62 @@
         case "activate_tab":
           if (p.tab_id) activateTab(Number(p.tab_id));
           break;
+        case "media_control": {
+          const parsedTabId = Number(p.tab_id);
+          const tabId = (isFinite(parsedTabId) && parsedTabId > 0) ? parsedTabId : activeTabId;
+          const mediaAct = String(p.action || "").trim().toLowerCase();
+          const targetTab = tabs.find(t => t.id === tabId) || null;
+          if (mediaAct === "toggle_mute" || mediaAct === "mute" || mediaAct === "unmute") {
+            const nextMuted = mediaAct === "mute"
+              ? true
+              : (mediaAct === "unmute"
+                ? false
+                : !(targetTab ? !!targetTab.audioMuted : (tabId === activeTabId ? !!activeMuted : false)));
+            if (targetTab) {
+              targetTab.audioMuted = nextMuted;
+              updateSingleTabPill(targetTab);
+            }
+            if (tabId === activeTabId) {
+              activeMuted = nextMuted;
+              syncActiveMuteVisualState(targetTab);
+            }
+            sendNativeIpc({ cmd: "set_tab_audio_muted", tab_id: tabId, muted: nextMuted });
+            apiPost("/api/media/control", { tab_id: tabId, action: { SetMuted: nextMuted } }).catch(() => {});
+          } else if (mediaAct === "focus" || mediaAct === "focus_tab") {
+            if (tabId > 0) activateTab(tabId);
+          } else if (mediaAct === "close" || mediaAct === "close_tab") {
+            if (tabId > 0) closeTab(tabId);
+          } else if (mediaAct === "toggle" || mediaAct === "play_pause") {
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "toggle" });
+            apiPost("/api/media/control", { tab_id: tabId, action: "TogglePlayPause" }).catch(() => {});
+          } else if (mediaAct === "play") {
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "play" });
+            apiPost("/api/media/control", { tab_id: tabId, action: "Play" }).catch(() => {});
+          } else if (mediaAct === "pause") {
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "pause" });
+            apiPost("/api/media/control", { tab_id: tabId, action: "Pause" }).catch(() => {});
+          } else if (mediaAct === "replay") {
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "replay" });
+            apiPost("/api/media/control", { tab_id: tabId, action: { SeekTo: 0 } }).catch(() => {});
+          } else if (mediaAct === "seek_rel") {
+            const delta = Number(p.value) || 0;
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "seek_rel", value: delta });
+            apiPost("/api/media/control", { tab_id: tabId, action: { SeekDelta: delta } }).catch(() => {});
+          } else if (mediaAct === "volume") {
+            const vol = (typeof p.value === "number" && isFinite(p.value))
+              ? Math.max(0, Math.min(1, p.value))
+              : 1.0;
+            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "volume", value: vol });
+            apiPost("/api/media/control", { tab_id: tabId, action: { SetVolume: vol } }).catch(() => {});
+          } else if (mediaAct === "next" || mediaAct === "next_track") {
+            apiPost("/api/media/control", { tab_id: tabId, action: "NextTrack" }).catch(() => {});
+          } else if (mediaAct === "prev" || mediaAct === "prev_track") {
+            apiPost("/api/media/control", { tab_id: tabId, action: "PrevTrack" }).catch(() => {});
+          } else if (mediaAct === "toggle_pip") {
+            apiPost("/api/media/control", { tab_id: tabId, action: "TogglePip" }).catch(() => {});
+          }
+          break;
+        }
         case "new_tab":
           createNewTab();
           break;
