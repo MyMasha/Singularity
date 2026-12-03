@@ -527,6 +527,7 @@
     grp_edit_aria: "Modifier le groupe d'onglets",
     grp_name_ph: "Nom du groupe...",
     btn_ungroup: "Dissocier",
+    site_info_title: "Informations sur le site et certificat SSL",
     addr_adblock_title: "Bouclier Anti-Pub Singularity",
     addr_vault_key_title: "Enregistrer ou gérer le mot de passe pour ce site",
     nav_downloads: "Téléchargements (Ctrl+J)",
@@ -3587,7 +3588,12 @@
         if (checkedUrl && targetTab.url !== checkedUrl) {
           targetTab.url = checkedUrl;
           if (omni && document.activeElement !== omni) omni.value = checkedUrl;
-          if (targetTab.id === activeTabId) updateDrmBadge(targetTab);
+          if (targetTab.id === activeTabId) {
+            updateDrmBadge(targetTab);
+            if (typeof window.__sgUpdateSiteSecurityIndicator === "function") {
+              window.__sgUpdateSiteSecurityIndicator(targetTab);
+            }
+          }
         }
         const modalNow = anyModalOpen();
         const overlayNow = anyOverlayActive();
@@ -5879,8 +5885,12 @@
       if (targetTab.url !== msg.url) {
         urlChanged = true;
         let hostChanged = false;
+        let originChanged = false;
         try {
-          hostChanged = new URL(targetTab.url).hostname !== new URL(msg.url).hostname;
+          const prevParsed = new URL(targetTab.url);
+          const nextParsed = new URL(msg.url);
+          hostChanged = prevParsed.hostname !== nextParsed.hostname;
+          originChanged = prevParsed.origin !== nextParsed.origin;
         } catch (_) {}
         if (normalizeUrlNoTime(targetTab.url) !== normalizeUrlNoTime(msg.url)) {
           targetTab.mediaTimeSec = 0;
@@ -5889,6 +5899,9 @@
         if (hostChanged) {
           targetTab.faviconUrl = "";
           pillDirty = true;
+        }
+        if (originChanged && typeof window.__sgClearTabSecurityInfo === "function") {
+          window.__sgClearTabSecurityInfo(targetTab.id);
         }
         targetTab.url = msg.url;
         persistDirty = true;
@@ -5904,6 +5917,14 @@
       }
     } else if (drmMetaUpdated && targetTab.id === activeTabId) {
       updateDrmBadge(targetTab);
+    }
+    if (msg.security_info && typeof msg.security_info === "object") {
+      if (typeof window.__sgSetTabSecurityInfo === "function") {
+        window.__sgSetTabSecurityInfo(targetTab.id, msg.security_info, targetTab.url || "");
+      }
+      if (targetTab.id === activeTabId && typeof window.__sgUpdateSiteSecurityIndicator === "function") {
+        window.__sgUpdateSiteSecurityIndicator(targetTab);
+      }
     }
     if (typeof msg.media_time_sec === "number" && msg.media_time_sec >= 2) {
       const sec = Math.floor(msg.media_time_sec);
@@ -14602,6 +14623,7 @@
     const TAB_TELEMETRY_MAX = 256;
     const adblockStatsByTab = new Map(); // tabId -> { count, recent: [] }
     const passwordPromptByTab = new Map(); // tabId -> promptObj
+    const securityInfoByTab = new Map(); // tabId -> { status, scheme, is_secure, cert_status_bits, tls_version, subject, issuer, valid_start_unix, valid_expiry_unix, origin, url }
     const activeDownloadsMap = new Map(); // id/cefId -> rec
     let currentPopoverKind = "";
     let currentPopoverPayload = null;
@@ -14626,6 +14648,7 @@
       if (!tid) return;
       adblockStatsByTab.delete(tid);
       passwordPromptByTab.delete(tid);
+      securityInfoByTab.delete(tid);
     }
     window.__sgCleanupTabTelemetry = cleanupTabTelemetry;
 
@@ -14638,6 +14661,177 @@
         return "";
       }
     }
+
+    function classifyUrlSecurityClient(rawUrl, certStatusBits) {
+      if (Number(certStatusBits || 0) !== 0) return "cert_error";
+      const u = String(rawUrl || "").trim();
+      if (!u) return "internal";
+      if (/^(singularity|browser|chrome|chrome-extension|file):\/\//i.test(u) || /^(about|data|blob):/i.test(u)) {
+        return "internal";
+      }
+      if (/^https:\/\//i.test(u)) return "secure";
+      if (/^http:\/\//i.test(u)) {
+        try {
+          const parsed = new URL(u);
+          const host = String(parsed.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+          if (
+            host === "localhost"
+            || host.endsWith(".localhost")
+            || host === "127.0.0.1"
+            || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+            || host === "::1"
+          ) {
+            return "secure";
+          }
+        } catch (_) {}
+        return "insecure";
+      }
+      return "internal";
+    }
+    window.__sgClassifyUrlSecurity = classifyUrlSecurityClient;
+
+    function extractUrlOriginClient(rawUrl) {
+      const u = String(rawUrl || "").trim();
+      if (!/^https?:\/\//i.test(u)) return "";
+      try {
+        const parsed = new URL(u);
+        return parsed.origin && parsed.origin !== "null" ? parsed.origin : "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function buildSiteSecuritySvg(status, size) {
+      const NS = "http://www.w3.org/2000/svg";
+      const s = Number(size || 12);
+      const svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("width", String(s));
+      svg.setAttribute("height", String(s));
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "1.85");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      const addEl = (tag, attrs) => {
+        const n = document.createElementNS(NS, tag);
+        Object.keys(attrs).forEach((k) => n.setAttribute(k, attrs[k]));
+        svg.appendChild(n);
+      };
+      if (status === "secure") {
+        addEl("rect", { x: "5", y: "11", width: "14", height: "10", rx: "2" });
+        addEl("path", { d: "M8 11V7a4 4 0 0 1 8 0v4" });
+      } else if (status === "cert_error") {
+        addEl("path", { d: "M12 3 4 7v6c0 5 3.4 8.5 8 10 4.6-1.5 8-5 8-10V7l-8-4z" });
+        addEl("line", { x1: "12", y1: "9", x2: "12", y2: "13" });
+        addEl("line", { x1: "12", y1: "16.5", x2: "12.01", y2: "16.5" });
+      } else if (status === "insecure") {
+        addEl("path", { d: "M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" });
+        addEl("line", { x1: "12", y1: "9", x2: "12", y2: "13.5" });
+        addEl("line", { x1: "12", y1: "17", x2: "12.01", y2: "17" });
+      } else {
+        addEl("circle", { cx: "12", cy: "12", r: "9" });
+        addEl("line", { x1: "12", y1: "8", x2: "12.01", y2: "8" });
+        addEl("line", { x1: "12", y1: "12", x2: "12", y2: "16" });
+      }
+      return svg;
+    }
+
+    function setTabSecurityInfo(tabId, info, tabUrl) {
+      const tid = Number(tabId);
+      if (!tid || !info || typeof info !== "object") return;
+      const urlStr = String(tabUrl || "");
+      const origin = extractUrlOriginClient(urlStr);
+      const certBits = Number(info.cert_status_bits || 0) || 0;
+      const status = (info.status === "secure" || info.status === "insecure" || info.status === "cert_error" || info.status === "internal")
+        ? info.status
+        : classifyUrlSecurityClient(urlStr, certBits);
+      setBoundedMapEntry(securityInfoByTab, tid, {
+        status,
+        scheme: String(info.scheme || ""),
+        is_secure: status === "secure",
+        cert_status_bits: certBits,
+        tls_version: String(info.tls_version || ""),
+        subject: String(info.subject || ""),
+        issuer: String(info.issuer || ""),
+        valid_start_unix: Number(info.valid_start_unix || 0) || 0,
+        valid_expiry_unix: Number(info.valid_expiry_unix || 0) || 0,
+        origin,
+        url: urlStr
+      });
+    }
+    window.__sgSetTabSecurityInfo = setTabSecurityInfo;
+    window.__sgClearTabSecurityInfo = (tabId) => {
+      const tid = Number(tabId);
+      if (tid) securityInfoByTab.delete(tid);
+    };
+
+    function resolveEffectiveSecurityInfo(tab) {
+      const urlStr = tab && tab.url ? String(tab.url) : "";
+      const origin = extractUrlOriginClient(urlStr);
+      const cached = tab ? securityInfoByTab.get(tab.id) : null;
+      if (cached && (!cached.origin || !origin || cached.origin === origin)) {
+        const effectiveStatus = cached.cert_status_bits
+          ? "cert_error"
+          : (urlStr ? classifyUrlSecurityClient(urlStr, cached.cert_status_bits) : cached.status);
+        return Object.assign({}, cached, {
+          status: effectiveStatus,
+          is_secure: effectiveStatus === "secure",
+          origin: origin || cached.origin || "",
+          url: urlStr || cached.url || ""
+        });
+      }
+      const status = classifyUrlSecurityClient(urlStr, 0);
+      let scheme = "";
+      const m = urlStr.trim().match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+      if (m) scheme = m[1].toLowerCase();
+      return {
+        status,
+        scheme,
+        is_secure: status === "secure",
+        cert_status_bits: 0,
+        tls_version: "",
+        subject: "",
+        issuer: "",
+        valid_start_unix: 0,
+        valid_expiry_unix: 0,
+        origin,
+        url: urlStr
+      };
+    }
+
+    function updateSiteSecurityIndicator(tabOverride) {
+      const btn = byId("btn-site-info");
+      if (!btn) return;
+      const tab = tabOverride || getActiveTab();
+      const info = resolveEffectiveSecurityInfo(tab);
+      const st = info.status || "internal";
+      btn.classList.remove("site-sec-secure", "site-sec-insecure", "site-sec-cert-error", "site-sec-internal");
+      const cls = st === "cert_error" ? "site-sec-cert-error" : ("site-sec-" + st);
+      btn.classList.add(cls);
+      btn.dataset.securityState = st;
+
+      const icoWrap = byId("site-info-icon");
+      if (icoWrap && typeof icoWrap.replaceChildren === "function") {
+        icoWrap.replaceChildren(buildSiteSecuritySvg(st, 12));
+      }
+      const lbl = byId("site-info-label");
+      if (lbl) {
+        if (st === "insecure") lbl.textContent = L("Not secure", "Non sécurisé");
+        else if (st === "cert_error") lbl.textContent = L("Cert error", "Erreur SSL");
+        else lbl.textContent = "";
+      }
+      const titleText = st === "secure"
+        ? L("Connection is secure — Click for site info & certificate", "Connexion sécurisée — Cliquer pour les infos du site et le certificat")
+        : st === "insecure"
+          ? L("Connection is not secure (HTTP) — Click for site info", "Connexion non sécurisée (HTTP) — Cliquer pour les infos du site")
+          : st === "cert_error"
+            ? L("Certificate error — Click to inspect certificate", "Erreur de certificat SSL — Cliquer pour inspecter le certificat")
+            : L("Singularity internal page — Click for site info", "Page interne Singularity — Cliquer pour les infos du site");
+      btn.title = titleText;
+      btn.setAttribute("aria-label", titleText);
+    }
+    window.__sgUpdateSiteSecurityIndicator = updateSiteSecurityIndicator;
 
     function formatBytesShort(bytes) {
       const b = Number(bytes || 0);
@@ -14709,6 +14903,8 @@
         keyBtn.style.display = showKey ? "inline-flex" : "none";
         keyBtn.classList.toggle("has-prompt", showKey);
       }
+
+      updateSiteSecurityIndicator(tab);
     }
     window.__sgSyncOmnibarRightIndicators = syncOmnibarRightIndicators;
 
@@ -14952,7 +15148,8 @@
       let ay = typeof options.anchorY === "number" ? options.anchorY : 82;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const r = anchorEl.getBoundingClientRect();
-        ax = Math.round(Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), r.right - w)));
+        const rawAx = options.alignLeft ? r.left : (r.right - w);
+        ax = Math.round(Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), rawAx)));
         if (nativeMode) {
           // Native WS_POPUP floating popover is a separate Win32 window clamped to the full monitor
           // in `windows_loop.rs`: NEVER clamp against `window.innerHeight` (only 80px in bar-only)!
@@ -16763,6 +16960,203 @@
         if (ta.value.trim()) runTr();
       }
 
+      // --- POPOVER 14: SITE INFO / HTTPS CERTIFICATE & PERMISSIONS ---
+      else if (kind === "site_info") {
+        const sec = (p.security_info && typeof p.security_info === "object") ? p.security_info : {};
+        const urlStr = String(p.url || sec.url || "");
+        const origin = String(p.origin || sec.origin || extractUrlOriginClient(urlStr) || "");
+        const host = String(p.host || "");
+        const certBits = Number(sec.cert_status_bits || 0) || 0;
+        const status = (sec.status === "secure" || sec.status === "insecure" || sec.status === "cert_error" || sec.status === "internal")
+          ? sec.status
+          : classifyUrlSecurityClient(urlStr, certBits);
+        const cssState = status === "cert_error" ? "is-cert-error" : ("is-" + status);
+
+        const titleWrap = el("div", "sg-pop-title");
+        titleWrap.appendChild(buildSiteSecuritySvg(status, 14));
+        titleWrap.appendChild(el("span", "", host || (origin ? origin.replace(/^https?:\/\//i, "") : L("Singularity", "Singularity"))));
+        header.appendChild(titleWrap);
+        header.appendChild(closeBtn);
+
+        const banner = el("div", "sg-site-sec-banner " + cssState);
+        const icoBox = el("div", "sg-site-sec-ico");
+        icoBox.appendChild(buildSiteSecuritySvg(status, 15));
+        const metaBox = el("div", "sg-site-sec-meta");
+        const headingRow = el("div", "sg-site-sec-heading");
+        const headingText = status === "secure"
+          ? L("Connection is secure", "La connexion est sécurisée")
+          : status === "insecure"
+            ? L("Connection is not secure", "La connexion n'est pas sécurisée")
+            : status === "cert_error"
+              ? L("Certificate warning", "Avertissement de certificat")
+              : L("Singularity internal page", "Page interne Singularity");
+        headingRow.appendChild(el("span", "", headingText));
+        if (sec.tls_version) {
+          headingRow.appendChild(el("span", "sg-site-tls-pill", String(sec.tls_version)));
+        }
+        metaBox.appendChild(headingRow);
+        const descText = status === "secure"
+          ? L("Your data (passwords, cookies, payment details) is encrypted in transit.", "Vos informations (mots de passe, cookies) sont chiffrées lors du transfert.")
+          : status === "insecure"
+            ? L("Avoid entering sensitive data on unencrypted HTTP pages.", "Évitez de saisir des données sensibles sur une page HTTP non chiffrée.")
+            : status === "cert_error"
+              ? L("The server certificate could not be verified safely.", "Le certificat du serveur n'a pas pu être vérifié de manière sûre.")
+              : L("Built-in local page served safely inside Singularity.", "Page locale intégrée servie de façon sécurisée par Singularity.");
+        metaBox.appendChild(el("div", "sg-pop-sub", descText));
+        if (origin || urlStr) {
+          metaBox.appendChild(el("div", "sg-site-origin", origin || urlStr));
+        }
+        banner.appendChild(icoBox);
+        banner.appendChild(metaBox);
+        body.appendChild(banner);
+
+        const formatCertUnixDate = (ts) => {
+          const n = Number(ts || 0);
+          if (!Number.isFinite(n) || n <= 0) return "—";
+          try {
+            return new Date(n * 1000).toLocaleDateString(currentLang === "fr" ? "fr-FR" : "en-US", {
+              year: "numeric",
+              month: "short",
+              day: "numeric"
+            });
+          } catch (_) {
+            return new Date(n * 1000).toISOString().slice(0, 10);
+          }
+        };
+
+        const hasCertBlock = status === "secure" || status === "cert_error"
+          || !!(sec.issuer || sec.subject || sec.tls_version || sec.valid_start_unix || sec.valid_expiry_unix);
+        if (hasCertBlock) {
+          const details = el("details", "sg-site-cert-details");
+          if (status === "cert_error") details.open = true;
+          const summary = el("summary");
+          const sumLeft = el("span", "", L("Certificate", "Certificat"));
+          const sumRight = el("span", "sg-pop-sub", sec.issuer || sec.tls_version || L("Details", "Détails"));
+          const chev = el("span", "sg-site-cert-chevron", "▸");
+          const sumTail = el("span", "");
+          sumTail.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0;";
+          sumTail.appendChild(sumRight);
+          sumTail.appendChild(chev);
+          summary.appendChild(sumLeft);
+          summary.appendChild(sumTail);
+          details.appendChild(summary);
+
+          const grid = el("div", "sg-site-cert-grid");
+          const addCertRow = (k, v) => {
+            grid.appendChild(el("div", "sg-site-cert-k", k));
+            grid.appendChild(el("div", "sg-site-cert-v", v || "—"));
+          };
+          addCertRow(L("Subject", "Sujet"), sec.subject || host || "—");
+          addCertRow(L("Issuer", "Émetteur"), sec.issuer || "—");
+          addCertRow(L("Valid from", "Valide du"), formatCertUnixDate(sec.valid_start_unix));
+          addCertRow(L("Valid until", "Valide jusqu'au"), formatCertUnixDate(sec.valid_expiry_unix));
+          addCertRow(L("Protocol", "Protocole"), sec.tls_version || (status === "secure" ? "HTTPS / TLS" : "—"));
+          if (certBits !== 0) {
+            addCertRow(L("Status flags", "Codes d'erreur"), "0x" + (certBits >>> 0).toString(16).toUpperCase());
+          }
+          details.appendChild(grid);
+          body.appendChild(details);
+        }
+
+        if (origin) {
+          const permSpec = [
+            { kind: "camera", label: L("Camera", "Caméra"), def: "ask" },
+            { kind: "microphone", label: L("Microphone", "Micro"), def: "ask" },
+            { kind: "notifications", label: L("Notifications", "Notifications"), def: "ask" },
+            { kind: "geolocation", label: L("Geolocation", "Géolocalisation"), def: "ask" },
+            { kind: "clipboard_read", label: L("Clipboard", "Presse-papiers"), def: "deny" },
+            { kind: "autoplay", label: L("Autoplay", "Autoplay"), def: "deny" }
+          ];
+          let grantsMap = {};
+          try {
+            const resp = await apiFetch("/api/permissions/list?origin=" + encodeURIComponent(origin))
+              .then((x) => x.json())
+              .catch(() => ({}));
+            if (mySeq !== popoverRenderSeq) return;
+            if (resp && resp.grants && typeof resp.grants === "object") {
+              grantsMap = resp.grants;
+            }
+          } catch (_) {}
+
+          const permHead = el("div", "sg-site-perm-header");
+          permHead.appendChild(el("span", "sg-site-perm-title", L("Site permissions", "Permissions du site")));
+          const resetBtn = el("button", "sg-site-perm-reset", L("Reset site", "Réinitialiser"));
+          resetBtn.type = "button";
+          permHead.appendChild(resetBtn);
+          body.appendChild(permHead);
+
+          const permList = el("div", "sg-site-perm-list");
+          const rowControllers = [];
+          const decisions = [
+            { id: "ask", label: L("Ask", "Demander") },
+            { id: "allow", label: L("Allow", "Autoriser") },
+            { id: "deny", label: L("Block", "Bloquer") }
+          ];
+
+          permSpec.forEach((spec) => {
+            const row = el("div", "sg-site-perm-row");
+            row.dataset.permissionKind = spec.kind;
+            row.appendChild(el("span", "sg-site-perm-label", spec.label));
+            const seg = el("div", "sg-pop-seg");
+            const grantEntry = grantsMap[spec.kind];
+            let activeDec = (grantEntry && typeof grantEntry.decision === "string")
+              ? grantEntry.decision
+              : spec.def;
+            const btns = [];
+            const paintSeg = () => {
+              btns.forEach(({ id, btn }) => {
+                btn.classList.toggle("active", id === activeDec);
+                btn.setAttribute("aria-pressed", id === activeDec ? "true" : "false");
+              });
+            };
+            decisions.forEach((dec) => {
+              const b = el("button", "", dec.label);
+              b.type = "button";
+              b.dataset.decision = dec.id;
+              b.addEventListener("click", async () => {
+                activeDec = dec.id;
+                paintSeg();
+                await apiPost("/api/permissions/set", {
+                  origin,
+                  kind: spec.kind,
+                  decision: dec.id
+                }).catch(() => {});
+              });
+              btns.push({ id: dec.id, btn: b });
+              seg.appendChild(b);
+            });
+            paintSeg();
+            rowControllers.push({ reset: () => { activeDec = spec.def; paintSeg(); } });
+            row.appendChild(seg);
+            permList.appendChild(row);
+          });
+
+          resetBtn.addEventListener("click", async () => {
+            await apiPost("/api/permissions/reset_site", { origin }).catch(() => {});
+            rowControllers.forEach((ctrl) => ctrl.reset());
+            sendPopoverAction("show_toast", {
+              message: L(`Permissions reset for ${host || origin}`, `Permissions réinitialisées pour ${host || origin}`),
+              duration_ms: 2400
+            }, false);
+          });
+          body.appendChild(permList);
+        }
+
+        hasFooter = true;
+        const shieldsBtn = el("button", "btn-subtle", L("Shields settings", "Paramètres Boucliers"));
+        shieldsBtn.type = "button";
+        shieldsBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
+        shieldsBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
+
+        const cookiesBtn = el("button", "btn-subtle", L("Cookies & Site Data", "Cookies & Données"));
+        cookiesBtn.type = "button";
+        cookiesBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
+        cookiesBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "tokens" }, true));
+
+        footer.appendChild(shieldsBtn);
+        footer.appendChild(cookiesBtn);
+      }
+
       if (mySeq !== popoverRenderSeq) return;
       if (header.childNodes.length > 0) shell.appendChild(header);
       shell.appendChild(body);
@@ -18094,6 +18488,23 @@
     // 9. WIRE ALL NEW TOOLBAR, OMNIBAR & SETTINGS BUTTONS
     // ------------------------------------------------------------------------
     if (!IS_POPOVER_MODE) {
+      byId("btn-site-info")?.addEventListener("click", (e) => {
+        const tab = getActiveTab();
+        const urlStr = tab && tab.url ? String(tab.url) : "";
+        const host = activeTabHost();
+        const secInfo = resolveEffectiveSecurityInfo(tab);
+        const origin = secInfo.origin || extractUrlOriginClient(urlStr);
+        const estHeight = origin ? 492 : 244;
+        openFloatingPopover(e.currentTarget, "site_info", 364, estHeight, {
+          tab_id: tab ? tab.id : 0,
+          url: urlStr,
+          origin,
+          host,
+          security_info: secInfo
+        }, { alignLeft: true });
+      });
+      updateSiteSecurityIndicator();
+
       byId("btn-addr-adblock")?.addEventListener("click", (e) => {
         const tab = getActiveTab();
         const host = activeTabHost();

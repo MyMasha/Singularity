@@ -275,6 +275,17 @@ pub enum CefCallbackEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    SecurityInfoChanged {
+        tab_id: u64,
+        scheme: String,
+        is_secure: bool,
+        cert_status_bits: u32,
+        tls_version: String,
+        subject: String,
+        issuer: String,
+        valid_start_unix: i64,
+        valid_expiry_unix: i64,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -480,6 +491,21 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("x", x)
                 .field("y", y)
                 .field("is_editable", is_editable)
+                .finish(),
+            Self::SecurityInfoChanged {
+                tab_id,
+                scheme,
+                is_secure,
+                cert_status_bits,
+                tls_version,
+                ..
+            } => f
+                .debug_struct("SecurityInfoChanged")
+                .field("tab_id", tab_id)
+                .field("scheme", scheme)
+                .field("is_secure", is_secure)
+                .field("cert_status_bits", cert_status_bits)
+                .field("tls_version", tls_version)
                 .finish(),
         }
     }
@@ -3986,6 +4012,119 @@ wrap_life_span_handler! {
     }
 }
 
+fn extract_url_scheme_lower(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(colon) = trimmed.find(':') {
+        let prefix = &trimmed[..colon];
+        if !prefix.is_empty()
+            && prefix.len() <= 24
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            return prefix.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn format_cef_ssl_version(v: SslVersion) -> &'static str {
+    if v == SslVersion::TLS1_3 {
+        "TLS 1.3"
+    } else if v == SslVersion::TLS1_2 {
+        "TLS 1.2"
+    } else if v == SslVersion::TLS1_1 {
+        "TLS 1.1"
+    } else if v == SslVersion::TLS1 {
+        "TLS 1.0"
+    } else if v == SslVersion::QUIC {
+        "QUIC"
+    } else if v == SslVersion::SSL3 {
+        "SSL 3.0"
+    } else if v == SslVersion::SSL2 {
+        "SSL 2.0"
+    } else {
+        ""
+    }
+}
+
+fn cef_basetime_to_unix_secs(bt: Basetime) -> i64 {
+    if bt.val > WINDOWS_TO_UNIX_EPOCH_US {
+        (bt.val - WINDOWS_TO_UNIX_EPOCH_US) / 1_000_000
+    } else {
+        0
+    }
+}
+
+fn emit_security_info_for_browser(
+    cfg: &ClientConfig,
+    browser: Option<&mut Browser>,
+    url: &str,
+) {
+    if cfg.is_ui || cfg.is_ext_popup || cfg.tab_id == 0 {
+        return;
+    }
+    let scheme = extract_url_scheme_lower(url);
+    let mut is_secure = scheme == "https";
+    let mut cert_status_bits: u32 = 0;
+    let mut tls_version = String::new();
+    let mut subject = String::new();
+    let mut issuer = String::new();
+    let mut valid_start_unix: i64 = 0;
+    let mut valid_expiry_unix: i64 = 0;
+
+    if let Some(ssl) = browser
+        .and_then(|b| b.host())
+        .and_then(|h| h.visible_navigation_entry())
+        .and_then(|entry| entry.sslstatus())
+    {
+        is_secure = ssl.is_secure_connection() != 0;
+        let cert_status = ssl.cert_status();
+        let raw_cert_bits = cert_status.get_raw() as u32;
+        if is_cert_status_error(cert_status) != 0 {
+            let err_bits = raw_cert_bits & 0xFFFF;
+            cert_status_bits = if err_bits != 0 {
+                err_bits
+            } else {
+                raw_cert_bits.max(1)
+            };
+        }
+        tls_version = format_cef_ssl_version(ssl.sslversion()).to_string();
+        if let Some(cert) = ssl.x509_certificate() {
+            if let Some(subj) = cert.subject() {
+                let dn = cef_str_userfree(subj.display_name());
+                subject = if !dn.is_empty() {
+                    dn
+                } else {
+                    cef_str_userfree(subj.common_name())
+                };
+            }
+            if let Some(iss) = cert.issuer() {
+                let dn = cef_str_userfree(iss.display_name());
+                issuer = if !dn.is_empty() {
+                    dn
+                } else {
+                    cef_str_userfree(iss.common_name())
+                };
+            }
+            valid_start_unix = cef_basetime_to_unix_secs(cert.valid_start());
+            valid_expiry_unix = cef_basetime_to_unix_secs(cert.valid_expiry());
+        }
+    }
+
+    (cfg.sink)(CefCallbackEvent::SecurityInfoChanged {
+        tab_id: cfg.tab_id,
+        scheme,
+        is_secure,
+        cert_status_bits,
+        tls_version,
+        subject,
+        issuer,
+        valid_start_unix,
+        valid_expiry_unix,
+    });
+}
+
 wrap_display_handler! {
     struct SingularityDisplayHandler {
         cfg: ClientConfig,
@@ -3994,7 +4133,7 @@ wrap_display_handler! {
     impl DisplayHandler {
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
@@ -4010,8 +4149,9 @@ wrap_display_handler! {
             {
                 (self.cfg.sink)(CefCallbackEvent::AddressChanged {
                     tab_id: self.cfg.tab_id,
-                    url: u,
+                    url: u.clone(),
                 });
+                emit_security_info_for_browser(&self.cfg, browser, &u);
             }
         }
 
@@ -4205,7 +4345,7 @@ wrap_load_handler! {
 
         fn on_load_end(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
@@ -4222,9 +4362,12 @@ wrap_load_handler! {
             if u.starts_with("https://") || u.starts_with("http://") {
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
                     tab_id: self.cfg.tab_id,
-                    url: u,
+                    url: u.clone(),
                     http_status: http_status_code,
                 });
+                if !self.cfg.is_ui && self.cfg.tab_id != 0 {
+                    emit_security_info_for_browser(&self.cfg, browser, &u);
+                }
             }
         }
 

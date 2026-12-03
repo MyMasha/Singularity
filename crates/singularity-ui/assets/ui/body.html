@@ -108,12 +108,16 @@
         <!-- Center Column: Wide Spacious Unified Omnibar -->
         <div class="omnibar-wrap">
           <div class="safari-omnibar">
-            <span class="omnibar-lead-icon">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="5" y="11" width="14" height="10" rx="2"/>
-                <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
-              </svg>
-            </span>
+            <button type="button" class="omnibar-lead-icon site-sec-internal" id="btn-site-info" data-security-state="internal" title="View site information" data-i18n-title="site_info_title" aria-label="View site information" aria-haspopup="dialog">
+              <span class="site-info-ico" id="site-info-icon" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"/>
+                  <line x1="12" y1="8" x2="12" y2="8.01"/>
+                  <line x1="12" y1="12" x2="12" y2="16"/>
+                </svg>
+              </span>
+              <span class="site-info-label" id="site-info-label"></span>
+            </button>
             <input id="omnibar-input" class="omnibar-input" type="text" spellcheck="false"
                    placeholder="Search or enter website address"
                    data-i18n-placeholder="omnibar_placeholder" />
