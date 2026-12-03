@@ -2097,7 +2097,7 @@ impl RoamingSingularityStore {
     }
 
     /// Persists download history atomically to `downloads_history.json` (capped to the 500 most
-    /// recent entries to keep startup fast and storage lightweight).
+    /// recent non-private entries to keep startup fast, storage lightweight, and private browsing zero-leak).
     pub fn save_downloads_history(
         &self,
         records: &[singularity_core::DownloadRecord],
@@ -2105,10 +2105,14 @@ impl RoamingSingularityStore {
         const MAX_PERSISTED_DOWNLOADS: usize = 500;
         let path = self.downloads_history_file_path();
         self.invalidate_atomic_file_write(&path);
-        let slice = if records.len() > MAX_PERSISTED_DOWNLOADS {
-            &records[records.len() - MAX_PERSISTED_DOWNLOADS..]
+        let filtered: Vec<&singularity_core::DownloadRecord> = records
+            .iter()
+            .filter(|r| !r.ephemeral_private)
+            .collect();
+        let slice = if filtered.len() > MAX_PERSISTED_DOWNLOADS {
+            &filtered[filtered.len() - MAX_PERSISTED_DOWNLOADS..]
         } else {
-            records
+            &filtered[..]
         };
         let bytes = serde_json::to_vec(slice)
             .map_err(|e| format!("Failed serializing downloads history: {}", e))?;
@@ -2124,10 +2128,14 @@ impl RoamingSingularityStore {
     /// persistence worker (drained by [`flush_async_persistence`]).
     pub fn schedule_save_downloads_history(&self, records: &[singularity_core::DownloadRecord]) {
         const MAX_PERSISTED_DOWNLOADS: usize = 500;
-        let slice = if records.len() > MAX_PERSISTED_DOWNLOADS {
-            &records[records.len() - MAX_PERSISTED_DOWNLOADS..]
+        let filtered: Vec<&singularity_core::DownloadRecord> = records
+            .iter()
+            .filter(|r| !r.ephemeral_private)
+            .collect();
+        let slice = if filtered.len() > MAX_PERSISTED_DOWNLOADS {
+            &filtered[filtered.len() - MAX_PERSISTED_DOWNLOADS..]
         } else {
-            records
+            &filtered[..]
         };
         if let Ok(bytes) = serde_json::to_vec(slice) {
             self.schedule_atomic_file_write(self.downloads_history_file_path(), bytes, true);

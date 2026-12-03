@@ -3337,15 +3337,26 @@ pub(super) fn run_windows_frameless_browser(
                                 is_canceled,
                                 now_ts,
                             );
+                            if shell.private_browsing_active {
+                                shell
+                                    .core
+                                    .download_manager
+                                    .mark_ephemeral_private(rec_id);
+                            }
                             let cur_rec = shell.core.download_manager.get(rec_id);
                             let cur_state = cur_rec.map(|r| r.state.clone());
                             let rec_auto_open = cur_rec.map(|r| r.auto_open).unwrap_or(false);
+                            let rec_ephemeral = cur_rec.map(|r| r.ephemeral_private).unwrap_or(false);
                             let state_changed =
                                 prev_info.as_ref().map(|(s, _)| s) != cur_state.as_ref();
-                            if state_changed || is_complete || is_canceled {
-                                let _ = shell
+                            if !shell.private_browsing_active
+                                && !rec_ephemeral
+                                && (state_changed || is_complete || is_canceled)
+                            {
+                                let persistent = shell.core.download_manager.persistent_records();
+                                shell
                                     .roaming
-                                    .save_downloads_history(shell.core.download_manager.records());
+                                    .schedule_save_downloads_history(&persistent);
                             }
                             let newly_completed = is_complete && !was_complete;
                             let name_safe_ext = extract_safe_download_ext(&filename);
