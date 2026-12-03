@@ -2165,3 +2165,224 @@ if (barOpen !== false || editingGroupId !== null) {{
         );
     }
 }
+
+#[test]
+fn test_bug_02_custom_select_overlay_sync_tabindex_and_escape() {
+    let js = app_js();
+
+    // 1. anyOverlayActive() detects open custom select menus (.sg-select-menu.open)
+    let overlay_fn = slice_between(
+        &js,
+        "function anyOverlayActive() {",
+        "async function checkNavigationAllowed(",
+    );
+    assert!(
+        overlay_fn.contains("!!document.querySelector(\".sg-select-menu.open\")"),
+        "anyOverlayActive() must check !!document.querySelector(\".sg-select-menu.open\")"
+    );
+
+    // 2. closeAllCustomSelectMenus() syncs overlay state when closing in main window mode
+    let close_fn = slice_between(
+        &js,
+        "function closeAllCustomSelectMenus() {",
+        "function syncCustomSelectLabel(",
+    );
+    assert!(
+        close_fn.contains(
+            "if (!IS_POPOVER_MODE && window.__v3 && typeof window.__v3.syncOverlayState === \"function\")"
+        ) && close_fn.contains("window.__v3.syncOverlayState(false);"),
+        "closeAllCustomSelectMenus() must call window.__v3.syncOverlayState(false) when !IS_POPOVER_MODE"
+    );
+
+    // 3. upgradeSingleSelect() sets sel.tabIndex = -1, syncs overlay in openMenu(), and stops Escape propagation
+    let upgrade_fn = slice_between(
+        &js,
+        "function upgradeSingleSelect(sel) {",
+        "function upgradeAllNativeSelects(",
+    );
+    assert!(
+        upgrade_fn.contains("sel.tabIndex = -1;"),
+        "upgradeSingleSelect() must set sel.tabIndex = -1 to prevent double Tab-stop"
+    );
+    let open_menu_fn = slice_between(
+        upgrade_fn,
+        "const openMenu = () => {",
+        "trigger.addEventListener(\"click\"",
+    );
+    assert!(
+        open_menu_fn.contains(
+            "if (!IS_POPOVER_MODE && window.__v3 && typeof window.__v3.syncOverlayState === \"function\")"
+        ) && open_menu_fn.contains("window.__v3.syncOverlayState(false);"),
+        "openMenu() must call window.__v3.syncOverlayState(false) when !IS_POPOVER_MODE"
+    );
+    assert!(
+        upgrade_fn.contains("else if (e.key === \"Escape\" && activeOpenSelectMenu)")
+            && upgrade_fn.contains("e.preventDefault();")
+            && upgrade_fn.contains("e.stopPropagation();"),
+        "trigger Escape handler must preventDefault() and stopPropagation() when activeOpenSelectMenu is open"
+    );
+
+    // 4. Runtime Node behavioral probe on extracted anyOverlayActive + custom select upgrader
+    let select_section = slice_between(
+        &js,
+        "let activeOpenSelectMenu = null;",
+        "// 8. STATE SYNC & STARTUP AUTO-UPDATE CHECK",
+    );
+    let probe = format!(
+        r#"
+const IS_POPOVER_MODE = false;
+const syncCalls = [];
+const docListeners = [];
+const winListeners = [];
+const makeClassList = () => {{
+  const set = new Set();
+  return {{
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c)
+  }};
+}};
+const makeEl = (tag, cls, txt) => {{
+  const listeners = {{}};
+  const node = {{
+    tagName: tag.toUpperCase(),
+    classList: makeClassList(),
+    dataset: {{}},
+    style: {{ setProperty: () => {{}} }},
+    children: [],
+    isConnected: false,
+    parentNode: null,
+    textContent: txt || "",
+    setAttribute: () => {{}},
+    appendChild(child) {{
+      child.parentNode = this;
+      child.isConnected = this.isConnected;
+      this.children.push(child);
+      return child;
+    }},
+    insertBefore(newNode, refNode) {{
+      newNode.parentNode = this;
+      newNode.isConnected = this.isConnected;
+      this.children.push(newNode);
+      return newNode;
+    }},
+    replaceChildren(frag) {{ this.children = frag.children ? frag.children.slice() : []; }},
+    getBoundingClientRect: () => ({{ left: 40, top: 82, bottom: 108, width: 180 }}),
+    addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+    dispatch(ev, payload) {{ (listeners[ev] || []).forEach((fn) => fn(payload)); }},
+    dispatchEvent: () => {{}},
+    remove() {{ this.isConnected = false; }}
+  }};
+  if (cls) cls.split(/\s+/).forEach((c) => node.classList.add(c));
+  return node;
+}};
+const el = (tag, cls, txt) => makeEl(tag, cls, txt);
+const body = makeEl("body", "");
+body.isConnected = true;
+const anyModalOpen = () => false;
+const document = {{
+  body,
+  getElementById: () => null,
+  querySelector: (selector) => {{
+    if (selector === ".sg-select-menu.open") {{
+      return body.children.find((c) => c.classList.contains("sg-select-menu") && c.classList.contains("open")) || null;
+    }}
+    return null;
+  }},
+  querySelectorAll: () => [],
+  createElementNS: (_ns, tag) => makeEl(tag, ""),
+  createDocumentFragment: () => ({{ children: [], appendChild(c) {{ this.children.push(c); }} }}),
+  addEventListener: (ev, fn, cap) => docListeners.push({{ ev, fn, cap: !!cap }})
+}};
+const window = {{
+  innerWidth: 1280,
+  innerHeight: 112,
+  __v3: {{
+    syncOverlayState: (silent) => syncCalls.push({{ silent, active: anyOverlayActive() }})
+  }},
+  addEventListener: (ev, fn) => winListeners.push({{ ev, fn }})
+}};
+
+{overlay_fn}
+{select_section}
+
+const host = makeEl("div", "split-view-bar");
+body.appendChild(host);
+const sel = makeEl("select", "split-tab-select");
+sel.options = [
+  {{ value: "1", textContent: "Tab 1", selected: true }},
+  {{ value: "2", textContent: "Tab 2", selected: false }}
+];
+sel.selectedIndex = 0;
+sel.value = "1";
+host.appendChild(sel);
+
+upgradeSingleSelect(sel);
+if (sel.tabIndex !== -1) {{
+  throw new Error("Expected sel.tabIndex === -1, got: " + sel.tabIndex);
+}}
+if (anyOverlayActive() !== false) {{
+  throw new Error("Expected anyOverlayActive() === false before open");
+}}
+
+// Open menu -> .sg-select-menu.open is present, anyOverlayActive() === true, syncOverlayState(false) called
+sel.__sgSelectUi.trigger.dispatch("click", {{ stopPropagation: () => {{}} }});
+if (anyOverlayActive() !== true) {{
+  throw new Error("Expected anyOverlayActive() === true when custom select menu is open");
+}}
+if (syncCalls.length !== 1 || syncCalls[0].silent !== false || syncCalls[0].active !== true) {{
+  throw new Error("Expected syncOverlayState(false) with active=true on open, got: " + JSON.stringify(syncCalls));
+}}
+
+// Overlay HWND height expansion fires window resize with same innerWidth -> must NOT close menu
+window.innerHeight = 900;
+winListeners.filter((l) => l.ev === "resize").forEach((l) => l.fn());
+if (anyOverlayActive() !== true) {{
+  throw new Error("Height-only resize during bar-only overlay expansion must not close menu");
+}}
+
+// Escape while open -> closes menu, calls preventDefault + stopPropagation, syncOverlayState(false) with active=false
+let prevented = false;
+let stopped = false;
+const escEvt = {{
+  key: "Escape",
+  preventDefault: () => {{ prevented = true; }},
+  stopPropagation: () => {{ stopped = true; }}
+}};
+docListeners.filter((l) => l.ev === "keydown" && l.cap).forEach((l) => l.fn(escEvt));
+if (!prevented || !stopped) {{
+  throw new Error("Expected Escape to call preventDefault() and stopPropagation() while select menu is open");
+}}
+if (anyOverlayActive() !== false) {{
+  throw new Error("Expected anyOverlayActive() === false after Escape closes select menu");
+}}
+if (syncCalls.length !== 2 || syncCalls[1].silent !== false || syncCalls[1].active !== false) {{
+  throw new Error("Expected syncOverlayState(false) with active=false on close, got: " + JSON.stringify(syncCalls));
+}}
+
+// Escape while closed -> must NOT stopPropagation or re-call syncOverlayState
+let prevented2 = false;
+let stopped2 = false;
+const escEvt2 = {{
+  key: "Escape",
+  preventDefault: () => {{ prevented2 = true; }},
+  stopPropagation: () => {{ stopped2 = true; }}
+}};
+docListeners.filter((l) => l.ev === "keydown" && l.cap).forEach((l) => l.fn(escEvt2));
+sel.__sgSelectUi.trigger.dispatch("keydown", escEvt2);
+if (prevented2 || stopped2 || syncCalls.length !== 2) {{
+  throw new Error("Escape while menu closed must not swallow event or call syncOverlayState");
+}}
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-02 custom select failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
