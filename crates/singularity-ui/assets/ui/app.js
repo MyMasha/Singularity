@@ -813,7 +813,7 @@
     { hex: "#ec4899", nameEn: "Pink", nameFr: "Rose" },
     { hex: "#f97316", nameEn: "Orange", nameFr: "Orange" }
   ];
-  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, pinned: false, isPrivate: false, drmEngine: false, drmService: null, audioMuted: false }];
+  let tabs = [{ id: 1, title: "New Tab", url: "", mediaTimeSec: 0, scrollY: 0, groupId: null, faviconUrl: "", lastActiveAt: Date.now(), unloaded: false, pinned: false, isPrivate: false, drmEngine: false, drmService: null, audioMuted: false, audible: false, isLoading: false }];
   let tabGroups = [];
   let closedTabsStack = [];
   let editingGroupId = null;
@@ -2284,6 +2284,7 @@
       addBtn(L("New tab to the right", "Nouvel onglet à droite"), "", () => executeTabContextAction("new_tab_right", t.id, null, null));
       addBtn(L("Duplicate tab", "Dupliquer l'onglet"), "", () => executeTabContextAction("duplicate_tab", t.id, null, null));
       addBtn(t.pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"), "", () => executeTabContextAction("toggle_pin_tab", t.id, null, null));
+      addBtn(t.audioMuted ? L("Unmute tab", "Rétablir le son de l'onglet") : L("Mute tab", "Couper le son de l'onglet"), "", () => executeTabContextAction("toggle_mute_tab", t.id, null, null));
       addBtn(L("Reload", "Recharger"), "Ctrl+R", () => executeTabContextAction("reload_tab", t.id, null, null));
       addBtn(t.unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (RAM)", "Mettre en veille (RAM)"), "", () => executeTabContextAction("unload_tab", t.id, null, null));
       addSep();
@@ -2454,6 +2455,9 @@
       }
       case "toggle_pin_tab":
         if (tabId) togglePinTab(tabId);
+        break;
+      case "toggle_mute_tab":
+        if (tabId) toggleTabAudioMuted(tabId);
         break;
       case "reload_tab":
         if (tabId && tabId !== activeTabId) activateTab(tabId);
@@ -2827,7 +2831,7 @@
 
     strip.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
-      if (ev.target && ev.target.closest && ev.target.closest(".tab-close-btn")) return;
+      if (ev.target && ev.target.closest && (ev.target.closest(".tab-close-btn") || ev.target.closest(".tab-audio-btn"))) return;
       const pill = ev.target && ev.target.closest ? ev.target.closest(".tab-pill") : null;
       if (!pill) return;
       const tabId = Number(pill.dataset.tabId || 0);
@@ -2918,6 +2922,7 @@
           can_reopen: closedTabsStack.length > 0,
           is_unloaded: !!(tabObj && tabObj.unloaded),
           is_pinned: !!(tabObj && tabObj.pinned),
+          is_muted: !!(tabObj && tabObj.audioMuted),
           group_collapsed: !!(grpObj && grpObj.collapsed),
           groups: tabGroups.map(g => ({ id: g.id, title: g.title || L("Unnamed group", "Groupe sans nom") })),
           lang: currentLang,
@@ -2977,6 +2982,50 @@
   }
 
   const TAB_CLOSE_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 2l6 6M8 2L2 8"/></svg>`;
+  const TAB_LOADING_SPINNER_SVG = `<svg class="tab-loading-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" opacity="0.2"/><path d="M21 12a9 9 0 0 0-9-9"/></svg>`;
+  const TAB_AUDIO_ON_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+  const TAB_AUDIO_MUTED_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  const NAV_RELOAD_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
+  const NAV_STOP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+
+  function toggleTabAudioMuted(tabId) {
+    const targetTab = tabs.find(x => x.id === tabId);
+    if (!targetTab) return;
+    const nextMuted = !targetTab.audioMuted;
+    targetTab.audioMuted = nextMuted;
+    updateSingleTabPill(targetTab);
+    if (tabId === activeTabId) {
+      activeMuted = nextMuted;
+      syncActiveMuteVisualState(targetTab);
+    }
+    sendNativeIpc({ cmd: "set_tab_audio_muted", tab_id: tabId, muted: nextMuted });
+    if (typeof apiPost === "function") {
+      apiPost("/api/media/control", { tab_id: tabId, action: { SetMuted: nextMuted } }).catch(() => {});
+    }
+  }
+
+  function syncReloadStopButton(tab) {
+    const btn = document.getElementById("btn-reload-page");
+    if (!btn) return;
+    const t = tab || getActiveTab();
+    const loading = !!(t && t.isLoading && t.url && !isInternalUiUrl(t.url));
+    const wasLoading = btn.dataset.loading === "1";
+    if (loading) {
+      btn.dataset.loading = "1";
+      btn.classList.add("is-loading");
+      if (!wasLoading) btn.innerHTML = NAV_STOP_SVG;
+      const stopTitle = L("Stop loading (Esc)", "Arrêter le chargement (Échap)");
+      btn.title = stopTitle;
+      btn.setAttribute("aria-label", stopTitle);
+    } else {
+      btn.dataset.loading = "0";
+      btn.classList.remove("is-loading");
+      if (wasLoading) btn.innerHTML = NAV_RELOAD_SVG;
+      const reloadTitle = L("Reload (Ctrl+R)", "Actualiser (Ctrl+R)");
+      btn.title = reloadTitle;
+      btn.setAttribute("aria-label", reloadTitle);
+    }
+  }
 
   function buildTabPillTooltip(t, grp) {
     const timeHint = t.mediaTimeSec >= 3
@@ -3001,6 +3050,8 @@
     pill.classList.toggle("active", isAct);
     pill.classList.toggle("pinned", !!t.pinned);
     pill.classList.toggle("sleeping", !!t.unloaded);
+    pill.classList.toggle("is-loading", !!t.isLoading);
+    pill.classList.toggle("audible", !!t.audible);
     pill.classList.toggle("muted", !!t.audioMuted);
     pill.classList.toggle("in-group", !t.pinned && !!grp);
     if (grp) {
@@ -3027,6 +3078,27 @@
     }
     const nextLabel = t.title || L("New Tab", "Nouvel onglet");
     if (lbl && lbl.textContent !== nextLabel) lbl.textContent = nextLabel;
+
+    let audioBtn = pill._sgAudioBtn;
+    if (!audioBtn) {
+      audioBtn = pill.querySelector(".tab-audio-btn");
+      if (audioBtn) pill._sgAudioBtn = audioBtn;
+    }
+    if (audioBtn) {
+      const showAudio = !!(t.audible || t.audioMuted);
+      const nextMode = !showAudio ? "hidden" : (t.audioMuted ? "muted" : "audible");
+      if (audioBtn.dataset.audioState !== nextMode) {
+        audioBtn.dataset.audioState = nextMode;
+        audioBtn.style.display = showAudio ? "inline-flex" : "none";
+        audioBtn.classList.toggle("is-muted", !!t.audioMuted);
+        audioBtn.innerHTML = t.audioMuted ? TAB_AUDIO_MUTED_SVG : TAB_AUDIO_ON_SVG;
+        const audioTitle = t.audioMuted
+          ? L("Unmute tab", "Rétablir le son de l'onglet")
+          : L("Mute tab", "Couper le son de l'onglet");
+        audioBtn.title = audioTitle;
+        audioBtn.setAttribute("aria-label", audioTitle);
+      }
+    }
   }
 
   // O(1) in-place update for a single tab's title / favicon / sleep state without touching other tabs!
@@ -3052,11 +3124,31 @@
     pill.appendChild(iconNode);
     pill._sgIconEl = iconNode;
 
+    const spinnerNode = document.createElement("span");
+    spinnerNode.className = "tab-spinner-wrap";
+    spinnerNode.innerHTML = TAB_LOADING_SPINNER_SVG;
+    pill.appendChild(spinnerNode);
+    pill._sgSpinnerEl = spinnerNode;
+
     const lbl = document.createElement("span");
     lbl.className = "tab-label";
     lbl.textContent = t.title || L("New Tab", "Nouvel onglet");
     pill.appendChild(lbl);
     pill._sgLabelEl = lbl;
+
+    const audioBtn = document.createElement("button");
+    audioBtn.type = "button";
+    audioBtn.className = "tab-audio-btn";
+    audioBtn.tabIndex = -1;
+    audioBtn.style.display = "none";
+    audioBtn.innerHTML = TAB_AUDIO_ON_SVG;
+    audioBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleTabAudioMuted(t.id);
+    });
+    pill.appendChild(audioBtn);
+    pill._sgAudioBtn = audioBtn;
 
     const cls = document.createElement("span");
     cls.className = "tab-close-btn";
@@ -3425,6 +3517,7 @@
     updateBookmarkStarState();
     updateDrmBadge(tab);
     updateNavArrowsState(tab.canGoBack, tab.canGoForward);
+    syncReloadStopButton(tab);
     if (typeof window.__sgSyncOmnibarRightIndicators === "function") window.__sgSyncOmnibarRightIndicators();
     persistOpenTabsIfEnabled(actionMode === "activate");
 
@@ -3681,7 +3774,10 @@
         pinned: isPinned,
         isPrivate: !!privateMode,
         drmEngine: false,
-        drmService: null
+        drmService: null,
+        audioMuted: false,
+        audible: false,
+        isLoading: false
       };
       const pinnedCount = tabs.filter(t => t.pinned).length;
       if (opts && typeof opts.insertIndex === "number") {
@@ -3980,6 +4076,8 @@
       onlyTab.drmEngine = false;
       onlyTab.drmService = null;
       onlyTab.audioMuted = false;
+      onlyTab.audible = false;
+      onlyTab.isLoading = false;
       onlyTab.lastActiveAt = Date.now();
       cleanupClosedTabResources(closedSnapshot);
       pruneEmptyGroups();
@@ -4021,6 +4119,8 @@
     tab.drmEngine = false;
     tab.drmService = null;
     tab.audioMuted = false;
+    tab.audible = false;
+    tab.isLoading = false;
     tab.lastActiveAt = Date.now();
     syncViewportToActiveTab("view");
     focusSearchForNewTab();
@@ -5615,7 +5715,17 @@
         activeMuted = msg.audio_muted;
         syncActiveMuteVisualState(targetTab);
       }
-      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web) return;
+      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.audible !== "boolean" && typeof msg.is_loading !== "boolean") return;
+    }
+
+    if (typeof msg.audible === "boolean") {
+      const targetTabId = (typeof msg.tab_id === "number" && msg.tab_id > 0) ? msg.tab_id : activeTabId;
+      const targetTab = tabs.find(t => t.id === targetTabId);
+      if (targetTab && !!targetTab.audible !== msg.audible) {
+        targetTab.audible = !!msg.audible;
+        updateSingleTabPill(targetTab);
+      }
+      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean") return;
     }
 
     if (msg.drm_fallback === true) {
@@ -5658,8 +5768,20 @@
     if (typeof msg.can_go_forward === "boolean") {
       targetTab.canGoForward = msg.can_go_forward;
     }
-    if (targetTab.id === activeTabId && (typeof msg.can_go_back === "boolean" || typeof msg.can_go_forward === "boolean")) {
+    let loadingStateChanged = false;
+    if (typeof msg.is_loading === "boolean") {
+      const nextLoading = !!msg.is_loading;
+      if (!!targetTab.isLoading !== nextLoading) {
+        targetTab.isLoading = nextLoading;
+        loadingStateChanged = true;
+      }
+    }
+    if (targetTab.id === activeTabId && (typeof msg.can_go_back === "boolean" || typeof msg.can_go_forward === "boolean" || typeof msg.is_loading === "boolean")) {
       updateNavArrowsState(targetTab.canGoBack, targetTab.canGoForward);
+      syncReloadStopButton(targetTab);
+    }
+    if (loadingStateChanged) {
+      updateSingleTabPill(targetTab);
     }
 
     if (msg.nav_to_home) {
@@ -5674,6 +5796,8 @@
       targetTab.drmEngine = false;
       targetTab.drmService = null;
       targetTab.zoomPct = 100;
+      targetTab.isLoading = false;
+      targetTab.audible = false;
       if (targetTab.id === activeTabId) {
         currentZoomPct = 100;
         document.getElementById("image-viewer-stage")?.classList.remove("open");
@@ -5692,6 +5816,7 @@
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
         updateNavArrowsState(targetTab.canGoBack, targetTab.canGoForward);
+        syncReloadStopButton(targetTab);
         if (typeof window.__sgSyncOmnibarRightIndicators === "function") window.__sgSyncOmnibarRightIndicators();
       } else {
         updateSingleTabPill(targetTab);
@@ -5723,6 +5848,7 @@
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
         updateNavArrowsState(targetTab.canGoBack, targetTab.canGoForward);
+        syncReloadStopButton(targetTab);
         if (typeof window.__sgSyncOmnibarRightIndicators === "function") window.__sgSyncOmnibarRightIndicators();
       } else {
         updateSingleTabPill(targetTab);
@@ -5735,6 +5861,10 @@
     let persistDirty = false;
     if (typeof msg.unloaded === "boolean" && targetTab.unloaded !== msg.unloaded) {
       targetTab.unloaded = msg.unloaded;
+      if (msg.unloaded) {
+        targetTab.isLoading = false;
+        targetTab.audible = false;
+      }
       pillDirty = true;
     }
     if (msg.favicon_url && /^https?:\/\//i.test(msg.favicon_url) && targetTab.url) {
@@ -9966,7 +10096,17 @@
     onEnter("omnibar-input", (el) => navigateInput(el.value));
     onClick("btn-drm-mode", () => toggleActiveTabDrmMode());
     onClick("btn-bookmark-star", () => toggleActiveBookmark());
-    onClick("btn-reload-page", () => reloadActivePage());
+    onClick("btn-reload-page", () => {
+      const activeTab = getActiveTab();
+      if (activeTab && activeTab.isLoading) {
+        activeTab.isLoading = false;
+        updateSingleTabPill(activeTab);
+        syncReloadStopButton(activeTab);
+        sendNativeIpc({ cmd: "stop_load" });
+        return;
+      }
+      reloadActivePage();
+    });
 
     document.querySelectorAll("[data-open-sheet]").forEach(el => {
       el.addEventListener("click", () => openSheet(el.dataset.openSheet));
@@ -13348,7 +13488,9 @@
     byId("btn-v3-media")?.addEventListener("click", (e) => {
       if (typeof window.__sgOpenFloatingPopover === "function") {
         const mediaHints = tabs.filter(t => t && t.url && !t.unloaded && (
-          t.mediaTimeSec > 0
+          t.audible
+          || t.audioMuted
+          || t.mediaTimeSec > 0
           || /\b(youtube\.com|youtu\.be|twitch\.tv|spotify\.com|soundcloud\.com|music\.youtube\.com|netflix\.com|vimeo\.com|deezer\.com|dailymotion\.com|kick\.com|tiktok\.com)\b/i.test(t.url)
         )).map(t => ({
           id: t.id,
@@ -13755,7 +13897,7 @@
       const tog = ev.target.closest(".toggle-pill");
       if (tog) triggerOneShot(tog, "toggling", 340);
       const reloadBtn = ev.target.closest("#btn-reload-page");
-      if (reloadBtn) triggerOneShot(reloadBtn, "spinning", 640);
+      if (reloadBtn && reloadBtn.dataset.loading !== "1") triggerOneShot(reloadBtn, "spinning", 640);
       const starBtn = ev.target.closest("#btn-bookmark-star");
       if (starBtn) triggerOneShot(starBtn, "star-pop", 560);
     }, true);
@@ -16456,6 +16598,11 @@
             "",
             () => sendTabAct("toggle_pin_tab")
           );
+          addMenuRow(
+            p.is_muted ? L("Unmute tab", "Rétablir le son de l'onglet") : L("Mute tab", "Couper le son de l'onglet"),
+            "",
+            () => sendTabAct("toggle_mute_tab")
+          );
           addMenuRow(L("Reload", "Recharger"), "Ctrl+R", () => sendTabAct("reload_tab"));
           addMenuRow(
             p.is_unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)"),
@@ -16650,7 +16797,7 @@
       if (!ctx || typeof ctx !== "object") return;
       const k = String(ctx.kind || "strip");
       const rows = k === "tab"
-        ? (11 + (Array.isArray(ctx.other_window_ids) && ctx.other_window_ids.length ? 1 : 0))
+        ? (12 + (Array.isArray(ctx.other_window_ids) && ctx.other_window_ids.length ? 1 : 0))
         : (k === "group" ? 5 : 6);
       const seps = k === "tab" ? 3 : (k === "group" ? 1 : 2);
       const estHeight = Math.min(540, Math.max(185, rows * 33 + seps * 11 + 20));

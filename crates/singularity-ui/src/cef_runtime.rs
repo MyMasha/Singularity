@@ -42,6 +42,7 @@ const IPC_MESSAGE_NAME: &str = "sg_ipc";
 const LEGACY_IPC_MESSAGE_NAME: &str = "singularity_ipc";
 const EXT_BRIDGE_MESSAGE_NAME: &str = "sg_ext_bridge";
 const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
+const AUDIO_STATE_MESSAGE_NAME: &str = "sg_audio_state";
 
 fn monotonic_millis() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -257,6 +258,10 @@ pub enum CefCallbackEvent {
         tab_id: u64,
         progress: f64,
     },
+    AudioPlayingChanged {
+        tab_id: u64,
+        audible: bool,
+    },
     CloseExtensionPopup,
     PageContextMenu {
         tab_id: u64,
@@ -456,6 +461,11 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .debug_struct("LoadingProgress")
                 .field("tab_id", tab_id)
                 .field("progress", progress)
+                .finish(),
+            Self::AudioPlayingChanged { tab_id, audible } => f
+                .debug_struct("AudioPlayingChanged")
+                .field("tab_id", tab_id)
+                .field("audible", audible)
                 .finish(),
             Self::CloseExtensionPopup => f.write_str("CloseExtensionPopup"),
             Self::PageContextMenu {
@@ -1716,6 +1726,76 @@ wrap_v8_handler! {
     }
 }
 
+wrap_v8_handler! {
+    struct SingularityAudioStateV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_audio_report" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if payload == "0" || payload == "1" {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = parse_http_host_port(&frame_url).is_some()
+                                && !is_blocked_local_ipc_url(&frame_url, 0)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        RENDERER_CONFIGS.with(|map| {
+                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                                !cfg.is_ui
+                                                    && !cfg.is_ext_popup
+                                                    && (cfg.ui_port == 0
+                                                        || !is_blocked_local_ipc_url(
+                                                            &frame_url,
+                                                            cfg.ui_port,
+                                                        ))
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(AUDIO_STATE_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
 fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     let tab_id_json = cfg.active_tab_id;
     let tab_url_json = serde_json::to_string(&cfg.active_tab_url).unwrap_or_else(|_| "\"\"".into());
@@ -2216,6 +2296,142 @@ const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str = r#"(function(){
   }, true);
 })();"#;
 
+/// Lightweight passive renderer observer for active tab audio (`<audio>` / `<video>` + WebAudio).
+/// Emits `sg_audio_state` via `__sg_audio_report` only on audible state transitions (zero polling).
+const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgAudioObserverInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgAudioObserverInstalled', { value: true, configurable: false }); } catch (_) {}
+  const sendAudio = globalThis.__sg_audio_report;
+  try { delete globalThis.__sg_audio_report; } catch (_) {}
+  if (typeof sendAudio !== 'function') return;
+
+  const trackedMedia = new Set();
+  const trackedContexts = new Set();
+  let lastAudible = false;
+  let timer = 0;
+
+  const isMediaAudible = (el) => {
+    try {
+      return !!(el && !el.paused && !el.ended && !el.muted && (typeof el.volume !== 'number' || el.volume > 0));
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const computeAudible = () => {
+    for (const el of Array.from(trackedMedia)) {
+      if (isMediaAudible(el)) return true;
+      try {
+        if (!el || !el.isConnected) trackedMedia.delete(el);
+      } catch (_) {}
+    }
+    try {
+      const nodes = document.querySelectorAll('audio, video');
+      for (let i = 0; i < nodes.length; i++) {
+        if (isMediaAudible(nodes[i])) {
+          trackedMedia.add(nodes[i]);
+          return true;
+        }
+      }
+    } catch (_) {}
+    for (const ctx of Array.from(trackedContexts)) {
+      try {
+        if (!ctx || ctx.state === 'closed') {
+          trackedContexts.delete(ctx);
+        } else if (ctx.state === 'running') {
+          return true;
+        }
+      } catch (_) {
+        trackedContexts.delete(ctx);
+      }
+    }
+    return false;
+  };
+
+  const flushCheck = () => {
+    timer = 0;
+    const next = computeAudible();
+    if (next !== lastAudible) {
+      lastAudible = next;
+      try { sendAudio(next ? '1' : '0'); } catch (_) {}
+    }
+  };
+
+  const scheduleCheck = () => {
+    if (timer) return;
+    timer = setTimeout(flushCheck, 80);
+  };
+
+  const MEDIA_EVENTS = ['play', 'playing', 'pause', 'ended', 'volumechange', 'emptied'];
+  const onDocMediaEvent = (ev) => {
+    const el = ev && ev.target;
+    if (el && (el.tagName === 'AUDIO' || el.tagName === 'VIDEO')) {
+      trackedMedia.add(el);
+      scheduleCheck();
+    }
+  };
+  for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+    document.addEventListener(MEDIA_EVENTS[i], onDocMediaEvent, true);
+  }
+
+  try {
+    const proto = globalThis.HTMLMediaElement && globalThis.HTMLMediaElement.prototype;
+    if (proto && typeof proto.play === 'function') {
+      const origPlay = proto.play;
+      proto.play = function() {
+        try {
+          if (this && !trackedMedia.has(this)) {
+            trackedMedia.add(this);
+            for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+              this.addEventListener(MEDIA_EVENTS[i], scheduleCheck, { passive: true });
+            }
+          }
+          scheduleCheck();
+        } catch (_) {}
+        return origPlay.apply(this, arguments);
+      };
+    }
+  } catch (_) {}
+
+  const trackAudioContext = (ctx) => {
+    if (!ctx || trackedContexts.has(ctx)) return;
+    trackedContexts.add(ctx);
+    try {
+      if (typeof ctx.addEventListener === 'function') {
+        ctx.addEventListener('statechange', scheduleCheck);
+      }
+    } catch (_) {}
+    scheduleCheck();
+  };
+
+  const wrapAudioCtor = (propName) => {
+    try {
+      const Orig = globalThis[propName];
+      if (typeof Orig !== 'function') return;
+      const Wrapped = new Proxy(Orig, {
+        construct(target, args, newTarget) {
+          const ctx = Reflect.construct(target, args, newTarget);
+          trackAudioContext(ctx);
+          return ctx;
+        }
+      });
+      globalThis[propName] = Wrapped;
+    } catch (_) {}
+  };
+  wrapAudioCtor('AudioContext');
+  if (globalThis.webkitAudioContext && globalThis.webkitAudioContext !== globalThis.AudioContext) {
+    wrapAudioCtor('webkitAudioContext');
+  }
+
+  globalThis.addEventListener('pagehide', () => {
+    if (lastAudible) {
+      lastAudible = false;
+      try { sendAudio('0'); } catch (_) {}
+    }
+  });
+})();"#;
+
 wrap_render_process_handler! {
     struct SingularityRenderProcessHandler;
 
@@ -2396,6 +2612,22 @@ wrap_render_process_handler! {
                                 );
                                 let code = CefString::from(PASSIVE_PASSWORD_FORM_OBSERVER_JS);
                                 let src_url = CefString::from("singularity://init/pw_observer.js");
+                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            }
+                            let mut audio_handler = SingularityAudioStateV8Handler::new();
+                            let audio_fn_name = CefString::from("__sg_audio_report");
+                            if let Some(mut audio_fn) = v8_value_create_function(
+                                Some(&audio_fn_name),
+                                Some(&mut audio_handler),
+                            ) {
+                                let _ = global.set_value_bykey(
+                                    Some(&audio_fn_name),
+                                    Some(&mut audio_fn),
+                                    V8Propertyattribute::default(),
+                                );
+                                let code = CefString::from(PASSIVE_AUDIO_STATE_OBSERVER_JS);
+                                let src_url =
+                                    CefString::from("singularity://init/audio_observer.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
                             }
                         }
@@ -5596,6 +5828,42 @@ wrap_client! {
                     username,
                     password,
                     is_registration,
+                });
+                return 1;
+            }
+
+            // 3. Passive Audio Playing State Observer (`sg_audio_state`):
+            //    Tracks active <audio>/<video> + WebAudio playback per web tab.
+            if msg_name == AUDIO_STATE_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port)
+                    || parse_http_host_port(&frame_url).is_none()
+                {
+                    return 1;
+                }
+                let raw = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                let audible = raw == "1" || raw == "true";
+                (self.cfg.sink)(CefCallbackEvent::AudioPlayingChanged {
+                    tab_id: self.cfg.tab_id,
+                    audible,
                 });
                 return 1;
             }

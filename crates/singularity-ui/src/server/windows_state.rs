@@ -223,6 +223,8 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         is_pinned: bool,
         #[serde(default)]
+        is_muted: bool,
+        #[serde(default)]
         group_collapsed: bool,
         #[serde(default)]
         groups: Vec<CtxGroupItem>,
@@ -945,6 +947,7 @@ pub(super) struct BrowserWindowState {
     pub(super) tab_drm_pinned: HashSet<u64>,
     pub(super) tab_drm_opted_out: HashSet<u64>,
     pub(super) loading_tabs: HashSet<u64>,
+    pub(super) tab_is_loading: HashMap<u64, bool>,
     pub(super) tab_last_urls: HashMap<u64, String>,
     pub(super) tab_last_titles: HashMap<u64, String>,
     pub(super) blocked_ads_by_tab: HashMap<u64, (u32, Vec<String>)>,
@@ -1418,6 +1421,7 @@ pub(super) struct UiTabNavStateSync {
     pub(super) tab_id: u64,
     pub(super) can_go_back: bool,
     pub(super) can_go_forward: bool,
+    pub(super) is_loading: bool,
 }
 
 #[derive(Serialize)]
@@ -1510,6 +1514,12 @@ pub(super) struct UiMediaStateSync {
 pub(super) struct UiAudioMutedSync {
     pub(super) tab_id: u64,
     pub(super) audio_muted: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiAudioPlayingSync {
+    pub(super) tab_id: u64,
+    pub(super) audible: bool,
 }
 
 #[derive(Serialize)]
@@ -2077,6 +2087,7 @@ pub(super) fn create_browser_window(
         tab_drm_pinned: HashSet::new(),
         tab_drm_opted_out: HashSet::new(),
         loading_tabs: HashSet::new(),
+        tab_is_loading: HashMap::new(),
         tab_last_urls: HashMap::new(),
         tab_last_titles: HashMap::new(),
         blocked_ads_by_tab: HashMap::new(),

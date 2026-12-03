@@ -298,3 +298,141 @@ fn test_bug_11_open_floating_popover_bottom_right_uses_main_window_inner_size() 
         "bottom_right anchor must derive logical right/bottom from real `st.window.inner_size()` divided by scale_factor with 16px margin"
     );
 }
+
+#[test]
+fn test_feat_02_per_tab_loading_and_audio_playing_changed_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. cef_runtime.rs: AudioPlayingChanged + sg_audio_state renderer bridge
+    assert!(
+        cef_src.contains("const AUDIO_STATE_MESSAGE_NAME: &str = \"sg_audio_state\";"),
+        "cef_runtime.rs must define AUDIO_STATE_MESSAGE_NAME = \"sg_audio_state\""
+    );
+    assert!(
+        cef_src.contains("AudioPlayingChanged {\n        tab_id: u64,\n        audible: bool,\n    },"),
+        "CefCallbackEvent must define AudioPlayingChanged {{ tab_id: u64, audible: bool }}"
+    );
+    assert!(
+        cef_src.contains("Self::AudioPlayingChanged { tab_id, audible } =>"),
+        "CefCallbackEvent Debug impl must format AudioPlayingChanged"
+    );
+    assert!(
+        cef_src.contains("struct SingularityAudioStateV8Handler;")
+            && cef_src.contains("if fn_name != \"__sg_audio_report\""),
+        "cef_runtime.rs must register SingularityAudioStateV8Handler for __sg_audio_report"
+    );
+    assert!(
+        cef_src.contains("const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str =")
+            && cef_src.contains("'volumechange'")
+            && cef_src.contains("AudioContext"),
+        "PASSIVE_AUDIO_STATE_OBSERVER_JS must detect <audio>/<video> events and WebAudio AudioContext"
+    );
+    assert!(
+        cef_src.contains("if msg_name == AUDIO_STATE_MESSAGE_NAME")
+            && cef_src.contains("(self.cfg.sink)(CefCallbackEvent::AudioPlayingChanged {"),
+        "on_process_message_received must handle sg_audio_state and emit CefCallbackEvent::AudioPlayingChanged"
+    );
+
+    // 2. windows_state.rs: tab_is_loading, UiTabNavStateSync.is_loading, UiAudioPlayingSync, ShowTabContextMenu.is_muted
+    assert!(
+        state_src.contains("pub(super) tab_is_loading: HashMap<u64, bool>,")
+            && state_src.contains("tab_is_loading: HashMap::new(),"),
+        "BrowserWindowState must store and initialize tab_is_loading: HashMap<u64, bool>"
+    );
+    let nav_sync_start = state_src
+        .find("pub(super) struct UiTabNavStateSync {")
+        .expect("UiTabNavStateSync definition");
+    let nav_sync_end = state_src[nav_sync_start..]
+        .find('}')
+        .map(|off| nav_sync_start + off)
+        .expect("end of UiTabNavStateSync");
+    assert!(
+        state_src[nav_sync_start..nav_sync_end].contains("pub(super) is_loading: bool,"),
+        "UiTabNavStateSync must include `pub(super) is_loading: bool`"
+    );
+    assert!(
+        state_src.contains("pub(super) struct UiAudioPlayingSync {\n    pub(super) tab_id: u64,\n    pub(super) audible: bool,\n}"),
+        "windows_state.rs must define UiAudioPlayingSync {{ tab_id: u64, audible: bool }}"
+    );
+    let ctx_start = state_src
+        .find("ShowTabContextMenu {")
+        .expect("ShowTabContextMenu variant");
+    let ctx_end = state_src[ctx_start..]
+        .find("DevToolsAction")
+        .map(|off| ctx_start + off)
+        .expect("end of ShowTabContextMenu");
+    assert!(
+        state_src[ctx_start..ctx_end].contains("#[serde(default)]\n        is_muted: bool,"),
+        "UiIpcCmd::ShowTabContextMenu must declare `#[serde(default)] is_muted: bool`"
+    );
+
+    // 3. windows_tabs.rs: emit_tab_nav_state passes is_loading
+    let emit_start = tabs_src
+        .find("pub(super) fn emit_tab_nav_state(")
+        .expect("emit_tab_nav_state definition");
+    let emit_end = tabs_src[emit_start..]
+        .find("pub(super) fn perform_tab_go_back(")
+        .map(|off| emit_start + off)
+        .expect("end of emit_tab_nav_state");
+    let emit_body = &tabs_src[emit_start..emit_end];
+    assert!(
+        emit_body.contains("st\n        .tab_is_loading") && emit_body.contains("is_loading,"),
+        "emit_tab_nav_state must read st.tab_is_loading and pass is_loading in UiTabNavStateSync"
+    );
+
+    // 4. windows_loop.rs: NavigationStateChanged (incl. background tabs), AudioPlayingChanged, ShowTabContextMenu, StopLoad
+    let nav_arm_start = loop_src
+        .find("CefCallbackEvent::NavigationStateChanged {")
+        .expect("NavigationStateChanged arm");
+    let nav_arm_end = loop_src[nav_arm_start..]
+        .find("CefCallbackEvent::AudioPlayingChanged {")
+        .map(|off| nav_arm_start + off)
+        .expect("AudioPlayingChanged arm after NavigationStateChanged");
+    let nav_arm = &loop_src[nav_arm_start..nav_arm_end];
+    assert!(
+        nav_arm.contains("st.tab_is_loading.insert(tab_id, is_loading)")
+            && nav_arm.contains("if tab_id == st.active_tab_id || prev_loading != is_loading"),
+        "NavigationStateChanged must update tab_is_loading and emit UiTabNavStateSync for background tabs when is_loading changes"
+    );
+
+    let audio_arm_end = loop_src[nav_arm_end..]
+        .find("CefCallbackEvent::NativeShortcut")
+        .map(|off| nav_arm_end + off)
+        .expect("end of AudioPlayingChanged arm");
+    let audio_arm = &loop_src[nav_arm_end..audio_arm_end];
+    assert!(
+        audio_arm.contains("shell.media_sessions")
+            && audio_arm.contains("UiAudioPlayingSync { tab_id, audible }"),
+        "AudioPlayingChanged arm must update shell.media_sessions and emit UiAudioPlayingSync"
+    );
+
+    let show_ctx_start = loop_src
+        .find("UiIpcCmd::ShowTabContextMenu {")
+        .expect("ShowTabContextMenu arm in windows_loop.rs");
+    let show_ctx_end = loop_src[show_ctx_start..]
+        .find("UiIpcCmd::DevToolsAction")
+        .map(|off| show_ctx_start + off)
+        .expect("end of ShowTabContextMenu arm");
+    let show_ctx_arm = &loop_src[show_ctx_start..show_ctx_end];
+    assert!(
+        show_ctx_arm.contains("is_muted,") && show_ctx_arm.contains("\"is_muted\": is_muted,"),
+        "ShowTabContextMenu handler must destructure and forward is_muted"
+    );
+
+    let stop_start = loop_src
+        .find("UiIpcCmd::StopLoad =>")
+        .expect("UiIpcCmd::StopLoad arm");
+    let stop_end = loop_src[stop_start..]
+        .find("UiIpcCmd::SetTabAudioMuted")
+        .map(|off| stop_start + off)
+        .expect("end of StopLoad arm");
+    let stop_arm = &loop_src[stop_start..stop_end];
+    assert!(
+        stop_arm.contains("b.stop_load();") && stop_arm.contains("st.tab_is_loading.insert(tid, false)"),
+        "UiIpcCmd::StopLoad must stop the active tab load and clear tab_is_loading"
+    );
+}
+

@@ -2551,6 +2551,8 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         }
                         if let Some(st) = windows.get_mut(&wid) {
+                            let prev_loading =
+                                st.tab_is_loading.insert(tab_id, is_loading).unwrap_or(false);
                             if is_loading {
                                 st.loading_tabs.insert(tab_id);
                                 last_activity_at = std::time::Instant::now();
@@ -2568,9 +2570,63 @@ pub(super) fn run_windows_frameless_browser(
                                 .or_insert_with(TabNavHistory::new_with_home);
                             nav.cef_can_go_back = can_go_back;
                             nav.cef_can_go_forward = can_go_forward;
-                            if tab_id == st.active_tab_id {
+                            if tab_id == st.active_tab_id || prev_loading != is_loading {
                                 emit_tab_nav_state(st, tab_id);
                             }
+                        }
+                    }
+                    CefCallbackEvent::AudioPlayingChanged { tab_id, audible } => {
+                        if tab_id == 0 || tab_id == FLOATING_POPOVER_TAB_ID {
+                            return;
+                        }
+                        if let Some(st) = windows.get_mut(&wid) {
+                            let is_muted = st
+                                .tab_browsers
+                                .get(&tab_id)
+                                .map(|b| b.is_audio_muted())
+                                .unwrap_or(false);
+                            let tab_url = st
+                                .tab_last_urls
+                                .get(&tab_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let tab_title = st
+                                .tab_last_titles
+                                .get(&tab_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let is_drm = st
+                                .tab_browsers
+                                .get(&tab_id)
+                                .map(|b| b.is_drm())
+                                .unwrap_or(false);
+                            if let Ok(mut shell) = shared_shell.lock() {
+                                if let Some(existing) = shell.media_sessions.get_mut(tab_id) {
+                                    existing.is_playing = audible;
+                                    existing.is_muted = is_muted;
+                                    if !tab_title.is_empty() {
+                                        existing.title = tab_title;
+                                    }
+                                    if !tab_url.is_empty() {
+                                        existing.origin = tab_url;
+                                    }
+                                } else if audible {
+                                    let mut sess = singularity_media::TabMediaSession::new(
+                                        tab_id,
+                                        tab_title,
+                                        tab_url,
+                                    );
+                                    sess.is_playing = true;
+                                    sess.is_muted = is_muted;
+                                    sess.is_private = shell.private_browsing_active;
+                                    sess.is_drm = is_drm;
+                                    shell.media_sessions.register_or_update(sess);
+                                }
+                            }
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &UiAudioPlayingSync { tab_id, audible },
+                            );
                         }
                     }
                     CefCallbackEvent::NativeShortcut { tab_id, action } => {
@@ -2751,6 +2807,28 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         }
                         if let Some(st) = windows.get_mut(&wid) {
+                            let was_audible = shared_shell
+                                .lock()
+                                .ok()
+                                .map(|mut shell| {
+                                    if let Some(sess) = shell.media_sessions.get_mut(tab_id) {
+                                        if sess.is_playing {
+                                            sess.is_playing = false;
+                                            return true;
+                                        }
+                                    }
+                                    false
+                                })
+                                .unwrap_or(false);
+                            if was_audible {
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &UiAudioPlayingSync {
+                                        tab_id,
+                                        audible: false,
+                                    },
+                                );
+                            }
                             if st.blocked_ads_by_tab.remove(&tab_id).is_some() {
                                 emit_ui_sync(
                                     &st.ui_browser,
@@ -3913,6 +3991,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.web_visible = true;
                                     st.overlay_open = ov;
                                     st.loading_tabs.insert(tid);
+                                    st.tab_is_loading.insert(tid, true);
                                     st.touch_hot_tab(tid);
                                     st.tab_last_urls.insert(tid, scrubbed_url.clone());
                                     st.tab_nav_history
@@ -4281,6 +4360,10 @@ pub(super) fn run_windows_frameless_browser(
                                     st.tab_drm_pinned.remove(&tab_id);
                                     st.tab_drm_opted_out.remove(&tab_id);
                                     st.loading_tabs.remove(&tab_id);
+                                    st.tab_is_loading.remove(&tab_id);
+                                    if let Ok(mut shell) = shared_shell.lock() {
+                                        shell.media_sessions.remove_tab(tab_id);
+                                    }
                                     if let Some(tree) = st.split_layout.take() {
                                         let remaining = tree.close_leaf(tab_id);
                                         st.split_layout =
@@ -4320,9 +4403,15 @@ pub(super) fn run_windows_frameless_browser(
                                         st.layout_cache.invalidate_tab(Some(tab_id));
                                         st.remove_hot_tab(tab_id);
                                         st.loading_tabs.remove(&tab_id);
+                                        st.tab_is_loading.remove(&tab_id);
+                                        if let Ok(mut shell) = shared_shell.lock() {
+                                            shell.media_sessions.remove_tab(tab_id);
+                                        }
                                         let mut payload = serde_json::json!({
                                             "tab_id": tab_id,
                                             "unloaded": true,
+                                            "is_loading": false,
+                                            "audible": false,
                                             "ram_active_count": st.tab_browsers.len()
                                         });
                                         if let Some(u) = exact_url {
@@ -5319,6 +5408,7 @@ pub(super) fn run_windows_frameless_browser(
                                 can_reopen,
                                 is_unloaded,
                                 is_pinned,
+                                is_muted,
                                 group_collapsed,
                                 groups,
                                 lang,
@@ -5381,6 +5471,7 @@ pub(super) fn run_windows_frameless_browser(
                                                 "can_reopen": can_reopen,
                                                 "is_unloaded": is_unloaded,
                                                 "is_pinned": is_pinned,
+                                                "is_muted": is_muted,
                                                 "group_collapsed": group_collapsed,
                                                 "groups": groups_json,
                                                 "other_window_ids": other_window_ids,
@@ -5509,9 +5600,16 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::StopLoad => {
-                                if let Some(st) = windows.get(&wid) {
-                                    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    let tid = st.active_tab_id;
+                                    if let Some(b) = st.tab_browsers.get(&tid) {
                                         b.stop_load();
+                                    }
+                                    let prev_loading =
+                                        st.tab_is_loading.insert(tid, false).unwrap_or(false);
+                                    st.loading_tabs.remove(&tid);
+                                    if prev_loading {
+                                        emit_tab_nav_state(st, tid);
                                     }
                                 }
                             }
@@ -5521,6 +5619,18 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Some(b) = st.tab_browsers.get(&tid) {
                                         b.set_audio_muted(muted);
                                     }
+                                    if let Ok(mut shell) = shared_shell.lock() {
+                                        if let Some(sess) = shell.media_sessions.get_mut(tid) {
+                                            sess.is_muted = muted;
+                                        }
+                                    }
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &UiAudioMutedSync {
+                                            tab_id: tid,
+                                            audio_muted: muted,
+                                        },
+                                    );
                                 }
                             }
                             UiIpcCmd::SetSplitLayout {

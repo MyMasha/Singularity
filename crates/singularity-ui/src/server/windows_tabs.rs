@@ -243,12 +243,18 @@ pub(super) fn emit_tab_nav_state(st: &BrowserWindowState, tab_id: u64) {
         .get(&tab_id)
         .map(|h| (h.can_go_back() || cef_back, h.can_go_forward() || cef_fwd))
         .unwrap_or((cef_back, cef_fwd));
+    let is_loading = st
+        .tab_is_loading
+        .get(&tab_id)
+        .copied()
+        .unwrap_or_else(|| st.loading_tabs.contains(&tab_id));
     emit_ui_sync(
         &st.ui_browser,
         &UiTabNavStateSync {
             tab_id,
             can_go_back: can_back,
             can_go_forward: can_fwd,
+            is_loading,
         },
     );
 }
@@ -333,6 +339,8 @@ pub(super) fn perform_tab_go_back(
                 drop(old);
             }
             st.layout_cache.invalidate_tab(Some(tid));
+            st.loading_tabs.remove(&tid);
+            st.tab_is_loading.remove(&tid);
             st.web_visible = false;
             st.sync_layout();
             let (can_back, can_fwd) = st
