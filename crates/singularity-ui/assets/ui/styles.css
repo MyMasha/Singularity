@@ -4360,7 +4360,7 @@ body.split-view-active #v3-split-bar {
   top: calc(var(--bar-height) + 34px);
   right: 0;
   bottom: 0;
-  width: 50vw;
+  width: calc((100vw - var(--v3-left-inset, 0px)) / 2);
   z-index: 45;
   background: var(--page-bg);
   border-left: 1px solid var(--border-strong);
