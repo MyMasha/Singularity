@@ -5687,6 +5687,7 @@ pub(super) fn run_windows_frameless_browser(
                                 width,
                                 height,
                                 auto_dismiss,
+                                anchor_corner,
                                 payload,
                             } => {
                                 if let Some(st) = windows.get_mut(&wid) {
@@ -5697,15 +5698,35 @@ pub(super) fn run_windows_frameless_browser(
                                         .inner_position()
                                         .or_else(|_| st.window.outer_position())
                                         .unwrap_or(TaoPhysicalPosition::new(80, 80));
-                                    let phys_w =
-                                        ((width.clamp(160, 1200) as f64) * scale).round() as i32;
-                                    let phys_h =
-                                        ((height.clamp(80, 1100) as f64) * scale).round() as i32;
+                                    let clamped_w = width.clamp(160, 1200);
+                                    let clamped_h = height.clamp(80, 1100);
+                                    let phys_w = ((clamped_w as f64) * scale).round() as i32;
+                                    let phys_h = ((clamped_h as f64) * scale).round() as i32;
                                     let margin = (6.0 * scale).round() as i32;
+                                    let (eff_anchor_x, eff_anchor_y) =
+                                        if anchor_corner.as_deref() == Some("bottom_right") {
+                                            let win_size = st.window.inner_size();
+                                            let safe_scale = scale.max(0.5);
+                                            let right =
+                                                (win_size.width as f64 / safe_scale).round() as i32;
+                                            let bottom = (win_size.height as f64 / safe_scale)
+                                                .round()
+                                                as i32;
+                                            let corner_margin = 16;
+                                            let max_x = (right - clamped_w - corner_margin).max(0);
+                                            let max_y = (bottom - clamped_h - corner_margin).max(0);
+                                            let bx = (right - clamped_w - corner_margin)
+                                                .clamp(0, max_x);
+                                            let by = (bottom - clamped_h - corner_margin)
+                                                .clamp(0, max_y);
+                                            (bx, by)
+                                        } else {
+                                            (anchor_x, anchor_y)
+                                        };
                                     let mut px = win_inner_pos.x
-                                        + ((anchor_x as f64) * scale).round() as i32;
+                                        + ((eff_anchor_x as f64) * scale).round() as i32;
                                     let mut py = win_inner_pos.y
-                                        + ((anchor_y as f64) * scale).round() as i32;
+                                        + ((eff_anchor_y as f64) * scale).round() as i32;
                                     if let Some(mon) = st.window.current_monitor() {
                                         let mpos = mon.position();
                                         let msize = mon.size();

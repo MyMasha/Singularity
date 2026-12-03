@@ -12408,6 +12408,9 @@
       const h = Math.max(120, Math.round(Number(height || 360)));
       const options = opts || {};
       const nativeMode = hasNativeIpc();
+      const anchorCorner = typeof options.anchorCorner === "string" && options.anchorCorner.trim()
+        ? options.anchorCorner.trim()
+        : null;
       let ax = typeof options.anchorX === "number" ? options.anchorX : 12;
       let ay = typeof options.anchorY === "number" ? options.anchorY : 82;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
@@ -12420,6 +12423,9 @@
         } else {
           ay = Math.round(Math.max(8, Math.min(Math.max(8, window.innerHeight - h - 8), r.bottom + 6)));
         }
+      } else if (!nativeMode && anchorCorner === "bottom_right") {
+        ax = Math.round(Math.max(16, window.innerWidth - w - 16));
+        ay = Math.round(Math.max(88, window.innerHeight - h - 16));
       }
       const enrichedPayload = Object.assign({
         lang: currentLang,
@@ -12437,6 +12443,7 @@
           width: w,
           height: h,
           auto_dismiss: options.autoDismiss !== false,
+          ...(anchorCorner ? { anchor_corner: anchorCorner } : {}),
           payload: enrichedPayload
         });
         return;
@@ -12453,10 +12460,17 @@
       pop.dataset.kind = kind;
       pop.style.width = w + "px";
       pop.style.maxHeight = Math.min(h + 24, window.innerHeight - 24) + "px";
-      pop.style.left = ax + "px";
-      pop.style.right = "auto";
-      pop.style.top = ay + "px";
-      pop.style.bottom = "auto";
+      if (anchorCorner === "bottom_right" && window.innerHeight >= h + 104) {
+        pop.style.left = "auto";
+        pop.style.right = "16px";
+        pop.style.top = "auto";
+        pop.style.bottom = "16px";
+      } else {
+        pop.style.left = ax + "px";
+        pop.style.right = "auto";
+        pop.style.top = ay + "px";
+        pop.style.bottom = "auto";
+      }
       pop.style.padding = "0";
       pop.classList.add("open");
       currentPopoverKind = kind;
@@ -14920,8 +14934,9 @@
             latest_version: d.latest_version || tag,
             latest_tag: tag
           }, {
-            anchorX: Math.max(12, window.innerWidth - 378),
-            anchorY: Math.max(88, window.innerHeight - 144),
+            anchorCorner: "bottom_right",
+            anchorX: Math.max(12, window.innerWidth - 376),
+            anchorY: Math.max(88, window.innerHeight - 142),
             autoDismiss: false,
             forceReopen: true
           });
