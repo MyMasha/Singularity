@@ -6448,6 +6448,9 @@
 
   let currentSettingsSection = "general";
   const visualRegistryState = {};
+  let lastVisibleBookmarksBarMode = (visualRegistryState["bookmarks.bar.visibility_mode"] === "always" || window.__sgBookmarksBarMode === "always")
+    ? "always"
+    : "new_tab_only";
   let visualRegistryHydrated = false;
   let settingsSearchSeq = 0;
   let settingsSearchAbort = null;
@@ -6491,8 +6494,16 @@
   function applyLiveVisualSettingEffect(key, val) {
     visualRegistryState[key] = val;
     if (key === "bookmarks.bar.visibility_mode") {
+      const mode = (val === "always" || val === "new_tab_only" || val === "never")
+        ? val
+        : "new_tab_only";
+      visualRegistryState[key] = mode;
+      if (mode === "always" || mode === "new_tab_only") {
+        lastVisibleBookmarksBarMode = mode;
+      }
+      window.__sgBookmarksBarMode = mode;
       const bmBar = document.getElementById("ntp-bookmarks-bar");
-      if (bmBar) bmBar.style.display = val === "never" ? "none" : "";
+      if (bmBar) bmBar.style.display = mode === "never" ? "none" : "";
     } else if (key === "bookmarks.bar.show_favicons_only") {
       document.body.classList.toggle("bm-favicons-only", val === "true" || val === true);
     } else if (key === "ui.ntp.black_hole_gravitational_lensing_shader") {
@@ -15036,11 +15047,20 @@
         }
         case "toggle_bookmarks_bar": {
           const bar = byId("ntp-bookmarks-bar");
-          const curMode = visualRegistryState["bookmarks.bar.visibility_mode"];
+          const curMode = visualRegistryState["bookmarks.bar.visibility_mode"] || window.__sgBookmarksBarMode;
           const isCurrentlyVisible = curMode
             ? curMode !== "never"
             : (bar ? bar.style.display !== "none" : true);
-          const nextMode = isCurrentlyVisible ? "never" : "new_tab_only";
+          let nextMode;
+          if (isCurrentlyVisible) {
+            if (curMode === "always" || curMode === "new_tab_only") {
+              lastVisibleBookmarksBarMode = curMode;
+            }
+            nextMode = "never";
+          } else {
+            nextMode = lastVisibleBookmarksBarMode === "always" ? "always" : "new_tab_only";
+          }
+          window.__sgBookmarksBarMode = nextMode;
           applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", nextMode);
           const sel = byId("sg-bm-bar-mode");
           if (sel) applyRegistryValueToControl(sel, nextMode);
