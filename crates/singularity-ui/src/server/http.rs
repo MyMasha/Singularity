@@ -896,7 +896,6 @@ mod feat04_security_tests {
         assert_eq!(classify_url_security("https://expired.badssl.com", 1 << 1), "cert_error");
         assert_eq!(classify_url_security("https://self-signed.badssl.com", 0x04), "cert_error");
     }
-    }
 }
 
 /// Converts a human-readable page zoom percentage (`25..=500`, default `100`) into CEF's
