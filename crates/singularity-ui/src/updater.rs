@@ -1152,6 +1152,7 @@ pub fn perform_startup_maintenance() {
         if tmp_setup.exists() {
             let _ = std::fs::remove_file(tmp_setup);
         }
+        let _ = crate::default_browser::register_default_browser_capabilities();
     }
 }
 
@@ -2451,6 +2452,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Singularity");
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
         }
+        crate::default_browser::unregister_default_browser_capabilities();
 
         let mut cleanup_install_dir: Option<PathBuf> = None;
         if let Ok(current_exe) = std::env::current_exe() {

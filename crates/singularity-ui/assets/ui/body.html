@@ -597,7 +597,7 @@
         </nav>
         <div class="settings-sidebar-footer" id="sg-sidebar-about-btn" role="button" tabindex="0">
           <div class="sg-footer-title" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.15</div>
+          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.16</div>
         </div>
       </aside>
 
@@ -633,6 +633,19 @@
 
         <!-- TAB 1: GET STARTED (GENERAL, STARTUP, RAM & UPDATES) -->
         <div class="panel-grid" id="pane-general" style="display:flex;">
+          <section class="sg-group" data-search-keywords="default browser navigateur par defaut http https links liens applications windows">
+            <h2 class="sg-section-title" data-i18n="gen_default_browser_title">Default browser</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" id="default-browser-status-title" data-i18n="gen_default_browser_not_set">Singularity is not your default browser</div>
+                  <div class="sg-row-desc" id="default-browser-status-desc" data-i18n="gen_default_browser_desc">Set Singularity as default to open links from Discord, email, and other apps directly in Singularity.</div>
+                </div>
+                <button type="button" id="btn-set-default-browser" class="btn-gold" data-i18n="btn_set_default_browser">Make default</button>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="startup tabs restore session launch new tab demarrage onglets">
             <h2 class="sg-section-title" data-i18n="gen_on_startup_title">On startup</h2>
             <div class="sg-card">

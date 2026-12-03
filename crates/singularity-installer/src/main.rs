@@ -2676,6 +2676,65 @@ mod win32_ops {
             set_dword("NoRepair", 1);
 
             let _ = RegCloseKey(hkey);
+
+            // Also register Singularity Browser in HKCU Default Programs so Windows Settings →
+            // Default apps lists Singularity immediately after installation (no UAC needed).
+            let write_key_sz = |path: &str, name: Option<&str>, val: &str| {
+                let p_w = to_wide(path);
+                let mut kh = HKEY::default();
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(p_w.as_ptr()),
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    None,
+                    &mut kh,
+                    None,
+                )
+                .0 == 0
+                {
+                    let n_w = name.map(to_wide);
+                    let v_w = to_wide(val);
+                    let bytes =
+                        core::slice::from_raw_parts(v_w.as_ptr() as *const u8, v_w.len() * 2);
+                    let _ = RegSetValueExW(
+                        kh,
+                        n_w.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+                        None,
+                        REG_SZ,
+                        Some(bytes),
+                    );
+                    let _ = RegCloseKey(kh);
+                }
+            };
+            let open_cmd = format!("\"{}\" -- \"%1\"", exe_path.display());
+            let cap = r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
+            write_key_sz(r"Software\RegisteredApplications", Some("SingularityBrowser"), cap);
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser", None, "Singularity Browser");
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\DefaultIcon", None, &icon_loc);
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\shell\open\command", None, &open_cmd);
+            write_key_sz(cap, Some("ApplicationName"), "Singularity Browser");
+            write_key_sz(cap, Some("ApplicationDescription"), "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.");
+            write_key_sz(cap, Some("ApplicationIcon"), &icon_loc);
+            write_key_sz(&format!(r"{}\Startmenu", cap), Some("StartMenuInternet"), "SingularityBrowser");
+            write_key_sz(&format!(r"{}\URLAssociations", cap), Some("http"), "SingularityURL");
+            write_key_sz(&format!(r"{}\URLAssociations", cap), Some("https"), "SingularityURL");
+            for ext in [".htm", ".html", ".shtml", ".xht", ".xhtml", ".svg", ".webp", ".pdf"] {
+                write_key_sz(&format!(r"{}\FileAssociations", cap), Some(ext), "SingularityHTML");
+                write_key_sz(r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(ext), "");
+            }
+            write_key_sz(r"Software\Classes\SingularityURL", None, "Singularity URL");
+            write_key_sz(r"Software\Classes\SingularityURL", Some("URL Protocol"), "");
+            write_key_sz(r"Software\Classes\SingularityURL\DefaultIcon", None, &icon_loc);
+            write_key_sz(r"Software\Classes\SingularityURL\shell\open\command", None, &open_cmd);
+            write_key_sz(r"Software\Classes\SingularityHTML", None, "Singularity HTML Document");
+            write_key_sz(r"Software\Classes\SingularityHTML\DefaultIcon", None, &icon_loc);
+            write_key_sz(r"Software\Classes\SingularityHTML\shell\open\command", None, &open_cmd);
+            write_key_sz(r"Software\Classes\Applications\singularity.exe", Some("FriendlyAppName"), "Singularity Browser");
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\DefaultIcon", None, &icon_loc);
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\shell\open\command", None, &open_cmd);
         }
     }
 

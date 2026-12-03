@@ -566,8 +566,15 @@ pub(super) fn run_windows_frameless_browser(
                 let _ = pump_proxy.send_event(WinEvent::CefPump(delay_ms));
             }
         }),
-        Arc::new(move || {
-            let _ = relaunch_proxy.send_event(WinEvent::OpenNewWindowInProcess);
+        Arc::new(move |urls, force_new_window| {
+            if !urls.is_empty() && !force_new_window {
+                let _ = relaunch_proxy.send_event(WinEvent::OpenExternalUrls(urls));
+            } else {
+                let _ = relaunch_proxy.send_event(WinEvent::OpenNewWindowInProcess);
+                if !urls.is_empty() {
+                    let _ = relaunch_proxy.send_event(WinEvent::OpenExternalUrls(urls));
+                }
+            }
         }),
     );
     let cef_guard = match cef_guard_res {
@@ -1472,6 +1479,59 @@ pub(super) fn run_windows_frameless_browser(
                     ) {
                         bring_win32_window_to_front(nst.window.hwnd());
                         windows.insert(nwid, nst);
+                    }
+                }
+                WinEvent::OpenExternalUrls(urls) => {
+                    if let Some(st) = windows.values_mut().next() {
+                        if st.was_minimized {
+                            st.window.set_minimized(false);
+                            st.was_minimized = false;
+                        }
+                        bring_win32_window_to_front(st.window.hwnd());
+                        last_activity_at = std::time::Instant::now();
+                        for raw_url in urls {
+                            if raw_url.eq_ignore_ascii_case("singularity://settings")
+                                || raw_url
+                                    .get(..23)
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("singularity://settings/"))
+                            {
+                                let section = raw_url
+                                    .get(23..)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("general");
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &serde_json::json!({
+                                        "popover_action": {
+                                            "action": "open_settings",
+                                            "payload": { "section": section }
+                                        }
+                                    }),
+                                );
+                                continue;
+                            }
+                            match check_navigation_policy(&raw_url, &shared_shell) {
+                                Ok(scrubbed_url) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "new_tab_url": scrubbed_url,
+                                            "new_tab_background": false
+                                        }),
+                                    );
+                                }
+                                Err(reason) => {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "nav_blocked": true,
+                                            "url": raw_url,
+                                            "reason": reason
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 WinEvent::AdoptExternalTab(handoff) => {

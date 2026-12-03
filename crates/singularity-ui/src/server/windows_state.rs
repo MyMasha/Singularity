@@ -17,6 +17,7 @@ pub(super) enum WinEvent {
     CefPump(i64),
     CefCallback(WindowId, CefCallbackEvent),
     OpenNewWindowInProcess,
+    OpenExternalUrls(Vec<String>),
     AdoptExternalTab(TabHandoffPayload),
     ApplyPrivateMode(bool),
     UiStartupWatchdog(WindowId),

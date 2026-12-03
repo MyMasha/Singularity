@@ -1043,7 +1043,7 @@ pub(super) fn dispatch_http_request(
         "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => dispatch_extensions_and_browsing_routes(req, &params, cfg, shell_mutex),
         "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex),
         "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => dispatch_mullvad_and_adblock_routes(req, &params, cfg, shell_mutex),
-        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
+        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" | "/api/default_browser/status" | "/api/default_browser/set" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
         _ => {
             ensure_download_fs_hooks_registered();
             crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
@@ -4153,6 +4153,49 @@ fn dispatch_vault_and_misc_routes(
                     "progress": snap
                 }),
             )
+        }
+
+        "/api/default_browser/status" => {
+            let st = crate::default_browser::check_default_browser_status();
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "is_default": st.is_default,
+                    "http_default": st.http_default,
+                    "https_default": st.https_default,
+                    "registered": st.registered,
+                    "current_prog_id": st.current_prog_id,
+                    "platform": st.platform,
+                }),
+            )
+        }
+        "/api/default_browser/set" => {
+            if let Err(r) = require_post_json(req) {
+                return r;
+            }
+            match crate::default_browser::request_set_default_browser() {
+                Ok(st) => HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "opened_settings": st.platform == "windows",
+                        "is_default": st.is_default,
+                        "http_default": st.http_default,
+                        "https_default": st.https_default,
+                        "registered": st.registered,
+                        "current_prog_id": st.current_prog_id,
+                        "platform": st.platform,
+                    }),
+                ),
+                Err(err) => HttpResponse::json(
+                    "400 Bad Request",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    }),
+                ),
+            }
         }
 
         _ => HttpResponse::text("404 Not Found", "Not Found"),

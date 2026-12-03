@@ -477,7 +477,9 @@ impl std::fmt::Debug for CefCallbackEvent {
 
 pub type CefEventSink = Arc<dyn Fn(CefCallbackEvent) + Send + Sync>;
 pub type CefPumpCallback = Arc<dyn Fn(i64) + Send + Sync>;
-pub type CefRelaunchCallback = Arc<dyn Fn() + Send + Sync>;
+/// Callback invoked on `BrowserProcessHandler::on_already_running_app_relaunch` when a second
+/// `singularity.exe` launch (e.g. clicking a link as the OS default browser) hands off its URLs.
+pub type CefRelaunchCallback = Arc<dyn Fn(Vec<String>, bool) + Send + Sync>;
 pub type CefDownloadResolver = Arc<dyn Fn(&str, &str) -> (PathBuf, String) + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -2424,11 +2426,16 @@ wrap_browser_process_handler! {
 
         fn on_already_running_app_relaunch(
             &self,
-            _command_line: Option<&mut CommandLine>,
+            command_line: Option<&mut CommandLine>,
             _current_directory: Option<&CefString>,
         ) -> ::std::os::raw::c_int {
             if let Some(ref cb) = self.on_relaunch {
-                cb();
+                let raw_cmdline = command_line
+                    .map(|cmd| cef_str_userfree(cmd.command_line_string()))
+                    .unwrap_or_default();
+                let (urls, force_new_window) =
+                    crate::default_browser::parse_command_line_launch_urls(&raw_cmdline);
+                cb(urls, force_new_window);
                 1
             } else {
                 0

@@ -258,6 +258,10 @@
     about_singularity: "À propos de Singularity",
     settings_search_ph: "Rechercher dans les paramètres",
     sg_open_engine_search: "Voir tous les 2 580+ réglages avancés",
+    gen_default_browser_title: "Navigateur par défaut",
+    gen_default_browser_not_set: "Singularity n'est pas encore votre navigateur par défaut",
+    gen_default_browser_desc: "Définissez Singularity par défaut pour ouvrir directement les liens depuis Discord, vos e-mails et vos applications.",
+    btn_set_default_browser: "Définir par défaut",
     gen_on_startup_title: "Au démarrage",
     gen_startup_ntp: "Ouvrir la page Nouvel onglet",
     gen_startup_restore: "Reprendre là où vous vous êtes arrêté",
@@ -14739,6 +14743,77 @@
     let dirtyExtMullvad = true;
     let dirtyExtVault = true;
 
+    let defaultBrowserWiringDone = false;
+    async function refreshDefaultBrowserUI() {
+      const titleEl = byId("default-browser-status-title");
+      const descEl = byId("default-browser-status-desc");
+      const btn = byId("btn-set-default-browser");
+      if (!titleEl || !btn) return;
+      if (!defaultBrowserWiringDone) {
+        defaultBrowserWiringDone = true;
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const res = await apiPost("/api/default_browser/set", {}).then(x => x.json()).catch(() => ({ ok: false }));
+            if (res && res.ok) {
+              if (res.is_default) {
+                showToast(L("Singularity is now your default browser!", "Singularity est maintenant votre navigateur par défaut !"));
+              } else if (res.opened_settings) {
+                showToast(L(
+                  "Windows Default Apps opened — click \"Set default\" for Singularity Browser.",
+                  "Paramètres Windows ouverts — cliquez sur « Définir par défaut » pour Singularity Browser."
+                ), null, 6000);
+              }
+              applyDefaultBrowserStatus(res);
+            } else {
+              showToast(String((res && res.error) || L("Unable to open Default Apps settings.", "Impossible d'ouvrir les paramètres des applications par défaut.")));
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        window.addEventListener("focus", () => {
+          if (byId("settings-modal")?.classList.contains("open") && currentSettingsSection === "general") {
+            refreshDefaultBrowserUI();
+          }
+        });
+      }
+      try {
+        const st = await apiFetch("/api/default_browser/status").then(x => x.json());
+        if (st && st.ok) applyDefaultBrowserStatus(st);
+      } catch (_) {}
+    }
+
+    function applyDefaultBrowserStatus(st) {
+      const titleEl = byId("default-browser-status-title");
+      const descEl = byId("default-browser-status-desc");
+      const btn = byId("btn-set-default-browser");
+      if (!titleEl || !btn) return;
+      if (st && st.is_default) {
+        titleEl.textContent = L("✓ Singularity is your default browser", "✓ Singularity est votre navigateur par défaut");
+        titleEl.style.color = "var(--gold-bright)";
+        if (descEl) {
+          descEl.textContent = L(
+            "Links from external apps (Discord, emails, documents) open automatically in Singularity.",
+            "Les liens depuis vos applications externes (Discord, e-mails, documents) s'ouvrent automatiquement dans Singularity."
+          );
+        }
+        btn.className = "btn-subtle";
+        btn.textContent = L("Manage in Windows", "Gérer dans Windows");
+      } else {
+        titleEl.textContent = L("Singularity is not currently your default browser", "Singularity n'est pas encore votre navigateur par défaut");
+        titleEl.style.color = "";
+        if (descEl) {
+          descEl.textContent = L(
+            "Set Singularity as your default browser so links from Discord, emails, and apps open directly in Singularity.",
+            "Définissez Singularity par défaut pour ouvrir directement les liens depuis Discord, vos e-mails et vos applications."
+          );
+        }
+        btn.className = "btn-gold";
+        btn.textContent = L("Make default", "Définir par défaut");
+      }
+    }
+
     function flushExtendedSettingsIfDirty(sectionHint) {
       if (sectionHint === "onboarding") {
         if (dirtyExtMullvad) {
@@ -14746,6 +14821,9 @@
           dirtyExtMullvad = false;
         }
         return;
+      }
+      if (sectionHint === "general") {
+        refreshDefaultBrowserUI();
       }
       if (sectionHint === "general" && dirtyExtDownloads) {
         renderDownloadsSettings();
@@ -14757,6 +14835,7 @@
         renderVaultNeverSaveSettings();
         dirtyExtVault = false;
       } else if (!sectionHint) {
+        refreshDefaultBrowserUI();
         if (dirtyExtDownloads) { renderDownloadsSettings(); dirtyExtDownloads = false; }
         if (dirtyExtMullvad) { renderMullvadExtendedSettings(); dirtyExtMullvad = false; }
         if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; }

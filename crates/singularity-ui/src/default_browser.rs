@@ -1,0 +1,679 @@
+//! OS Default Browser registration, status detection, uninstall cleanup, and CLI URL handoff.
+//!
+//! - **Windows 10/11**: Registers `SingularityBrowser` under `HKCU\Software\RegisteredApplications`,
+//!   `HKCU\Software\Clients\StartMenuInternet\SingularityBrowser`, `HKCU\Software\Classes\SingularityURL`,
+//!   `HKCU\Software\Classes\SingularityHTML`, and `HKCU\Software\Classes\Applications\singularity.exe`
+//!   (zero UAC/admin required), notifies Explorer via `SHChangeNotify(SHCNE_ASSOCCHANGED)`, reads
+//!   `UserChoice` (`http`/`https`) to report live default status, and opens Windows Default Apps
+//!   directly on Singularity (`ms-settings:defaultapps?registeredAppUser=SingularityBrowser`).
+//! - **Linux**: Detects and updates `xdg-settings` for `singularity.desktop`.
+//! - **Single-instance external URL handoff**: Parses command-line arguments from both cold launch
+//!   (`main.rs`) and warm CEF relaunch (`on_already_running_app_relaunch`) so clicking links in
+//!   external apps (Discord, Outlook, VS Code, etc.) opens directly in Singularity Browser.
+
+use serde::Serialize;
+
+pub const WINDOWS_APP_REG_NAME: &str = "SingularityBrowser";
+pub const WINDOWS_PROG_ID_URL: &str = "SingularityURL";
+pub const WINDOWS_PROG_ID_HTML: &str = "SingularityHTML";
+pub const WINDOWS_CAPABILITIES_SUBKEY: &str =
+    r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
+
+pub const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
+    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".svg", ".webp", ".pdf",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DefaultBrowserStatus {
+    pub is_default: bool,
+    pub http_default: bool,
+    pub https_default: bool,
+    pub registered: bool,
+    pub current_prog_id: String,
+    pub platform: &'static str,
+}
+
+/// Tokenizes a Windows/POSIX command-line string into argv-like tokens, respecting double-quoted
+/// segments and escaped quotes (`\"`). Used by CEF's `on_already_running_app_relaunch`.
+pub fn tokenize_command_line(cmdline: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = cmdline.chars().peekable();
+    let mut has_token = false;
+
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if in_quotes => {
+                if let Some(&'"') = chars.peek() {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    cur.push('\\');
+                }
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Extracts safe external URLs (`http://`, `https://`, or safe `singularity://settings*`) from
+/// positional CLI arguments, skipping program name (`args[0]`), flags, and flag values.
+pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--wait-pid",
+        "--detach-handoff",
+        "--restore-session",
+        "--smoke-log",
+        "--smoke-cef-log",
+        "--smoke-profile",
+        "--type",
+        "--user-data-dir",
+        "--lang",
+    ];
+    let mut urls = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&arg) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+        if !arg.is_empty() && arg.len() <= 8192 && !arg.chars().any(|c| c.is_control()) {
+            const SETTINGS_PREFIX: &str = "singularity://settings/";
+            let is_http = (arg.len() > 8
+                && arg
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+                || (arg.len() > 7
+                    && arg
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://")));
+            let is_safe_settings = arg.eq_ignore_ascii_case("singularity://settings")
+                || (arg.len() <= 64
+                    && arg
+                        .get(..SETTINGS_PREFIX.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(SETTINGS_PREFIX))
+                    && arg.as_bytes()[SETTINGS_PREFIX.len()..]
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            if (is_http || is_safe_settings) && !urls.iter().any(|u| u == arg) {
+                urls.push(arg.to_string());
+                if urls.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    urls
+}
+
+/// Parses a raw relaunch command line (from CEF `on_already_running_app_relaunch`) into
+/// `(urls_to_open, force_new_window)`.
+pub fn parse_command_line_launch_urls(cmdline: &str) -> (Vec<String>, bool) {
+    let tokens = tokenize_command_line(cmdline);
+    let mut force_new_window = false;
+    for tok in tokens.iter().skip(1) {
+        if tok == "--" {
+            break;
+        }
+        if tok == "--new-window" {
+            force_new_window = true;
+        }
+    }
+    let urls = extract_positional_launch_urls(&tokens);
+    (urls, force_new_window)
+}
+
+#[cfg(target_os = "windows")]
+mod win_impl {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    type Hkey = *mut core::ffi::c_void;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_OPTION_NON_VOLATILE: u32 = 0;
+    const REG_SZ: u32 = 1;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            phk_result: *mut Hkey,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: Hkey, lp_value_name: *const u16) -> i32;
+        fn RegDeleteTreeW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const core::ffi::c_void,
+            dw_item2: *const core::ffi::c_void,
+        );
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn set_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+        let sub_w = to_wide(subkey);
+        let mut hkey: Hkey = core::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                core::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                core::ptr::null(),
+                &mut hkey,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return false;
+        }
+        let name_w = value_name.map(to_wide);
+        let data_w = to_wide(data);
+        let byte_len = (data_w.len() * 2) as u32;
+        let set_rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w
+                    .as_ref()
+                    .map_or(core::ptr::null(), |v| v.as_ptr()),
+                0,
+                REG_SZ,
+                data_w.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        set_rc == 0
+    }
+
+    fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+        let sub_w = to_wide(subkey);
+        let mut hkey: Hkey = core::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return None;
+        }
+        let name_w = to_wide(value_name);
+        let mut reg_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut reg_type,
+                core::ptr::null_mut(),
+                &mut cb_data,
+            )
+        };
+        if q1 != 0 || cb_data == 0 || cb_data > 8192 {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let u16_len = ((cb_data as usize) + 1) / 2;
+        let mut buf = vec![0u16; u16_len];
+        let mut actual = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if q2 != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Some(String::from_utf16_lossy(&buf))
+    }
+
+    fn resolve_exe_and_icon() -> Result<(PathBuf, String), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Unable to resolve current executable path: {}", e))?;
+        let exe_str = exe.to_string_lossy();
+        if exe_str.is_empty() || exe_str.contains('"') || exe_str.contains('\0') {
+            return Err("Invalid executable path for registry registration.".to_string());
+        }
+        let icon = exe
+            .parent()
+            .map(|d| d.join("singularity.ico"))
+            .filter(|p| Path::new(p).is_file())
+            .map(|p| format!("{},0", p.display()))
+            .unwrap_or_else(|| format!("{},0", exe.display()));
+        Ok((exe, icon))
+    }
+
+    pub fn register_default_browser_capabilities() -> Result<(), String> {
+        let (exe, icon) = resolve_exe_and_icon()?;
+        let open_cmd = format!("\"{}\" -- \"%1\"", exe.display());
+        let client_root = format!(
+            r"Software\Clients\StartMenuInternet\{}",
+            WINDOWS_APP_REG_NAME
+        );
+        let cap_key = WINDOWS_CAPABILITIES_SUBKEY;
+
+        // 1. RegisteredApplications entry so Windows Settings → Default apps discovers Singularity
+        if !set_reg_sz(
+            r"Software\RegisteredApplications",
+            Some(WINDOWS_APP_REG_NAME),
+            cap_key,
+        ) {
+            return Err("Failed writing HKCU\\Software\\RegisteredApplications.".to_string());
+        }
+
+        // 2. StartMenuInternet client + Capabilities (URL & File associations)
+        let _ = set_reg_sz(&client_root, None, "Singularity Browser");
+        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", client_root), None, &icon);
+        let _ = set_reg_sz(
+            &format!(r"{}\shell\open\command", client_root),
+            None,
+            &open_cmd,
+        );
+
+        let _ = set_reg_sz(cap_key, Some("ApplicationName"), "Singularity Browser");
+        let _ = set_reg_sz(
+            cap_key,
+            Some("ApplicationDescription"),
+            "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.",
+        );
+        let _ = set_reg_sz(cap_key, Some("ApplicationIcon"), &icon);
+        let _ = set_reg_sz(
+            &format!(r"{}\Startmenu", cap_key),
+            Some("StartMenuInternet"),
+            WINDOWS_APP_REG_NAME,
+        );
+
+        let url_assoc_key = format!(r"{}\URLAssociations", cap_key);
+        let _ = set_reg_sz(&url_assoc_key, Some("http"), WINDOWS_PROG_ID_URL);
+        let _ = set_reg_sz(&url_assoc_key, Some("https"), WINDOWS_PROG_ID_URL);
+
+        let file_assoc_key = format!(r"{}\FileAssociations", cap_key);
+        for ext in SUPPORTED_FILE_EXTENSIONS {
+            let _ = set_reg_sz(&file_assoc_key, Some(ext), WINDOWS_PROG_ID_HTML);
+        }
+
+        // 3. ProgIDs: SingularityURL and SingularityHTML
+        let url_cls = format!(r"Software\Classes\{}", WINDOWS_PROG_ID_URL);
+        let _ = set_reg_sz(&url_cls, None, "Singularity URL");
+        let _ = set_reg_sz(&url_cls, Some("URL Protocol"), "");
+        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", url_cls), None, &icon);
+        let _ = set_reg_sz(&format!(r"{}\shell\open\command", url_cls), None, &open_cmd);
+
+        let html_cls = format!(r"Software\Classes\{}", WINDOWS_PROG_ID_HTML);
+        let _ = set_reg_sz(&html_cls, None, "Singularity HTML Document");
+        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", html_cls), None, &icon);
+        let _ = set_reg_sz(&format!(r"{}\shell\open\command", html_cls), None, &open_cmd);
+
+        // 4. Applications\singularity.exe entry for "Open with" & Windows 11 Default Apps
+        let app_cls = r"Software\Classes\Applications\singularity.exe";
+        let _ = set_reg_sz(app_cls, Some("FriendlyAppName"), "Singularity Browser");
+        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", app_cls), None, &icon);
+        let _ = set_reg_sz(&format!(r"{}\shell\open\command", app_cls), None, &open_cmd);
+        let supp_key = format!(r"{}\SupportedTypes", app_cls);
+        for ext in SUPPORTED_FILE_EXTENSIONS {
+            let _ = set_reg_sz(&supp_key, Some(ext), "");
+        }
+
+        // 5. Notify Windows Shell immediately so Default Apps reflects Singularity without restart
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST,
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn unregister_default_browser_capabilities() {
+        unsafe {
+            let reg_apps = to_wide(r"Software\RegisteredApplications");
+            let mut hkey: Hkey = core::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, reg_apps.as_ptr(), 0, KEY_WRITE, &mut hkey) == 0
+                && !hkey.is_null()
+            {
+                let val_name = to_wide(WINDOWS_APP_REG_NAME);
+                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+                let _ = RegCloseKey(hkey);
+            }
+            for tree in [
+                r"Software\Clients\StartMenuInternet\SingularityBrowser",
+                r"Software\Classes\SingularityURL",
+                r"Software\Classes\SingularityHTML",
+                r"Software\Classes\Applications\singularity.exe",
+            ] {
+                let w = to_wide(tree);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST,
+                core::ptr::null(),
+                core::ptr::null(),
+            );
+        }
+    }
+
+    pub fn check_default_browser_status() -> DefaultBrowserStatus {
+        let https_prog = read_reg_sz(
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "ProgId",
+        )
+        .unwrap_or_default();
+        let http_prog = read_reg_sz(
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+            "ProgId",
+        )
+        .unwrap_or_default();
+        let registered = read_reg_sz(r"Software\RegisteredApplications", WINDOWS_APP_REG_NAME)
+            .is_some_and(|v| !v.is_empty());
+
+        let is_ours = |prog: &str| {
+            prog.eq_ignore_ascii_case(WINDOWS_PROG_ID_URL)
+                || prog.eq_ignore_ascii_case(WINDOWS_PROG_ID_HTML)
+                || prog.eq_ignore_ascii_case(WINDOWS_APP_REG_NAME)
+        };
+        let https_default = is_ours(&https_prog);
+        let http_default = is_ours(&http_prog);
+
+        DefaultBrowserStatus {
+            is_default: https_default && http_default,
+            http_default,
+            https_default,
+            registered,
+            current_prog_id: if !https_prog.is_empty() {
+                https_prog
+            } else {
+                http_prog
+            },
+            platform: "windows",
+        }
+    }
+
+    pub fn request_set_default_browser() -> Result<DefaultBrowserStatus, String> {
+        register_default_browser_capabilities()?;
+        // Deep-link directly to Singularity Browser in Windows 11 Default Apps (one-click "Set default"),
+        // falling back to the main Default Apps page on older Windows 10 builds.
+        let deep_uri = format!(
+            "ms-settings:defaultapps?registeredAppUser={}",
+            WINDOWS_APP_REG_NAME
+        );
+        let op = to_wide("open");
+        let uri_w = to_wide(&deep_uri);
+        let res = unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                op.as_ptr(),
+                uri_w.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                1,
+            )
+        };
+        if res <= 32 {
+            let fallback_w = to_wide("ms-settings:defaultapps");
+            let res2 = unsafe {
+                ShellExecuteW(
+                    core::ptr::null_mut(),
+                    op.as_ptr(),
+                    fallback_w.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    1,
+                )
+            };
+            if res2 <= 32 {
+                return Err(format!(
+                    "Unable to open Windows Default Apps settings (code {}).",
+                    res2
+                ));
+            }
+        }
+        Ok(check_default_browser_status())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::process::Command;
+
+    pub fn register_default_browser_capabilities() -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn unregister_default_browser_capabilities() {}
+
+    pub fn check_default_browser_status() -> DefaultBrowserStatus {
+        let current = Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let is_ours = current.to_ascii_lowercase().contains("singularity");
+        DefaultBrowserStatus {
+            is_default: is_ours,
+            http_default: is_ours,
+            https_default: is_ours,
+            registered: true,
+            current_prog_id: current,
+            platform: "linux",
+        }
+    }
+
+    pub fn request_set_default_browser() -> Result<DefaultBrowserStatus, String> {
+        let out = Command::new("xdg-settings")
+            .args(["set", "default-web-browser", "singularity.desktop"])
+            .output()
+            .map_err(|e| format!("xdg-settings unavailable: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Failed to set singularity.desktop as default browser.".to_string()
+            } else {
+                err
+            });
+        }
+        Ok(check_default_browser_status())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod other_impl {
+    use super::*;
+
+    pub fn register_default_browser_capabilities() -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn unregister_default_browser_capabilities() {}
+
+    pub fn check_default_browser_status() -> DefaultBrowserStatus {
+        DefaultBrowserStatus {
+            is_default: false,
+            http_default: false,
+            https_default: false,
+            registered: false,
+            current_prog_id: String::new(),
+            platform: std::env::consts::OS,
+        }
+    }
+
+    pub fn request_set_default_browser() -> Result<DefaultBrowserStatus, String> {
+        Err("Setting default browser is not supported on this platform yet.".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win_impl::{
+    check_default_browser_status, register_default_browser_capabilities,
+    request_set_default_browser, unregister_default_browser_capabilities,
+};
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::{
+    check_default_browser_status, register_default_browser_capabilities,
+    request_set_default_browser, unregister_default_browser_capabilities,
+};
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub use other_impl::{
+    check_default_browser_status, register_default_browser_capabilities,
+    request_set_default_browser, unregister_default_browser_capabilities,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tokenize_and_parse_relaunch_command_line_urls() {
+        let cmd = r#""C:\Users\Alice\AppData\Local\Programs\Singularity\singularity.exe" -- "https://github.com/MyMasha/Singularity?tab=readme" "http://example.com/test""#;
+        let (urls, new_win) = parse_command_line_launch_urls(cmd);
+        assert!(!new_win);
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/MyMasha/Singularity?tab=readme".to_string(),
+                "http://example.com/test".to_string(),
+            ]
+        );
+
+        // Flags and dangerous schemes (`file://`, `javascript:`) must be skipped cleanly
+        let cmd_mixed = r#""C:\Singularity\singularity.exe" --new-window --wait-pid 1234 file:///C:/Windows/win.ini javascript:alert(1) https://singularity.example/ok singularity://settings/general"#;
+        let (urls2, new_win2) = parse_command_line_launch_urls(cmd_mixed);
+        assert!(new_win2);
+        assert_eq!(
+            urls2,
+            vec![
+                "https://singularity.example/ok".to_string(),
+                "singularity://settings/general".to_string(),
+            ]
+        );
+
+        // Plain relaunch with no URLs returns empty vec so a fresh window opens
+        let (urls3, new_win3) =
+            parse_command_line_launch_urls(r#""C:\Singularity\singularity.exe""#);
+        assert!(urls3.is_empty());
+        assert!(!new_win3);
+    }
+
+    #[test]
+    fn test_default_browser_status_returns_valid_structure() {
+        let st = check_default_browser_status();
+        assert!(!st.platform.is_empty());
+        if st.is_default {
+            assert!(st.http_default && st.https_default);
+        }
+    }
+}

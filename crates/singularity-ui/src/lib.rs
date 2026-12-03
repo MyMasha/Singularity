@@ -4,6 +4,7 @@
 pub(crate) mod adblock_cache;
 pub mod api_v3;
 pub mod crash_guard;
+pub mod default_browser;
 pub mod drm_webview;
 pub mod extensions;
 pub mod roaming_store;
