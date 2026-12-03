@@ -38,7 +38,8 @@ pub(super) fn handle(
             let theme = body
                 .get("theme_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("trou-noir");
+                .filter(|t| is_valid_theme_id(t))
+                .unwrap_or("singularity");
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.profiles.create_profile(id, name, avatar, color, theme) {
                 Ok(prof) => {

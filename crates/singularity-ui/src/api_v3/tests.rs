@@ -1889,6 +1889,69 @@ mod bug21_sync_persistence_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&priv_dir);
     }
+
+    #[test]
+    fn test_profiles_create_defaults_and_validates_theme_id() {
+        let dir = temp_test_dir("bug28-profile-theme");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+
+        // 1. Omitted theme_id defaults to valid "singularity"
+        let default_req = make_post_json(
+            "/api/profiles/create",
+            serde_json::json!({ "id": "default-theme-prof", "name": "Default Theme" }),
+        );
+        let default_resp =
+            try_handle_v3_route(&default_req, &HashMap::new(), &shell).expect("create routed");
+        assert_eq!(default_resp.status, "200 OK");
+        let default_json: serde_json::Value = serde_json::from_slice(&default_resp.body).unwrap();
+        let default_theme = default_json["profile"]["theme_id"]
+            .as_str()
+            .expect("theme_id string");
+        assert_eq!(default_theme, "singularity");
+        assert!(is_valid_theme_id(default_theme));
+
+        // 2. Invalid theme_id (including legacy typo "trou-noir") falls back to "singularity"
+        let invalid_req = make_post_json(
+            "/api/profiles/create",
+            serde_json::json!({
+                "id": "invalid-theme-prof",
+                "name": "Invalid Theme",
+                "theme_id": "trou-noir"
+            }),
+        );
+        let invalid_resp =
+            try_handle_v3_route(&invalid_req, &HashMap::new(), &shell).expect("create routed");
+        assert_eq!(invalid_resp.status, "200 OK");
+        let invalid_json: serde_json::Value = serde_json::from_slice(&invalid_resp.body).unwrap();
+        let fallback_theme = invalid_json["profile"]["theme_id"]
+            .as_str()
+            .expect("theme_id string");
+        assert_eq!(fallback_theme, "singularity");
+        assert!(is_valid_theme_id(fallback_theme));
+
+        // 3. Valid theme_id is preserved
+        let valid_req = make_post_json(
+            "/api/profiles/create",
+            serde_json::json!({
+                "id": "valid-theme-prof",
+                "name": "Valid Theme",
+                "theme_id": "nebuleuse"
+            }),
+        );
+        let valid_resp =
+            try_handle_v3_route(&valid_req, &HashMap::new(), &shell).expect("create routed");
+        assert_eq!(valid_resp.status, "200 OK");
+        let valid_json: serde_json::Value = serde_json::from_slice(&valid_resp.body).unwrap();
+        let preserved_theme = valid_json["profile"]["theme_id"]
+            .as_str()
+            .expect("theme_id string");
+        assert_eq!(preserved_theme, "nebuleuse");
+        assert!(is_valid_theme_id(preserved_theme));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 
