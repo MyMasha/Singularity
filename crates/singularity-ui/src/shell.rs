@@ -1362,13 +1362,13 @@ impl CefKeybindSnapshot {
         if table.preset != KeymapPreset::ChromeEdge {
             let effective = table.effective_bindings();
             for (cmd_id, chrome_seq) in chrome_defaults {
-                if effective.get(cmd_id) != Some(chrome_seq) && chrome_seq.chords.len() == 1 {
-                    suppressed_default_chords.insert(chrome_seq.chords[0].clone());
+                if effective.get(cmd_id) != Some(chrome_seq) && chrome_seq.0.len() == 1 {
+                    suppressed_default_chords.insert(chrome_seq.0[0].clone());
                 }
             }
             for (cmd_id, eff_seq) in effective {
-                if chrome_defaults.get(&cmd_id) != Some(&eff_seq) && eff_seq.chords.len() == 1 {
-                    override_by_chord.insert(eff_seq.chords[0].clone(), cmd_id);
+                if chrome_defaults.get(&cmd_id) != Some(&eff_seq) && eff_seq.0.len() == 1 {
+                    override_by_chord.insert(eff_seq.0[0].clone(), cmd_id);
                 }
             }
         }
@@ -1376,18 +1376,18 @@ impl CefKeybindSnapshot {
         // 2. Apply explicit user overrides (remaps & unbinds) on top.
         for (cmd_id, override_opt) in &table.user_overrides {
             if let Some(def_seq) = preset_defaults.get(cmd_id) {
-                if def_seq.chords.len() == 1 {
-                    suppressed_default_chords.insert(def_seq.chords[0].clone());
+                if def_seq.0.len() == 1 {
+                    suppressed_default_chords.insert(def_seq.0[0].clone());
                 }
             }
             if let Some(def_seq) = chrome_defaults.get(cmd_id) {
-                if def_seq.chords.len() == 1 {
-                    suppressed_default_chords.insert(def_seq.chords[0].clone());
+                if def_seq.0.len() == 1 {
+                    suppressed_default_chords.insert(def_seq.0[0].clone());
                 }
             }
             if let Some(seq) = override_opt {
-                if seq.chords.len() == 1 {
-                    override_by_chord.insert(seq.chords[0].clone(), cmd_id.clone());
+                if seq.0.len() == 1 {
+                    override_by_chord.insert(seq.0[0].clone(), cmd_id.clone());
                 }
             }
         }

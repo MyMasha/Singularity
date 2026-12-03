@@ -2669,6 +2669,14 @@ mod bug21_sync_persistence_tests {
 
     #[test]
     fn test_feat14_search_engines_persistence_and_keybinds_snapshot_routes() {
+        let make_post = |path: &str, payload: serde_json::Value| make_req("POST", path, Some(payload));
+        let temp_shell = |prefix: &str| {
+            let dir = unique_dir(prefix);
+            let shell = Arc::new(Mutex::new(
+                SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+            ));
+            (shell, dir)
+        };
         let (shell, dir) = temp_shell("feat14-api");
         let empty = HashMap::new();
 
