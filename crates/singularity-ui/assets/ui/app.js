@@ -1533,6 +1533,7 @@
 
   let bookmarksBarTree = [];
   let bookmarksBarOverflowItems = [];
+  let chromeBookmarksBarOverflowItems = [];
   let bookmarksBarResizeObs = null;
 
   function createFolderSvgNode() {
@@ -1561,10 +1562,10 @@
     });
   }
 
-  function updateBookmarksBarOverflow() {
-    const strip = document.getElementById("ntp-bookmarks-strip");
-    const overflowBtn = document.getElementById("btn-ntp-bm-overflow");
-    if (!strip || !overflowBtn) return;
+  function updateBookmarksStripOverflowFor(stripId, overflowBtnId) {
+    const strip = document.getElementById(stripId);
+    const overflowBtn = document.getElementById(overflowBtnId);
+    if (!strip || !overflowBtn) return [];
     const children = [];
     for (let i = 0; i < strip.children.length; i++) {
       const ch = strip.children[i];
@@ -1574,16 +1575,16 @@
     for (let i = 0; i < children.length; i++) {
       if (children[i].style.display !== "") children[i].style.display = "";
     }
-    bookmarksBarOverflowItems = [];
+    const overflowItems = [];
     if (!children.length) {
       overflowBtn.style.display = "none";
-      return;
+      return overflowItems;
     }
     // Pass 2 (reads only): batch clientWidth + all offsetWidth reads in a single layout pass
     const maxW = strip.clientWidth;
     if (maxW <= 40) {
       overflowBtn.style.display = "none";
-      return;
+      return overflowItems;
     }
     const widths = new Array(children.length);
     for (let i = 0; i < children.length; i++) {
@@ -1600,27 +1601,91 @@
         usedW += w;
       } else {
         ch.style.display = "none";
-        if (ch.__bmNode) bookmarksBarOverflowItems.push(ch.__bmNode);
+        if (ch.__bmNode) overflowItems.push(ch.__bmNode);
       }
     }
-    overflowBtn.style.display = bookmarksBarOverflowItems.length > 0 ? "inline-flex" : "none";
-    if (bookmarksBarOverflowItems.length > 0) {
+    overflowBtn.style.display = overflowItems.length > 0 ? "inline-flex" : "none";
+    if (overflowItems.length > 0) {
       overflowBtn.title = L(
-        `More bookmarks (${bookmarksBarOverflowItems.length})`,
-        `Autres favoris (${bookmarksBarOverflowItems.length})`
+        `More bookmarks (${overflowItems.length})`,
+        `Autres favoris (${overflowItems.length})`
       );
     }
+    return overflowItems;
+  }
+
+  function updateBookmarksBarOverflow() {
+    bookmarksBarOverflowItems = updateBookmarksStripOverflowFor("ntp-bookmarks-strip", "btn-ntp-bm-overflow");
+    chromeBookmarksBarOverflowItems = updateBookmarksStripOverflowFor("chrome-bookmarks-strip", "btn-chrome-bm-overflow");
+  }
+
+  function buildBookmarkBarButton(node) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.__bmNode = node;
+    if (node.kind === "folder") {
+      btn.className = "ntp-bm-item ntp-bm-folder";
+      const count = Array.isArray(node.children) ? node.children.length : 0;
+      btn.title = `${node.title || L("Folder", "Dossier")} (${count})`;
+      btn.appendChild(createFolderSvgNode());
+      const sp = document.createElement("span");
+      sp.className = "ntp-bm-label";
+      sp.textContent = node.title || L("Folder", "Dossier");
+      btn.appendChild(sp);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (typeof window.__sgOpenFloatingPopover === "function") {
+          window.__sgOpenFloatingPopover(btn, "bookmark_folder", 280, Math.min(380, Math.max(120, 62 + count * 34)), {
+            folder_id: node.id,
+            title: node.title || L("Folder", "Dossier"),
+            children: node.children || []
+          });
+        }
+      });
+    } else {
+      btn.className = "ntp-bm-item";
+      btn.title = node.title ? `${node.title}\n${node.url}` : node.url;
+      btn.appendChild(createBookmarkIconNode(node.url));
+      const sp = document.createElement("span");
+      sp.className = "ntp-bm-label";
+      sp.textContent = node.title || node.url;
+      btn.appendChild(sp);
+      btn.addEventListener("click", (e) => {
+        if (window.__v3 && window.__v3.recordUrlUsage) {
+          window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
+        }
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          openBackgroundLazyTab(node.url, node.title);
+          return;
+        }
+        openUrlInActiveTab(node.url, node.title);
+      });
+      btn.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          if (window.__v3 && window.__v3.recordUrlUsage) {
+            window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
+          }
+          openBackgroundLazyTab(node.url, node.title);
+        }
+      });
+    }
+    return btn;
   }
 
   function renderBookmarksStrip() {
     if (IS_POPOVER_MODE) return;
     const strip = document.getElementById("ntp-bookmarks-strip");
-    if (!strip) return;
+    const chromeStrip = document.getElementById("chrome-bookmarks-strip");
+    if (!strip && !chromeStrip) return;
     if (!bookmarksBarResizeObs && typeof ResizeObserver === "function") {
       bookmarksBarResizeObs = new ResizeObserver(() => {
         scheduleBookmarksBarOverflow();
       });
-      bookmarksBarResizeObs.observe(strip);
+      if (strip) bookmarksBarResizeObs.observe(strip);
+      if (chromeStrip) bookmarksBarResizeObs.observe(chromeStrip);
     }
 
     // Prefer structured bookmarks_bar_tree (folders first on left, then root bookmarks)
@@ -1631,16 +1696,28 @@
         : []);
 
     if (nodes.length === 0) {
-      const hint = document.createElement("span");
-      hint.className = "ntp-bm-empty-hint";
-      hint.textContent = L(
+      const emptyText = L(
         "No bookmarks yet — import from Chrome, Firefox, Edge or an exported .html file",
         "Aucun favori — importez depuis Chrome, Firefox, Edge ou un fichier .html exporté"
       );
-      strip.replaceChildren(hint);
+      if (strip) {
+        const hint = document.createElement("span");
+        hint.className = "ntp-bm-empty-hint";
+        hint.textContent = emptyText;
+        strip.replaceChildren(hint);
+      }
+      if (chromeStrip) {
+        const chromeHint = document.createElement("span");
+        chromeHint.className = "ntp-bm-empty-hint";
+        chromeHint.textContent = emptyText;
+        chromeStrip.replaceChildren(chromeHint);
+      }
       const ov = document.getElementById("btn-ntp-bm-overflow");
       if (ov) ov.style.display = "none";
+      const chromeOv = document.getElementById("btn-chrome-bm-overflow");
+      if (chromeOv) chromeOv.style.display = "none";
       bookmarksBarOverflowItems = [];
+      chromeBookmarksBarOverflowItems = [];
       updateBookmarkStarState();
       return;
     }
@@ -1648,67 +1725,25 @@
     const folders = nodes.filter(n => n && n.kind === "folder");
     const links = nodes.filter(n => n && n.kind !== "folder" && n.kind !== "separator" && n.url);
     const ordered = folders.concat(links);
-    const frag = document.createDocumentFragment();
 
-    for (const node of ordered) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.__bmNode = node;
-      if (node.kind === "folder") {
-        btn.className = "ntp-bm-item ntp-bm-folder";
-        const count = Array.isArray(node.children) ? node.children.length : 0;
-        btn.title = `${node.title || L("Folder", "Dossier")} (${count})`;
-        btn.appendChild(createFolderSvgNode());
-        const sp = document.createElement("span");
-        sp.className = "ntp-bm-label";
-        sp.textContent = node.title || L("Folder", "Dossier");
-        btn.appendChild(sp);
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          if (typeof window.__sgOpenFloatingPopover === "function") {
-            window.__sgOpenFloatingPopover(btn, "bookmark_folder", 280, Math.min(380, Math.max(120, 62 + count * 34)), {
-              folder_id: node.id,
-              title: node.title || L("Folder", "Dossier"),
-              children: node.children || []
-            });
-          }
-        });
-      } else {
-        btn.className = "ntp-bm-item";
-        btn.title = node.title ? `${node.title}\n${node.url}` : node.url;
-        btn.appendChild(createBookmarkIconNode(node.url));
-        const sp = document.createElement("span");
-        sp.className = "ntp-bm-label";
-        sp.textContent = node.title || node.url;
-        btn.appendChild(sp);
-        btn.addEventListener("click", (e) => {
-          if (window.__v3 && window.__v3.recordUrlUsage) {
-            window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
-          }
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            openBackgroundLazyTab(node.url, node.title);
-            return;
-          }
-          openUrlInActiveTab(node.url, node.title);
-        });
-        btn.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
-        btn.addEventListener("auxclick", (e) => {
-          if (e.button === 1) {
-            e.preventDefault();
-            if (window.__v3 && window.__v3.recordUrlUsage) {
-              window.__v3.recordUrlUsage(node.url, node.title, { typed: true, source: "bookmark" });
-            }
-            openBackgroundLazyTab(node.url, node.title);
-          }
-        });
+    if (strip) {
+      const frag = document.createDocumentFragment();
+      for (const node of ordered) {
+        frag.appendChild(buildBookmarkBarButton(node));
       }
-      frag.appendChild(btn);
+      strip.replaceChildren(frag);
     }
-    strip.replaceChildren(frag);
+    if (chromeStrip) {
+      const chromeFrag = document.createDocumentFragment();
+      for (const node of ordered) {
+        chromeFrag.appendChild(buildBookmarkBarButton(node));
+      }
+      chromeStrip.replaceChildren(chromeFrag);
+    }
     scheduleBookmarksBarOverflow();
     updateBookmarkStarState();
   }
+  const renderBookmarksBar = renderBookmarksStrip;
 
   let tabsScrollArrowsRafId = 0;
   function scheduleUpdateTabsScrollArrows() {
@@ -3912,6 +3947,9 @@
       case "toggle_mute_tab":
         if (window.__v3) window.__v3.toggleActiveMute();
         break;
+      case "toggle_bookmarks_bar":
+        toggleBookmarksBarVisibility();
+        break;
     }
   }
 
@@ -5641,6 +5679,7 @@
         document.getElementById("omnibar-input").value = "";
         setBlackHoleSuspended(false);
         if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+        if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
         renderTabs(true);
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
@@ -5669,6 +5708,7 @@
         document.body.classList.toggle("bar-only", !tutorialOpen);
         setBlackHoleSuspended(!tutorialOpen);
         if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+        if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
         const omni = document.getElementById("omnibar-input");
         if (document.activeElement !== omni) omni.value = msg.url;
         renderTabs(true);
@@ -5824,6 +5864,9 @@
     } else if (ctrl && !e.shiftKey && (k === "d" || code === "KeyD")) {
       e.preventDefault();
       handleBrowserShortcut("toggle_bookmark", 0);
+    } else if (ctrl && e.shiftKey && (k === "b" || code === "KeyB")) {
+      e.preventDefault();
+      handleBrowserShortcut("toggle_bookmarks_bar", 0);
     } else if (ctrl && !e.shiftKey && (k === "h" || code === "KeyH")) {
       e.preventDefault();
       handleBrowserShortcut("open_history", 0);
@@ -6692,6 +6735,9 @@
       window.__sgBookmarksBarMode = mode;
       const bmBar = document.getElementById("ntp-bookmarks-bar");
       if (bmBar) bmBar.style.display = mode === "never" ? "none" : "";
+      if (window.__v3 && typeof window.__v3.syncChromeInsets === "function") {
+        window.__v3.syncChromeInsets();
+      }
     } else if (key === "bookmarks.bar.show_favicons_only") {
       document.body.classList.toggle("bm-favicons-only", val === "true" || val === true);
     } else if (key === "ui.ntp.black_hole_gravitational_lensing_shader") {
@@ -6742,6 +6788,34 @@
       el.textContent = isOn ? "ON" : "OFF";
       el.setAttribute("aria-pressed", isOn ? "true" : "false");
     }
+  }
+
+  function toggleBookmarksBarVisibility() {
+    const bar = document.getElementById("ntp-bookmarks-bar");
+    const curMode = visualRegistryState["bookmarks.bar.visibility_mode"] || window.__sgBookmarksBarMode;
+    const isCurrentlyVisible = curMode
+      ? curMode !== "never"
+      : (bar ? bar.style.display !== "none" : true);
+    let nextMode;
+    if (isCurrentlyVisible) {
+      if (curMode === "always" || curMode === "new_tab_only") {
+        lastVisibleBookmarksBarMode = curMode;
+      }
+      nextMode = "never";
+    } else {
+      nextMode = lastVisibleBookmarksBarMode === "always" ? "always" : "new_tab_only";
+    }
+    window.__sgBookmarksBarMode = nextMode;
+    applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", nextMode);
+    const sel = document.getElementById("sg-bm-bar-mode");
+    if (sel) applyRegistryValueToControl(sel, nextMode);
+    apiPost("/api/settings/set", {
+      key: "bookmarks.bar.visibility_mode",
+      type: "Text",
+      val: nextMode
+    }).catch(() => {});
+    if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+    return nextMode;
   }
 
   let liveVisualRegistryHydrated = false;
@@ -9703,15 +9777,23 @@
 
     function syncChromeInsets() {
       const leftPx = (sbOpen ? 340 : 0) + (verticalMode && !sbOpen ? 230 : 0);
+      const isBarOnly = !!(document.body && document.body.classList && document.body.classList.contains("bar-only"));
+      const bmBarAlwaysVisible = isBarOnly && typeof window !== "undefined" && window.__sgBookmarksBarMode === "always";
+      const bmBarExtra = bmBarAlwaysVisible ? 32 : 0;
       const splitExtra = splitActive ? 34 : 0;
-      const findExtra = (findBarOpen && document.body.classList.contains("bar-only")) ? 42 : 0;
-      const topExtraPx = splitExtra + findExtra;
+      const findExtra = (findBarOpen && isBarOnly) ? 42 : 0;
+      const topExtraPx = bmBarExtra + splitExtra + findExtra;
       if (document.documentElement && document.documentElement.style) {
         document.documentElement.style.setProperty("--v3-left-inset", `${leftPx}px`);
+        document.documentElement.style.setProperty("--v3-bm-bar-offset", `${bmBarExtra}px`);
         document.documentElement.style.setProperty("--v3-split-top-offset", `${splitExtra}px`);
       }
       if (document.body && document.body.classList) {
+        document.body.classList.toggle("v3-bm-bar-always", bmBarAlwaysVisible);
         document.body.classList.toggle("v3-split-active", !!splitActive);
+      }
+      if (bmBarAlwaysVisible && typeof scheduleBookmarksBarOverflow === "function") {
+        scheduleBookmarksBarOverflow();
       }
       sendNativeIpc({
         cmd: "set_chrome_layout",
@@ -16857,6 +16939,12 @@
       byId("btn-ntp-bm-overflow")?.addEventListener("click", (e) => {
         openFloatingPopover(e.currentTarget, "bookmark_overflow", 290, Math.min(400, Math.max(140, 62 + bookmarksBarOverflowItems.length * 34)), {
           items: bookmarksBarOverflowItems
+        });
+      });
+
+      byId("btn-chrome-bm-overflow")?.addEventListener("click", (e) => {
+        openFloatingPopover(e.currentTarget, "bookmark_overflow", 290, Math.min(400, Math.max(140, 62 + chromeBookmarksBarOverflowItems.length * 34)), {
+          items: chromeBookmarksBarOverflowItems
         });
       });
 

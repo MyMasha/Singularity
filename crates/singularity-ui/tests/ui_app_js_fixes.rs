@@ -805,7 +805,8 @@ fn test_bug_02_popover_actions_search_bookmarks_bar_palette_and_about() {
     );
 
     // 2. toggle_bookmarks_bar targets #ntp-bookmarks-bar and persists bookmarks.bar.visibility_mode
-    let bm_bar_case = slice_between(&js, "case \"toggle_bookmarks_bar\":", "case \"open_reader_mode\":");
+    let pop_handler = slice_between(&js, "async function handlePopoverActionInMain(", "case \"open_reader_mode\":");
+    let bm_bar_case = slice_between(pop_handler, "case \"toggle_bookmarks_bar\":", "break;");
     assert!(
         bm_bar_case.contains("byId(\"ntp-bookmarks-bar\")")
             && bm_bar_case.contains("applyLiveVisualSettingEffect(\"bookmarks.bar.visibility_mode\", nextMode)")
@@ -3928,11 +3929,14 @@ fn test_bug_15_toggle_bookmarks_bar_preserves_always_and_new_tab_only_modes() {
         "applyLiveVisualSettingEffect must update lastVisibleBookmarksBarMode and window.__sgBookmarksBarMode"
     );
 
-    let toggle_case_src = slice_between(
+    let pop_handler_src = slice_between(
         &js,
-        "case \"toggle_bookmarks_bar\":",
+        "async function handlePopoverActionInMain(",
         "case \"open_reader_mode\":",
     );
+    let toggle_case_src = &pop_handler_src[pop_handler_src
+        .find("case \"toggle_bookmarks_bar\":")
+        .expect("missing case \"toggle_bookmarks_bar\": in handlePopoverActionInMain")..];
     assert!(
         toggle_case_src.contains("lastVisibleBookmarksBarMode")
             && toggle_case_src.contains("window.__sgBookmarksBarMode"),
@@ -5270,5 +5274,265 @@ if (tabs.map(t => t.id).join(",") !== "2,4,5" || tabs[1].pinned !== false) {{
     );
 }
 
+#[test]
+fn test_feat_03_persistent_chrome_bookmarks_bar_and_ctrl_shift_b() {
+    let body = read_ui_asset("assets/ui/body.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let js = app_js();
 
+    // 1. #chrome-bookmarks-bar exists directly after </header> inside #app-shell, while #ntp-bookmarks-bar remains in #ntp-view
+    let after_header = slice_between(&body, "</header>", "<!-- SPLIT VIEW CONTROL BAR");
+    assert!(
+        after_header.contains("id=\"chrome-bookmarks-bar\"")
+            && after_header.contains("id=\"chrome-bookmarks-strip\"")
+            && after_header.contains("id=\"btn-chrome-bm-overflow\""),
+        "#chrome-bookmarks-bar must be a direct child of #app-shell immediately after <header class=\"apple-bar\">"
+    );
+    assert!(
+        body.contains("id=\"ntp-bookmarks-bar\""),
+        "#ntp-bookmarks-bar must remain intact for New Tab Page"
+    );
 
+    // 2. CSS rules for #chrome-bookmarks-bar and vertical stacking via --v3-bm-bar-offset
+    assert!(
+        css.contains("#chrome-bookmarks-bar {")
+            && css.contains("top: var(--bar-height);")
+            && css.contains("height: 32px;")
+            && css.contains("background: var(--bar-toolbar-bg, var(--glass-panel));")
+            && css.contains("border-bottom: 1px solid var(--border-subtle, var(--border-hairline));")
+            && css.contains("display: none;")
+            && css.contains("body.bar-only.v3-bm-bar-always #chrome-bookmarks-bar {"),
+        "styles.css must define #chrome-bookmarks-bar (32px, hidden by default, shown only in bar-only + v3-bm-bar-always)"
+    );
+    assert!(
+        css.contains("body.bar-only #v3-split-bar {")
+            && css.contains("top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px));")
+            && css.contains("top: calc(var(--bar-height) + var(--v3-bm-bar-offset, 0px) + var(--v3-split-top-offset, 0px));"),
+        "styles.css must stack #v3-split-bar, #find-in-page-bar, #v3-sidebar, and #v3-vertical-rail using --v3-bm-bar-offset"
+    );
+
+    // 3. handleBrowserShortcut and keydown listener support toggle_bookmarks_bar & Ctrl+Shift+B
+    let shortcut_fn = slice_between(
+        &js,
+        "function handleBrowserShortcut(action, index) {",
+        "function closeTab(id) {",
+    );
+    assert!(
+        shortcut_fn.contains("case \"toggle_bookmarks_bar\":")
+            && shortcut_fn.contains("toggleBookmarksBarVisibility();"),
+        "handleBrowserShortcut must handle case \"toggle_bookmarks_bar\" via toggleBookmarksBarVisibility()"
+    );
+
+    let keydown_block = slice_between(
+        &js,
+        "window.addEventListener(\"keydown\", (e) => {",
+        "else if (ctrl && !e.shiftKey && (k === \"h\" || code === \"KeyH\"))",
+    );
+    assert!(
+        keydown_block.contains("ctrl && e.shiftKey && (k === \"b\" || code === \"KeyB\")")
+            && keydown_block.contains("handleBrowserShortcut(\"toggle_bookmarks_bar\", 0);"),
+        "UI keydown listener must map Ctrl+Shift+B to handleBrowserShortcut(\"toggle_bookmarks_bar\", 0)"
+    );
+
+    // 4. Node behavioral probe: syncChromeInsets (32px extraTop), Ctrl+Shift+B toggle, and dual-bar rendering
+    let state_decl_src = slice_between(
+        &js,
+        "const visualRegistryState = {};",
+        "let visualRegistryHydrated = false;",
+    );
+    let live_and_toggle_src = slice_between(
+        &js,
+        "function applyLiveVisualSettingEffect(key, val) {",
+        "let liveVisualRegistryHydrated = false;",
+    );
+    let sync_fn = slice_between(
+        &js,
+        "function syncChromeInsets() {",
+        "function syncOverlayState(",
+    );
+    let render_bm_src = slice_between(
+        &js,
+        "function buildBookmarkBarButton(node) {",
+        "let tabsScrollArrowsRafId = 0;",
+    );
+
+    let probe = format!(
+        r##"
+"use strict";
+const IS_POPOVER_MODE = false;
+let sbOpen = false, verticalMode = false, splitActive = false, findBarOpen = false;
+let bookmarksBarTree = [
+  {{ id: "f1", kind: "folder", title: "Dev", children: [{{ id: "c1", kind: "url", title: "Rust", url: "https://rust-lang.org" }}] }},
+  {{ id: "b1", kind: "url", title: "Singularity", url: "https://example.com" }}
+];
+let currentBookmarks = [];
+let bookmarksBarOverflowItems = [];
+let chromeBookmarksBarOverflowItems = [];
+let bookmarksBarResizeObs = null;
+
+const cssProps = {{}};
+const bodyClasses = new Set(["bar-only"]);
+const ipcCalls = [];
+const posts = [];
+const openedUrls = [];
+const openedPopovers = [];
+
+function makeNode(tag) {{
+  const listeners = {{}};
+  return {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    title: "",
+    textContent: "",
+    style: {{ display: "" }},
+    children: [],
+    listeners,
+    appendChild(ch) {{ this.children.push(ch); return ch; }},
+    replaceChildren(...args) {{
+      this.children = [];
+      for (const a of args) {{
+        if (a && a.__isFrag) this.children.push(...a.children);
+        else if (a) this.children.push(a);
+      }}
+    }},
+    addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+    click() {{
+      (listeners["click"] || []).forEach(fn => fn({{ stopPropagation() {{}}, preventDefault() {{}}, ctrlKey: false, metaKey: false }}));
+    }}
+  }};
+}}
+
+const ntpBar = makeNode("nav");
+const ntpStrip = makeNode("div");
+const chromeStrip = makeNode("div");
+const ntpOv = makeNode("button");
+const chromeOv = makeNode("button");
+const bmSelect = {{ tagName: "SELECT", value: "always", classList: {{ contains: () => false }} }};
+
+const window = {{
+  __sgBookmarksBarMode: "always",
+  __sgOmniPrefs: {{}},
+  __sgRefreshSelect: () => {{}},
+  __sgOpenFloatingPopover: (anchor, kind, w, h, payload) => {{
+    openedPopovers.push({{ anchor, kind, w, h, payload }});
+  }},
+  __v3: null
+}};
+
+const document = {{
+  documentElement: {{ style: {{ setProperty: (k, v) => {{ cssProps[k] = v; }} }} }},
+  body: {{
+    classList: {{
+      contains: (c) => bodyClasses.has(c),
+      toggle: (c, f) => {{ if (f) bodyClasses.add(c); else bodyClasses.delete(c); }}
+    }}
+  }},
+  getElementById(id) {{
+    if (id === "ntp-bookmarks-bar") return ntpBar;
+    if (id === "ntp-bookmarks-strip") return ntpStrip;
+    if (id === "chrome-bookmarks-strip") return chromeStrip;
+    if (id === "btn-ntp-bm-overflow") return ntpOv;
+    if (id === "btn-chrome-bm-overflow") return chromeOv;
+    if (id === "sg-bm-bar-mode") return bmSelect;
+    return null;
+  }},
+  createElement(tag) {{ return makeNode(tag); }},
+  createDocumentFragment() {{
+    return {{ __isFrag: true, children: [], appendChild(ch) {{ this.children.push(ch); return ch; }} }};
+  }}
+}};
+
+const L = (en) => en;
+const createFolderSvgNode = () => makeNode("svg");
+const createBookmarkIconNode = () => makeNode("img");
+const scheduleBookmarksBarOverflow = () => {{}};
+const updateBookmarkStarState = () => {{}};
+const openUrlInActiveTab = (url, title) => openedUrls.push({{ url, title }});
+const openBackgroundLazyTab = () => {{}};
+const sendNativeIpc = (msg) => ipcCalls.push(msg);
+const apiPost = (url, body) => {{ posts.push({{ url, body }}); return Promise.resolve({{ ok: true }}); }};
+
+{state_decl_src}
+{live_and_toggle_src}
+{sync_fn}
+{render_bm_src}
+
+window.__v3 = {{ syncChromeInsets }};
+
+function assertEq(actual, expected, msg) {{
+  if (actual !== expected) {{
+    throw new Error(msg + " (expected=" + JSON.stringify(expected) + ", actual=" + JSON.stringify(actual) + ")");
+  }}
+}}
+
+// A) bar-only + always => 32px extraTop, --v3-bm-bar-offset=32px, body.v3-bm-bar-always=true
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "always");
+assertEq(cssProps["--v3-bm-bar-offset"], "32px", "bar-only + always sets --v3-bm-bar-offset=32px");
+assertEq(bodyClasses.has("v3-bm-bar-always"), true, "bar-only + always adds v3-bm-bar-always");
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 32, "bar-only + always sends top_bar_extra_px=32");
+
+// B) Stacking with splitActive (34) + findBarOpen (42) => 32 + 34 + 42 = 108px
+splitActive = true;
+findBarOpen = true;
+syncChromeInsets();
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 108, "always + split + find sends top_bar_extra_px=108");
+assertEq(cssProps["--v3-bm-bar-offset"], "32px", "offset remains 32px with split+find");
+assertEq(cssProps["--v3-split-top-offset"], "34px", "split offset is 34px");
+
+// C) Leaving bar-only (New Tab Page) => 0px chrome bookmarks bar offset (NTP uses #ntp-bookmarks-bar)
+splitActive = false;
+findBarOpen = false;
+bodyClasses.delete("bar-only");
+syncChromeInsets();
+assertEq(cssProps["--v3-bm-bar-offset"], "0px", "NTP sets --v3-bm-bar-offset=0px");
+assertEq(bodyClasses.has("v3-bm-bar-always"), false, "NTP removes v3-bm-bar-always");
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 0, "NTP sends top_bar_extra_px=0");
+
+// D) Ctrl+Shift+B toggleBookmarksBarVisibility() in bar-only: always -> never (0px) -> always (32px)
+bodyClasses.add("bar-only");
+syncChromeInsets();
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 32, "restored bar-only has 32px");
+toggleBookmarksBarVisibility();
+assertEq(window.__sgBookmarksBarMode, "never", "1st toggle hides bar to never");
+assertEq(cssProps["--v3-bm-bar-offset"], "0px", "hidden bar sets offset to 0px");
+assertEq(bodyClasses.has("v3-bm-bar-always"), false, "hidden bar clears v3-bm-bar-always");
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 0, "hidden bar sends top_bar_extra_px=0");
+toggleBookmarksBarVisibility();
+assertEq(window.__sgBookmarksBarMode, "always", "2nd toggle restores always via lastVisibleBookmarksBarMode");
+assertEq(cssProps["--v3-bm-bar-offset"], "32px", "restored always sets offset to 32px");
+assertEq(bodyClasses.has("v3-bm-bar-always"), true, "restored always adds v3-bm-bar-always");
+assertEq(ipcCalls[ipcCalls.length - 1].top_bar_extra_px, 32, "restored always sends top_bar_extra_px=32");
+
+// E) new_tab_only mode toggles cleanly to never and back without activating chrome bar
+applyLiveVisualSettingEffect("bookmarks.bar.visibility_mode", "new_tab_only");
+assertEq(cssProps["--v3-bm-bar-offset"], "0px", "new_tab_only keeps chrome bar hidden on web pages");
+toggleBookmarksBarVisibility();
+assertEq(window.__sgBookmarksBarMode, "never", "new_tab_only toggles to never");
+toggleBookmarksBarVisibility();
+assertEq(window.__sgBookmarksBarMode, "new_tab_only", "toggles back to new_tab_only");
+
+// F) renderBookmarksStrip populates both #ntp-bookmarks-strip and #chrome-bookmarks-strip
+renderBookmarksStrip();
+assertEq(ntpStrip.children.length, 2, "ntp strip renders folder + bookmark");
+assertEq(chromeStrip.children.length, 2, "chrome strip renders same folder + bookmark");
+chromeStrip.children[0].click();
+assertEq(openedPopovers.length, 1, "clicking chrome folder opens floating popover");
+assertEq(openedPopovers[0].kind, "bookmark_folder", "folder click opens bookmark_folder popover");
+chromeStrip.children[1].click();
+assertEq(openedUrls.length, 1, "clicking chrome bookmark opens URL in active tab");
+assertEq(openedUrls[0].url, "https://example.com", "opened URL matches bookmark");
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-03 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-03 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
