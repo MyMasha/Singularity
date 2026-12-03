@@ -2719,4 +2719,33 @@ if (cssProps["--v3-left-inset"] !== "0px" || cssProps["--v3-split-top-offset"] !
     }
 }
 
+#[test]
+fn test_bug09_split_right_picker_uses_left_inset_var() {
+    let css = read_repo_file("assets/ui/styles.css");
+    let needle = "#v3-split-right-picker {";
+    let start = css
+        .find(needle)
+        .expect("missing CSS rule `#v3-split-right-picker {` in styles.css");
+    let body_start = start + needle.len();
+    let rel_end = css[body_start..]
+        .find('}')
+        .expect("unterminated CSS rule `#v3-split-right-picker` in styles.css");
+    let block = &css[body_start..body_start + rel_end];
+
+    assert!(
+        block.contains("width: calc((100vw - var(--v3-left-inset, 0px)) / 2);"),
+        "#v3-split-right-picker must compute its width from var(--v3-left-inset, 0px), got:\n{}",
+        block
+    );
+    assert!(
+        !block.contains("width: 50vw;"),
+        "#v3-split-right-picker must not hardcode `width: 50vw;`"
+    );
+
+    // Ensure embedded UI bundle reflects the updated stylesheet.
+    assert!(
+        SINGULARITY_UI_HTML.contains("width: calc((100vw - var(--v3-left-inset, 0px)) / 2);")
+    );
+}
+
 
