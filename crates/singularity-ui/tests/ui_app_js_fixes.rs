@@ -1552,6 +1552,135 @@ const document = {{
     }
 }
 
+#[test]
+fn test_bug_01_open_popover_downloads_delegates_before_overlay_scrim() {
+    let js = app_js();
+    let open_pop_fn = slice_between(
+        &js,
+        "async function openPopover(kind) {",
+        "async function openReaderPreview() {",
+    );
+
+    let delegate_pos = open_pop_fn
+        .find("if (kind === \"downloads\" && typeof window.__sgOpenFloatingPopover === \"function\")")
+        .expect("downloads floating popover delegation check missing in openPopover");
+    let open_add_pos = open_pop_fn
+        .find("pop.classList.add(\"open\");")
+        .expect("pop.classList.add(\"open\") missing in openPopover");
+    let sync_overlay_pos = open_pop_fn
+        .find("syncOverlayState(false);")
+        .expect("syncOverlayState(false) missing in openPopover");
+    assert!(
+        delegate_pos < open_add_pos && delegate_pos < sync_overlay_pos,
+        "downloads delegation in openPopover must run BEFORE pop.classList.add(\"open\") and syncOverlayState(false)"
+    );
+    assert!(
+        !open_pop_fn[open_add_pos..].contains("return;"),
+        "openPopover must not return early after adding .open to #v3-popover-panel"
+    );
+
+    // Runtime Node behavioral probe executing extracted openPopover
+    let probe = format!(
+        r#"
+let delegatedCalls = [];
+let syncOverlayCalls = [];
+let closeAllCalls = [];
+let apiCalls = [];
+let openAddCount = 0;
+
+const classSet = new Set();
+const pop = {{
+  dataset: {{}},
+  textContent: "",
+  children: [],
+  classList: {{
+    contains: (c) => classSet.has(c),
+    add: (c) => {{ if (c === "open") openAddCount++; classSet.add(c); }},
+    remove: (c) => classSet.delete(c),
+  }},
+  appendChild: (node) => {{ pop.children.push(node); return node; }},
+}};
+const downloadsBtn = {{ id: "btn-v3-downloads" }};
+const byId = (id) => (id === "v3-popover-panel" ? pop : id === "btn-v3-downloads" ? downloadsBtn : null);
+const mk = (tag, cls, text) => ({{
+  tag,
+  className: cls || "",
+  textContent: text || "",
+  style: {{}},
+  children: [],
+  addEventListener: () => {{}},
+  appendChild(c) {{ this.children.push(c); return c; }},
+}});
+const closeAllV3Popups = (silent) => {{
+  closeAllCalls.push(silent);
+  classSet.delete("open");
+  syncOverlayState(!!silent);
+}};
+const syncOverlayState = (silent) => {{ syncOverlayCalls.push(silent); }};
+const apiJson = async (url) => {{
+  apiCalls.push(url);
+  return {{ active_count: 1, queued_count: 0, records: [{{ filename: "a.bin", state: "done" }}] }};
+}};
+const getActiveTab = () => ({{ url: "https://singularity.browser" }});
+const showToast = () => {{}};
+
+const window = {{
+  __sgOpenFloatingPopover: (anchor, kind, w, h, payload) => {{
+    delegatedCalls.push({{ anchor, kind, w, h, payload }});
+  }},
+}};
+
+{open_pop_fn}
+
+(async () => {{
+  // 1. Native floating popover available: openPopover("downloads") delegates cleanly
+  //    without ever adding .open to #v3-popover-panel or calling syncOverlayState.
+  await openPopover("downloads");
+  if (delegatedCalls.length !== 1) {{
+    throw new Error("Expected 1 delegated call, got: " + delegatedCalls.length);
+  }}
+  if (delegatedCalls[0].anchor !== downloadsBtn || delegatedCalls[0].kind !== "downloads" || delegatedCalls[0].w !== 410 || delegatedCalls[0].h !== 490) {{
+    throw new Error("Unexpected delegation args: " + JSON.stringify(delegatedCalls[0]));
+  }}
+  if (openAddCount !== 0 || pop.classList.contains("open")) {{
+    throw new Error("openPopover('downloads') must never add .open to #v3-popover-panel when delegating");
+  }}
+  if (syncOverlayCalls.length !== 0) {{
+    throw new Error("openPopover('downloads') must never call syncOverlayState when delegating: " + JSON.stringify(syncOverlayCalls));
+  }}
+  if (closeAllCalls.length !== 0) {{
+    throw new Error("openPopover('downloads') must not call closeAllV3Popups when delegating");
+  }}
+  if (apiCalls.length !== 0) {{
+    throw new Error("openPopover('downloads') must not fetch inline /api/downloads/list when delegating");
+  }}
+
+  // 2. Fallback when __sgOpenFloatingPopover is unavailable: opens inline panel and fetches downloads
+  window.__sgOpenFloatingPopover = undefined;
+  await openPopover("downloads");
+  if (!pop.classList.contains("open") || pop.dataset.kind !== "downloads") {{
+    throw new Error("Fallback downloads popover should open #v3-popover-panel");
+  }}
+  if (syncOverlayCalls[syncOverlayCalls.length - 1] !== false) {{
+    throw new Error("Fallback downloads popover should call syncOverlayState(false)");
+  }}
+  if (apiCalls.length !== 1 || apiCalls[0] !== "/api/downloads/list") {{
+    throw new Error("Fallback downloads popover should fetch /api/downloads/list");
+  }}
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-01 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 
 
 
