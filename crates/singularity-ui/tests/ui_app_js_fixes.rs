@@ -7958,4 +7958,300 @@ let mainMenuZoomSyncPendingAt = 0;
     );
 }
 
+#[test]
+fn test_feat13_permission_prompt_popover_and_settings_manager() {
+    let body_html = read_ui_asset("assets/ui/body.html");
+    let js = app_js();
+
+    // 1. Verify #pane-mullvad contains the Site Permissions card with all filters + reset-all button
+    let mullvad_pane = slice_between(&body_html, "id=\"pane-mullvad\"", "id=\"pane-settings\"");
+    assert!(
+        mullvad_pane.contains("id=\"shields-permissions-section\"")
+            && mullvad_pane.contains("id=\"sh-perms-filter-bar\"")
+            && mullvad_pane.contains("id=\"sh-perms-sites-list\"")
+            && mullvad_pane.contains("id=\"btn-sh-perms-reset-all\""),
+        "#pane-mullvad must include Site Permissions section, filter bar, sites list, and reset-all button"
+    );
+    for filter_key in [
+        "data-perm-filter=\"all\"",
+        "data-perm-filter=\"camera\"",
+        "data-perm-filter=\"microphone\"",
+        "data-perm-filter=\"notifications\"",
+        "data-perm-filter=\"geolocation\"",
+        "data-perm-filter=\"clipboard_read\"",
+        "data-perm-filter=\"autoplay\"",
+    ] {
+        assert!(
+            mullvad_pane.contains(filter_key),
+            "#sh-perms-filter-bar missing filter button {filter_key}"
+        );
+    }
+
+    // 2. Verify msg.permission_prompt dispatch and #btn-site-info anchoring in app.js
+    assert!(
+        js.contains("if (msg.permission_prompt)") && js.contains("window.__sgOnPermissionPrompt(msg.permission_prompt)"),
+        "__sgSync must dispatch msg.permission_prompt to window.__sgOnPermissionPrompt"
+    );
+    let on_prompt_slice = slice_between(
+        &js,
+        "function formatPermissionKindLabel(kind)",
+        "// 2. DOWNLOADS TOOLBAR RING",
+    );
+    assert!(
+        on_prompt_slice.contains("byId(\"btn-site-info\")")
+            && on_prompt_slice.contains("\"permission_prompt\""),
+        "__sgOnPermissionPrompt must anchor permission_prompt floating popover under #btn-site-info"
+    );
+
+    // 3. Extract permission_prompt popover branch and settings permissions manager for behavioral execution in Node
+    let perm_popover_branch = slice_between(
+        &js,
+        "else if (kind === \"permission_prompt\") {",
+        "if (mySeq !== popoverRenderSeq) return;",
+    );
+    let settings_perms_slice = slice_between(
+        &js,
+        "let sitePermissionsAllCache = { sites: [], default_policies: {} };",
+        "function renderVaultNeverSaveSettings()",
+    );
+
+    let probe = format!(
+        r#"
+class FakeNode {{
+  constructor(tag, cls = "", txt = "") {{
+    this.tagName = String(tag || "div").toUpperCase();
+    this.className = cls || "";
+    this.textContent = txt || "";
+    this.childNodes = [];
+    this.dataset = {{}};
+    this.style = {{}};
+    this.attrs = {{}};
+    this.listeners = {{}};
+    this.isConnected = true;
+    const self = this;
+    this.classList = {{
+      add: (c) => {{ if (!self.classList.contains(c)) self.className = (self.className + " " + c).trim(); }},
+      remove: (c) => {{ self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" "); }},
+      contains: (c) => self.className.split(/\s+/).includes(c),
+      toggle: (c, force) => {{
+        const on = force !== undefined ? !!force : !self.classList.contains(c);
+        if (on) self.classList.add(c); else self.classList.remove(c);
+        return on;
+      }}
+    }};
+  }}
+  appendChild(c) {{ this.childNodes.push(c); return c; }}
+  replaceChildren(...nodes) {{ this.childNodes = nodes.slice(); }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }}
+  async dispatch(ev, payload) {{
+    for (const fn of (this.listeners[ev] || [])) {{
+      await fn(payload || {{ preventDefault(){{}}, stopImmediatePropagation(){{}}, stopPropagation(){{}} }});
+    }}
+  }}
+  findAll(pred, out = []) {{
+    if (pred(this)) out.push(this);
+    for (const c of this.childNodes) if (c && typeof c.findAll === "function") c.findAll(pred, out);
+    return out;
+  }}
+  querySelectorAll(sel) {{
+    if (sel === "button[data-perm-filter]") {{
+      return this.findAll((n) => n.tagName === "BUTTON" && n.dataset.permFilter !== undefined);
+    }}
+    return [];
+  }}
+  allText() {{
+    return [this.textContent, ...this.childNodes.map((c) => (c && c.allText ? c.allText() : ""))].join(" ");
+  }}
+}}
+
+const el = (tag, cls, txt) => new FakeNode(tag, cls, txt);
+const L = (en, fr) => fr;
+const window = {{}};
+const docListeners = {{}};
+const document = {{
+  addEventListener: (ev, fn) => {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
+  removeEventListener: (ev, fn) => {{
+    if (!docListeners[ev]) return;
+    docListeners[ev] = docListeners[ev].filter((f) => f !== fn);
+  }}
+}};
+
+let IS_POPOVER_MODE = true;
+let activeTabId = 42;
+const nativeIpcCalls = [];
+const popoverActionCalls = [];
+const openedPopovers = [];
+const hasNativeIpc = () => true;
+const sendNativeIpc = (msg) => nativeIpcCalls.push(msg);
+const sendPopoverAction = (action, payload, close) => popoverActionCalls.push({{ action, payload, close }});
+const openFloatingPopover = (anchor, kind, w, h, payload, opts) => openedPopovers.push({{ anchor, kind, w, h, payload, opts }});
+
+const btnSiteInfo = el("button");
+const sitesListEl = el("div");
+const summaryEl = el("div");
+const filterBarEl = el("div");
+for (const fk of ["all", "camera", "microphone", "notifications", "geolocation", "clipboard_read", "autoplay"]) {{
+  const b = el("button", "v3-chip-btn", fk);
+  b.dataset.permFilter = fk;
+  filterBarEl.appendChild(b);
+}}
+const byIdMap = {{
+  "btn-site-info": btnSiteInfo,
+  "sh-perms-sites-list": sitesListEl,
+  "sh-perms-summary": summaryEl,
+  "sh-perms-filter-bar": filterBarEl
+}};
+const byId = (id) => byIdMap[id] || null;
+const setBoundedMapEntry = () => {{}};
+const passwordPromptByTab = new Map();
+const syncOmnibarRightIndicators = () => {{}};
+
+{on_prompt_slice}
+
+// A. __sgOnPermissionPrompt anchors under #btn-site-info with autoDismiss: false
+window.__sgOnPermissionPrompt({{
+  tab_id: 7,
+  prompt_id: 99,
+  origin: "https://meet.example.com",
+  kinds: ["camera", "microphone"]
+}});
+if (openedPopovers.length !== 1 || openedPopovers[0].kind !== "permission_prompt" || openedPopovers[0].anchor !== btnSiteInfo || openedPopovers[0].opts.autoDismiss !== false) {{
+  throw new Error("Expected permission_prompt anchored under #btn-site-info: " + JSON.stringify(openedPopovers));
+}}
+
+// B. Render permission_prompt popover & test all 3 buttons + X close + Escape cancel
+const runPromptCase = async (actionFn) => {{
+  nativeIpcCalls.length = 0;
+  const header = el("div", "sg-pop-header");
+  const body = el("div", "sg-pop-body");
+  const kind = "permission_prompt";
+  const p = {{ prompt_id: 101, origin: "https://meet.example.com", kinds: ["camera", "microphone"] }};
+  if (false) {{
+  }} {perm_popover_branch}
+  const txt = body.allText();
+  if (!txt.includes("https://meet.example.com souhaite utiliser : Caméra, Micro")) {{
+    throw new Error("Unexpected prompt message: " + txt);
+  }}
+  await actionFn({{ header, body }});
+  return nativeIpcCalls.slice();
+}};
+
+(async () => {{
+  // 1. Autoriser -> allow, remember: true
+  const allowCalls = await runPromptCase(async ({{ body }}) => {{
+    const btn = body.findAll((n) => n.dataset.permAction === "allow")[0];
+    await btn.dispatch("click");
+    await btn.dispatch("click"); // idempotent second click must not double-emit
+  }});
+  const allowDecision = allowCalls.filter((c) => c.cmd === "permission_prompt_decision");
+  if (allowDecision.length !== 1 || allowDecision[0].decision !== "allow" || allowDecision[0].remember !== true || allowDecision[0].prompt_id !== 101) {{
+    throw new Error("Expected single allow/remember:true IPC call, got: " + JSON.stringify(allowCalls));
+  }}
+
+  // 2. Autoriser cette fois -> allow, remember: false
+  const onceCalls = await runPromptCase(async ({{ body }}) => {{
+    const btn = body.findAll((n) => n.dataset.permAction === "allow_once")[0];
+    await btn.dispatch("click");
+  }});
+  const onceDecision = onceCalls.filter((c) => c.cmd === "permission_prompt_decision");
+  if (onceDecision.length !== 1 || onceDecision[0].decision !== "allow" || onceDecision[0].remember !== false) {{
+    throw new Error("Expected allow/remember:false IPC call, got: " + JSON.stringify(onceCalls));
+  }}
+
+  // 3. Bloquer -> deny, remember: true
+  const denyCalls = await runPromptCase(async ({{ body }}) => {{
+    const btn = body.findAll((n) => n.dataset.permAction === "deny")[0];
+    await btn.dispatch("click");
+  }});
+  const denyDecision = denyCalls.filter((c) => c.cmd === "permission_prompt_decision");
+  if (denyDecision.length !== 1 || denyDecision[0].decision !== "deny" || denyDecision[0].remember !== true) {{
+    throw new Error("Expected deny/remember:true IPC call, got: " + JSON.stringify(denyCalls));
+  }}
+
+  // 4. Close button X -> dismiss, remember: false
+  const xCalls = await runPromptCase(async ({{ header }}) => {{
+    const closeBtn = header.findAll((n) => n.tagName === "BUTTON")[0];
+    await closeBtn.dispatch("click");
+  }});
+  const xDecision = xCalls.filter((c) => c.cmd === "permission_prompt_decision");
+  if (xDecision.length !== 1 || xDecision[0].decision !== "dismiss" || xDecision[0].remember !== false) {{
+    throw new Error("Expected dismiss/remember:false on X close, got: " + JSON.stringify(xCalls));
+  }}
+
+  // 5. Escape cancel hook -> dismiss, remember: false
+  const escCalls = await runPromptCase(async () => {{
+    if (typeof window.__sgCancelActivePermissionPrompt !== "function") {{
+      throw new Error("Expected __sgCancelActivePermissionPrompt hook");
+    }}
+    window.__sgCancelActivePermissionPrompt();
+  }});
+  const escDecision = escCalls.filter((c) => c.cmd === "permission_prompt_decision");
+  if (escDecision.length !== 1 || escDecision[0].decision !== "dismiss" || escDecision[0].remember !== false) {{
+    throw new Error("Expected dismiss/remember:false on Escape, got: " + JSON.stringify(escCalls));
+  }}
+
+  // C. Settings Permissions manager: load /api/permissions/all, filter by type, modify decision, reset site
+  IS_POPOVER_MODE = false;
+  const fetched = [];
+  const posted = [];
+  const apiFetch = async (url) => {{
+    fetched.push(url);
+    return {{
+      json: async () => ({{
+        ok: true,
+        sites: [
+          {{ origin: "https://meet.example.com", grants: {{ camera: {{ decision: "allow" }}, microphone: {{ decision: "deny" }} }} }},
+          {{ origin: "https://news.example.org", grants: {{ notifications: {{ decision: "ask" }} }} }}
+        ],
+        default_policies: {{ camera: "ask", autoplay: "deny" }}
+      }})
+    }};
+  }};
+  const apiPost = async (url, payload) => {{
+    posted.push({{ url, payload }});
+    return {{ json: async () => ({{ ok: true }}) }};
+  }};
+
+  {settings_perms_slice}
+
+  await loadSitePermissionsSettings();
+  if (!fetched.includes("/api/permissions/all")) {{
+    throw new Error("Expected GET /api/permissions/all, got: " + JSON.stringify(fetched));
+  }}
+  if (sitesListEl.childNodes.length !== 3) {{
+    throw new Error("Expected 3 permission rows for filter 'all', got " + sitesListEl.childNodes.length);
+  }}
+
+  activeSitePermFilter = "camera";
+  renderSitePermissionsSettings();
+  if (sitesListEl.childNodes.length !== 1 || sitesListEl.childNodes[0].dataset.permissionKind !== "camera") {{
+    throw new Error("Expected 1 camera row after filtering");
+  }}
+
+  const blockBtn = sitesListEl.childNodes[0].findAll((n) => n.dataset.decision === "deny")[0];
+  await blockBtn.dispatch("click");
+  if (!posted.some((p) => p.url === "/api/permissions/set" && p.payload.origin === "https://meet.example.com" && p.payload.kind === "camera" && p.payload.decision === "deny")) {{
+    throw new Error("Expected POST /api/permissions/set when modifying decision in settings: " + JSON.stringify(posted));
+  }}
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-13 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-13 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 

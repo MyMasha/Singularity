@@ -527,6 +527,17 @@
     cd_chk_tokens_desc: "Supprime les sauvegardes chiffrées de session dans Roaming.",
     cd_btn_confirm: "Effacer les données",
     btn_cancel: "Annuler",
+    sh_perms_section_title: "Permissions des sites",
+    sh_perms_title: "Permissions par site",
+    sh_perms_desc: "Gérez l'accès à la caméra, au micro, aux notifications, à la géolocalisation, au presse-papiers et à l'autoplay par site.",
+    sh_perms_reset_all: "Tout réinitialiser",
+    sh_perms_filter_all: "Tous",
+    sh_perms_filter_camera: "Caméra",
+    sh_perms_filter_microphone: "Micro",
+    sh_perms_filter_notifications: "Notifications",
+    sh_perms_filter_geolocation: "Géolocalisation",
+    sh_perms_filter_clipboard: "Presse-papiers",
+    sh_perms_filter_autoplay: "Autoplay",
     opt_aggressive: "Agressif",
     opt_standard: "Standard",
     opt_strict: "Strict",
@@ -6153,6 +6164,12 @@
     if (msg.password_save_prompt) {
       if (typeof window.__sgOnPasswordSavePrompt === "function") {
         window.__sgOnPasswordSavePrompt(msg.password_save_prompt);
+      }
+      return;
+    }
+    if (msg.permission_prompt) {
+      if (typeof window.__sgOnPermissionPrompt === "function") {
+        window.__sgOnPermissionPrompt(msg.permission_prompt);
       }
       return;
     }
@@ -16321,6 +16338,47 @@
       }
     };
 
+    function formatPermissionKindLabel(kind) {
+      const k = String(kind || "").trim().toLowerCase();
+      switch (k) {
+        case "camera": return L("Camera", "Caméra");
+        case "microphone": return L("Microphone", "Micro");
+        case "notifications": return L("Notifications", "Notifications");
+        case "geolocation": return L("Geolocation", "Géolocalisation");
+        case "clipboard_read": return L("Clipboard", "Presse-papiers");
+        case "clipboard_write": return L("Clipboard (write)", "Presse-papiers (écriture)");
+        case "autoplay": return L("Autoplay", "Autoplay");
+        case "screen_share": return L("Screen sharing", "Partage d'écran");
+        case "web_midi": return L("MIDI devices", "Appareils MIDI");
+        case "local_fonts": return L("Local fonts", "Polices locales");
+        case "persistent_storage": return L("Persistent storage", "Stockage persistant");
+        case "window_management": return L("Window management", "Gestion des fenêtres");
+        case "local_network_access": return L("Local network", "Réseau local");
+        case "sensors": return L("Sensors", "Capteurs");
+        case "popups": return L("Pop-ups", "Fenêtres pop-up");
+        case "web_usb": return L("USB devices", "Périphériques USB");
+        case "web_bluetooth": return L("Bluetooth", "Bluetooth");
+        case "web_hid": return L("HID devices", "Périphériques HID");
+        case "web_serial": return L("Serial ports", "Ports série");
+        default: return k || L("Permission", "Permission");
+      }
+    }
+
+    window.__sgOnPermissionPrompt = (prompt) => {
+      if (!prompt || !prompt.origin) return;
+      const anchor = byId("btn-site-info") || byId("url-input");
+      const kinds = Array.isArray(prompt.kinds) ? prompt.kinds : [];
+      const estHeight = Math.min(340, Math.max(220, 186 + kinds.length * 24));
+      if (anchor) {
+        openFloatingPopover(anchor, "permission_prompt", 364, estHeight, {
+          tab_id: Number(prompt.tab_id || activeTabId || 0),
+          prompt_id: Number(prompt.prompt_id || 0),
+          origin: String(prompt.origin || ""),
+          kinds
+        }, { alignLeft: true, autoDismiss: false, forceReopen: true });
+      }
+    };
+
     // ------------------------------------------------------------------------
     // 2. DOWNLOADS TOOLBAR RING & LIVE UPDATES
     // ------------------------------------------------------------------------
@@ -18774,6 +18832,118 @@
         });
         body.appendChild(resetBtn);
       }
+      // --- POPOVER: SITE PERMISSION PROMPT (FEAT-13) ---
+      else if (kind === "permission_prompt") {
+        const originStr = String(p.origin || "").trim();
+        const promptId = Number(p.prompt_id || 0);
+        const kindsArr = Array.isArray(p.kinds)
+          ? p.kinds.map((k) => String(k || "").trim()).filter(Boolean)
+          : [];
+        const labels = kindsArr.map((k) => formatPermissionKindLabel(k));
+        const kindsSummary = labels.length ? labels.join(", ") : L("site capabilities", "des autorisations");
+        let resolved = false;
+
+        const dispatchDecision = (decision, remember) => {
+          if (resolved) return;
+          resolved = true;
+          window.__sgCancelActivePermissionPrompt = null;
+          const outPayload = {
+            prompt_id: promptId,
+            origin: originStr,
+            kinds: kindsArr,
+            decision,
+            remember: !!remember
+          };
+          if (IS_POPOVER_MODE && hasNativeIpc()) {
+            sendNativeIpc(Object.assign({ cmd: "permission_prompt_decision" }, outPayload));
+            sendNativeIpc({ cmd: "close_floating_popover" });
+          } else {
+            sendPopoverAction("permission_prompt_decision", outPayload, true);
+          }
+        };
+
+        const cancelPermissionPrompt = () => {
+          dispatchDecision("dismiss", false);
+        };
+        window.__sgCancelActivePermissionPrompt = cancelPermissionPrompt;
+
+        const permCloseBtn = el("button", "sg-dl-act", "✕");
+        permCloseBtn.type = "button";
+        permCloseBtn.title = L("Dismiss", "Fermer");
+        permCloseBtn.addEventListener("click", () => cancelPermissionPrompt());
+
+        const titleWrap = el("div", "sg-pop-title");
+        titleWrap.appendChild(el("span", "", L("Permission request", "Demande d'autorisation")));
+        header.appendChild(titleWrap);
+        header.appendChild(permCloseBtn);
+
+        const card = el("div", "sg-pop-card");
+        card.style.cssText = "display:flex;flex-direction:column;gap:10px;";
+        const promptMsg = el(
+          "div",
+          "sg-pop-sub",
+          L(
+            `${originStr} wants to use: ${kindsSummary}`,
+            `${originStr} souhaite utiliser : ${kindsSummary}`
+          )
+        );
+        promptMsg.style.cssText = "font-size:12.5px;color:var(--text-primary);line-height:1.45;word-break:break-word;";
+        card.appendChild(promptMsg);
+
+        if (labels.length) {
+          const chipsWrap = el("div", "");
+          chipsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+          labels.forEach((lbl, idx) => {
+            const chip = el("span", "sg-domain-chip", lbl);
+            chip.dataset.permissionKind = kindsArr[idx] || "";
+            chipsWrap.appendChild(chip);
+          });
+          card.appendChild(chipsWrap);
+        }
+
+        const btnCol = el("div", "");
+        btnCol.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-top:4px;";
+
+        const btnAllow = el("button", "btn-gold", L("Allow", "Autoriser"));
+        btnAllow.type = "button";
+        btnAllow.dataset.permAction = "allow";
+        btnAllow.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
+        btnAllow.addEventListener("click", () => dispatchDecision("allow", true));
+
+        const btnOnce = el("button", "btn-subtle", L("Allow this time", "Autoriser cette fois"));
+        btnOnce.type = "button";
+        btnOnce.dataset.permAction = "allow_once";
+        btnOnce.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
+        btnOnce.addEventListener("click", () => dispatchDecision("allow", false));
+
+        const btnBlock = el("button", "btn-subtle btn-danger", L("Block", "Bloquer"));
+        btnBlock.type = "button";
+        btnBlock.dataset.permAction = "deny";
+        btnBlock.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
+        btnBlock.addEventListener("click", () => dispatchDecision("deny", true));
+
+        btnCol.appendChild(btnAllow);
+        btnCol.appendChild(btnOnce);
+        btnCol.appendChild(btnBlock);
+        card.appendChild(btnCol);
+        body.appendChild(card);
+
+        if (!IS_POPOVER_MODE) {
+          const onInlineEsc = (ev) => {
+            if (!card.isConnected) {
+              document.removeEventListener("keydown", onInlineEsc, true);
+              return;
+            }
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+              document.removeEventListener("keydown", onInlineEsc, true);
+              cancelPermissionPrompt();
+            }
+          };
+          document.addEventListener("keydown", onInlineEsc, true);
+        }
+      }
 
       // --- POPOVER: VAULT CLICK-TO-AUTOFILL ---
       else if (kind === "vault_autofill") {
@@ -18934,6 +19104,7 @@
       popoverRenderSeq++;
       currentPopoverKind = "";
       currentPopoverPayload = null;
+      window.__sgCancelActivePermissionPrompt = null;
       closeAllCustomSelectMenus();
       const root = byId("floating-popover-root");
       if (root) root.textContent = "";
@@ -18946,6 +19117,10 @@
           e.preventDefault();
           e.stopImmediatePropagation();
           e.stopPropagation();
+          if (currentPopoverKind === "permission_prompt" && typeof window.__sgCancelActivePermissionPrompt === "function") {
+            window.__sgCancelActivePermissionPrompt();
+            return;
+          }
           sendNativeIpc({ cmd: "close_floating_popover" });
           return;
         }
@@ -18963,6 +19138,28 @@
     async function handlePopoverActionInMain(action, payload) {
       const p = payload || {};
       switch (action) {
+        case "permission_prompt_decision":
+          if (hasNativeIpc()) {
+            sendNativeIpc({
+              cmd: "permission_prompt_decision",
+              prompt_id: Number(p.prompt_id || 0),
+              origin: String(p.origin || ""),
+              kinds: Array.isArray(p.kinds) ? p.kinds : [],
+              decision: String(p.decision || "dismiss"),
+              remember: !!p.remember
+            });
+          } else if (p.remember && p.origin && Array.isArray(p.kinds) && (p.decision === "allow" || p.decision === "deny")) {
+            Promise.all(p.kinds.map((k) => apiPost("/api/permissions/set", {
+              origin: String(p.origin),
+              kind: String(k),
+              decision: String(p.decision)
+            }).catch(() => {}))).then(() => {
+              if (typeof window.__sgLoadSitePermissionsSettings === "function") {
+                window.__sgLoadSitePermissionsSettings();
+              }
+            });
+          }
+          break;
         case "navigate":
           if (p.url) openUrlInActiveTab(p.url, p.title || "");
           break;
@@ -19629,6 +19826,149 @@
       }
     }
     window.__sgLoadPrivacyCookies = loadPrivacyCookiesPanel;
+    let sitePermissionsAllCache = { sites: [], default_policies: {} };
+    let activeSitePermFilter = "all";
+    let sitePermissionsLoading = false;
+
+    function renderSitePermissionsSettings() {
+      const box = byId("sh-perms-sites-list");
+      if (!box) return;
+      const filterBar = byId("sh-perms-filter-bar");
+      if (filterBar) {
+        filterBar.querySelectorAll("button[data-perm-filter]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.permFilter === activeSitePermFilter);
+        });
+      }
+
+      const sites = Array.isArray(sitePermissionsAllCache.sites) ? sitePermissionsAllCache.sites : [];
+      const rows = [];
+      sites.forEach((siteObj) => {
+        const origin = String((siteObj && siteObj.origin) || "").trim();
+        const grants = (siteObj && siteObj.grants && typeof siteObj.grants === "object") ? siteObj.grants : {};
+        if (!origin) return;
+        Object.keys(grants).forEach((kind) => {
+          const entry = grants[kind];
+          if (!entry || typeof entry.decision !== "string") return;
+          const matchesFilter = activeSitePermFilter === "all"
+            || kind === activeSitePermFilter
+            || (activeSitePermFilter === "clipboard_read" && kind === "clipboard_write");
+          if (!matchesFilter) return;
+          rows.push({ origin, kind, decision: entry.decision });
+        });
+      });
+
+      const sumEl = byId("sh-perms-summary");
+      if (sumEl) {
+        sumEl.textContent = sites.length
+          ? L(
+              `${sites.length} site(s) with custom permissions · ${rows.length} rule(s) shown`,
+              `${sites.length} site(s) configuré(s) · ${rows.length} permission(s) affichée(s)`
+            )
+          : L(
+              "Manage camera, microphone, notifications, location, clipboard and autoplay access per website.",
+              "Gérez l'accès à la caméra, au micro, aux notifications, à la géolocalisation, au presse-papiers et à l'autoplay par site."
+            );
+      }
+
+      box.replaceChildren();
+      if (!rows.length) {
+        box.appendChild(el("div", "sg-row-desc", L(
+          "No custom site permissions for this filter.",
+          "Aucune permission personnalisée pour ce filtre."
+        )));
+        return;
+      }
+
+      const decisions = [
+        { id: "ask", label: L("Ask", "Demander") },
+        { id: "allow", label: L("Allow", "Autoriser") },
+        { id: "deny", label: L("Block", "Bloquer") }
+      ];
+
+      rows.forEach((item) => {
+        const row = el("div", "token-row sg-site-perm-settings-row");
+        row.dataset.origin = item.origin;
+        row.dataset.permissionKind = item.kind;
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;flex-wrap:wrap;";
+
+        const left = el("div", "");
+        left.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;";
+        left.appendChild(el("div", "sg-row-title", item.origin));
+        left.appendChild(el("div", "sg-row-desc", formatPermissionKindLabel(item.kind)));
+
+        const right = el("div", "");
+        right.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0;";
+        const seg = el("div", "sg-pop-seg");
+        let activeDec = item.decision;
+        const segBtns = [];
+        const paintSeg = () => {
+          segBtns.forEach(({ id, btn }) => {
+            btn.classList.toggle("active", id === activeDec);
+            btn.setAttribute("aria-pressed", id === activeDec ? "true" : "false");
+          });
+        };
+        decisions.forEach((dec) => {
+          const b = el("button", "", dec.label);
+          b.type = "button";
+          b.dataset.decision = dec.id;
+          b.addEventListener("click", async () => {
+            activeDec = dec.id;
+            paintSeg();
+            const res = await apiPost("/api/permissions/set", {
+              origin: item.origin,
+              kind: item.kind,
+              decision: dec.id
+            }).then((x) => x.json()).catch(() => ({ ok: false }));
+            if (res && res.ok !== false) {
+              const targetSite = sites.find((s) => s && s.origin === item.origin);
+              if (targetSite && targetSite.grants && targetSite.grants[item.kind]) {
+                targetSite.grants[item.kind].decision = dec.id;
+              }
+            }
+          });
+          segBtns.push({ id: dec.id, btn: b });
+          seg.appendChild(b);
+        });
+        paintSeg();
+
+        const rmBtn = el("button", "btn-subtle sg-btn-sm", "×");
+        rmBtn.type = "button";
+        rmBtn.title = L("Reset site permissions", "Réinitialiser ce site");
+        rmBtn.addEventListener("click", async () => {
+          await apiPost("/api/permissions/reset_site", { origin: item.origin }).catch(() => {});
+          await loadSitePermissionsSettings();
+        });
+
+        right.appendChild(seg);
+        right.appendChild(rmBtn);
+        row.appendChild(left);
+        row.appendChild(right);
+        box.appendChild(row);
+      });
+    }
+
+    async function loadSitePermissionsSettings() {
+      if (sitePermissionsLoading || IS_POPOVER_MODE) return;
+      const box = byId("sh-perms-sites-list");
+      if (!box) return;
+      sitePermissionsLoading = true;
+      try {
+        const res = await apiFetch("/api/permissions/all").then((x) => x.json()).catch(() => null);
+        if (res && typeof res === "object") {
+          sitePermissionsAllCache = {
+            sites: Array.isArray(res.sites) ? res.sites : [],
+            default_policies: (res.default_policies && typeof res.default_policies === "object")
+              ? res.default_policies
+              : {}
+          };
+          renderSitePermissionsSettings();
+        }
+      } finally {
+        sitePermissionsLoading = false;
+      }
+    }
+    window.__sgLoadSitePermissionsSettings = loadSitePermissionsSettings;
+    window.__sgRenderSitePermissionsSettings = renderSitePermissionsSettings;
 
     function renderVaultNeverSaveSettings() {
       const box = byId("vault-never-save-list");
@@ -20387,6 +20727,7 @@
         }
         loadShieldsFilterListsAndCustomRules();
         loadPrivacyCookiesPanel();
+        loadSitePermissionsSettings();
       } else if (sectionHint === "vault" && dirtyExtVault) {
         renderVaultNeverSaveSettings();
         dirtyExtVault = false;
@@ -20397,6 +20738,7 @@
         if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; }
         loadShieldsFilterListsAndCustomRules();
         loadPrivacyCookiesPanel();
+        loadSitePermissionsSettings();
       }
     }
     window.__sgFlushExtendedSettings = flushExtendedSettingsIfDirty;
@@ -20699,6 +21041,22 @@
       });
       byId("btn-priv-open-clear-data")?.addEventListener("click", () => {
         openClearDataModal();
+      });
+
+      // Site Permissions Settings controls (FEAT-13)
+      byId("sh-perms-filter-bar")?.querySelectorAll("button[data-perm-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeSitePermFilter = String(btn.dataset.permFilter || "all");
+          renderSitePermissionsSettings();
+        });
+      });
+      byId("btn-sh-perms-reset-all")?.addEventListener("click", async () => {
+        const res = await apiPost("/api/permissions/reset_all", {}).then((x) => x.json()).catch(() => ({ ok: false }));
+        if (res && res.ok !== false) {
+          sitePermissionsAllCache.sites = [];
+          renderSitePermissionsSettings();
+          showToast(L("All site permissions reset", "Toutes les permissions des sites ont été réinitialisées"));
+        }
       });
 
       // Keybind filter & Reset All

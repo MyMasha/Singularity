@@ -299,6 +299,12 @@ pub enum CefCallbackEvent {
         request_id: String,
         html: String,
     },
+    PermissionRequested {
+        tab_id: u64,
+        prompt_id: u64,
+        origin: String,
+        kinds: Vec<String>,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -541,6 +547,18 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("tab_id", tab_id)
                 .field("request_id", request_id)
                 .field("html_len", &html.len())
+                .finish(),
+            Self::PermissionRequested {
+                tab_id,
+                prompt_id,
+                origin,
+                kinds,
+            } => f
+                .debug_struct("PermissionRequested")
+                .field("tab_id", tab_id)
+                .field("prompt_id", prompt_id)
+                .field("origin", origin)
+                .field("kinds", kinds)
                 .finish(),
         }
     }
@@ -4153,6 +4171,9 @@ wrap_life_span_handler! {
             // causes CEF to post `WM_CLOSE` to the top-level parent `tao` window, closing the ENTIRE
             // browser window when the user closes a single tab! Instead, schedule destruction of ONLY
             // this child browser's HWND on the UI thread and return 1 (`true`).
+            if self.cfg.tab_id != 0 {
+                cef_cancel_tab_permission_prompts(self.cfg.tab_id);
+            }
             let hwnd = browser
                 .and_then(|b| b.host())
                 .map(|h| h.window_handle().0 as isize)
@@ -6070,6 +6091,329 @@ wrap_find_handler! {
     }
 }
 
+const MAX_PENDING_PERMISSION_PROMPTS: usize = 32;
+const PENDING_PERMISSION_PROMPT_TTL_SECS: u64 = 60;
+
+static NEXT_PERMISSION_PROMPT_ID: AtomicU64 = AtomicU64::new(1);
+
+enum PendingCefPermissionCallback {
+    MediaAccess {
+        callback: MediaAccessCallback,
+        requested_permissions: u32,
+    },
+    PermissionPrompt {
+        callback: PermissionPromptCallback,
+    },
+}
+
+impl PendingCefPermissionCallback {
+    fn dismiss(self) {
+        match self {
+            Self::MediaAccess { callback, .. } => callback.cancel(),
+            Self::PermissionPrompt { callback } => {
+                callback.cont(PermissionRequestResult::DISMISS);
+            }
+        }
+    }
+
+    fn resolve(self, decision: &str) {
+        let norm = decision.trim().to_ascii_lowercase();
+        let allow = matches!(norm.as_str(), "allow" | "session_only" | "allow_once" | "once");
+        let deny = matches!(norm.as_str(), "deny" | "block");
+        match self {
+            Self::MediaAccess {
+                callback,
+                requested_permissions,
+            } => {
+                if allow {
+                    callback.cont(requested_permissions);
+                } else {
+                    callback.cancel();
+                }
+            }
+            Self::PermissionPrompt { callback } => {
+                if allow {
+                    callback.cont(PermissionRequestResult::ACCEPT);
+                } else if deny {
+                    callback.cont(PermissionRequestResult::DENY);
+                } else {
+                    callback.cont(PermissionRequestResult::DISMISS);
+                }
+            }
+        }
+    }
+}
+
+struct PendingCefPermissionPrompt {
+    tab_id: u64,
+    cef_prompt_id: Option<u64>,
+    origin: String,
+    kinds: Vec<String>,
+    created_at: std::time::Instant,
+    callback: PendingCefPermissionCallback,
+}
+
+thread_local! {
+    static PENDING_PERMISSION_PROMPTS: RefCell<HashMap<u64, PendingCefPermissionPrompt>> =
+        RefCell::new(HashMap::new());
+}
+
+fn prune_expired_permission_prompts_locked(map: &mut HashMap<u64, PendingCefPermissionPrompt>) {
+    let expired_ids: Vec<u64> = map
+        .iter()
+        .filter(|(_, entry)| entry.created_at.elapsed().as_secs() >= PENDING_PERMISSION_PROMPT_TTL_SECS)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in expired_ids {
+        if let Some(entry) = map.remove(&id) {
+            entry.callback.dismiss();
+        }
+    }
+}
+
+fn register_pending_permission_prompt(
+    tab_id: u64,
+    cef_prompt_id: Option<u64>,
+    origin: String,
+    kinds: Vec<String>,
+    callback: PendingCefPermissionCallback,
+) -> u64 {
+    let prompt_id = NEXT_PERMISSION_PROMPT_ID.fetch_add(1, Ordering::Relaxed);
+    PENDING_PERMISSION_PROMPTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        prune_expired_permission_prompts_locked(&mut map);
+        while map.len() >= MAX_PENDING_PERMISSION_PROMPTS {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, e)| e.created_at)
+                .map(|(&id, _)| id);
+            if let Some(old_id) = oldest {
+                if let Some(evicted) = map.remove(&old_id) {
+                    evicted.callback.dismiss();
+                }
+            } else {
+                break;
+            }
+        }
+        map.insert(
+            prompt_id,
+            PendingCefPermissionPrompt {
+                tab_id,
+                cef_prompt_id,
+                origin,
+                kinds,
+                created_at: std::time::Instant::now(),
+                callback,
+            },
+        );
+    });
+    prompt_id
+}
+
+fn remove_pending_permission_prompt_by_cef_id(cef_prompt_id: u64) {
+    PENDING_PERMISSION_PROMPTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        prune_expired_permission_prompts_locked(&mut map);
+        let match_id = map
+            .iter()
+            .find(|(_, e)| e.cef_prompt_id == Some(cef_prompt_id))
+            .map(|(&id, _)| id);
+        if let Some(id) = match_id {
+            let _ = map.remove(&id);
+        }
+    });
+}
+
+/// Resolves a pending CEF permission prompt on the CEF UI thread and returns its
+/// authoritative `(origin, kinds)` if the prompt was still active.
+pub fn cef_resolve_permission_prompt(prompt_id: u64, decision: &str) -> Option<(String, Vec<String>)> {
+    PENDING_PERMISSION_PROMPTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        prune_expired_permission_prompts_locked(&mut map);
+        let entry = map.remove(&prompt_id)?;
+        let origin = entry.origin;
+        let kinds = entry.kinds;
+        entry.callback.resolve(decision);
+        Some((origin, kinds))
+    })
+}
+
+/// Dismisses and removes all pending CEF permission prompts associated with `tab_id`
+/// (and prunes any expired entries >60s).
+pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
+    PENDING_PERMISSION_PROMPTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        prune_expired_permission_prompts_locked(&mut map);
+        let tab_ids: Vec<u64> = map
+            .iter()
+            .filter(|(_, e)| e.tab_id == tab_id)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in tab_ids {
+            if let Some(entry) = map.remove(&id) {
+                entry.callback.dismiss();
+            }
+        }
+    });
+}
+
+wrap_permission_handler! {
+    struct SingularityPermissionHandler {
+        cfg: ClientConfig,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+                if let Some(cb) = callback {
+                    cb.cancel();
+                }
+                return 1;
+            }
+            let Some(cb) = callback else {
+                return 0;
+            };
+            let raw_origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            let origin = crate::api_v3::normalize_permission_origin(&raw_origin);
+            let kinds = crate::api_v3::map_cef_media_permissions_mask(requested_permissions);
+            if origin.is_empty() || kinds.is_empty() {
+                cb.cancel();
+                return 1;
+            }
+            let outcome = {
+                let shell = self
+                    .cfg
+                    .shared_shell
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::api_v3::evaluate_site_permissions(&shell.permissions, &origin, &kinds)
+            };
+            match outcome {
+                crate::api_v3::PermissionEvalOutcome::AllowAll => {
+                    cb.cont(requested_permissions);
+                    1
+                }
+                crate::api_v3::PermissionEvalOutcome::DenyAny => {
+                    cb.cancel();
+                    1
+                }
+                crate::api_v3::PermissionEvalOutcome::Ask(ask_kinds) => {
+                    let kind_strings: Vec<String> = ask_kinds
+                        .iter()
+                        .map(|k| crate::api_v3::permission_kind_to_str(*k).to_string())
+                        .collect();
+                    let prompt_id = register_pending_permission_prompt(
+                        self.cfg.tab_id,
+                        None,
+                        origin.clone(),
+                        kind_strings.clone(),
+                        PendingCefPermissionCallback::MediaAccess {
+                            callback: cb.clone(),
+                            requested_permissions,
+                        },
+                    );
+                    (self.cfg.sink)(CefCallbackEvent::PermissionRequested {
+                        tab_id: self.cfg.tab_id,
+                        prompt_id,
+                        origin,
+                        kinds: kind_strings,
+                    });
+                    1
+                }
+            }
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            cef_prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+                if let Some(cb) = callback {
+                    cb.cont(PermissionRequestResult::DENY);
+                }
+                return 1;
+            }
+            let Some(cb) = callback else {
+                return 0;
+            };
+            let raw_origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            let origin = crate::api_v3::normalize_permission_origin(&raw_origin);
+            let kinds = crate::api_v3::map_cef_prompt_permissions_mask(requested_permissions);
+            if kinds.is_empty() {
+                return 0;
+            }
+            if origin.is_empty() {
+                cb.cont(PermissionRequestResult::DENY);
+                return 1;
+            }
+            let outcome = {
+                let shell = self
+                    .cfg
+                    .shared_shell
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::api_v3::evaluate_site_permissions(&shell.permissions, &origin, &kinds)
+            };
+            match outcome {
+                crate::api_v3::PermissionEvalOutcome::AllowAll => {
+                    cb.cont(PermissionRequestResult::ACCEPT);
+                    1
+                }
+                crate::api_v3::PermissionEvalOutcome::DenyAny => {
+                    cb.cont(PermissionRequestResult::DENY);
+                    1
+                }
+                crate::api_v3::PermissionEvalOutcome::Ask(ask_kinds) => {
+                    let kind_strings: Vec<String> = ask_kinds
+                        .iter()
+                        .map(|k| crate::api_v3::permission_kind_to_str(*k).to_string())
+                        .collect();
+                    let prompt_id = register_pending_permission_prompt(
+                        self.cfg.tab_id,
+                        Some(cef_prompt_id),
+                        origin.clone(),
+                        kind_strings.clone(),
+                        PendingCefPermissionCallback::PermissionPrompt {
+                            callback: cb.clone(),
+                        },
+                    );
+                    (self.cfg.sink)(CefCallbackEvent::PermissionRequested {
+                        tab_id: self.cfg.tab_id,
+                        prompt_id,
+                        origin,
+                        kinds: kind_strings,
+                    });
+                    1
+                }
+            }
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            cef_prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            remove_pending_permission_prompt_by_cef_id(cef_prompt_id);
+        }
+    }
+}
+
 wrap_client! {
     struct SingularityCefClient {
         cfg: ClientConfig,
@@ -6105,6 +6449,14 @@ wrap_client! {
                 None
             } else {
                 Some(SingularityFindHandler::new(self.cfg.clone()))
+            }
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            if self.cfg.is_ui || self.cfg.is_ext_popup {
+                None
+            } else {
+                Some(SingularityPermissionHandler::new(self.cfg.clone()))
             }
         }
 

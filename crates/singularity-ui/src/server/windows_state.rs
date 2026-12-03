@@ -371,6 +371,16 @@ pub(super) enum UiIpcCmd {
     },
     SavePage,
     ExportPagePdf,
+    PermissionPromptDecision {
+        prompt_id: u64,
+        #[serde(default)]
+        origin: String,
+        #[serde(default)]
+        kinds: Vec<String>,
+        decision: String,
+        #[serde(default)]
+        remember: bool,
+    },
 }
 
 pub(super) fn default_true_ipc() -> bool {

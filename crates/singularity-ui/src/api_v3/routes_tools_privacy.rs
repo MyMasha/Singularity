@@ -780,6 +780,59 @@ pub(super) fn handle(
             let _ = shell.save_permissions();
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
+        "/api/permissions/all" => {
+            let now = unix_now();
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sites = Vec::with_capacity(shell.permissions.grants.len());
+            for (origin, grants_map) in &shell.permissions.grants {
+                let active_grants: std::collections::BTreeMap<PermissionKind, _> = grants_map
+                    .iter()
+                    .filter(|(_, g)| match g.scope {
+                        PermissionScope::UntilUnix(deadline) => now < deadline,
+                        PermissionScope::Permanent | PermissionScope::Session => true,
+                    })
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                if !active_grants.is_empty() {
+                    sites.push(serde_json::json!({
+                        "origin": origin,
+                        "grants": active_grants,
+                    }));
+                }
+            }
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "sites": sites,
+                "grants": shell.permissions.grants,
+                "default_policies": shell.permissions.default_policies,
+                "total_sites": sites.len(),
+            }))
+        }
+        "/api/permissions/reset_all" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let reset_defaults = body
+                .get("reset_defaults")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let removed_sites = shell.permissions.grants.len();
+            let removed_grants: usize = shell.permissions.grants.values().map(|m| m.len()).sum();
+            shell.permissions.grants.clear();
+            if reset_defaults {
+                shell.permissions.default_policies =
+                    SitePermissionsStore::new_hardened().default_policies;
+            }
+            let _ = shell.save_permissions();
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "removed_sites": removed_sites,
+                "removed": removed_grants,
+                "default_policies": shell.permissions.default_policies,
+            }))
+        }
         "/api/dns/presets" => ok_json(&serde_json::json!({
             "presets": DnsProviderPreset::all_presets()
         })),
@@ -1600,6 +1653,268 @@ fn fetch_filter_list_https_safe(
     Err("Failed to download filter list".into())
 }
 
+// ============================================================================
+// FEAT-13: Cross-Platform CEF Permission Bitmask Mapping & Evaluation
+// ============================================================================
+
+/// Outcome of evaluating one or more requested web platform permissions against
+/// `SitePermissionsStore` for a specific origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionEvalOutcome {
+    AllowAll,
+    DenyAny,
+    Ask(Vec<PermissionKind>),
+}
+
+/// Normalizes a requesting origin (lowercase, stripped trailing `/`, rejects control chars).
+pub fn normalize_permission_origin(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return String::new();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Maps a `PermissionKind` to its canonical `snake_case` wire string.
+pub fn permission_kind_to_str(kind: PermissionKind) -> &'static str {
+    match kind {
+        PermissionKind::Camera => "camera",
+        PermissionKind::Microphone => "microphone",
+        PermissionKind::Geolocation => "geolocation",
+        PermissionKind::ClipboardRead => "clipboard_read",
+        PermissionKind::ClipboardWrite => "clipboard_write",
+        PermissionKind::Notifications => "notifications",
+        PermissionKind::Popups => "popups",
+        PermissionKind::Autoplay => "autoplay",
+        PermissionKind::Sensors => "sensors",
+        PermissionKind::WebUsb => "web_usb",
+        PermissionKind::WebBluetooth => "web_bluetooth",
+        PermissionKind::WebHid => "web_hid",
+        PermissionKind::WebSerial => "web_serial",
+        PermissionKind::WebMidi => "web_midi",
+        PermissionKind::PersistentStorage => "persistent_storage",
+        PermissionKind::WindowManagement => "window_management",
+        PermissionKind::LocalNetworkAccess => "local_network_access",
+        PermissionKind::ScreenShare => "screen_share",
+        PermissionKind::LocalFonts => "local_fonts",
+    }
+}
+
+/// Parses a `snake_case` wire string into a `PermissionKind`.
+pub fn parse_permission_kind(raw: &str) -> Option<PermissionKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "camera" => Some(PermissionKind::Camera),
+        "microphone" => Some(PermissionKind::Microphone),
+        "geolocation" => Some(PermissionKind::Geolocation),
+        "clipboard_read" | "clipboard" => Some(PermissionKind::ClipboardRead),
+        "clipboard_write" => Some(PermissionKind::ClipboardWrite),
+        "notifications" => Some(PermissionKind::Notifications),
+        "popups" => Some(PermissionKind::Popups),
+        "autoplay" => Some(PermissionKind::Autoplay),
+        "sensors" => Some(PermissionKind::Sensors),
+        "web_usb" => Some(PermissionKind::WebUsb),
+        "web_bluetooth" => Some(PermissionKind::WebBluetooth),
+        "web_hid" => Some(PermissionKind::WebHid),
+        "web_serial" => Some(PermissionKind::WebSerial),
+        "web_midi" => Some(PermissionKind::WebMidi),
+        "persistent_storage" => Some(PermissionKind::PersistentStorage),
+        "window_management" => Some(PermissionKind::WindowManagement),
+        "local_network_access" => Some(PermissionKind::LocalNetworkAccess),
+        "screen_share" => Some(PermissionKind::ScreenShare),
+        "local_fonts" => Some(PermissionKind::LocalFonts),
+        _ => None,
+    }
+}
+
+#[inline]
+fn push_unique_kind(out: &mut Vec<PermissionKind>, kind: PermissionKind) {
+    if !out.contains(&kind) {
+        out.push(kind);
+    }
+}
+
+/// Maps a CEF `cef_media_access_permission_types_t` bitmask (CEF 150.2.1) into deduplicated
+/// Singularity `PermissionKind`s:
+/// - `CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE` (`1`) / `DESKTOP_AUDIO_CAPTURE` (`4`) -> `Microphone`
+/// - `CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE` (`2`) / `DESKTOP_VIDEO_CAPTURE` (`8`) -> `Camera`
+pub fn map_cef_media_permissions_mask(mask: u32) -> Vec<PermissionKind> {
+    const DEVICE_AUDIO_CAPTURE: u32 = 1 << 0;
+    const DEVICE_VIDEO_CAPTURE: u32 = 1 << 1;
+    const DESKTOP_AUDIO_CAPTURE: u32 = 1 << 2;
+    const DESKTOP_VIDEO_CAPTURE: u32 = 1 << 3;
+
+    let mut out = Vec::with_capacity(2);
+    if (mask & (DEVICE_VIDEO_CAPTURE | DESKTOP_VIDEO_CAPTURE)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Camera);
+    }
+    if (mask & (DEVICE_AUDIO_CAPTURE | DESKTOP_AUDIO_CAPTURE)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Microphone);
+    }
+    out
+}
+
+/// Maps a CEF `cef_permission_request_types_t` bitmask (CEF 150.2.1) into deduplicated
+/// Singularity `PermissionKind`s.
+pub fn map_cef_prompt_permissions_mask(mask: u32) -> Vec<PermissionKind> {
+    const AR_SESSION: u32 = 1 << 0;
+    const CAMERA_PAN_TILT_ZOOM: u32 = 1 << 1;
+    const CAMERA_STREAM: u32 = 1 << 2;
+    const CAPTURED_SURFACE_CONTROL: u32 = 1 << 3;
+    const CLIPBOARD: u32 = 1 << 4;
+    const TOP_LEVEL_STORAGE_ACCESS: u32 = 1 << 5;
+    const DISK_QUOTA: u32 = 1 << 6;
+    const LOCAL_FONTS: u32 = 1 << 7;
+    const GEOLOCATION: u32 = 1 << 8;
+    const HAND_TRACKING: u32 = 1 << 9;
+    const IDLE_DETECTION: u32 = 1 << 11;
+    const MIC_STREAM: u32 = 1 << 12;
+    const MIDI_SYSEX: u32 = 1 << 13;
+    const NOTIFICATIONS: u32 = 1 << 15;
+    const STORAGE_ACCESS: u32 = 1 << 20;
+    const VR_SESSION: u32 = 1 << 21;
+    const WINDOW_MANAGEMENT: u32 = 1 << 23;
+    const LOCAL_NETWORK_ACCESS_DEPRECATED: u32 = 1 << 25;
+    const LOCAL_NETWORK: u32 = 1 << 26;
+    const LOOPBACK_NETWORK: u32 = 1 << 27;
+    const SENSORS: u32 = 1 << 28;
+
+    let mut out = Vec::new();
+    if (mask & (CAMERA_STREAM | CAMERA_PAN_TILT_ZOOM)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Camera);
+    }
+    if (mask & MIC_STREAM) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Microphone);
+    }
+    if (mask & GEOLOCATION) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Geolocation);
+    }
+    if (mask & NOTIFICATIONS) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Notifications);
+    }
+    if (mask & CLIPBOARD) != 0 {
+        push_unique_kind(&mut out, PermissionKind::ClipboardRead);
+    }
+    if (mask & CAPTURED_SURFACE_CONTROL) != 0 {
+        push_unique_kind(&mut out, PermissionKind::ScreenShare);
+    }
+    if (mask & MIDI_SYSEX) != 0 {
+        push_unique_kind(&mut out, PermissionKind::WebMidi);
+    }
+    if (mask & LOCAL_FONTS) != 0 {
+        push_unique_kind(&mut out, PermissionKind::LocalFonts);
+    }
+    if (mask & (TOP_LEVEL_STORAGE_ACCESS | DISK_QUOTA | STORAGE_ACCESS)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::PersistentStorage);
+    }
+    if (mask & WINDOW_MANAGEMENT) != 0 {
+        push_unique_kind(&mut out, PermissionKind::WindowManagement);
+    }
+    if (mask & (LOCAL_NETWORK_ACCESS_DEPRECATED | LOCAL_NETWORK | LOOPBACK_NETWORK)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::LocalNetworkAccess);
+    }
+    if (mask & (SENSORS | AR_SESSION | VR_SESSION | HAND_TRACKING | IDLE_DETECTION)) != 0 {
+        push_unique_kind(&mut out, PermissionKind::Sensors);
+    }
+    out
+}
+
+/// Evaluates `kinds` for `origin` against `store` at `now_unix`:
+/// - Any `Deny` -> `PermissionEvalOutcome::DenyAny` (fail-closed)
+/// - Any `Ask` -> `PermissionEvalOutcome::Ask(ask_kinds)`
+/// - Non-empty and all `Allow` -> `PermissionEvalOutcome::AllowAll`
+/// - Empty `kinds` -> `PermissionEvalOutcome::DenyAny`
+pub fn evaluate_site_permissions_at(
+    store: &SitePermissionsStore,
+    origin: &str,
+    kinds: &[PermissionKind],
+    now_unix: u64,
+) -> PermissionEvalOutcome {
+    if kinds.is_empty() {
+        return PermissionEvalOutcome::DenyAny;
+    }
+    let mut ask_kinds = Vec::new();
+    for &kind in kinds {
+        match store.get_effective_decision(origin, kind, now_unix) {
+            PermissionDecision::Deny => return PermissionEvalOutcome::DenyAny,
+            PermissionDecision::Ask => push_unique_kind(&mut ask_kinds, kind),
+            PermissionDecision::Allow => {}
+        }
+    }
+    if ask_kinds.is_empty() {
+        PermissionEvalOutcome::AllowAll
+    } else {
+        PermissionEvalOutcome::Ask(ask_kinds)
+    }
+}
+
+/// Evaluates `kinds` for `origin` against `store` using the current wall-clock timestamp.
+pub fn evaluate_site_permissions(
+    store: &SitePermissionsStore,
+    origin: &str,
+    kinds: &[PermissionKind],
+) -> PermissionEvalOutcome {
+    evaluate_site_permissions_at(store, origin, kinds, unix_now())
+}
+
+/// Applies an interactive user permission decision to `SingularityBrowserShell`.
+///
+/// Returns `(accepted, persisted_to_disk)`:
+/// - `"allow"` / `"session_only"` -> `accepted = true`
+/// - `"deny"` / `"dismiss"` / other -> `accepted = false`
+/// - Only writes to `shell.permissions` + `permissions.json` when
+///   `remember && !shell.private_browsing_active && decision in ("allow", "deny")`.
+///   Zero disk writes occur for `"session_only"`, `remember == false`, or private browsing mode.
+pub fn apply_permission_prompt_decision(
+    shell: &mut SingularityBrowserShell,
+    origin: &str,
+    kinds: &[String],
+    decision: &str,
+    remember: bool,
+) -> (bool, bool) {
+    let dec_norm = decision.trim().to_ascii_lowercase();
+    let (accepted, perm_decision, is_session_only) = match dec_norm.as_str() {
+        "allow" => (true, Some(PermissionDecision::Allow), false),
+        "session_only" | "allow_once" | "once" => (true, Some(PermissionDecision::Allow), true),
+        "deny" | "block" => (false, Some(PermissionDecision::Deny), false),
+        _ => (false, None, true),
+    };
+
+    let clean_origin = normalize_permission_origin(origin);
+    if clean_origin.is_empty() || kinds.is_empty() {
+        return (accepted, false);
+    }
+
+    let parsed_kinds: Vec<PermissionKind> = kinds
+        .iter()
+        .filter_map(|k| parse_permission_kind(k))
+        .collect();
+    if parsed_kinds.is_empty() {
+        return (accepted, false);
+    }
+
+    if remember && !is_session_only && !shell.private_browsing_active {
+        if let Some(dec) = perm_decision {
+            let now = unix_now();
+            for kind in parsed_kinds {
+                shell.permissions.set_permission(
+                    &clean_origin,
+                    kind,
+                    dec,
+                    PermissionScope::Permanent,
+                    now,
+                );
+            }
+            let persisted = shell.save_permissions().is_ok();
+            return (accepted, persisted);
+        }
+    }
+
+    (accepted, false)
+}
+
 #[cfg(test)]
 mod feat06_shields_routes_tests {
     use super::*;
@@ -2317,3 +2632,334 @@ mod feat07_privacy_routes_tests {
     }
 }
 
+#[cfg(test)]
+mod feat13_permissions_tests {
+    use super::*;
+
+    fn test_shell(tag: &str) -> (PathBuf, Arc<Mutex<SingularityBrowserShell>>) {
+        let mut rnd = [0u8; 6];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-feat13-perms-{}-{}-{}",
+            tag,
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        (dir, Arc::new(Mutex::new(sh)))
+    }
+
+    fn make_req(method: &str, path: &str, body: &str) -> ParsedHttpRequest {
+        ParsedHttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(body.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn test_feat13_map_cef_media_and_prompt_permissions_masks() {
+        // Media access bitmask (cef_media_access_permission_types_t)
+        assert!(map_cef_media_permissions_mask(0).is_empty());
+        assert_eq!(
+            map_cef_media_permissions_mask(1),
+            vec![PermissionKind::Microphone]
+        );
+        assert_eq!(
+            map_cef_media_permissions_mask(2),
+            vec![PermissionKind::Camera]
+        );
+        assert_eq!(
+            map_cef_media_permissions_mask(4),
+            vec![PermissionKind::Microphone]
+        );
+        assert_eq!(
+            map_cef_media_permissions_mask(8),
+            vec![PermissionKind::Camera]
+        );
+        // Combined device + desktop audio & video deduplicates cleanly
+        assert_eq!(
+            map_cef_media_permissions_mask(1 | 2 | 4 | 8),
+            vec![PermissionKind::Camera, PermissionKind::Microphone]
+        );
+
+        // Prompt bitmask (cef_permission_request_types_t)
+        assert!(map_cef_prompt_permissions_mask(0).is_empty());
+        assert_eq!(
+            map_cef_prompt_permissions_mask(256 | 32768 | 16 | 4 | 4096 | 8192),
+            vec![
+                PermissionKind::Camera,
+                PermissionKind::Microphone,
+                PermissionKind::Geolocation,
+                PermissionKind::Notifications,
+                PermissionKind::ClipboardRead,
+                PermissionKind::WebMidi,
+            ]
+        );
+        assert_eq!(
+            map_cef_prompt_permissions_mask(128 | 64 | 8388608 | 67108864 | 268435456 | 8),
+            vec![
+                PermissionKind::ScreenShare,
+                PermissionKind::LocalFonts,
+                PermissionKind::PersistentStorage,
+                PermissionKind::WindowManagement,
+                PermissionKind::LocalNetworkAccess,
+                PermissionKind::Sensors,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_feat13_evaluate_site_permissions_allow_deny_ask() {
+        let mut store = SitePermissionsStore::new_hardened();
+        let origin = "https://meet.example.com";
+
+        // Empty kinds -> fail-closed DenyAny
+        assert_eq!(
+            evaluate_site_permissions_at(&store, origin, &[], 1000),
+            PermissionEvalOutcome::DenyAny
+        );
+
+        // Hardened defaults: Camera + Microphone -> Ask both
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::Microphone],
+                1000
+            ),
+            PermissionEvalOutcome::Ask(vec![PermissionKind::Camera, PermissionKind::Microphone])
+        );
+
+        // Hardened default for ClipboardRead is Deny -> DenyAny even if paired with Ask
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::ClipboardRead],
+                1000
+            ),
+            PermissionEvalOutcome::DenyAny
+        );
+
+        // Allow Camera only -> still Ask Microphone
+        store.set_permission(
+            origin,
+            PermissionKind::Camera,
+            PermissionDecision::Allow,
+            PermissionScope::Permanent,
+            1000,
+        );
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::Microphone],
+                1000
+            ),
+            PermissionEvalOutcome::Ask(vec![PermissionKind::Microphone])
+        );
+
+        // Allow Microphone as well -> AllowAll
+        store.set_permission(
+            origin,
+            PermissionKind::Microphone,
+            PermissionDecision::Allow,
+            PermissionScope::UntilUnix(2000),
+            1000,
+        );
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::Microphone],
+                1500
+            ),
+            PermissionEvalOutcome::AllowAll
+        );
+
+        // Once Microphone grant expires -> falls back to Ask([Microphone])
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::Microphone],
+                2000
+            ),
+            PermissionEvalOutcome::Ask(vec![PermissionKind::Microphone])
+        );
+
+        // Explicit Deny on Microphone overrides Camera Allow -> DenyAny
+        store.set_permission(
+            origin,
+            PermissionKind::Microphone,
+            PermissionDecision::Deny,
+            PermissionScope::Permanent,
+            2100,
+        );
+        assert_eq!(
+            evaluate_site_permissions_at(
+                &store,
+                origin,
+                &[PermissionKind::Camera, PermissionKind::Microphone],
+                2200
+            ),
+            PermissionEvalOutcome::DenyAny
+        );
+    }
+
+    #[test]
+    fn test_feat13_private_browsing_and_session_only_zero_disk_persistence() {
+        let (dir, shell_arc) = test_shell("private-nopersist");
+        let perms_file = dir.join("permissions.json");
+        let _ = std::fs::remove_file(&perms_file);
+
+        {
+            let mut sh = shell_arc.lock().unwrap();
+            // 1. Private browsing active: even with remember = true, zero disk writes & no permanent grant!
+            sh.private_browsing_active = true;
+            let (accepted, persisted) = apply_permission_prompt_decision(
+                &mut sh,
+                "https://secret.example.com/",
+                &["camera".into(), "microphone".into()],
+                "allow",
+                true,
+            );
+            assert!(accepted, "allow in private mode must accept the request");
+            assert!(
+                !persisted,
+                "private mode must NEVER persist permission decisions to disk"
+            );
+            assert!(
+                !perms_file.exists(),
+                "permissions.json must not be created in private mode"
+            );
+            assert!(
+                sh.permissions.grants.is_empty(),
+                "private mode must not leave permanent grants in store"
+            );
+
+            // 2. Normal mode with remember = false ("Autoriser cette fois"): zero disk writes!
+            sh.private_browsing_active = false;
+            let (accepted_once, persisted_once) = apply_permission_prompt_decision(
+                &mut sh,
+                "https://once.example.com",
+                &["notifications".into()],
+                "allow",
+                false,
+            );
+            assert!(accepted_once);
+            assert!(!persisted_once);
+            assert!(!perms_file.exists());
+
+            // 3. Normal mode with decision = "session_only": accepted, zero disk writes!
+            let (accepted_sess, persisted_sess) = apply_permission_prompt_decision(
+                &mut sh,
+                "https://sess.example.com",
+                &["geolocation".into()],
+                "session_only",
+                true,
+            );
+            assert!(accepted_sess);
+            assert!(!persisted_sess);
+            assert!(!perms_file.exists());
+
+            // 4. Normal mode with remember = true and allow -> persists to disk!
+            let (accepted_perm, persisted_perm) = apply_permission_prompt_decision(
+                &mut sh,
+                "https://meet.example.com/",
+                &["camera".into()],
+                "allow",
+                true,
+            );
+            assert!(accepted_perm);
+            assert!(persisted_perm);
+            assert!(perms_file.exists());
+
+            // 5. Normal mode with remember = true and deny -> rejects & persists Deny!
+            let (accepted_deny, persisted_deny) = apply_permission_prompt_decision(
+                &mut sh,
+                "https://spam.example.com",
+                &["notifications".into()],
+                "deny",
+                true,
+            );
+            assert!(!accepted_deny);
+            assert!(persisted_deny);
+        }
+
+        // Reload from disk and verify only permanent non-private decisions survived
+        let reloaded = SitePermissionsStore::load_from_path(&perms_file).expect("reload permissions");
+        assert_eq!(
+            evaluate_site_permissions(&reloaded, "https://meet.example.com", &[PermissionKind::Camera]),
+            PermissionEvalOutcome::AllowAll
+        );
+        assert_eq!(
+            evaluate_site_permissions(&reloaded, "https://spam.example.com", &[PermissionKind::Notifications]),
+            PermissionEvalOutcome::DenyAny
+        );
+        assert!(reloaded.list_for_origin("https://secret.example.com").is_empty());
+        assert!(reloaded.list_for_origin("https://once.example.com").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat13_permissions_all_and_reset_all_endpoints() {
+        let (dir, shell) = test_shell("all-and-reset");
+
+        // Configure two sites via /api/permissions/set
+        for body in [
+            r#"{"origin":"https://meet.example.com","kind":"camera","decision":"allow"}"#,
+            r#"{"origin":"https://meet.example.com","kind":"microphone","decision":"allow"}"#,
+            r#"{"origin":"https://news.example.org","kind":"notifications","decision":"deny"}"#,
+        ] {
+            let req = make_req("POST", "/api/permissions/set", body);
+            let resp = handle("/api/permissions/set", &req, &HashMap::new(), &shell, None)
+                .expect("set handled");
+            assert_eq!(resp.status, "200 OK");
+        }
+
+        // GET /api/permissions/all returns both sites + default_policies
+        let req_all = make_req("GET", "/api/permissions/all", "");
+        let resp_all = handle("/api/permissions/all", &req_all, &HashMap::new(), &shell, None)
+            .expect("all handled");
+        assert_eq!(resp_all.status, "200 OK");
+        let j_all: serde_json::Value = serde_json::from_slice(&resp_all.body).unwrap();
+        assert_eq!(j_all["ok"], true);
+        assert_eq!(j_all["total_sites"], 2);
+        let sites = j_all["sites"].as_array().expect("sites array");
+        assert_eq!(sites.len(), 2);
+        assert!(j_all["default_policies"].as_object().unwrap().contains_key("camera"));
+        assert_eq!(j_all["default_policies"]["camera"], "ask");
+        assert_eq!(j_all["default_policies"]["autoplay"], "deny");
+
+        // POST /api/permissions/reset_all clears all sites & persists
+        let req_reset = make_req("POST", "/api/permissions/reset_all", "{}");
+        let resp_reset = handle(
+            "/api/permissions/reset_all",
+            &req_reset,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("reset_all handled");
+        assert_eq!(resp_reset.status, "200 OK");
+        let j_reset: serde_json::Value = serde_json::from_slice(&resp_reset.body).unwrap();
+        assert_eq!(j_reset["ok"], true);
+        assert_eq!(j_reset["removed_sites"], 2);
+        assert_eq!(j_reset["removed"], 3);
+
+        // Subsequent GET /api/permissions/all returns 0 sites
+        let resp_after = handle("/api/permissions/all", &req_all, &HashMap::new(), &shell, None)
+            .expect("all after reset");
+        let j_after: serde_json::Value = serde_json::from_slice(&resp_after.body).unwrap();
+        assert_eq!(j_after["total_sites"], 0);
+        assert!(j_after["sites"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
