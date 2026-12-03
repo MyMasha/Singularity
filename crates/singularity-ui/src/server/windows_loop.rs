@@ -2452,7 +2452,7 @@ pub(super) fn run_windows_frameless_browser(
                         if norm_dom.is_empty() || secret_pw.is_empty() {
                             return;
                         }
-                        let prompt_meta: Option<u32> = {
+                        let prompt_meta: Option<(u32, bool, Option<String>)> = {
                             let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
                             // Strictly respect Private Browsing mode: zero vault queries, zero save
                             // prompts, and zero profile/domain persistence on disk.
@@ -2465,43 +2465,24 @@ pub(super) fn run_windows_frameless_browser(
                                 // Immediate short-circuit when user opted out for this domain (zero vault query, zero popup).
                                 None
                             } else {
-                                let already_saved = shell.vault.credentials().ok().is_some_and(
-                                    |creds| {
-                                        let suffix = format!(".{}", norm_dom);
-                                        creds.iter().any(|c| {
-                                            let c_dom = crate::api_v3::normalize_vault_domain(
-                                                &c.origin_url,
-                                            )
-                                            .or_else(|| {
-                                                singularity_vault::parse_uri_components(
-                                                    &c.origin_url,
-                                                )
-                                                .and_then(|u| {
-                                                    crate::api_v3::normalize_vault_domain(&u.host)
-                                                })
-                                            })
-                                            .unwrap_or_default();
-                                            let dom_match = !c_dom.is_empty()
-                                                && (c_dom == norm_dom
-                                                    || c_dom.ends_with(&suffix)
-                                                    || norm_dom
-                                                        .ends_with(&format!(".{}", c_dom)));
-                                            let pw_eq = c.password_secret.len() == secret_pw.len()
-                                                && bool::from(
-                                                    c.password_secret
-                                                        .as_bytes()
-                                                        .ct_eq(secret_pw.as_bytes()),
-                                                );
-                                            dom_match
-                                                && c.username.eq_ignore_ascii_case(username.trim())
-                                                && pw_eq
-                                        })
-                                    },
-                                );
-                                if already_saved {
-                                    None
-                                } else {
-                                    Some(
+                                let check = shell
+                                    .vault
+                                    .credentials()
+                                    .ok()
+                                    .map(|creds| {
+                                        crate::api_v3::classify_password_form_submission(
+                                            creds,
+                                            &norm_dom,
+                                            &username,
+                                            secret_pw.as_str(),
+                                        )
+                                    })
+                                    .unwrap_or(crate::api_v3::PasswordPromptCheck::SaveNew);
+                                match check {
+                                    crate::api_v3::PasswordPromptCheck::AlreadySavedExact => None,
+                                    crate::api_v3::PasswordPromptCheck::UpdateExisting {
+                                        existing_id,
+                                    } => Some((
                                         shell
                                             .roaming
                                             .profile
@@ -2509,11 +2490,24 @@ pub(super) fn run_windows_frameless_browser(
                                             .get(&norm_dom)
                                             .copied()
                                             .unwrap_or(0),
-                                    )
+                                        true,
+                                        Some(existing_id),
+                                    )),
+                                    crate::api_v3::PasswordPromptCheck::SaveNew => Some((
+                                        shell
+                                            .roaming
+                                            .profile
+                                            .password_dismiss_counts
+                                            .get(&norm_dom)
+                                            .copied()
+                                            .unwrap_or(0),
+                                        false,
+                                        None,
+                                    )),
                                 }
                             }
                         };
-                        if let Some(dismiss_count) = prompt_meta {
+                        if let Some((dismiss_count, is_update, existing_id)) = prompt_meta {
                             if let Some(st) = windows.get(&wid) {
                                 let pw_len = secret_pw.len();
                                 let prompt_id = crate::api_v3::register_pending_password_prompt(
@@ -2533,6 +2527,8 @@ pub(super) fn run_windows_frameless_browser(
                                             "username": username,
                                             "password_len": pw_len,
                                             "is_registration": is_registration,
+                                            "is_update": is_update,
+                                            "existing_id": existing_id,
                                             "dismiss_count": dismiss_count,
                                             "suggest_never": dismiss_count >= 6
                                         }
@@ -6264,6 +6260,86 @@ pub(super) fn run_windows_frameless_browser(
                                 if !spawned {
                                     let _ = proxy.send_event(WinEvent::OpenNewWindowInProcess);
                                     let _ = proxy.send_event(WinEvent::ApplyPrivateMode(true));
+                                }
+                            }
+                            UiIpcCmd::VaultAutofillFill { tab_id, entry_id } => {
+                                let trimmed_id = entry_id.trim();
+                                if !trimmed_id.is_empty() {
+                                    if let Some(st) = windows.get(&wid) {
+                                        let tid = if tab_id != 0 {
+                                            tab_id
+                                        } else {
+                                            st.active_tab_id
+                                        };
+                                        if st.web_visible && tid != 0 && tid == st.active_tab_id {
+                                            if let Some(tab_browser) = st.tab_browsers.get(&tid) {
+                                                if let Some(tab_url) = tab_browser.url() {
+                                                    if let Some(safe_origin) =
+                                                        crate::api_v3::is_safe_autofill_origin(
+                                                            &tab_url, &tab_url,
+                                                        )
+                                                    {
+                                                        let creds_pair: Option<(
+                                                            Zeroizing<String>,
+                                                            Zeroizing<String>,
+                                                        )> = {
+                                                            let mut shell = shared_shell
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            enforce_vault_auto_lock_and_sync(
+                                                                &mut shell,
+                                                                &cfg_clone,
+                                                            );
+                                                            if shell.vault.is_locked() {
+                                                                None
+                                                            } else {
+                                                                let found = shell
+                                                                    .vault
+                                                                    .match_for_uri(&tab_url)
+                                                                    .ok()
+                                                                    .and_then(|matches| {
+                                                                        matches.into_iter().find_map(
+                                                                            |m| {
+                                                                                if m.item.id
+                                                                                    != trimmed_id
+                                                                                {
+                                                                                    return None;
+                                                                                }
+                                                                                if let singularity_vault::VaultItemKind::Login(ref login) = m.item.kind {
+                                                                                    Some((
+                                                                                        Zeroizing::new(login.username.clone()),
+                                                                                        Zeroizing::new(login.password.clone()),
+                                                                                    ))
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                    });
+                                                                if found.is_some() {
+                                                                    shell.touch_vault_activity();
+                                                                    cfg_clone.note_vault_activity(
+                                                                        shell.vault_auto_lock_secs,
+                                                                    );
+                                                                }
+                                                                found
+                                                            }
+                                                        };
+                                                        if let Some((username, password)) =
+                                                            creds_pair
+                                                        {
+                                                            let _ = tab_browser
+                                                                .autofill_credentials_main_frame(
+                                                                    &safe_origin,
+                                                                    username.as_str(),
+                                                                    password.as_str(),
+                                                                );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

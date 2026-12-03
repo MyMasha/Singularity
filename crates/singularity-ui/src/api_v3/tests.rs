@@ -2800,6 +2800,303 @@ mod bug21_sync_persistence_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_feat10_is_safe_autofill_origin_strict_https_localhost_and_cross_origin_rejection() {
+        // 1. Valid HTTPS same-origin (including case & default port normalization)
+        assert_eq!(
+            is_safe_autofill_origin("https://github.com/login", "https://github.com/session"),
+            Some("https://github.com".to_string())
+        );
+        assert_eq!(
+            is_safe_autofill_origin("https://GitHub.COM:443/login", "https://github.com/login"),
+            Some("https://github.com".to_string())
+        );
+        assert_eq!(
+            is_safe_autofill_origin(
+                "https://app.example.com:8443/a",
+                "https://app.example.com:8443/b"
+            ),
+            Some("https://app.example.com:8443".to_string())
+        );
+
+        // 2. Valid loopback HTTP origins (localhost, 127.0.0.1, [::1])
+        assert_eq!(
+            is_safe_autofill_origin("http://localhost:3000/login", "http://localhost:3000/form"),
+            Some("http://localhost:3000".to_string())
+        );
+        assert_eq!(
+            is_safe_autofill_origin("http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b"),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            is_safe_autofill_origin("http://[::1]:8080/a", "http://[::1]:8080/b"),
+            Some("http://[::1]:8080".to_string())
+        );
+        assert_eq!(
+            is_safe_autofill_origin("http://localhost/login", "http://localhost:80/login"),
+            Some("http://localhost".to_string())
+        );
+
+        // 3. Reject cross-origin iframes (different host, subdomain, port, or scheme)
+        assert_eq!(
+            is_safe_autofill_origin("https://github.com/login", "https://evil.com/iframe"),
+            None
+        );
+        assert_eq!(
+            is_safe_autofill_origin("https://github.com/login", "https://auth.github.com/login"),
+            None
+        );
+        assert_eq!(
+            is_safe_autofill_origin("https://github.com:8443/login", "https://github.com/login"),
+            None
+        );
+        assert_eq!(
+            is_safe_autofill_origin("http://localhost:3000/login", "http://localhost:4000/login"),
+            None
+        );
+        assert_eq!(
+            is_safe_autofill_origin("http://localhost/login", "http://127.0.0.1/login"),
+            None
+        );
+        assert_eq!(
+            is_safe_autofill_origin("https://github.com/login", "about:blank"),
+            None
+        );
+
+        // 4. Reject public HTTP, fake localhost lookalikes, non-HTTP schemes, userinfo, and backslash confusion
+        for bad in [
+            "http://example.com/login",
+            "http://github.com/login",
+            "http://localhost.evil.com/login",
+            "http://127.0.0.2/login",
+            "http://0.0.0.0/login",
+            "http://192.168.1.1/login",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<input type=password>",
+            "blob:https://github.com/uuid",
+            "https://user:pass@github.com/login",
+            "https://github.com\\@evil.com/login",
+            "https://github.com/login\r\nX-Inject: 1",
+            "",
+        ] {
+            assert_eq!(
+                is_safe_autofill_origin(bad, bad),
+                None,
+                "unsafe origin must be rejected: {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_feat10_autofill_matches_endpoint_never_leaks_passwords_and_respects_lock_and_origin() {
+        let make_get = |path: &str| make_req("GET", path, None);
+        let make_post =
+            |path: &str, payload: serde_json::Value| make_req("POST", path, Some(payload));
+        let dir = unique_dir("feat10-autofill-matches");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let secret_pw = "Super$ecret!Autofill#99";
+
+        // 1. Locked vault on safe HTTPS URL -> locked: true, matches: []
+        let mut params = HashMap::new();
+        params.insert("url".into(), "https://github.com/login".into());
+        let get_req = make_get("/api/vault/autofill/matches");
+        let resp_locked =
+            try_handle_v3_route(&get_req, &params, &shell).expect("matches routed");
+        assert_eq!(resp_locked.status, "200 OK");
+        let json_locked: serde_json::Value = serde_json::from_slice(&resp_locked.body).unwrap();
+        assert_eq!(json_locked["safe"], true);
+        assert_eq!(json_locked["locked"], true);
+        assert_eq!(json_locked["matches"].as_array().unwrap().len(), 0);
+
+        // 2. Unlock vault and insert two credentials (github.com + gitlab.com)
+        {
+            let mut s = shell.lock().unwrap();
+            s.vault.set_kdf_config(singularity_vault::Argon2idConfig {
+                memory_kib: 4096,
+                iterations: 1,
+                parallelism: 1,
+            });
+            s.vault.reset_unlocked_empty();
+            s.set_verified_vault_master(b"Master!Key#Feat10".to_vec());
+            s.vault
+                .add_credential(singularity_vault::VaultCredentialEntry {
+                    id: "cred-gh-1".into(),
+                    origin_url: "https://github.com".into(),
+                    username: "alice@example.com".into(),
+                    password_secret: secret_pw.into(),
+                    totp_secret_base32: None,
+                    totp_algorithm: singularity_vault::TotpAlgorithm::Sha1,
+                    totp_digits: 6,
+                    totp_period_sec: 30,
+                    notes: String::new(),
+                })
+                .unwrap();
+            s.vault
+                .add_credential(singularity_vault::VaultCredentialEntry {
+                    id: "cred-gl-2".into(),
+                    origin_url: "https://gitlab.com".into(),
+                    username: "bob@example.com".into(),
+                    password_secret: "OtherSecret#22".into(),
+                    totp_secret_base32: None,
+                    totp_algorithm: singularity_vault::TotpAlgorithm::Sha1,
+                    totp_digits: 6,
+                    totp_period_sec: 30,
+                    notes: String::new(),
+                })
+                .unwrap();
+        }
+
+        // 3. Public HTTP URL must be rejected even when unlocked
+        let mut http_params = HashMap::new();
+        http_params.insert("url".into(), "http://github.com/login".into());
+        let resp_http =
+            try_handle_v3_route(&get_req, &http_params, &shell).expect("matches routed");
+        let json_http: serde_json::Value = serde_json::from_slice(&resp_http.body).unwrap();
+        assert_eq!(json_http["safe"], false);
+        assert_eq!(json_http["matches"].as_array().unwrap().len(), 0);
+
+        // 4. Safe HTTPS URL returns ONLY matching account with {id, site, username} and ZERO password/secret fields
+        let resp_ok = try_handle_v3_route(&get_req, &params, &shell).expect("matches routed");
+        assert_eq!(resp_ok.status, "200 OK");
+        let raw_body = std::str::from_utf8(&resp_ok.body).unwrap();
+        assert!(
+            !raw_body.contains(secret_pw),
+            "autofill matches response MUST NEVER contain password plaintext"
+        );
+        assert!(
+            !raw_body.contains("\"password\"") && !raw_body.contains("\"secret\""),
+            "autofill matches response MUST NEVER expose password or secret fields"
+        );
+        let json_ok: serde_json::Value = serde_json::from_str(raw_body).unwrap();
+        assert_eq!(json_ok["safe"], true);
+        assert_eq!(json_ok["locked"], false);
+        let matches = json_ok["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"], "cred-gh-1");
+        assert_eq!(matches[0]["username"], "alice@example.com");
+        assert!(matches[0].get("site").and_then(|v| v.as_str()).is_some());
+        assert!(matches[0].get("password").is_none());
+
+        // 5. POST to /api/vault/autofill/matches is rejected (405)
+        let post_req = make_post("/api/vault/autofill/matches", serde_json::json!({}));
+        let resp_405 =
+            try_handle_v3_route(&post_req, &params, &shell).expect("matches routed");
+        assert_eq!(resp_405.status, "405 Method Not Allowed");
+
+        // 6. Compact inline edit via /api/vault/items/upsert preserves existing password when omitted
+        let edit_req = make_post(
+            "/api/vault/items/upsert",
+            serde_json::json!({
+                "id": "cred-gh-1",
+                "origin": "https://github.com/login",
+                "username": "alice-new@example.com"
+            }),
+        );
+        let edit_resp =
+            try_handle_v3_route(&edit_req, &HashMap::new(), &shell).expect("upsert routed");
+        assert_eq!(edit_resp.status, "200 OK");
+        {
+            let s = shell.lock().unwrap();
+            let cred = s
+                .vault
+                .credentials()
+                .unwrap()
+                .iter()
+                .find(|c| c.id == "cred-gh-1")
+                .expect("edited cred exists");
+            assert_eq!(cred.username, "alice-new@example.com");
+            assert_eq!(cred.password_secret, secret_pw);
+        }
+
+        // 7. /api/vault/generate respects charset flags (digits-only, passphrase)
+        let gen_digits = make_post(
+            "/api/vault/generate",
+            serde_json::json!({
+                "mode": "password",
+                "length": 16,
+                "uppercase": false,
+                "lowercase": false,
+                "digits": true,
+                "symbols": false
+            }),
+        );
+        let gen_resp =
+            try_handle_v3_route(&gen_digits, &HashMap::new(), &shell).expect("generate routed");
+        assert_eq!(gen_resp.status, "200 OK");
+        let gen_json: serde_json::Value = serde_json::from_slice(&gen_resp.body).unwrap();
+        let gen_secret = gen_json["secret"].as_str().unwrap();
+        assert_eq!(gen_secret.len(), 16);
+        assert!(gen_secret.bytes().all(|b| b.is_ascii_digit()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat10_password_update_detection_and_autofill_script_hardening() {
+        let creds = vec![singularity_vault::VaultCredentialEntry {
+            id: "cred-1".into(),
+            origin_url: "https://github.com/login".into(),
+            username: "Alice@Example.com".into(),
+            password_secret: "OldPass!123".into(),
+            totp_secret_base32: None,
+            totp_algorithm: singularity_vault::TotpAlgorithm::Sha1,
+            totp_digits: 6,
+            totp_period_sec: 30,
+            notes: String::new(),
+        }];
+
+        // Same domain + same username + same password -> suppress prompt
+        assert_eq!(
+            classify_password_form_submission(&creds, "github.com", "alice@example.com", "OldPass!123"),
+            PasswordPromptCheck::AlreadySavedExact
+        );
+
+        // Same domain + same username + DIFFERENT password -> prompt update with existing_id
+        assert_eq!(
+            classify_password_form_submission(&creds, "github.com", "alice@example.com", "NewPass!456"),
+            PasswordPromptCheck::UpdateExisting {
+                existing_id: "cred-1".into()
+            }
+        );
+
+        // Subdomain match + different password -> prompt update
+        assert_eq!(
+            classify_password_form_submission(&creds, "auth.github.com", "alice@example.com", "NewPass!456"),
+            PasswordPromptCheck::UpdateExisting {
+                existing_id: "cred-1".into()
+            }
+        );
+
+        // Different username -> SaveNew
+        assert_eq!(
+            classify_password_form_submission(&creds, "github.com", "bob@example.com", "NewPass!456"),
+            PasswordPromptCheck::SaveNew
+        );
+
+        // Different domain -> SaveNew
+        assert_eq!(
+            classify_password_form_submission(&creds, "evil-github.com", "alice@example.com", "NewPass!456"),
+            PasswordPromptCheck::SaveNew
+        );
+
+        // Hardened autofill script uses strict JSON encoding and checks top-frame + origin + password input type
+        let script = build_vault_autofill_script(
+            "https://github.com",
+            "alice\"'\\<script>",
+            "p@ss\"word\n'alert(1)",
+        );
+        assert!(script.contains("if (window.top !== window) return;"));
+        assert!(script.contains("curOrigin !== expectedOrigin.toLowerCase()"));
+        assert!(script.contains("String(pwEl.type || \"\").toLowerCase() === \"password\""));
+        assert!(script.contains("new Event(\"input\""));
+        assert!(script.contains("new Event(\"change\""));
+        assert!(script.contains("\"https://github.com\""));
+    }
 }
 
 

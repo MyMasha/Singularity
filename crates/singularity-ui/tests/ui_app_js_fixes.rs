@@ -7288,4 +7288,197 @@ for (const [ev, expected] of cases) {{
     );
 }
 
+#[test]
+fn test_feat10_vault_autofill_update_prompt_and_complete_vault_manager() {
+    let js = app_js();
+    let body = read_ui_asset("assets/ui/body.html");
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. Rust CEF + IPC + update prompt wiring
+    assert!(
+        cef_src.contains("pub fn autofill_credentials_main_frame(")
+            && cef_src.contains("crate::api_v3::is_safe_autofill_origin(&live_url, &live_url)")
+            && cef_src.contains("crate::api_v3::build_vault_autofill_script("),
+        "cef_runtime.rs must expose hardened autofill_credentials_main_frame with live origin re-verification"
+    );
+    assert!(
+        state_src.contains("VaultAutofillFill {")
+            && state_src.contains("entry_id: String"),
+        "windows_state.rs must define UiIpcCmd::VaultAutofillFill"
+    );
+    assert!(
+        loop_src.contains("classify_password_form_submission(")
+            && loop_src.contains("\"is_update\": is_update")
+            && loop_src.contains("\"existing_id\": existing_id")
+            && loop_src.contains("UiIpcCmd::VaultAutofillFill { tab_id, entry_id }")
+            && loop_src.contains(".match_for_uri(&tab_url)")
+            && loop_src.contains("autofill_credentials_main_frame("),
+        "windows_loop.rs must emit is_update/existing_id on password changes and handle VaultAutofillFill via Rust-only CEF injection"
+    );
+
+    // 2. HTML structure in #pane-vault (search, collapsible generator, import/export)
+    let vault_pane = slice_between(&body, "id=\"pane-vault\"", "id=\"pane-mullvad\"");
+    for id in [
+        "id=\"vault-search-input\"",
+        "id=\"vault-adv-gen-details\"",
+        "id=\"vault-gen-mode\"",
+        "id=\"vault-gen-length\"",
+        "id=\"vault-gen-upper\"",
+        "id=\"vault-gen-lower\"",
+        "id=\"vault-gen-digits\"",
+        "id=\"vault-gen-symbols\"",
+        "id=\"vault-gen-output\"",
+        "id=\"btn-vault-adv-generate\"",
+        "id=\"btn-vault-adv-copy\"",
+        "id=\"btn-vault-adv-insert\"",
+        "id=\"vault-import-export-card\"",
+        "id=\"vault-import-file\"",
+        "id=\"btn-vault-import-pick\"",
+        "id=\"btn-vault-import-commit\"",
+        "id=\"btn-vault-export-encrypted\"",
+        "id=\"vault-export-warning\"",
+        "id=\"vault-export-plain-confirm\"",
+        "id=\"btn-vault-export-plain\"",
+    ] {
+        assert!(
+            vault_pane.contains(id),
+            "#pane-vault in body.html must contain {id}"
+        );
+    }
+
+    // 3. JS invariants: update prompt, vault_autofill popover, 20s auto-remask, no master key cache
+    assert!(
+        !js.contains("sessionMasterCache"),
+        "app.js must NEVER cache the vault master key in JS"
+    );
+    assert!(
+        js.contains("L(\"Update password?\", \"Mettre à jour le mot de passe ?\")")
+            && js.contains("isUpdatePrompt ? L(\"Update\", \"Mettre à jour\") : L(\"Yes\", \"Oui\")")
+            && js.contains("existing_id: p.existing_id || \"\""),
+        "password_save popover must render Update title/button and send existing_id when p.is_update is true"
+    );
+    assert!(
+        js.contains("else if (kind === \"vault_autofill\")")
+            && js.contains("/api/vault/autofill/matches?url=")
+            && js.contains("case \"vault_autofill_fill\":")
+            && js.contains("cmd: \"vault_autofill_fill\""),
+        "app.js must implement vault_autofill popover and vault_autofill_fill IPC dispatch"
+    );
+    assert!(
+        js.contains("const VAULT_REVEAL_TIMEOUT_MS = 20000;")
+            && js.contains("clearVaultRevealTimers()")
+            && js.contains("/api/vault/items/upsert")
+            && js.contains("/api/vault/generate")
+            && js.contains("/api/vault/import_preview")
+            && js.contains("/api/vault/import_commit")
+            && js.contains("/api/vault/export_format"),
+        "app.js must implement 20s eye auto-remask, inline edit upsert, advanced generator, and import/export"
+    );
+
+    // 4. Node behavioral probe: isSafeClientAutofillUrl + build_vault_autofill_script execution safety
+    let safe_fn = slice_between(
+        &js,
+        "function isSafeClientAutofillUrl(rawUrl) {",
+        "async function refreshActiveTabVaultAutofillState(",
+    );
+    let autofill_js = singularity_ui::api_v3::build_vault_autofill_script(
+        "https://github.com",
+        "alice@example.com",
+        "S3cr3t\"Pass'!",
+    );
+    let probe = format!(
+        r#"
+{safe_fn}
+
+// 1. Client-side safe origin filter matches Rust policy
+if (!isSafeClientAutofillUrl("https://github.com/login")) throw new Error("HTTPS must be allowed");
+if (!isSafeClientAutofillUrl("http://localhost:3000/login")) throw new Error("http://localhost must be allowed");
+if (!isSafeClientAutofillUrl("http://127.0.0.1:8080/login")) throw new Error("http://127.0.0.1 must be allowed");
+if (!isSafeClientAutofillUrl("http://[::1]:8080/login")) throw new Error("http://[::1] must be allowed");
+if (isSafeClientAutofillUrl("http://github.com/login")) throw new Error("public HTTP must be rejected");
+if (isSafeClientAutofillUrl("http://localhost.evil.com/login")) throw new Error("localhost lookalike must be rejected");
+if (isSafeClientAutofillUrl("javascript:alert(1)")) throw new Error("javascript: must be rejected");
+if (isSafeClientAutofillUrl("file:///tmp/login.html")) throw new Error("file: must be rejected");
+
+// 2. Verify build_vault_autofill_script fills matching main frame and refuses cross-origin / iframe
+function runAutofillInEnv(env) {{
+  const fn = new Function("window", "document", "Event", {autofill_script_json});
+  fn(env.window, env.document, env.Event);
+}}
+
+function makeMockEnv(origin, isTop) {{
+  const events = [];
+  const form = {{}};
+  const makeInput = (type, name) => ({{
+    tagName: "INPUT",
+    type,
+    name,
+    id: name,
+    placeholder: "",
+    disabled: false,
+    readOnly: false,
+    value: "",
+    form,
+    getAttribute: () => "",
+    focus: () => {{}},
+    getBoundingClientRect: () => ({{ width: 200, height: 32 }}),
+    dispatchEvent: (ev) => events.push({{ name, type: ev.type }})
+  }});
+  const userEl = makeInput("email", "email");
+  const pwEl = makeInput("password", "password");
+  form.querySelectorAll = (sel) => sel === "input" ? [userEl, pwEl] : [pwEl];
+  const win = {{
+    location: {{ origin }},
+    HTMLInputElement: {{ prototype: {{}} }},
+    getComputedStyle: () => ({{ display: "block", visibility: "visible", opacity: "1" }})
+  }};
+  win.top = isTop ? win : {{}};
+  const doc = {{
+    activeElement: null,
+    querySelectorAll: (sel) => sel === 'input[type="password"]' ? [pwEl] : [userEl, pwEl]
+  }};
+  function MockEvent(type, opts) {{ this.type = type; this.opts = opts; }}
+  return {{ window: win, document: doc, Event: MockEvent, userEl, pwEl, events }};
+}}
+
+// 2a. Valid top-level HTTPS origin -> fills both inputs and dispatches input + change
+const okEnv = makeMockEnv("https://github.com", true);
+runAutofillInEnv(okEnv);
+if (okEnv.userEl.value !== "alice@example.com") throw new Error("Expected username filled, got: " + okEnv.userEl.value);
+if (okEnv.pwEl.value !== "S3cr3t\"Pass'!") throw new Error("Expected password filled");
+if (okEnv.events.length !== 4) throw new Error("Expected 4 input/change events, got: " + JSON.stringify(okEnv.events));
+
+// 2b. Cross-origin mismatch -> MUST NOT fill
+const wrongOriginEnv = makeMockEnv("https://evil.com", true);
+runAutofillInEnv(wrongOriginEnv);
+if (wrongOriginEnv.userEl.value !== "" || wrongOriginEnv.pwEl.value !== "") {{
+  throw new Error("Cross-origin page must NEVER be filled");
+}}
+
+// 2c. Non-top iframe -> MUST NOT fill
+const iframeEnv = makeMockEnv("https://github.com", false);
+runAutofillInEnv(iframeEnv);
+if (iframeEnv.userEl.value !== "" || iframeEnv.pwEl.value !== "") {{
+  throw new Error("Cross-origin / embedded iframe must NEVER be filled");
+}}
+"#,
+        autofill_script_json = serde_json::to_string(autofill_js.as_str()).unwrap()
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-10 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-10 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

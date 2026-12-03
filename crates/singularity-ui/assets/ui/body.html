@@ -1371,7 +1371,7 @@
             </div>
           </section>
 
-          <section class="sg-group" id="vault-unlocked-area" style="display:none;" data-search-keywords="vault credentials save generate password totp">
+          <section class="sg-group" id="vault-unlocked-area" style="display:none;" data-search-keywords="vault credentials save generate password passphrase totp search import export csv json">
             <h2 class="sg-section-title" data-i18n="vault_save_title">Save Credential &amp; 2FA TOTP Key</h2>
             <div class="sg-card">
               <div class="sg-row-col">
@@ -1383,7 +1383,98 @@
                   <input id="v-totp" class="text-field" style="width:170px;" type="password" autocomplete="off" spellcheck="false" placeholder="Base32 2FA Secret (optional)" data-i18n-placeholder="v_totp_ph" />
                   <button type="button" id="btn-vault-save" class="btn-gold" data-i18n="btn_save">Save</button>
                 </div>
+
+                <details id="vault-adv-gen-details" style="border:1px solid var(--border-hairline);border-radius:10px;padding:8px 12px;background:rgba(255,255,255,0.02);">
+                  <summary style="cursor:pointer;font-size:12.5px;font-weight:500;color:var(--text-primary);user-select:none;" data-i18n="vault_adv_gen_title">Advanced Password &amp; Passphrase Generator</summary>
+                  <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+                    <div class="sg-inline-form" style="align-items:center;">
+                      <label for="vault-gen-mode" class="sg-row-desc" style="margin:0;" data-i18n="vault_gen_mode_lbl">Mode</label>
+                      <select id="vault-gen-mode" class="engine-pill-select">
+                        <option value="password" data-i18n="vault_gen_mode_pw">Random Password</option>
+                        <option value="passphrase" data-i18n="vault_gen_mode_pp">Passphrase (Diceware)</option>
+                      </select>
+                      <span id="vault-gen-entropy" class="sg-row-desc" style="margin:0 0 0 auto;"></span>
+                    </div>
+
+                    <div id="vault-gen-pw-opts" style="display:flex;flex-direction:column;gap:8px;">
+                      <div class="sg-inline-form" style="align-items:center;">
+                        <label for="vault-gen-length" class="sg-row-desc" style="margin:0;" data-i18n="vault_gen_len_lbl">Length</label>
+                        <input id="vault-gen-length" type="range" min="8" max="64" value="20" style="flex:1;max-width:240px;accent-color:var(--gold-bright);" />
+                        <span id="vault-gen-length-val" class="mono-val" style="min-width:28px;text-align:right;">20</span>
+                      </div>
+                      <div class="sg-inline-form" style="gap:14px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);">
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="vault-gen-upper" type="checkbox" checked /> <span data-i18n="vault_gen_upper">Uppercase (A-Z)</span></label>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="vault-gen-lower" type="checkbox" checked /> <span data-i18n="vault_gen_lower">Lowercase (a-z)</span></label>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="vault-gen-digits" type="checkbox" checked /> <span data-i18n="vault_gen_digits">Digits (0-9)</span></label>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="vault-gen-symbols" type="checkbox" checked /> <span data-i18n="vault_gen_symbols">Symbols (!@#$)</span></label>
+                      </div>
+                    </div>
+
+                    <div id="vault-gen-pp-opts" style="display:none;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);">
+                      <label style="display:inline-flex;align-items:center;gap:6px;"><span data-i18n="vault_gen_words_lbl">Words</span> <input id="vault-gen-words" class="text-field" type="number" min="3" max="10" value="5" style="width:68px;" /></label>
+                      <label style="display:inline-flex;align-items:center;gap:6px;"><span data-i18n="vault_gen_sep_lbl">Separator</span> <input id="vault-gen-sep" class="text-field" type="text" maxlength="4" value="-" style="width:54px;" /></label>
+                      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="vault-gen-pp-num" type="checkbox" checked /> <span data-i18n="vault_gen_pp_num">Include number</span></label>
+                    </div>
+
+                    <div class="sg-inline-form">
+                      <input id="vault-gen-output" class="text-field mono-val" type="text" readonly autocomplete="off" spellcheck="false" style="flex:1;min-width:200px;" placeholder="Generated secret..." data-i18n-placeholder="vault_gen_out_ph" />
+                      <button type="button" id="btn-vault-adv-generate" class="btn-subtle" data-i18n="btn_generate">Generate</button>
+                      <button type="button" id="btn-vault-adv-copy" class="btn-subtle" data-i18n="btn_copy">Copy</button>
+                      <button type="button" id="btn-vault-adv-insert" class="btn-gold" data-i18n="vault_gen_use">Use in form</button>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="sg-inline-form" style="align-items:center;">
+                  <input id="vault-search-input" class="text-field" style="flex:1;min-width:200px;" type="search" autocomplete="off" spellcheck="false" placeholder="Search saved logins (site or username)..." data-i18n-placeholder="vault_search_ph" />
+                  <span id="vault-entries-count" class="sg-row-desc" style="margin:0;white-space:nowrap;"></span>
+                </div>
+
                 <div id="vault-entries" class="sg-stack-list"></div>
+              </div>
+            </div>
+
+            <h2 class="sg-section-title" style="margin-top:8px;" data-i18n="vault_ie_title">Import &amp; Export Vault</h2>
+            <div class="sg-card" id="vault-import-export-card">
+              <div class="sg-row-col">
+                <div class="sg-subhead" data-i18n="vault_import_sub">Import from Browser or Password Manager</div>
+                <div class="sg-row-desc" data-i18n="vault_import_desc">Supports Chrome / Brave CSV, Firefox CSV, Bitwarden JSON/CSV, 1Password, and KeePass exports.</div>
+                <div class="sg-inline-form" style="align-items:center;">
+                  <input id="vault-import-file" type="file" accept=".csv,.json,.xml,.1pux,.txt" style="display:none;" />
+                  <button type="button" id="btn-vault-import-pick" class="btn-subtle" data-i18n="vault_btn_import_pick">Choose import file...</button>
+                </div>
+                <div id="vault-import-preview-box" style="display:none;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--border-hairline);border-radius:10px;background:rgba(255,255,255,0.025);">
+                  <div id="vault-import-preview-text" class="sg-row-desc" style="color:var(--text-primary);"></div>
+                  <div class="sg-inline-form" style="align-items:center;">
+                    <label for="vault-import-strategy" class="sg-row-desc" style="margin:0;" data-i18n="vault_import_conflict_lbl">Conflicts</label>
+                    <select id="vault-import-strategy" class="engine-pill-select">
+                      <option value="skip" data-i18n="vault_conflict_skip">Skip duplicates</option>
+                      <option value="overwrite" data-i18n="vault_conflict_overwrite">Overwrite existing</option>
+                      <option value="keep_both" data-i18n="vault_conflict_keep_both">Keep both</option>
+                    </select>
+                    <button type="button" id="btn-vault-import-commit" class="btn-gold" data-i18n="vault_btn_import_confirm">Confirm Import</button>
+                    <button type="button" id="btn-vault-import-cancel" class="btn-subtle" data-i18n="btn_cancel">Cancel</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sg-row-col">
+                <div class="sg-subhead" data-i18n="vault_export_sub">Export Vault Backup</div>
+                <div class="sg-inline-form" style="align-items:center;">
+                  <button type="button" id="btn-vault-export-encrypted" class="btn-gold" data-i18n="vault_btn_export_enc">Export Encrypted (.singularity-vault)</button>
+                </div>
+                <div id="vault-export-warning" class="sg-row-desc" style="color:var(--gold-bright);" data-i18n="vault_export_warn">Warning: JSON and CSV exports are UNENCRYPTED plaintext. Store securely and delete after migration.</div>
+                <div class="sg-inline-form" style="align-items:center;">
+                  <select id="vault-export-format" class="engine-pill-select">
+                    <option value="json">JSON (Unencrypted)</option>
+                    <option value="csv">CSV (Unencrypted)</option>
+                  </select>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+                    <input id="vault-export-plain-confirm" type="checkbox" />
+                    <span data-i18n="vault_export_confirm_chk">I understand this export is not encrypted</span>
+                  </label>
+                  <button type="button" id="btn-vault-export-plain" class="btn-subtle btn-danger" disabled data-i18n="vault_btn_export_plain">Export Unencrypted</button>
+                </div>
               </div>
             </div>
           </section>

@@ -1,5 +1,286 @@
 #[allow(unused_imports)]
 use super::*;
+use subtle::ConstantTimeEq;
+
+/// Parses a URL into a canonical lowercase origin (`scheme://host[:port]`) ONLY if it is
+/// cryptographically safe for credential autofill:
+/// - `https://` on any valid hostname/IP, OR
+/// - `http://` strictly on loopback (`localhost`, `127.0.0.1`, `[::1]`).
+///
+/// Rejects public HTTP, `javascript:`, `file:`, `data:`, `blob:`, `about:`, userinfo (`user@host`),
+/// authority backslashes (`\`), control characters, whitespace, and malformed host/port pairs.
+fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 2048 {
+        return None;
+    }
+    if raw
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let auth_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+
+    let (host, is_ipv6, port_opt): (String, bool, Option<u16>) = if authority.starts_with('[') {
+        let close_idx = authority.find(']')?;
+        let ipv6_inner = &authority[1..close_idx];
+        if ipv6_inner.is_empty()
+            || !ipv6_inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let after = &authority[close_idx + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let p = p_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        } else {
+            return None;
+        };
+        (ipv6_inner.to_ascii_lowercase(), true, port)
+    } else {
+        let mut parts = authority.split(':');
+        let host_raw = parts.next()?;
+        let port_raw = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        if host_raw.is_empty()
+            || host_raw.starts_with('.')
+            || host_raw.ends_with('.')
+            || host_raw.contains("..")
+            || !host_raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        let port = match port_raw {
+            None => None,
+            Some(p_str) => {
+                if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let p = p_str.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                Some(p)
+            }
+        };
+        (host_raw.to_ascii_lowercase(), false, port)
+    };
+
+    if scheme == "http" {
+        let is_loopback = if is_ipv6 {
+            host == "::1"
+        } else {
+            host == "localhost" || host == "127.0.0.1"
+        };
+        if !is_loopback {
+            return None;
+        }
+    }
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = port_opt.unwrap_or(default_port);
+    let canonical = if is_ipv6 {
+        if port == default_port {
+            format!("{scheme}://[{host}]")
+        } else {
+            format!("{scheme}://[{host}]:{port}")
+        }
+    } else if port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+    Some(canonical)
+}
+
+/// Validates that both `page_url` and `frame_url` belong to the exact same safe origin
+/// (`https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`).
+///
+/// Rejects public HTTP, non-HTTP schemes, userinfo spoofing, and cross-origin iframes.
+/// Returns the canonical origin (`scheme://host[:port]`) when safe.
+pub fn is_safe_autofill_origin(page_url: &str, frame_url: &str) -> Option<String> {
+    let page_origin = parse_canonical_safe_autofill_origin(page_url)?;
+    let frame_origin = parse_canonical_safe_autofill_origin(frame_url)?;
+    if page_origin != frame_origin {
+        return None;
+    }
+    Some(page_origin)
+}
+
+/// Classification of a submitted web login form against existing unlocked Vault credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordPromptCheck {
+    /// Identical `(domain, username, password)` already exists in the Vault -> suppress prompt.
+    AlreadySavedExact,
+    /// Same `(domain, username)` exists with a different password -> show "Update password?" prompt.
+    UpdateExisting { existing_id: String },
+    /// No matching `(domain, username)` exists -> show "Save this password?" prompt.
+    SaveNew,
+}
+
+/// Checks whether a submitted `(norm_dom, username, secret_pw)` is already saved verbatim,
+/// should prompt to update an existing entry, or should prompt to save as new.
+pub fn classify_password_form_submission(
+    creds: &[singularity_vault::VaultCredentialEntry],
+    norm_dom: &str,
+    username: &str,
+    secret_pw: &str,
+) -> PasswordPromptCheck {
+    let trimmed_user = username.trim();
+    let suffix = format!(".{}", norm_dom);
+    let mut matching_existing_id: Option<String> = None;
+
+    for c in creds {
+        let c_dom = normalize_vault_domain(&c.origin_url)
+            .or_else(|| {
+                singularity_vault::parse_uri_components(&c.origin_url)
+                    .and_then(|u| normalize_vault_domain(&u.host))
+            })
+            .unwrap_or_default();
+        let dom_match = !c_dom.is_empty()
+            && (c_dom == norm_dom
+                || c_dom.ends_with(&suffix)
+                || norm_dom.ends_with(&format!(".{}", c_dom)));
+        if !dom_match || !c.username.trim().eq_ignore_ascii_case(trimmed_user) {
+            continue;
+        }
+        let pw_eq = c.password_secret.len() == secret_pw.len()
+            && bool::from(c.password_secret.as_bytes().ct_eq(secret_pw.as_bytes()));
+        if pw_eq {
+            return PasswordPromptCheck::AlreadySavedExact;
+        }
+        if matching_existing_id.is_none() {
+            matching_existing_id = Some(c.id.clone());
+        }
+    }
+
+    match matching_existing_id {
+        Some(existing_id) => PasswordPromptCheck::UpdateExisting { existing_id },
+        None => PasswordPromptCheck::SaveNew,
+    }
+}
+
+/// Builds a self-contained, strict-JSON-encoded JS snippet for explicit click-to-autofill
+/// executed exclusively inside the verified CEF main frame.
+///
+/// Defense-in-depth invariants:
+/// - Verifies `window.top === window` and `window.location.origin === expected_origin`.
+/// - Never writes `password` into any non-`<input type="password">` element.
+/// - Dispatches React/Vue/Angular-compatible native setter + `input`/`change` events.
+pub fn build_vault_autofill_script(
+    expected_origin: &str,
+    username: &str,
+    password: &str,
+) -> Zeroizing<String> {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let user_json = Zeroizing::new(serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_string()));
+    let pass_json = Zeroizing::new(serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string()));
+
+    let script = format!(
+        r#"(function(){{
+  try {{
+    var expectedOrigin = {origin_json};
+    if (window.top !== window) return;
+    var curOrigin = String(window.location && window.location.origin || "").toLowerCase();
+    if (!expectedOrigin || curOrigin !== expectedOrigin.toLowerCase()) return;
+    var u = {user_json};
+    var p = {pass_json};
+    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement && window.HTMLInputElement.prototype || {{}}, "value");
+    var nativeSetter = desc && desc.set;
+    function isVis(el) {{
+      if (!el || el.disabled || el.readOnly) return false;
+      var t = String(el.type || "text").toLowerCase();
+      if (t === "hidden") return false;
+      var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) return false;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      return !r || (r.width > 0 && r.height > 0);
+    }}
+    function setVal(el, val) {{
+      if (!el || el.disabled || el.readOnly) return false;
+      try {{ el.focus(); }} catch (_) {{}}
+      if (nativeSetter) nativeSetter.call(el, val);
+      else el.value = val;
+      try {{
+        el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
+        el.dispatchEvent(new Event("change", {{ bubbles: true, composed: true }}));
+      }} catch (_) {{}}
+      return true;
+    }}
+    function isUserField(el) {{
+      if (!isVis(el)) return false;
+      var t = String(el.type || "text").toLowerCase();
+      if (t !== "text" && t !== "email" && t !== "tel") return false;
+      var ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+      var nm = (String(el.name || "") + " " + String(el.id || "") + " " + String(el.placeholder || "")).toLowerCase();
+      if (t === "email" || ac.indexOf("username") !== -1 || ac.indexOf("email") !== -1) return true;
+      if (/(user|mail|login|ident|account|pseudo|phone|tel)/.test(nm)) return true;
+      return false;
+    }}
+    var active = document.activeElement;
+    var activeForm = (active && active.form) ? active.form : null;
+    var pwInputs = Array.prototype.slice.call(document.querySelectorAll('input[type="password"]')).filter(isVis);
+    var pwEl = null;
+    if (active && active.tagName === "INPUT" && String(active.type || "").toLowerCase() === "password" && isVis(active)) {{
+      pwEl = active;
+    }} else if (activeForm) {{
+      pwEl = pwInputs.find(function(x) {{ return x.form === activeForm; }}) || pwInputs[0] || null;
+    }} else {{
+      pwEl = pwInputs[0] || null;
+    }}
+    var userEl = null;
+    var scope = (pwEl && pwEl.form) || activeForm || document;
+    var allInputs = Array.prototype.slice.call(scope.querySelectorAll("input"));
+    if (pwEl) {{
+      var pwIdx = allInputs.indexOf(pwEl);
+      var before = pwIdx > 0 ? allInputs.slice(0, pwIdx).reverse() : allInputs;
+      userEl = before.find(isUserField) || before.find(function(el) {{
+        if (!isVis(el)) return false;
+        var t = String(el.type || "text").toLowerCase();
+        return t === "email" || t === "text";
+      }}) || null;
+    }} else if (active && active.tagName === "INPUT" && isUserField(active)) {{
+      userEl = active;
+    }} else {{
+      userEl = allInputs.find(isUserField) || null;
+    }}
+    if (u && userEl) setVal(userEl, u);
+    if (p && pwEl && String(pwEl.type || "").toLowerCase() === "password") setVal(pwEl, p);
+    u = "";
+    p = "";
+  }} catch (_) {{}}
+}})();"#,
+        origin_json = origin_json,
+        user_json = user_json.as_str(),
+        pass_json = pass_json.as_str(),
+    );
+    Zeroizing::new(script)
+}
 
 #[allow(unused_variables)]
 pub(super) fn handle(
@@ -13,6 +294,71 @@ pub(super) fn handle(
         // ====================================================================
         // DOMAIN 5: VAULT V2, GENERATOR, HEALTH, PASSKEYS, TOTP, IMPORT/EXPORT, CXF, SEND
         // ====================================================================
+        "/api/vault/autofill/matches" => {
+            if !req.method.eq_ignore_ascii_case("GET") {
+                return Some(err_json("405 Method Not Allowed", "GET required"));
+            }
+            let raw_url = params.get("url").map(String::as_str).unwrap_or("").trim();
+            let Some(safe_origin) = is_safe_autofill_origin(raw_url, raw_url) else {
+                return Some(ok_json(&serde_json::json!({
+                    "ok": true,
+                    "safe": false,
+                    "locked": false,
+                    "origin": serde_json::Value::Null,
+                    "matches": []
+                })));
+            };
+            #[derive(serde::Serialize)]
+            struct AutofillMatchDto {
+                id: String,
+                site: String,
+                username: String,
+            }
+            let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let result: Result<Vec<AutofillMatchDto>, bool> = {
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                enforce_v3_vault_auto_lock(&mut shell, cfg);
+                if shell.vault.is_locked() {
+                    Err(true)
+                } else {
+                    let matched = shell.vault.match_for_uri(raw_url).unwrap_or_default();
+                    let mut out = Vec::with_capacity(matched.len());
+                    for m in matched {
+                        if let singularity_vault::VaultItemKind::Login(ref login) = m.item.kind {
+                            let site = if !m.matched_uri.trim().is_empty() {
+                                m.matched_uri.clone()
+                            } else if !m.item.name.trim().is_empty() {
+                                m.item.name.clone()
+                            } else {
+                                safe_origin.clone()
+                            };
+                            out.push(AutofillMatchDto {
+                                id: m.item.id.clone(),
+                                site,
+                                username: login.username.clone(),
+                            });
+                        }
+                    }
+                    Ok(out)
+                }
+            };
+            match result {
+                Err(_) => ok_json(&serde_json::json!({
+                    "ok": true,
+                    "safe": true,
+                    "locked": true,
+                    "origin": safe_origin,
+                    "matches": []
+                })),
+                Ok(matches) => ok_json(&serde_json::json!({
+                    "ok": true,
+                    "safe": true,
+                    "locked": false,
+                    "origin": safe_origin,
+                    "matches": matches
+                })),
+            }
+        }
         "/api/vault/prompt_reveal" => {
             let body = match require_post(req) {
                 Ok(v) => v,
@@ -203,13 +549,24 @@ pub(super) fn handle(
                                 "domain": norm_domain
                             })));
                         }
+                        let req_existing_id = body
+                            .get("existing_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
                         let existing = shell.vault.credentials().ok().and_then(|creds| {
+                            if let Some(eid) = req_existing_id {
+                                if let Some(found) = creds.iter().find(|c| c.id == eid) {
+                                    return Some(found.clone());
+                                }
+                            }
                             creds
                                 .iter()
                                 .find(|c| {
-                                    extract_display_host(&c.origin_url)
-                                        .eq_ignore_ascii_case(&norm_domain)
-                                        && c.username.eq_ignore_ascii_case(&username)
+                                    let c_dom = normalize_vault_domain(&c.origin_url)
+                                        .unwrap_or_else(|| extract_display_host(&c.origin_url));
+                                    c_dom.eq_ignore_ascii_case(&norm_domain)
+                                        && c.username.trim().eq_ignore_ascii_case(username.trim())
                                 })
                                 .cloned()
                         });
@@ -371,26 +728,139 @@ pub(super) fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let Ok(item) = serde_json::from_value::<VaultItem>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid VaultItem JSON"));
-            };
-            let item_id = item.id.clone();
             let now = unix_now();
             let _vault_op = cfg.map(|c| c.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            let prev_item = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                enforce_v3_vault_auto_lock(&mut shell, cfg);
-                if shell.vault.is_locked() {
-                    return Some(err_json("423 Locked", "Vault is locked"));
-                }
-                let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
-                match shell.vault.upsert_item(item, now) {
-                    Ok(()) => {
-                        shell.touch_vault_activity();
-                        prev
+            let (item_id, prev_item) = if body.get("kind").is_some() {
+                let Ok(item) = serde_json::from_value::<VaultItem>(body) else {
+                    return Some(err_json("400 Bad Request", "Invalid VaultItem JSON"));
+                };
+                let item_id = item.id.clone();
+                let prev_item = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    enforce_v3_vault_auto_lock(&mut shell, cfg);
+                    if shell.vault.is_locked() {
+                        return Some(err_json("423 Locked", "Vault is locked"));
                     }
-                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                    let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
+                    match shell.vault.upsert_item(item, now) {
+                        Ok(()) => {
+                            shell.touch_vault_activity();
+                            prev
+                        }
+                        Err(e) => return Some(err_json("400 Bad Request", e)),
+                    }
+                };
+                (item_id, prev_item)
+            } else {
+                let origin = body
+                    .get("origin")
+                    .or_else(|| body.get("site"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let username = body
+                    .get("username")
+                    .or_else(|| body.get("user"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let supplied_pw = Zeroizing::new(
+                    body.get("password")
+                        .or_else(|| body.get("pass"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                let totp_supplied = body.get("totp").and_then(|v| v.as_str()).map(str::trim);
+                let clear_totp = body
+                    .get("clear_totp")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let req_id = body
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if origin.is_empty() {
+                    return Some(err_json("400 Bad Request", "Site / origin is required."));
                 }
+                let (item_id, prev_item) = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    enforce_v3_vault_auto_lock(&mut shell, cfg);
+                    if shell.vault.is_locked() {
+                        return Some(err_json("423 Locked", "Vault is locked"));
+                    }
+                    let item_id = req_id.unwrap_or_else(generate_v3_cred_id);
+                    let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
+                    let next_item = if let Some(mut existing) = prev.clone() {
+                        existing.name = origin.clone();
+                        existing.trashed_at = None;
+                        if let singularity_vault::VaultItemKind::Login(ref mut login) = existing.kind
+                        {
+                            login.username = username.clone();
+                            if !supplied_pw.is_empty() {
+                                login.password = (*supplied_pw).clone();
+                            }
+                            if login.uris.is_empty() {
+                                login
+                                    .uris
+                                    .push(singularity_vault::VaultUriEntry::base_domain(origin));
+                            } else {
+                                login.uris[0].uri = origin;
+                            }
+                            if clear_totp {
+                                login.totp_secret_base32 = None;
+                            } else if let Some(t) = totp_supplied {
+                                if !t.is_empty() {
+                                    login.totp_secret_base32 = Some(t.to_string());
+                                }
+                            }
+                        } else {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Target item is not a Login credential.",
+                            ));
+                        }
+                        existing
+                    } else {
+                        if supplied_pw.is_empty() {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Password is required for a new credential.",
+                            ));
+                        }
+                        let mut login = singularity_vault::LoginPayload::default();
+                        login.username = username;
+                        login.password = (*supplied_pw).clone();
+                        login
+                            .uris
+                            .push(singularity_vault::VaultUriEntry::base_domain(
+                                origin.clone(),
+                            ));
+                        if !clear_totp {
+                            if let Some(t) = totp_supplied {
+                                if !t.is_empty() {
+                                    login.totp_secret_base32 = Some(t.to_string());
+                                }
+                            }
+                        }
+                        VaultItem::new(
+                            item_id.clone(),
+                            origin,
+                            singularity_vault::VaultItemKind::Login(login),
+                            now,
+                        )
+                    };
+                    if let Err(e) = shell.vault.upsert_item(next_item, now) {
+                        return Some(err_json("400 Bad Request", e));
+                    }
+                    shell.touch_vault_activity();
+                    (item_id, prev)
+                };
+                (item_id, prev_item)
             };
             if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,7 +874,7 @@ pub(super) fn handle(
                     format!("Failed to persist vault to disk: {}", e),
                 ));
             }
-            ok_true()
+            ok_json(&serde_json::json!({ "ok": true, "id": item_id }))
         }
         "/api/vault/items/trash" => {
             let body = match require_post(req) {
@@ -620,8 +1090,45 @@ pub(super) fn handle(
                 if let Some(v) = body.get("exclude_ambiguous").and_then(|v| v.as_bool()) {
                     pw_cfg.exclude_ambiguous = v;
                 }
-                if let Some(v) = body.get("include_symbols").and_then(|v| v.as_bool()) {
+                if let Some(v) = body
+                    .get("uppercase")
+                    .or_else(|| body.get("include_uppercase"))
+                    .and_then(|v| v.as_bool())
+                {
+                    pw_cfg.uppercase = v;
+                    if !v {
+                        pw_cfg.min_uppercase = 0;
+                    }
+                }
+                if let Some(v) = body
+                    .get("lowercase")
+                    .or_else(|| body.get("include_lowercase"))
+                    .and_then(|v| v.as_bool())
+                {
+                    pw_cfg.lowercase = v;
+                    if !v {
+                        pw_cfg.min_lowercase = 0;
+                    }
+                }
+                if let Some(v) = body
+                    .get("digits")
+                    .or_else(|| body.get("include_digits"))
+                    .and_then(|v| v.as_bool())
+                {
+                    pw_cfg.digits = v;
+                    if !v {
+                        pw_cfg.min_digits = 0;
+                    }
+                }
+                if let Some(v) = body
+                    .get("symbols")
+                    .or_else(|| body.get("include_symbols"))
+                    .and_then(|v| v.as_bool())
+                {
                     pw_cfg.symbols = v;
+                    if !v {
+                        pw_cfg.min_symbols = 0;
+                    }
                 }
                 let res = if !shell.vault.is_locked() {
                     shell.touch_vault_activity();
