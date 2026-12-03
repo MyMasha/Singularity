@@ -3525,6 +3525,21 @@
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--text-secondary);
 }
+.v3-modal-section-hdr {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  padding: 8px 11px 4px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border-hairline);
+  user-select: none;
+}
+.v3-modal-section-hdr:first-child {
+  margin-top: 0;
+  border-top: none;
+}
 
 #find-in-page-bar {
   position: fixed;
