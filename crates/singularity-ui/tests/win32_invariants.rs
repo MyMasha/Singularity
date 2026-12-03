@@ -256,3 +256,45 @@ fn test_windows_loop_http_prefix_check_is_utf8_safe() {
     assert!(!is_nonempty_http_url_prefix("singularity://settings"));
 }
 
+#[test]
+fn test_bug_11_open_floating_popover_bottom_right_uses_main_window_inner_size() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let enum_start = state_src
+        .find("OpenFloatingPopover {")
+        .expect("OpenFloatingPopover variant in windows_state.rs");
+    let enum_end = state_src[enum_start..]
+        .find("CloseFloatingPopover")
+        .map(|off| enum_start + off)
+        .expect("end of OpenFloatingPopover variant");
+    let variant_body = &state_src[enum_start..enum_end];
+
+    assert!(
+        variant_body.contains("#[serde(default)]\n        anchor_corner: Option<String>"),
+        "UiIpcCmd::OpenFloatingPopover must declare `#[serde(default)] anchor_corner: Option<String>`"
+    );
+
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let arm_start = loop_src
+        .find("UiIpcCmd::OpenFloatingPopover {")
+        .expect("UiIpcCmd::OpenFloatingPopover arm in windows_loop.rs");
+    let arm_end = loop_src[arm_start..]
+        .find("UiIpcCmd::CloseFloatingPopover")
+        .map(|off| arm_start + off)
+        .expect("end of UiIpcCmd::OpenFloatingPopover arm");
+    let arm_body = &loop_src[arm_start..arm_end];
+
+    assert!(
+        arm_body.contains("anchor_corner,"),
+        "UiIpcCmd::OpenFloatingPopover arm must destructure `anchor_corner`"
+    );
+    assert!(
+        arm_body.contains("anchor_corner.as_deref() == Some(\"bottom_right\")"),
+        "UiIpcCmd::OpenFloatingPopover must handle `anchor_corner == Some(\"bottom_right\")`"
+    );
+    assert!(
+        arm_body.contains("st.window.inner_size()")
+            && arm_body.contains("/ safe_scale")
+            && arm_body.contains("corner_margin = 16"),
+        "bottom_right anchor must derive logical right/bottom from real `st.window.inner_size()` divided by scale_factor with 16px margin"
+    );
+}

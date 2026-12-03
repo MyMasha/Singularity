@@ -314,6 +314,8 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         auto_dismiss: Option<bool>,
         #[serde(default)]
+        anchor_corner: Option<String>,
+        #[serde(default)]
         payload: serde_json::Value,
     },
     CloseFloatingPopover,

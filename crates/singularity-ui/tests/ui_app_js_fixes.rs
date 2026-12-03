@@ -1936,3 +1936,110 @@ if (els["v3-popover-panel"].classList.contains("open") || els["v3-overlay-scrim"
     }
 }
 
+#[test]
+fn test_bug_11_update_prompt_anchors_bottom_right_in_js_and_fallback() {
+    let js = app_js();
+
+    let update_block = slice_between(
+        &js,
+        "window.__sgScheduleStartupUpdateCheck = () => {",
+        "// 9. WIRE ALL NEW TOOLBAR",
+    );
+    assert!(
+        update_block.contains("openFloatingPopover(null, \"update_prompt\"")
+            && update_block.contains("anchorCorner: \"bottom_right\""),
+        "startup auto-update popup must pass `anchorCorner: \"bottom_right\"` to openFloatingPopover"
+    );
+
+    let open_pop_fn = slice_between(
+        &js,
+        "function openFloatingPopover(",
+        "window.__sgOpenFloatingPopover = openFloatingPopover;",
+    );
+    assert!(
+        open_pop_fn.contains("anchor_corner: anchorCorner"),
+        "openFloatingPopover must forward `anchor_corner` in native IPC payload"
+    );
+
+    let probe = format!(
+        r#"
+let nativeEnabled = true;
+const sent = [];
+const currentLang = "en";
+const activeSurfaceMode = "dark";
+const activeThemeId = "default";
+let currentPopoverKind = null;
+let currentPopoverPayload = null;
+let rendered = null;
+
+const window = {{
+  innerWidth: 1280,
+  innerHeight: 80,
+  __v3: {{ closeAllV3Popups: () => {{}} }}
+}};
+const popEl = {{
+  dataset: {{}},
+  style: {{}},
+  classList: {{
+    _set: new Set(),
+    contains(c) {{ return this._set.has(c); }},
+    add(c) {{ this._set.add(c); }},
+    remove(c) {{ this._set.delete(c); }}
+  }}
+}};
+const byId = (id) => (id === "v3-popover-panel" ? popEl : null);
+const hasNativeIpc = () => nativeEnabled;
+const sendNativeIpc = (msg) => sent.push(msg);
+const renderPopoverContent = (_el, kind, payload) => {{ rendered = {{ kind, payload }}; }};
+
+{open_pop_fn}
+
+// 1. Native bar-only mode (innerHeight = 80): must send anchor_corner: "bottom_right"
+openFloatingPopover(null, "update_prompt", 360, 126, {{ latest_version: "2.0.0" }}, {{
+  anchorCorner: "bottom_right",
+  anchorX: 904,
+  anchorY: 88,
+  autoDismiss: false,
+  forceReopen: true
+}});
+if (sent.length !== 1 || sent[0].cmd !== "open_floating_popover" || sent[0].anchor_corner !== "bottom_right" || sent[0].auto_dismiss !== false) {{
+  throw new Error("Expected native IPC with anchor_corner=bottom_right, got: " + JSON.stringify(sent));
+}}
+// 2. Native mode without anchorCorner: must omit anchor_corner for backwards compatibility
+openFloatingPopover(null, "adblock", 340, 360, {{}}, {{ anchorX: 100, anchorY: 82 }});
+if ("anchor_corner" in sent[1]) {{
+  throw new Error("Expected anchor_corner to be omitted when unset, got: " + JSON.stringify(sent[1]));
+}}
+// 3. Web fallback mode with tall viewport: pins to bottom-right
+nativeEnabled = false;
+window.innerHeight = 800;
+openFloatingPopover(null, "update_prompt", 360, 126, {{ latest_version: "2.0.0" }}, {{
+  anchorCorner: "bottom_right",
+  autoDismiss: false,
+  forceReopen: true
+}});
+if (popEl.style.right !== "16px" || popEl.style.bottom !== "16px" || popEl.style.left !== "auto" || popEl.style.top !== "auto") {{
+  throw new Error("Expected web fallback bottom-right pinning, got: " + JSON.stringify(popEl.style));
+}}
+
+// 4. Web fallback mode with short viewport: falls back to top/left positioning
+window.innerHeight = 180;
+openFloatingPopover(null, "update_prompt", 360, 126, {{ latest_version: "2.0.0" }}, {{
+  anchorCorner: "bottom_right",
+  autoDismiss: false,
+  forceReopen: true
+}});
+if (popEl.style.bottom !== "auto" || popEl.style.top !== "88px") {{
+  throw new Error("Expected short viewport fallback to top/left, got: " + JSON.stringify(popEl.style));
+}}
+"#
+    );
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-11 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
