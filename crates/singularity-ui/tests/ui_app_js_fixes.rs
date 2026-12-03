@@ -2165,3 +2165,240 @@ if (barOpen !== false || editingGroupId !== null) {{
         );
     }
 }
+
+#[test]
+fn test_bug_17_centralized_closed_tab_resource_and_split_view_cleanup() {
+    let js = app_js();
+
+    // 1. Verify cleanupClosedTabResources helper and local image release options
+    let img_helpers = slice_between(
+        &js,
+        "function isInternalImageUrl(url) {",
+        "function applyImageViewerTransform(noAnim) {",
+    );
+    let cleanup_fn = slice_between(
+        &js,
+        "function cleanupClosedTabResources(",
+        "function applyImageViewerTransform(noAnim) {",
+    );
+    assert!(
+        cleanup_fn.contains("keepLocalImage = false")
+            && cleanup_fn.contains("releaseLocalImageForTab(tab")
+            && cleanup_fn.contains("window.__sgCleanupTabTelemetry(tab.id)")
+            && cleanup_fn.contains("window.__v3.onTabClosedInSplit(tab.id)"),
+        "cleanupClosedTabResources must handle local image release, tab telemetry cleanup, and Split View cleanup"
+    );
+
+    // 2. Verify all 5 close/detach paths invoke cleanupClosedTabResources
+    let close_group_fn = slice_between(
+        &js,
+        "function closeTabGroup(groupId) {",
+        "function openGroupEditor(groupId) {",
+    );
+    assert!(
+        close_group_fn.matches("cleanupClosedTabResources(m);").count() >= 2,
+        "closeTabGroup must call cleanupClosedTabResources(m) in both empty-tabs and non-empty-tabs branches"
+    );
+
+    let detach_fn = slice_between(
+        &js,
+        "function removeDetachedTabFromList(tabId) {",
+        "function openNewBrowserWindow() {",
+    );
+    assert!(
+        detach_fn
+            .matches("cleanupClosedTabResources(detachedTab, { keepServerMedia: true });")
+            .count()
+            == 2,
+        "removeDetachedTabFromList must call cleanupClosedTabResources with keepServerMedia: true in both single-tab and multi-tab paths"
+    );
+
+    let close_other_case = slice_between(&js, "case \"close_other_tabs\": {", "case \"close_tabs_right\": {");
+    assert!(
+        close_other_case.contains("cleanupClosedTabResources(t);"),
+        "close_other_tabs must call cleanupClosedTabResources for each closed tab"
+    );
+
+    let close_right_case = slice_between(&js, "case \"close_tabs_right\": {", "case \"open_settings\":");
+    assert!(
+        close_right_case.contains("cleanupClosedTabResources(removed[i]);"),
+        "close_tabs_right must call cleanupClosedTabResources for each closed tab"
+    );
+
+    let close_tab_fn = slice_between(&js, "function closeTab(id) {", "function openHomeInActiveTab() {");
+    assert!(
+        close_tab_fn.contains("cleanupClosedTabResources(closedSnapshot);")
+            && close_tab_fn.contains("cleanupClosedTabResources(closedTab);"),
+        "closeTab must call cleanupClosedTabResources in both single-tab reset and multi-tab removal branches"
+    );
+
+    let on_tab_closed_split_fn = slice_between(
+        &js,
+        "function onTabClosedInSplit(closedId) {",
+        "byId(\"split-left-ctrl\")?.addEventListener(",
+    );
+
+    // 3. Runtime Node behavioral probe exercising all 5 paths end-to-end
+    let probe = format!(
+        r#"
+const localImageRegistry = new Map();
+let revokedUrls = [];
+let ipcCalls = [];
+let telemetryCleaned = [];
+let splitApplyCalls = 0;
+let splitActive = true;
+let splitLeftTabId = null;
+let splitRightTabId = null;
+let tabs = [];
+let tabGroups = [];
+let editingGroupId = null;
+let activeTabId = 1;
+let nextTabId = 100;
+let privateMode = false;
+
+const URL = {{
+  revokeObjectURL: (u) => revokedUrls.push(u)
+}};
+const L = (en) => en;
+const sendNativeIpc = (msg) => ipcCalls.push(msg);
+const pushClosedTab = () => {{}};
+const pruneEmptyGroups = () => {{}};
+const findTabGroup = () => null;
+const closeGroupEditor = () => {{ editingGroupId = null; }};
+const syncViewportToActiveTab = () => {{}};
+const focusSearchForNewTab = () => {{}};
+const renderTabs = () => {{}};
+const persistOpenTabsIfEnabled = () => {{}};
+const applySplitLayoutNow = () => {{ splitApplyCalls++; }};
+
+{on_tab_closed_split_fn}
+
+const window = {{
+  __sgCleanupTabTelemetry: (id) => telemetryCleaned.push(id),
+  __v3: {{ onTabClosedInSplit }}
+}};
+
+{img_helpers}
+{close_group_fn}
+{detach_fn}
+{close_tab_fn}
+
+function runCtxAction(action, tabId) {{
+  switch (action) {{
+    {close_other_case}
+    {close_right_case}
+  }}
+}}
+
+function resetState() {{
+  localImageRegistry.clear();
+  revokedUrls = [];
+  ipcCalls = [];
+  telemetryCleaned = [];
+  splitApplyCalls = 0;
+  splitActive = true;
+  splitLeftTabId = null;
+  splitRightTabId = null;
+  tabGroups = [];
+}}
+
+// A) closeTab (multi-tab + single-tab reset)
+resetState();
+localImageRegistry.set("img1", {{ id: "img1", src: "blob:img1", isObjectUrl: true, serverMediaId: "0123456789abcdef0123456789abcdef" }});
+localImageRegistry.set("img2", {{ id: "img2", src: "blob:img2", isObjectUrl: true, serverMediaId: "fedcba9876543210fedcba9876543210" }});
+tabs = [
+  {{ id: 1, url: "singularity://image/img1", groupId: null }},
+  {{ id: 2, url: "singularity://image/img2", groupId: null }}
+];
+activeTabId = 1;
+splitLeftTabId = 1;
+splitRightTabId = 2;
+closeTab(2);
+if (localImageRegistry.has("img2") || !revokedUrls.includes("blob:img2")) throw new Error("closeTab leaked img2");
+if (!ipcCalls.some(c => c.cmd === "release_local_media" && c.id === "fedcba9876543210fedcba9876543210")) throw new Error("closeTab missed release_local_media for img2");
+if (splitRightTabId !== null) throw new Error("closeTab did not clear splitRightTabId");
+if (!telemetryCleaned.includes(2)) throw new Error("closeTab missed telemetry cleanup");
+// Single-tab reset branch must also invoke onTabClosedInSplit and release img1
+const prevSplitCalls = splitApplyCalls;
+closeTab(1);
+if (localImageRegistry.has("img1") || !revokedUrls.includes("blob:img1")) throw new Error("closeTab single-tab leaked img1");
+if (splitApplyCalls <= prevSplitCalls) throw new Error("closeTab single-tab did not notify Split View");
+
+// B) closeTabGroup (including two group members sharing the same local image)
+resetState();
+localImageRegistry.set("shared_grp", {{ id: "shared_grp", src: "blob:shared_grp", isObjectUrl: true, serverMediaId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }});
+tabs = [
+  {{ id: 10, url: "singularity://image/shared_grp", groupId: "g1" }},
+  {{ id: 11, url: "singularity://image/shared_grp", groupId: "g1" }},
+  {{ id: 12, url: "https://keep.example", groupId: null }}
+];
+tabGroups = [{{ id: "g1", title: "G1" }}];
+activeTabId = 10;
+splitLeftTabId = 10;
+splitRightTabId = 11;
+closeTabGroup("g1");
+if (localImageRegistry.has("shared_grp") || !revokedUrls.includes("blob:shared_grp")) throw new Error("closeTabGroup leaked shared local image");
+if (!ipcCalls.some(c => c.cmd === "release_local_media" && c.id === "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) throw new Error("closeTabGroup missed release_local_media");
+if (splitLeftTabId !== 12 || splitRightTabId !== null) throw new Error("closeTabGroup corrupted Split View: " + splitLeftTabId + "," + splitRightTabId);
+if (!telemetryCleaned.includes(10) || !telemetryCleaned.includes(11)) throw new Error("closeTabGroup missed telemetry cleanup");
+
+// C) close_other_tabs (must release closed images, keep image still used by kept tab, update Split View)
+resetState();
+localImageRegistry.set("img_drop", {{ id: "img_drop", src: "blob:drop", isObjectUrl: true, serverMediaId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }});
+localImageRegistry.set("img_keep", {{ id: "img_keep", src: "blob:keep", isObjectUrl: true, serverMediaId: "cccccccccccccccccccccccccccccccc" }});
+tabs = [
+  {{ id: 20, url: "singularity://image/img_drop", groupId: null }},
+  {{ id: 21, url: "singularity://image/img_keep", groupId: null }},
+  {{ id: 22, url: "singularity://image/img_keep", groupId: null }}
+];
+activeTabId = 20;
+splitLeftTabId = 20;
+splitRightTabId = 21;
+runCtxAction("close_other_tabs", 22);
+if (localImageRegistry.has("img_drop") || !revokedUrls.includes("blob:drop")) throw new Error("close_other_tabs leaked img_drop");
+if (!localImageRegistry.has("img_keep")) throw new Error("close_other_tabs wrongly freed img_keep still used by kept tab 22");
+if (splitLeftTabId !== 22 || splitRightTabId !== null) throw new Error("close_other_tabs corrupted Split View: " + splitLeftTabId + "," + splitRightTabId);
+
+// D) close_tabs_right
+resetState();
+localImageRegistry.set("img_r", {{ id: "img_r", src: "blob:r", isObjectUrl: true, serverMediaId: "dddddddddddddddddddddddddddddddd" }});
+tabs = [
+  {{ id: 30, url: "https://left.example", groupId: null }},
+  {{ id: 31, url: "singularity://image/img_r", groupId: null }}
+];
+activeTabId = 30;
+splitLeftTabId = 30;
+splitRightTabId = 31;
+runCtxAction("close_tabs_right", 30);
+if (localImageRegistry.has("img_r") || !revokedUrls.includes("blob:r")) throw new Error("close_tabs_right leaked img_r");
+if (splitRightTabId !== null || splitLeftTabId !== 30) throw new Error("close_tabs_right corrupted Split View");
+if (!telemetryCleaned.includes(31)) throw new Error("close_tabs_right missed telemetry cleanup");
+
+// E) removeDetachedTabFromList (revokes local blob & cleans Split View, preserves server local_media)
+resetState();
+localImageRegistry.set("img_det", {{ id: "img_det", src: "blob:det", isObjectUrl: true, serverMediaId: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }});
+tabs = [
+  {{ id: 40, url: "https://stay.example", groupId: null }},
+  {{ id: 41, url: "singularity://image/img_det", groupId: null }}
+];
+activeTabId = 41;
+splitLeftTabId = 40;
+splitRightTabId = 41;
+removeDetachedTabFromList(41);
+if (localImageRegistry.has("img_det") || !revokedUrls.includes("blob:det")) throw new Error("removeDetachedTabFromList leaked local blob URL");
+if (ipcCalls.some(c => c.cmd === "release_local_media")) throw new Error("removeDetachedTabFromList must NOT destroy shared server local_media");
+if (splitRightTabId !== null || splitLeftTabId !== 40) throw new Error("removeDetachedTabFromList corrupted Split View");
+if (!telemetryCleaned.includes(41)) throw new Error("removeDetachedTabFromList missed telemetry cleanup");
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-17 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
