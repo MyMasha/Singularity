@@ -3577,6 +3577,7 @@
     }
     const prev = getActiveTab();
     if (prev) prev.lastActiveAt = Date.now();
+    if (typeof window.__sgCancelKeybindCapture === "function") window.__sgCancelKeybindCapture();
     activeTabId = id;
     syncViewportToActiveTab("activate");
   }
@@ -6473,6 +6474,7 @@
   }
 
   function closeSheet() {
+    if (typeof window.__sgCancelKeybindCapture === "function") window.__sgCancelKeybindCapture();
     const ob = document.getElementById("onboarding-overlay");
     if (ob && ob.classList.contains("open")) {
       return false;
@@ -6845,6 +6847,7 @@
   async function switchSheetTab(tab, fromSync) {
     const sec = tab || "general";
     currentSettingsSection = sec;
+    if (typeof window.__sgCancelKeybindCapture === "function") window.__sgCancelKeybindCapture();
     stopVaultTotpTicker();
     if (sec !== "sync" && window.__v3 && window.__v3.clearSyncRecoveryDom) {
       window.__v3.clearSyncRecoveryDom();
@@ -11953,6 +11956,7 @@
 
     window.__v3 = {
       openPalette,
+      executePaletteCommand,
       openTabSearch,
       toggleSidebar,
       toggleVerticalTabs,
@@ -15304,28 +15308,310 @@
       if (e.shiftKey) parts.push("Shift");
       let k = key.length === 1 ? key.toUpperCase() : key;
       if (k === " ") k = "Space";
-      if (k === "ArrowLeft") k = "Left";
-      if (k === "ArrowRight") k = "Right";
-      if (k === "ArrowUp") k = "Up";
-      if (k === "ArrowDown") k = "Down";
+      else if (k === "Esc") k = "Escape";
+      else if (k === "Left") k = "ArrowLeft";
+      else if (k === "Right") k = "ArrowRight";
+      else if (k === "Up") k = "ArrowUp";
+      else if (k === "Down") k = "ArrowDown";
       parts.push(k);
       return parts.join("+");
+    }
+
+    function normalizeComboString(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || /[^+],/.test(trimmed)) return "";
+      let trailingPlus = false;
+      let body = trimmed;
+      if (body === "+") {
+        body = "";
+        trailingPlus = true;
+      } else if (body.endsWith("++")) {
+        body = body.slice(0, -2);
+        trailingPlus = true;
+      }
+      let ctrl = false;
+      let alt = false;
+      let shift = false;
+      let primary = trailingPlus ? "+" : "";
+      for (const seg of body.split("+")) {
+        const s = seg.trim();
+        if (!s) continue;
+        const low = s.toLowerCase();
+        if (low === "ctrl" || low === "control" || low === "meta" || low === "cmd" || low === "command" || low === "super" || low === "win") {
+          ctrl = true;
+        } else if (low === "alt" || low === "option") {
+          alt = true;
+        } else if (low === "shift") {
+          shift = true;
+        } else if (low === "left" || low === "arrowleft") {
+          primary = "ArrowLeft";
+        } else if (low === "right" || low === "arrowright") {
+          primary = "ArrowRight";
+        } else if (low === "up" || low === "arrowup") {
+          primary = "ArrowUp";
+        } else if (low === "down" || low === "arrowdown") {
+          primary = "ArrowDown";
+        } else if (low === "esc" || low === "escape") {
+          primary = "Escape";
+        } else if (low === "del" || low === "delete") {
+          primary = "Delete";
+        } else if (low === "pgup" || low === "pageup") {
+          primary = "PageUp";
+        } else if (low === "pgdn" || low === "pagedown") {
+          primary = "PageDown";
+        } else if (low === "space" || low === "spacebar" || s === " ") {
+          primary = "Space";
+        } else if (low === "plus") {
+          primary = "+";
+        } else if (low === "minus") {
+          primary = "-";
+        } else if (low === "comma") {
+          primary = ",";
+        } else if (s.length === 1) {
+          primary = s.toUpperCase();
+        } else {
+          primary = s;
+        }
+      }
+      if (!primary) return "";
+      const parts = [];
+      if (ctrl) parts.push("Ctrl");
+      if (alt) parts.push("Alt");
+      if (shift) parts.push("Shift");
+      parts.push(primary);
+      return parts.join("+").toLowerCase();
     }
 
     function rebuildUserKeybindMap(kb) {
       userKeybindMap.clear();
       const bindings = (kb && kb.bindings) || {};
       const overrides = (kb && kb.user_overrides) || {};
-      const merged = Object.assign({}, bindings, overrides);
-      for (const [cmdId, combo] of Object.entries(merged)) {
-        const clean = String(combo || "").trim();
-        if (clean) userKeybindMap.set(clean.toLowerCase(), cmdId);
+      for (const [cmdId, combo] of Object.entries(bindings)) {
+        if (Object.prototype.hasOwnProperty.call(overrides, cmdId)) continue;
+        const norm = normalizeComboString(combo);
+        if (norm) userKeybindMap.set(norm, cmdId);
+      }
+      for (const [cmdId, combo] of Object.entries(overrides)) {
+        const norm = normalizeComboString(combo);
+        if (norm) userKeybindMap.set(norm, cmdId);
       }
     }
+    window.__sgRebuildUserKeybindMap = rebuildUserKeybindMap;
+
+    function cancelActiveKeybindCapture(restoreLabel = true) {
+      if (!activeKeybindCapture) return false;
+      const cap = activeKeybindCapture;
+      activeKeybindCapture = null;
+      if (typeof cap.cleanup === "function") {
+        cap.cleanup(restoreLabel);
+      }
+      return true;
+    }
+    window.__sgCancelKeybindCapture = cancelActiveKeybindCapture;
+
+    const KEYBIND_SHORTCUT_MAP = {
+      // Navigation
+      "nav.back": "web_back",
+      go_back: "web_back",
+      web_back: "web_back",
+      "nav.forward": "web_forward",
+      go_forward: "web_forward",
+      web_forward: "web_forward",
+      "nav.reload": "reload_tab",
+      reload: "reload_tab",
+      reload_tab: "reload_tab",
+      "nav.hard_reload": "hard_reload_tab",
+      hard_reload: "hard_reload_tab",
+      hard_reload_tab: "hard_reload_tab",
+      "nav.focus_omnibox": "focus_omnibar",
+      focus_omnibox: "focus_omnibar",
+      focus_omnibar: "focus_omnibar",
+
+      // Tabs
+      "tab.new": "new_tab",
+      "tabs.new": "new_tab",
+      new_tab: "new_tab",
+      "tab.close": "close_active_tab",
+      "tabs.close": "close_active_tab",
+      close_tab: "close_active_tab",
+      close_active_tab: "close_active_tab",
+      "tab.reopen_closed": "reopen_closed_tab",
+      "tabs.reopen_closed": "reopen_closed_tab",
+      reopen_tab: "reopen_closed_tab",
+      reopen_closed_tab: "reopen_closed_tab",
+      "tab.next": "next_tab",
+      next_tab: "next_tab",
+      "tab.prev": "prev_tab",
+      "tab.mru_next": "prev_tab",
+      prev_tab: "prev_tab",
+      "tab.move_left": "move_tab_left",
+      move_tab_left: "move_tab_left",
+      "tab.move_right": "move_tab_right",
+      move_tab_right: "move_tab_right",
+      "tab.mute_toggle": "toggle_mute_tab",
+      toggle_mute: "toggle_mute_tab",
+      toggle_mute_tab: "toggle_mute_tab",
+      "tab.search": "open_tab_search",
+      "tabs.search": "open_tab_search",
+      open_tab_search: "open_tab_search",
+
+      // Split View, Sidebar & Bookmarks
+      toggle_split_view: "toggle_split_view",
+      "sidebar.toggle": "toggle_sidebar",
+      "view.toggle_sidebar": "toggle_sidebar",
+      toggle_sidebar: "toggle_sidebar",
+      "sidebar.history": "open_history",
+      open_history: "open_history",
+      open_bookmarks: "open_bookmarks_manager",
+      open_bookmarks_manager: "open_bookmarks_manager",
+      "sidebar.downloads": "open_downloads",
+      "downloads.open": "open_downloads",
+      open_downloads: "open_downloads",
+      toggle_bookmark: "toggle_bookmark",
+      bookmark_all_tabs: "bookmark_all_tabs",
+
+      // Page, DevTools, Window & Settings
+      "page.find": "find_in_page",
+      "page.find_in_page": "find_in_page",
+      find_in_page: "find_in_page",
+      find_next: "find_next",
+      find_prev: "find_prev",
+      "reader.toggle": "toggle_reader_mode",
+      "view.reader_mode": "toggle_reader_mode",
+      toggle_reader_mode: "toggle_reader_mode",
+      "devtools.toggle": "devtools_toggle",
+      toggle_devtools: "devtools_toggle",
+      devtools_toggle: "devtools_toggle",
+      "window.new": "new_window",
+      new_window: "new_window",
+      "window.new_private": "open_private_window",
+      open_private_window: "open_private_window",
+      new_private_window: "open_private_window",
+      toggle_private: "toggle_private",
+      "window.fullscreen": "toggle_fullscreen",
+      "window.zen_mode": "toggle_fullscreen",
+      toggle_fullscreen: "toggle_fullscreen",
+      toggle_power_saver: "toggle_power_saver",
+      "perf.power_saver": "toggle_power_saver",
+      "ui.command_palette": "open_command_palette",
+      open_palette: "open_command_palette",
+      open_command_palette: "open_command_palette",
+      "internal.settings": "open_settings",
+      "app.settings": "open_settings",
+      open_settings: "open_settings",
+      "internal.process_manager": "open_task_manager",
+      "app.task_manager": "open_task_manager",
+      open_task_manager: "open_task_manager",
+      open_audio_equalizer: "open_audio_equalizer"
+    };
+
+    const KEYBIND_PALETTE_ALIASES = {
+      duplicate_tab: "tab.duplicate",
+      pin_tab: "tab.pin_toggle",
+      close_other_tabs: "tab.close_others",
+      close_tabs_right: "tab.close_right",
+      hibernate_tab: "tab.hibernate",
+      toggle_vertical_tabs: "tab.toggle_vertical",
+      zoom_in: "zoom.in",
+      zoom_out: "zoom.out",
+      zoom_reset: "zoom.reset",
+      print_page: "page.print",
+      export_pdf: "page.export_pdf",
+      view_source: "page.view_source",
+      save_page: "nav.save_page",
+      copy_url: "nav.copy_url",
+      stop_loading: "nav.stop",
+      open_home: "nav.home",
+      open_file: "nav.open_file",
+      split_vertical: "split.vertical",
+      split_horizontal: "split.horizontal",
+      split_grid: "split.grid",
+      split_swap: "split.swap",
+      split_close: "split.close",
+      clear_browsing_data: "shield.clear_browsing_data",
+      cycle_theme: "theme.cycle",
+      shortcuts_help: "ui.shortcuts_help"
+    };
+
+    const KNOWN_PALETTE_COMMAND_IDS = new Set([
+      "nav.back", "nav.forward", "nav.reload", "nav.hard_reload", "nav.stop",
+      "nav.home", "nav.focus_omnibox", "nav.copy_url", "nav.open_file", "nav.save_page",
+      "tab.new", "tab.close", "tab.reopen_closed", "tab.duplicate", "tab.pin_toggle",
+      "tab.mute_toggle", "tab.next", "tab.prev", "tab.mru_next", "tab.move_left",
+      "tab.move_right", "tab.close_others", "tab.close_right", "tab.hibernate",
+      "tab.group_new", "tab.group_toggle_collapse", "tab.search", "tab.jump_last",
+      "tab.toggle_vertical",
+      "split.vertical", "split.horizontal", "split.grid", "split.swap", "split.close",
+      "workspace.picker", "workspace.next", "workspace.prev", "workspace.new", "workspace.move_tab",
+      "sidebar.toggle", "sidebar.bookmarks", "sidebar.history", "sidebar.downloads",
+      "sidebar.notes", "sidebar.reading_list", "sidebar.web_panel",
+      "zoom.in", "zoom.out", "zoom.reset",
+      "reader.toggle", "translate.page", "translate.selection", "tts.read_aloud", "tts.stop",
+      "capture.visible", "capture.full_page", "capture.region", "capture.open_editor",
+      "page.print", "page.export_pdf", "page.find_in_page",
+      "devtools.toggle", "devtools.elements", "devtools.console", "devtools.network", "page.view_source",
+      "profile.switch", "profile.new_guest",
+      "window.new", "window.new_private", "window.fullscreen", "window.zen_mode", "window.pip",
+      "vault.open", "vault.lock", "vault.autofill", "vault.generate_password",
+      "shield.toggle_site", "shield.element_zapper", "shield.clear_browsing_data", "shield.toggle_dark_reader",
+      "mullvad.toggle", "mullvad.quick_hop", "mullvad.toggle_killswitch",
+      "sync.now", "sync.settings", "theme.cycle", "theme.open_customizer",
+      "ui.command_palette", "ui.shortcuts_help",
+      "internal.settings", "internal.flags", "internal.urls", "internal.extensions",
+      "internal.userscripts", "internal.apps", "internal.process_manager", "internal.performance"
+    ]);
+
+    function hasOpenUiDismissibleOnEscape() {
+      if (typeof anyModalOpen === "function" && anyModalOpen()) return true;
+      if (activeOpenSelectMenu) return true;
+      const ids = [
+        "tab-context-menu",
+        "find-bar",
+        "command-palette-modal",
+        "tab-search-modal",
+        "omnibar-dropdown",
+        "v3-popover",
+        "internal-page-modal"
+      ];
+      for (const elId of ids) {
+        const node = byId(elId);
+        if (node && node.classList && node.classList.contains("open")) return true;
+      }
+      return false;
+    }
+
+    function dispatchKeybindCommand(cmdId) {
+      const id = String(cmdId || "").trim();
+      if (!id) return false;
+      if (id === "toggle_bookmarks_bar" || id === "ui.toggle_bookmarks_bar" || id === "sidebar.bookmarks_bar") {
+        handlePopoverActionInMain("toggle_bookmarks_bar", {});
+        return true;
+      }
+      if (id === "tab.jump_last" || id === "jump_last_tab") {
+        handleBrowserShortcut("jump_tab", 9);
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(KEYBIND_SHORTCUT_MAP, id)) {
+        handleBrowserShortcut(KEYBIND_SHORTCUT_MAP[id], 0);
+        return true;
+      }
+      const paletteId = Object.prototype.hasOwnProperty.call(KEYBIND_PALETTE_ALIASES, id)
+        ? KEYBIND_PALETTE_ALIASES[id]
+        : id;
+      if (KNOWN_PALETTE_COMMAND_IDS.has(paletteId)) {
+        if (window.__v3 && typeof window.__v3.executePaletteCommand === "function") {
+          window.__v3.executePaletteCommand(paletteId);
+          return true;
+        }
+      }
+      return false;
+    }
+    window.__sgDispatchKeybindCommand = dispatchKeybindCommand;
 
     function renderKeybindsEditor(kb) {
       const box = byId("v3-keybinds-editor");
       if (!box || !kb) return;
+      cancelActiveKeybindCapture(true);
       rebuildUserKeybindMap(kb);
       const q = String(byId("v3-kb-filter")?.value || "").trim().toLowerCase();
       const bindings = kb.bindings || {};
@@ -15349,39 +15635,74 @@
         meta.appendChild(el("span", "sg-kb-id", id));
 
         const ctrl = el("div", "sg-kb-ctrl");
-        const kbBtn = el("button", "sg-kb-btn", curShortcut || L("Unbound", "Non assigné"));
+        const prevLabel = curShortcut || L("Unbound", "Non assigné");
+        const kbBtn = el("button", "sg-kb-btn", prevLabel);
         kbBtn.type = "button";
         kbBtn.addEventListener("click", () => {
-          if (activeKeybindCapture) activeKeybindCapture.cleanup();
+          const wasSameButton = !!(activeKeybindCapture && activeKeybindCapture.button === kbBtn);
+          cancelActiveKeybindCapture(true);
+          if (wasSameButton) return;
           kbBtn.classList.add("capturing");
           kbBtn.textContent = L("Press shortcut...", "Appuyez...");
+          const onBlur = () => {
+            cancelActiveKeybindCapture(true);
+          };
+          const onVisibilityChange = () => {
+            if (typeof document !== "undefined" && document.hidden) {
+              cancelActiveKeybindCapture(true);
+            }
+          };
+          const onPointerDown = (ev) => {
+            const target = ev && ev.target;
+            if (target && (target === kbBtn || (typeof kbBtn.contains === "function" && kbBtn.contains(target)))) {
+              return;
+            }
+            cancelActiveKeybindCapture(true);
+          };
           const onKey = async (ev) => {
             ev.preventDefault();
             ev.stopImmediatePropagation();
             ev.stopPropagation();
+            if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
             if (ev.key === "Escape") {
-              cleanup();
-              kbBtn.textContent = curShortcut || L("Unbound", "Non assigné");
+              cancelActiveKeybindCapture(true);
               return;
             }
             const combo = normalizeEventToCombo(ev);
             if (!combo) return;
-            cleanup();
+            cancelActiveKeybindCapture(false);
             const res = await apiPost("/api/keybinds/set", { command_id: id, sequence: combo }).then(r => r.json()).catch(() => ({}));
             if (res && res.ok !== false) {
+              kbBtn.textContent = combo;
               showToast(L(`Shortcut saved: ${combo}`, `Raccourci enregistré : ${combo}`));
               if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
             } else {
+              kbBtn.textContent = prevLabel;
               showToast((res && res.error) || L("Could not save shortcut", "Impossible d'enregistrer ce raccourci"));
             }
           };
-          const cleanup = () => {
+          const cleanup = (restoreLabel = true) => {
             kbBtn.classList.remove("capturing");
+            if (restoreLabel) {
+              kbBtn.textContent = prevLabel;
+            }
             window.removeEventListener("keydown", onKey, true);
-            activeKeybindCapture = null;
+            window.removeEventListener("blur", onBlur);
+            window.removeEventListener("pointerdown", onPointerDown, true);
+            if (typeof document !== "undefined" && document.removeEventListener) {
+              document.removeEventListener("visibilitychange", onVisibilityChange);
+            }
+            if (activeKeybindCapture && activeKeybindCapture.cleanup === cleanup) {
+              activeKeybindCapture = null;
+            }
           };
-          activeKeybindCapture = { cleanup };
+          activeKeybindCapture = { cleanup, button: kbBtn, commandId: id, prevLabel };
           window.addEventListener("keydown", onKey, true);
+          window.addEventListener("blur", onBlur);
+          window.addEventListener("pointerdown", onPointerDown, true);
+          if (typeof document !== "undefined" && document.addEventListener) {
+            document.addEventListener("visibilitychange", onVisibilityChange);
+          }
         });
         ctrl.appendChild(kbBtn);
 
@@ -15920,18 +16241,10 @@
         const combo = normalizeEventToCombo(e).toLowerCase();
         if (!combo || !userKeybindMap.has(combo)) return;
         const cmdId = userKeybindMap.get(combo);
-        const directMap = {
-          move_tab_left: "move_tab_left",
-          move_tab_right: "move_tab_right",
-          toggle_split_view: "toggle_split_view",
-          toggle_power_saver: "toggle_power_saver",
-          open_downloads: "open_downloads",
-          open_private_window: "open_private_window"
-        };
-        if (directMap[cmdId]) {
+        if (combo === "escape" && cmdId === "nav.stop" && hasOpenUiDismissibleOnEscape()) return;
+        if (dispatchKeybindCommand(cmdId)) {
           e.preventDefault();
           e.stopPropagation();
-          handleBrowserShortcut(directMap[cmdId], 0);
         }
       }, true);
 

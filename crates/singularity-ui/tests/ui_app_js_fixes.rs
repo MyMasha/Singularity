@@ -3610,4 +3610,297 @@ if (stage.classList.contains("open") || imageViewerClosedCount !== 5) {{
     );
 }
 
+#[test]
+fn test_bug_13_keybind_capture_cleanup_and_full_command_dispatch() {
+    let js = app_js();
+
+    // 1. Static invariants: cancel hook wired in closeSheet, switchSheetTab, activateTab, and __v3.executePaletteCommand exposed
+    let close_sheet_fn = slice_between(&js, "function closeSheet() {", "let currentSettingsSection =");
+    assert!(
+        close_sheet_fn.contains("window.__sgCancelKeybindCapture"),
+        "closeSheet must cancel any active keybind capture"
+    );
+
+    let switch_sheet_fn = slice_between(&js, "async function switchSheetTab(tab, fromSync) {", "const resPane =");
+    assert!(
+        switch_sheet_fn.contains("window.__sgCancelKeybindCapture"),
+        "switchSheetTab must cancel any active keybind capture on settings category switch"
+    );
+
+    let activate_tab_fn = slice_between(&js, "function activateTab(id) {", "function pushClosedTab(");
+    assert!(
+        activate_tab_fn.contains("window.__sgCancelKeybindCapture"),
+        "activateTab must cancel any active keybind capture when switching tabs"
+    );
+
+    let v3_exports = slice_between(&js, "window.__v3 = {", "toggleActiveMute:");
+    assert!(
+        v3_exports.contains("executePaletteCommand"),
+        "window.__v3 must expose executePaletteCommand for full keybind command dispatch"
+    );
+
+    let keydown_dispatch = slice_between(
+        &js,
+        "// Load user keybinds at boot for live custom shortcut dispatch",
+        "// Omnibar indicators are updated",
+    );
+    assert!(
+        keydown_dispatch.contains("dispatchKeybindCommand(cmdId)"),
+        "global userKeybindMap keydown handler must route through dispatchKeybindCommand(cmdId)"
+    );
+    assert!(
+        !keydown_dispatch.contains("const directMap = {"),
+        "legacy 6-command directMap must be replaced by full dispatchKeybindCommand"
+    );
+
+    // 2. Extract the actual keybind subsystem + closeSheet from app.js and verify runtime behavior in Node
+    let kb_block = slice_between(
+        &js,
+        "// --- INTERACTIVE KEYBINDS EDITOR + LIVE DYNAMIC DISPATCH ---",
+        "// ------------------------------------------------------------------------\n    // 7. CUSTOM ANIMATED <select> UPGRADER",
+    );
+
+    let registry = singularity_ui::CommandRegistry::new();
+    let all_registry_ids: Vec<&str> = registry.all().iter().map(|c| c.id.as_str()).collect();
+    assert!(
+        all_registry_ids.len() >= 80,
+        "CommandRegistry should contain 80+ commands, got {}",
+        all_registry_ids.len()
+    );
+    let registry_ids_json = serde_json::to_string(&all_registry_ids).unwrap();
+
+    let probe = format!(
+        r#"
+let currentLang = "en";
+let activeKeybindCapture = null;
+let activeOpenSelectMenu = null;
+let userKeybindMap = new Map();
+const L = (en) => en;
+const toasts = [];
+const showToast = (m) => toasts.push(m);
+const anyModalOpen = () => false;
+const apiPost = async () => ({{ json: async () => ({{ ok: true }}) }});
+
+// Minimal DOM & event target harness
+function makeEl(tag, cls, text) {{
+  const listeners = new Map();
+  const classes = new Set(cls ? String(cls).split(/\s+/).filter(Boolean) : []);
+  const node = {{
+    tagName: String(tag || "div").toUpperCase(),
+    type: "",
+    textContent: text !== undefined && text !== null ? String(text) : "",
+    children: [],
+    classList: {{
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c)
+    }},
+    appendChild(child) {{ this.children.push(child); return child; }},
+    replaceChildren(...items) {{ this.children = items; }},
+    contains(other) {{ return other === this || this.children.some(c => c === other || (c.contains && c.contains(other))); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    removeEventListener(type, fn) {{
+      const arr = listeners.get(type) || [];
+      listeners.set(type, arr.filter(x => x !== fn));
+    }},
+    dispatch(type, ev = {{}}) {{
+      for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+    }}
+  }};
+  return node;
+}}
+
+const editorBox = makeEl("div", "", "");
+const outsideNode = makeEl("div", "", "");
+const el = (tag, cls, text) => makeEl(tag, cls, text);
+const byId = (id) => (id === "v3-keybinds-editor" ? editorBox : null);
+
+const winListeners = new Map();
+const docListeners = new Map();
+const window = {{
+  addEventListener(type, fn, capture) {{
+    const key = type + ":" + (capture ? "cap" : "bub");
+    if (!winListeners.has(key)) winListeners.set(key, []);
+    winListeners.get(key).push(fn);
+  }},
+  removeEventListener(type, fn, capture) {{
+    const key = type + ":" + (capture ? "cap" : "bub");
+    const arr = winListeners.get(key) || [];
+    winListeners.set(key, arr.filter(x => x !== fn));
+  }},
+  dispatch(type, capture, ev = {{}}) {{
+    const key = type + ":" + (capture ? "cap" : "bub");
+    for (const fn of [...(winListeners.get(key) || [])]) fn(ev);
+  }},
+  count(type, capture) {{
+    const key = type + ":" + (capture ? "cap" : "bub");
+    return (winListeners.get(key) || []).length;
+  }},
+  __v3: {{
+    executePaletteCommand: (id) => paletteCalls.push(id),
+    loadSettingsPane: () => {{}}
+  }}
+}};
+const document = {{
+  hidden: false,
+  getElementById: (id) => byId(id),
+  addEventListener(type, fn) {{
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  }},
+  removeEventListener(type, fn) {{
+    const arr = docListeners.get(type) || [];
+    docListeners.set(type, arr.filter(x => x !== fn));
+  }},
+  count(type) {{
+    return (docListeners.get(type) || []).length;
+  }}
+}};
+
+const shortcutCalls = [];
+const paletteCalls = [];
+const popoverCalls = [];
+const handleBrowserShortcut = (act, idx) => shortcutCalls.push({{ act, idx }});
+const handlePopoverActionInMain = (act, payload) => popoverCalls.push({{ act, payload }});
+const getActiveTab = () => null;
+const isInternalSettingsUrl = () => false;
+const closeTab = () => {{}};
+
+{close_sheet_fn}
+
+{kb_block}
+
+// --- A. Capture cleanup lifecycle tests ---
+const sampleKb = {{
+  commands: [
+    {{ id: "tab.new", title_en: "New Tab", title_fr: "Nouvel onglet" }},
+    {{ id: "nav.back", title_en: "Navigate Back", title_fr: "Page précédente" }}
+  ],
+  bindings: {{ "tab.new": "Ctrl+T", "nav.back": "Alt+ArrowLeft" }},
+  user_overrides: {{}}
+}};
+renderKeybindsEditor(sampleKb);
+const btn0 = editorBox.children[0].children[1].children[0];
+const btn1 = editorBox.children[1].children[1].children[0];
+if (btn0.textContent !== "Ctrl+T") throw new Error("Expected initial label Ctrl+T, got " + btn0.textContent);
+
+// A1. Blur cancels active capture, removes all listeners, restores label
+btn0.dispatch("click");
+if (!activeKeybindCapture || !btn0.classList.contains("capturing") || btn0.textContent !== "Press shortcut...") {{
+  throw new Error("Expected capture mode active after click");
+}}
+if (window.count("keydown", true) !== 1 || window.count("blur", false) !== 1 || window.count("pointerdown", true) !== 1) {{
+  throw new Error("Expected keydown, blur, and pointerdown listeners attached during capture");
+}}
+window.dispatch("blur", false);
+if (activeKeybindCapture !== null) throw new Error("Expected activeKeybindCapture cleared on window.blur");
+if (btn0.classList.contains("capturing") || btn0.textContent !== "Ctrl+T") {{
+  throw new Error("Expected button state & label restored on window.blur, got: " + btn0.textContent);
+}}
+if (window.count("keydown", true) !== 0 || window.count("blur", false) !== 0 || window.count("pointerdown", true) !== 0 || document.count("visibilitychange") !== 0) {{
+  throw new Error("Capture listeners leaked after window.blur");
+}}
+
+// A2. Outside pointerdown cancels capture and restores label
+btn0.dispatch("click");
+window.dispatch("pointerdown", true, {{ target: outsideNode }});
+if (activeKeybindCapture !== null || btn0.classList.contains("capturing") || btn0.textContent !== "Ctrl+T") {{
+  throw new Error("Expected capture cancelled on outside pointerdown");
+}}
+if (window.count("keydown", true) !== 0 || window.count("pointerdown", true) !== 0) {{
+  throw new Error("Capture listeners leaked after outside pointerdown");
+}}
+
+// A3. closeSheet() cancels capture and restores label
+btn1.dispatch("click");
+if (!activeKeybindCapture || btn1.textContent !== "Press shortcut...") {{
+  throw new Error("Expected capture mode active on btn1");
+}}
+closeSheet();
+if (activeKeybindCapture !== null || btn1.classList.contains("capturing") || btn1.textContent !== "Alt+ArrowLeft") {{
+  throw new Error("Expected closeSheet() to cancel capture and restore Alt+ArrowLeft, got: " + btn1.textContent);
+}}
+if (window.count("keydown", true) !== 0 || window.count("blur", false) !== 0 || window.count("pointerdown", true) !== 0) {{
+  throw new Error("Capture listeners leaked after closeSheet()");
+}}
+
+// A4. Re-rendering editor cancels active capture without leaking listeners
+btn0.dispatch("click");
+renderKeybindsEditor(sampleKb);
+if (activeKeybindCapture !== null || window.count("keydown", true) !== 0 || window.count("blur", false) !== 0 || window.count("pointerdown", true) !== 0) {{
+  throw new Error("Re-rendering keybinds editor leaked capture listeners");
+}}
+
+// --- B. Canonical combo normalization & override precedence ---
+rebuildUserKeybindMap({{
+  bindings: {{
+    "nav.back": "Alt+ArrowLeft",
+    "internal.settings": "Ctrl+,",
+    "zoom.in": "Ctrl+=",
+    "tab.new": "Ctrl+T",
+    "ui.shortcuts_help": "Ctrl+K, Ctrl+S"
+  }},
+  user_overrides: {{
+    "tab.new": null,
+    "nav.reload": "Alt+Left"
+  }}
+}});
+if (userKeybindMap.has("ctrl+t")) throw new Error("Null override must unbind Ctrl+T");
+if (userKeybindMap.get("ctrl+,") !== "internal.settings") throw new Error("Ctrl+, must be preserved in userKeybindMap");
+if (userKeybindMap.get("ctrl+=") !== "zoom.in") throw new Error("Ctrl+= must be preserved in userKeybindMap");
+if (userKeybindMap.get(normalizeEventToCombo({{ altKey: true, key: "ArrowLeft" }}).toLowerCase()) !== "nav.reload") {{
+  throw new Error("User override Alt+Left must canonicalize to alt+arrowleft and override default nav.back");
+}}
+
+// --- C. Full CommandRegistry + flat UI command dispatch coverage ---
+const registryIds = {registry_ids_json};
+for (const id of registryIds) {{
+  const before = shortcutCalls.length + paletteCalls.length + popoverCalls.length;
+  const ok = dispatchKeybindCommand(id);
+  const after = shortcutCalls.length + paletteCalls.length + popoverCalls.length;
+  if (!ok || after !== before + 1) {{
+    throw new Error("dispatchKeybindCommand failed for CommandRegistry command: " + id);
+  }}
+}}
+
+const flatAliases = [
+  "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab",
+  "reload", "hard_reload", "go_back", "go_forward", "focus_omnibox",
+  "find_in_page", "open_history", "open_bookmarks", "open_downloads", "open_settings",
+  "toggle_sidebar", "toggle_vertical_tabs", "toggle_split_view",
+  "zoom_in", "zoom_out", "zoom_reset", "toggle_fullscreen", "toggle_devtools",
+  "print_page", "view_source", "save_page", "open_private_window", "new_window",
+  "duplicate_tab", "move_tab_left", "move_tab_right", "toggle_power_saver",
+  "toggle_mute", "toggle_bookmarks_bar", "open_palette", "open_tab_search"
+];
+for (const alias of flatAliases) {{
+  const before = shortcutCalls.length + paletteCalls.length + popoverCalls.length;
+  const ok = dispatchKeybindCommand(alias);
+  const after = shortcutCalls.length + paletteCalls.length + popoverCalls.length;
+  if (!ok || after !== before + 1) {{
+    throw new Error("dispatchKeybindCommand failed for flat UI command alias: " + alias);
+  }}
+}}
+if (dispatchKeybindCommand("nonexistent.command.id") !== false) {{
+  throw new Error("Unknown command ID must return false");
+}}
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-13 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-13 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
