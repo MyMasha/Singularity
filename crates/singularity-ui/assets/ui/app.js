@@ -3115,7 +3115,7 @@
       const el = document.getElementById(ids[i]);
       if (el && el.classList.contains("open")) return true;
     }
-    return false;
+    return !!document.querySelector(".sg-select-menu.open");
   }
 
   async function checkNavigationAllowed(rawUrl) {
@@ -14680,6 +14680,9 @@
         activeOpenSelectMenu.menu.classList.remove("open");
         activeOpenSelectMenu.wrap.classList.remove("open");
         activeOpenSelectMenu = null;
+        if (!IS_POPOVER_MODE && window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+          window.__v3.syncOverlayState(false);
+        }
       }
     }
 
@@ -14712,6 +14715,7 @@
       if (!sel.parentNode) return;
       sel.dataset.sgUpgraded = "1";
       sel.classList.add("sg-select-native");
+      sel.tabIndex = -1;
 
       const wrap = el("div", "sg-select");
       if (sel.classList.contains("split-tab-select")) wrap.style.flex = "1";
@@ -14780,7 +14784,10 @@
         }
         wrap.classList.add("open");
         activeMenu.classList.add("open");
-        activeOpenSelectMenu = { sel, wrap, menu: activeMenu };
+        activeOpenSelectMenu = { sel, wrap, menu: activeMenu, openedAt: Date.now(), openWidth: window.innerWidth };
+        if (!IS_POPOVER_MODE && window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+          window.__v3.syncOverlayState(false);
+        }
       };
 
       trigger.addEventListener("click", (e) => {
@@ -14791,7 +14798,9 @@
         if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           openMenu();
-        } else if (e.key === "Escape") {
+        } else if (e.key === "Escape" && activeOpenSelectMenu) {
+          e.preventDefault();
+          e.stopPropagation();
           closeAllCustomSelectMenus();
         }
       });
@@ -14806,7 +14815,23 @@
     window.__sgRefreshSelect = syncCustomSelectLabel;
 
     document.addEventListener("click", () => closeAllCustomSelectMenus());
-    window.addEventListener("resize", () => closeAllCustomSelectMenus(), { passive: true });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && activeOpenSelectMenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAllCustomSelectMenus();
+      }
+    }, true);
+    window.addEventListener("resize", () => {
+      if (
+        activeOpenSelectMenu &&
+        window.innerWidth === activeOpenSelectMenu.openWidth &&
+        Date.now() - activeOpenSelectMenu.openedAt < 400
+      ) {
+        return;
+      }
+      closeAllCustomSelectMenus();
+    }, { passive: true });
 
     // ------------------------------------------------------------------------
     // 8. STATE SYNC & STARTUP AUTO-UPDATE CHECK
