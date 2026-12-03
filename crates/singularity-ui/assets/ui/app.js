@@ -1962,6 +1962,13 @@
         persistOpenTabsIfEnabled(false);
       }
     });
+    window.addEventListener("blur", () => {
+      const bar = document.getElementById("group-editor-bar");
+      if (bar && bar.classList.contains("open")) {
+        closeGroupEditor();
+        persistOpenTabsIfEnabled(false);
+      }
+    });
   })();
 
   // Clean monogram letter-badge fallbacks (zero bundled third-party brand SVGs;
@@ -3164,6 +3171,10 @@
     const syncSeq = ++viewportSyncSeq;
     if (window.__v3 && window.__v3.closeAllV3Popups) {
       window.__v3.closeAllV3Popups(true);
+    }
+    const groupEditorBar = document.getElementById("group-editor-bar");
+    if (groupEditorBar && groupEditorBar.classList.contains("open")) {
+      closeGroupEditor();
     }
     const tab = getActiveTab();
     tab.lastActiveAt = Date.now();
