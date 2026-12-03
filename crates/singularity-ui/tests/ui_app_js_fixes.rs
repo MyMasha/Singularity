@@ -5786,4 +5786,97 @@ const wait = (ms) => new Promise(r => setTimeout(r, ms));
     );
 }
 
+#[test]
+fn test_feat08_full_2col_bookmark_manager_shortcuts_and_netscape_html() {
+    let body = read_ui_asset("assets/ui/body.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let js = app_js();
+
+    // 1. 2-column OLED bookmark manager preserves all legacy IDs + adds hierarchical controls
+    let pane = slice_between(&body, "id=\"pane-bookmarks\"", "id=\"pane-vault\"");
+    for required_id in [
+        "bm-file-input",
+        "btn-bm-import-file",
+        "btn-bm-export-html",
+        "btn-bm-rescan-browsers",
+        "bm-import-browsers-list",
+        "bm-count-badge",
+        "bm-manager-layout",
+        "bm-folder-tree",
+        "btn-bm-new-folder",
+        "bm-new-folder-bar",
+        "bm-new-folder-input",
+        "bm-breadcrumb",
+        "btn-bm-undo",
+        "btn-bm-redo",
+        "btn-bm-merge-dupes",
+        "btn-bm-toggle-add",
+        "bm-filter-input",
+        "bm-new-title",
+        "bm-new-url",
+        "btn-bm-add-sheet",
+        "bm-edit-panel",
+        "bm-edit-title",
+        "bm-edit-url",
+        "bm-edit-parent",
+        "btn-bm-edit-save",
+        "bm-sheet-list",
+        "btn-clear-history",
+        "hist-sheet-list",
+    ] {
+        assert!(
+            pane.contains(&format!("id=\"{required_id}\"")),
+            "#pane-bookmarks must define id=\"{required_id}\""
+        );
+    }
+
+    // 2. 2-column OLED CSS uses existing theme tokens
+    assert!(
+        css.contains("#pane-bookmarks .bm-manager-layout")
+            && css.contains("grid-template-columns: 248px minmax(0, 1fr);")
+            && css.contains("#pane-bookmarks .bm-tree-pane")
+            && css.contains("#pane-bookmarks .bm-edit-panel"),
+        "styles.css must define 2-column OLED layout classes for #pane-bookmarks"
+    );
+
+    // 3. Ctrl+Shift+O shortcut opens the bookmark manager
+    assert!(
+        js.contains("ctrl && e.shiftKey && (k === \"o\" || code === \"KeyO\")")
+            && js.contains("handleBrowserShortcut(\"open_bookmarks_manager\", 0)"),
+        "app.js keydown handler must wire Ctrl+Shift+O to open_bookmarks_manager"
+    );
+
+    // 4. Manager endpoints wired properly in app.js (tree, create, search, update, move, delete, undo, redo, merge_duplicates, Netscape HTML)
+    let mgr_block = slice_between(
+        &js,
+        "/* --- TAB 3: BOOKMARKS & HISTORY (2-COLUMN HIERARCHICAL MANAGER) --- */",
+        "async function clearHistoryOnly()",
+    );
+    for endpoint in [
+        "/api/bookmarks/tree?parent_id=",
+        "/api/bookmarks/create",
+        "/api/bookmarks/search?q=",
+        "/api/bookmarks/update",
+        "/api/bookmarks/move",
+        "/api/bookmarks/undo",
+        "/api/bookmarks/redo",
+        "/api/bookmarks/merge_duplicates",
+        "/api/bookmarks/delete",
+        "/api/bookmarks/export_netscape",
+        "/api/bookmarks/import_netscape",
+    ] {
+        assert!(
+            mgr_block.contains(endpoint),
+            "bookmark manager in app.js must call {endpoint}"
+        );
+    }
+    assert!(
+        mgr_block.contains("is_folder: true")
+            && mgr_block.contains("window.__sgRefreshSelect(parentSel)")
+            && mgr_block.contains("await refreshHeaderState(true)")
+            && mgr_block.contains("renderBookmarksStrip()"),
+        "bookmark manager must support folder creation, refresh upgraded parent <select>, and sync bookmarks bar after mutations"
+    );
+}
+
 

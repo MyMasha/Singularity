@@ -413,6 +413,8 @@ pub(super) fn read_http_request(
         MAX_UNAUTH_HTTP_BODY_BYTES
     } else if full_target == "/api/bookmarks/import-file"
         || full_target.starts_with("/api/bookmarks/import-file?")
+        || full_target == "/api/bookmarks/import_netscape"
+        || full_target.starts_with("/api/bookmarks/import_netscape?")
     {
         MAX_BOOKMARK_IMPORT_BODY_BYTES
     } else {

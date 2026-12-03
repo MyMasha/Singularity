@@ -5,7 +5,7 @@
 
 use crate::bookmarks_store::{
     parse_netscape_html_tree_with_stats, BookmarkNodeKind, BookmarkNodeUpdate, BookmarkTreeNode,
-    ROOT_BOOKMARK_BAR,
+    NewBookmarkNode, ROOT_BOOKMARK_BAR, ROOT_MOBILE_BOOKMARKS, ROOT_OTHER_BOOKMARKS,
 };
 use crate::crash_guard::{delete_crash_report, list_crash_reports, purge_all_crash_reports};
 use crate::drm_webview::inspect_widevine_status;
@@ -1503,6 +1503,75 @@ fn resolve_stage_review_allowed_roots_for(roaming_root: &Path) -> Vec<PathBuf> {
         }
     }
     allowed
+}
+
+/// Reconciles `shell.roaming.profile.bookmarks` with the active (non-trashed) URL nodes
+/// in `shell.bookmarks_store` across Bookmark Bar, Other Bookmarks, and Mobile Bookmarks.
+/// Preserves deduplication (by canonical URL, capped at 2,000 entries) and schedules a
+/// profile save only when the projected list actually changes.
+pub(crate) fn sync_roaming_bookmarks_from_store(shell: &mut SingularityBrowserShell) {
+    fn collect_urls_recursive(
+        store: &crate::bookmarks_store::BookmarksStore,
+        parent_id: &str,
+        depth: usize,
+        seen_canons: &mut std::collections::HashSet<String>,
+        out: &mut Vec<crate::roaming_store::BookmarkEntry>,
+    ) {
+        if depth > 64 || out.len() >= 2000 {
+            return;
+        }
+        for node in store.children_of(parent_id) {
+            if out.len() >= 2000 {
+                break;
+            }
+            match node.kind {
+                BookmarkNodeKind::Folder => {
+                    collect_urls_recursive(store, &node.id, depth + 1, seen_canons, out);
+                }
+                BookmarkNodeKind::Url => {
+                    if let Some(ref url) = node.url {
+                        let trimmed = url.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let canon = crate::bookmarks_store::canonicalize_bookmark_url(trimmed);
+                        let key = if canon.is_empty() {
+                            trimmed.to_string()
+                        } else {
+                            canon
+                        };
+                        if seen_canons.insert(key) {
+                            out.push(crate::roaming_store::BookmarkEntry {
+                                id: node.id.clone(),
+                                title: node.title.clone(),
+                                url: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+                BookmarkNodeKind::Separator => {}
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut projected = Vec::new();
+    for root in [ROOT_BOOKMARK_BAR, ROOT_OTHER_BOOKMARKS, ROOT_MOBILE_BOOKMARKS] {
+        collect_urls_recursive(&shell.bookmarks_store, root, 0, &mut seen, &mut projected);
+    }
+
+    let changed = shell.roaming.profile.bookmarks.len() != projected.len()
+        || shell
+            .roaming
+            .profile
+            .bookmarks
+            .iter()
+            .zip(projected.iter())
+            .any(|(a, b)| a.id != b.id || a.title != b.title || a.url != b.url);
+    if changed {
+        shell.roaming.profile.bookmarks = projected;
+        shell.roaming.schedule_save_profile();
+    }
 }
 
 /// Dispatches all v3.0 API routes across all 10 domains (test-only 3-arg convenience wrapper).

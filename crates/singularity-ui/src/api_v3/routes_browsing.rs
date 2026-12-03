@@ -394,11 +394,129 @@ pub(super) fn handle(
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             ok_json(&serde_json::json!({
                 "parent_id": parent,
+                "node": shell.bookmarks_store.get_node(parent),
                 "children": shell.bookmarks_store.children_of(parent),
                 "total_nodes": shell.bookmarks_store.node_count(),
                 "can_undo": shell.bookmarks_store.can_undo(),
                 "can_redo": shell.bookmarks_store.can_redo(),
             }))
+        }
+        "/api/bookmarks/create" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let is_folder = body
+                .get("is_folder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kind = if is_folder {
+                BookmarkNodeKind::Folder
+            } else {
+                match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
+                    "folder" => BookmarkNodeKind::Folder,
+                    "separator" => BookmarkNodeKind::Separator,
+                    _ => BookmarkNodeKind::Url,
+                }
+            };
+            let parent_id = body
+                .get("parent_id")
+                .or_else(|| body.get("folder_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(ROOT_BOOKMARK_BAR)
+                .to_string();
+            let raw_title = body
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut url = body
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if kind == BookmarkNodeKind::Url {
+                let has_http_scheme = (url.len() >= 7
+                    && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+                    || (url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"));
+                if !url.is_empty() && !has_http_scheme && !url.contains(':') {
+                    url = format!("https://{}", url);
+                }
+                if crate::server::parse_http_url_authority(&url).is_err() {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid bookmark URL: only http:// and https:// URLs are allowed",
+                    ));
+                }
+            }
+            if kind == BookmarkNodeKind::Folder && raw_title.is_empty() {
+                return Some(err_json("400 Bad Request", "Folder title is required"));
+            }
+            let display_title = if raw_title.is_empty() && !url.is_empty() {
+                url.clone()
+            } else {
+                raw_title
+            };
+            let input = NewBookmarkNode {
+                parent_id,
+                position: body
+                    .get("position")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                kind,
+                title: display_title,
+                url: if kind == BookmarkNodeKind::Url {
+                    Some(url)
+                } else {
+                    None
+                },
+                nickname: body
+                    .get("nickname")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                description: body
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                tags: body
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                icon_only: body
+                    .get("icon_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                custom_icon: body
+                    .get("custom_icon")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            match shell.bookmarks_store.add_node(input, unix_now()) {
+                Ok(node_id) => {
+                    let _ = shell.save_bookmarks_store();
+                    if kind == BookmarkNodeKind::Url {
+                        sync_roaming_bookmarks_from_store(&mut shell);
+                    }
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "id": node_id,
+                        "node": shell.bookmarks_store.get_node(&node_id),
+                        "bookmarks": shell.roaming.profile.bookmarks,
+                        "can_undo": shell.bookmarks_store.can_undo(),
+                        "can_redo": shell.bookmarks_store.can_redo(),
+                    }))
+                }
+                Err(e) => err_json("400 Bad Request", e.to_string()),
+            }
         }
         "/api/bookmarks/search" => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
@@ -451,7 +569,11 @@ pub(super) fn handle(
                             }
                         }
                     }
-                    ok_true()
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "can_undo": shell.bookmarks_store.can_undo(),
+                        "can_redo": shell.bookmarks_store.can_redo(),
+                    }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -474,7 +596,12 @@ pub(super) fn handle(
             {
                 Ok(()) => {
                     let _ = shell.save_bookmarks_store();
-                    ok_true()
+                    sync_roaming_bookmarks_from_store(&mut shell);
+                    ok_json(&serde_json::json!({
+                        "ok": true,
+                        "can_undo": shell.bookmarks_store.can_undo(),
+                        "can_redo": shell.bookmarks_store.can_redo(),
+                    }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -485,8 +612,16 @@ pub(super) fn handle(
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let ok = shell.bookmarks_store.undo();
-            let _ = shell.save_bookmarks_store();
-            ok_flag(ok)
+            if ok {
+                let _ = shell.save_bookmarks_store();
+                sync_roaming_bookmarks_from_store(&mut shell);
+            }
+            ok_json(&serde_json::json!({
+                "ok": ok,
+                "bookmarks": shell.roaming.profile.bookmarks,
+                "can_undo": shell.bookmarks_store.can_undo(),
+                "can_redo": shell.bookmarks_store.can_redo(),
+            }))
         }
         "/api/bookmarks/redo" => {
             if let Err(r) = require_post(req) {
@@ -494,8 +629,16 @@ pub(super) fn handle(
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let ok = shell.bookmarks_store.redo();
-            let _ = shell.save_bookmarks_store();
-            ok_flag(ok)
+            if ok {
+                let _ = shell.save_bookmarks_store();
+                sync_roaming_bookmarks_from_store(&mut shell);
+            }
+            ok_json(&serde_json::json!({
+                "ok": ok,
+                "bookmarks": shell.roaming.profile.bookmarks,
+                "can_undo": shell.bookmarks_store.can_undo(),
+                "can_redo": shell.bookmarks_store.can_redo(),
+            }))
         }
         "/api/bookmarks/duplicates" => {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -509,8 +652,17 @@ pub(super) fn handle(
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let merged = shell.bookmarks_store.merge_duplicates(unix_now());
-            let _ = shell.save_bookmarks_store();
-            ok_json(&serde_json::json!({ "ok": true, "merged": merged }))
+            if merged > 0 {
+                let _ = shell.save_bookmarks_store();
+                sync_roaming_bookmarks_from_store(&mut shell);
+            }
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "merged": merged,
+                "bookmarks": shell.roaming.profile.bookmarks,
+                "can_undo": shell.bookmarks_store.can_undo(),
+                "can_redo": shell.bookmarks_store.can_redo(),
+            }))
         }
         "/api/bookmarks/bookmark_all_tabs" => {
             let body = match require_post(req) {
@@ -618,6 +770,10 @@ pub(super) fn handle(
                     .export_netscape_html_tree()
                     .into_bytes(),
             )
+            .with_header(
+                "Content-Disposition",
+                "attachment; filename=\"singularity-bookmarks.html\"",
+            )
         }
         "/api/bookmarks/import_netscape" => {
             let body = match require_post(req) {
@@ -625,6 +781,10 @@ pub(super) fn handle(
                 Err(r) => return Some(r),
             };
             let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let explicit_parent = body
+                .get("parent_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
             let (parsed_trees, parser_rejected) = match parse_netscape_html_tree_with_stats(html) {
                 Ok(res) => res,
                 Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
@@ -639,29 +799,60 @@ pub(super) fn handle(
                     "Disallowed bookmark URL scheme: only http:// and https:// URLs are allowed",
                 ));
             }
-            let mut routed = Vec::new();
+            let mut has_toolbar_folder = false;
+            let mut bar_nodes = Vec::new();
+            let mut other_nodes = Vec::new();
             for node in filtered {
                 if node.is_bookmark_bar && node.kind == BookmarkNodeKind::Folder {
-                    routed.extend(node.children);
+                    has_toolbar_folder = true;
+                    bar_nodes.extend(node.children);
                 } else {
-                    routed.push(node);
+                    other_nodes.push(node);
                 }
             }
+            let now = unix_now();
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell
-                .bookmarks_store
-                .import_tree_nodes(&routed, ROOT_BOOKMARK_BAR, unix_now())
-            {
-                Ok(count) => {
-                    let _ = shell.save_bookmarks_store();
-                    ok_json(&serde_json::json!({
-                        "ok": true,
-                        "imported": count,
-                        "rejected_urls": rejected_urls
-                    }))
+            let mut total_imported = 0usize;
+            if has_toolbar_folder {
+                if !bar_nodes.is_empty() {
+                    match shell
+                        .bookmarks_store
+                        .import_tree_nodes(&bar_nodes, ROOT_BOOKMARK_BAR, now)
+                    {
+                        Ok(c) => total_imported += c,
+                        Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                    }
                 }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
+                if !other_nodes.is_empty() {
+                    let target = explicit_parent.unwrap_or(ROOT_OTHER_BOOKMARKS);
+                    match shell
+                        .bookmarks_store
+                        .import_tree_nodes(&other_nodes, target, now)
+                    {
+                        Ok(c) => total_imported += c,
+                        Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                    }
+                }
+            } else {
+                let target = explicit_parent.unwrap_or(ROOT_BOOKMARK_BAR);
+                match shell
+                    .bookmarks_store
+                    .import_tree_nodes(&other_nodes, target, now)
+                {
+                    Ok(c) => total_imported += c,
+                    Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                }
             }
+            let _ = shell.save_bookmarks_store();
+            sync_roaming_bookmarks_from_store(&mut shell);
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "imported": total_imported,
+                "rejected_urls": rejected_urls,
+                "bookmarks": shell.roaming.profile.bookmarks,
+                "can_undo": shell.bookmarks_store.can_undo(),
+                "can_redo": shell.bookmarks_store.can_redo(),
+            }))
         }
 
         _ => return None,

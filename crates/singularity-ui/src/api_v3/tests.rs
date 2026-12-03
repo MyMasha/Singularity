@@ -2314,6 +2314,358 @@ mod bug21_sync_persistence_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_feat08_bookmarks_nested_netscape_roundtrip_update_move_undo_redo_and_sync() {
+        let make_post = |path: &str, payload: serde_json::Value| make_req("POST", path, Some(payload));
+        let temp_shell = |prefix: &str| -> (Arc<Mutex<SingularityBrowserShell>>, PathBuf) {
+            let mut rnd = [0u8; 8];
+            OsRng.fill_bytes(&mut rnd);
+            let dir = std::env::temp_dir().join(format!(
+                "singularity-{}-{}-{}",
+                prefix,
+                std::process::id(),
+                hex::encode(rnd)
+            ));
+            let shell = Arc::new(Mutex::new(
+                SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+            ));
+            (shell, dir)
+        };
+        let (shell, dir) = temp_shell("feat08-bm-mgr");
+        let (shell2, dir2) = temp_shell("feat08-bm-rt");
+
+        // 1. Create nested folder hierarchy on Bookmark Bar (Work -> Rust) and Other Bookmarks (Archive)
+        let f_work_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": true,
+                    "parent_id": ROOT_BOOKMARK_BAR,
+                    "title": "Work"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create Work");
+        assert_eq!(f_work_resp.status, "200 OK");
+        let f_work_id = serde_json::from_slice::<serde_json::Value>(&f_work_resp.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let f_rust_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": true,
+                    "parent_id": f_work_id,
+                    "title": "Rust"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create Rust");
+        assert_eq!(f_rust_resp.status, "200 OK");
+        let f_rust_id = serde_json::from_slice::<serde_json::Value>(&f_rust_resp.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let f_other_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": true,
+                    "parent_id": ROOT_OTHER_BOOKMARKS,
+                    "title": "Archive"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create Archive");
+        assert_eq!(f_other_resp.status, "200 OK");
+        let f_other_id = serde_json::from_slice::<serde_json::Value>(&f_other_resp.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Rejects unsafe scheme on /api/bookmarks/create
+        let bad_create = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": false,
+                    "parent_id": f_rust_id,
+                    "title": "XSS",
+                    "url": "javascript:alert(1)"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("bad create");
+        assert_eq!(bad_create.status, "400 Bad Request");
+
+        // Create URL bookmarks inside nested folders
+        let bm1_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": false,
+                    "parent_id": f_rust_id,
+                    "title": "Rust Book",
+                    "url": "https://doc.rust-lang.org/book/"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create bm1");
+        assert_eq!(bm1_resp.status, "200 OK");
+        let bm1_id = serde_json::from_slice::<serde_json::Value>(&bm1_resp.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let bm2_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": false,
+                    "parent_id": f_other_id,
+                    "title": "Archive Ref",
+                    "url": "https://archive.example.org/doc"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create bm2");
+        assert_eq!(bm2_resp.status, "200 OK");
+
+        // 2. Update title & URL, then move bm1 to Archive, then undo & redo move
+        let upd_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/update",
+                serde_json::json!({
+                    "id": bm1_id,
+                    "title": "The Rust Book",
+                    "url": "https://doc.rust-lang.org/book/ch01.html"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("update bm1");
+        assert_eq!(upd_resp.status, "200 OK");
+
+        let mv_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/move",
+                serde_json::json!({
+                    "id": bm1_id,
+                    "parent_id": f_other_id,
+                    "position": 0
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("move bm1");
+        assert_eq!(mv_resp.status, "200 OK");
+        {
+            let s = shell.lock().unwrap();
+            assert_eq!(
+                s.bookmarks_store.get_node(&bm1_id).unwrap().parent_id.as_deref(),
+                Some(f_other_id.as_str())
+            );
+        }
+
+        // Undo moves bm1 back into Rust folder
+        let undo_mv = try_handle_v3_route(
+            &make_post("/api/bookmarks/undo", serde_json::json!({})),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("undo move");
+        assert_eq!(undo_mv.status, "200 OK");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&undo_mv.body).unwrap()["ok"],
+            serde_json::json!(true)
+        );
+        {
+            let s = shell.lock().unwrap();
+            assert_eq!(
+                s.bookmarks_store.get_node(&bm1_id).unwrap().parent_id.as_deref(),
+                Some(f_rust_id.as_str())
+            );
+        }
+
+        // Redo moves bm1 back to Archive, then Undo returns it to Rust
+        let redo_mv = try_handle_v3_route(
+            &make_post("/api/bookmarks/redo", serde_json::json!({})),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("redo move");
+        assert_eq!(redo_mv.status, "200 OK");
+        {
+            let s = shell.lock().unwrap();
+            assert_eq!(
+                s.bookmarks_store.get_node(&bm1_id).unwrap().parent_id.as_deref(),
+                Some(f_other_id.as_str())
+            );
+        }
+        let _ = try_handle_v3_route(
+            &make_post("/api/bookmarks/undo", serde_json::json!({})),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("undo back to Rust");
+
+        // 3. Delete folder Work -> removes descendant URL from roaming.profile.bookmarks; Undo restores it
+        let del_folder = try_handle_v3_route(
+            &make_post("/api/bookmarks/delete", serde_json::json!({ "id": f_work_id })),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("delete Work folder");
+        assert_eq!(del_folder.status, "200 OK");
+        {
+            let s = shell.lock().unwrap();
+            assert!(
+                !s.roaming
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .any(|b| b.url == "https://doc.rust-lang.org/book/ch01.html"),
+                "deleting a folder must remove descendant URLs from roaming.profile.bookmarks"
+            );
+        }
+        let undo_del = try_handle_v3_route(
+            &make_post("/api/bookmarks/undo", serde_json::json!({})),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("undo delete folder");
+        assert_eq!(undo_del.status, "200 OK");
+        {
+            let s = shell.lock().unwrap();
+            assert!(
+                s.roaming
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .any(|b| b.url == "https://doc.rust-lang.org/book/ch01.html"),
+                "undoing folder delete must restore descendant URLs in roaming.profile.bookmarks"
+            );
+        }
+
+        // 4. Duplicate creation + merge_duplicates
+        let _ = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/create",
+                serde_json::json!({
+                    "is_folder": false,
+                    "parent_id": ROOT_BOOKMARK_BAR,
+                    "title": "Rust Book Copy",
+                    "url": "https://doc.rust-lang.org/book/ch01.html"
+                }),
+            ),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("create dupe");
+        let merge_resp = try_handle_v3_route(
+            &make_post("/api/bookmarks/merge_duplicates", serde_json::json!({})),
+            &HashMap::new(),
+            &shell,
+        )
+        .expect("merge dupes");
+        assert_eq!(merge_resp.status, "200 OK");
+        let merge_json: serde_json::Value = serde_json::from_slice(&merge_resp.body).unwrap();
+        assert_eq!(merge_json["merged"], serde_json::json!(1));
+
+        // 5. Netscape HTML hierarchical round-trip: export from shell -> import into clean shell2
+        let exp_req = make_req("GET", "/api/bookmarks/export_netscape", None);
+        let exp_resp =
+            try_handle_v3_route(&exp_req, &HashMap::new(), &shell).expect("export netscape");
+        assert_eq!(exp_resp.status, "200 OK");
+        let exported_html = String::from_utf8(exp_resp.body.to_vec()).expect("utf8 html");
+        assert!(exported_html.contains("PERSONAL_TOOLBAR_FOLDER=\"true\""));
+        assert!(exported_html.contains("Work"));
+        assert!(exported_html.contains("Rust"));
+        assert!(exported_html.contains("Archive"));
+
+        let imp_resp = try_handle_v3_route(
+            &make_post(
+                "/api/bookmarks/import_netscape",
+                serde_json::json!({ "html": exported_html }),
+            ),
+            &HashMap::new(),
+            &shell2,
+        )
+        .expect("import netscape");
+        assert_eq!(imp_resp.status, "200 OK");
+        let imp_json: serde_json::Value = serde_json::from_slice(&imp_resp.body).unwrap();
+        assert!(imp_json["imported"].as_u64().unwrap() >= 5);
+
+        {
+            let s2 = shell2.lock().unwrap();
+            let bar_children = s2.bookmarks_store.children_of(ROOT_BOOKMARK_BAR);
+            let work = bar_children
+                .iter()
+                .find(|n| n.kind == BookmarkNodeKind::Folder && n.title == "Work")
+                .expect("Work folder preserved on Bookmark Bar");
+            let rust = s2
+                .bookmarks_store
+                .children_of(&work.id)
+                .into_iter()
+                .find(|n| n.kind == BookmarkNodeKind::Folder && n.title == "Rust")
+                .expect("Nested Rust folder preserved inside Work");
+            assert!(
+                s2.bookmarks_store
+                    .children_of(&rust.id)
+                    .iter()
+                    .any(|n| n.url.as_deref() == Some("https://doc.rust-lang.org/book/ch01.html")),
+                "Nested bookmark preserved inside Work -> Rust"
+            );
+
+            let other_children = s2.bookmarks_store.children_of(ROOT_OTHER_BOOKMARKS);
+            let arch = other_children
+                .iter()
+                .find(|n| n.kind == BookmarkNodeKind::Folder && n.title == "Archive")
+                .expect("Archive folder preserved under Other Bookmarks");
+            assert!(
+                s2.bookmarks_store
+                    .children_of(&arch.id)
+                    .iter()
+                    .any(|n| n.url.as_deref() == Some("https://archive.example.org/doc")),
+                "Archive bookmark preserved under Other Bookmarks"
+            );
+
+            // Roaming profile bookmarks synced after import_netscape
+            assert!(s2
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "https://doc.rust-lang.org/book/ch01.html"));
+            assert!(s2
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "https://archive.example.org/doc"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }
 
 
