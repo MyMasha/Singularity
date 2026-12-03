@@ -35,7 +35,7 @@ use crate::profiles::{
     ContainerTabProfile, CustomThemeManifest, PermissionDecision, PermissionKind, PermissionScope,
     SiteBoostRule, WebPanelConfig, WorkspaceRecord,
 };
-use crate::roaming_store::unix_now;
+use crate::roaming_store::{is_valid_theme_id, unix_now};
 use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
 use crate::shell::SingularityBrowserShell;
 use singularity_cast::CastPlaybackCommand;
