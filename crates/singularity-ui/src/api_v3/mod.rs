@@ -83,6 +83,8 @@ mod routes_workspace_sync;
 mod tests;
 
 pub(crate) use internal_pages::handle_browser_internal_page;
+#[cfg(test)]
+use routes_browsing::{parse_remote_search_suggestions, validate_remote_suggest_url};
 
 const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
 

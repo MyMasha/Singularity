@@ -2098,7 +2098,224 @@ mod bug21_sync_persistence_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_feat05_parse_remote_search_suggestions_formats_and_sanitization() {
+        // 1. OpenSearch JSON (DDG type=list / Google / Bing / Wikipedia / Kagi / Startpage)
+        let opensearch = br#"["rust", ["rust lang", "rust book", "rust playground"]]"#;
+        assert_eq!(
+            parse_remote_search_suggestions(opensearch),
+            vec!["rust lang", "rust book", "rust playground"]
+        );
+
+        // 2. Brave array format
+        let brave_arr = br#"["brave", ["brave search", "brave browser"]]"#;
+        assert_eq!(
+            parse_remote_search_suggestions(brave_arr),
+            vec!["brave search", "brave browser"]
+        );
+
+        // 3. Brave object format: { results: [{ query }] }
+        let brave_obj =
+            br#"{"results": [{"query": "brave rust"}, {"query": "brave docs"}, {"query": "BRAVE RUST"}]}"#;
+        assert_eq!(
+            parse_remote_search_suggestions(brave_obj),
+            vec!["brave rust", "brave docs"]
+        );
+
+        // 4. Qwant format: { data: { items: [{ value }] } }
+        let qwant = br#"{"status":"success","data":{"items":[{"value":"qwant privacy"},{"value":"qwant maps"}]}}"#;
+        assert_eq!(
+            parse_remote_search_suggestions(qwant),
+            vec!["qwant privacy", "qwant maps"]
+        );
+
+        // 5. Malformed / empty / non-UTF8 / oversized (> 32 KiB)
+        assert!(parse_remote_search_suggestions(b"").is_empty());
+        assert!(parse_remote_search_suggestions(b"not json at all").is_empty());
+        assert!(parse_remote_search_suggestions(b"\xff\xfe\x00").is_empty());
+        let oversized = vec![b' '; 33 * 1024];
+        assert!(parse_remote_search_suggestions(&oversized).is_empty());
+
+        // 6. Control characters stripped/sanitized, max 120 chars, max 6 results, deduped
+        let long_item = "a".repeat(200);
+        let payload = serde_json::json!([
+            "test",
+            [
+                "rust\u{0000}lang\u{0007}\u{001b}\nworld\t!",
+                "   \u{0000}\u{0001}  ",
+                long_item,
+                "item 3",
+                "ITEM 3",
+                "item 4",
+                "item 5",
+                "item 6",
+                "item 7 should be dropped",
+                "item 8 should be dropped"
+            ]
+        ]);
+        let parsed = parse_remote_search_suggestions(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(parsed.len(), 6, "must cap at 6 suggestions");
+        assert_eq!(parsed[0], "rustlang world !");
+        assert!(
+            parsed
+                .iter()
+                .all(|s| !s.chars().any(|c| c.is_control()) && s.chars().count() <= 120),
+            "every suggestion must be control-char-free and <= 120 chars"
+        );
+        assert_eq!(parsed[1].chars().count(), 120);
+        assert_eq!(parsed[5], "item 6");
+    }
+
+    #[test]
+    fn test_feat05_validate_remote_suggest_url_ssrf_guards() {
+        assert!(validate_remote_suggest_url("https://duckduckgo.com/ac/?q=rust&type=list").is_ok());
+        assert!(validate_remote_suggest_url("https://api.qwant.com/v3/suggest?q=rust").is_ok());
+
+        for bad in [
+            "http://duckduckgo.com/ac/?q=rust",
+            "https://localhost/ac?q=rust",
+            "https://sub.localhost/ac?q=rust",
+            "https://router.local/ac?q=rust",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://intranet/ac?q=rust",
+            "https://127.0.0.1/ac?q=rust",
+            "https://10.0.0.1/ac?q=rust",
+            "https://172.16.0.5/ac?q=rust",
+            "https://192.168.1.1/ac?q=rust",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/ac?q=rust",
+            "https://[fc00::1]/ac?q=rust",
+            "https://[fe80::1]/ac?q=rust",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_remote_suggest_url(bad).is_err(),
+                "must reject SSRF/non-HTTPS URL: {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_feat05_remote_suggest_route_privacy_and_input_guards() {
+        use singularity_settings_registry::schema::SettingValue;
+
+        let dir = unique_dir("feat05-remote-suggest");
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let make_get = |q: &str| -> (ParsedHttpRequest, HashMap<String, String>) {
+            let req = ParsedHttpRequest {
+                method: "GET".to_string(),
+                path: "/api/omnibox/remote_suggest".to_string(),
+                query: format!("q={}", q),
+                headers: HashMap::new(),
+                body: Zeroizing::new(Vec::new()),
+            };
+            let mut params = HashMap::new();
+            params.insert("q".to_string(), q.to_string());
+            (req, params)
+        };
+
+        // 1. Default setting is false -> immediately returns empty + disabled: true (no network)
+        let (req, params) = make_get("rust programming");
+        let resp = try_handle_v3_route(&req, &params, &shell).expect("remote_suggest routed");
+        assert_eq!(resp.status, "200 OK");
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(json["disabled"], true);
+        assert_eq!(json["suggestions"].as_array().unwrap().len(), 0);
+
+        // 2. Enabled in settings, but private browsing active -> immediately returns empty + disabled: true
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.core
+                .settings
+                .set(
+                    "omnibox.suggestions.search_autocomplete_enabled",
+                    SettingValue::Bool(true),
+                )
+                .expect("enable search_autocomplete");
+            sh.private_browsing_active = true;
+        }
+        let (req_priv, params_priv) = make_get("rust programming");
+        let resp_priv =
+            try_handle_v3_route(&req_priv, &params_priv, &shell).expect("remote_suggest routed");
+        assert_eq!(resp_priv.status, "200 OK");
+        let json_priv: serde_json::Value = serde_json::from_slice(&resp_priv.body).unwrap();
+        assert_eq!(json_priv["disabled"], true);
+        assert_eq!(json_priv["suggestions"].as_array().unwrap().len(), 0);
+
+        // 3. Enabled & non-private, but URL / bang / too-short / too-long queries -> empty + disabled: true (zero network)
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.private_browsing_active = false;
+        }
+        let too_long = "x".repeat(161);
+        for blocked_q in [
+            "",
+            "a",
+            too_long.as_str(),
+            "https://example.com/secret?token=123",
+            "http://example.com",
+            "localhost",
+            "localhost:8080/admin",
+            "browser://settings",
+            "singularity://vault",
+            "!g rust",
+            "!w singularity",
+        ] {
+            let (req_q, params_q) = make_get(blocked_q);
+            let resp_q =
+                try_handle_v3_route(&req_q, &params_q, &shell).expect("remote_suggest routed");
+            assert_eq!(resp_q.status, "200 OK");
+            let j: serde_json::Value = serde_json::from_slice(&resp_q.body).unwrap();
+            assert_eq!(
+                j["disabled"], true,
+                "blocked query {:?} must return disabled: true without network",
+                blocked_q
+            );
+            assert_eq!(j["suggestions"].as_array().unwrap().len(), 0);
+        }
+
+        // 4. Custom default engine with local/non-HTTPS suggest URL -> rejected without network
+        {
+            let mut sh = shell.lock().unwrap();
+            let ssrf_engine = SearchEngineEntry {
+                id: "ssrf_test".into(),
+                name: "SSRF Test".into(),
+                keyword: "st".into(),
+                search_url_template: "https://example.com/?q={searchTerms}".into(),
+                suggest_url_template: Some("https://127.0.0.1:443/ac?q={searchTerms}".into()),
+                method: Default::default(),
+                post_params: Vec::new(),
+                favicon_url: None,
+                show_in_one_off_bar: false,
+                enabled: true,
+                is_builtin: false,
+                host: Some("example.com".into()),
+            };
+            sh.omnibox
+                .search_engines
+                .add_engine(ssrf_engine)
+                .expect("add test engine");
+            sh.omnibox
+                .search_engines
+                .set_default_engine("ssrf_test", false)
+                .expect("set default test engine");
+        }
+        let (req_ssrf, params_ssrf) = make_get("hello world");
+        let resp_ssrf =
+            try_handle_v3_route(&req_ssrf, &params_ssrf, &shell).expect("remote_suggest routed");
+        assert_eq!(resp_ssrf.status, "200 OK");
+        let json_ssrf: serde_json::Value = serde_json::from_slice(&resp_ssrf.body).unwrap();
+        assert_eq!(json_ssrf["disabled"], true);
+        assert_eq!(json_ssrf["suggestions"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
 
 
 

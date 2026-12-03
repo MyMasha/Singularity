@@ -49,6 +49,10 @@ pub(super) fn handle(
                 ok_json(&result)
             }
         }
+        "/api/omnibox/remote_suggest" => {
+            let q = params.get("q").map(String::as_str).unwrap_or("");
+            handle_remote_suggest(q, shell_mutex)
+        }
         "/api/ntp/recent" => {
             let max_results = params
                 .get("limit")
@@ -664,3 +668,592 @@ pub(super) fn handle(
     };
     Some(resp)
 }
+
+// ============================================================================
+// LIVE REMOTE SEARCH ENGINE SUGGESTIONS (PRIVACY-GUARDED, SSRF-SAFE, CACHED)
+// ============================================================================
+
+const REMOTE_SUGGEST_TTL: Duration = Duration::from_secs(60);
+const REMOTE_SUGGEST_CACHE_MAX_ENTRIES: usize = 128;
+const REMOTE_SUGGEST_MAX_BYTES: usize = 32 * 1024;
+#[cfg(target_os = "windows")]
+const REMOTE_SUGGEST_TIMEOUT_MS: u32 = 600;
+const REMOTE_SUGGEST_MAX_SUGGESTIONS: usize = 6;
+const REMOTE_SUGGEST_MAX_ITEM_CHARS: usize = 120;
+const REMOTE_SUGGEST_MIN_QUERY_CHARS: usize = 2;
+const REMOTE_SUGGEST_MAX_QUERY_CHARS: usize = 160;
+const REMOTE_SUGGEST_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+struct RemoteSuggestCacheEntry {
+    key: (String, String),
+    suggestions: Vec<String>,
+    inserted_at: Instant,
+}
+
+#[derive(Default)]
+struct RemoteSuggestCache {
+    entries: std::collections::VecDeque<RemoteSuggestCacheEntry>,
+}
+
+impl RemoteSuggestCache {
+    fn get(&mut self, key: &(String, String), now: Instant) -> Option<Vec<String>> {
+        self.prune_expired(now);
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        let res = entry.suggestions.clone();
+        self.entries.push_back(entry);
+        Some(res)
+    }
+
+    fn insert(&mut self, key: (String, String), suggestions: Vec<String>, now: Instant) {
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= REMOTE_SUGGEST_CACHE_MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(RemoteSuggestCacheEntry {
+            key,
+            suggestions,
+            inserted_at: now,
+        });
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|e| now.saturating_duration_since(e.inserted_at) < REMOTE_SUGGEST_TTL);
+    }
+}
+
+static REMOTE_SUGGEST_CACHE: OnceLock<Mutex<RemoteSuggestCache>> = OnceLock::new();
+
+fn remote_suggest_cache() -> &'static Mutex<RemoteSuggestCache> {
+    REMOTE_SUGGEST_CACHE.get_or_init(|| Mutex::new(RemoteSuggestCache::default()))
+}
+
+fn is_public_remote_suggest_ip(ip: std::net::IpAddr) -> bool {
+    !singularity_net_mullvad::killswitch::is_non_global_ip(ip)
+        && crate::winhttp_client::is_public_routable_ip(ip)
+}
+
+fn is_remote_suggest_query_blocked(q: &str) -> bool {
+    let trimmed = q.trim();
+    let char_len = trimmed.chars().count();
+    if char_len < REMOTE_SUGGEST_MIN_QUERY_CHARS || char_len > REMOTE_SUGGEST_MAX_QUERY_CHARS {
+        return true;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if trimmed.starts_with('!') || trimmed.starts_with('@') || trimmed.starts_with('>') {
+        return true;
+    }
+    if trimmed.contains("://") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower.starts_with("localhost/")
+        || lower.contains(".localhost")
+        || lower.starts_with("browser:")
+        || lower.starts_with("singularity:")
+        || lower.starts_with("chrome:")
+        || lower.starts_with("about:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+    {
+        return true;
+    }
+    if !trimmed.chars().any(|c| c.is_whitespace()) {
+        let bare = trimmed
+            .split('/')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if bare.parse::<std::net::IpAddr>().is_ok()
+            || trimmed.parse::<std::net::SocketAddr>().is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly validates that a remote search suggestion URL uses `https://` and targets a public
+/// non-loopback, non-RFC1918, non-local host/IP (zero SSRF).
+pub(super) fn validate_remote_suggest_url(
+    raw_url: &str,
+) -> Result<crate::winhttp_client::ParsedHttpUrl, String> {
+    let parsed = crate::winhttp_client::parse_http_url_parts(raw_url)?;
+    if !parsed.is_https {
+        return Err("Remote suggest URL must use https://".into());
+    }
+    let host_clean = parsed.host.trim().trim_end_matches('.');
+    if host_clean.is_empty() || host_clean.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("Invalid remote suggest host".into());
+    }
+    let host_lower = host_clean.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower == "ip6-localhost"
+        || host_lower == "ip6-loopback"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".home.arpa")
+        || host_lower.ends_with(".lan")
+    {
+        return Err("Local or internal remote suggest host rejected".into());
+    }
+    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if !is_public_remote_suggest_ip(ip) {
+            return Err("Non-public IP address rejected for remote suggest".into());
+        }
+        return Ok(parsed);
+    }
+    if !host_lower.contains('.') {
+        return Err("Single-label host rejected for remote suggest".into());
+    }
+    Ok(parsed)
+}
+
+fn sanitize_remote_suggestion(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(REMOTE_SUGGEST_MAX_ITEM_CHARS));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\t' | '\n' | '\r') && !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        cleaned.push(ch);
+        prev_space = false;
+        if cleaned.chars().count() >= REMOTE_SUGGEST_MAX_ITEM_CHARS {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn push_sanitized_suggestion(
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    raw: &str,
+) {
+    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+        return;
+    }
+    let Some(clean) = sanitize_remote_suggestion(raw) else {
+        return;
+    };
+    let key = clean.to_lowercase();
+    if seen.insert(key) {
+        out.push(clean);
+    }
+}
+
+/// Pure, 100% deterministic parser for remote search engine autocomplete JSON payloads.
+///
+/// Supports:
+/// - OpenSearch JSON (`["query", ["s1", "s2", ...]]` — DuckDuckGo `type=list`, Google, Bing,
+///   Startpage, Wikipedia, Kagi, Yahoo, Brave array format)
+/// - Brave JSON object format (`{"results": [{"query": "s1"}, ...]}`)
+/// - Qwant JSON format (`{"data": {"items": [{"value": "s1"}, ...]}}`)
+/// - DuckDuckGo legacy array format (`[{"phrase": "s1"}, ...]`)
+/// - Generic `{"suggestions": ["s1", ...]}`
+///
+/// Sanitizes all control characters, caps each item to 120 Unicode scalar values, deduplicates
+/// case-insensitively, and returns at most 6 suggestions.
+pub(crate) fn parse_remote_search_suggestions(body: &[u8]) -> Vec<String> {
+    if body.is_empty() || body.len() > REMOTE_SUGGEST_MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(REMOTE_SUGGEST_MAX_SUGGESTIONS);
+    let mut seen = std::collections::HashSet::with_capacity(REMOTE_SUGGEST_MAX_SUGGESTIONS);
+
+    match val {
+        serde_json::Value::Array(arr) => {
+            // OpenSearch / Brave / Google / Bing / DDG type=list: ["query", ["s1", "s2", ...]]
+            if arr.len() >= 2 && arr[0].is_string() {
+                if let Some(list) = arr[1].as_array() {
+                    for item in list {
+                        if let Some(s) = item.as_str() {
+                            push_sanitized_suggestion(&mut out, &mut seen, s);
+                        } else if let Some(s) = item
+                            .get("query")
+                            .or_else(|| item.get("phrase"))
+                            .or_else(|| item.get("value"))
+                            .and_then(|v| v.as_str())
+                        {
+                            push_sanitized_suggestion(&mut out, &mut seen, s);
+                        }
+                        if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                            break;
+                        }
+                    }
+                    return out;
+                }
+            }
+            // DuckDuckGo legacy format: [{"phrase": "..."}, ...] or flat ["s1", "s2"]
+            for item in arr {
+                if let Some(s) = item
+                    .get("phrase")
+                    .or_else(|| item.get("query"))
+                    .or_else(|| item.get("value"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.as_str())
+                {
+                    push_sanitized_suggestion(&mut out, &mut seen, s);
+                }
+                if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            // Brave object format: {"results": [{"query": "..."}, ...]}
+            if let Some(results) = obj.get("results").and_then(|r| r.as_array()) {
+                for item in results {
+                    if let Some(s) = item
+                        .get("query")
+                        .or_else(|| item.get("phrase"))
+                        .or_else(|| item.get("value"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                    {
+                        push_sanitized_suggestion(&mut out, &mut seen, s);
+                    }
+                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                        break;
+                    }
+                }
+            }
+            // Qwant format: {"data": {"items": [{"value": "..."}, ...]}}
+            else if let Some(items) = obj
+                .get("data")
+                .and_then(|d| d.get("items"))
+                .and_then(|i| i.as_array())
+            {
+                for item in items {
+                    if let Some(s) = item
+                        .get("value")
+                        .or_else(|| item.get("query"))
+                        .and_then(|v| v.as_str())
+                    {
+                        push_sanitized_suggestion(&mut out, &mut seen, s);
+                    }
+                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                        break;
+                    }
+                }
+            }
+            // Generic format: {"suggestions": ["...", ...]}
+            else if let Some(list) = obj.get("suggestions").and_then(|s| s.as_array()) {
+                for item in list {
+                    if let Some(s) = item.as_str() {
+                        push_sanitized_suggestion(&mut out, &mut seen, s);
+                    }
+                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn parse_curl_suggest_http_response(raw: &[u8]) -> Option<(u16, &[u8])> {
+    let mut slice = raw;
+    loop {
+        let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
+        let body = &slice[sep + 4..];
+        let status_line = header_block.split("\r\n").next()?;
+        let mut parts = status_line.split_whitespace();
+        let _http_ver = parts.next()?;
+        let code: u16 = parts.next()?.parse().ok()?;
+        if (100..200).contains(&code)
+            || (code == 200
+                && status_line
+                    .to_ascii_lowercase()
+                    .contains("connection established"))
+        {
+            slice = body;
+            continue;
+        }
+        return Some((code, body));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_curl_bounded_bytes(mut cmd: std::process::Command, max_total_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let cap = max_total_bytes.saturating_add(1);
+    let mut out = Vec::with_capacity(max_total_bytes.min(16 * 1024));
+    let mut chunk = [0u8; 8 * 1024];
+    let mut exceeded = false;
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                let take = n.min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() > max_total_bytes {
+                    exceeded = true;
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    drop(stdout);
+    if exceeded {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(out)
+}
+
+fn fetch_remote_suggestions_https_bounded(
+    url: &str,
+    parsed: &crate::winhttp_client::ParsedHttpUrl,
+    kill_switch: &Arc<singularity_net_mullvad::killswitch::AtomicSocketKillSwitch>,
+) -> Option<Vec<u8>> {
+    let resolved_ips = kill_switch
+        .authorize_outbound_host_and_dns(&parsed.host, parsed.port)
+        .ok()?;
+    if resolved_ips.is_empty()
+        || resolved_ips
+            .iter()
+            .any(|ip| !is_public_remote_suggest_ip(*ip))
+    {
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let resp = crate::winhttp_client::winhttp_get_no_redirect_pinned(
+            url,
+            REMOTE_SUGGEST_MAX_BYTES,
+            REMOTE_SUGGEST_UA,
+            REMOTE_SUGGEST_TIMEOUT_MS,
+            resolved_ips.first().copied(),
+            Some(is_public_remote_suggest_ip),
+        )
+        .ok()?;
+        if resp.status_code != 200 || resp.body.len() > REMOTE_SUGGEST_MAX_BYTES {
+            return None;
+        }
+        Some(resp.body)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = std::process::Command::new("curl");
+        for var in [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            "--noproxy",
+            "*",
+            "--max-redirs",
+            "0",
+            "-sS",
+            "-i",
+            "-g",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-filesize",
+            &REMOTE_SUGGEST_MAX_BYTES.to_string(),
+            "--connect-timeout",
+            "0.6",
+            "--max-time",
+            "0.6",
+            "-A",
+            REMOTE_SUGGEST_UA,
+            "-H",
+            "Accept: application/json, text/plain;q=0.5",
+        ]);
+        let bare_host = parsed
+            .host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
+            if let Some(ip) = resolved_ips.first() {
+                let ip_str = match ip {
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                    std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+                };
+                cmd.arg("--resolve")
+                    .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
+            }
+        }
+        cmd.arg("--").arg(url);
+
+        let raw = run_curl_bounded_bytes(cmd, REMOTE_SUGGEST_MAX_BYTES + 8 * 1024)?;
+        let (code, body_slice) = parse_curl_suggest_http_response(&raw)?;
+        if code != 200 || body_slice.len() > REMOTE_SUGGEST_MAX_BYTES {
+            return None;
+        }
+        Some(body_slice.to_vec())
+    }
+}
+
+fn remote_suggest_disabled_response() -> HttpResponse {
+    ok_json(&serde_json::json!({
+        "suggestions": [],
+        "disabled": true
+    }))
+}
+
+fn handle_remote_suggest(
+    raw_query: &str,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    let trimmed_q = raw_query.trim();
+    if is_remote_suggest_query_blocked(trimmed_q) {
+        return remote_suggest_disabled_response();
+    }
+
+    // Lock `shell_mutex` ONLY long enough to verify privacy guards and clone engine + kill-switch,
+    // then immediately drop the lock before any cache lookup, DNS resolution, or HTTPS fetch.
+    let (engine, kill_switch) = {
+        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if shell.private_browsing_active {
+            return remote_suggest_disabled_response();
+        }
+        let enabled = shell
+            .core
+            .settings
+            .get("omnibox.suggestions.search_autocomplete_enabled")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            return remote_suggest_disabled_response();
+        }
+        let Some(engine) = shell.omnibox.search_engines.default_engine(false).cloned() else {
+            return remote_suggest_disabled_response();
+        };
+        (engine, shell.core.mullvad_vpn.kill_switch().clone())
+    };
+
+    let Some(suggest_url) = engine.build_suggest_url(trimmed_q) else {
+        return remote_suggest_disabled_response();
+    };
+    let Ok(parsed_url) = validate_remote_suggest_url(&suggest_url) else {
+        return remote_suggest_disabled_response();
+    };
+
+    let cache_key = (engine.id.clone(), trimmed_q.to_lowercase());
+    let now = Instant::now();
+    let cached_hit = {
+        let mut cache = remote_suggest_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&cache_key, now)
+    };
+
+    let (suggestions, cached) = if let Some(hit) = cached_hit {
+        (hit, true)
+    } else {
+        match fetch_remote_suggestions_https_bounded(&suggest_url, &parsed_url, &kill_switch) {
+            Some(body) => {
+                let parsed = parse_remote_search_suggestions(&body);
+                let mut cache = remote_suggest_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.insert(cache_key, parsed.clone(), Instant::now());
+                (parsed, false)
+            }
+            None => (Vec::new(), false),
+        }
+    };
+
+    #[derive(serde::Serialize)]
+    struct RemoteSuggestItemDto {
+        kind: &'static str,
+        title: String,
+        subtitle: String,
+        url: String,
+    }
+
+    let subtitle = format!("Search with {}", engine.name);
+    let items: Vec<RemoteSuggestItemDto> = suggestions
+        .iter()
+        .map(|s| RemoteSuggestItemDto {
+            kind: "search_suggestion",
+            title: s.clone(),
+            subtitle: subtitle.clone(),
+            url: engine.build_search_url(s),
+        })
+        .collect();
+
+    ok_json(&serde_json::json!({
+        "suggestions": suggestions,
+        "items": items,
+        "engine_id": engine.id,
+        "engine_name": engine.name,
+        "cached": cached
+    }))
+}
+
