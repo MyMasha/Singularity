@@ -4671,4 +4671,366 @@ if (!closedTabs.includes(2)) throw new Error("media_control close did not close 
     );
 }
 
+#[test]
+fn test_bug_27_sidebar_mode_auto_collapse_persistence_and_main_menu_sync() {
+    let js = app_js();
+
+    // 1. Static invariants: V3 shell sidebar mode controller + auto-collapse listeners
+    let sb_state_helpers = slice_between(
+        &js,
+        "const SIDEBAR_MODE_STORAGE_KEY = \"sg_sidebar_mode\";",
+        "let sbTab = \"bookmarks\";",
+    );
+    let sb_controller = slice_between(
+        &js,
+        "function setSidebarOpen(nextOpen) {",
+        "// --- 6. POPOVER HUB",
+    );
+    assert!(
+        sb_controller.contains("localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, next)"),
+        "setSidebarMode must persist sidebar mode to localStorage"
+    );
+    assert!(
+        sb_controller.contains("key: \"ui.sidebar.enabled\"")
+            && sb_controller.contains("key: \"ui.sidebar.auto_hide_enabled\""),
+        "setSidebarMode must sync ui.sidebar.enabled and ui.sidebar.auto_hide_enabled with settings registry"
+    );
+    assert!(
+        sb_controller.contains("else if (next === \"auto\" && sbOpen)")
+            && sb_controller.contains("function maybeAutoCollapseSidebar(target)"),
+        "auto mode must handle auto-collapse and expose maybeAutoCollapseSidebar"
+    );
+
+    let sb_wiring = slice_between(
+        &js,
+        "byId(\"btn-v3-sidebar\")?.addEventListener(\"click\", toggleSidebar);",
+        "byId(\"btn-v3-vertical-tabs\")?.addEventListener(",
+    );
+    assert!(
+        sb_wiring.contains("document.addEventListener(\"mousedown\"")
+            && sb_wiring.contains("maybeAutoCollapseSidebar(ev && ev.target)")
+            && sb_wiring.contains("window.addEventListener(\"blur\"")
+            && sb_wiring.contains("if (sbMode === \"auto\" && sbOpen)"),
+        "V3 shell must wire document mousedown and window blur auto-collapse listeners for auto sidebar mode"
+    );
+
+    // 2. main_menu Section 3 segmented control reflects active sidebar mode and persists selection
+    let main_menu_sb = slice_between(
+        &js,
+        "// Section 3 — Sidebar segmented control (Brave style inline bar)",
+        "// Section 4 — Passwords, History, Bookmarks, Downloads, Extensions, Clear data",
+    );
+    assert!(
+        main_menu_sb.contains("p.sidebar_mode || p.sidebarMode || readSidebarModeValue()")
+            && main_menu_sb.contains("sbBtn.setAttribute(\"aria-pressed\", isActive ? \"true\" : \"false\")")
+            && main_menu_sb.contains("sendPopoverAction(\"set_sidebar_mode\", { mode: opt.id }, false)"),
+        "main_menu sidebar control must reflect active mode from payload/storage and dispatch set_sidebar_mode"
+    );
+
+    // 3. handlePopoverActionInMain dispatches set_sidebar_mode through window.__v3.setSidebarMode
+    let set_sb_case = slice_between(
+        &js,
+        "case \"set_sidebar_mode\": {",
+        "case \"history_delete_range\": {",
+    );
+    assert!(
+        set_sb_case.contains("window.__v3.setSidebarMode(nextMode")
+            && set_sb_case.contains("lastMainMenuPopoverPayload.sidebar_mode = sidebarMode")
+            && set_sb_case.contains("lastMainMenuPopoverPayload.sidebarMode = sidebarMode"),
+        "handlePopoverActionInMain must apply set_sidebar_mode via window.__v3.setSidebarMode and keep menu payload synced"
+    );
+
+    // 4. #btn-main-menu passes refreshed sidebar_mode / sidebarMode
+    let btn_menu = slice_between(
+        &js,
+        "byId(\"btn-main-menu\")?.addEventListener(\"click\",",
+        "byId(\"btn-ntp-bm-overflow\")?.addEventListener(",
+    );
+    assert!(
+        btn_menu.contains("sidebarMode = readSidebarModeValue();")
+            && btn_menu.contains("sidebar_mode: sidebarMode,")
+            && btn_menu.contains("sidebarMode: sidebarMode,"),
+        "#btn-main-menu must refresh sidebarMode and pass both sidebar_mode and sidebarMode in payload"
+    );
+
+    // 5. Behavioral Node.js verification using real sliced JS from app.js
+    let phase3_sb_helpers = slice_between(
+        &js,
+        "const SIDEBAR_MODE_STORAGE_KEY = \"sg_sidebar_mode\";\n    function normalizeSidebarModeValue(",
+        "// Per-tab live telemetry",
+    );
+    let probe = format!(
+        r##"
+"use strict";
+const storageMap = new Map();
+const localStorage = {{
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k)
+}};
+
+function mkEl(tag, id) {{
+  const classes = new Set();
+  const attrs = new Map();
+  const listeners = {{}};
+  const node = {{
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    type: "",
+    dataset: {{}},
+    children: [],
+    parentNode: null,
+    classList: {{
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => {{
+        if (force === undefined) {{
+          if (classes.has(c)) {{ classes.delete(c); return false; }}
+          classes.add(c); return true;
+        }}
+        if (force) classes.add(c); else classes.delete(c);
+        return !!force;
+      }},
+      contains: (c) => classes.has(c)
+    }},
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    addEventListener: (ev, fn) => {{ (listeners[ev] ||= []).push(fn); }},
+    dispatch: (ev, payload) => {{ (listeners[ev] || []).forEach(fn => fn(payload || {{ target: node }})); }},
+    appendChild: (ch) => {{ ch.parentNode = node; node.children.push(ch); return ch; }},
+    contains: (target) => {{
+      let cur = target;
+      while (cur) {{
+        if (cur === node) return true;
+        cur = cur.parentNode || null;
+      }}
+      return false;
+    }},
+    closest: (sel) => {{
+      const ids = sel.split(",").map(s => s.trim()).filter(s => s.startsWith("#")).map(s => s.slice(1));
+      let cur = node;
+      while (cur) {{
+        if (cur.id && ids.includes(cur.id)) return cur;
+        cur = cur.parentNode || null;
+      }}
+      return null;
+    }},
+    querySelectorAll: (sel) => {{
+      const out = [];
+      const walk = (n) => {{
+        for (const ch of n.children || []) {{
+          if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+          walk(ch);
+        }}
+      }};
+      walk(node);
+      return out;
+    }}
+  }};
+  Object.defineProperty(node, "className", {{
+    get: () => Array.from(classes).join(" "),
+    set: (val) => {{
+      classes.clear();
+      String(val || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+    }}
+  }});
+  return node;
+}}
+
+const sbEl = mkEl("aside", "v3-sidebar");
+const sbInnerEl = mkEl("div", "v3-sb-inner");
+sbEl.appendChild(sbInnerEl);
+const sbBtnEl = mkEl("button", "btn-v3-sidebar");
+const sbCloseEl = mkEl("button", "btn-v3-sb-close");
+sbEl.appendChild(sbCloseEl);
+const outsideEl = mkEl("div", "omnibar-input");
+const bodyEl = mkEl("body", "");
+
+const docListeners = {{}};
+const winListeners = {{}};
+const document = {{
+  body: bodyEl,
+  getElementById: (id) => {{
+    if (id === "v3-sidebar") return sbEl;
+    if (id === "btn-v3-sidebar") return sbBtnEl;
+    if (id === "btn-v3-sb-close") return sbCloseEl;
+    return null;
+  }},
+  addEventListener: (ev, fn) => {{ (docListeners[ev] ||= []).push(fn); }}
+}};
+const window = {{
+  addEventListener: (ev, fn) => {{ (winListeners[ev] ||= []).push(fn); }}
+}};
+const byId = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {{
+  const n = mkEl(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}};
+const L = (en, fr) => fr;
+const ICONS = {{ sidebar: [] }};
+const mkIcon = () => mkEl("svg");
+const visualRegistryState = {{}};
+const postedSettings = [];
+let insetSyncCount = 0;
+let panelRenderCount = 0;
+const syncChromeInsets = () => {{ insetSyncCount++; }};
+const renderSidebarPanel = () => {{ panelRenderCount++; }};
+const apiPost = async (url, body) => {{
+  postedSettings.push({{ url, body }});
+  return {{ ok: true, json: async () => ({{ ok: true }}) }};
+}};
+const apiJson = async () => ({{ rows: [] }});
+
+// Mount V3 sidebar controller + listeners from app.js in its own IIFE (mirroring initSingularityV3Shell)
+(function initV3() {{
+{sb_state_helpers}
+let sbTab = "bookmarks";
+{sb_controller}
+{sb_wiring}
+
+window.__v3 = {{
+  toggleSidebar,
+  setSidebarOpen,
+  setSidebarMode,
+  getSidebarMode: () => sbMode,
+  isSidebarOpen: () => !!sbOpen,
+  syncSidebarModeFromRegistry,
+  maybeAutoCollapseSidebar
+}};
+}})();
+
+// Mount Phase3 sidebar helpers + handlePopoverActionInMain set_sidebar_mode + main_menu renderer
+{phase3_sb_helpers}
+let lastMainMenuPopoverPayload = {{ sidebar_mode: sidebarMode, sidebarMode: sidebarMode }};
+let currentPopoverKind = "main_menu";
+let currentPopoverPayload = lastMainMenuPopoverPayload;
+const sentPopoverActions = [];
+function sendPopoverAction(action, payload, close) {{
+  sentPopoverActions.push({{ action, payload, close }});
+  if (action === "set_sidebar_mode") {{
+    const p = payload || {{}};
+    switch ("set_sidebar_mode") {{
+      {set_sb_case}
+    }}
+  }}
+}}
+
+function renderMainMenuSidebarRow(p) {{
+  const body = mkEl("div", "menu-body");
+  {main_menu_sb}
+  return body;
+}}
+
+// A) Default mode is "auto" and sidebar starts closed
+if (window.__v3.getSidebarMode() !== "auto" || window.__v3.isSidebarOpen() !== false) {{
+  throw new Error("Expected initial mode='auto' and sbOpen=false");
+}}
+
+// B) Render main_menu with sidebar_mode='auto' -> Auto button is active & aria-pressed='true'
+const menuAuto = renderMainMenuSidebarRow({{ sidebar_mode: "auto" }});
+const btnsAuto = menuAuto.querySelectorAll("button");
+if (btnsAuto.length !== 3) throw new Error("Expected 3 sidebar mode buttons, got " + btnsAuto.length);
+const btnOn = btnsAuto.find(b => b.dataset.sidebarMode === "on");
+const btnAuto = btnsAuto.find(b => b.dataset.sidebarMode === "auto");
+const btnOff = btnsAuto.find(b => b.dataset.sidebarMode === "off");
+if (!btnAuto.classList.contains("active") || btnAuto.getAttribute("aria-pressed") !== "true") {{
+  throw new Error("Expected Auto button active and aria-pressed=true when mode='auto'");
+}}
+if (btnOn.classList.contains("active") || btnOff.classList.contains("active")) {{
+  throw new Error("Expected On and Off buttons inactive when mode='auto'");
+}}
+
+// C) Clicking "On" opens sidebar, persists "on", and outside click / blur do NOT collapse it
+btnOn.dispatch("click");
+if (window.__v3.getSidebarMode() !== "on" || !window.__v3.isSidebarOpen()) {{
+  throw new Error("Expected mode='on' and sidebar open after clicking On");
+}}
+if (localStorage.getItem("sg_sidebar_mode") !== "on") {{
+  throw new Error("Expected sg_sidebar_mode='on' persisted in localStorage");
+}}
+if (lastMainMenuPopoverPayload.sidebar_mode !== "on" || lastMainMenuPopoverPayload.sidebarMode !== "on") {{
+  throw new Error("Expected lastMainMenuPopoverPayload synced to 'on'");
+}}
+(docListeners["mousedown"] || []).forEach(fn => fn({{ target: outsideEl }}));
+(winListeners["blur"] || []).forEach(fn => fn());
+if (!window.__v3.isSidebarOpen()) {{
+  throw new Error("Sidebar must stay open on outside click / blur when mode='on'");
+}}
+
+// D) Clicking "Auto" switches to "auto", persists "auto", syncs registry keys, and collapses currently open sidebar
+postedSettings.length = 0;
+btnAuto.dispatch("click");
+if (window.__v3.getSidebarMode() !== "auto" || window.__v3.isSidebarOpen()) {{
+  throw new Error("Expected switching from 'on' to 'auto' to set mode='auto' and collapse open sidebar");
+}}
+if (localStorage.getItem("sg_sidebar_mode") !== "auto") {{
+  throw new Error("Expected sg_sidebar_mode='auto' persisted in localStorage");
+}}
+const postedEnabled = postedSettings.find(x => x.body && x.body.key === "ui.sidebar.enabled");
+const postedAutoHide = postedSettings.find(x => x.body && x.body.key === "ui.sidebar.auto_hide_enabled");
+if (!postedEnabled || postedEnabled.body.val !== "true" || !postedAutoHide || postedAutoHide.body.val !== "true") {{
+  throw new Error("Expected settings sync ui.sidebar.enabled=true & ui.sidebar.auto_hide_enabled=true, got: " + JSON.stringify(postedSettings));
+}}
+
+// E) In "auto" mode: opening via #btn-v3-sidebar opens it; click inside #v3-sidebar or on #btn-v3-sidebar does not auto-collapse; click outside DOES auto-collapse
+sbBtnEl.dispatch("click");
+if (!window.__v3.isSidebarOpen() || !sbEl.classList.contains("open") || !bodyEl.classList.contains("v3-sb-open")) {{
+  throw new Error("Expected #btn-v3-sidebar click to open sidebar in auto mode");
+}}
+(docListeners["mousedown"] || []).forEach(fn => fn({{ target: sbInnerEl }}));
+if (!window.__v3.isSidebarOpen()) {{
+  throw new Error("Click inside #v3-sidebar must NOT auto-collapse sidebar in auto mode");
+}}
+(docListeners["mousedown"] || []).forEach(fn => fn({{ target: sbBtnEl }}));
+if (!window.__v3.isSidebarOpen()) {{
+  throw new Error("Mousedown on #btn-v3-sidebar must NOT pre-collapse sidebar before click toggle");
+}}
+const insetsBeforeOutside = insetSyncCount;
+(docListeners["mousedown"] || []).forEach(fn => fn({{ target: outsideEl }}));
+if (window.__v3.isSidebarOpen() || sbEl.classList.contains("open") || insetSyncCount <= insetsBeforeOutside) {{
+  throw new Error("Click outside #v3-sidebar MUST auto-collapse sidebar and sync chrome insets in auto mode");
+}}
+
+// F) In "auto" mode: window.blur (focus moving to web page) MUST auto-collapse open sidebar
+sbBtnEl.dispatch("click");
+if (!window.__v3.isSidebarOpen()) throw new Error("Expected sidebar reopened before blur test");
+(winListeners["blur"] || []).forEach(fn => fn());
+if (window.__v3.isSidebarOpen() || sbEl.classList.contains("open")) {{
+  throw new Error("window.blur MUST auto-collapse sidebar in auto mode");
+}}
+
+// G) Clicking "Off" persists "off", closes sidebar, and syncs ui.sidebar.enabled="false"
+sbBtnEl.dispatch("click");
+postedSettings.length = 0;
+btnOff.dispatch("click");
+if (window.__v3.getSidebarMode() !== "off" || window.__v3.isSidebarOpen()) {{
+  throw new Error("Expected mode='off' to close sidebar");
+}}
+if (localStorage.getItem("sg_sidebar_mode") !== "off") {{
+  throw new Error("Expected sg_sidebar_mode='off' persisted in localStorage");
+}}
+const offEnabled = postedSettings.find(x => x.body && x.body.key === "ui.sidebar.enabled");
+if (!offEnabled || offEnabled.body.val !== "false") {{
+  throw new Error("Expected ui.sidebar.enabled=false on mode='off'");
+}}
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-27 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-27 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
