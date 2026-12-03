@@ -1526,6 +1526,29 @@
             </div>
           </section>
 
+          <section class="sg-group" id="privacy-cookies-section" data-search-keywords="cookies site data clear browsing data domain storage privacy">
+            <h2 class="sg-section-title" data-i18n="priv_cookies_section_title">Site Cookies &amp; Browsing Data</h2>
+            <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="priv_cookies_title">Stored Cookies by Site (Metadata Only)</div>
+                  <div class="sg-row-desc" id="priv-cookies-summary" data-i18n="priv_cookies_desc">Inspect cookie counts and flags per domain without ever exposing cookie values.</div>
+                </div>
+                <div class="sg-row-ctrl" style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" id="btn-priv-cookies-refresh" class="btn-subtle" data-i18n="btn_refresh">Refresh</button>
+                  <button type="button" id="btn-priv-open-clear-data" class="btn-gold" data-i18n="cd_btn_open">Clear browsing data...</button>
+                </div>
+              </div>
+              <div class="sg-row-col">
+                <div class="sg-inline-form">
+                  <input id="priv-cookies-search" class="text-field" style="flex:1;min-width:200px;" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by domain (e.g. github.com)..." data-i18n-placeholder="priv_cookies_search_ph" />
+                  <span id="priv-cookies-count-badge" class="v3-kbd">0</span>
+                </div>
+                <div id="priv-cookies-domains-list" class="sg-cookies-domains-list"></div>
+              </div>
+            </div>
+          </section>
+
           <section class="sg-group" data-search-keywords="mullvad pc client link split tunnel bypass exceptions domain netflix">
             <h2 class="sg-section-title" data-i18n="mv_pc_split_title">Mullvad PC Link &amp; Split-Tunnel Exceptions</h2>
             <div class="sg-card">
@@ -1941,6 +1964,83 @@
       <div class="crash-actions">
         <button type="button" class="crash-btn-copy" id="btn-crash-copy">Copy Error Report</button>
         <button type="button" class="crash-btn-close" id="btn-crash-close">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="clear-data-modal" role="dialog" aria-modal="true" aria-labelledby="clear-data-modal-title">
+    <div class="v3-modal-card clear-data-card">
+      <div class="clear-data-header">
+        <div>
+          <h2 class="clear-data-title" id="clear-data-modal-title" data-i18n="cd_title">Clear Browsing Data</h2>
+          <p class="sg-row-desc" id="clear-data-modal-sub" data-i18n="cd_sub">Choose the time range and data categories to delete from Singularity.</p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-clear-data-close" title="Close" aria-label="Close">×</button>
+      </div>
+      <div class="clear-data-body">
+        <div class="sg-row clear-data-range-row">
+          <div class="sg-row-text">
+            <label class="sg-row-title" for="clear-data-range" data-i18n="cd_range_label">Time range</label>
+          </div>
+          <div class="sg-row-ctrl">
+            <select id="clear-data-range" class="engine-pill-select">
+              <option value="1h" data-i18n="cd_range_1h">Last hour</option>
+              <option value="24h" data-i18n="cd_range_24h" selected>Last 24 hours</option>
+              <option value="7d" data-i18n="cd_range_7d">Last 7 days</option>
+              <option value="4w" data-i18n="cd_range_4w">Last 4 weeks</option>
+              <option value="all" data-i18n="cd_range_all">All time</option>
+            </select>
+          </div>
+        </div>
+        <div class="clear-data-checks">
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-history" checked />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_history">Browsing history</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_history_desc">Visited URLs, timestamps and recent links.</span>
+            </span>
+          </label>
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-downloads" checked />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_downloads">Download history</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_downloads_desc">Completed download entries (downloaded files on disk are kept).</span>
+            </span>
+          </label>
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-cookies" checked />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_cookies">Cookies &amp; site data</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_cookies_desc">Signs you out of most websites and clears stored cookies.</span>
+            </span>
+          </label>
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-cache" checked />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_cache">Cached images, files &amp; DNS</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_cache_desc">Clears Chromium cache, RAM asset cache and encrypted DNS cache.</span>
+            </span>
+          </label>
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-site-permissions" />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_perms">Site permissions</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_perms_desc">Resets camera, microphone, geolocation and notification permissions.</span>
+            </span>
+          </label>
+          <label class="clear-data-check-row">
+            <input type="checkbox" id="cd-chk-auth-tokens" />
+            <span class="sg-row-text">
+              <span class="sg-row-title" data-i18n="cd_chk_tokens">Encrypted session tokens (.singularity)</span>
+              <span class="sg-row-desc" data-i18n="cd_chk_tokens_desc">Purges encrypted Roaming session backups.</span>
+            </span>
+          </label>
+        </div>
+        <div id="clear-data-status" class="sg-row-desc" role="status" aria-live="polite"></div>
+      </div>
+      <div class="clear-data-footer">
+        <button type="button" class="btn-subtle" id="btn-clear-data-cancel" data-i18n="btn_cancel">Cancel</button>
+        <button type="button" class="btn-gold btn-danger" id="btn-clear-data-confirm" data-i18n="cd_btn_confirm">Clear data</button>
       </div>
     </div>
   </div>
