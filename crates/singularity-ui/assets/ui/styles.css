@@ -763,6 +763,7 @@
   .tab-group-pill,
   .tab-group-pill *,
   .tab-close-btn,
+  .tab-audio-btn,
   .safari-omnibar,
   .toolbar-right,
   .rz,
@@ -1245,6 +1246,92 @@
   .tabs-strip .tab-pill.pinned.active .tab-close-btn,
   .tabs-strip .tab-pill.pinned:not(.active):hover .tab-close-btn {
     display: none !important;
+  }
+
+  /* Per-tab loading spinner (O(1) toggle via .tab-pill.is-loading, uses existing --gold-core) */
+  .tab-spinner-wrap {
+    display: none;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    color: var(--gold-core);
+    pointer-events: none;
+  }
+  .tab-pill.is-loading .tab-icon-wrap {
+    display: none;
+  }
+  .tab-pill.is-loading .tab-spinner-wrap {
+    display: inline-flex;
+  }
+  .tab-loading-spinner {
+    display: block;
+    color: var(--gold-core);
+    animation: sgSpin360 0.78s linear infinite;
+    will-change: transform;
+  }
+
+  /* Clickable per-tab audio / mute indicator button with ergonomic hitbox */
+  .tab-audio-btn {
+    position: relative;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--gold-core);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0.9;
+    transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease, transform 0.18s var(--ease-spring);
+  }
+  .tab-audio-btn::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .tab-audio-btn:hover {
+    background: var(--gold-soft-bg);
+    color: var(--gold-bright);
+    opacity: 1;
+    transform: scale(1.1);
+  }
+  .tab-audio-btn:active {
+    transform: scale(0.88);
+  }
+  .tab-audio-btn.is-muted,
+  .tab-pill.muted .tab-audio-btn {
+    color: var(--status-danger);
+    opacity: 0.92;
+  }
+  .tab-audio-btn.is-muted:hover,
+  .tab-pill.muted .tab-audio-btn:hover {
+    background: var(--glass-hover);
+    color: var(--status-danger);
+  }
+  .tab-pill.pinned .tab-audio-btn {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--bg-tabstrip);
+  }
+  .tab-pill.pinned .tab-audio-btn svg {
+    width: 10px;
+    height: 10px;
+  }
+  #btn-reload-page[data-loading="1"] {
+    color: var(--gold-core);
+  }
+  #btn-reload-page[data-loading="1"]:hover {
+    color: var(--gold-bright);
   }
 
   /* Real-Time Update Download Progress Bar (Settings + Compact Floating Overlay) */

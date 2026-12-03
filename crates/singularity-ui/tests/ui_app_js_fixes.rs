@@ -1309,6 +1309,7 @@ if (saveCalls.length !== 1 || saveCalls[0].payload.active_index !== 1) {{
       replaceWith: () => {{}},
       remove: () => {{}},
       addEventListener: () => {{}},
+      setAttribute: () => {{}},
       querySelector: () => {{ pillQuerySelectorCalls++; return null; }},
       getBoundingClientRect: () => ({{ left: 500, right: 620 }})
     }};
@@ -1343,6 +1344,10 @@ if (saveCalls.length !== 1 || saveCalls[0].payload.active_index !== 1) {{
   global.window = {{ __v3: null }};
 
   const TAB_CLOSE_SVG = "";
+  const TAB_LOADING_SPINNER_SVG = "";
+  const TAB_AUDIO_ON_SVG = "";
+  const TAB_AUDIO_MUTED_SVG = "";
+  const toggleTabAudioMuted = () => {{}};
   const normalizeTabGroupContiguity = () => {{}};
   const syncTabDensityClasses = () => {{}};
   const syncOmnibarLayout = () => {{}};
@@ -6242,5 +6247,352 @@ async function apiPost(url, payload) {{
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn test_feat_02_loading_spinner_reload_to_stop_audio_btn_and_mute_context_action() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+
+    // 1. CSS invariants: OLED gold spinner + ergonomic .tab-audio-btn + reload/stop accent
+    assert!(
+        css.contains(".tab-pill.is-loading .tab-icon-wrap")
+            && css.contains(".tab-pill.is-loading .tab-spinner-wrap")
+            && css.contains(".tab-loading-spinner")
+            && css.contains("color: var(--gold-core);"),
+        "styles.css must toggle .tab-spinner-wrap with var(--gold-core) when .tab-pill.is-loading is active"
+    );
+    assert!(
+        css.contains(".tab-audio-btn")
+            && css.contains(".tab-audio-btn::after")
+            && css.contains("#btn-reload-page[data-loading=\"1\"]"),
+        "styles.css must style .tab-audio-btn with ergonomic hitbox and #btn-reload-page[data-loading=\"1\"]"
+    );
+
+    // 2. app.js invariants: is_loading -> stop_load, audible -> .tab-audio-btn, toggle_mute_tab
+    let reload_binding = slice_between(
+        &js,
+        "onClick(\"btn-reload-page\", () => {",
+        "document.querySelectorAll(\"[data-open-sheet]\")",
+    );
+    assert!(
+        reload_binding.contains("activeTab.isLoading")
+            && reload_binding.contains("sendNativeIpc({ cmd: \"stop_load\" })")
+            && reload_binding.contains("reloadActivePage()"),
+        "#btn-reload-page click handler must send stop_load when activeTab.isLoading is true, else reloadActivePage()"
+    );
+
+    let html_ctx = slice_between(
+        &js,
+        "if (opts.kind === \"tab\") {",
+        "} else if (opts.kind === \"group\") {",
+    );
+    assert!(
+        html_ctx.contains("toggle_mute_tab")
+            && html_ctx.contains("Couper le son de l'onglet")
+            && html_ctx.contains("Rétablir le son de l'onglet"),
+        "openHtmlTabContextMenu must expose Mute/Unmute tab action (`toggle_mute_tab`)"
+    );
+
+    let pop_ctx = slice_between(
+        &js,
+        "else if (kind === \"tab_context_menu\") {",
+        "// --- POPOVER 11C:",
+    );
+    assert!(
+        pop_ctx.contains("p.is_muted")
+            && pop_ctx.contains("toggle_mute_tab")
+            && pop_ctx.contains("Couper le son de l'onglet")
+            && pop_ctx.contains("Rétablir le son de l'onglet"),
+        "floating tab_context_menu must render Mute/Unmute row driven by p.is_muted"
+    );
+
+    let exec_ctx = slice_between(
+        &js,
+        "function executeTabContextAction(",
+        "case \"reload_tab\":",
+    );
+    assert!(
+        exec_ctx.contains("case \"toggle_mute_tab\":")
+            && exec_ctx.contains("toggleTabAudioMuted(tabId)"),
+        "executeTabContextAction must handle toggle_mute_tab via toggleTabAudioMuted(tabId)"
+    );
+
+    let sync_web = slice_between(
+        &js,
+        "if (typeof msg.audio_muted === \"boolean\") {",
+        "if (msg.nav_to_home) {",
+    );
+    assert!(
+        sync_web.contains("typeof msg.audible === \"boolean\"")
+            && sync_web.contains("targetTab.audible = !!msg.audible")
+            && sync_web.contains("typeof msg.is_loading === \"boolean\"")
+            && sync_web.contains("targetTab.isLoading = nextLoading")
+            && sync_web.contains("syncReloadStopButton(targetTab)"),
+        "__singularitySyncWeb must sync targetTab.audible, targetTab.isLoading, and syncReloadStopButton"
+    );
+
+    // 3. Extract actual FEAT-02 functions from app.js and PASSIVE_AUDIO_STATE_OBSERVER_JS from cef_runtime.rs
+    let pill_block = slice_between(
+        &js,
+        "const TAB_CLOSE_SVG =",
+        "let tabScrollIntoViewRafId = 0;",
+    );
+    let audio_observer_js = slice_between(
+        &cef_src,
+        "const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#\"",
+        "\"#;\n\nwrap_render_process_handler!",
+    )
+    .trim_start_matches("const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#\"");
+
+    let probe = format!(
+        r##"
+const assert = require("assert");
+
+class FakeClassList {{
+  constructor() {{ this.set = new Set(); }}
+  add(...xs) {{ xs.forEach(x => this.set.add(x)); }}
+  remove(...xs) {{ xs.forEach(x => this.set.delete(x)); }}
+  contains(x) {{ return this.set.has(x); }}
+  toggle(x, force) {{
+    if (force === undefined) {{
+      if (this.set.has(x)) {{ this.set.delete(x); return false; }}
+      this.set.add(x); return true;
+    }}
+    if (force) this.set.add(x); else this.set.delete(x);
+    return !!force;
+  }}
+}}
+
+class FakeEl {{
+  constructor(tag) {{
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.dataset = {{}};
+    this.style = {{
+      props: {{}},
+      setProperty(k, v) {{ this.props[k] = v; }},
+      removeProperty(k) {{ delete this.props[k]; }}
+    }};
+    this.attrs = {{}};
+    this.classList = new FakeClassList();
+    this.listeners = {{}};
+    this.title = "";
+    this.textContent = "";
+    this.innerHTML = "";
+    this._className = "";
+  }}
+  get className() {{ return this._className; }}
+  set className(v) {{
+    this._className = String(v || "");
+    this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  getAttribute(k) {{ return this.attrs[k]; }}
+  appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }}
+  prepend(c) {{ c.parentNode = this; this.children.unshift(c); return c; }}
+  replaceWith(c) {{
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) {{ c.parentNode = this.parentNode; this.parentNode.children[i] = c; }}
+  }}
+  addEventListener(type, fn) {{ (this.listeners[type] = this.listeners[type] || []).push(fn); }}
+  dispatch(type) {{
+    let stopped = false;
+    let prevented = false;
+    const ev = {{
+      type,
+      target: this,
+      stopPropagation() {{ stopped = true; }},
+      preventDefault() {{ prevented = true; }}
+    }};
+    for (const fn of (this.listeners[type] || [])) fn(ev);
+    return {{ stopped, prevented }};
+  }}
+  querySelector(sel) {{
+    const cls = sel.startsWith(".") ? sel.slice(1) : null;
+    for (const ch of this.children) {{
+      if (cls && ch.classList.contains(cls)) return ch;
+      const found = ch.querySelector(sel);
+      if (found) return found;
+    }}
+    return null;
+  }}
+}}
+
+const reloadBtn = new FakeEl("button");
+reloadBtn.id = "btn-reload-page";
+const stripEl = new FakeEl("div");
+stripEl.id = "tabs-strip";
+const ipcSent = [];
+const apiPosts = [];
+let reloadCalls = 0;
+let activeMuted = false;
+let activeTabId = 1;
+const tabs = [
+  {{ id: 1, title: "YouTube", url: "https://youtube.com/watch?v=1", faviconUrl: "", groupId: null, pinned: false, unloaded: false, mediaTimeSec: 0, audioMuted: false, audible: false, isLoading: false }},
+  {{ id: 2, title: "Background", url: "https://example.org", faviconUrl: "", groupId: null, pinned: false, unloaded: false, mediaTimeSec: 0, audioMuted: false, audible: false, isLoading: false }}
+];
+
+const document = {{
+  body: new FakeEl("body"),
+  createElement: (tag) => new FakeEl(tag),
+  getElementById: (id) => id === "btn-reload-page" ? reloadBtn : (id === "tabs-strip" ? stripEl : null)
+}};
+const window = {{ __v3: null }};
+const L = (en, fr) => fr;
+const findTabGroup = () => null;
+const formatMediaTimestamp = () => "0:00";
+const getActiveTab = () => tabs.find(t => t.id === activeTabId);
+const isInternalUiUrl = (u) => !u || u.startsWith("singularity://");
+const createTabFaviconNode = () => {{ const s = new FakeEl("span"); s.className = "tab-icon-wrap"; return s; }};
+const sendNativeIpc = (msg) => {{ ipcSent.push(msg); return true; }};
+const apiPost = async (u, p) => {{ apiPosts.push({{ u, p }}); return {{}}; }};
+const syncActiveMuteVisualState = (t) => {{ activeMuted = !!(t && t.audioMuted); }};
+const reloadActivePage = () => {{ reloadCalls++; }};
+
+{pill_block}
+
+// Build pills into strip
+const pill1 = createTabPillElement(tabs[0], null);
+const pill2 = createTabPillElement(tabs[1], null);
+stripEl.appendChild(pill1);
+stripEl.appendChild(pill2);
+stripEl.querySelector = (sel) => {{
+  const m = sel.match(/data-tab-id="(\d+)"/);
+  if (m) return stripEl.children.find(c => c.dataset.tabId === m[1]) || null;
+  return FakeEl.prototype.querySelector.call(stripEl, sel);
+}};
+
+// 1) Loading spinner on background & active tab + Reload <-> Stop toggle
+assert.strictEqual(pill1.classList.contains("is-loading"), false);
+assert.strictEqual(pill2.classList.contains("is-loading"), false);
+tabs[1].isLoading = true;
+updateSingleTabPill(tabs[1]);
+assert.strictEqual(pill2.classList.contains("is-loading"), true, "background tab must show .is-loading");
+
+tabs[0].isLoading = true;
+updateSingleTabPill(tabs[0]);
+syncReloadStopButton(tabs[0]);
+assert.strictEqual(pill1.classList.contains("is-loading"), true);
+assert.strictEqual(reloadBtn.dataset.loading, "1");
+assert.strictEqual(reloadBtn.innerHTML, NAV_STOP_SVG);
+
+// Clicking #btn-reload-page while loading sends stop_load (not reloadActivePage)
+const onReloadClick = () => {{
+  const activeTab = getActiveTab();
+  if (activeTab && activeTab.isLoading) {{
+    activeTab.isLoading = false;
+    updateSingleTabPill(activeTab);
+    syncReloadStopButton(activeTab);
+    sendNativeIpc({{ cmd: "stop_load" }});
+    return;
+  }}
+  reloadActivePage();
+}};
+onReloadClick();
+assert.strictEqual(ipcSent.length, 1);
+assert.deepStrictEqual(ipcSent[0], {{ cmd: "stop_load" }});
+assert.strictEqual(reloadCalls, 0);
+assert.strictEqual(reloadBtn.dataset.loading, "0");
+assert.strictEqual(reloadBtn.innerHTML, NAV_RELOAD_SVG);
+
+// Clicking #btn-reload-page when NOT loading calls reloadActivePage()
+onReloadClick();
+assert.strictEqual(reloadCalls, 1);
+
+// 2) .tab-audio-btn visibility, stopPropagation, and set_tab_audio_muted IPC
+const audioBtn1 = pill1.querySelector(".tab-audio-btn");
+assert.ok(audioBtn1, "pill must contain .tab-audio-btn");
+assert.strictEqual(audioBtn1.style.display, "none", "hidden when neither audible nor muted");
+
+tabs[0].audible = true;
+updateSingleTabPill(tabs[0]);
+assert.strictEqual(audioBtn1.style.display, "inline-flex", "visible when audible");
+assert.strictEqual(audioBtn1.classList.contains("is-muted"), false);
+
+const clickRes = audioBtn1.dispatch("click");
+assert.strictEqual(clickRes.stopped, true, "clicking .tab-audio-btn must call stopPropagation()");
+assert.strictEqual(tabs[0].audioMuted, true);
+assert.strictEqual(audioBtn1.classList.contains("is-muted"), true);
+assert.deepStrictEqual(ipcSent[1], {{ cmd: "set_tab_audio_muted", tab_id: 1, muted: true }});
+
+// Stays visible when muted even after audible stops
+tabs[0].audible = false;
+updateSingleTabPill(tabs[0]);
+assert.strictEqual(audioBtn1.style.display, "inline-flex", "muted tab keeps .tab-audio-btn visible");
+
+// Unmute hides .tab-audio-btn when not audible
+toggleTabAudioMuted(1);
+assert.strictEqual(tabs[0].audioMuted, false);
+assert.deepStrictEqual(ipcSent[2], {{ cmd: "set_tab_audio_muted", tab_id: 1, muted: false }});
+assert.strictEqual(audioBtn1.style.display, "none", "unmuted + silent tab hides .tab-audio-btn");
+
+// 3) Renderer PASSIVE_AUDIO_STATE_OBSERVER_JS behavioral verification
+(async () => {{
+  const reports = [];
+  const docListeners = {{}};
+  const fakeVideo = {{ tagName: "VIDEO", paused: true, ended: false, muted: false, volume: 1.0, isConnected: true }};
+  class FakeAudioContext {{
+    constructor() {{ this.state = "suspended"; this._ls = []; }}
+    addEventListener(t, fn) {{ this._ls.push(fn); }}
+    setState(s) {{ this.state = s; this._ls.forEach(fn => fn()); }}
+  }}
+  const sandbox = {{
+    __sg_audio_report: (v) => reports.push(v),
+    AudioContext: FakeAudioContext,
+    document: {{
+      addEventListener: (t, fn) => {{ (docListeners[t] = docListeners[t] || []).push(fn); }},
+      querySelectorAll: () => [fakeVideo]
+    }},
+    addEventListener: () => {{}},
+    setTimeout,
+  }};
+  const runner = new Function("globalThis", "document", "setTimeout", {audio_js_json});
+  runner(sandbox, sandbox.document, setTimeout);
+  assert.strictEqual(sandbox.__sg_audio_report, undefined, "bridge must delete __sg_audio_report from globalThis");
+
+  // Play video -> reports '1'
+  fakeVideo.paused = false;
+  (docListeners.play || []).forEach(fn => fn({{ target: fakeVideo }}));
+  await new Promise(r => setTimeout(r, 120));
+  assert.deepStrictEqual(reports, ["1"]);
+
+  // Mute video via volumechange -> reports '0'
+  fakeVideo.muted = true;
+  (docListeners.volumechange || []).forEach(fn => fn({{ target: fakeVideo }}));
+  await new Promise(r => setTimeout(r, 120));
+  assert.deepStrictEqual(reports, ["1", "0"]);
+
+  // Start WebAudio AudioContext -> reports '1', then suspend -> reports '0'
+  const ac = new sandbox.AudioContext();
+  ac.setState("running");
+  await new Promise(r => setTimeout(r, 120));
+  assert.deepStrictEqual(reports, ["1", "0", "1"]);
+  ac.setState("suspended");
+  await new Promise(r => setTimeout(r, 120));
+  assert.deepStrictEqual(reports, ["1", "0", "1", "0"]);
+}})().catch((e) => {{
+  console.error(e);
+  process.exit(1);
+}});
+"##,
+        pill_block = pill_block,
+        audio_js_json = serde_json::to_string(audio_observer_js).unwrap()
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-02 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-02 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
 
