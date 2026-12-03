@@ -4657,9 +4657,10 @@ body.popover-mode #floating-popover-root {
 }
 .sg-split-btn-menu {
   position: absolute;
-  right: 0;
+  left: 0;
   bottom: calc(100% + 4px);
   min-width: 210px;
+  max-width: calc(100vw - 24px);
   padding: 4px;
   border-radius: 8px;
   background: var(--glass-panel);
