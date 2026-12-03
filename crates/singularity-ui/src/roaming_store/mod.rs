@@ -49,6 +49,7 @@ use persist_worker::*;
 
 pub const ENABLED_EXTENSIONS_SUBDIR: &str = "extensions";
 const TOKENS_ENVELOPE_MAGIC: &str = "SINGULARITY-ROAMING-TOKENS-V3-XCHACHA20-POLY1305";
+const SYNC_CHAIN_ENVELOPE_MAGIC: &str = "SINGULARITY-ROAMING-SYNC-CHAIN-V1-XCHACHA20-POLY1305";
 #[cfg(not(target_os = "windows"))]
 const UNIX_SEALED_KEY_MAGIC: &str = "SINGULARITY-UNIX-MASTER-V3";
 
@@ -220,6 +221,39 @@ impl fmt::Debug for EncryptedTokensEnvelope {
             .field("xnonce_base64", &"[REDACTED]")
             .field("ciphertext_base64", &"[REDACTED]")
             .finish()
+    }
+}
+
+/// Encrypted-at-rest representation of the local Zero-Knowledge Sync Chain stored in
+/// `%APPDATA%\.singularity\sync_chain.enc` (sealed with XChaCha20-Poly1305 under the roaming
+/// master key). Redacts the permanent 24-word mnemonic in `Debug` output and zeroizes it on `Drop`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PersistedSyncChainRecord {
+    pub permanent_phrase: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub created_unix: u64,
+    #[serde(default)]
+    pub state: Option<singularity_sync::PersistedSyncState>,
+}
+
+impl fmt::Debug for PersistedSyncChainRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedSyncChainRecord")
+            .field("permanent_phrase", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("created_unix", &self.created_unix)
+            .field("has_state", &self.state.is_some())
+            .finish()
+    }
+}
+
+impl Drop for PersistedSyncChainRecord {
+    fn drop(&mut self) {
+        self.permanent_phrase.zeroize();
     }
 }
 
@@ -1595,6 +1629,48 @@ impl RoamingSingularityStore {
         self.root_dir.join("tokens.pre-update.enc")
     }
 
+    pub fn sync_chain_file_path(&self) -> PathBuf {
+        self.root_dir.join("sync_chain.enc")
+    }
+
+    /// Encrypts the zero-knowledge sync chain record with XChaCha20-Poly1305 AEAD using the
+    /// roaming master key and writes it atomically to `sync_chain.enc`.
+    pub fn save_sync_chain(&self, record: &PersistedSyncChainRecord) -> Result<(), String> {
+        let encoded = encode_sync_chain_envelope(record, &self.master_key)?;
+        let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".sync_chain.lock"))?;
+        atomic_write(&self.sync_chain_file_path(), &encoded)
+    }
+
+    /// Loads and decrypts `sync_chain.enc` if present. Returns `Ok(None)` when no sync chain is
+    /// persisted on disk.
+    pub fn load_sync_chain(&self) -> Result<Option<PersistedSyncChainRecord>, String> {
+        let path = self.sync_chain_file_path();
+        let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".sync_chain.lock"))?;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Failed inspecting {}: {}", path.display(), e)),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing non-regular sync_chain.enc at {}",
+                path.display()
+            ));
+        }
+        load_encrypted_sync_chain_from_path(&path, &self.master_key).map(Some)
+    }
+
+    /// Removes `sync_chain.enc` from disk when leaving the sync chain.
+    pub fn delete_sync_chain(&self) -> Result<(), String> {
+        let path = self.sync_chain_file_path();
+        let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".sync_chain.lock"))?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed removing {}: {}", path.display(), e)),
+        }
+    }
+
     pub fn downloads_history_file_path(&self) -> PathBuf {
         self.root_dir.join("downloads_history.json")
     }
@@ -1966,6 +2042,7 @@ impl RoamingSingularityStore {
             .unwrap_or_else(|e| e.into_inner());
         let _key_lock = InterProcessFileLock::acquire(&self.root_dir.join(".keyring.lock"))?;
         let _tokens_lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
+        let _sync_lock = InterProcessFileLock::acquire(&self.root_dir.join(".sync_chain.lock"))?;
 
         // Refuse master-key rotation if sibling Singularity processes are still running with the
         // old key in RAM (otherwise they could overwrite `tokens.enc` under the superseded key).
@@ -1987,10 +2064,18 @@ impl RoamingSingularityStore {
         } else {
             None
         };
+        let sync_chain_path = self.sync_chain_file_path();
+        let encoded_sync_chain = if sync_chain_path.is_file() {
+            let record = load_encrypted_sync_chain_from_path(&sync_chain_path, &self.master_key)?;
+            Some(encode_sync_chain_envelope(&record, &new_key)?)
+        } else {
+            None
+        };
 
         let tokens_path = self.tokens_file_path();
         let tokens_bak_path = self.tokens_backup_file_path();
         let old_tokens_bytes = std::fs::read(&tokens_path).ok();
+        let old_sync_chain_bytes = std::fs::read(&sync_chain_path).ok();
 
         let commit_reencrypted = || -> Result<(), String> {
             atomic_write(&tokens_path, &encoded_new)?;
@@ -1999,6 +2084,18 @@ impl RoamingSingularityStore {
                     let _ = atomic_write(&tokens_path, old_tok);
                 }
                 return Err(bak_err);
+            }
+            if let Some(ref sync_bytes) = encoded_sync_chain {
+                if let Err(sync_err) = atomic_write(&sync_chain_path, sync_bytes) {
+                    if let Some(ref old_tok) = old_tokens_bytes {
+                        let _ = atomic_write(&tokens_path, old_tok);
+                        let _ = atomic_write(&tokens_bak_path, old_tok);
+                    }
+                    if let Some(ref old_sync) = old_sync_chain_bytes {
+                        let _ = atomic_write(&sync_chain_path, old_sync);
+                    }
+                    return Err(sync_err);
+                }
             }
             Ok(())
         };

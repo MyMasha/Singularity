@@ -643,42 +643,84 @@ pub(super) fn handle(
             let now = unix_now();
             let (engine, permanent_24, daily_25) =
                 SingularitySyncEngine::create_new_chain(device_name, std::env::consts::OS, now);
+            let permanent_words = Zeroizing::new(permanent_24);
+            let daily_words = Zeroizing::new(daily_25);
             let chain_id = engine.chain_id().to_string();
             let device_id = engine.local_device_id().to_string();
             {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if !shell.private_browsing_active {
+                    let record = crate::roaming_store::PersistedSyncChainRecord {
+                        permanent_phrase: permanent_words.as_str().to_string(),
+                        device_name: device_name.to_string(),
+                        platform: std::env::consts::OS.to_string(),
+                        created_unix: now,
+                        state: Some(engine.export_persisted_state()),
+                    };
+                    if let Err(err) = shell.roaming.save_sync_chain(&record) {
+                        return Some(err_json("500 Internal Server Error", err));
+                    }
+                }
                 shell.sync_engine = Some(engine);
             }
-            ok_json(&serde_json::json!({
-                "ok": true,
-                "chain_id": chain_id,
-                "device_id": device_id,
-                "permanent_24_words": permanent_24,
-                "daily_25_words": daily_25,
-            }))
+            #[derive(serde::Serialize)]
+            struct CreateSyncChainResp<'a> {
+                ok: bool,
+                chain_id: &'a str,
+                device_id: &'a str,
+                permanent_24_words: &'a str,
+                daily_25_words: &'a str,
+            }
+            match serde_json::to_vec(&CreateSyncChainResp {
+                ok: true,
+                chain_id: &chain_id,
+                device_id: &device_id,
+                permanent_24_words: permanent_words.as_str(),
+                daily_25_words: daily_words.as_str(),
+            }) {
+                Ok(bytes) => {
+                    HttpResponse::new("200 OK", "application/json; charset=utf-8", bytes)
+                }
+                Err(e) => err_json("500 Internal Server Error", e.to_string()),
+            }
         }
         "/api/sync/join_chain" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let phrase = body.get("phrase").and_then(|v| v.as_str()).unwrap_or("");
-            let device_name = body
-                .get("device_name")
-                .and_then(|v| v.as_str())
+            if req.method != "POST" {
+                return Some(HttpResponse::json_bytes(
+                    "405 Method Not Allowed",
+                    b"{\"error\":\"POST method required.\"}",
+                ));
+            }
+            #[derive(Default, serde::Deserialize)]
+            struct JoinChainReq {
+                #[serde(default)]
+                phrase: String,
+                #[serde(default)]
+                device_name: Option<String>,
+            }
+            impl Drop for JoinChainReq {
+                fn drop(&mut self) {
+                    zeroize::Zeroize::zeroize(&mut self.phrase);
+                }
+            }
+            let join_req: JoinChainReq =
+                serde_json::from_slice(&req.body).unwrap_or_default();
+            let device_name = join_req
+                .device_name
+                .as_deref()
                 .unwrap_or("Singularity Desktop");
             let now = unix_now();
-            let word_count = phrase.split_whitespace().count();
+            let word_count = join_req.phrase.split_whitespace().count();
             let res = if word_count == 25 {
                 SingularitySyncEngine::join_from_25_words(
-                    phrase,
+                    &join_req.phrase,
                     now,
                     device_name,
                     std::env::consts::OS,
                 )
             } else {
                 SingularitySyncEngine::join_from_24_words(
-                    phrase,
+                    &join_req.phrase,
                     now,
                     device_name,
                     std::env::consts::OS,
@@ -688,7 +730,20 @@ pub(super) fn handle(
                 Ok(engine) => {
                     let chain_id = engine.chain_id().to_string();
                     let device_id = engine.local_device_id().to_string();
+                    let permanent_words = Zeroizing::new(engine.permanent_24_word_phrase());
                     let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if !shell.private_browsing_active {
+                        let record = crate::roaming_store::PersistedSyncChainRecord {
+                            permanent_phrase: permanent_words.as_str().to_string(),
+                            device_name: device_name.to_string(),
+                            platform: std::env::consts::OS.to_string(),
+                            created_unix: now,
+                            state: Some(engine.export_persisted_state()),
+                        };
+                        if let Err(err) = shell.roaming.save_sync_chain(&record) {
+                            return Some(err_json("500 Internal Server Error", err));
+                        }
+                    }
                     shell.sync_engine = Some(engine);
                     ok_json(&serde_json::json!({
                         "ok": true,
@@ -705,6 +760,9 @@ pub(super) fn handle(
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shell.sync_engine = None;
+            if let Err(err) = shell.roaming.delete_sync_chain() {
+                return Some(err_json("500 Internal Server Error", err));
+            }
             ok_json(&serde_json::json!({ "ok": true, "linked": false }))
         }
         "/api/sync/types" => {
@@ -724,13 +782,17 @@ pub(super) fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut sync) = shell.sync_engine else {
-                return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+            let effective_enabled = {
+                let Some(ref mut sync) = shell.sync_engine else {
+                    return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+                };
+                sync.set_collection_enabled(kind, enabled);
+                sync.is_collection_enabled(kind)
             };
-            sync.set_collection_enabled(kind, enabled);
+            let _ = persist_active_sync_chain(&shell);
             ok_json(&serde_json::json!({
                 "ok": true,
-                "enabled": sync.is_collection_enabled(kind)
+                "enabled": effective_enabled
             }))
         }
         "/api/sync/send_tab" => {
@@ -746,17 +808,23 @@ pub(super) fn handle(
                 .unwrap_or("*");
             let media_time_sec = body.get("media_time_sec").and_then(|v| v.as_f64());
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut sync) = shell.sync_engine else {
-                return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+            let envelope_res = {
+                let Some(ref mut sync) = shell.sync_engine else {
+                    return Some(err_json("400 Bad Request", "Sync chain not initialized"));
+                };
+                sync.create_send_tab_envelope(
+                    url,
+                    title,
+                    media_time_sec,
+                    target_device_id,
+                    unix_now().saturating_mul(1000),
+                )
             };
-            match sync.create_send_tab_envelope(
-                url,
-                title,
-                media_time_sec,
-                target_device_id,
-                unix_now().saturating_mul(1000),
-            ) {
-                Ok(env) => ok_json(&serde_json::json!({ "ok": true, "envelope": env })),
+            match envelope_res {
+                Ok(env) => {
+                    let _ = persist_active_sync_chain(&shell);
+                    ok_json(&serde_json::json!({ "ok": true, "envelope": env }))
+                }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
@@ -765,3 +833,23 @@ pub(super) fn handle(
     };
     Some(resp)
 }
+
+fn persist_active_sync_chain(shell: &SingularityBrowserShell) -> Result<(), String> {
+    if shell.private_browsing_active {
+        return Ok(());
+    }
+    let Some(ref sync) = shell.sync_engine else {
+        return Ok(());
+    };
+    let state = sync.export_persisted_state();
+    let permanent_words = Zeroizing::new(sync.permanent_24_word_phrase());
+    let record = crate::roaming_store::PersistedSyncChainRecord {
+        permanent_phrase: permanent_words.as_str().to_string(),
+        device_name: state.local_device_name.clone(),
+        platform: std::env::consts::OS.to_string(),
+        created_unix: unix_now(),
+        state: Some(state),
+    };
+    shell.roaming.save_sync_chain(&record)
+}
+

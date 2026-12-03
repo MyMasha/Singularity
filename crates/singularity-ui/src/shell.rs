@@ -566,6 +566,56 @@ impl SingularityBrowserShell {
             }
         }
 
+        let sync_engine = match roaming.load_sync_chain() {
+            Ok(Some(record)) => {
+                let platform = if record.platform.trim().is_empty() {
+                    std::env::consts::OS
+                } else {
+                    record.platform.as_str()
+                };
+                let device_name = if record.device_name.trim().is_empty() {
+                    "Singularity Desktop"
+                } else {
+                    record.device_name.as_str()
+                };
+                let restored_unix = if record.created_unix > 0 {
+                    record.created_unix
+                } else {
+                    now_ts
+                };
+                match singularity_sync::SyncMnemonic::from_24_words(&record.permanent_phrase) {
+                    Ok(mnemonic) => {
+                        if let Some(ref persisted_state) = record.state {
+                            SingularitySyncEngine::restore_from_persisted_state(
+                                mnemonic,
+                                persisted_state,
+                            )
+                            .ok()
+                            .or_else(|| {
+                                SingularitySyncEngine::join_from_24_words(
+                                    &record.permanent_phrase,
+                                    restored_unix,
+                                    device_name,
+                                    platform,
+                                )
+                                .ok()
+                            })
+                        } else {
+                            SingularitySyncEngine::join_from_24_words(
+                                &record.permanent_phrase,
+                                restored_unix,
+                                device_name,
+                                platform,
+                            )
+                            .ok()
+                        }
+                    }
+                    Err(_) => None,
+                }
+            }
+            Ok(None) | Err(_) => None,
+        };
+
         let mut shell = Self {
             core,
             vault,
@@ -582,7 +632,7 @@ impl SingularityBrowserShell {
             vim_engine: VimModalEngine::default(),
             flags,
             policy,
-            sync_engine: None,
+            sync_engine,
             translate_engine,
             cast_controller: OptInCastController::new(),
             omnibox: OmniboxEngine::default(),

@@ -507,7 +507,8 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
     let _file_lock = InterProcessFileLock::acquire(&root_dir.join(".keyring.lock"))?;
     let tokens_exist = root_dir.join("tokens.enc").exists()
         || root_dir.join("tokens.enc.bak").exists()
-        || root_dir.join("tokens.pre-update.enc").exists();
+        || root_dir.join("tokens.pre-update.enc").exists()
+        || root_dir.join("sync_chain.enc").exists();
 
     #[cfg(target_os = "windows")]
     {
@@ -731,5 +732,97 @@ pub(super) fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
         LocalFree(data_out.pb_data as *mut core::ffi::c_void);
     }
     Ok(result)
+}
+
+const MAX_SYNC_CHAIN_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn encode_sync_chain_envelope(
+    record: &PersistedSyncChainRecord,
+    master_key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let xnonce = XNonce::from_slice(&nonce_bytes);
+
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *plaintext, record)
+        .map_err(|e| format!("Sync chain serialization error: {}", e))?;
+
+    let payload = Payload {
+        msg: plaintext.as_slice(),
+        aad: SYNC_CHAIN_ENVELOPE_MAGIC.as_bytes(),
+    };
+    let ciphertext = cipher
+        .encrypt(xnonce, payload)
+        .map_err(|_| "XChaCha20-Poly1305 sync chain encryption failed".to_string())?;
+    drop(plaintext);
+
+    let env = EncryptedTokensEnvelope {
+        magic: SYNC_CHAIN_ENVELOPE_MAGIC.to_string(),
+        xnonce_base64: BASE64.encode(nonce_bytes),
+        ciphertext_base64: BASE64.encode(&ciphertext),
+    };
+    let mut encoded = Vec::with_capacity(160 + (ciphertext.len() * 4 / 3) + 16);
+    serde_json::to_writer(&mut encoded, &env)
+        .map_err(|e| format!("Sync chain envelope serialization error: {}", e))?;
+    Ok(encoded)
+}
+
+pub(super) fn load_encrypted_sync_chain_from_path(
+    path: &Path,
+    master_key: &[u8; 32],
+) -> Result<PersistedSyncChainRecord, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular sync_chain.enc at {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_SYNC_CHAIN_ENVELOPE_BYTES {
+        return Err("sync_chain.enc exceeds maximum allowed size".into());
+    }
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let env: EncryptedTokensEnvelope =
+        serde_json::from_slice(&raw).map_err(|_| "Invalid sync_chain.enc envelope".to_string())?;
+    if env.magic != SYNC_CHAIN_ENVELOPE_MAGIC {
+        return Err("Unsupported sync_chain.enc magic header".into());
+    }
+
+    let mut nonce_buf = [0u8; 36];
+    let nonce_len = if env.xnonce_base64.len() <= 44 {
+        BASE64
+            .decode_slice(&env.xnonce_base64, &mut nonce_buf)
+            .map_err(|_| "Invalid sync_chain.enc nonce base64".to_string())?
+    } else {
+        return Err("Invalid sync_chain.enc XNonce length".to_string());
+    };
+    if nonce_len != 24 {
+        return Err("Invalid sync_chain.enc XNonce length".to_string());
+    }
+    let nonce_arr: [u8; 24] = nonce_buf[..24]
+        .try_into()
+        .map_err(|_| "Invalid sync_chain.enc XNonce length".to_string())?;
+    let ciphertext = BASE64
+        .decode(&env.ciphertext_base64)
+        .map_err(|_| "Invalid sync_chain.enc ciphertext base64".to_string())?;
+
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&nonce_arr),
+                Payload {
+                    msg: &ciphertext,
+                    aad: env.magic.as_bytes(),
+                },
+            )
+            .map_err(|_| "AEAD authentication failed for sync_chain.enc".to_string())?,
+    );
+
+    serde_json::from_slice::<PersistedSyncChainRecord>(&plaintext)
+        .map_err(|_| "Malformed decrypted sync chain payload".to_string())
 }
 
