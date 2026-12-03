@@ -2464,9 +2464,16 @@ fn test_bug_22_ergonomic_hitboxes_on_small_controls() {
 
     let extract_rule = |selector: &str| -> String {
         let marker = format!("{selector} {{");
-        let start = css
-            .find(&marker)
-            .unwrap_or_else(|| panic!("missing CSS rule for `{selector}`"));
+        let mut offset = 0usize;
+        let mut found = None;
+        for line in css.split_inclusive('\n') {
+            if line.trim() == marker {
+                found = Some(offset);
+                break;
+            }
+            offset += line.len();
+        }
+        let start = found.unwrap_or_else(|| panic!("missing CSS rule for `{selector}`"));
         let rest = &css[start..];
         let end = rest
             .find('}')
