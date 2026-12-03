@@ -1051,3 +1051,231 @@ mod opt09_http_tests {
     }
 }
 
+/// Validates a save-file output path (for `Ctrl+S` Save Page HTML or Export PDF) cross-platform:
+/// rejects empty/oversized paths, control characters, wildcards, UNC shares (`\\`, `//`),
+/// Windows device namespaces (`\\?\`, `\\.\`), parent directory traversal (`..`), Alternate Data
+/// Streams (`:`), Windows reserved DOS device names (`CON`, `NUL`, `PRN`, `AUX`, `COM1..9`,
+/// `LPT1..9`), disallowed extensions, relative paths, missing/symlink parent directories, and
+/// symlink/directory targets.
+pub fn validate_safe_save_output_path(
+    path: &str,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, String> {
+    if allowed_exts.is_empty() {
+        return Err("No allowed output extensions specified.".to_string());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x1f || b == 0x7f || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
+    {
+        return Err("Invalid or disallowed save output path.".to_string());
+    }
+    if trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\?\\")
+        || trimmed.starts_with("\\\\.\\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return Err("UNC and device namespace paths are not permitted.".to_string());
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err("Path traversal is not permitted.".to_string());
+    }
+
+    let last_seg = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    if last_seg.is_empty() || last_seg == "." || last_seg == ".." {
+        return Err("Missing output filename.".to_string());
+    }
+    if last_seg.contains(':') {
+        return Err("Alternate data streams are not permitted.".to_string());
+    }
+    if is_windows_reserved_device_name(last_seg) {
+        return Err("Reserved Windows device names are not permitted.".to_string());
+    }
+
+    let ext = last_seg
+        .rsplit_once('.')
+        .map(|(stem, ext)| (stem, ext))
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .map(|(_, ext)| ext)
+        .ok_or_else(|| "Output path must include an allowed file extension.".to_string())?;
+    let ext_allowed = allowed_exts.iter().any(|allowed| {
+        let norm = allowed.trim().trim_start_matches('.');
+        !norm.is_empty() && ext.eq_ignore_ascii_case(norm)
+    });
+    if !ext_allowed {
+        return Err(format!("Output file extension '.{}' is not allowed.", ext));
+    }
+
+    validate_safe_local_path(
+        trimmed,
+        LocalPathPolicy {
+            trim_whitespace: true,
+            strip_quotes: false,
+            reject_win_wildcards: true,
+            check_file_uri_host: false,
+            target: LocalPathTarget::OutputFile,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Sanitizes a page title into a safe cross-platform suggested filename with the given extension
+/// (e.g. `"html"` or `"pdf"`), stripping control/forbidden characters, deduplicating a matching
+/// trailing extension, bounding length, and guarding Windows reserved DOS device names.
+pub fn sanitize_suggested_filename(title: &str, ext: &str) -> String {
+    let clean_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_ext = if clean_ext.is_empty() {
+        "html".to_string()
+    } else {
+        clean_ext
+    };
+
+    let mut collapsed = String::with_capacity(title.len().min(140));
+    let mut prev_space = true;
+    for c in title.chars() {
+        if c.is_control() || matches!(c, '<' | '>' | '"' | '?' | '*') {
+            continue;
+        }
+        let mapped = if matches!(c, '/' | '\\' | ':' | '|') || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(mapped);
+            prev_space = false;
+        }
+    }
+
+    let mut stem = collapsed
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string();
+
+    // Strip redundant trailing extension (e.g. "report.pdf" + "pdf" -> "report", "index.htm" + "html" -> "index")
+    let lower_stem = stem.to_ascii_lowercase();
+    let dot_ext = format!(".{}", final_ext);
+    if lower_stem.ends_with(&dot_ext) && stem.len() > dot_ext.len() {
+        stem.truncate(stem.len() - dot_ext.len());
+    } else if final_ext == "html" && lower_stem.ends_with(".htm") && stem.len() > 4 {
+        stem.truncate(stem.len() - 4);
+    }
+
+    let truncated: String = stem.chars().take(120).collect();
+    let trimmed = truncated.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let safe_stem = if trimmed.is_empty() {
+        "page".to_string()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{}", trimmed)
+    } else {
+        trimmed.to_string()
+    };
+
+    format!("{}.{}", safe_stem, final_ext)
+}
+
+#[cfg(test)]
+mod feat12_save_path_tests {
+    use super::*;
+
+    #[test]
+    fn test_feat12_validate_safe_save_output_path_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_feat12_save_path_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Valid HTML, HTM, and PDF paths inside existing directory
+        let valid_html = dir.join("article.html");
+        let valid_htm = dir.join("legacy.HTM");
+        let valid_pdf = dir.join("report.pdf");
+        assert!(validate_safe_save_output_path(&valid_html.to_string_lossy(), &["html", "htm"]).is_ok());
+        assert!(validate_safe_save_output_path(&valid_htm.to_string_lossy(), &[".html", ".htm"]).is_ok());
+        assert!(validate_safe_save_output_path(&valid_pdf.to_string_lossy(), &["pdf"]).is_ok());
+
+        // Extension mismatch rejected
+        assert!(validate_safe_save_output_path(&valid_pdf.to_string_lossy(), &["html", "htm"]).is_err());
+        assert!(validate_safe_save_output_path(&valid_html.to_string_lossy(), &["pdf"]).is_err());
+        assert!(validate_safe_save_output_path(&dir.join("evil.exe").to_string_lossy(), &["html", "htm"]).is_err());
+        assert!(validate_safe_save_output_path(&dir.join("noext").to_string_lossy(), &["html"]).is_err());
+        assert!(validate_safe_save_output_path(&valid_html.to_string_lossy(), &[]).is_err());
+
+        // Path traversal rejected
+        assert!(validate_safe_save_output_path("../escape.html", &["html"]).is_err());
+        assert!(validate_safe_save_output_path(
+            &format!("{}/../escape.html", dir.to_string_lossy()),
+            &["html"]
+        )
+        .is_err());
+        assert!(validate_safe_save_output_path(r"C:\Users\test\..\escape.pdf", &["pdf"]).is_err());
+
+        // UNC and Windows device namespaces rejected
+        assert!(validate_safe_save_output_path(r"\\attacker\share\page.html", &["html"]).is_err());
+        assert!(validate_safe_save_output_path("//attacker/share/page.pdf", &["pdf"]).is_err());
+        assert!(validate_safe_save_output_path(r"\\?\C:\Temp\page.html", &["html"]).is_err());
+        assert!(validate_safe_save_output_path(r"\\.\CON.html", &["html"]).is_err());
+
+        // Windows reserved DOS device names rejected
+        for reserved in ["CON.html", "nul.htm", "PRN.pdf", "AUX.html", "COM1.pdf", "LPT9.html"] {
+            let p = dir.join(reserved);
+            assert!(
+                validate_safe_save_output_path(&p.to_string_lossy(), &["html", "htm", "pdf"]).is_err(),
+                "reserved device name {reserved} must be rejected"
+            );
+        }
+
+        // Relative paths, ADS, control chars, wildcards rejected
+        assert!(validate_safe_save_output_path("relative.html", &["html"]).is_err());
+        assert!(validate_safe_save_output_path(&format!("{}:stream", valid_html.to_string_lossy()), &["html"]).is_err());
+        assert!(validate_safe_save_output_path(&dir.join("bad*.html").to_string_lossy(), &["html"]).is_err());
+        assert!(validate_safe_save_output_path(&format!("{}\n.html", dir.join("bad").to_string_lossy()), &["html"]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat12_sanitize_suggested_filename() {
+        assert_eq!(
+            sanitize_suggested_filename("Singularity: Docs / Guide?", "html"),
+            "Singularity Docs Guide.html"
+        );
+        assert_eq!(
+            sanitize_suggested_filename("Quarterly Report.pdf", ".pdf"),
+            "Quarterly Report.pdf"
+        );
+        assert_eq!(
+            sanitize_suggested_filename("index.HTM", "html"),
+            "index.html"
+        );
+        assert_eq!(sanitize_suggested_filename("   ...  ", "pdf"), "page.pdf");
+        assert_eq!(sanitize_suggested_filename("", "html"), "page.html");
+        assert_eq!(sanitize_suggested_filename("CON", "html"), "_CON.html");
+        assert_eq!(sanitize_suggested_filename("nul.txt", "pdf"), "_nul.txt.pdf");
+        assert_eq!(sanitize_suggested_filename("PRN", "pdf"), "_PRN.pdf");
+
+        let long_title = "a".repeat(200);
+        let sanitized = sanitize_suggested_filename(&long_title, "html");
+        assert!(sanitized.ends_with(".html"));
+        assert!(sanitized.len() <= 125);
+    }
+}
+
+

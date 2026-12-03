@@ -436,3 +436,88 @@ fn test_feat_02_per_tab_loading_and_audio_playing_changed_invariants() {
     );
 }
 
+#[test]
+fn test_feat_12_save_dialog_html_snapshot_pdf_export_and_context_menu_invariants() {
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+
+    // 1. win32_native.rs: pick_save_file_dialog uses GetSaveFileNameW with null owner HWND on worker thread
+    let dlg_start = win32_src
+        .find("pub(super) fn pick_save_file_dialog(")
+        .expect("pick_save_file_dialog definition");
+    let dlg_end = win32_src[dlg_start + 1..]
+        .find("\n#[repr(C)]")
+        .map(|off| dlg_start + 1 + off)
+        .unwrap_or(win32_src.len());
+    let dlg_body = &win32_src[dlg_start..dlg_end];
+    assert!(
+        dlg_body.contains("GetSaveFileNameW(")
+            && dlg_body.contains("hwnd_owner: std::ptr::null_mut()")
+            && dlg_body.contains("OFN_OVERWRITEPROMPT")
+            && dlg_body.contains("OFN_NOCHANGEDIR")
+            && !dlg_body.contains("IsWindow("),
+        "pick_save_file_dialog must call GetSaveFileNameW with null owner HWND and safe OFN flags"
+    );
+
+    // 2. windows_state.rs: SaveDialogKind, WinEvent::SaveFilePicked, new UiIpcCmd variants
+    assert!(
+        state_src.contains("enum SaveDialogKind")
+            && state_src.contains("PageHtml,")
+            && state_src.contains("PagePdf,")
+            && state_src.contains("SaveFilePicked {")
+            && state_src.contains("SavePage,")
+            && state_src.contains("ExportPagePdf,")
+            && state_src.contains("OpenNewWindowWithUrl {")
+            && state_src.contains("OpenPrivateWindowWithUrl {")
+            && state_src.contains("pending_page_html_saves: HashMap<u64, (String, PathBuf)>"),
+        "windows_state.rs must declare SaveDialogKind, SaveFilePicked, pending_page_html_saves, and FEAT-12 UiIpcCmd variants"
+    );
+
+    // 3. cef_runtime.rs: bounded sg_page_html_snapshot (<= 32 MiB) V8 + process message bridge
+    assert!(
+        cef_src.contains("const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = \"sg_page_html_snapshot\";")
+            && cef_src.contains("const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;")
+            && cef_src.contains("struct SingularityPageHtmlSnapshotV8Handler;")
+            && cef_src.contains("PageHtmlSnapshot {")
+            && cef_src.contains("pub fn request_page_html_snapshot(")
+            && cef_src.contains("document.documentElement.outerHTML"),
+        "cef_runtime.rs must wire bounded sg_page_html_snapshot extraction via V8 + process message"
+    );
+
+    // 4. windows_loop.rs: SavePage, ExportPagePdf, SaveFilePicked, PageHtmlSnapshot, copy_image, link window actions
+    assert!(
+        loop_src.contains("WinEvent::SaveFilePicked {")
+            && loop_src.contains("SaveDialogKind::PageHtml =>")
+            && loop_src.contains("SaveDialogKind::PagePdf =>")
+            && loop_src.contains("validate_safe_save_output_path(&path, &[\"html\", \"htm\"])")
+            && loop_src.contains("validate_safe_save_output_path(&path, &[\"pdf\"])")
+            && loop_src.contains("b.print_to_pdf(&safe_pdf)"),
+        "windows_loop.rs must validate SaveFilePicked paths and trigger HTML snapshot / print_to_pdf"
+    );
+    assert!(
+        loop_src.contains("CefCallbackEvent::PageHtmlSnapshot {")
+            && loop_src.contains("atomic_write_file_safe(&safe_path, html.as_bytes())")
+            && loop_src.contains("if !is_private"),
+        "windows_loop.rs must atomically write validated PageHtmlSnapshot and skip download history in private mode"
+    );
+    assert!(
+        loop_src.contains("UiIpcCmd::SavePage =>")
+            && loop_src.contains("UiIpcCmd::ExportPagePdf =>")
+            && loop_src.contains("UiIpcCmd::OpenNewWindowWithUrl { url } =>")
+            && loop_src.contains("UiIpcCmd::OpenPrivateWindowWithUrl { url } =>")
+            && loop_src.contains("\"copy_image\" =>")
+            && loop_src.contains("navigator.clipboard.write([new ClipboardItem({{'image/png':"),
+        "windows_loop.rs must implement SavePage, ExportPagePdf, OpenNewWindowWithUrl, OpenPrivateWindowWithUrl, and copy_image"
+    );
+
+    // 5. Cross-platform public helper re-exports
+    use singularity_ui::server::{sanitize_suggested_filename, validate_safe_save_output_path};
+    assert_eq!(sanitize_suggested_filename("Hello: World?", "html"), "Hello World.html");
+    assert_eq!(sanitize_suggested_filename("CON", "pdf"), "_CON.pdf");
+    assert!(validate_safe_save_output_path(r"\\evil\share\a.html", &["html"]).is_err());
+    assert!(validate_safe_save_output_path("../escape.pdf", &["pdf"]).is_err());
+}
+
+

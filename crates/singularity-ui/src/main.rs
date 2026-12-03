@@ -102,7 +102,7 @@ fn main() {
         false
     };
     let verify_only = args.iter().any(|a| a == "--verify-only");
-    let force_new_window = args.iter().any(|a| a == "--new-window");
+    let (launched_private, force_new_window, launch_urls) = parse_cli_launch_options(&args);
 
     // 2b. `--verify-only`: validate engine boot without consuming/deleting any handoff,
     //     restore-session, planned-restart, or dead-window session files!
@@ -158,12 +158,11 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--restore-session")
         .map(|w| w[1].clone());
-    let launch_urls = extract_positional_launch_urls(&args);
 
     let mut shell = match SingularityBrowserShell::launch_with_launch_args(
         detach_handoff_id.as_deref(),
         restore_session_id.as_deref(),
-        force_new_window,
+        force_new_window || launched_private,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -174,6 +173,15 @@ fn main() {
             return;
         }
     };
+
+    if launched_private && !smoke_test_cef {
+        shell.private_browsing_active = true;
+        shell.roaming.profile.saved_tabs.clear();
+        shell.roaming.profile.saved_tab_groups.clear();
+        shell.roaming.profile.active_tab_index = 0;
+        shell.roaming.startup_handoff = None;
+        shell.roaming.pending_restore_window_ids.clear();
+    }
 
     if !launch_urls.is_empty() {
         shell.enqueue_cli_launch_urls(&launch_urls);
@@ -247,6 +255,25 @@ fn main() {
     if let Err(err) = run_interactive_browser_app(shell) {
         eprintln!("Singularity runtime error: {}", err);
     }
+}
+
+/// Parses `--private` / `--incognito`, `--new-window`, and positional launch URLs from CLI args,
+/// stopping flag inspection at the `--` delimiter so URLs after `--` are never misread as flags.
+fn parse_cli_launch_options(args: &[String]) -> (bool, bool, Vec<String>) {
+    let mut is_private = false;
+    let mut force_new_window = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--private" || arg == "--incognito" {
+            is_private = true;
+        } else if arg == "--new-window" {
+            force_new_window = true;
+        }
+    }
+    let urls = extract_positional_launch_urls(args);
+    (is_private, force_new_window, urls)
 }
 
 /// Parses positional URL arguments (`http://`, `https://`, or safe `singularity://settings*`)
@@ -474,5 +501,58 @@ mod tests {
         assert!(validate_smoke_path(std::path::Path::new(""), false).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_feat12_cli_private_new_window_url_parsing() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+
+        // 1. Standard --private --new-window <url>
+        let (priv1, nw1, urls1) = parse_cli_launch_options(&mk(&[
+            "singularity",
+            "--private",
+            "--new-window",
+            "https://example.com/article?id=42",
+        ]));
+        assert!(priv1);
+        assert!(nw1);
+        assert_eq!(urls1, vec!["https://example.com/article?id=42"]);
+
+        // 2. With `--` delimiter before URL
+        let (priv2, nw2, urls2) = parse_cli_launch_options(&mk(&[
+            "singularity",
+            "--private",
+            "--new-window",
+            "--",
+            "https://privacy.example/page#top",
+        ]));
+        assert!(priv2);
+        assert!(nw2);
+        assert_eq!(urls2, vec!["https://privacy.example/page#top"]);
+
+        // 3. `--incognito` alias + multiple URLs + disallowed schemes filtered out
+        let (priv3, nw3, urls3) = parse_cli_launch_options(&mk(&[
+            "singularity",
+            "--incognito",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://a.example",
+            "http://b.example/test",
+        ]));
+        assert!(priv3);
+        assert!(!nw3);
+        assert_eq!(urls3, vec!["https://a.example", "http://b.example/test"]);
+
+        // 4. Flags after `--` are NOT treated as CLI options
+        let (priv4, nw4, urls4) = parse_cli_launch_options(&mk(&[
+            "singularity",
+            "--",
+            "--private",
+            "--new-window",
+            "https://normal.example",
+        ]));
+        assert!(!priv4);
+        assert!(!nw4);
+        assert_eq!(urls4, vec!["https://normal.example"]);
     }
 }

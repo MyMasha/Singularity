@@ -12,6 +12,12 @@ use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 /// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
 pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 6;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveDialogKind {
+    PageHtml,
+    PagePdf,
+}
+
 #[derive(Debug)]
 pub(super) enum WinEvent {
     CefPump(i64),
@@ -42,6 +48,12 @@ pub(super) enum WinEvent {
     },
     DownloadDirPicked {
         win_id: WindowId,
+        path: String,
+    },
+    SaveFilePicked {
+        win_id: WindowId,
+        kind: SaveDialogKind,
+        tab_id: u64,
         path: String,
     },
 }
@@ -342,6 +354,14 @@ pub(super) enum UiIpcCmd {
         enabled: bool,
     },
     OpenPrivateWindow,
+    OpenNewWindowWithUrl {
+        url: String,
+    },
+    OpenPrivateWindowWithUrl {
+        url: String,
+    },
+    SavePage,
+    ExportPagePdf,
 }
 
 pub(super) fn default_true_ipc() -> bool {
@@ -913,6 +933,12 @@ impl TabBrowser {
         }
     }
 
+    pub(super) fn request_page_html_snapshot(&self, request_id: &str) {
+        if let Self::Cef(b) = self {
+            b.request_page_html_snapshot(request_id);
+        }
+    }
+
     pub(super) fn view_source(&self) {
         if let Self::Cef(b) = self {
             b.view_source();
@@ -1000,6 +1026,7 @@ pub(super) struct BrowserWindowState {
     pub(super) bottom_bar_logical_px: u32,
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
     pub(super) recent_hot_tabs: VecDeque<u64>,
+    pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
 }
 
 impl BrowserWindowState {
@@ -2167,6 +2194,7 @@ pub(super) fn create_browser_window(
         bottom_bar_logical_px: 0,
         split_layout: None,
         recent_hot_tabs: VecDeque::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
+        pending_page_html_saves: HashMap::new(),
     };
     st.capture_geometry(server_cfg, shared_shell);
     st.sync_layout();

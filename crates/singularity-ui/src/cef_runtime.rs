@@ -43,6 +43,8 @@ const LEGACY_IPC_MESSAGE_NAME: &str = "singularity_ipc";
 const EXT_BRIDGE_MESSAGE_NAME: &str = "sg_ext_bridge";
 const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
 const AUDIO_STATE_MESSAGE_NAME: &str = "sg_audio_state";
+const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
+const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 fn monotonic_millis() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -292,6 +294,11 @@ pub enum CefCallbackEvent {
         active_match_ordinal: i32,
         final_update: bool,
     },
+    PageHtmlSnapshot {
+        tab_id: u64,
+        request_id: String,
+        html: String,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -524,6 +531,16 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("count", count)
                 .field("active_match_ordinal", active_match_ordinal)
                 .field("final_update", final_update)
+                .finish(),
+            Self::PageHtmlSnapshot {
+                tab_id,
+                request_id,
+                html,
+            } => f
+                .debug_struct("PageHtmlSnapshot")
+                .field("tab_id", tab_id)
+                .field("request_id", request_id)
+                .field("html_len", &html.len())
                 .finish(),
         }
     }
@@ -1840,6 +1857,89 @@ wrap_v8_handler! {
     }
 }
 
+wrap_v8_handler! {
+    struct SingularityPageHtmlSnapshotV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_page_html_snapshot" {
+                return 0;
+            }
+            let request_id = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            let html = arguments
+                .and_then(|args| args.get(1))
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !request_id.is_empty()
+                && request_id.len() <= 64
+                && !html.is_empty()
+                && html.len() <= MAX_PAGE_HTML_SNAPSHOT_BYTES
+            {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = !is_blocked_local_ipc_url(&frame_url, 0)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        RENDERER_CONFIGS.with(|map| {
+                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                                !cfg.is_ui
+                                                    && !cfg.is_ext_popup
+                                                    && (cfg.ui_port == 0
+                                                        || !is_blocked_local_ipc_url(
+                                                            &frame_url,
+                                                            cfg.ui_port,
+                                                        ))
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(PAGE_HTML_SNAPSHOT_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(request_id.as_str())),
+                                        );
+                                        let _ = args.set_string(
+                                            1,
+                                            Some(&CefString::from(html.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
 fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     let tab_id_json = cfg.active_tab_id;
     let tab_url_json = serde_json::to_string(&cfg.active_tab_url).unwrap_or_else(|_| "\"\"".into());
@@ -2673,6 +2773,18 @@ wrap_render_process_handler! {
                                 let src_url =
                                     CefString::from("singularity://init/audio_observer.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            }
+                            let mut snap_handler = SingularityPageHtmlSnapshotV8Handler::new();
+                            let snap_fn_name = CefString::from("__sg_page_html_snapshot");
+                            if let Some(mut snap_fn) = v8_value_create_function(
+                                Some(&snap_fn_name),
+                                Some(&mut snap_handler),
+                            ) {
+                                let _ = global.set_value_bykey(
+                                    Some(&snap_fn_name),
+                                    Some(&mut snap_fn),
+                                    V8Propertyattribute::default(),
+                                );
                             }
                         }
                     }
@@ -6236,6 +6348,49 @@ wrap_client! {
                 return 1;
             }
 
+            // 4. Page HTML Snapshot (`sg_page_html_snapshot`, bounded <= 32 MiB):
+            //    Delivers rendered `document.documentElement.outerHTML` for user-initiated `Ctrl+S`.
+            if msg_name == PAGE_HTML_SNAPSHOT_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port) {
+                    return 1;
+                }
+                let (request_id, html) = match msg.argument_list() {
+                    Some(args) if args.size() >= 2 => (
+                        cef_str_userfree(args.string(0)),
+                        cef_str_userfree(args.string(1)),
+                    ),
+                    _ => return 1,
+                };
+                if request_id.is_empty()
+                    || request_id.len() > 64
+                    || html.is_empty()
+                    || html.len() > MAX_PAGE_HTML_SNAPSHOT_BYTES
+                {
+                    return 1;
+                }
+                (self.cfg.sink)(CefCallbackEvent::PageHtmlSnapshot {
+                    tab_id: self.cfg.tab_id,
+                    request_id,
+                    html,
+                });
+                return 1;
+            }
+
             if msg_name != IPC_MESSAGE_NAME && msg_name != LEGACY_IPC_MESSAGE_NAME {
                 return 0;
             }
@@ -6476,6 +6631,18 @@ impl CefBrowserHandle {
             let p = path.to_string_lossy();
             let settings = PdfPrintSettings::default();
             host.print_to_pdf(Some(&CefString::from(p.as_ref())), Some(&settings), None);
+        }
+    }
+
+    /// Requests the rendered main-frame HTML (`document.documentElement.outerHTML`) via the
+    /// bounded `sg_page_html_snapshot` V8/process-message bridge tagged with `request_id`.
+    pub fn request_page_html_snapshot(&self, request_id: &str) {
+        if let Ok(req_json) = serde_json::to_string(request_id) {
+            let js = format!(
+                "(function(rid){{try{{var fn=window.__sg_page_html_snapshot;if(typeof fn==='function'){{var dt=document.doctype?'<!DOCTYPE '+document.doctype.name+'>\\n':'';var html=document.documentElement?document.documentElement.outerHTML:'';if(html){{fn(rid,dt+html);}}}}}}catch(_){{}}}})({});",
+                req_json
+            );
+            self.evaluate_script(&js);
         }
     }
 
