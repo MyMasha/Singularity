@@ -1892,15 +1892,16 @@ mod bug21_sync_persistence_tests {
 
     #[test]
     fn test_profiles_create_defaults_and_validates_theme_id() {
-        let dir = temp_test_dir("bug28-profile-theme");
+        let dir = unique_dir("bug28-profile-theme");
         let shell = Arc::new(Mutex::new(
             SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
         ));
 
         // 1. Omitted theme_id defaults to valid "singularity"
-        let default_req = make_post_json(
+        let default_req = make_req(
+            "POST",
             "/api/profiles/create",
-            serde_json::json!({ "id": "default-theme-prof", "name": "Default Theme" }),
+            Some(serde_json::json!({ "id": "default-theme-prof", "name": "Default Theme" })),
         );
         let default_resp =
             try_handle_v3_route(&default_req, &HashMap::new(), &shell).expect("create routed");
@@ -1913,13 +1914,14 @@ mod bug21_sync_persistence_tests {
         assert!(is_valid_theme_id(default_theme));
 
         // 2. Invalid theme_id (including legacy typo "trou-noir") falls back to "singularity"
-        let invalid_req = make_post_json(
+        let invalid_req = make_req(
+            "POST",
             "/api/profiles/create",
-            serde_json::json!({
+            Some(serde_json::json!({
                 "id": "invalid-theme-prof",
                 "name": "Invalid Theme",
                 "theme_id": "trou-noir"
-            }),
+            })),
         );
         let invalid_resp =
             try_handle_v3_route(&invalid_req, &HashMap::new(), &shell).expect("create routed");
@@ -1932,13 +1934,14 @@ mod bug21_sync_persistence_tests {
         assert!(is_valid_theme_id(fallback_theme));
 
         // 3. Valid theme_id is preserved
-        let valid_req = make_post_json(
+        let valid_req = make_req(
+            "POST",
             "/api/profiles/create",
-            serde_json::json!({
+            Some(serde_json::json!({
                 "id": "valid-theme-prof",
                 "name": "Valid Theme",
                 "theme_id": "nebuleuse"
-            }),
+            })),
         );
         let valid_resp =
             try_handle_v3_route(&valid_req, &HashMap::new(), &shell).expect("create routed");
