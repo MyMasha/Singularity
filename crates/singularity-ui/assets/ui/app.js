@@ -10766,6 +10766,10 @@
 
     // --- 6. POPOVER HUB (DOWNLOADS, MEDIA/EQ/TTS/CAST, QR, READER) ---
     async function openPopover(kind) {
+      if (kind === "downloads" && typeof window.__sgOpenFloatingPopover === "function") {
+        window.__sgOpenFloatingPopover(byId("btn-v3-downloads"), "downloads", 410, 490, {});
+        return;
+      }
       const pop = byId("v3-popover-panel");
       if (!pop) return;
       if (pop.classList.contains("open") && pop.dataset.kind === kind) {
@@ -10786,10 +10790,6 @@
       pop.appendChild(head);
 
       if (kind === "downloads") {
-        if (typeof window.__sgOpenFloatingPopover === "function") {
-          window.__sgOpenFloatingPopover(byId("btn-v3-downloads"), "downloads", 410, 490, {});
-          return;
-        }
         const r = await apiJson("/api/downloads/list");
         pop.appendChild(mk("div", "omni-item-sub", "Active: " + r.active_count + " | Queued: " + r.queued_count));
         (r.records || []).slice(0, 12).forEach((d) => {
