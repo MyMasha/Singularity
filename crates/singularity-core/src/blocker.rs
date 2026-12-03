@@ -4482,18 +4482,6 @@ impl<'a> DomainHierarchy<'a> {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn domain_hierarchy(host: &str) -> Vec<&str> {
-    let mut slices = vec![host];
-    let bytes = host.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'.' && idx + 1 < bytes.len() {
-            slices.push(&host[idx + 1..]);
-        }
-    }
-    slices
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -179,51 +179,6 @@ fn populate_internal_components_from_disk(ctx: &mut InternalPageContext, cef_pro
     });
 }
 
-#[allow(dead_code)]
-fn build_internal_page_context_in_memory(
-    shell: &SingularityBrowserShell,
-    api_token: &str,
-) -> (InternalPageContext, PathBuf, PathBuf) {
-    let mut ctx = InternalPageContext::default();
-    let roaming_root = shell.roaming.root_dir().to_path_buf();
-    let cef_profile_dir = shell.roaming.chromium_profile_dir();
-    ctx.language = shell.roaming.profile.language.clone();
-    ctx.api_token = api_token.to_string();
-    ctx.profile_path = roaming_root.to_string_lossy().to_string();
-    populate_internal_flags(shell, &mut ctx);
-    populate_internal_processes(shell, &mut ctx);
-    populate_internal_policies(shell, &mut ctx);
-    populate_internal_diff_entries(shell, &mut ctx);
-    populate_internal_pwa_apps(shell, &mut ctx);
-    populate_internal_userscripts(shell, &mut ctx);
-    (ctx, roaming_root, cef_profile_dir)
-}
-
-#[allow(dead_code)]
-fn populate_internal_page_disk_fields(
-    ctx: &mut InternalPageContext,
-    roaming_root: &Path,
-    cef_profile_dir: &Path,
-) {
-    ctx.executable_path = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "singularity".to_string());
-    populate_internal_crashes_from_disk(ctx, roaming_root);
-    populate_internal_components_from_disk(ctx, cef_profile_dir);
-}
-
-/// Builds a live [`InternalPageContext`] snapshot from `shell` for `browser://*` OLED HTML pages.
-#[allow(dead_code)]
-pub(crate) fn build_internal_page_context(
-    shell: &SingularityBrowserShell,
-    api_token: &str,
-) -> InternalPageContext {
-    let (mut ctx, roaming_root, cef_profile_dir) =
-        build_internal_page_context_in_memory(shell, api_token);
-    populate_internal_page_disk_fields(&mut ctx, &roaming_root, &cef_profile_dir);
-    ctx
-}
-
 /// Serves `GET /browser/<slug>` OLED internal pages cleanly (session cookie or IPC token required).
 pub(crate) fn handle_browser_internal_page(
     slug: &str,
