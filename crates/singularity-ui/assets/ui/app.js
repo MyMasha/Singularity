@@ -786,6 +786,7 @@
     faviconLoadCache.set(key, status);
   }
   let powerSaverMode = false;
+  let currentZoomPct = 100;
   let bhCanvasSizeDirty = true;
   let activeTabId = 1;
   let nextTabId = 2;
@@ -3178,6 +3179,7 @@
     }
     const tab = getActiveTab();
     tab.lastActiveAt = Date.now();
+    currentZoomPct = (tab && typeof tab.zoomPct === "number") ? tab.zoomPct : 100;
     const grp = findTabGroup(tab.groupId);
     if (grp && grp.collapsed) grp.collapsed = false;
     const tutorialOpen = anyModalOpen();
@@ -5344,6 +5346,16 @@
     }
 
     if (typeof msg.zoom_pct === "number") {
+      const targetTab = (msg.tab_id
+        ? tabs.find(t => t.id === msg.tab_id)
+        : tabs.find(t => t.id === activeTabId));
+      if (targetTab) targetTab.zoomPct = msg.zoom_pct;
+      if (!msg.tab_id || msg.tab_id === activeTabId) {
+        currentZoomPct = msg.zoom_pct;
+        if (typeof window.__sgPatchMainMenuZoom === "function") {
+          window.__sgPatchMainMenuZoom(msg.zoom_pct);
+        }
+      }
       showToast(L(`Zoom ${msg.zoom_pct}%`, `Zoom ${msg.zoom_pct} %`), null, 1100);
       return;
     }
@@ -5403,7 +5415,9 @@
       targetTab.unloaded = false;
       targetTab.drmEngine = false;
       targetTab.drmService = null;
+      targetTab.zoomPct = 100;
       if (targetTab.id === activeTabId) {
+        currentZoomPct = 100;
         document.getElementById("image-viewer-stage")?.classList.remove("open");
         imageViewerState.activeId = "";
         document.getElementById("settings-modal").classList.remove("open");
@@ -12093,7 +12107,7 @@
     };
 
     // Extended reactive state from /api/state & live CEF sync
-    // (`powerSaverMode` lives in outer scope so WebGL2 frame cap reads it live)
+    // (`powerSaverMode` and `currentZoomPct` live in outer scope so WebGL2/tab sync read them live)
     let mullvadLinked = false;
     let mullvadPcDetected = false;
     let mullvadPcPath = "";
@@ -12104,7 +12118,6 @@
     let askWhereToSave = false;
     let autoOpenSafeExtensions = [];
     let effectiveDownloadDir = "";
-    let currentZoomPct = 100;
     let sidebarMode = "auto";
 
     // Per-tab live telemetry (cleaned up on tab close/detach & bounded as defense-in-depth)
@@ -12114,6 +12127,8 @@
     const activeDownloadsMap = new Map(); // id/cefId -> rec
     let currentPopoverKind = "";
     let currentPopoverPayload = null;
+    let lastMainMenuPopoverPayload = null;
+    let mainMenuZoomSyncPendingAt = 0;
     let popoverRenderSeq = 0;
     let activeKeybindCapture = null;
     let userKeybindMap = new Map(); // normalized combo -> command_id
@@ -12498,6 +12513,77 @@
       renderPopoverContent(pop, kind, enrichedPayload);
     }
     window.__sgOpenFloatingPopover = openFloatingPopover;
+
+    function updateFloatingPopoverPayload(kind, patch) {
+      if (!patch || typeof patch !== "object") return false;
+      if (IS_POPOVER_MODE) {
+        if (currentPopoverKind === kind && currentPopoverPayload) {
+          Object.assign(currentPopoverPayload, patch);
+          return true;
+        }
+        return false;
+      }
+      if (!hasNativeIpc()) {
+        const pop = byId("v3-popover-panel");
+        if (pop && pop.classList.contains("open") && pop.dataset.kind === kind) {
+          if (currentPopoverPayload && typeof currentPopoverPayload === "object") {
+            Object.assign(currentPopoverPayload, patch);
+          }
+          return true;
+        }
+        return false;
+      }
+      if (
+        kind === "main_menu" &&
+        lastMainMenuPopoverPayload &&
+        mainMenuZoomSyncPendingAt > 0 &&
+        (Date.now() - mainMenuZoomSyncPendingAt) < 1500
+      ) {
+        mainMenuZoomSyncPendingAt = 0;
+        const nextPayload = Object.assign({}, lastMainMenuPopoverPayload, patch);
+        delete nextPayload.__patch_zoom_only;
+        lastMainMenuPopoverPayload = nextPayload;
+        openFloatingPopover(
+          byId("btn-main-menu"),
+          "main_menu",
+          368,
+          744,
+          Object.assign({}, nextPayload, { __patch_zoom_only: true }),
+          { forceReopen: true }
+        );
+        return true;
+      }
+      return false;
+    }
+
+    function patchMainMenuZoomDom(zoomPct) {
+      if (typeof zoomPct !== "number" || !isFinite(zoomPct)) return false;
+      const pct = Math.round(zoomPct);
+      currentZoomPct = pct;
+      if (currentPopoverKind === "main_menu" && currentPopoverPayload) {
+        currentPopoverPayload.zoom_pct = pct;
+        currentPopoverPayload.zoomPct = pct;
+      }
+      const zEl = byId("sg-menu-zoom-val") || document.querySelector(".sg-bm-zoom-val");
+      if (zEl) {
+        zEl.textContent = pct + " %";
+        return true;
+      }
+      return false;
+    }
+
+    window.__sgPatchMainMenuZoom = (zoomPct) => {
+      if (typeof zoomPct !== "number" || !isFinite(zoomPct)) return;
+      const pct = Math.round(zoomPct);
+      currentZoomPct = pct;
+      const patch = { zoom_pct: pct, zoomPct: pct };
+      if (IS_POPOVER_MODE || !hasNativeIpc()) {
+        updateFloatingPopoverPayload("main_menu", patch);
+        patchMainMenuZoomDom(pct);
+      } else {
+        updateFloatingPopoverPayload("main_menu", patch);
+      }
+    };
 
     async function renderPopoverContent(root, kind, payload) {
       if (!root) return;
@@ -13735,23 +13821,48 @@
         zLeft.appendChild(el("span", "sg-bm-label", L("Zoom", "Zoom")));
         zRow.appendChild(zLeft);
         const zCtrls = el("div", "sg-bm-zoom-ctrls");
-        const zVal = el("span", "sg-bm-zoom-val", (p.zoom_pct || currentZoomPct) + " %");
+        const initialZoomPct = (typeof p.zoomPct === "number")
+          ? p.zoomPct
+          : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+        currentZoomPct = initialZoomPct;
+        p.zoom_pct = initialZoomPct;
+        p.zoomPct = initialZoomPct;
+        const zVal = el("span", "sg-bm-zoom-val", initialZoomPct + " %");
+        zVal.id = "sg-menu-zoom-val";
         const zOut = el("button", "sg-bm-zoom-btn", "−");
         zOut.type = "button";
         zOut.title = L("Zoom out", "Zoom arrière");
         zOut.addEventListener("click", () => {
-          currentZoomPct = Math.max(25, (p.zoom_pct || currentZoomPct) - 10);
-          p.zoom_pct = currentZoomPct;
-          zVal.textContent = currentZoomPct + " %";
+          if (!hasNativeIpc()) {
+            const base = (typeof p.zoomPct === "number")
+              ? p.zoomPct
+              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+            const nextZoom = Math.max(25, base - 10);
+            const activeTab = getActiveTab();
+            if (activeTab) activeTab.zoomPct = nextZoom;
+            currentZoomPct = nextZoom;
+            p.zoom_pct = nextZoom;
+            p.zoomPct = nextZoom;
+            zVal.textContent = nextZoom + " %";
+          }
           sendPopoverAction("zoom_out", {}, false);
         });
         const zIn = el("button", "sg-bm-zoom-btn", "+");
         zIn.type = "button";
         zIn.title = L("Zoom in", "Zoom avant");
         zIn.addEventListener("click", () => {
-          currentZoomPct = Math.min(300, (p.zoom_pct || currentZoomPct) + 10);
-          p.zoom_pct = currentZoomPct;
-          zVal.textContent = currentZoomPct + " %";
+          if (!hasNativeIpc()) {
+            const base = (typeof p.zoomPct === "number")
+              ? p.zoomPct
+              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+            const nextZoom = Math.min(300, base + 10);
+            const activeTab = getActiveTab();
+            if (activeTab) activeTab.zoomPct = nextZoom;
+            currentZoomPct = nextZoom;
+            p.zoom_pct = nextZoom;
+            p.zoomPct = nextZoom;
+            zVal.textContent = nextZoom + " %";
+          }
           sendPopoverAction("zoom_in", {}, false);
         });
         const zFs = el("button", "sg-bm-zoom-btn", "⛶");
@@ -14176,7 +14287,12 @@
     window.__sgOpenPopover = (kind, payload) => {
       const root = byId("floating-popover-root");
       if (!root) return;
-      renderPopoverContent(root, kind, payload || {});
+      const p = payload || {};
+      if (kind === "main_menu" && currentPopoverKind === "main_menu" && p.__patch_zoom_only) {
+        const zp = (typeof p.zoomPct === "number") ? p.zoomPct : p.zoom_pct;
+        if (patchMainMenuZoomDom(zp)) return;
+      }
+      renderPopoverContent(root, kind, p);
     };
 
     window.__sgClosePopover = () => {
@@ -14255,13 +14371,22 @@
           clearBrowsingDataUI(!!p.clear_tokens);
           break;
         case "zoom_in":
+          mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
           break;
         case "zoom_out":
+          mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_out" });
           break;
         case "zoom_reset":
+          mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
+          if (!hasNativeIpc()) {
+            const activeTab = getActiveTab();
+            if (activeTab) activeTab.zoomPct = 100;
+            currentZoomPct = 100;
+            if (typeof window.__sgPatchMainMenuZoom === "function") window.__sgPatchMainMenuZoom(100);
+          }
           break;
         case "toggle_fullscreen":
           toggleNativeFullscreen();
@@ -15072,13 +15197,19 @@
         const bmBarVisible = bmMode
           ? bmMode !== "never"
           : (bmBarEl ? bmBarEl.style.display !== "none" : true);
-        openFloatingPopover(e.currentTarget, "main_menu", 368, 744, {
-          zoom_pct: currentZoomPct,
+        const activeTab = getActiveTab();
+        const activeZoomPct = (activeTab && typeof activeTab.zoomPct === "number") ? activeTab.zoomPct : currentZoomPct;
+        currentZoomPct = activeZoomPct;
+        const menuPayload = {
+          zoom_pct: activeZoomPct,
+          zoomPct: activeZoomPct,
           sidebar_mode: sidebarMode,
           recent_closed: closedTabsStack.slice(-8).reverse(),
           bookmarks: flatBms,
           bookmarks_bar_visible: bmBarVisible
-        });
+        };
+        lastMainMenuPopoverPayload = menuPayload;
+        openFloatingPopover(e.currentTarget, "main_menu", 368, 744, menuPayload);
       });
 
       byId("btn-ntp-bm-overflow")?.addEventListener("click", (e) => {

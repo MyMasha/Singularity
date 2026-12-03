@@ -2386,3 +2386,167 @@ if (prevented2 || stopped2 || syncCalls.length !== 2) {{
     }
 }
 
+#[test]
+fn test_bug_14_per_tab_zoom_syncs_current_zoom_and_main_menu_indicator() {
+    let js = app_js();
+
+    // 1. currentZoomPct must be declared once in outer scope (never shadowed inside Phase 3 IIFE)
+    assert_eq!(
+        js.matches("let currentZoomPct = 100;").count(),
+        1,
+        "currentZoomPct must have a single outer-scope declaration shared across __singularitySyncWeb, syncViewportToActiveTab, and main_menu"
+    );
+    let phase3_body = slice_between(
+        &js,
+        "(function initSingularityPhase3Controller() {",
+        "function setBoundedMapEntry(",
+    );
+    assert!(
+        !phase3_body.contains("let currentZoomPct"),
+        "initSingularityPhase3Controller must not shadow outer currentZoomPct"
+    );
+
+    // 2. __singularitySyncWeb msg.zoom_pct branch must update targetTab.zoomPct, currentZoomPct,
+    //    and invoke window.__sgPatchMainMenuZoom BEFORE `return;`
+    let zoom_sync_block = slice_between(
+        &js,
+        "if (typeof msg.zoom_pct === \"number\") {",
+        "if (msg.drm_fallback === true) {",
+    );
+    let return_pos = zoom_sync_block
+        .find("return;")
+        .expect("msg.zoom_pct branch must end with return;");
+    let before_return = &zoom_sync_block[..return_pos];
+    assert!(
+        before_return.contains("if (targetTab) targetTab.zoomPct = msg.zoom_pct;"),
+        "msg.zoom_pct handler must update targetTab.zoomPct before return"
+    );
+    assert!(
+        before_return.contains("currentZoomPct = msg.zoom_pct;"),
+        "msg.zoom_pct handler must update currentZoomPct before return"
+    );
+    assert!(
+        before_return.contains("window.__sgPatchMainMenuZoom(msg.zoom_pct);"),
+        "msg.zoom_pct handler must sync open main_menu zoom indicator before return"
+    );
+
+    // 3. syncViewportToActiveTab must restore currentZoomPct from active tab.zoomPct (default 100)
+    let sync_vp = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "function openBackgroundLazyTab(",
+    );
+    assert!(
+        sync_vp.contains("currentZoomPct = (tab && typeof tab.zoomPct === \"number\") ? tab.zoomPct : 100;"),
+        "syncViewportToActiveTab must sync currentZoomPct from active tab.zoomPct"
+    );
+
+    // 4. btn-main-menu must pass per-tab zoomPct/zoom_pct when opening main_menu popover
+    let menu_btn = slice_between(
+        &js,
+        "byId(\"btn-main-menu\")?.addEventListener(\"click\",",
+        "byId(\"btn-ntp-bm-overflow\")?.addEventListener(",
+    );
+    assert!(
+        menu_btn.contains("(activeTab && typeof activeTab.zoomPct === \"number\") ? activeTab.zoomPct : currentZoomPct")
+            && menu_btn.contains("zoomPct: activeZoomPct")
+            && menu_btn.contains("zoom_pct: activeZoomPct"),
+        "#btn-main-menu must pass active tab's zoomPct to main_menu popover"
+    );
+
+    // 5. main_menu zoom controls must assign #sg-menu-zoom-val and guard fake +/-10% fallback behind !hasNativeIpc()
+    let menu_zoom = slice_between(
+        &js,
+        "// Section 5 — Zoom (- 100 % + | ⛶)",
+        "// Section 6 — Print, Find, Reader, More tools",
+    );
+    assert!(
+        menu_zoom.contains("zVal.id = \"sg-menu-zoom-val\";"),
+        "main_menu zoom readout must have id=\"sg-menu-zoom-val\""
+    );
+    assert_eq!(
+        menu_zoom.matches("if (!hasNativeIpc()) {").count(),
+        2,
+        "main_menu +/- click handlers must only apply local +/-10% fallback when !hasNativeIpc()"
+    );
+
+    // 6. Runtime Node behavioral probe verifying msg.zoom_pct + patchMainMenuZoomDom + updateFloatingPopoverPayload
+    let helpers_slice = slice_between(
+        &js,
+        "function updateFloatingPopoverPayload(kind, patch) {",
+        "async function renderPopoverContent(root, kind, payload) {",
+    );
+    let probe = format!(
+        r#"
+const IS_POPOVER_MODE = false;
+let nativeMode = false;
+let activeTabId = 1;
+let currentZoomPct = 100;
+let tabs = [
+  {{ id: 1, url: "https://a.example" }},
+  {{ id: 2, url: "https://b.example" }}
+];
+let currentPopoverKind = "main_menu";
+let currentPopoverPayload = {{ zoom_pct: 100, zoomPct: 100 }};
+let lastMainMenuPopoverPayload = null;
+let mainMenuZoomSyncPendingAt = 0;
+const reopened = [];
+const toasts = [];
+const zValEl = {{ id: "sg-menu-zoom-val", textContent: "100 %" }};
+const popPanel = {{
+  dataset: {{ kind: "main_menu" }},
+  classList: {{ contains: (c) => c === "open" }}
+}};
+const byId = (id) => (id === "sg-menu-zoom-val" ? zValEl : id === "v3-popover-panel" ? popPanel : null);
+const document = {{ querySelector: () => null }};
+const window = {{}};
+const hasNativeIpc = () => nativeMode;
+const openFloatingPopover = (_a, kind, _w, _h, payload, opts) => reopened.push({{ kind, payload, opts }});
+const L = (en) => en;
+const showToast = (msg) => toasts.push(msg);
+
+{helpers_slice}
+
+function handleZoomSync(msg) {{
+  {zoom_sync_block}
+}}
+
+// a) Active tab zoom update updates tab.zoomPct, currentZoomPct, and fallback DOM label
+handleZoomSync({{ zoom_pct: 125 }});
+if (tabs[0].zoomPct !== 125 || currentZoomPct !== 125) {{
+  throw new Error("Expected active tab zoomPct=125 and currentZoomPct=125, got " + JSON.stringify({{ tab: tabs[0], currentZoomPct }}));
+}}
+if (zValEl.textContent !== "125 %" || currentPopoverPayload.zoomPct !== 125) {{
+  throw new Error("Expected open main_menu fallback label patched to 125 %, got " + zValEl.textContent);
+}}
+
+// b) Background tab zoom update updates ONLY tab 2 without mutating active currentZoomPct
+handleZoomSync({{ tab_id: 2, zoom_pct: 75 }});
+if (tabs[1].zoomPct !== 75 || currentZoomPct !== 125) {{
+  throw new Error("Background tab zoom must not overwrite active currentZoomPct");
+}}
+
+// c) Native mode with pending main_menu zoom action forwards __patch_zoom_only payload to floating popover
+nativeMode = true;
+lastMainMenuPopoverPayload = {{ zoom_pct: 125, zoomPct: 125, bookmarks: [] }};
+mainMenuZoomSyncPendingAt = Date.now();
+handleZoomSync({{ tab_id: 1, zoom_pct: 150 }});
+if (tabs[0].zoomPct !== 150 || currentZoomPct !== 150) {{
+  throw new Error("Expected tab 1 zoomPct=150");
+}}
+if (reopened.length !== 1 || !reopened[0].payload.__patch_zoom_only || reopened[0].payload.zoomPct !== 150) {{
+  throw new Error("Expected native main_menu popover patch dispatch, got " + JSON.stringify(reopened));
+}}
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-14 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
