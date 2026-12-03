@@ -9416,6 +9416,13 @@
       const splitExtra = splitActive ? 34 : 0;
       const findExtra = (findBarOpen && document.body.classList.contains("bar-only")) ? 42 : 0;
       const topExtraPx = splitExtra + findExtra;
+      if (document.documentElement && document.documentElement.style) {
+        document.documentElement.style.setProperty("--v3-left-inset", `${leftPx}px`);
+        document.documentElement.style.setProperty("--v3-split-top-offset", `${splitExtra}px`);
+      }
+      if (document.body && document.body.classList) {
+        document.body.classList.toggle("v3-split-active", !!splitActive);
+      }
       sendNativeIpc({
         cmd: "set_chrome_layout",
         top_bar_extra_px: topExtraPx,

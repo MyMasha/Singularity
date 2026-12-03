@@ -3542,12 +3542,13 @@
   transform-origin: top right;
 }
 #find-in-page-bar.open { display: flex; animation: sgPopoverPop 0.2s var(--ease-spring) both; }
-/* In bar-only webview mode, dock as a sleek full-width 42px strip right below Row 2 so live page matches stay 100% visible! */
+/* In bar-only webview mode, dock as a sleek 42px strip below Row 2 (and #v3-split-bar when active), aligned with the left chrome inset so #v3-split-bar, #v3-sidebar, #v3-vertical-rail, and live page matches stay 100% unobstructed! */
 body.bar-only #find-in-page-bar {
-  top: var(--bar-height);
-  left: 0;
+  top: calc(var(--bar-height) + var(--v3-split-top-offset, 0px));
+  left: var(--v3-left-inset, 0px);
   right: 0;
   height: 42px;
+  z-index: 8500;
   border-radius: 0;
   border: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.10);
@@ -3556,6 +3557,10 @@ body.bar-only #find-in-page-bar {
   padding: 0 14px;
   justify-content: flex-end;
   animation: none;
+}
+body.bar-only.v3-split-active #find-in-page-bar {
+  top: calc(var(--bar-height) + var(--v3-split-top-offset, 34px));
+  left: var(--v3-left-inset, 0px);
 }
 #find-in-page-input {
   background: rgba(0, 0, 0, 0.65);

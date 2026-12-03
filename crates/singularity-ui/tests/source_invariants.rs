@@ -2601,3 +2601,122 @@ fn test_bug23_radio_and_checkbox_labels_position_relative_and_focus_visible() {
     assert!(SINGULARITY_UI_HTML.contains(".sg-check-row:has(> input:focus-visible)"));
 }
 
+#[test]
+fn test_bug08_find_bar_stacks_below_split_bar_and_respects_left_inset() {
+    let css = read_repo_file("assets/ui/styles.css");
+    let js = read_repo_file("assets/ui/app.js");
+
+    let extract_css_block = |needle: &str| -> String {
+        let start = css
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing CSS rule `{}` in styles.css", needle));
+        let body_start = start + needle.len();
+        let rel_end = css[body_start..]
+            .find('}')
+            .unwrap_or_else(|| panic!("unterminated CSS rule `{}` in styles.css", needle));
+        css[body_start..body_start + rel_end].to_string()
+    };
+
+    let bar_only_find = extract_css_block("\nbody.bar-only #find-in-page-bar {");
+    assert!(
+        bar_only_find.contains("top: calc(var(--bar-height) + var(--v3-split-top-offset, 0px));"),
+        "body.bar-only #find-in-page-bar must offset top by --v3-split-top-offset"
+    );
+    assert!(
+        bar_only_find.contains("left: var(--v3-left-inset, 0px);"),
+        "body.bar-only #find-in-page-bar must align left with --v3-left-inset"
+    );
+    assert!(
+        !bar_only_find.contains("top: var(--bar-height);") && !bar_only_find.contains("left: 0;"),
+        "body.bar-only #find-in-page-bar must not hardcode top: var(--bar-height) or left: 0"
+    );
+    assert!(
+        bar_only_find.contains("z-index: 8500;"),
+        "body.bar-only #find-in-page-bar must stay below #v3-vertical-rail (8600) and #v3-sidebar (8800)"
+    );
+
+    let split_find = extract_css_block("\nbody.bar-only.v3-split-active #find-in-page-bar {");
+    assert!(
+        split_find.contains("top: calc(var(--bar-height) + var(--v3-split-top-offset, 34px));"),
+        "body.bar-only.v3-split-active #find-in-page-bar must stack below the 34px #v3-split-bar"
+    );
+    assert!(
+        split_find.contains("left: var(--v3-left-inset, 0px);"),
+        "body.bar-only.v3-split-active #find-in-page-bar must respect --v3-left-inset"
+    );
+
+    let fn_start = js
+        .find("function syncChromeInsets() {")
+        .expect("missing syncChromeInsets() in app.js");
+    let fn_end = js[fn_start..]
+        .find("function syncOverlayState(")
+        .expect("missing syncOverlayState() after syncChromeInsets()");
+    let sync_fn = &js[fn_start..fn_start + fn_end];
+
+    assert!(
+        sync_fn.contains("\"--v3-left-inset\"") && sync_fn.contains("\"--v3-split-top-offset\""),
+        "syncChromeInsets() must write --v3-left-inset and --v3-split-top-offset to documentElement.style"
+    );
+    assert!(
+        sync_fn.contains("document.body.classList.toggle(\"v3-split-active\", !!splitActive)"),
+        "syncChromeInsets() must toggle body.v3-split-active"
+    );
+
+    // Behavioral verification of syncChromeInsets() via Node when available.
+    let probe = format!(
+        r##"
+let sbOpen = false, verticalMode = false, splitActive = false, findBarOpen = true;
+const cssProps = {{}};
+const bodyClasses = new Set(["bar-only"]);
+const ipcCalls = [];
+const document = {{
+  documentElement: {{ style: {{ setProperty: (k, v) => {{ cssProps[k] = v; }} }} }},
+  body: {{
+    classList: {{
+      contains: (c) => bodyClasses.has(c),
+      toggle: (c, f) => {{ if (f) bodyClasses.add(c); else bodyClasses.delete(c); }}
+    }}
+  }}
+}};
+const sendNativeIpc = (msg) => ipcCalls.push(msg);
+{sync_fn}
+
+syncChromeInsets();
+if (cssProps["--v3-left-inset"] !== "0px" || cssProps["--v3-split-top-offset"] !== "0px" || bodyClasses.has("v3-split-active")) {{
+  throw new Error("Unexpected default insets: " + JSON.stringify({{ cssProps, split: bodyClasses.has("v3-split-active") }}));
+}}
+
+sbOpen = true; splitActive = true;
+syncChromeInsets();
+if (cssProps["--v3-left-inset"] !== "340px" || cssProps["--v3-split-top-offset"] !== "34px" || !bodyClasses.has("v3-split-active")) {{
+  throw new Error("Unexpected sidebar+split insets: " + JSON.stringify({{ cssProps, split: bodyClasses.has("v3-split-active") }}));
+}}
+const lastSidebarIpc = ipcCalls[ipcCalls.length - 1];
+if (lastSidebarIpc.top_bar_extra_px !== 76 || lastSidebarIpc.left_sidebar_px !== 340) {{
+  throw new Error("Unexpected sidebar+split IPC: " + JSON.stringify(lastSidebarIpc));
+}}
+
+sbOpen = false; verticalMode = true; splitActive = true;
+syncChromeInsets();
+if (cssProps["--v3-left-inset"] !== "230px" || cssProps["--v3-split-top-offset"] !== "34px" || !bodyClasses.has("v3-split-active")) {{
+  throw new Error("Unexpected vertical+split insets: " + JSON.stringify({{ cssProps, split: bodyClasses.has("v3-split-active") }}));
+}}
+
+verticalMode = false; splitActive = false;
+syncChromeInsets();
+if (cssProps["--v3-left-inset"] !== "0px" || cssProps["--v3-split-top-offset"] !== "0px" || bodyClasses.has("v3-split-active")) {{
+  throw new Error("Unexpected cleared insets: " + JSON.stringify({{ cssProps, split: bodyClasses.has("v3-split-active") }}));
+}}
+"##
+    );
+    if let Ok(output) = std::process::Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-08 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+
