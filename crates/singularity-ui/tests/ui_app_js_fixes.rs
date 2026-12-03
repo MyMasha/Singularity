@@ -4447,4 +4447,228 @@ async function apiJson(url, method, payload) {{
     );
 }
 
+#[test]
+fn test_bug_20_per_tab_audio_muted_sync_and_media_control_popover_action() {
+    let js = app_js();
+
+    // 1. activeMuted must be declared once in outer scope and never shadowed inside initSingularityV3Shell
+    assert_eq!(
+        js.matches("let activeMuted = false;").count(),
+        1,
+        "activeMuted must have a single outer-scope declaration shared across __singularitySyncWeb, syncViewportToActiveTab, toggleActiveMute, and handlePopoverActionInMain"
+    );
+    let v3_body = slice_between(
+        &js,
+        "(function initSingularityV3Shell() {",
+        "window.__v3 = {",
+    );
+    assert!(
+        !v3_body.contains("let activeMuted"),
+        "initSingularityV3Shell must not shadow outer activeMuted"
+    );
+
+    // 2. __singularitySyncWeb must handle typeof msg.audio_muted === "boolean" per tab
+    let audio_sync_block = slice_between(
+        &js,
+        "if (typeof msg.audio_muted === \"boolean\") {",
+        "if (msg.drm_fallback === true) {",
+    );
+    assert!(
+        audio_sync_block.contains("targetTab.audioMuted = msg.audio_muted;"),
+        "msg.audio_muted handler must update targetTab.audioMuted"
+    );
+    assert!(
+        audio_sync_block.contains("activeMuted = msg.audio_muted;")
+            && audio_sync_block.contains("syncActiveMuteVisualState(targetTab);"),
+        "msg.audio_muted handler must sync activeMuted and mute visual state when target tab is active"
+    );
+
+    // 3. syncViewportToActiveTab and toggleActiveMute must use per-tab audioMuted
+    let sync_vp = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "function openBackgroundLazyTab(",
+    );
+    assert!(
+        sync_vp.contains("activeMuted = !!(tab && tab.audioMuted);")
+            && sync_vp.contains("syncActiveMuteVisualState(tab);"),
+        "syncViewportToActiveTab must sync activeMuted and visual mute state from active tab.audioMuted"
+    );
+
+    let toggle_mute_block = slice_between(
+        &js,
+        "toggleActiveMute: () => {",
+        "/* ============================================================================\n   * SINGULARITY SATISFYING MOTION ENGINE",
+    );
+    assert!(
+        toggle_mute_block.contains("activeTab.audioMuted = nextMuted;")
+            && toggle_mute_block.contains("cmd: \"set_tab_audio_muted\""),
+        "toggleActiveMute must toggle activeTab.audioMuted and send set_tab_audio_muted IPC"
+    );
+
+    // 4. handlePopoverActionInMain must define case "media_control":
+    let media_case = slice_between(
+        &js,
+        "case \"media_control\": {",
+        "case \"new_tab\":",
+    );
+    assert!(
+        media_case.contains("set_tab_audio_muted")
+            && media_case.contains("activateTab(tabId)")
+            && media_case.contains("closeTab(tabId)")
+            && media_case.contains("/api/media/control"),
+        "handlePopoverActionInMain case \"media_control\" must execute mute, focus, close, and media control actions"
+    );
+
+    // 5. Runtime Node behavioral test exercising actual extracted snippets
+    let sync_visual_fn = slice_between(
+        &js,
+        "function syncActiveMuteVisualState(tab) {",
+        "// `actionMode`: \"navigate\"",
+    );
+    let toggle_fn_body = slice_between(&js, "toggleActiveMute: () => {", "    };\n  })();");
+
+    let probe = format!(
+        r#"
+"use strict";
+let tabs = [
+  {{ id: 1, title: "YouTube", audioMuted: false }},
+  {{ id: 2, title: "Twitch", audioMuted: false }}
+];
+let activeTabId = 1;
+let activeMuted = false;
+const pillUpdates = [];
+const nativeCalls = [];
+const apiPosts = [];
+const activatedTabs = [];
+const closedTabs = [];
+const toasts = [];
+const mediaBtnClasses = new Set();
+const mediaBtnAttrs = {{}};
+const mediaBtn = {{
+  classList: {{
+    toggle: (cls, force) => {{
+      if (force) mediaBtnClasses.add(cls);
+      else mediaBtnClasses.delete(cls);
+    }}
+  }},
+  setAttribute: (k, v) => {{ mediaBtnAttrs[k] = v; }}
+}};
+const document = {{
+  getElementById: (id) => (id === "btn-v3-media" ? mediaBtn : null)
+}};
+const L = (en) => en;
+const getActiveTab = () => tabs.find(t => t.id === activeTabId) || tabs[0];
+const updateSingleTabPill = (t) => pillUpdates.push({{ id: t.id, muted: !!t.audioMuted }});
+const sendNativeIpc = (p) => {{ nativeCalls.push(p); return true; }};
+const apiPost = (url, body) => {{ apiPosts.push({{ url, body }}); return Promise.resolve({{ ok: true }}); }};
+const activateTab = (id) => {{
+  activeTabId = id;
+  const tab = getActiveTab();
+  activeMuted = !!(tab && tab.audioMuted);
+  syncActiveMuteVisualState(tab);
+  activatedTabs.push(id);
+}};
+const closeTab = (id) => {{ closedTabs.push(id); }};
+const showToast = (msg) => toasts.push(msg);
+
+{sync_visual_fn}
+
+function handleSyncWebAudio(msg) {{
+{audio_sync_block}
+}}
+
+const v3 = {{
+{toggle_fn_body}
+}};
+
+function dispatchMediaControl(p) {{
+  switch ("media_control") {{
+{media_case}
+  }}
+}}
+
+// A) Background tab 2 muted via __singularitySyncWeb must NOT clobber active tab 1's activeMuted
+handleSyncWebAudio({{ tab_id: 2, audio_muted: true }});
+if (tabs[1].audioMuted !== true || tabs[0].audioMuted !== false) {{
+  throw new Error("Expected tab 2 muted and tab 1 unmuted, got: " + JSON.stringify(tabs));
+}}
+if (activeMuted !== false || mediaBtnClasses.has("muted")) {{
+  throw new Error("Background tab mute must not flip activeMuted or #btn-v3-media");
+}}
+
+// B) Switching active tab to tab 2 must sync activeMuted=true & #btn-v3-media.muted
+activateTab(2);
+if (activeMuted !== true || !mediaBtnClasses.has("muted") || mediaBtnAttrs["aria-pressed"] !== "true") {{
+  throw new Error("Switching to muted tab 2 must sync activeMuted and #btn-v3-media");
+}}
+
+// C) toggleActiveMute on tab 2 must unmute tab 2 (not rely on stale global flag)
+v3.toggleActiveMute();
+if (tabs[1].audioMuted !== false || activeMuted !== false || mediaBtnClasses.has("muted")) {{
+  throw new Error("toggleActiveMute on muted tab 2 must unmute it");
+}}
+const lastMuteIpc = nativeCalls[nativeCalls.length - 1];
+if (!lastMuteIpc || lastMuteIpc.cmd !== "set_tab_audio_muted" || lastMuteIpc.tab_id !== 2 || lastMuteIpc.muted !== false) {{
+  throw new Error("Unexpected IPC from toggleActiveMute: " + JSON.stringify(lastMuteIpc));
+}}
+
+// D) Active tab sync without explicit tab_id defaults to activeTabId
+handleSyncWebAudio({{ audio_muted: true }});
+if (tabs[1].audioMuted !== true || activeMuted !== true || !mediaBtnClasses.has("muted")) {{
+  throw new Error("Omitted tab_id must apply msg.audio_muted to active tab");
+}}
+
+// E) handlePopoverActionInMain case "media_control": toggle_mute on background tab 1
+dispatchMediaControl({{ tab_id: 1, action: "toggle_mute" }});
+if (tabs[0].audioMuted !== true) throw new Error("media_control toggle_mute failed on tab 1");
+if (!nativeCalls.some(c => c.cmd === "set_tab_audio_muted" && c.tab_id === 1 && c.muted === true)) {{
+  throw new Error("media_control toggle_mute did not emit set_tab_audio_muted");
+}}
+if (!apiPosts.some(r => r.url === "/api/media/control" && r.body.tab_id === 1 && r.body.action && r.body.action.SetMuted === true)) {{
+  throw new Error("media_control toggle_mute did not POST /api/media/control SetMuted");
+}}
+
+// F) handlePopoverActionInMain case "media_control": focus_tab, play_pause, seek_rel, volume, next, close
+dispatchMediaControl({{ tab_id: 1, action: "focus_tab" }});
+if (activeTabId !== 1 || activeMuted !== true) throw new Error("media_control focus_tab did not activate tab 1");
+
+dispatchMediaControl({{ tab_id: 1, action: "play_pause" }});
+if (!apiPosts.some(r => r.url === "/api/media/control" && r.body.tab_id === 1 && r.body.action === "TogglePlayPause")) {{
+  throw new Error("media_control play_pause did not POST TogglePlayPause");
+}}
+
+dispatchMediaControl({{ tab_id: 1, action: "seek_rel", value: -10 }});
+if (!apiPosts.some(r => r.url === "/api/media/control" && r.body.action && r.body.action.SeekDelta === -10)) {{
+  throw new Error("media_control seek_rel did not POST SeekDelta");
+}}
+
+dispatchMediaControl({{ tab_id: 1, action: "volume", value: 0.45 }});
+if (!apiPosts.some(r => r.url === "/api/media/control" && r.body.action && r.body.action.SetVolume === 0.45)) {{
+  throw new Error("media_control volume did not POST SetVolume");
+}}
+
+dispatchMediaControl({{ tab_id: 1, action: "next" }});
+if (!apiPosts.some(r => r.url === "/api/media/control" && r.body.action === "NextTrack")) {{
+  throw new Error("media_control next did not POST NextTrack");
+}}
+
+dispatchMediaControl({{ tab_id: 2, action: "close" }});
+if (!closedTabs.includes(2)) throw new Error("media_control close did not close tab 2");
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run BUG-20 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-20 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
