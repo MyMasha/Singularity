@@ -13614,6 +13614,19 @@
           addSubRow(sub, L("Import passwords...", "Importer des mots de passe..."), "", () => sendPopoverAction("open_settings", { section: "vault" }, true), { iconKey: "downloads" });
         });
 
+        const faviconApiUrl = (pageUrl, iconUrl) => {
+          if (iconUrl && (/^data:/i.test(iconUrl) || iconUrl.startsWith("/"))) return iconUrl;
+          if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return "";
+          let host = "";
+          try { host = new URL(pageUrl).hostname.toLowerCase(); } catch (_) {}
+          if (!host) return "";
+          let src = "/api/favicon?host=" + encodeURIComponent(host);
+          if (iconUrl && /^https?:\/\//i.test(iconUrl)) {
+            src += "&icon=" + encodeURIComponent(iconUrl);
+          }
+          return src;
+        };
+
         addExpandRow("history", L("History", "Historique"), (sub) => {
           addSubRow(sub, L("Open History", "Ouvrir l'historique"), "Ctrl+H", () => sendPopoverAction("open_history_page", {}, true), { iconKey: "history" });
           addSubRow(sub, L("Delete last 5 minutes", "Supprimer les 5 dernières minutes"), "", () => sendPopoverAction("history_delete_range", { minutes: 5 }, true), { iconKey: "trash", danger: true });
@@ -13622,7 +13635,7 @@
           if (closedList.length > 0) {
             sub.appendChild(el("div", "sg-bm-subhdr", L("Recently closed", "Onglets récents")));
             closedList.slice(0, 8).forEach((ct, idx) => {
-              const fav = ct.faviconUrl || (ct.url ? "/api/favicon?url=" + encodeURIComponent(ct.url) : "");
+              const fav = faviconApiUrl(ct.url, ct.faviconUrl);
               addSubRow(sub, ct.title || ct.url, idx === 0 ? L("Ctrl+Shift+T", "Ctrl+Maj+T") : "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true), { faviconUrl: fav });
             });
           }
@@ -13638,7 +13651,7 @@
             sub.appendChild(el("div", "sg-bm-subhdr", L("Bookmarks", "Favoris")));
             bmList.slice(0, 18).forEach((bm) => {
               if (!bm || !bm.url) return;
-              const fav = "/api/favicon?url=" + encodeURIComponent(bm.url);
+              const fav = faviconApiUrl(bm.url);
               addSubRow(sub, bm.title || bm.url, "", () => sendPopoverAction("navigate", { url: bm.url, title: bm.title || "" }, true), { faviconUrl: fav });
             });
           }

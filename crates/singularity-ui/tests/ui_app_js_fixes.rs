@@ -1406,6 +1406,62 @@ if (saveCalls.length !== 1 || saveCalls[0].payload.active_index !== 1) {{
     );
 }
 
+#[test]
+fn test_bug_06_main_menu_favicons_use_host_query_param() {
+    let js = app_js();
+
+    // Global invariant: handle_favicon_request expects `?host=<hostname>` (and optional `&icon=`),
+    // never `?url=`, which triggers 400 Bad Request.
+    assert!(
+        !js.contains("/api/favicon?url="),
+        "app.js must never call `/api/favicon?url=` (backend requires `?host=`)"
+    );
+
+    let main_menu = slice_between(
+        &js,
+        "// --- POPOVER 9: MAIN MENU",
+        "// Section 5 — Zoom",
+    );
+    assert!(
+        main_menu.contains("new URL(pageUrl).hostname.toLowerCase()")
+            && main_menu.contains("\"/api/favicon?host=\" + encodeURIComponent(host)"),
+        "main_menu must extract lowercase hostname inside try/catch and query `/api/favicon?host=`"
+    );
+    assert!(
+        main_menu.contains("faviconApiUrl(ct.url, ct.faviconUrl)")
+            && main_menu.contains("faviconApiUrl(bm.url)"),
+        "main_menu recently closed tabs and bookmarks must both resolve favicons via faviconApiUrl"
+    );
+
+    // Behavioral Node check on extracted `faviconApiUrl` helper
+    let helper_src = slice_between(&js, "const faviconApiUrl = ", "addExpandRow(\"history\",");
+    let probe = format!(
+        r#"{helper_src}
+const cases = [
+  [faviconApiUrl("https://Example.COM/path?a=1"), "/api/favicon?host=example.com"],
+  [faviconApiUrl("http://Sub.Domain.Org:8080/x"), "/api/favicon?host=sub.domain.org"],
+  [faviconApiUrl("https://Example.COM/page", "https://cdn.example.com/i.png"), "/api/favicon?host=example.com&icon=" + encodeURIComponent("https://cdn.example.com/i.png")],
+  [faviconApiUrl("browser://settings"), ""],
+  [faviconApiUrl("not-a-valid-url"), ""],
+  [faviconApiUrl(""), ""],
+];
+for (const [actual, expected] of cases) {{
+  if (actual !== expected) {{
+    throw new Error(`faviconApiUrl mismatch: got ${{JSON.stringify(actual)}}, expected ${{JSON.stringify(expected)}}`);
+  }}
+}}
+"#
+    );
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-06 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 
 
 
