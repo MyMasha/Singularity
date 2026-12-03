@@ -467,7 +467,10 @@ pub(super) fn run_windows_frameless_browser(
     }));
 
     let launched_private = smoke_opt.is_none()
-        && std::env::args().any(|a| a == "--private" || a == "--incognito");
+        && std::env::args()
+            .skip(1)
+            .take_while(|a| a != "--")
+            .any(|a| a == "--private" || a == "--incognito");
     let track_global_process_lifecycle = smoke_opt.is_none() && !launched_private;
     let ephemeral_private_profile_dir: Option<PathBuf> = if launched_private {
         let p = std::env::temp_dir().join(format!("singularity-private-{}", std::process::id()));
@@ -496,8 +499,16 @@ pub(super) fn run_windows_frameless_browser(
                 })
         };
         let p_sess = if launched_private {
+            let has_cli_launch = shell.roaming.startup_handoff.is_some();
             WindowTabSession {
+                saved_tabs: if has_cli_launch {
+                    shell.roaming.profile.saved_tabs.clone()
+                } else {
+                    Vec::new()
+                },
+                active_tab_index: 0,
                 geometry: shell.roaming.window_geometry,
+                is_detached_handoff: has_cli_launch,
                 is_secondary_live_window: true,
                 ..Default::default()
             }
@@ -2037,6 +2048,142 @@ pub(super) fn run_windows_frameless_browser(
                                     "effective_download_dir": clean_dir
                                 }),
                             );
+                        }
+                    }
+                }
+                WinEvent::SaveFilePicked {
+                    win_id,
+                    kind,
+                    tab_id,
+                    path,
+                } => {
+                    let (is_fr, surface_mode, is_private) = shared_shell
+                        .lock()
+                        .map(|s| {
+                            (
+                                s.roaming.profile.language == "fr",
+                                s.roaming.profile.surface_mode.clone(),
+                                s.private_browsing_active,
+                            )
+                        })
+                        .unwrap_or((false, "oled".to_string(), false));
+                    if let Some(st) = windows.get_mut(&win_id) {
+                        bring_win32_window_to_front(st.window.hwnd());
+                        match kind {
+                            SaveDialogKind::PageHtml => {
+                                match validate_safe_save_output_path(&path, &["html", "htm"]) {
+                                    Ok(safe_html) => {
+                                        if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                            let mut nonce = [0u8; 16];
+                                            OsRng.fill_bytes(&mut nonce);
+                                            let request_id = hex::encode(nonce);
+                                            b.request_page_html_snapshot(&request_id);
+                                            st.pending_page_html_saves
+                                                .insert(tab_id, (request_id, safe_html));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg = if is_fr {
+                                            format!("Chemin de sauvegarde refusé : {}", err)
+                                        } else {
+                                            format!("Save path rejected: {}", err)
+                                        };
+                                        st.show_native_toast(&msg, 4200, &surface_mode, None);
+                                    }
+                                }
+                            }
+                            SaveDialogKind::PagePdf => {
+                                match validate_safe_save_output_path(&path, &["pdf"]) {
+                                    Ok(safe_pdf) => {
+                                        let has_browser =
+                                            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                                b.print_to_pdf(&safe_pdf);
+                                                true
+                                            } else {
+                                                false
+                                            };
+                                        if has_browser {
+                                            let file_name = safe_pdf
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("page.pdf")
+                                                .to_string();
+                                            let saved_path_str =
+                                                safe_pdf.to_string_lossy().into_owned();
+                                            if !is_private {
+                                                static NEXT_PDF_DL_ID: std::sync::atomic::AtomicU32 =
+                                                    std::sync::atomic::AtomicU32::new(0x7100_0001);
+                                                let synth_id = NEXT_PDF_DL_ID.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                let src_url = st
+                                                    .tab_last_urls
+                                                    .get(&tab_id)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                if let Ok(mut shell) = shared_shell.lock() {
+                                                    let _ = shell
+                                                        .core
+                                                        .download_manager
+                                                        .upsert_cef_download(
+                                                            synth_id,
+                                                            &src_url,
+                                                            &file_name,
+                                                            &saved_path_str,
+                                                            0,
+                                                            None,
+                                                            0,
+                                                            100,
+                                                            false,
+                                                            true,
+                                                            false,
+                                                            unix_now(),
+                                                        );
+                                                    let persistent = shell
+                                                        .core
+                                                        .download_manager
+                                                        .persistent_records();
+                                                    shell
+                                                        .roaming
+                                                        .schedule_save_downloads_history(
+                                                            &persistent,
+                                                        );
+                                                }
+                                                bump_state_revision();
+                                                emit_ui_sync(
+                                                    &st.ui_browser,
+                                                    &serde_json::json!({ "downloads_changed": true }),
+                                                );
+                                            }
+                                            let toast_msg = if is_fr {
+                                                format!("PDF exporté : {}", file_name)
+                                            } else {
+                                                format!("Exported PDF: {}", file_name)
+                                            };
+                                            let action = if !is_private {
+                                                Some(("reveal_download".to_string(), saved_path_str))
+                                            } else {
+                                                None
+                                            };
+                                            st.show_native_toast(
+                                                &toast_msg,
+                                                5000,
+                                                &surface_mode,
+                                                action,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg = if is_fr {
+                                            format!("Chemin PDF refusé : {}", err)
+                                        } else {
+                                            format!("PDF path rejected: {}", err)
+                                        };
+                                        st.show_native_toast(&msg, 4200, &surface_mode, None);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3667,6 +3814,136 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
+                    CefCallbackEvent::PageHtmlSnapshot {
+                        tab_id,
+                        request_id,
+                        html,
+                    } => {
+                        const MAX_PAGE_HTML_BYTES: usize = 32 * 1024 * 1024;
+                        if !html.is_empty() && html.len() <= MAX_PAGE_HTML_BYTES {
+                            let (is_fr, surface_mode, is_private) = shared_shell
+                                .lock()
+                                .map(|s| {
+                                    (
+                                        s.roaming.profile.language == "fr",
+                                        s.roaming.profile.surface_mode.clone(),
+                                        s.private_browsing_active,
+                                    )
+                                })
+                                .unwrap_or((false, "oled".to_string(), false));
+                            if let Some(st) = windows.get_mut(&wid) {
+                                let matches_pending = st
+                                    .pending_page_html_saves
+                                    .get(&tab_id)
+                                    .is_some_and(|(expected_id, _)| expected_id == &request_id);
+                                if matches_pending {
+                                    if let Some((_, target_path)) =
+                                        st.pending_page_html_saves.remove(&tab_id)
+                                    {
+                                        let target_str =
+                                            target_path.to_string_lossy().into_owned();
+                                        match validate_safe_save_output_path(
+                                            &target_str,
+                                            &["html", "htm"],
+                                        )
+                                        .and_then(|safe_path| {
+                                            atomic_write_file_safe(&safe_path, html.as_bytes())
+                                                .map(|()| safe_path)
+                                        }) {
+                                            Ok(safe_path) => {
+                                                let file_name = safe_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("page.html")
+                                                    .to_string();
+                                                let saved_path_str =
+                                                    safe_path.to_string_lossy().into_owned();
+                                                if !is_private {
+                                                    static NEXT_HTML_DL_ID: std::sync::atomic::AtomicU32 =
+                                                        std::sync::atomic::AtomicU32::new(0x7000_0001);
+                                                    let synth_id = NEXT_HTML_DL_ID.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    let src_url = st
+                                                        .tab_last_urls
+                                                        .get(&tab_id)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    let byte_len = html.len() as u64;
+                                                    if let Ok(mut shell) = shared_shell.lock() {
+                                                        let _ = shell
+                                                            .core
+                                                            .download_manager
+                                                            .upsert_cef_download(
+                                                                synth_id,
+                                                                &src_url,
+                                                                &file_name,
+                                                                &saved_path_str,
+                                                                byte_len,
+                                                                Some(byte_len),
+                                                                0,
+                                                                100,
+                                                                false,
+                                                                true,
+                                                                false,
+                                                                unix_now(),
+                                                            );
+                                                        let persistent = shell
+                                                            .core
+                                                            .download_manager
+                                                            .persistent_records();
+                                                        shell
+                                                            .roaming
+                                                            .schedule_save_downloads_history(
+                                                                &persistent,
+                                                            );
+                                                    }
+                                                    bump_state_revision();
+                                                    emit_ui_sync(
+                                                        &st.ui_browser,
+                                                        &serde_json::json!({ "downloads_changed": true }),
+                                                    );
+                                                }
+                                                let toast_msg = if is_fr {
+                                                    format!("Page enregistrée : {}", file_name)
+                                                } else {
+                                                    format!("Saved page: {}", file_name)
+                                                };
+                                                let action = if !is_private {
+                                                    Some((
+                                                        "reveal_download".to_string(),
+                                                        saved_path_str,
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                                st.show_native_toast(
+                                                    &toast_msg,
+                                                    5000,
+                                                    &surface_mode,
+                                                    action,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                let toast_msg = if is_fr {
+                                                    format!("Échec de l'enregistrement : {}", err)
+                                                } else {
+                                                    format!("Failed to save page: {}", err)
+                                                };
+                                                st.show_native_toast(
+                                                    &toast_msg,
+                                                    4500,
+                                                    &surface_mode,
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CefCallbackEvent::ContentIpc { tab_id, body } => {
                         // ContentIpc originates from untrusted web renderers: NEVER permit any
                         // privileged browser action (new_window, close_active_tab, toggle_bookmark,
@@ -4494,6 +4771,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.tab_drm_opted_out.remove(&tab_id);
                                     st.loading_tabs.remove(&tab_id);
                                     st.tab_is_loading.remove(&tab_id);
+                                    st.pending_page_html_saves.remove(&tab_id);
                                     if let Ok(mut shell) = shared_shell.lock() {
                                         shell.media_sessions.remove_tab(tab_id);
                                     }
@@ -5520,6 +5798,7 @@ pub(super) fn run_windows_frameless_browser(
                                         st.tab_cookie_mismatch_repaired_at.remove(&tab_id);
                                         st.tab_drm_pinned.remove(&tab_id);
                                         st.tab_drm_opted_out.remove(&tab_id);
+                                        st.pending_page_html_saves.remove(&tab_id);
                                         if let Some(tree) = st.split_layout.take() {
                                             let remaining = tree.close_leaf(tab_id);
                                             st.split_layout =
@@ -5681,6 +5960,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::PageContextAction { action, url, x, y } => {
+                                let mut show_copy_img_toast = false;
                                 if let Some(st) = windows.get(&wid) {
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                         match action.as_str() {
@@ -5720,11 +6000,52 @@ pub(super) fn run_windows_frameless_browser(
                                                     }
                                                 }
                                             }
+                                            "copy_image" => {
+                                                if let Some(img_url) = url
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty() && s.len() <= 8192)
+                                                {
+                                                    if !cef_runtime::is_blocked_local_ipc_url(
+                                                        img_url, bind_port,
+                                                    ) {
+                                                        if let Ok(url_json) =
+                                                            serde_json::to_string(img_url)
+                                                        {
+                                                            let js = format!(
+                                                                "(function(src){{(async function(){{try{{const drawAndCopy=(imgEl)=>new Promise((resolve,reject)=>{{try{{const w=imgEl.naturalWidth||imgEl.width||0;const h=imgEl.naturalHeight||imgEl.height||0;if(!w||!h)return reject(new Error('empty'));const c=document.createElement('canvas');c.width=w;c.height=h;const ctx=c.getContext('2d');if(!ctx)return reject(new Error('no2d'));ctx.drawImage(imgEl,0,0);c.toBlob(async(blob)=>{{try{{if(!blob)return reject(new Error('blob'));await navigator.clipboard.write([new ClipboardItem({{'image/png':blob}})]);resolve(true);}}catch(e){{reject(e);}}}},'image/png');}}catch(e){{reject(e);}}}});try{{const resp=await fetch(src,{{credentials:'include'}});if(resp.ok){{const rawBlob=await resp.blob();if(rawBlob.type==='image/png'&&navigator.clipboard&&window.ClipboardItem){{await navigator.clipboard.write([new ClipboardItem({{'image/png':rawBlob}})]);return;}}const bmpUrl=URL.createObjectURL(rawBlob);try{{const im=new Image();await new Promise((res,rej)=>{{im.onload=res;im.onerror=rej;im.src=bmpUrl;}});await drawAndCopy(im);return;}}finally{{URL.revokeObjectURL(bmpUrl);}}}}}}catch(_){{}}const imgs=Array.from(document.querySelectorAll('img'));const match=imgs.find(el=>el.currentSrc===src||el.src===src);if(match){{await drawAndCopy(match);return;}}const im2=new Image();im2.crossOrigin='anonymous';await new Promise((res,rej)=>{{im2.onload=res;im2.onerror=rej;im2.src=src;}});await drawAndCopy(im2);}}catch(_){{}}}})();}})({});",
+                                                                url_json
+                                                            );
+                                                            b.evaluate_script(&js);
+                                                            show_copy_img_toast = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             "cut" | "copy" | "paste" | "select_all" => {
                                                 b.exec_edit_command(action.as_str());
                                             }
                                             _ => {}
                                         }
+                                    }
+                                }
+                                if show_copy_img_toast {
+                                    let (is_fr, surface_mode) = shared_shell
+                                        .lock()
+                                        .map(|s| {
+                                            (
+                                                s.roaming.profile.language == "fr",
+                                                s.roaming.profile.surface_mode.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((false, "oled".to_string()));
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        let toast_msg = if is_fr {
+                                            "Image copiée dans le presse-papiers"
+                                        } else {
+                                            "Image copied to clipboard"
+                                        };
+                                        st.show_native_toast(toast_msg, 2800, &surface_mode, None);
                                     }
                                 }
                             }
@@ -6386,6 +6707,265 @@ pub(super) fn run_windows_frameless_browser(
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            UiIpcCmd::OpenNewWindowWithUrl { url } => {
+                                let trimmed = url.trim();
+                                if is_nonempty_http_url_prefix(trimmed)
+                                    && !cef_runtime::is_blocked_local_ipc_url(trimmed, bind_port)
+                                {
+                                    if let Ok(scrubbed) =
+                                        check_navigation_policy(trimmed, &shared_shell)
+                                    {
+                                        let title = scrubbed
+                                            .split("://")
+                                            .nth(1)
+                                            .and_then(|rest| rest.split('/').next())
+                                            .filter(|h| !h.is_empty())
+                                            .unwrap_or(scrubbed.as_str())
+                                            .to_string();
+                                        let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
+                                        let sess = WindowTabSession {
+                                            saved_tabs: vec![SavedTabEntry {
+                                                title,
+                                                url: scrubbed,
+                                                media_time_sec: None,
+                                                scroll_y: None,
+                                                group_id: None,
+                                                favicon_url: None,
+                                                pinned: false,
+                                            }],
+                                            saved_tab_groups: Vec::new(),
+                                            active_tab_index: 0,
+                                            geometry: WindowGeometry::default(),
+                                            is_detached_handoff: true,
+                                            is_secondary_live_window: true,
+                                            restored_windows_count: 0,
+                                        };
+                                        if let Ok((nwid, nst)) = create_browser_window(
+                                            elwt,
+                                            bind_port,
+                                            &cfg_clone,
+                                            &shared_shell,
+                                            &proxy,
+                                            &download_resolver,
+                                            sid,
+                                            sess,
+                                            None,
+                                        ) {
+                                            bring_win32_window_to_front(nst.window.hwnd());
+                                            windows.insert(nwid, nst);
+                                        }
+                                    }
+                                }
+                            }
+                            UiIpcCmd::OpenPrivateWindowWithUrl { url } => {
+                                let trimmed = url.trim();
+                                if is_nonempty_http_url_prefix(trimmed)
+                                    && !cef_runtime::is_blocked_local_ipc_url(trimmed, bind_port)
+                                {
+                                    if let Ok(scrubbed) =
+                                        check_navigation_policy(trimmed, &shared_shell)
+                                    {
+                                        let spawned =
+                                            std::env::current_exe().ok().is_some_and(|exe| {
+                                                use std::os::windows::process::CommandExt;
+                                                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                                                Command::new(exe)
+                                                    .arg("--private")
+                                                    .arg("--new-window")
+                                                    .arg("--")
+                                                    .arg(&scrubbed)
+                                                    .creation_flags(CREATE_NO_WINDOW)
+                                                    .spawn()
+                                                    .is_ok()
+                                            });
+                                        if !spawned {
+                                            let title = scrubbed
+                                                .split("://")
+                                                .nth(1)
+                                                .and_then(|rest| rest.split('/').next())
+                                                .filter(|h| !h.is_empty())
+                                                .unwrap_or(scrubbed.as_str())
+                                                .to_string();
+                                            let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
+                                            let sess = WindowTabSession {
+                                                saved_tabs: vec![SavedTabEntry {
+                                                    title,
+                                                    url: scrubbed,
+                                                    media_time_sec: None,
+                                                    scroll_y: None,
+                                                    group_id: None,
+                                                    favicon_url: None,
+                                                    pinned: false,
+                                                }],
+                                                saved_tab_groups: Vec::new(),
+                                                active_tab_index: 0,
+                                                geometry: WindowGeometry::default(),
+                                                is_detached_handoff: true,
+                                                is_secondary_live_window: true,
+                                                restored_windows_count: 0,
+                                            };
+                                            if let Ok((nwid, nst)) = create_browser_window(
+                                                elwt,
+                                                bind_port,
+                                                &cfg_clone,
+                                                &shared_shell,
+                                                &proxy,
+                                                &download_resolver,
+                                                sid,
+                                                sess,
+                                                None,
+                                            ) {
+                                                bring_win32_window_to_front(nst.window.hwnd());
+                                                windows.insert(nwid, nst);
+                                                let _ = proxy
+                                                    .send_event(WinEvent::ApplyPrivateMode(true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            UiIpcCmd::SavePage => {
+                                static SAVE_PAGE_PICKER_BUSY: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if SAVE_PAGE_PICKER_BUSY
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let active_info = windows.get(&wid).and_then(|st| {
+                                        let tid = st.active_tab_id;
+                                        if !st.tab_browsers.contains_key(&tid) {
+                                            return None;
+                                        }
+                                        let raw_title = st
+                                            .tab_last_titles
+                                            .get(&tid)
+                                            .map(String::as_str)
+                                            .filter(|t| !t.trim().is_empty())
+                                            .or_else(|| {
+                                                st.tab_last_urls
+                                                    .get(&tid)
+                                                    .and_then(|u| u.split("://").nth(1))
+                                                    .and_then(|r| r.split('/').next())
+                                                    .filter(|h| !h.is_empty())
+                                            })
+                                            .unwrap_or("page");
+                                        Some((tid, sanitize_suggested_filename(raw_title, "html")))
+                                    });
+                                    if let Some((tab_id, suggested_html)) = active_info {
+                                        let pick_proxy = proxy.clone();
+                                        if std::thread::Builder::new()
+                                            .name("singularity-save-page-picker".into())
+                                            .spawn(move || {
+                                                let picked = pick_save_file_dialog(
+                                                    &suggested_html,
+                                                    "Web Page, HTML Only (*.html;*.htm)",
+                                                    "*.html;*.htm",
+                                                    "html",
+                                                );
+                                                SAVE_PAGE_PICKER_BUSY.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                                if let Some(path) = picked {
+                                                    let _ = pick_proxy.send_event(
+                                                        WinEvent::SaveFilePicked {
+                                                            win_id: wid,
+                                                            kind: SaveDialogKind::PageHtml,
+                                                            tab_id,
+                                                            path,
+                                                        },
+                                                    );
+                                                }
+                                            })
+                                            .is_err()
+                                        {
+                                            SAVE_PAGE_PICKER_BUSY.store(
+                                                false,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                        }
+                                    } else {
+                                        SAVE_PAGE_PICKER_BUSY
+                                            .store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                            }
+                            UiIpcCmd::ExportPagePdf => {
+                                static EXPORT_PDF_PICKER_BUSY: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if EXPORT_PDF_PICKER_BUSY
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let active_info = windows.get(&wid).and_then(|st| {
+                                        let tid = st.active_tab_id;
+                                        if !st.tab_browsers.contains_key(&tid) {
+                                            return None;
+                                        }
+                                        let raw_title = st
+                                            .tab_last_titles
+                                            .get(&tid)
+                                            .map(String::as_str)
+                                            .filter(|t| !t.trim().is_empty())
+                                            .or_else(|| {
+                                                st.tab_last_urls
+                                                    .get(&tid)
+                                                    .and_then(|u| u.split("://").nth(1))
+                                                    .and_then(|r| r.split('/').next())
+                                                    .filter(|h| !h.is_empty())
+                                            })
+                                            .unwrap_or("page");
+                                        Some((tid, sanitize_suggested_filename(raw_title, "pdf")))
+                                    });
+                                    if let Some((tab_id, suggested_pdf)) = active_info {
+                                        let pick_proxy = proxy.clone();
+                                        if std::thread::Builder::new()
+                                            .name("singularity-export-pdf-picker".into())
+                                            .spawn(move || {
+                                                let picked = pick_save_file_dialog(
+                                                    &suggested_pdf,
+                                                    "PDF (*.pdf)",
+                                                    "*.pdf",
+                                                    "pdf",
+                                                );
+                                                EXPORT_PDF_PICKER_BUSY.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                                if let Some(path) = picked {
+                                                    let _ = pick_proxy.send_event(
+                                                        WinEvent::SaveFilePicked {
+                                                            win_id: wid,
+                                                            kind: SaveDialogKind::PagePdf,
+                                                            tab_id,
+                                                            path,
+                                                        },
+                                                    );
+                                                }
+                                            })
+                                            .is_err()
+                                        {
+                                            EXPORT_PDF_PICKER_BUSY.store(
+                                                false,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                        }
+                                    } else {
+                                        EXPORT_PDF_PICKER_BUSY
+                                            .store(false, std::sync::atomic::Ordering::Release);
                                     }
                                 }
                             }

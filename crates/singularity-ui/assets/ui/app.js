@@ -4146,9 +4146,10 @@
         sendNativeIpc({ cmd: "dev_tools_action", action: "toggle", dock_width_px: 0 });
         break;
       case "save_page":
-        if (window.__v3 && typeof window.__v3.executePaletteCommand === "function") {
-          window.__v3.executePaletteCommand("nav.save_page");
-        }
+        sendNativeIpc({ cmd: "save_page" });
+        break;
+      case "export_pdf":
+        sendNativeIpc({ cmd: "export_page_pdf" });
         break;
       case "open_clear_data":
         openClearDataModal();
@@ -10496,7 +10497,7 @@
             unloaded: hadUserTabs ? true : (idx !== savedActiveIdx),
             pinned: !!t.pinned,
             startPaused: !isDetachedHandoff,
-            isPrivate: false,
+            isPrivate: !!privateMode,
             drmEngine: false,
             drmService: null
           }));
@@ -12813,7 +12814,7 @@
           handleBrowserShortcut("focus_omnibar", 0);
           break;
         case "nav.save_page":
-          sendNativeIpc({ cmd: "page_context_action", action: "save_as", url: (activeTab && activeTab.url) || null });
+          sendNativeIpc({ cmd: "save_page" });
           break;
 
         // --- Tabs ---
@@ -12989,8 +12990,10 @@
           openSheet("ecosystem");
           break;
         case "page.print":
-        case "page.export_pdf":
           sendNativeIpc({ cmd: "print_page" });
+          break;
+        case "page.export_pdf":
+          sendNativeIpc({ cmd: "export_page_pdf" });
           break;
         case "page.find":
         case "page.find_in_page":
@@ -18145,6 +18148,7 @@
 
         // Section 6 — Print, Find, Reader, More tools
         addRow("print", L("Print...", "Imprimer..."), "Ctrl+P", "print_page");
+        addRow("print", L("Export as PDF...", "Exporter en PDF..."), "", "export_pdf");
         addRow("find", L("Find in page...", "Rechercher dans la page"), "Ctrl+F", "find_in_page");
         addRow("reader", L("Reader Mode", "Mode Lecture"), "", "open_reader_mode");
         addExpandRow("tools", L("More tools", "Plus d'outils"), (sub) => {
@@ -18251,12 +18255,15 @@
 
         if (linkUrl) {
           addCtxRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, active: false }, true));
+          addCtxRow(L("Open link in new window", "Ouvrir le lien dans une nouvelle fenêtre"), "", () => sendPopoverAction("open_url_new_window", { url: linkUrl }, true));
+          addCtxRow(L("Open link in private window", "Ouvrir le lien dans une fenêtre privée"), "", () => sendPopoverAction("open_url_private_window", { url: linkUrl }, true));
           addCtxRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
           hasContextualTop = true;
         }
         if (srcUrl && srcUrl !== linkUrl) {
           addCtxRow(L("Open image in new tab", "Ouvrir l'image dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: srcUrl, active: true }, true));
           addCtxRow(L("Save image as...", "Enregistrer l'image sous..."), "", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: srcUrl }, true));
+          addCtxRow(L("Copy image", "Copier l'image"), "", () => sendPopoverAction("page_ctx_action", { action: "copy_image", url: srcUrl }, true));
           addCtxRow(L("Copy image address", "Copier l'adresse de l'image"), "", () => sendPopoverAction("copy_text_value", { text: srcUrl }, true));
           hasContextualTop = true;
         }
@@ -18280,9 +18287,10 @@
         addCtxRow(L("Reload", "Actualiser"), "Ctrl+R", () => sendPopoverAction("page_ctx_action", { action: "reload" }, true));
         addCtxSep();
 
-        // Section 2 — Enregistrer sous... / Imprimer... / Caster...
-        addCtxRow(L("Save as...", "Enregistrer sous..."), "Ctrl+S", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: pageUrl }, true));
+        // Section 2 — Enregistrer sous... / Imprimer... / Exporter en PDF... / Caster...
+        addCtxRow(L("Save as...", "Enregistrer sous..."), "Ctrl+S", () => sendPopoverAction("save_page", {}, true));
         addCtxRow(L("Print...", "Imprimer..."), "Ctrl+P", () => sendPopoverAction("page_ctx_action", { action: "print" }, true));
+        addCtxRow(L("Export as PDF...", "Exporter en PDF..."), "", () => sendPopoverAction("export_pdf", {}, true));
         addCtxRow(L("Cast...", "Caster..."), "", () => sendPopoverAction("open_cast_popover", { url: pageUrl }, true));
         addCtxSep();
 
@@ -18868,13 +18876,13 @@
       const linkUrl = String(ctx.link_url || "").trim();
       const srcUrl = String(ctx.src_url || "").trim();
       const selText = String(ctx.selection_text || "").trim();
-      if (linkUrl) extraRows += 2;
-      if (srcUrl && srcUrl !== linkUrl) extraRows += 3;
+      if (linkUrl) extraRows += 4;
+      if (srcUrl && srcUrl !== linkUrl) extraRows += 4;
       if (ctx.is_editable) extraRows += 4;
       else if (selText) extraRows += 2;
       const sepCount = 4 + (extraRows > 0 ? 1 : 0);
-      const totalRows = 11 + extraRows;
-      const estHeight = Math.min(640, Math.max(360, totalRows * 32 + sepCount * 11 + 16));
+      const totalRows = 12 + extraRows;
+      const estHeight = Math.min(720, Math.max(392, totalRows * 32 + sepCount * 11 + 16));
       openFloatingPopover(null, "page_context_menu", 324, estHeight, ctx, {
         anchorX: typeof ctx.anchor_x === "number" ? ctx.anchor_x : 120,
         anchorY: typeof ctx.anchor_y === "number" ? ctx.anchor_y : 120,
@@ -19103,6 +19111,12 @@
         case "print_page":
           sendNativeIpc({ cmd: "print_page" });
           break;
+        case "save_page":
+          sendNativeIpc({ cmd: "save_page" });
+          break;
+        case "export_pdf":
+          sendNativeIpc({ cmd: "export_page_pdf" });
+          break;
         case "find_in_page":
           if (window.__v3 && window.__v3.openFindBar) window.__v3.openFindBar();
           break;
@@ -19168,6 +19182,24 @@
           if (p.url) {
             if (p.active === false) openBackgroundLazyTab(String(p.url), "");
             else createNewTab(String(p.url), "");
+          }
+          break;
+        case "open_url_new_window":
+          if (p.url) {
+            const targetUrl = String(p.url).trim();
+            if (targetUrl) {
+              if (hasNativeIpc()) sendNativeIpc({ cmd: "open_new_window_with_url", url: targetUrl });
+              else createNewTab(targetUrl, "");
+            }
+          }
+          break;
+        case "open_url_private_window":
+          if (p.url) {
+            const targetUrl = String(p.url).trim();
+            if (targetUrl) {
+              if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window_with_url", url: targetUrl });
+              else createNewTab(targetUrl, "");
+            }
           }
           break;
         case "search_text_new_tab":

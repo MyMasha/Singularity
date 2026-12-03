@@ -714,7 +714,9 @@ impl SingularityBrowserShell {
         if valid_urls.is_empty() {
             return;
         }
-        if !self.roaming.profile.restore_session && self.roaming.startup_handoff.is_none() {
+        if self.private_browsing_active
+            || (!self.roaming.profile.restore_session && self.roaming.startup_handoff.is_none())
+        {
             self.roaming.profile.saved_tabs.clear();
             self.roaming.profile.saved_tab_groups.clear();
             self.roaming.profile.active_tab_index = 0;
@@ -740,7 +742,9 @@ impl SingularityBrowserShell {
             });
         }
         self.roaming.profile.active_tab_index = first_idx;
-        if !self.roaming.profile.restore_session && self.roaming.startup_handoff.is_none() {
+        if self.private_browsing_active
+            || (!self.roaming.profile.restore_session && self.roaming.startup_handoff.is_none())
+        {
             if let Some(first) = self.roaming.profile.saved_tabs.get(first_idx) {
                 self.roaming.startup_handoff = Some(TabHandoffPayload {
                     url: first.url.clone(),
@@ -2225,5 +2229,40 @@ mod tests {
 
         // Restore clean default snapshot
         update_global_keybind_snapshot(&KeymapTable::default());
+    }
+
+    #[test]
+    fn test_feat12_private_cli_launch_urls_replace_saved_tabs_and_arm_handoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_feat12_private_cli_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shell =
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch isolated shell");
+        shell.roaming.profile.restore_session = true;
+        shell.roaming.profile.saved_tabs.push(SavedTabEntry {
+            title: "Normal Session Tab".into(),
+            url: "https://normal-session.example".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+            pinned: false,
+        });
+        shell.private_browsing_active = true;
+        shell.enqueue_cli_launch_urls(&["https://example.com/private-link?x=1".to_string()]);
+
+        assert_eq!(shell.roaming.profile.saved_tabs.len(), 1);
+        assert_eq!(
+            shell.roaming.profile.saved_tabs[0].url,
+            "https://example.com/private-link?x=1"
+        );
+        assert_eq!(shell.roaming.profile.active_tab_index, 0);
+        assert!(
+            shell.roaming.startup_handoff.is_some(),
+            "private CLI launch URL must arm startup_handoff so private windows open it immediately"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

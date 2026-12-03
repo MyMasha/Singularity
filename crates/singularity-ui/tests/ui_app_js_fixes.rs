@@ -7808,4 +7808,154 @@ if (iframeEnv.userEl.value !== "" || iframeEnv.pwEl.value !== "") {{
     );
 }
 
+#[test]
+fn test_feat_12_save_page_export_pdf_and_web_context_menu_actions() {
+    let js = app_js();
+
+    // 1. handleBrowserShortcut wires save_page -> save_page IPC and export_pdf -> export_page_pdf IPC
+    let shortcut_fn = slice_between(
+        &js,
+        "function handleBrowserShortcut(action, index) {",
+        "function closeTab(id) {",
+    );
+    assert!(
+        shortcut_fn.contains("case \"save_page\":\n        sendNativeIpc({ cmd: \"save_page\" });"),
+        "handleBrowserShortcut must dispatch save_page to native IPC cmd save_page"
+    );
+    assert!(
+        shortcut_fn
+            .contains("case \"export_pdf\":\n        sendNativeIpc({ cmd: \"export_page_pdf\" });"),
+        "handleBrowserShortcut must dispatch export_pdf to native IPC cmd export_page_pdf"
+    );
+
+    // 2. Command palette wires nav.save_page -> save_page and page.export_pdf -> export_page_pdf
+    let palette_slice = slice_between(&js, "case \"nav.save_page\":", "case \"page.find\":");
+    assert!(
+        palette_slice.contains("sendNativeIpc({ cmd: \"save_page\" });"),
+        "palette nav.save_page must invoke save_page IPC"
+    );
+    assert!(
+        palette_slice.contains("case \"page.export_pdf\":\n          sendNativeIpc({ cmd: \"export_page_pdf\" });"),
+        "palette page.export_pdf must invoke export_page_pdf IPC"
+    );
+
+    // 3. main_menu includes Export as PDF... / Exporter en PDF...
+    let main_menu = slice_between(&js, "else if (kind === \"main_menu\") {", "// --- POPOVER 10:");
+    assert!(
+        main_menu.contains("L(\"Export as PDF...\", \"Exporter en PDF...\")")
+            && main_menu.contains("\"export_pdf\""),
+        "main_menu must contain Export as PDF... / Exporter en PDF... entry"
+    );
+
+    // 4. page_context_menu includes all 3 new contextual actions + Export as PDF + Save as
+    let page_ctx = slice_between(
+        &js,
+        "else if (kind === \"page_context_menu\") {",
+        "// --- POPOVER 11B:",
+    );
+    assert!(
+        page_ctx.contains("L(\"Open link in new window\", \"Ouvrir le lien dans une nouvelle fenêtre\")")
+            && page_ctx.contains("sendPopoverAction(\"open_url_new_window\", { url: linkUrl }, true)"),
+        "page_context_menu must offer Open link in new window on linkUrl"
+    );
+    assert!(
+        page_ctx.contains("L(\"Open link in private window\", \"Ouvrir le lien dans une fenêtre privée\")")
+            && page_ctx.contains("sendPopoverAction(\"open_url_private_window\", { url: linkUrl }, true)"),
+        "page_context_menu must offer Open link in private window on linkUrl"
+    );
+    assert!(
+        page_ctx.contains("L(\"Copy image\", \"Copier l'image\")")
+            && page_ctx.contains("sendPopoverAction(\"page_ctx_action\", { action: \"copy_image\", url: srcUrl }, true)"),
+        "page_context_menu must offer Copy image on srcUrl"
+    );
+    assert!(
+        page_ctx.contains("L(\"Save as...\", \"Enregistrer sous...\")")
+            && page_ctx.contains("sendPopoverAction(\"save_page\", {}, true)"),
+        "page_context_menu Save as... must dispatch save_page"
+    );
+    assert!(
+        page_ctx.contains("L(\"Export as PDF...\", \"Exporter en PDF...\")")
+            && page_ctx.contains("sendPopoverAction(\"export_pdf\", {}, true)"),
+        "page_context_menu must offer Export as PDF... / Exporter en PDF..."
+    );
+
+    // 5. Node behavioral probe for handlePopoverActionInMain on all FEAT-12 actions
+    let pop_dispatch = slice_between(
+        &js,
+        "async function handlePopoverActionInMain(action, payload) {",
+        "case \"search_text_new_tab\":",
+    );
+    let probe = format!(
+        r##"
+const sentIpc = [];
+const createdTabs = [];
+const hasNativeIpc = () => true;
+const sendNativeIpc = (m) => sentIpc.push(m);
+const createNewTab = (u, t) => createdTabs.push([u, t]);
+const openBackgroundLazyTab = () => {{}};
+const openUrlInActiveTab = () => {{}};
+const activateTab = () => {{}};
+const closeTab = () => {{}};
+const openNewBrowserWindow = () => {{}};
+const togglePrivateMode = () => {{}};
+const openSheet = () => {{}};
+const apiPost = () => Promise.resolve({{ json: async () => ({{}}) }});
+const showToast = () => {{}};
+const reopenLastClosedTab = () => {{}};
+const clearBrowsingDataUI = () => {{}};
+const toggleNativeFullscreen = () => {{}};
+const openFloatingPopover = () => {{}};
+const byId = () => null;
+const getActiveTab = () => ({{ id: 1, url: "https://example.com" }});
+const window = {{ __v3: null }};
+const document = {{ body: {{ classList: {{ contains: () => false }}, dataset: {{}} }} }};
+const tabs = [];
+let activeTabId = 1;
+let activeMuted = false;
+let currentZoomPct = 100;
+let sidebarMode = "auto";
+let lastMainMenuPopoverPayload = null;
+let currentPopoverKind = "";
+let currentPopoverPayload = null;
+let mainMenuZoomSyncPendingAt = 0;
+
+{pop_dispatch}
+        default: break;
+      }}
+    }}
+
+(async () => {{
+  await handlePopoverActionInMain("save_page", {{}});
+  await handlePopoverActionInMain("export_pdf", {{}});
+  await handlePopoverActionInMain("open_url_new_window", {{ url: "https://example.com/win" }});
+  await handlePopoverActionInMain("open_url_private_window", {{ url: "https://example.com/priv" }});
+  await handlePopoverActionInMain("page_ctx_action", {{ action: "copy_image", url: "https://example.com/pic.png" }});
+
+  const expected = [
+    {{ cmd: "save_page" }},
+    {{ cmd: "export_page_pdf" }},
+    {{ cmd: "open_new_window_with_url", url: "https://example.com/win" }},
+    {{ cmd: "open_private_window_with_url", url: "https://example.com/priv" }},
+    {{ cmd: "page_context_action", action: "copy_image", url: "https://example.com/pic.png", x: null, y: null }}
+  ];
+  if (JSON.stringify(sentIpc) !== JSON.stringify(expected)) {{
+    throw new Error("Unexpected IPC dispatch: " + JSON.stringify(sentIpc));
+  }}
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-12 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-12 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 

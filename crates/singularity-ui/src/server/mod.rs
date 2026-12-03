@@ -70,7 +70,7 @@ mod tests;
 use favicon::*;
 pub use http::{
     cef_zoom_to_pct, classify_url_security, is_nonempty_http_url_prefix, parse_http_url_authority,
-    pct_to_cef_zoom, url_decode,
+    pct_to_cef_zoom, sanitize_suggested_filename, url_decode, validate_safe_save_output_path,
 };
 pub(crate) use http::{HttpResponse, ParsedHttpRequest};
 #[cfg(test)]
@@ -686,8 +686,7 @@ pub fn run_interactive_browser_app_with_smoke(
 
 
 /// Returns `true` if the filename stem (before the first `.`) matches a reserved Windows DOS device name.
-#[cfg(any(target_os = "windows", test))]
-fn is_windows_reserved_device_name(name: &str) -> bool {
+pub(super) fn is_windows_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim();
     let b = stem.as_bytes();
     if b.len() < 3 || b.len() > 4 || !stem.is_ascii() {
@@ -1069,33 +1068,11 @@ pub(super) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), 
     ))
 }
 
-/// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, rejecting UNC shares,
-/// Windows device namespaces (`\\.\`, `\\?\`), relative paths, parent directory traversal (`..`),
-/// Alternate Data Streams (`:`), non-PDF extensions, control characters, reserved DOS device names,
-/// missing or symlink/reparse-point parent directories, and symlink targets.
+/// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, delegating to the shared
+/// cross-platform `validate_safe_save_output_path` helper.
 #[cfg(any(target_os = "windows", test))]
 fn validate_safe_pdf_output_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    let candidate = Path::new(trimmed);
-    let file_name = candidate.file_name()?.to_str()?;
-    let is_pdf = candidate
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    if file_name.is_empty() || !is_pdf || is_windows_reserved_device_name(file_name) {
-        return None;
-    }
-    validate_safe_local_path(
-        trimmed,
-        LocalPathPolicy {
-            trim_whitespace: true,
-            strip_quotes: false,
-            reject_win_wildcards: true,
-            check_file_uri_host: false,
-            target: LocalPathTarget::OutputFile,
-        },
-    )
-    .ok()
+    validate_safe_save_output_path(raw, &["pdf"]).ok()
 }
 
 /// Fail-closed check for global Mullvad Kill-Switch / Emergency Lockdown state.

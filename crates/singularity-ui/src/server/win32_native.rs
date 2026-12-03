@@ -1028,6 +1028,134 @@ pub(super) fn pick_win32_extension_file() -> Option<String> {
     Some(String::from_utf16_lossy(&file_buf[..len]))
 }
 
+/// Opens the native Windows Save As dialog (`GetSaveFileNameW`) with the specified default filename,
+/// filter label/pattern, and default extension. Always runs on a worker thread with a null owner
+/// HWND so it never blocks the Win32/tao message loop or creates cross-thread modal deadlocks.
+pub(super) fn pick_save_file_dialog(
+    default_name: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+    default_ext: &str,
+) -> Option<String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut core::ffi::c_void,
+        h_instance: *mut core::ffi::c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const core::ffi::c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let clean_label: String = filter_label.chars().filter(|&c| c != '\0').collect();
+    let clean_pattern: String = filter_pattern.chars().filter(|&c| c != '\0').collect();
+    let filter_str = format!("{}\0{}\0\0", clean_label, clean_pattern);
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+
+    let clean_ext: String = default_ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|&c| c != '\0')
+        .collect();
+    let def_ext_w: Vec<u16> = clean_ext.encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "Save As\0".encode_utf16().collect();
+
+    let dl_dir = resolve_user_downloads_dir();
+    let initial_dir_w: Option<Vec<u16>> = if dl_dir.is_dir() {
+        Some(
+            dl_dir
+                .to_string_lossy()
+                .chars()
+                .filter(|&c| c != '\0')
+                .collect::<String>()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let mut file_buf = vec![0u16; 4096];
+    let default_wide: Vec<u16> = default_name
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .collect::<String>()
+        .encode_utf16()
+        .take(240)
+        .collect();
+    file_buf[..default_wide.len()].copy_from_slice(&default_wide);
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: initial_dir_w
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null()),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: if clean_ext.is_empty() {
+            std::ptr::null()
+        } else {
+            def_ext_w.as_ptr()
+        },
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&file_buf[..len]))
+}
+
 #[repr(C)]
 struct Win32BrowseInfoW {
     hwnd_owner: *mut core::ffi::c_void,
