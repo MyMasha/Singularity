@@ -11287,6 +11287,41 @@
       }
     }
 
+    function formatSidebarBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (!Number.isFinite(b) || b <= 0) return "0 B";
+      if (b < 1024) return b + " B";
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+      return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    }
+
+    function formatSidebarDownloadEta(totalBytes, receivedBytes, speedBps) {
+      const total = Number(totalBytes || 0);
+      const recv = Number(receivedBytes || 0);
+      const speed = Number(speedBps || 0);
+      if (!Number.isFinite(total) || !Number.isFinite(recv) || !Number.isFinite(speed)) return "";
+      if (total <= recv || speed <= 0) return "";
+      const secs = Math.max(1, Math.ceil((total - recv) / speed));
+      if (secs < 60) return "~" + secs + "s";
+      const mins = Math.floor(secs / 60);
+      const remS = secs % 60;
+      if (mins < 60) return "~" + mins + "m " + String(remS).padStart(2, "0") + "s";
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      return "~" + hrs + "h " + String(remM).padStart(2, "0") + "m";
+    }
+
+    function localizeSidebarDownloadState(stStr, missing) {
+      if (missing) return L("Deleted", "Supprimé");
+      if (stStr === "completed") return L("Completed", "Terminé");
+      if (stStr === "paused") return L("Paused", "En pause");
+      if (stStr === "canceled" || stStr === "cancelled") return L("Canceled", "Annulé");
+      if (stStr === "failed") return L("Failed", "Échec");
+      if (stStr === "queued") return L("Queued", "En attente");
+      return L("Downloading", "Téléchargement");
+    }
+
     async function renderSidebarPanel(kind) {
       const mySeq = ++sbRenderSeq;
       sbTab = kind || sbTab;
@@ -11389,14 +11424,95 @@
           const r = await apiJson("/api/history/query?limit=40");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
-          ((r && r.items) || []).forEach((h) => {
-            const row = mk("div", "omni-item");
-            const main = mk("div", "omni-item-main");
-            main.appendChild(mk("div", "omni-item-title", h.title || h.url));
-            main.appendChild(mk("div", "omni-item-sub", h.domain || h.url));
-            row.appendChild(main);
-            row.addEventListener("click", () => openSidebarUrl(h.url, h.title, false));
-            body.appendChild(row);
+          const searchInp = mk("input", "sheet-search");
+          searchInp.type = "search";
+          searchInp.placeholder = L("Search history...", "Rechercher dans l'historique...");
+          searchInp.setAttribute("aria-label", searchInp.placeholder);
+          searchInp.dataset.sbHistorySearch = "1";
+          body.appendChild(searchInp);
+
+          const listBox = mk("div", "");
+          listBox.style.cssText = "display:flex;flex-direction:column;gap:4px;";
+          body.appendChild(listBox);
+
+          let allItems = Array.isArray(r && r.items) ? r.items.slice() : [];
+          let activeItems = allItems.slice();
+          let histQuerySeq = 0;
+          let histSearchTimer = null;
+
+          const matchesHistQuery = (h, needle) => {
+            if (!needle) return true;
+            const hay = (String(h.title || "") + " " + String(h.domain || "") + " " + String(h.url || "")).toLowerCase();
+            return hay.includes(needle);
+          };
+
+          const renderHistRows = (list) => {
+            listBox.replaceChildren();
+            if (!list.length) {
+              listBox.appendChild(mk("div", "omni-item-sub", L("No history entries.", "Aucune entrée d'historique.")));
+              return;
+            }
+            list.forEach((h) => {
+              const row = mk("div", "omni-item");
+              const main = mk("div", "omni-item-main");
+              main.appendChild(mk("div", "omni-item-title", h.title || h.url || ""));
+              main.appendChild(mk("div", "omni-item-sub", h.domain || h.url || ""));
+              row.appendChild(main);
+              row.addEventListener("click", () => openSidebarUrl(h.url, h.title, true));
+
+              const delBtn = mk("button", "v3-chip-btn", "×");
+              delBtn.type = "button";
+              delBtn.title = L("Delete history entry", "Supprimer cette entrée");
+              delBtn.setAttribute("aria-label", delBtn.title);
+              const rawId = h.visit_id != null ? h.visit_id : h.id;
+              if (rawId != null) delBtn.dataset.sbHistDel = String(rawId);
+              delBtn.style.cssText = "padding:2px 7px;min-width:24px;opacity:0.75;flex-shrink:0;";
+              delBtn.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                const numId = Number(rawId);
+                let res;
+                if (rawId != null && rawId !== "" && Number.isFinite(numId)) {
+                  res = await apiJson("/api/history/delete", "POST", { id: numId, visit_ids: [numId] });
+                } else if (rawId != null && String(rawId).trim()) {
+                  res = await apiJson("/api/history/delete", "POST", { id: String(rawId).trim() });
+                } else if (h.url) {
+                  res = await apiJson("/api/history/delete_batch", "POST", { urls: [h.url] });
+                }
+                if (mySeq !== sbRenderSeq) return;
+                if (res && res.ok === false && res.error) {
+                  if (typeof showToast === "function") showToast(String(res.error));
+                  return;
+                }
+                allItems = allItems.filter((it) => it !== h);
+                activeItems = activeItems.filter((it) => it !== h);
+                const q = String(searchInp.value || "").trim().toLowerCase();
+                renderHistRows(q ? activeItems.filter((it) => matchesHistQuery(it, q)) : allItems);
+              });
+              row.appendChild(delBtn);
+              listBox.appendChild(row);
+            });
+          };
+
+          renderHistRows(allItems);
+
+          searchInp.addEventListener("input", () => {
+            const rawQ = String(searchInp.value || "").trim();
+            const q = rawQ.toLowerCase();
+            renderHistRows(q ? allItems.filter((it) => matchesHistQuery(it, q)) : allItems);
+            if (histSearchTimer) clearTimeout(histSearchTimer);
+            const qSeq = ++histQuerySeq;
+            if (!rawQ) {
+              activeItems = allItems.slice();
+              return;
+            }
+            histSearchTimer = setTimeout(async () => {
+              const sr = await apiJson("/api/history/query?q=" + encodeURIComponent(rawQ) + "&limit=40").catch(() => null);
+              if (mySeq !== sbRenderSeq || qSeq !== histQuerySeq) return;
+              if (sr && Array.isArray(sr.items)) {
+                activeItems = sr.items.slice();
+                renderHistRows(activeItems);
+              }
+            }, 150);
           });
         } else if (sbTab === "downloads") {
           const r = await apiJson("/api/downloads/list");
@@ -11413,37 +11529,135 @@
             body.appendChild(mk("div", "omni-item-sub", L("No downloads yet.", "Aucun téléchargement pour le moment.")));
           }
           recs.slice(0, 30).forEach((d) => {
+            const stStr = String(d.state || "").toLowerCase();
+            const isActive = stStr === "inprogress" || stStr === "in_progress" || stStr === "queued";
+            const isPaused = stStr === "paused";
+            const isComplete = stStr === "completed";
+            const missing = isComplete && d.file_exists === false;
+            const phase = isComplete ? "completed" : (isPaused ? "paused" : (isActive ? "active" : "other"));
+            const total = Number(d.total_bytes || 0);
+            const recv = Number(d.received_bytes != null ? d.received_bytes : (d.bytes_downloaded || 0));
+            const speedBps = Number(d.speed_bps || 0);
+            const pct = (typeof d.percent === "number" && d.percent >= 0)
+              ? Math.min(100, Math.max(0, Math.round(d.percent)))
+              : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
+
             const row = mk("div", "omni-item");
+            row.style.cssText = "flex-direction:column;align-items:stretch;gap:6px;";
+            row.dataset.sbDlId = String(d.id);
+            if (d.cef_download_id != null) row.dataset.cefId = String(d.cef_download_id);
+            row.dataset.dlPhase = phase;
+
+            const top = mk("div", "");
+            top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;";
             const main = mk("div", "omni-item-main");
             main.appendChild(mk("div", "omni-item-title", d.filename || "download"));
-            main.appendChild(mk("div", "omni-item-sub", String(d.state || "")));
-            row.appendChild(main);
+            const subParts = [];
+            if (total > 0) {
+              subParts.push(isComplete ? formatSidebarBytes(total) : (formatSidebarBytes(recv) + " / " + formatSidebarBytes(total)));
+            } else if (recv > 0) {
+              subParts.push(formatSidebarBytes(recv));
+            }
+            if (isActive && speedBps > 0) {
+              subParts.push(formatSidebarBytes(speedBps) + "/s");
+            }
+            const etaTxt = (isActive && total > recv && speedBps > 0)
+              ? formatSidebarDownloadEta(total, recv, speedBps)
+              : "";
+            if (etaTxt) subParts.push(etaTxt);
+            subParts.push(localizeSidebarDownloadState(stStr, missing));
+            main.appendChild(mk("div", "omni-item-sub sb-dl-sub", subParts.join(" · ")));
+            top.appendChild(main);
+            if (isActive || isPaused) {
+              const pctEl = mk("span", "omni-item-sub sb-dl-pct", pct + "%");
+              pctEl.style.cssText = "flex-shrink:0;font-weight:600;";
+              top.appendChild(pctEl);
+            }
+            row.appendChild(top);
+
+            if (isActive || isPaused) {
+              const bar = mk("div", "sg-dl-progress");
+              const fill = mk("div", "sg-dl-progress-fill");
+              fill.style.width = pct + "%";
+              bar.appendChild(fill);
+              row.appendChild(bar);
+            }
+
+            const runSbDlAction = async (action) => {
+              const res = await apiPost("/api/downloads/action", { id: d.id, action })
+                .then((x) => x.json().catch(() => ({})))
+                .catch(() => ({ ok: false }));
+              if (action === "open" && res && res.blocked_executable) {
+                await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).catch(() => {});
+                if (typeof showToast === "function") {
+                  showToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
+                }
+                return;
+              }
+              if (res && res.ok === false && res.error) {
+                if (typeof showToast === "function") showToast(String(res.error));
+                return;
+              }
+              if (action === "pause" || action === "resume" || action === "cancel") {
+                if (mySeq === sbRenderSeq) renderSidebarPanel("downloads");
+              }
+            };
+
             const acts = mk("div", "");
-            acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
-            if (String(d.state || "").toLowerCase() === "completed" && d.file_exists !== false) {
+            acts.style.cssText = "display:inline-flex;flex-wrap:wrap;gap:4px;flex-shrink:0;";
+            if (isActive) {
+              const bPause = mk("button", "v3-chip-btn", L("Pause", "Pause"));
+              bPause.type = "button";
+              bPause.dataset.sbDlAction = "pause";
+              bPause.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                await runSbDlAction("pause");
+              });
+              acts.appendChild(bPause);
+            }
+            if (isPaused) {
+              const bResume = mk("button", "v3-chip-btn", L("Resume", "Reprendre"));
+              bResume.type = "button";
+              bResume.dataset.sbDlAction = "resume";
+              bResume.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                await runSbDlAction("resume");
+              });
+              acts.appendChild(bResume);
+            }
+            if (isActive || isPaused) {
+              const bCancel = mk("button", "v3-chip-btn", L("Cancel", "Annuler"));
+              bCancel.type = "button";
+              bCancel.dataset.sbDlAction = "cancel";
+              bCancel.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                await runSbDlAction("cancel");
+              });
+              acts.appendChild(bCancel);
+            }
+            if (isComplete && d.file_exists !== false) {
               const bOpen = mk("button", "v3-chip-btn", L("Open", "Ouvrir"));
+              bOpen.type = "button";
+              bOpen.dataset.sbDlAction = "open";
               bOpen.addEventListener("click", async (ev) => {
                 ev.stopPropagation();
-                const res = await apiPost("/api/downloads/action", { id: d.id, action: "open" }).then(x => x.json().catch(() => ({}))).catch(() => ({ ok: false }));
-                if (res && res.blocked_executable) {
-                  await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).catch(() => {});
-                  showToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
-                } else if (res && res.ok === false && res.error) {
-                  showToast(String(res.error));
-                }
+                await runSbDlAction("open");
               });
               acts.appendChild(bOpen);
             }
             if (d.file_exists !== false && d.destination_path) {
               const bRev = mk("button", "v3-chip-btn", L("Folder", "Dossier"));
+              bRev.type = "button";
+              bRev.dataset.sbDlAction = "reveal";
               bRev.addEventListener("click", async (ev) => {
                 ev.stopPropagation();
-                const res = await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).then(x => x.json().catch(() => ({}))).catch(() => ({ ok: false }));
-                if (res && res.ok === false && res.error) showToast(String(res.error));
+                await runSbDlAction("reveal");
               });
               acts.appendChild(bRev);
             }
-            row.appendChild(acts);
+            if (acts.children.length > 0) {
+              row.appendChild(acts);
+            }
             body.appendChild(row);
           });
         } else if (sbTab === "reading") {
@@ -11711,6 +11925,58 @@
         if (mySeq !== sbRenderSeq) return;
         body.textContent = String(e);
       }
+    }
+
+    function patchSidebarDownloadInPlace(upd) {
+      if (!upd || typeof upd !== "object") return false;
+      if ((typeof sbOpen !== "undefined" && !sbOpen) || sbTab !== "downloads") return false;
+      const body = byId("v3-sb-body");
+      if (!body || typeof body.querySelectorAll !== "function") return false;
+      const targetId = upd.id != null ? String(upd.id) : "";
+      const targetCefId = upd.cef_download_id != null ? String(upd.cef_download_id) : "";
+      let row = null;
+      const rows = body.querySelectorAll(".omni-item[data-sb-dl-id]");
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if ((targetId && r.dataset.sbDlId === targetId) || (targetCefId && r.dataset.cefId === targetCefId)) {
+          row = r;
+          break;
+        }
+      }
+      const stStr = String(upd.state || (upd.is_complete ? "completed" : (upd.is_canceled ? "canceled" : (upd.is_paused ? "paused" : "inprogress")))).toLowerCase();
+      const nextPhase = stStr === "completed"
+        ? "completed"
+        : (stStr === "paused"
+          ? "paused"
+          : ((stStr === "inprogress" || stStr === "in_progress" || stStr === "queued") ? "active" : "other"));
+      if (!row || row.dataset.dlPhase !== nextPhase || (nextPhase !== "active" && nextPhase !== "paused")) {
+        renderSidebarPanel("downloads");
+        return false;
+      }
+      const total = Number(upd.total_bytes || 0);
+      const recv = Number(upd.received_bytes != null ? upd.received_bytes : (upd.bytes_downloaded || 0));
+      const speedBps = Number(upd.speed_bps || 0);
+      const pct = (typeof upd.percent === "number" && upd.percent >= 0)
+        ? Math.min(100, Math.max(0, Math.round(upd.percent)))
+        : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
+      const pctEl = row.querySelector(".sb-dl-pct");
+      if (pctEl) pctEl.textContent = pct + "%";
+      const fillEl = row.querySelector(".sg-dl-progress-fill");
+      if (fillEl) fillEl.style.width = pct + "%";
+      const subEl = row.querySelector(".sb-dl-sub");
+      if (subEl) {
+        const parts = [];
+        if (total > 0) parts.push(formatSidebarBytes(recv) + " / " + formatSidebarBytes(total));
+        else if (recv > 0) parts.push(formatSidebarBytes(recv));
+        if (nextPhase === "active" && speedBps > 0) parts.push(formatSidebarBytes(speedBps) + "/s");
+        const etaTxt = (nextPhase === "active" && total > recv && speedBps > 0)
+          ? formatSidebarDownloadEta(total, recv, speedBps)
+          : "";
+        if (etaTxt) parts.push(etaTxt);
+        parts.push(localizeSidebarDownloadState(stStr, false));
+        subEl.textContent = parts.join(" · ");
+      }
+      return true;
     }
 
     function setSidebarOpen(nextOpen) {
@@ -12416,6 +12682,7 @@
       isSidebarOpen: () => !!sbOpen,
       syncSidebarModeFromRegistry,
       maybeAutoCollapseSidebar,
+      onDownloadUpdate: patchSidebarDownloadInPlace,
       toggleVerticalTabs,
       toggleSplitView,
       syncSplitBarTabs,
@@ -13255,6 +13522,22 @@
       return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
     }
 
+    function formatDownloadEta(totalBytes, receivedBytes, speedBps) {
+      const total = Number(totalBytes || 0);
+      const recv = Number(receivedBytes || 0);
+      const speed = Number(speedBps || 0);
+      if (!Number.isFinite(total) || !Number.isFinite(recv) || !Number.isFinite(speed)) return "";
+      if (total <= recv || speed <= 0) return "";
+      const secs = Math.max(1, Math.ceil((total - recv) / speed));
+      if (secs < 60) return "~" + secs + "s";
+      const mins = Math.floor(secs / 60);
+      const remS = secs % 60;
+      if (mins < 60) return "~" + mins + "m " + String(remS).padStart(2, "0") + "s";
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      return "~" + hrs + "h " + String(remM).padStart(2, "0") + "m";
+    }
+
     function isDomainInList(domain, list) {
       if (!domain || !Array.isArray(list)) return false;
       const d = domain.toLowerCase().replace(/^www\./, "");
@@ -13432,16 +13715,21 @@
       if (fillEl) fillEl.style.width = pct + "%";
       const subEl = card.querySelector(".sg-dl-sub");
       if (subEl) {
-        const speedTxt = (nextPhase === "active" && Number(upd.speed_bps || 0) > 0)
-          ? ` · ${formatBytesShort(upd.speed_bps)}/s`
+        const speedBps = Number(upd.speed_bps || 0);
+        const speedTxt = (nextPhase === "active" && speedBps > 0)
+          ? ` · ${formatBytesShort(speedBps)}/s`
           : "";
+        const etaRaw = (nextPhase === "active" && total > recv && speedBps > 0)
+          ? formatDownloadEta(total, recv, speedBps)
+          : "";
+        const etaTxt = etaRaw ? ` · ${etaRaw}` : "";
         const sizeTxt = total > 0
           ? `${formatBytesShort(recv)} / ${formatBytesShort(total)}`
           : formatBytesShort(recv);
         const stateLbl = nextPhase === "paused"
           ? L("Paused", "En pause")
           : L("Downloading", "Téléchargement");
-        subEl.textContent = `${sizeTxt}${speedTxt} · ${stateLbl}`;
+        subEl.textContent = `${sizeTxt}${speedTxt}${etaTxt} · ${stateLbl}`;
       }
       return true;
     }
@@ -13471,6 +13759,9 @@
         const key = String(upd.id || upd.cef_download_id || upd.filename || "dl");
         activeDownloadsMap.set(key, upd);
         syncDownloadsRing();
+        if (window.__v3 && typeof window.__v3.onDownloadUpdate === "function") {
+          window.__v3.onDownloadUpdate(upd);
+        }
       }
       if (getOpenDownloadsPopoverRoot()) {
         if (patchDownloadCardInPlace(upd)) return;
@@ -14362,11 +14653,18 @@
             }
             main.appendChild(titleRow);
 
-            const speedTxt = (isActive && d.speed_bps > 0) ? ` · ${formatBytesShort(d.speed_bps)}/s` : "";
-            const sizeTxt = d.total_bytes > 0
-              ? (isComplete ? formatBytesShort(d.total_bytes) : `${formatBytesShort(d.received_bytes)} / ${formatBytesShort(d.total_bytes)}`)
-              : formatBytesShort(d.received_bytes || d.bytes_downloaded || 0);
-            main.appendChild(el("div", "sg-dl-sub", `${sizeTxt}${speedTxt} · ${localizeState(stStr, missing)}`));
+            const totalBytes = Number(d.total_bytes || 0);
+            const recvBytes = Number(d.received_bytes != null ? d.received_bytes : (d.bytes_downloaded || 0));
+            const speedBps = Number(d.speed_bps || 0);
+            const speedTxt = (isActive && speedBps > 0) ? ` · ${formatBytesShort(speedBps)}/s` : "";
+            const etaRaw = (isActive && totalBytes > recvBytes && speedBps > 0)
+              ? formatDownloadEta(totalBytes, recvBytes, speedBps)
+              : "";
+            const etaTxt = etaRaw ? ` · ${etaRaw}` : "";
+            const sizeTxt = totalBytes > 0
+              ? (isComplete ? formatBytesShort(totalBytes) : `${formatBytesShort(recvBytes)} / ${formatBytesShort(totalBytes)}`)
+              : formatBytesShort(recvBytes);
+            main.appendChild(el("div", "sg-dl-sub", `${sizeTxt}${speedTxt}${etaTxt} · ${localizeState(stStr, missing)}`));
 
             if (isActive || isPaused) {
               const bar = el("div", "sg-dl-progress");

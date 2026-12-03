@@ -2198,6 +2198,21 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     } else {
         "Delete last 15 min"
     };
+    let del_60m_lbl = if is_fr {
+        "Dernière heure (60 min)"
+    } else {
+        "Last hour (60 min)"
+    };
+    let del_1440m_lbl = if is_fr {
+        "Dernières 24 heures (1440 min)"
+    } else {
+        "Last 24 hours (1440 min)"
+    };
+    let del_10080m_lbl = if is_fr {
+        "7 derniers jours (10080 min)"
+    } else {
+        "Last 7 days (10080 min)"
+    };
     let clear_data_lbl = if is_fr {
         "Supprimer les données de navigation"
     } else {
@@ -2419,7 +2434,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
 }
 .sg-hist-row {
   display: grid;
-  grid-template-columns: 22px 50px 24px minmax(0, 1fr) auto 28px;
+  grid-template-columns: 22px 50px 24px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
@@ -2491,7 +2506,13 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   text-overflow: ellipsis;
   max-width: 240px;
 }
-.sg-hist-row-del {
+.sg-hist-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sg-hist-row-del,
+.sg-hist-row-del-site {
   width: 26px;
   height: 26px;
   border-radius: 7px;
@@ -2506,8 +2527,11 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   transition: opacity 120ms ease, color 120ms ease, background 120ms ease, border-color 120ms ease;
 }
 .sg-hist-row:hover .sg-hist-row-del,
-.sg-hist-row-del:focus-visible { opacity: 1; }
-.sg-hist-row-del:hover {
+.sg-hist-row-del:focus-visible,
+.sg-hist-row:hover .sg-hist-row-del-site,
+.sg-hist-row-del-site:focus-visible { opacity: 1; }
+.sg-hist-row-del:hover,
+.sg-hist-row-del-site:hover {
   color: var(--danger);
   background: rgba(239, 68, 68, 0.14);
   border-color: rgba(239, 68, 68, 0.36);
@@ -2584,7 +2608,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   .sg-hist-layout { grid-template-columns: 1fr; }
   .sg-hist-sidebar { position: static; }
   .sg-hist-row {
-    grid-template-columns: 20px 44px 22px minmax(0, 1fr) 26px;
+    grid-template-columns: 20px 44px 22px minmax(0, 1fr) auto;
   }
   .sg-hist-domain { display: none; }
 }
@@ -2626,6 +2650,30 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
           <polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
         </svg>
         <span>{del_15m_lbl}</span>
+      </span>
+    </button>
+    <button id="sg-hist-del-60m" class="sg-hist-nav-btn" type="button" data-hist-purge-mins="60">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline>
+        </svg>
+        <span>{del_60m_lbl}</span>
+      </span>
+    </button>
+    <button id="sg-hist-del-1440m" class="sg-hist-nav-btn" type="button" data-hist-purge-mins="1440">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline>
+        </svg>
+        <span>{del_1440m_lbl}</span>
+      </span>
+    </button>
+    <button id="sg-hist-del-10080m" class="sg-hist-nav-btn" type="button" data-hist-purge-mins="10080">
+      <span class="sg-hist-nav-l">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line>
+        </svg>
+        <span>{del_10080m_lbl}</span>
       </span>
     </button>
     <div class="sg-hist-sep"></div>
@@ -2680,6 +2728,9 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
         all_hist_lbl = html_escape(all_hist_lbl),
         del_5m_lbl = html_escape(del_5m_lbl),
         del_15m_lbl = html_escape(del_15m_lbl),
+        del_60m_lbl = html_escape(del_60m_lbl),
+        del_1440m_lbl = html_escape(del_1440m_lbl),
+        del_10080m_lbl = html_escape(del_10080m_lbl),
         clear_data_lbl = html_escape(clear_data_lbl),
         search_ph = html_escape(search_ph),
         del_filtered_lbl = html_escape(del_filtered_lbl),
@@ -2716,6 +2767,13 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     clearedToast: "Données de navigation supprimées",
     purged5m: "Historique des 5 dernières minutes supprimé",
     purged15m: "Historique des 15 dernières minutes supprimé",
+    purged60m: "Historique de la dernière heure supprimé",
+    purged1440m: "Historique des dernières 24 heures supprimé",
+    purged10080m: "Historique des 7 derniers jours supprimé",
+    deleteSite: "Supprimer tout de ce site",
+    purgedSite: "Historique supprimé pour {domain}",
+    confirmDeleteSiteTitle: "Supprimer tout de ce site ?",
+    confirmDeleteSiteDesc: "Toutes les entrées d'historique enregistrées pour {domain} seront définitivement supprimées.",
     confirmClearTitle: "Supprimer les données de navigation ?",
     confirmClearDesc: "Tout l'historique local de navigation sera définitivement effacé.",
     confirmFilteredTitle: "Supprimer les résultats filtrés ?",
@@ -2739,6 +2797,13 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     clearedToast: "Browsing data cleared",
     purged5m: "Deleted last 5 minutes of history",
     purged15m: "Deleted last 15 minutes of history",
+    purged60m: "Deleted last hour of history",
+    purged1440m: "Deleted last 24 hours of history",
+    purged10080m: "Deleted last 7 days of history",
+    deleteSite: "Delete all from this site",
+    purgedSite: "Deleted history for {domain}",
+    confirmDeleteSiteTitle: "Delete all from this site?",
+    confirmDeleteSiteDesc: "All recorded browsing history entries for {domain} will be permanently removed.",
     confirmClearTitle: "Clear browsing data?",
     confirmClearDesc: "All local browsing history entries will be permanently removed.",
     confirmFilteredTitle: "Delete filtered results?",
@@ -2755,6 +2820,9 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   const navAllBtn = document.getElementById("sg-hist-nav-all");
   const del5mBtn = document.getElementById("sg-hist-del-5m");
   const del15mBtn = document.getElementById("sg-hist-del-15m");
+  const del60mBtn = document.getElementById("sg-hist-del-60m");
+  const del1440mBtn = document.getElementById("sg-hist-del-1440m");
+  const del10080mBtn = document.getElementById("sg-hist-del-10080m");
   const clearAllBtn = document.getElementById("sg-hist-clear-all");
   const floatBarEl = document.getElementById("sg-hist-floatbar");
   const floatCountEl = document.getElementById("sg-hist-float-count");
@@ -3031,6 +3099,42 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
         domEl.title = it.url || dom;
         row.appendChild(domEl);
 
+        const actionsEl = document.createElement("div");
+        actionsEl.className = "sg-hist-row-actions";
+
+        if (dom) {
+          const siteDelBtn = document.createElement("button");
+          siteDelBtn.type = "button";
+          siteDelBtn.className = "sg-hist-row-del-site";
+          siteDelBtn.setAttribute("data-hist-del-site", dom);
+          const siteLbl = T.deleteSite + " (" + dom + ")";
+          siteDelBtn.setAttribute("aria-label", siteLbl);
+          siteDelBtn.title = siteLbl;
+          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("width", "13");
+          svg.setAttribute("height", "13");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "2");
+          svg.setAttribute("stroke-linecap", "round");
+          svg.setAttribute("stroke-linejoin", "round");
+          svg.setAttribute("aria-hidden", "true");
+          const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          c.setAttribute("cx", "12");
+          c.setAttribute("cy", "12");
+          c.setAttribute("r", "10");
+          const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+          l.setAttribute("x1", "4.93");
+          l.setAttribute("y1", "4.93");
+          l.setAttribute("x2", "19.07");
+          l.setAttribute("y2", "19.07");
+          svg.appendChild(c);
+          svg.appendChild(l);
+          siteDelBtn.appendChild(svg);
+          actionsEl.appendChild(siteDelBtn);
+        }
+
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "sg-hist-row-del";
@@ -3038,7 +3142,8 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
         delBtn.setAttribute("aria-label", T.deleteItem);
         delBtn.title = T.deleteItem;
         delBtn.textContent = "×";
-        row.appendChild(delBtn);
+        actionsEl.appendChild(delBtn);
+        row.appendChild(actionsEl);
 
         listEl.appendChild(row);
       });
@@ -3113,6 +3218,15 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     }
   }
 
+  function purgeToastForMinutes(minutes) {
+    if (minutes === 5) return T.purged5m;
+    if (minutes === 15) return T.purged15m;
+    if (minutes === 60) return T.purged60m;
+    if (minutes === 1440) return T.purged1440m;
+    if (minutes === 10080) return T.purged10080m;
+    return T.clearedToast;
+  }
+
   async function purgeLastMinutes(minutes) {
     const nowUnix = Math.floor(Date.now() / 1000);
     const cutoffUnix = Math.max(0, nowUnix - minutes * 60);
@@ -3128,7 +3242,22 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     if (res && res.ok) {
       selectedKeys.clear();
       lastCheckedIdx = -1;
-      showToast(minutes === 5 ? T.purged5m : T.purged15m);
+      showToast(purgeToastForMinutes(minutes));
+      await loadHistory(false);
+    }
+  }
+
+  async function deleteSiteHistory(domain) {
+    const dom = String(domain || "").trim();
+    if (!dom) return;
+    const res = await sgInternalApi("POST", "/api/history/delete", {
+      domain: dom,
+    });
+    if (res && res.ok) {
+      const removed = (res.data && typeof res.data.removed === "number") ? res.data.removed : 0;
+      selectedKeys.clear();
+      lastCheckedIdx = -1;
+      showToast(T.purgedSite.replace("{domain}", dom) + (removed > 0 ? (" (" + removed + ")") : ""));
       await loadHistory(false);
     }
   }
@@ -3152,6 +3281,18 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
     if (moreBtn) {
       moreBtn.disabled = true;
       await loadHistory(true);
+      return;
+    }
+    const delSiteBtn = ev.target.closest("[data-hist-del-site]");
+    if (delSiteBtn) {
+      const dom = (delSiteBtn.getAttribute("data-hist-del-site") || "").trim();
+      if (dom) {
+        openConfirmModal(
+          T.confirmDeleteSiteTitle,
+          T.confirmDeleteSiteDesc.replace("{domain}", dom),
+          async () => { await deleteSiteHistory(dom); }
+        );
+      }
       return;
     }
     const delBtn = ev.target.closest("[data-hist-del-one]");
@@ -3210,6 +3351,15 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   }
   if (del15mBtn) {
     del15mBtn.addEventListener("click", () => purgeLastMinutes(15));
+  }
+  if (del60mBtn) {
+    del60mBtn.addEventListener("click", () => purgeLastMinutes(60));
+  }
+  if (del1440mBtn) {
+    del1440mBtn.addEventListener("click", () => purgeLastMinutes(1440));
+  }
+  if (del10080mBtn) {
+    del10080mBtn.addEventListener("click", () => purgeLastMinutes(10080));
   }
 
   if (navAllBtn) {
@@ -4968,6 +5118,73 @@ mod tests {
                     Err(e) => panic!("failed to launch node --check: {e}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_feat09_history_brave_time_ranges_and_per_site_delete() {
+        for (lang, expected_60m, expected_24h, expected_7d, expected_site_lbl) in [
+            (
+                "fr",
+                "Dernière heure (60 min)",
+                "Dernières 24 heures (1440 min)",
+                "7 derniers jours (10080 min)",
+                "Supprimer tout de ce site",
+            ),
+            (
+                "en",
+                "Last hour (60 min)",
+                "Last 24 hours (1440 min)",
+                "Last 7 days (10080 min)",
+                "Delete all from this site",
+            ),
+        ] {
+            let mut ctx = InternalPageContext::default();
+            ctx.language = lang.into();
+            ctx.api_token = "tok_feat09".into();
+
+            let html = render_internal_page_html("browser://history", &ctx)
+                .expect("browser://history must render");
+
+            // Existing 5m / 15m / clear-all controls remain intact
+            assert!(html.contains("id=\"sg-hist-del-5m\""));
+            assert!(html.contains("id=\"sg-hist-del-15m\""));
+            assert!(html.contains("id=\"sg-hist-clear-all\""));
+
+            // Brave standard time ranges: 60 min, 24h (1440 min), 7d (10080 min)
+            assert!(html.contains("id=\"sg-hist-del-60m\""));
+            assert!(html.contains("data-hist-purge-mins=\"60\""));
+            assert!(html.contains(expected_60m));
+            assert!(html.contains("id=\"sg-hist-del-1440m\""));
+            assert!(html.contains("data-hist-purge-mins=\"1440\""));
+            assert!(html.contains(expected_24h));
+            assert!(html.contains("id=\"sg-hist-del-10080m\""));
+            assert!(html.contains("data-hist-purge-mins=\"10080\""));
+            assert!(html.contains(expected_7d));
+
+            // Wired to purgeLastMinutes -> /api/history/delete_range
+            assert!(html.contains("purgeLastMinutes(60)"));
+            assert!(html.contains("purgeLastMinutes(1440)"));
+            assert!(html.contains("purgeLastMinutes(10080)"));
+            assert!(html.contains("sgInternalApi(\"POST\", \"/api/history/delete_range\""));
+
+            // Per-site deletion button, confirmation modal, POST /api/history/delete { domain }, refresh
+            assert!(html.contains("data-hist-del-site"));
+            assert!(html.contains("sg-hist-row-del-site"));
+            assert!(html.contains(expected_site_lbl));
+            assert!(html.contains("async function deleteSiteHistory(domain)"));
+            let del_site_start = html
+                .find("async function deleteSiteHistory(domain)")
+                .expect("deleteSiteHistory must exist");
+            let del_site_body = &html[del_site_start..del_site_start + 520];
+            assert!(del_site_body.contains("sgInternalApi(\"POST\", \"/api/history/delete\""));
+            assert!(del_site_body.contains("domain: dom"));
+            assert!(del_site_body.contains("await loadHistory(false)"));
+            assert!(html.contains("openConfirmModal(\n          T.confirmDeleteSiteTitle"));
+            assert!(
+                !html.contains("innerHTML"),
+                "browser://history must stay HTML-safe without innerHTML"
+            );
         }
     }
 }

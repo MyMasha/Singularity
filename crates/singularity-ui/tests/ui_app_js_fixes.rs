@@ -5033,4 +5033,369 @@ if (!offEnabled || offEnabled.body.val !== "false") {{
     );
 }
 
+#[test]
+fn test_feat09_downloads_eta_and_rich_sidebar_history_downloads() {
+    let js = app_js();
+
+    let eta_helpers = slice_between(
+        &js,
+        "function formatBytesShort(bytes) {",
+        "function isDomainInList(domain, list) {",
+    );
+    let patch_dl = slice_between(
+        &js,
+        "function patchDownloadCardInPlace(upd) {",
+        "function flushDownloadsPopoverRender() {",
+    );
+    let dl_popover = slice_between(
+        &js,
+        "const totalBytes = Number(d.total_bytes || 0);",
+        "if (isActive || isPaused) {\n              const bar = el(\"div\", \"sg-dl-progress\");",
+    );
+    let sb_block = slice_between(&js, "let sbRenderSeq = 0;", "function toggleSidebar()");
+
+    assert!(
+        dl_popover.contains("formatDownloadEta(totalBytes, recvBytes, speedBps)"),
+        "downloads popover must compute ETA via formatDownloadEta"
+    );
+    assert!(
+        js.contains("window.__v3.onDownloadUpdate(upd)"),
+        "window.__sgOnDownloadUpdate must forward live download updates to sidebar"
+    );
+
+    let probe = format!(
+        r##"
+"use strict";
+
+function makeEl(tag) {{
+  const el = {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    dataset: {{}},
+    attrs: {{}},
+    style: {{}},
+    children: [],
+    listeners: {{}},
+    value: "",
+    type: "",
+    title: "",
+    _text: "",
+    get textContent() {{
+      if (this.children.length > 0) return this.children.map((c) => c.textContent).join(" ");
+      return this._text;
+    }},
+    set textContent(v) {{
+      this.children = [];
+      this._text = String(v == null ? "" : v);
+    }},
+    classList: {{
+      _set: new Set(),
+      toggle(c, force) {{
+        if (force === undefined) {{
+          if (this._set.has(c)) this._set.delete(c);
+          else this._set.add(c);
+        }} else if (force) {{
+          this._set.add(c);
+        }} else {{
+          this._set.delete(c);
+        }}
+      }},
+      contains(c) {{ return this._set.has(c); }}
+    }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    appendChild(child) {{ this.children.push(child); return child; }},
+    replaceChildren(...nodes) {{
+      this._text = "";
+      this.children = nodes.slice();
+    }},
+    addEventListener(ev, fn) {{
+      if (!this.listeners[ev]) this.listeners[ev] = [];
+      this.listeners[ev].push(fn);
+    }},
+    async dispatch(evName, extra) {{
+      const fns = this.listeners[evName] || [];
+      let stopped = false;
+      const ev = Object.assign({{
+        stopPropagation() {{ stopped = true; }},
+        preventDefault() {{}}
+      }}, extra || {{}});
+      for (const fn of fns) {{
+        await fn(ev);
+      }}
+      return stopped;
+    }},
+    findAll(pred, out = []) {{
+      if (pred(this)) out.push(this);
+      for (const c of this.children) c.findAll(pred, out);
+      return out;
+    }},
+    querySelectorAll(sel) {{
+      if (sel === ".sg-dl-card[data-dl-id]") {{
+        return this.findAll((n) => n.className.split(/\s+/).includes("sg-dl-card") && n.dataset.dlId != null);
+      }}
+      if (sel === ".omni-item[data-sb-dl-id]") {{
+        return this.findAll((n) => n.className.split(/\s+/).includes("omni-item") && n.dataset.sbDlId != null);
+      }}
+      if (sel.startsWith(".")) {{
+        const cls = sel.slice(1);
+        return this.findAll((n) => n.className.split(/\s+/).includes(cls));
+      }}
+      return [];
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] || null;
+    }}
+  }};
+  return el;
+}}
+
+const L = (en, fr) => en;
+const popRoot = makeEl("div");
+const getOpenDownloadsPopoverRoot = () => popRoot;
+
+{eta_helpers}
+{patch_dl}
+
+// === 1. Downloads ETA formatting (~12s, ~2m 10s, ~1h 05m, empty when invalid) ===
+if (formatDownloadEta(22000, 10000, 1000) !== "~12s") {{
+  throw new Error("Expected ~12s, got: " + formatDownloadEta(22000, 10000, 1000));
+}}
+if (formatDownloadEta(230000, 100000, 1000) !== "~2m 10s") {{
+  throw new Error("Expected ~2m 10s, got: " + formatDownloadEta(230000, 100000, 1000));
+}}
+if (formatDownloadEta(4000000, 100000, 1000) !== "~1h 05m") {{
+  throw new Error("Expected ~1h 05m, got: " + formatDownloadEta(4000000, 100000, 1000));
+}}
+if (formatDownloadEta(1000, 1000, 500) !== "" || formatDownloadEta(2000, 500, 0) !== "") {{
+  throw new Error("Expected empty ETA when complete or zero speed");
+}}
+
+// === 2. patchDownloadCardInPlace updates progress + ETA in popover card ===
+const card = makeEl("div");
+card.className = "sg-dl-card";
+card.dataset.dlId = "42";
+card.dataset.dlPhase = "active";
+const pctEl = makeEl("span"); pctEl.className = "sg-dl-pct";
+const fillEl = makeEl("div"); fillEl.className = "sg-dl-progress-fill";
+const subEl = makeEl("div"); subEl.className = "sg-dl-sub";
+card.appendChild(pctEl);
+card.appendChild(fillEl);
+card.appendChild(subEl);
+popRoot.appendChild(card);
+
+const patched = patchDownloadCardInPlace({{
+  id: 42,
+  state: "InProgress",
+  total_bytes: 230000,
+  received_bytes: 100000,
+  speed_bps: 1000,
+  percent: 43
+}});
+if (!patched) throw new Error("Expected patchDownloadCardInPlace to return true");
+if (pctEl.textContent !== "43%" || fillEl.style.width !== "43%") {{
+  throw new Error("Expected 43% progress update, got " + pctEl.textContent + " / " + fillEl.style.width);
+}}
+if (!subEl.textContent.includes("~2m 10s") || !subEl.textContent.includes("Downloading")) {{
+  throw new Error("Expected ETA ~2m 10s in popover subtitle, got: " + subEl.textContent);
+}}
+
+// Paused phase omits ETA
+card.dataset.dlPhase = "paused";
+const patchedPaused = patchDownloadCardInPlace({{
+  id: 42,
+  state: "Paused",
+  total_bytes: 230000,
+  received_bytes: 100000,
+  speed_bps: 1000,
+  percent: 43
+}});
+if (!patchedPaused || subEl.textContent.includes("~")) {{
+  throw new Error("Paused card must omit ETA, got: " + subEl.textContent);
+}}
+
+// === 3. Sidebar History & Downloads behavioral tests ===
+const bodyEl = makeEl("div");
+const tabBtns = ["bookmarks", "history", "downloads", "reading", "notes", "collections"].map((name) => {{
+  const b = makeEl("button");
+  b.dataset.sb = name;
+  return b;
+}});
+const document = {{
+  body: makeEl("body"),
+  createElement: (tag) => makeEl(tag),
+  getElementById: (id) => (id === "v3-sb-body" ? bodyEl : null),
+  querySelectorAll: (sel) => (sel === ".v3-sb-tab[data-sb]" ? tabBtns : [])
+}};
+const byId = (id) => document.getElementById(id);
+const mk = (tag, cls, text) => {{
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}};
+
+let sbOpen = true;
+let sbTab = "history";
+const openedTabs = [];
+const navigated = [];
+const toasts = [];
+const apiJsonCalls = [];
+const apiPostCalls = [];
+const createNewTab = (url, title) => openedTabs.push({{ url, title }});
+const navigateInput = (url) => navigated.push(url);
+const showToast = (msg) => toasts.push(msg);
+const syncChromeInsets = () => {{}};
+const getActiveTab = () => ({{ url: "https://active.example", title: "Active" }});
+
+let apiJsonHandler = async () => ({{}});
+async function apiJson(url, method, payload) {{
+  apiJsonCalls.push({{ url, method: method || "GET", payload }});
+  return apiJsonHandler(url, method || "GET", payload);
+}}
+async function apiPost(url, payload) {{
+  apiPostCalls.push({{ url, payload }});
+  return {{ ok: true, json: async () => ({{ ok: true }}) }};
+}}
+
+{sb_block}
+
+(async () => {{
+  // 3a) Sidebar History: search filter, click opens new tab, × deletes entry without opening tab
+  const histItems = [
+    {{ visit_id: 101, title: "Rust Programming", url: "https://rust-lang.org", domain: "rust-lang.org" }},
+    {{ visit_id: 102, title: "Brave History Docs", url: "https://brave.com/docs", domain: "brave.com" }}
+  ];
+  apiJsonHandler = async (url, method, payload) => {{
+    if (url === "/api/history/query?limit=40") return {{ items: histItems }};
+    if (url.startsWith("/api/history/query?q=")) {{
+      return {{ items: [histItems[0]] }};
+    }}
+    if (url === "/api/history/delete" && method === "POST") {{
+      return {{ ok: true, removed: 1 }};
+    }}
+    return {{}};
+  }};
+
+  await renderSidebarPanel("history");
+  const searchInp = bodyEl.findAll((n) => n.dataset.sbHistorySearch === "1")[0];
+  if (!searchInp) throw new Error("Expected history search input in sidebar");
+  let rows = bodyEl.findAll((n) => n.className === "omni-item");
+  if (rows.length !== 2) throw new Error("Expected 2 history rows, got " + rows.length);
+
+  // Live filter narrows immediately to Rust Programming
+  searchInp.value = "rust";
+  await searchInp.dispatch("input");
+  rows = bodyEl.findAll((n) => n.className === "omni-item");
+  if (rows.length !== 1 || !rows[0].textContent.includes("Rust Programming")) {{
+    throw new Error("Expected live search to filter to Rust Programming, got: " + rows.map(r => r.textContent));
+  }}
+
+  // Clicking row opens URL in NEW tab (not navigateInput)
+  await rows[0].dispatch("click");
+  if (openedTabs.length !== 1 || openedTabs[0].url !== "https://rust-lang.org" || navigated.length !== 0) {{
+    throw new Error("Expected history row click to open in new tab, openedTabs=" + JSON.stringify(openedTabs));
+  }}
+
+  // Clear filter and click × delete button on item 102
+  searchInp.value = "";
+  await searchInp.dispatch("input");
+  const del102 = bodyEl.findAll((n) => n.dataset.sbHistDel === "102")[0];
+  if (!del102) throw new Error("Expected discreet delete button for visit 102");
+  const stopped = await del102.dispatch("click");
+  if (!stopped) throw new Error("Delete button must call stopPropagation()");
+  const delCall = apiJsonCalls.find((c) => c.url === "/api/history/delete" && c.method === "POST");
+  if (!delCall || delCall.payload.id !== 102 || !Array.isArray(delCall.payload.visit_ids) || delCall.payload.visit_ids[0] !== 102) {{
+    throw new Error("Expected POST /api/history/delete with id & visit_ids 102, got: " + JSON.stringify(delCall));
+  }}
+  if (openedTabs.length !== 1) {{
+    throw new Error("Clicking × must NOT open a tab");
+  }}
+  rows = bodyEl.findAll((n) => n.className === "omni-item");
+  if (rows.length !== 1 || bodyEl.textContent.includes("Brave History Docs")) {{
+    throw new Error("Deleted history row should be removed from sidebar DOM");
+  }}
+
+  // 3b) Sidebar Downloads: progress bar, speed/ETA, Pause/Resume/Cancel/Open buttons, and live patch
+  const dlRecords = [
+    {{ id: 1, filename: "ubuntu.iso", state: "InProgress", total_bytes: 230000, received_bytes: 100000, speed_bps: 1000, percent: 43, updated_at_unix: 300 }},
+    {{ id: 2, filename: "archive.zip", state: "Paused", total_bytes: 500000, received_bytes: 250000, speed_bps: 0, percent: 50, updated_at_unix: 200 }},
+    {{ id: 3, filename: "guide.pdf", state: "Completed", total_bytes: 102400, received_bytes: 102400, speed_bps: 0, percent: 100, file_exists: true, destination_path: "/tmp/guide.pdf", updated_at_unix: 100 }}
+  ];
+  apiJsonHandler = async (url) => {{
+    if (url === "/api/downloads/list") return {{ active_count: 1, queued_count: 0, records: dlRecords }};
+    return {{}};
+  }};
+
+  await renderSidebarPanel("downloads");
+  const dlRow1 = bodyEl.findAll((n) => n.dataset.sbDlId === "1")[0];
+  const dlRow2 = bodyEl.findAll((n) => n.dataset.sbDlId === "2")[0];
+  const dlRow3 = bodyEl.findAll((n) => n.dataset.sbDlId === "3")[0];
+  if (!dlRow1 || !dlRow2 || !dlRow3) throw new Error("Expected all 3 download rows in sidebar");
+
+  const bar1 = dlRow1.querySelector(".sg-dl-progress-fill");
+  const sub1 = dlRow1.querySelector(".sb-dl-sub");
+  if (!bar1 || bar1.style.width !== "43%") throw new Error("Expected 43% progress bar on active download");
+  if (!sub1 || !sub1.textContent.includes("~2m 10s")) {{
+    throw new Error("Expected ETA ~2m 10s on active sidebar download, got: " + (sub1 && sub1.textContent));
+  }}
+
+  // Live in-place patch on sidebar active download updates progress & ETA (~12s)
+  const sbPatched = patchSidebarDownloadInPlace({{
+    id: 1,
+    state: "InProgress",
+    total_bytes: 230000,
+    received_bytes: 218000,
+    speed_bps: 1000,
+    percent: 95
+  }});
+  if (!sbPatched || bar1.style.width !== "95%" || !sub1.textContent.includes("~12s")) {{
+    throw new Error("Expected live sidebar patch to update to 95% and ~12s, got width=" + bar1.style.width + " sub=" + sub1.textContent);
+  }}
+
+  // Verify Pause / Resume / Cancel / Open buttons call /api/downloads/action with expected payloads
+  const btnPause = dlRow1.findAll((n) => n.dataset.sbDlAction === "pause")[0];
+  const btnCancel1 = dlRow1.findAll((n) => n.dataset.sbDlAction === "cancel")[0];
+  const btnResume = dlRow2.findAll((n) => n.dataset.sbDlAction === "resume")[0];
+  const btnOpen = dlRow3.findAll((n) => n.dataset.sbDlAction === "open")[0];
+  if (!btnPause || !btnCancel1 || !btnResume || !btnOpen) {{
+    throw new Error("Missing expected Pause/Cancel/Resume/Open buttons in sidebar downloads");
+  }}
+  apiPostCalls.length = 0;
+  await btnPause.dispatch("click");
+  await btnResume.dispatch("click");
+  await btnCancel1.dispatch("click");
+  await btnOpen.dispatch("click");
+  const actionsSent = apiPostCalls.map((c) => c.url + ":" + c.payload.id + ":" + c.payload.action);
+  for (const expected of [
+    "/api/downloads/action:1:pause",
+    "/api/downloads/action:2:resume",
+    "/api/downloads/action:1:cancel",
+    "/api/downloads/action:3:open"
+  ]) {{
+    if (!actionsSent.includes(expected)) {{
+      throw new Error("Missing sidebar download action " + expected + ", got: " + JSON.stringify(actionsSent));
+    }}
+  }}
+}})().catch((e) => {{
+  console.error(e);
+  process.exit(1);
+}});
+"##
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-09 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-09 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
