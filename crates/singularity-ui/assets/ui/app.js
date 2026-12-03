@@ -12695,14 +12695,36 @@
         neverBtn.type = "button";
         dropMenu.appendChild(neverBtn);
 
+        const closeDropMenu = () => dropMenu.classList.remove("open");
+
         arrowBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           dropMenu.classList.toggle("open");
         });
 
+        shell.addEventListener("pointerdown", (ev) => {
+          if (dropMenu.classList.contains("open") && !splitWrap.contains(ev.target)) {
+            closeDropMenu();
+          }
+        });
+
+        const onDropMenuEscape = (ev) => {
+          if (!shell.isConnected) {
+            document.removeEventListener("keydown", onDropMenuEscape, true);
+            return;
+          }
+          if (ev.key === "Escape" && dropMenu.classList.contains("open")) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeDropMenu();
+          }
+        };
+        document.addEventListener("keydown", onDropMenuEscape, true);
+
         let decisionInFlight = false;
         const commitDecision = async (decision) => {
           if (decisionInFlight) return;
+          closeDropMenu();
           decisionInFlight = true;
           noBtn.disabled = true;
           neverBtn.disabled = true;

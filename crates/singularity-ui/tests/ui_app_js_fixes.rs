@@ -1681,6 +1681,147 @@ const window = {{
     }
 }
 
+#[test]
+fn test_bug_05_password_split_menu_left_aligned_and_closes_on_outside_click_or_escape() {
+    // 1. CSS invariants on .sg-split-btn-menu
+    let css = read_ui_asset("assets/ui/styles.css");
+    let menu_rule = slice_between(&css, ".sg-split-btn-menu {", ".sg-split-btn-menu.open");
+    assert!(
+        menu_rule.contains("left: 0;"),
+        ".sg-split-btn-menu must align to left: 0 so it does not clip off the left edge of the popover"
+    );
+    assert!(
+        !menu_rule.contains("right: 0;"),
+        ".sg-split-btn-menu must not use right: 0 (clips at x = -128px inside overflow:hidden popover)"
+    );
+    assert!(
+        menu_rule.contains("max-width: calc(100vw - 24px);"),
+        ".sg-split-btn-menu must constrain max-width: calc(100vw - 24px) within popover bounds"
+    );
 
+    // 2. JS invariants in password_save popover
+    let js = app_js();
+    let pw_pop = slice_between(
+        &js,
+        "else if (kind === \"password_save\") {",
+        "// --- POPOVER 3: BOOKMARK EDITOR",
+    );
+    assert!(
+        pw_pop.contains("shell.addEventListener(\"pointerdown\""),
+        "password_save popover must listen for pointerdown on shell to dismiss dropMenu"
+    );
+    assert!(
+        pw_pop.contains("!splitWrap.contains(ev.target)"),
+        "password_save pointerdown handler must ignore clicks inside splitWrap"
+    );
+    assert!(
+        pw_pop.contains("ev.key === \"Escape\"")
+            && pw_pop.contains("ev.stopPropagation()")
+            && pw_pop.contains("dropMenu.classList.contains(\"open\")"),
+        "password_save popover must close open dropMenu on Escape with stopPropagation()"
+    );
 
+    // 3. Node behavioral probe executing the actual listener block from password_save
+    let handler_block = slice_between(
+        pw_pop,
+        "const closeDropMenu =",
+        "let decisionInFlight = false;",
+    );
+    let probe = format!(
+        r#"
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    contains: (c) => set.has(c),
+    toggle: (c) => (set.has(c) ? (set.delete(c), false) : (set.add(c), true))
+  }};
+}}
+function makeNode(name, children = []) {{
+  const listeners = {{}};
+  return {{
+    name,
+    isConnected: true,
+    classList: makeClassList(),
+    addEventListener(type, fn, capture = false) {{
+      const k = type + ":" + !!capture;
+      (listeners[k] ||= []).push(fn);
+    }},
+    removeEventListener(type, fn, capture = false) {{
+      const k = type + ":" + !!capture;
+      listeners[k] = (listeners[k] || []).filter(f => f !== fn);
+    }},
+    dispatch(type, ev, capture = false) {{
+      const k = type + ":" + !!capture;
+      for (const fn of [...(listeners[k] || [])]) fn(ev);
+    }},
+    listenerCount(type, capture = false) {{
+      return (listeners[type + ":" + !!capture] || []).length;
+    }},
+    contains(target) {{
+      return target === this || children.includes(target);
+    }}
+  }};
+}}
+
+const arrowBtn = makeNode("arrowBtn");
+const neverBtn = makeNode("neverBtn");
+const dropMenu = makeNode("dropMenu", [neverBtn]);
+const splitWrap = makeNode("splitWrap", [arrowBtn, dropMenu, neverBtn]);
+const bodyArea = makeNode("bodyArea");
+const shell = makeNode("shell", [splitWrap, bodyArea]);
+const document = makeNode("document");
+
+{handler_block}
+
+// Open menu via arrowBtn click
+arrowBtn.dispatch("click", {{ stopPropagation() {{}} }});
+if (!dropMenu.classList.contains("open")) throw new Error("Expected dropMenu to open on arrowBtn click");
+
+// Pointerdown inside splitWrap (e.g. neverBtn) must NOT close dropMenu
+shell.dispatch("pointerdown", {{ target: neverBtn }});
+if (!dropMenu.classList.contains("open")) throw new Error("pointerdown inside splitWrap must keep dropMenu open");
+
+// Pointerdown outside splitWrap must close dropMenu
+shell.dispatch("pointerdown", {{ target: bodyArea }});
+if (dropMenu.classList.contains("open")) throw new Error("pointerdown outside splitWrap must close dropMenu");
+
+// Reopen and press Escape -> closes dropMenu and stops propagation
+arrowBtn.dispatch("click", {{ stopPropagation() {{}} }});
+let stopped = false;
+let prevented = false;
+document.dispatch("keydown", {{
+  key: "Escape",
+  stopPropagation() {{ stopped = true; }},
+  preventDefault() {{ prevented = true; }}
+}}, true);
+if (dropMenu.classList.contains("open")) throw new Error("Escape must close open dropMenu");
+if (!stopped || !prevented) throw new Error("Escape with open dropMenu must call stopPropagation() and preventDefault()");
+
+// Second Escape when closed must NOT stop propagation (allows popover to close)
+stopped = false;
+document.dispatch("keydown", {{
+  key: "Escape",
+  stopPropagation() {{ stopped = true; }},
+  preventDefault() {{}}
+}}, true);
+if (stopped) throw new Error("Escape when dropMenu is closed must not stopPropagation()");
+
+// Disconnected shell self-cleans document listener
+shell.isConnected = false;
+document.dispatch("keydown", {{ key: "Escape", stopPropagation() {{}}, preventDefault() {{}} }}, true);
+if (document.listenerCount("keydown", true) !== 0) throw new Error("Disconnected shell must remove keydown listener");
+"#
+    );
+
+    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+        assert!(
+            output.status.success(),
+            "Node behavioral test for BUG-05 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
 
