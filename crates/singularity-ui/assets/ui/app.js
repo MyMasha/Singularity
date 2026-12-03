@@ -11341,7 +11341,13 @@
       refreshNtpRecentLinks,
       recordUrlUsage,
       bookmarkAllTabs: async () => {
-        const r = await apiJson("/api/bookmarks/bookmark_all_tabs", "POST", { folder_name: "Session " + new Date().toLocaleDateString() });
+        const liveTabs = tabs
+          .filter(t => t && t.url && /^https?:\/\//i.test(t.url))
+          .map(t => ({ title: t.title || t.url, url: t.url }));
+        const r = await apiJson("/api/bookmarks/bookmark_all_tabs", "POST", {
+          folder_name: "Session " + new Date().toLocaleDateString(),
+          tabs: liveTabs
+        });
         showToast("Bookmarked " + (r.count || 0) + " tabs");
       },
       toggleActiveMute: () => {

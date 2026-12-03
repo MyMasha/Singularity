@@ -421,9 +421,32 @@ pub(super) fn handle(
                 update.url = Some(Some(trimmed_url.to_string()));
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let old_url = shell
+                .bookmarks_store
+                .get_node(id)
+                .and_then(|n| n.url.clone());
             match shell.bookmarks_store.update_node(id, update, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_bookmarks_store();
+                    if let Some(updated) = shell.bookmarks_store.get_node(id).cloned() {
+                        if updated.kind == BookmarkNodeKind::Url {
+                            let mut profile_changed = false;
+                            for entry in &mut shell.roaming.profile.bookmarks {
+                                if entry.id == id
+                                    || old_url.as_deref() == Some(entry.url.as_str())
+                                {
+                                    entry.title = updated.title.clone();
+                                    if let Some(ref new_url) = updated.url {
+                                        entry.url = new_url.clone();
+                                    }
+                                    profile_changed = true;
+                                }
+                            }
+                            if profile_changed {
+                                shell.roaming.schedule_save_profile();
+                            }
+                        }
+                    }
                     ok_true()
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -494,20 +517,84 @@ pub(super) fn handle(
                 .get("folder_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Saved Session");
+            let live_tabs: Vec<(String, String)> = body
+                .get("tabs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let raw_url = item.get("url").and_then(|v| v.as_str())?.trim();
+                            if crate::server::parse_http_url_authority(raw_url).is_err() {
+                                return None;
+                            }
+                            let title = item
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(raw_url);
+                            Some((title.to_string(), raw_url.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let tabs: Vec<(String, String)> = shell
-                .roaming
-                .profile
-                .saved_tabs
-                .iter()
-                .map(|t| (t.title.clone(), t.url.clone()))
-                .collect();
+            let tabs: Vec<(String, String)> = if !live_tabs.is_empty() {
+                live_tabs
+            } else {
+                shell
+                    .roaming
+                    .profile
+                    .saved_tabs
+                    .iter()
+                    .filter_map(|t| {
+                        let raw_url = t.url.trim();
+                        if crate::server::parse_http_url_authority(raw_url).is_err() {
+                            return None;
+                        }
+                        let title = if t.title.trim().is_empty() {
+                            raw_url
+                        } else {
+                            t.title.trim()
+                        };
+                        Some((title.to_string(), raw_url.to_string()))
+                    })
+                    .collect()
+            };
             match shell
                 .bookmarks_store
                 .bookmark_all_tabs(folder_name, ROOT_BOOKMARK_BAR, &tabs, unix_now())
             {
                 Ok(fid) => {
                     let _ = shell.save_bookmarks_store();
+                    let created_children: Vec<(String, String, String)> = shell
+                        .bookmarks_store
+                        .children_of(&fid)
+                        .into_iter()
+                        .filter_map(|node| {
+                            let url = node.url.as_ref()?.clone();
+                            Some((node.id.clone(), node.title.clone(), url))
+                        })
+                        .collect();
+                    let mut profile_changed = false;
+                    for (node_id, title, url) in created_children {
+                        if shell.roaming.profile.bookmarks.len() >= 2000 {
+                            break;
+                        }
+                        if !shell.roaming.profile.bookmarks.iter().any(|b| b.url == url) {
+                            shell.roaming.profile.bookmarks.push(
+                                crate::roaming_store::BookmarkEntry {
+                                    id: node_id,
+                                    title,
+                                    url,
+                                },
+                            );
+                            profile_changed = true;
+                        }
+                    }
+                    if profile_changed {
+                        shell.roaming.schedule_save_profile();
+                    }
                     ok_json(&serde_json::json!({
                         "ok": true,
                         "folder_id": fid,

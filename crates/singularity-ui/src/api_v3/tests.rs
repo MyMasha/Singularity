@@ -111,6 +111,217 @@ mod u1_api_v3_security_tests {
     }
 
     #[test]
+    fn test_bookmarks_update_syncs_roaming_profile_bookmarks() {
+        let (shell, dir) = temp_shell("bug25-bm-upd");
+
+        let add_req = make_post(
+            "/api/bookmarks/add",
+            serde_json::json!({
+                "title": "Original Title",
+                "url": "https://example.org/original"
+            }),
+        );
+        let add_resp = try_handle_v3_route(&add_req, &HashMap::new(), &shell).expect("add routed");
+        assert_eq!(add_resp.status, "200 OK");
+        let add_json: serde_json::Value = serde_json::from_slice(&add_resp.body).unwrap();
+        let bm_id = add_json["id"].as_str().expect("bookmark id").to_string();
+
+        // Also seed a legacy profile entry with a different id matching by old URL
+        {
+            let mut s = shell.lock().unwrap();
+            let legacy_node_id = s
+                .bookmarks_store
+                .add_node(
+                    crate::bookmarks_store::NewBookmarkNode {
+                        parent_id: ROOT_BOOKMARK_BAR.to_string(),
+                        position: None,
+                        kind: BookmarkNodeKind::Url,
+                        title: "Legacy Store Title".to_string(),
+                        url: Some("https://legacy.example.org/old".to_string()),
+                        nickname: None,
+                        description: None,
+                        tags: Vec::new(),
+                        icon_only: false,
+                        custom_icon: None,
+                    },
+                    unix_now(),
+                )
+                .expect("add legacy node");
+            s.roaming
+                .profile
+                .bookmarks
+                .push(crate::roaming_store::BookmarkEntry {
+                    id: "legacy-profile-id".to_string(),
+                    title: "Legacy Profile Title".to_string(),
+                    url: "https://legacy.example.org/old".to_string(),
+                });
+            let _ = legacy_node_id;
+        }
+
+        let upd_req = make_post(
+            "/api/bookmarks/update",
+            serde_json::json!({
+                "id": bm_id,
+                "title": "Renamed Title",
+                "url": "https://example.org/renamed"
+            }),
+        );
+        let upd_resp =
+            try_handle_v3_route(&upd_req, &HashMap::new(), &shell).expect("update routed");
+        assert_eq!(upd_resp.status, "200 OK");
+
+        {
+            let s = shell.lock().unwrap();
+            let entry = s
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .find(|b| b.id == bm_id)
+                .expect("profile bookmark exists");
+            assert_eq!(entry.title, "Renamed Title");
+            assert_eq!(entry.url, "https://example.org/renamed");
+            assert!(
+                !s.roaming
+                    .profile
+                    .bookmarks
+                    .iter()
+                    .any(|b| b.url == "https://example.org/original"),
+                "stale URL must not remain in roaming.profile.bookmarks"
+            );
+        }
+
+        // Update the legacy store node (different id in profile, matched by old_url)
+        let legacy_id = {
+            let s = shell.lock().unwrap();
+            s.bookmarks_store
+                .search("legacy.example.org")
+                .into_iter()
+                .next()
+                .expect("legacy node")
+                .id
+                .clone()
+        };
+        let legacy_upd_req = make_post(
+            "/api/bookmarks/update",
+            serde_json::json!({
+                "id": legacy_id,
+                "title": "Legacy Updated",
+                "url": "https://legacy.example.org/new"
+            }),
+        );
+        let legacy_upd_resp =
+            try_handle_v3_route(&legacy_upd_req, &HashMap::new(), &shell).expect("legacy update");
+        assert_eq!(legacy_upd_resp.status, "200 OK");
+
+        {
+            let s = shell.lock().unwrap();
+            let legacy_entry = s
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .find(|b| b.id == "legacy-profile-id")
+                .expect("legacy profile entry exists");
+            assert_eq!(legacy_entry.title, "Legacy Updated");
+            assert_eq!(legacy_entry.url, "https://legacy.example.org/new");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bookmark_all_tabs_uses_live_tabs_with_safe_scheme_filter_and_fallback() {
+        let (shell, dir) = temp_shell("bug25-bm-all");
+
+        // Ensure saved_tabs is empty to prove live tabs work independently
+        {
+            let mut s = shell.lock().unwrap();
+            s.roaming.profile.saved_tabs.clear();
+        }
+
+        let live_req = make_post(
+            "/api/bookmarks/bookmark_all_tabs",
+            serde_json::json!({
+                "folder_name": "Live Session",
+                "tabs": [
+                    { "title": "Rust Lang", "url": "https://www.rust-lang.org/" },
+                    { "title": "", "url": "http://example.com/docs" },
+                    { "title": "Evil JS", "url": "javascript:alert(1)" },
+                    { "title": "Internal", "url": "browser://settings" }
+                ]
+            }),
+        );
+        let live_resp =
+            try_handle_v3_route(&live_req, &HashMap::new(), &shell).expect("bookmark_all_tabs");
+        assert_eq!(live_resp.status, "200 OK");
+        let live_json: serde_json::Value = serde_json::from_slice(&live_resp.body).unwrap();
+        assert_eq!(live_json["ok"], serde_json::json!(true));
+        assert_eq!(live_json["count"], serde_json::json!(2));
+        let folder_id = live_json["folder_id"].as_str().expect("folder_id");
+
+        {
+            let s = shell.lock().unwrap();
+            let children = s.bookmarks_store.children_of(folder_id);
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].title, "Rust Lang");
+            assert_eq!(children[0].url.as_deref(), Some("https://www.rust-lang.org/"));
+            assert_eq!(children[1].title, "http://example.com/docs");
+            assert_eq!(children[1].url.as_deref(), Some("http://example.com/docs"));
+            assert!(
+                s.bookmarks_store.search("javascript:").is_empty(),
+                "unsafe schemes must be filtered out"
+            );
+            assert!(s
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "https://www.rust-lang.org/"));
+            assert!(s
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "http://example.com/docs"));
+        }
+
+        // Fallback to saved_tabs when live tabs are omitted or empty
+        {
+            let mut s = shell.lock().unwrap();
+            s.roaming.profile.saved_tabs.push(crate::roaming_store::SavedTabEntry {
+                title: "Fallback Tab".to_string(),
+                url: "https://fallback.example.org/".to_string(),
+                media_time_sec: None,
+                scroll_y: None,
+                group_id: None,
+                favicon_url: None,
+            });
+        }
+        let fallback_req = make_post(
+            "/api/bookmarks/bookmark_all_tabs",
+            serde_json::json!({ "folder_name": "Fallback Session", "tabs": [] }),
+        );
+        let fallback_resp =
+            try_handle_v3_route(&fallback_req, &HashMap::new(), &shell).expect("fallback");
+        assert_eq!(fallback_resp.status, "200 OK");
+        let fallback_json: serde_json::Value = serde_json::from_slice(&fallback_resp.body).unwrap();
+        assert_eq!(fallback_json["count"], serde_json::json!(1));
+        let fb_folder = fallback_json["folder_id"].as_str().expect("fb folder_id");
+        {
+            let s = shell.lock().unwrap();
+            let children = s.bookmarks_store.children_of(fb_folder);
+            assert_eq!(children.len(), 1);
+            assert_eq!(
+                children[0].url.as_deref(),
+                Some("https://fallback.example.org/")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_vault_recovery_key_persists_and_upsert_rolls_back_on_persist_error() {
         let (shell, dir) = temp_shell("u1-vault");
 
