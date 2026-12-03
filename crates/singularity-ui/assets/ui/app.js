@@ -12686,16 +12686,31 @@
           dropMenu.classList.toggle("open");
         });
 
+        let decisionInFlight = false;
         const commitDecision = async (decision) => {
-          const r = await apiPost("/api/vault/save_prompt_decision", {
-            prompt_id: p.prompt_id || "",
-            domain: p.domain || "",
-            url: p.origin || "",
-            username: userInp.value || "",
-            password: passInp.value || "",
-            decision
-          }).then(x => x.json()).catch(() => ({ ok: false }));
+          if (decisionInFlight) return;
+          decisionInFlight = true;
+          noBtn.disabled = true;
+          neverBtn.disabled = true;
+          yesBtn.disabled = true;
+          let r = { ok: false };
+          try {
+            r = await apiPost("/api/vault/save_prompt_decision", {
+              prompt_id: p.prompt_id || "",
+              domain: p.domain || "",
+              url: p.origin || "",
+              username: userInp.value || "",
+              password: passInp.value || "",
+              decision
+            }).then(x => x.json()).catch(() => ({ ok: false }));
+          } catch (_) {
+            r = { ok: false };
+          }
           if (decision === "save" && r && r.locked) {
+            decisionInFlight = false;
+            noBtn.disabled = false;
+            neverBtn.disabled = false;
+            yesBtn.disabled = false;
             statusLine.style.color = "var(--gold-bright)";
             statusLine.textContent = L("Vault is locked — unlock it in Settings > Passwords.", "Coffre verrouillé — déverrouillez-le dans Paramètres > Coffre-fort.");
             const unlockBtn = el("button", "btn-gold", L("Unlock Vault", "Déverrouiller le coffre"));
@@ -12707,6 +12722,10 @@
             return;
           }
           if (decision === "save" && (!r || r.ok === false || r.error)) {
+            decisionInFlight = false;
+            noBtn.disabled = false;
+            neverBtn.disabled = false;
+            yesBtn.disabled = false;
             statusLine.style.color = "var(--danger, #f87171)";
             statusLine.textContent = (r && r.error)
               ? String(r.error)
@@ -14075,6 +14094,15 @@
       const root = byId("floating-popover-root");
       if (!root) return;
       renderPopoverContent(root, kind, payload || {});
+    };
+
+    window.__sgClosePopover = () => {
+      popoverRenderSeq++;
+      currentPopoverKind = "";
+      currentPopoverPayload = null;
+      closeAllCustomSelectMenus();
+      const root = byId("floating-popover-root");
+      if (root) root.textContent = "";
     };
 
     if (IS_POPOVER_MODE) {

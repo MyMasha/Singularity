@@ -652,6 +652,42 @@ pub(super) fn show_floating_popover_noactivate(hwnd: *mut core::ffi::c_void) {
     }
 }
 
+pub(super) fn hide_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_HIDEWINDOW: u32 = 0x0080;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+    }
+}
+
 pub(super) fn dispatch_floating_popover_open(
     browser: &CefBrowserHandle,
     kind: &str,
@@ -962,19 +998,23 @@ impl BrowserWindowState {
 
     pub(super) fn hide_floating_popover(&mut self) {
         if let Some(ref mut fp) = self.floating_popover {
-            if fp.visible {
+            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+            let os_visible = !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 };
+            if fp.visible || os_visible {
                 fp.visible = false;
                 fp.pending_open = None;
                 fp.browser
                     .evaluate_script("window.__sgClosePopover && window.__sgClosePopover();");
                 let _ = fp.browser.set_visible(false);
                 fp.window.set_visible(false);
+                hide_floating_popover_win32(hwnd);
             }
         }
     }
 
     pub(super) fn close_floating_popover(&mut self) {
         if let Some(fp) = self.floating_popover.take() {
+            hide_floating_popover_win32(fp.window.hwnd() as *mut core::ffi::c_void);
             fp.browser.close_force();
             drop(fp.browser);
             drop(fp.window);

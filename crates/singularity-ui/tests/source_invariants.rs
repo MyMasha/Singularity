@@ -633,11 +633,11 @@ fn test_v100_public_release_english_i18n_mandatory_onboarding_ed25519_and_zero_p
     assert!(roaming_store::is_valid_language("en"));
     assert!(roaming_store::is_valid_language("fr"));
     assert!(!roaming_store::is_valid_language("xx"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.14");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.15");
 
     // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
     assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.14"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.15"));
     assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -1032,7 +1032,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
     assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
     assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
     assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.14"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.15"));
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1292,7 +1292,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     let txt = rep.format_copyable_text();
     assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
     assert!(txt.contains("simulated crash line"));
-    assert!(txt.contains("v3.0.14"));
+    assert!(txt.contains("v3.0.15"));
 
     // Clean shutdown clears running.lock sentinel
     crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1326,7 +1326,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
     assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
     assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.14"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.15"));
 }
 
 #[test]
@@ -1800,8 +1800,8 @@ fn test_v207_manifest_json_local_extension_loading_and_restart() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.14");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.14"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.15");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.15"));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1910,8 +1910,8 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(prog_json.get("speed_bps").is_some());
 
     // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.14");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.14"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.15");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.15"));
     assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
     assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
     assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));
@@ -2337,5 +2337,12 @@ fn test_v3014_brave_downloads_ui_zero_native_win32_menus_and_fast_cef_pipeline()
     assert!(server.contains("LOADING_CEF_PUMP_MS"));
     assert!(server.contains("scheduled_cef_pump"));
     assert!(server.contains("st.loading_tabs"));
+
+    // 4. Non-activating floating popovers (password_save, update_prompt) must ALWAYS hide the
+    //    underlying Win32 HWND via ShowWindow(SW_HIDE) + SetWindowPos(SWP_HIDEWINDOW) so refusing
+    //    a password prompt never leaves an empty dark popup window stuck on screen.
+    assert!(server.contains("hide_floating_popover_win32"));
+    assert!(server.contains("SWP_HIDEWINDOW"));
+    assert!(SINGULARITY_UI_HTML.contains("window.__sgClosePopover ="));
 }
 

@@ -2862,8 +2862,20 @@ pub(super) fn run_windows_frameless_browser(
                             if let Some(st) = windows.get_mut(&wid) {
                                 if let Some(ref mut fp) = st.floating_popover {
                                     fp.ready = true;
-                                    if let Some((kind, payload)) = fp.pending_open.take() {
-                                        dispatch_floating_popover_open(&fp.browser, &kind, &payload);
+                                    if fp.visible {
+                                        if let Some((kind, payload)) = fp.pending_open.take() {
+                                            dispatch_floating_popover_open(
+                                                &fp.browser,
+                                                &kind,
+                                                &payload,
+                                            );
+                                        }
+                                    } else {
+                                        fp.pending_open = None;
+                                        let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                        let _ = fp.browser.set_visible(false);
+                                        fp.window.set_visible(false);
+                                        hide_floating_popover_win32(hwnd);
                                     }
                                 }
                             }
