@@ -1751,6 +1751,7 @@ fn test_import_tabs_deduplicates_existing_and_repeated_urls() {
         scroll_y: None,
         group_id: None,
         favicon_url: None,
+        pinned: false,
     }];
 
     let incoming = vec![

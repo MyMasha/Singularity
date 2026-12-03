@@ -719,6 +719,7 @@ impl SingularityBrowserShell {
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             });
         }
         self.roaming.profile.active_tab_index = first_idx;

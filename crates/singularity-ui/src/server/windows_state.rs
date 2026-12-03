@@ -221,6 +221,8 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         is_unloaded: bool,
         #[serde(default)]
+        is_pinned: bool,
+        #[serde(default)]
         group_collapsed: bool,
         #[serde(default)]
         groups: Vec<CtxGroupItem>,

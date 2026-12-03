@@ -231,6 +231,7 @@ fn test_crash_proof_session_backup_and_video_timestamp_resume() {
                 scroll_y: Some(640),
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             },
             SavedTabEntry {
                 title: "YouTube Video".into(),
@@ -239,6 +240,7 @@ fn test_crash_proof_session_backup_and_video_timestamp_resume() {
                 scroll_y: Some(120),
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             },
         ];
         store.profile.active_tab_index = 1;
@@ -368,6 +370,7 @@ fn test_v306_multi_window_merge_favicons_groups_context_menu_and_shortcuts() {
                 scroll_y: Some(300),
                 group_id: Some("grp-1".into()),
                 favicon_url: None,
+                pinned: false,
             },
             SavedTabEntry {
                 title: "Video A".into(),
@@ -376,6 +379,7 @@ fn test_v306_multi_window_merge_favicons_groups_context_menu_and_shortcuts() {
                 scroll_y: Some(50),
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             },
         ],
         tab_groups: vec![SavedTabGroup {
@@ -407,6 +411,7 @@ fn test_v306_multi_window_merge_favicons_groups_context_menu_and_shortcuts() {
                 scroll_y: Some(90),
                 group_id: Some("grp-1".into()),
                 favicon_url: None,
+                pinned: false,
             },
             SavedTabEntry {
                 title: "Twitch".into(),
@@ -415,6 +420,7 @@ fn test_v306_multi_window_merge_favicons_groups_context_menu_and_shortcuts() {
                 scroll_y: None,
                 group_id: Some("grp-1".into()),
                 favicon_url: None,
+                pinned: false,
             },
         ],
         tab_groups: vec![SavedTabGroup {
@@ -773,6 +779,7 @@ fn test_v102_tab_drag_detach_cross_window_and_rust_performance_optimizations() {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         },
         SavedTabEntry {
             title: "Window A Tab 2".into(),
@@ -781,6 +788,7 @@ fn test_v102_tab_drag_detach_cross_window_and_rust_performance_optimizations() {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         },
     ];
     // Test background coalescing persistence worker (`schedule_save_profile` + `flush_async_persistence`)
@@ -925,6 +933,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         }],
         tab_groups: Vec::new(),
         geometry: WindowGeometry::default(),
@@ -942,6 +951,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
             scroll_y: None,
             group_id: None,
             favicon_url: None,
+            pinned: false,
         }],
         tab_groups: Vec::new(),
         geometry: WindowGeometry {
@@ -965,6 +975,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
             scroll_y: Some(240),
             group_id: None,
             favicon_url: None,
+            pinned: false,
         }],
         tab_groups: Vec::new(),
         geometry: WindowGeometry {
@@ -1225,6 +1236,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
                 scroll_y: Some(250),
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             }],
             tab_groups: Vec::new(),
             geometry: WindowGeometry::default(),
@@ -1242,6 +1254,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             }],
             tab_groups: Vec::new(),
             geometry: WindowGeometry::default(),
@@ -1420,6 +1433,7 @@ fn test_v205_os_shutdown_update_clean_restart_and_prev_cef_log() {
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             }],
             tab_groups: Vec::new(),
             geometry: WindowGeometry::default(),
@@ -1437,6 +1451,7 @@ fn test_v205_os_shutdown_update_clean_restart_and_prev_cef_log() {
                 scroll_y: None,
                 group_id: None,
                 favicon_url: None,
+                pinned: false,
             }],
             tab_groups: Vec::new(),
             geometry: WindowGeometry::default(),
