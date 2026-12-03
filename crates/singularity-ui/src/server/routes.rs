@@ -766,12 +766,21 @@ pub(crate) fn handle_bookmarks_add(
         );
     }
     let body = parse_json_body(req);
-    let kind = match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
-        "folder" => crate::bookmarks_store::BookmarkNodeKind::Folder,
-        "separator" => crate::bookmarks_store::BookmarkNodeKind::Separator,
-        _ => crate::bookmarks_store::BookmarkNodeKind::Url,
+    let is_folder = body
+        .get("is_folder")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let kind = if is_folder {
+        crate::bookmarks_store::BookmarkNodeKind::Folder
+    } else {
+        match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
+            "folder" => crate::bookmarks_store::BookmarkNodeKind::Folder,
+            "separator" => crate::bookmarks_store::BookmarkNodeKind::Separator,
+            _ => crate::bookmarks_store::BookmarkNodeKind::Url,
+        }
     };
-    let has_v3_fields = body.get("parent_id").is_some()
+    let has_v3_fields = is_folder
+        || body.get("parent_id").is_some()
         || body.get("folder_id").is_some()
         || body.get("tags").is_some()
         || body.get("kind").is_some()
@@ -916,6 +925,28 @@ pub(crate) fn handle_bookmarks_delete(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
+    fn collect_subtree_ids_and_urls(
+        store: &crate::bookmarks_store::BookmarksStore,
+        node_id: &str,
+        depth: usize,
+        ids: &mut HashSet<String>,
+        urls: &mut HashSet<String>,
+    ) {
+        if depth > 64 || !ids.insert(node_id.to_string()) {
+            return;
+        }
+        if let Some(node) = store.get_node(node_id) {
+            if let Some(ref u) = node.url {
+                urls.insert(u.clone());
+            }
+            if node.kind == crate::bookmarks_store::BookmarkNodeKind::Folder {
+                for child in store.children_of(node_id) {
+                    collect_subtree_ids_and_urls(store, &child.id, depth + 1, ids, urls);
+                }
+            }
+        }
+    }
+
     if req.method != "POST" {
         return HttpResponse::json(
             "405 Method Not Allowed",
@@ -926,10 +957,9 @@ pub(crate) fn handle_bookmarks_delete(
     let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let bookmarks = {
         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let store_url = shell
-            .bookmarks_store
-            .get_node(id)
-            .and_then(|n| n.url.clone());
+        let mut deleted_ids = HashSet::new();
+        let mut deleted_urls = HashSet::new();
+        collect_subtree_ids_and_urls(&shell.bookmarks_store, id, 0, &mut deleted_ids, &mut deleted_urls);
         let prof_url = shell
             .roaming
             .profile
@@ -955,8 +985,16 @@ pub(crate) fn handle_bookmarks_delete(
                 let _ = shell.save_bookmarks_store();
             }
         }
-        shell.roaming.profile.bookmarks.retain(|b| {
-            b.id != id && store_url.as_deref() != Some(b.url.as_str())
+        let shell_inner = &mut *shell;
+        let store_ref = &shell_inner.bookmarks_store;
+        shell_inner.roaming.profile.bookmarks.retain(|b| {
+            if deleted_ids.contains(&b.id) {
+                return false;
+            }
+            if deleted_urls.contains(&b.url) && !store_ref.has_canonical_url(&b.url) {
+                return false;
+            }
+            true
         });
         let _ = shell.roaming.save_profile();
         shell.roaming.profile.bookmarks.clone()

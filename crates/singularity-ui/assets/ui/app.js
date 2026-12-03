@@ -404,8 +404,16 @@
     bm_btn_import_file: "Importer un fichier",
     bm_btn_export_html: "Exporter (.html)",
     bm_btn_rescan_browsers: "Actualiser",
-    bm_filter_ph: "Filtrer vos favoris...",
+    bm_filter_ph: "Rechercher dans vos favoris...",
     bm_add_title: "Vos Favoris",
+    bm_folders_title: "Dossiers",
+    bm_btn_new_folder: "+ Nouveau dossier",
+    bm_folder_name_ph: "Nom du dossier...",
+    bm_btn_undo: "Annuler",
+    bm_btn_redo: "Rétablir",
+    bm_btn_merge_dupes: "Fusionner doublons",
+    bm_btn_add_bookmark: "+ Ajouter un favori",
+    btn_cancel: "Annuler",
     bm_title_ph: "Nom (ex: ProtonMail)",
     bm_url_ph: "URL (ex: https://mail.proton.me)",
     btn_add: "Ajouter",
@@ -5708,6 +5716,9 @@
     } else if (ctrl && !e.shiftKey && (k === "d" || code === "KeyD")) {
       e.preventDefault();
       handleBrowserShortcut("toggle_bookmark", 0);
+    } else if (ctrl && e.shiftKey && (k === "o" || code === "KeyO")) {
+      e.preventDefault();
+      handleBrowserShortcut("open_bookmarks_manager", 0);
     } else if (ctrl && !e.shiftKey && (k === "h" || code === "KeyH")) {
       e.preventDefault();
       handleBrowserShortcut("open_history", 0);
@@ -7343,70 +7354,596 @@
     }
   }
 
-  /* --- TAB 3: BOOKMARKS & HISTORY --- */
+  /* --- TAB 3: BOOKMARKS & HISTORY (2-COLUMN HIERARCHICAL MANAGER) --- */
   let cachedBookmarkBrowsers = null;
+  let bmMgrActiveFolderId = "bookmark_bar";
+  const bmMgrExpandedFolders = new Set(["bookmark_bar", "other_bookmarks"]);
+  const bmMgrTreeCache = new Map();
+  const bmMgrNodesById = new Map();
+  let bmMgrCanUndo = false;
+  let bmMgrCanRedo = false;
+  let bmMgrEditingNode = null;
+  let bmMgrLoadSeq = 0;
+  let bmMgrSearchSeq = 0;
 
-  function renderBookmarksSheetList() {
+  function bmMgrRootMeta(rootId) {
+    if (rootId === "other_bookmarks") {
+      return { id: "other_bookmarks", parent_id: null, kind: "folder", title: L("Other Bookmarks", "Autres favoris"), isRoot: true };
+    }
+    return { id: "bookmark_bar", parent_id: null, kind: "folder", title: L("Bookmarks Bar", "Barre de favoris"), isRoot: true };
+  }
+
+  function bmMgrIsRootId(id) {
+    return id === "bookmark_bar" || id === "other_bookmarks" || id === "mobile_bookmarks" || id === "trash";
+  }
+
+  function bmMgrSyncToolbarButtons() {
+    const undoBtn = document.getElementById("btn-bm-undo");
+    const redoBtn = document.getElementById("btn-bm-redo");
+    if (undoBtn) undoBtn.disabled = !bmMgrCanUndo;
+    if (redoBtn) redoBtn.disabled = !bmMgrCanRedo;
+  }
+
+  function bmMgrCollectFolderOptions(excludeId) {
+    const excluded = new Set();
+    if (excludeId) {
+      const markSubtree = (fid, depth) => {
+        if (depth > 32 || excluded.has(fid)) return;
+        excluded.add(fid);
+        const kids = bmMgrTreeCache.get(fid) || [];
+        for (const k of kids) {
+          if (k && k.kind === "folder") markSubtree(k.id, depth + 1);
+        }
+      };
+      markSubtree(excludeId, 0);
+    }
+    const opts = [];
+    const walk = (folderId, prefix, depth) => {
+      if (depth > 24 || excluded.has(folderId)) return;
+      const meta = bmMgrIsRootId(folderId) ? bmMgrRootMeta(folderId) : bmMgrNodesById.get(folderId);
+      const label = prefix ? `${prefix} / ${(meta && meta.title) || folderId}` : ((meta && meta.title) || folderId);
+      opts.push({ id: folderId, label });
+      const kids = bmMgrTreeCache.get(folderId) || [];
+      for (const child of kids) {
+        if (child && child.kind === "folder" && !excluded.has(child.id)) {
+          walk(child.id, label, depth + 1);
+        }
+      }
+    };
+    walk("bookmark_bar", "", 0);
+    walk("other_bookmarks", "", 0);
+    return opts;
+  }
+
+  async function bmMgrLoadTreeRecursive() {
+    const mySeq = ++bmMgrLoadSeq;
+    const nextTree = new Map();
+    const nextNodes = new Map();
+    const visited = new Set();
+    nextNodes.set("bookmark_bar", bmMgrRootMeta("bookmark_bar"));
+    nextNodes.set("other_bookmarks", bmMgrRootMeta("other_bookmarks"));
+
+    let canUndo = bmMgrCanUndo;
+    let canRedo = bmMgrCanRedo;
+    let urlCount = 0;
+
+    const loadFolder = async (folderId, depth) => {
+      if (depth > 20 || visited.has(folderId)) return;
+      visited.add(folderId);
+      try {
+        const res = await apiFetch("/api/bookmarks/tree?parent_id=" + encodeURIComponent(folderId));
+        if (!res.ok) return;
+        const data = await res.json();
+        if (mySeq !== bmMgrLoadSeq) return;
+        if (typeof data.can_undo === "boolean") canUndo = data.can_undo;
+        if (typeof data.can_redo === "boolean") canRedo = data.can_redo;
+        const children = Array.isArray(data.children) ? data.children : [];
+        nextTree.set(folderId, children);
+        const subFolders = [];
+        for (const node of children) {
+          if (!node || !node.id) continue;
+          const normalized = Object.assign({}, node, { parent_id: node.parent_id || folderId });
+          nextNodes.set(normalized.id, normalized);
+          if (normalized.kind === "folder") {
+            subFolders.push(normalized.id);
+          } else if (normalized.kind === "url") {
+            urlCount++;
+          }
+        }
+        for (const subId of subFolders) {
+          await loadFolder(subId, depth + 1);
+          if (mySeq !== bmMgrLoadSeq) return;
+        }
+      } catch (_) {}
+    };
+
+    await loadFolder("bookmark_bar", 0);
+    if (mySeq !== bmMgrLoadSeq) return false;
+    await loadFolder("other_bookmarks", 0);
+    if (mySeq !== bmMgrLoadSeq) return false;
+
+    bmMgrTreeCache.clear();
+    nextTree.forEach((v, k) => bmMgrTreeCache.set(k, v));
+    bmMgrNodesById.clear();
+    nextNodes.forEach((v, k) => bmMgrNodesById.set(k, v));
+    bmMgrCanUndo = canUndo;
+    bmMgrCanRedo = canRedo;
+    if (!bmMgrNodesById.has(bmMgrActiveFolderId)) {
+      bmMgrActiveFolderId = "bookmark_bar";
+    }
+    bmMgrSyncToolbarButtons();
+
+    const badge = document.getElementById("bm-count-badge");
+    if (badge) {
+      const displayCount = urlCount > 0 ? urlCount : currentBookmarks.length;
+      badge.textContent = L(`${displayCount} saved`, `${displayCount} favoris`);
+    }
+    return true;
+  }
+
+  function bmMgrRenderFolderTree() {
+    const treeBox = document.getElementById("bm-folder-tree");
+    if (!treeBox) return;
+    const frag = document.createDocumentFragment();
+
+    const renderFolderNode = (folderId, depth) => {
+      const isRoot = bmMgrIsRootId(folderId);
+      const node = isRoot ? bmMgrRootMeta(folderId) : bmMgrNodesById.get(folderId);
+      if (!node) return;
+      const children = bmMgrTreeCache.get(folderId) || [];
+      const subFolders = children.filter((c) => c && c.kind === "folder");
+      const hasSubFolders = subFolders.length > 0;
+      const isExpanded = bmMgrExpandedFolders.has(folderId);
+
+      const row = document.createElement("div");
+      row.className = "bm-tree-row" + (bmMgrActiveFolderId === folderId ? " active" : "");
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("aria-expanded", hasSubFolders ? (isExpanded ? "true" : "false") : "false");
+      row.dataset.folderId = folderId;
+      row.style.paddingLeft = (8 + depth * 14) + "px";
+
+      const twisty = document.createElement("button");
+      twisty.type = "button";
+      twisty.className = "bm-tree-twisty" + (hasSubFolders ? "" : " empty");
+      twisty.textContent = isExpanded ? "▾" : "▸";
+      twisty.setAttribute("aria-label", isExpanded ? L("Collapse folder", "Replier le dossier") : L("Expand folder", "Déplier le dossier"));
+      twisty.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!hasSubFolders) return;
+        if (bmMgrExpandedFolders.has(folderId)) bmMgrExpandedFolders.delete(folderId);
+        else bmMgrExpandedFolders.add(folderId);
+        bmMgrRenderFolderTree();
+      });
+      row.appendChild(twisty);
+      row.appendChild(createFolderSvgNode());
+
+      const label = document.createElement("span");
+      label.className = "bm-tree-label";
+      label.textContent = node.title || L("Folder", "Dossier");
+      label.title = node.title || "";
+      row.appendChild(label);
+
+      if (!isRoot) {
+        const actions = document.createElement("span");
+        actions.className = "bm-tree-actions";
+
+        const renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "bm-mini-btn";
+        renBtn.textContent = "✎";
+        renBtn.title = L("Rename or move folder", "Renommer ou déplacer le dossier");
+        renBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          bmMgrOpenEditPanel(node);
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "bm-mini-btn danger";
+        delBtn.textContent = "✕";
+        delBtn.title = L("Delete folder", "Supprimer le dossier");
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          deleteBookmarkById(folderId);
+        });
+
+        actions.appendChild(renBtn);
+        actions.appendChild(delBtn);
+        row.appendChild(actions);
+      }
+
+      row.addEventListener("click", () => {
+        bmMgrActiveFolderId = folderId;
+        if (hasSubFolders) bmMgrExpandedFolders.add(folderId);
+        const filterEl = document.getElementById("bm-filter-input");
+        if (filterEl && filterEl.value.trim()) filterEl.value = "";
+        bmMgrCloseEditPanel();
+        bmMgrRenderFolderTree();
+        bmMgrRenderBreadcrumb("");
+        bmMgrRenderActiveItems();
+      });
+
+      frag.appendChild(row);
+      if (hasSubFolders && isExpanded) {
+        for (const sub of subFolders) {
+          renderFolderNode(sub.id, depth + 1);
+        }
+      }
+    };
+
+    renderFolderNode("bookmark_bar", 0);
+    renderFolderNode("other_bookmarks", 0);
+    treeBox.replaceChildren(frag);
+  }
+
+  function bmMgrRenderBreadcrumb(searchQuery) {
+    const bc = document.getElementById("bm-breadcrumb");
+    if (!bc) return;
+    const frag = document.createDocumentFragment();
+    if (searchQuery) {
+      const lbl = document.createElement("span");
+      lbl.className = "bm-crumb-btn current";
+      lbl.textContent = L(`Search: "${searchQuery}"`, `Recherche : « ${searchQuery} »`);
+      frag.appendChild(lbl);
+      bc.replaceChildren(frag);
+      return;
+    }
+
+    const chain = [];
+    let curId = bmMgrActiveFolderId;
+    const seen = new Set();
+    while (curId && !seen.has(curId)) {
+      seen.add(curId);
+      const node = bmMgrIsRootId(curId) ? bmMgrRootMeta(curId) : bmMgrNodesById.get(curId);
+      if (!node) break;
+      chain.unshift(node);
+      curId = node.parent_id;
+    }
+    if (chain.length === 0) {
+      chain.push(bmMgrRootMeta("bookmark_bar"));
+    }
+
+    chain.forEach((crumb, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "bm-crumb-sep";
+        sep.textContent = "/";
+        frag.appendChild(sep);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bm-crumb-btn" + (idx === chain.length - 1 ? " current" : "");
+      btn.textContent = crumb.title || crumb.id;
+      btn.addEventListener("click", () => {
+        bmMgrActiveFolderId = crumb.id;
+        bmMgrExpandedFolders.add(crumb.id);
+        bmMgrCloseEditPanel();
+        bmMgrRenderFolderTree();
+        bmMgrRenderBreadcrumb("");
+        bmMgrRenderActiveItems();
+      });
+      frag.appendChild(btn);
+    });
+    bc.replaceChildren(frag);
+  }
+
+  function bmMgrCloseEditPanel() {
+    bmMgrEditingNode = null;
+    const panel = document.getElementById("bm-edit-panel");
+    if (panel) panel.style.display = "none";
+  }
+
+  function bmMgrOpenEditPanel(node) {
+    if (!node || !node.id || bmMgrIsRootId(node.id)) return;
+    bmMgrEditingNode = Object.assign({}, node);
+    const panel = document.getElementById("bm-edit-panel");
+    const heading = document.getElementById("bm-edit-panel-title");
+    const titleInp = document.getElementById("bm-edit-title");
+    const urlInp = document.getElementById("bm-edit-url");
+    const parentSel = document.getElementById("bm-edit-parent");
+    if (!panel || !titleInp || !urlInp || !parentSel) return;
+
+    const isFolder = node.kind === "folder";
+    if (heading) {
+      heading.textContent = isFolder
+        ? L("Edit folder", "Modifier le dossier")
+        : L("Edit bookmark", "Modifier le favori");
+    }
+    titleInp.value = node.title || "";
+    urlInp.value = node.url || "";
+    urlInp.style.display = isFolder ? "none" : "";
+
+    const opts = bmMgrCollectFolderOptions(isFolder ? node.id : null);
+    parentSel.replaceChildren();
+    for (const opt of opts) {
+      const o = document.createElement("option");
+      o.value = opt.id;
+      o.textContent = opt.label;
+      parentSel.appendChild(o);
+    }
+    const targetParent = node.parent_id || bmMgrActiveFolderId || "bookmark_bar";
+    parentSel.value = opts.some((o) => o.id === targetParent) ? targetParent : "bookmark_bar";
+    if (typeof window.__sgRefreshSelect === "function") {
+      window.__sgRefreshSelect(parentSel);
+    }
+
+    panel.style.display = "flex";
+    titleInp.focus();
+    titleInp.select();
+  }
+
+  async function bmMgrSaveEditPanel() {
+    if (!bmMgrEditingNode || !bmMgrEditingNode.id) return;
+    const titleInp = document.getElementById("bm-edit-title");
+    const urlInp = document.getElementById("bm-edit-url");
+    const parentSel = document.getElementById("bm-edit-parent");
+    const isFolder = bmMgrEditingNode.kind === "folder";
+    const newTitle = (titleInp ? titleInp.value : "").trim();
+    const newUrl = (urlInp ? urlInp.value : "").trim();
+    const newParent = (parentSel ? parentSel.value : "") || "bookmark_bar";
+
+    if (!newTitle) {
+      showToast(L("Title cannot be empty", "Le titre ne peut pas être vide"));
+      return;
+    }
+    if (!isFolder && !newUrl) {
+      showToast(L("URL cannot be empty", "L'URL ne peut pas être vide"));
+      return;
+    }
+
+    try {
+      const updatePayload = isFolder
+        ? { id: bmMgrEditingNode.id, title: newTitle }
+        : { id: bmMgrEditingNode.id, title: newTitle, url: newUrl };
+      const updRes = await apiPost("/api/bookmarks/update", updatePayload);
+      const updJson = await updRes.json().catch(() => ({}));
+      if (!updRes.ok || updJson.error) {
+        showToast(updJson.error || L("Failed to update bookmark", "Échec de la mise à jour du favori"));
+        return;
+      }
+
+      const oldParent = bmMgrEditingNode.parent_id || bmMgrActiveFolderId || "bookmark_bar";
+      if (newParent && newParent !== oldParent) {
+        const mvRes = await apiPost("/api/bookmarks/move", {
+          id: bmMgrEditingNode.id,
+          parent_id: newParent,
+          position: 0
+        });
+        const mvJson = await mvRes.json().catch(() => ({}));
+        if (!mvRes.ok || mvJson.error) {
+          showToast(mvJson.error || L("Failed to move bookmark", "Échec du déplacement du favori"));
+          return;
+        }
+        bmMgrExpandedFolders.add(newParent);
+      }
+
+      bmMgrCloseEditPanel();
+      await bmMgrAfterMutation();
+      showToast(isFolder ? L("Folder updated", "Dossier mis à jour") : L("Bookmark updated", "Favori mis à jour"));
+    } catch (_) {
+      showToast(L("Failed to save changes", "Impossible d'enregistrer les modifications"));
+    }
+  }
+
+  async function bmMgrCreateFolderFromBar() {
+    const inp = document.getElementById("bm-new-folder-input");
+    const bar = document.getElementById("bm-new-folder-bar");
+    const title = (inp ? inp.value : "").trim();
+    if (!title) {
+      showToast(L("Enter a folder name", "Entrez un nom de dossier"));
+      return;
+    }
+    try {
+      const res = await apiPost("/api/bookmarks/create", {
+        is_folder: true,
+        parent_id: bmMgrActiveFolderId || "bookmark_bar",
+        title
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.error) {
+        showToast(d.error || L("Failed to create folder", "Échec de la création du dossier"));
+        return;
+      }
+      if (inp) inp.value = "";
+      if (bar) bar.style.display = "none";
+      bmMgrExpandedFolders.add(bmMgrActiveFolderId || "bookmark_bar");
+      if (d.id) bmMgrExpandedFolders.add(d.id);
+      await bmMgrAfterMutation();
+      showToast(L(`Folder "${title}" created`, `Dossier « ${title} » créé`));
+    } catch (_) {
+      showToast(L("Failed to create folder", "Échec de la création du dossier"));
+    }
+  }
+
+  async function bmMgrUndo() {
+    try {
+      const res = await apiPost("/api/bookmarks/undo", {});
+      const d = await res.json().catch(() => ({}));
+      if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+      await bmMgrAfterMutation();
+      if (d.ok) showToast(L("Undid last bookmark change", "Dernière modification annulée"));
+    } catch (_) {
+      showToast(L("Undo failed", "Échec de l'annulation"));
+    }
+  }
+
+  async function bmMgrRedo() {
+    try {
+      const res = await apiPost("/api/bookmarks/redo", {});
+      const d = await res.json().catch(() => ({}));
+      if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+      await bmMgrAfterMutation();
+      if (d.ok) showToast(L("Redid bookmark change", "Modification rétablie"));
+    } catch (_) {
+      showToast(L("Redo failed", "Échec du rétablissement"));
+    }
+  }
+
+  async function bmMgrMergeDuplicates() {
+    try {
+      const res = await apiPost("/api/bookmarks/merge_duplicates", {});
+      const d = await res.json().catch(() => ({}));
+      if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+      const merged = Number(d.merged || 0);
+      await bmMgrAfterMutation();
+      showToast(
+        merged > 0
+          ? L(`Merged ${merged} duplicate bookmark(s)`, `${merged} doublon(s) fusionné(s)`)
+          : L("No duplicate bookmarks found", "Aucun favori en double trouvé")
+      );
+    } catch (_) {
+      showToast(L("Duplicate merge failed", "Échec de la fusion des doublons"));
+    }
+  }
+
+  async function bmMgrAfterMutation() {
+    try {
+      await refreshHeaderState(true);
+    } catch (_) {}
+    renderBookmarksStrip();
+    await renderBookmarksSheetList();
+    if (window.__v3 && window.__v3.refreshNtpRecentLinks) {
+      window.__v3.refreshNtpRecentLinks(true);
+    }
+  }
+
+  function bmMgrRenderItemRows(items, q) {
     const bmBox = document.getElementById("bm-sheet-list");
     if (!bmBox) return;
-    const filterEl = document.getElementById("bm-filter-input");
-    const q = (filterEl ? filterEl.value : "").trim().toLowerCase();
-    const badge = document.getElementById("bm-count-badge");
-    const filtered = q
-      ? currentBookmarks.filter((b) =>
-          (b.title || "").toLowerCase().includes(q) || (b.url || "").toLowerCase().includes(q)
-        )
-      : currentBookmarks;
-    if (badge) {
-      badge.textContent = L(
-        `${currentBookmarks.length} saved`,
-        `${currentBookmarks.length} favoris`
-      );
-    }
+    const filtered = (items || []).filter((n) => n && n.kind !== "separator");
     if (filtered.length === 0) {
       const empty = document.createElement("div");
-      empty.style.cssText = "font-size:12px;color:var(--text-muted);padding:6px 2px;";
+      empty.style.cssText = "font-size:12px;color:var(--text-muted);padding:10px 4px;";
       empty.textContent = q
-        ? L("No bookmarks match this filter.", "Aucun favori ne correspond à ce filtre.")
-        : L("No bookmarks yet. Import from another browser or a .html / .json file above.", "Aucun favori pour l'instant. Importez depuis un navigateur ou un fichier .html / .json ci-dessus.");
+        ? L("No bookmarks match this filter.", "Aucun favori ne correspond à cette recherche.")
+        : L("This folder is empty. Add a bookmark or subfolder above, or import a .html / .json file.", "Ce dossier est vide. Ajoutez un favori ou sous-dossier ci-dessus, ou importez un fichier .html / .json.");
       bmBox.replaceChildren(empty);
       return;
     }
+
+    const folders = filtered.filter((n) => n.kind === "folder");
+    const links = filtered.filter((n) => n.kind !== "folder");
+    const ordered = folders.concat(links);
     const frag = document.createDocumentFragment();
-    for (const b of filtered.slice(0, 300)) {
+
+    for (const item of ordered.slice(0, 300)) {
+      const isFolder = item.kind === "folder";
       const row = document.createElement("div");
-      row.className = "token-row";
+      row.className = "token-row bm-item-row";
 
-      const linkArea = document.createElement("div");
-      linkArea.style.cssText = "display:flex;align-items:center;gap:8px;cursor:pointer;min-width:0;flex:1;overflow:hidden;";
-      linkArea.addEventListener("click", () => {
-        createNewTab(b.url, b.title);
-      });
-      linkArea.appendChild(createBookmarkIconNode(b.url));
+      const main = document.createElement("div");
+      main.className = "bm-item-main";
+      if (isFolder) {
+        main.appendChild(createFolderSvgNode());
+        const titleEl = document.createElement("span");
+        titleEl.className = "bm-item-title";
+        titleEl.textContent = item.title || L("Folder", "Dossier");
+        main.appendChild(titleEl);
+        const kidsCount = (bmMgrTreeCache.get(item.id) || []).length;
+        const metaEl = document.createElement("span");
+        metaEl.className = "mono-val bm-item-url";
+        metaEl.textContent = L(`${kidsCount} item(s)`, `${kidsCount} élément(s)`);
+        main.appendChild(metaEl);
+        main.addEventListener("click", () => {
+          bmMgrActiveFolderId = item.id;
+          bmMgrExpandedFolders.add(item.id);
+          const filterEl = document.getElementById("bm-filter-input");
+          if (filterEl && filterEl.value.trim()) filterEl.value = "";
+          bmMgrCloseEditPanel();
+          bmMgrRenderFolderTree();
+          bmMgrRenderBreadcrumb("");
+          bmMgrRenderActiveItems();
+        });
+      } else {
+        main.appendChild(createBookmarkIconNode(item.url));
+        const titleEl = document.createElement("span");
+        titleEl.className = "bm-item-title";
+        titleEl.textContent = item.title || item.url;
+        main.appendChild(titleEl);
+        const urlEl = document.createElement("span");
+        urlEl.className = "mono-val bm-item-url";
+        urlEl.textContent = item.url || "";
+        main.appendChild(urlEl);
+        main.addEventListener("click", () => {
+          createNewTab(item.url, item.title);
+        });
+      }
 
-      const titleEl = document.createElement("span");
-      titleEl.style.cssText = "font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px;";
-      titleEl.textContent = b.title || b.url;
-      linkArea.appendChild(titleEl);
+      const actions = document.createElement("div");
+      actions.className = "bm-item-actions";
 
-      const urlEl = document.createElement("span");
-      urlEl.className = "mono-val";
-      urlEl.style.cssText = "font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;";
-      urlEl.textContent = b.url || "";
-      linkArea.appendChild(urlEl);
+      if (!isFolder) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn-subtle";
+        openBtn.textContent = L("Open", "Ouvrir");
+        openBtn.addEventListener("click", () => createNewTab(item.url, item.title));
+        actions.appendChild(openBtn);
+      }
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn-subtle";
+      editBtn.textContent = L("Edit", "Éditer");
+      editBtn.addEventListener("click", () => bmMgrOpenEditPanel(item));
+      actions.appendChild(editBtn);
 
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
       rmBtn.className = "btn-subtle btn-danger";
-      rmBtn.style.cssText = "height:26px;flex-shrink:0;";
-      rmBtn.textContent = L("Remove", "Retirer");
-      rmBtn.addEventListener("click", () => deleteBookmarkById(b.id));
+      rmBtn.textContent = L("Remove", "Supprimer");
+      rmBtn.addEventListener("click", () => deleteBookmarkById(item.id));
+      actions.appendChild(rmBtn);
 
-      row.appendChild(linkArea);
-      row.appendChild(rmBtn);
+      row.appendChild(main);
+      row.appendChild(actions);
       frag.appendChild(row);
     }
     bmBox.replaceChildren(frag);
+  }
+
+  async function bmMgrRenderActiveItems() {
+    const filterEl = document.getElementById("bm-filter-input");
+    const q = (filterEl ? filterEl.value : "").trim();
+    bmMgrRenderBreadcrumb(q);
+    if (q) {
+      const mySearch = ++bmMgrSearchSeq;
+      try {
+        const res = await apiFetch("/api/bookmarks/search?q=" + encodeURIComponent(q));
+        if (mySearch !== bmMgrSearchSeq) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (mySearch !== bmMgrSearchSeq) return;
+          bmMgrRenderItemRows(Array.isArray(data.items) ? data.items : [], q);
+          return;
+        }
+      } catch (_) {}
+      if (mySearch !== bmMgrSearchSeq) return;
+      const ql = q.toLowerCase();
+      const fallback = currentBookmarks
+        .filter((b) => (b.title || "").toLowerCase().includes(ql) || (b.url || "").toLowerCase().includes(ql))
+        .map((b) => ({ id: b.id, kind: "url", title: b.title, url: b.url, parent_id: "bookmark_bar" }));
+      bmMgrRenderItemRows(fallback, q);
+      return;
+    }
+    const children = bmMgrTreeCache.get(bmMgrActiveFolderId) || [];
+    if (children.length === 0 && bmMgrActiveFolderId === "bookmark_bar" && currentBookmarks.length > 0 && bmMgrTreeCache.size === 0) {
+      bmMgrRenderItemRows(
+        currentBookmarks.map((b) => ({ id: b.id, kind: "url", title: b.title, url: b.url, parent_id: "bookmark_bar" })),
+        ""
+      );
+      return;
+    }
+    bmMgrRenderItemRows(children, "");
+  }
+
+  async function renderBookmarksSheetList() {
+    const bmBox = document.getElementById("bm-sheet-list");
+    if (!bmBox) return;
+    const loaded = await bmMgrLoadTreeRecursive();
+    if (!loaded) return;
+    bmMgrRenderFolderTree();
+    await bmMgrRenderActiveItems();
   }
 
   async function loadBookmarkImportBrowsers(forceRefresh) {
@@ -7488,9 +8025,7 @@
       if (Array.isArray(d.bookmarks)) {
         currentBookmarks = d.bookmarks;
       }
-      renderBookmarksStrip();
-      renderBookmarksSheetList();
-      if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
+      await bmMgrAfterMutation();
       const added = Number(d.imported_bookmarks_count || 0);
       showToast(
         added > 0
@@ -7515,38 +8050,52 @@
         showToast(L("Bookmarks file is too large (max 7.5 MB)", "Fichier de favoris trop volumineux (max 7,5 Mo)"));
         return;
       }
-      const res = await apiPost("/api/bookmarks/import-file", {
-        filename: file.name || "bookmarks.html",
-        content: text
-      });
-      const d = await res.json();
-      if (!res.ok || d.error) {
-        showToast(d.error || L("Invalid bookmarks file", "Fichier de favoris invalide"));
-        return;
-      }
-      if (Array.isArray(d.bookmarks)) {
-        currentBookmarks = d.bookmarks;
-      }
-      renderBookmarksStrip();
-      renderBookmarksSheetList();
-      if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
-      const added = Number(d.imported_count || 0);
-      const dupes = Number(d.skipped_duplicates || 0);
-      if (added > 0) {
-        showToast(L(
-          `${added} bookmarks imported from ${file.name}`,
-          `${added} favoris importés depuis ${file.name}`
-        ));
-      } else if (dupes > 0) {
-        showToast(L(
-          `All ${dupes} bookmarks from ${file.name} were already saved`,
-          `Les ${dupes} favoris de ${file.name} étaient déjà enregistrés`
-        ));
+      const lowerName = String(file.name || "").toLowerCase();
+      const isJsonFile = lowerName.endsWith(".json") || (!lowerName.endsWith(".html") && !lowerName.endsWith(".htm") && text.trimStart().startsWith("{"));
+      if (isJsonFile) {
+        const res = await apiPost("/api/bookmarks/import-file", {
+          filename: file.name || "bookmarks.json",
+          content: text
+        });
+        const d = await res.json();
+        if (!res.ok || d.error) {
+          showToast(d.error || L("Invalid bookmarks file", "Fichier de favoris invalide"));
+          return;
+        }
+        if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+        await bmMgrAfterMutation();
+        const added = Number(d.imported_count || 0);
+        const dupes = Number(d.skipped_duplicates || 0);
+        if (added > 0) {
+          showToast(L(`${added} bookmarks imported from ${file.name}`, `${added} favoris importés depuis ${file.name}`));
+        } else if (dupes > 0) {
+          showToast(L(`All ${dupes} bookmarks from ${file.name} were already saved`, `Les ${dupes} favoris de ${file.name} étaient déjà enregistrés`));
+        } else {
+          showToast(L("No valid HTTP/HTTPS bookmarks found in this file", "Aucun favori HTTP/HTTPS valide trouvé dans ce fichier"));
+        }
       } else {
-        showToast(L(
-          "No valid HTTP/HTTPS bookmarks found in this file",
-          "Aucun favori HTTP/HTTPS valide trouvé dans ce fichier"
-        ));
+        const res = await apiPost("/api/bookmarks/import_netscape", {
+          html: text
+        });
+        const d = await res.json();
+        if (!res.ok || d.error) {
+          showToast(d.error || L("Invalid Netscape HTML bookmarks file", "Fichier HTML de favoris invalide"));
+          return;
+        }
+        if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+        await bmMgrAfterMutation();
+        const imported = Number(d.imported || 0);
+        if (imported > 0) {
+          showToast(L(
+            `${imported} bookmark node(s) imported from ${file.name}`,
+            `${imported} élément(s) de favoris importé(s) depuis ${file.name}`
+          ));
+        } else {
+          showToast(L(
+            "No valid HTTP/HTTPS bookmarks found in this file",
+            "Aucun favori HTTP/HTTPS valide trouvé dans ce fichier"
+          ));
+        }
       }
     } catch (_) {
       showToast(L("Failed reading bookmarks file", "Impossible de lire le fichier de favoris"));
@@ -7557,7 +8106,10 @@
 
   async function exportBookmarksToHtml() {
     try {
-      const res = await apiFetch("/api/bookmarks/export-html");
+      let res = await apiFetch("/api/bookmarks/export_netscape");
+      if (!res.ok) {
+        res = await apiFetch("/api/bookmarks/export-html");
+      }
       if (!res.ok) throw new Error("export failed");
       const html = await res.text();
       const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -7615,26 +8167,44 @@
   }
 
   async function addBookmarkFromSheet() {
-    const t = document.getElementById("bm-new-title").value.trim();
-    const u = document.getElementById("bm-new-url").value.trim();
+    const titleEl = document.getElementById("bm-new-title");
+    const urlEl = document.getElementById("bm-new-url");
+    const t = titleEl ? titleEl.value.trim() : "";
+    const u = urlEl ? urlEl.value.trim() : "";
     if (!u) return;
-    const res = await apiPost("/api/bookmarks/add", { title: t || u, url: u });
-    const d = await res.json();
-    currentBookmarks = d.bookmarks || [];
-    document.getElementById("bm-new-title").value = "";
-    document.getElementById("bm-new-url").value = "";
-    renderBookmarksStrip();
-    renderBookmarksSheetList();
-    if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
+    try {
+      const res = await apiPost("/api/bookmarks/create", {
+        is_folder: false,
+        parent_id: bmMgrActiveFolderId || "bookmark_bar",
+        title: t || u,
+        url: u
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.error) {
+        showToast(d.error || L("Invalid bookmark URL", "URL de favori invalide"));
+        return;
+      }
+      if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+      if (titleEl) titleEl.value = "";
+      if (urlEl) urlEl.value = "";
+      await bmMgrAfterMutation();
+      showToast(L("Bookmark added", "Favori ajouté"));
+    } catch (_) {
+      showToast(L("Failed to add bookmark", "Échec de l'ajout du favori"));
+    }
   }
 
   async function deleteBookmarkById(id) {
-    const res = await apiPost("/api/bookmarks/delete", { id });
-    const d = await res.json();
-    currentBookmarks = d.bookmarks || [];
-    renderBookmarksStrip();
-    renderBookmarksSheetList();
-    if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
+    try {
+      const res = await apiPost("/api/bookmarks/delete", { id });
+      const d = await res.json().catch(() => ({}));
+      if (Array.isArray(d.bookmarks)) currentBookmarks = d.bookmarks;
+      if (bmMgrEditingNode && bmMgrEditingNode.id === id) bmMgrCloseEditPanel();
+      if (bmMgrActiveFolderId === id) bmMgrActiveFolderId = "bookmark_bar";
+      await bmMgrAfterMutation();
+    } catch (_) {
+      showToast(L("Failed to delete bookmark", "Échec de la suppression du favori"));
+    }
   }
 
   async function clearHistoryOnly() {
@@ -9426,12 +9996,44 @@
     onClick("btn-bm-export-html", () => exportBookmarksToHtml());
     onClick("btn-bm-rescan-browsers", () => loadBookmarkImportBrowsers(true));
     onClick("btn-bm-add-sheet", () => addBookmarkFromSheet());
+    onEnter("bm-new-title", () => addBookmarkFromSheet());
+    onEnter("bm-new-url", () => addBookmarkFromSheet());
+    onClick("btn-bm-new-folder", () => {
+      const bar = document.getElementById("bm-new-folder-bar");
+      const inp = document.getElementById("bm-new-folder-input");
+      if (!bar) return;
+      const opening = bar.style.display === "none";
+      bar.style.display = opening ? "flex" : "none";
+      if (opening && inp) {
+        inp.value = "";
+        inp.focus();
+      }
+    });
+    onClick("btn-bm-new-folder-save", () => bmMgrCreateFolderFromBar());
+    onEnter("bm-new-folder-input", () => bmMgrCreateFolderFromBar());
+    onClick("btn-bm-new-folder-cancel", () => {
+      const bar = document.getElementById("bm-new-folder-bar");
+      if (bar) bar.style.display = "none";
+    });
+    onClick("btn-bm-undo", () => bmMgrUndo());
+    onClick("btn-bm-redo", () => bmMgrRedo());
+    onClick("btn-bm-merge-dupes", () => bmMgrMergeDuplicates());
+    onClick("btn-bm-toggle-add", () => {
+      const form = document.getElementById("bm-add-form");
+      if (form) form.style.display = "flex";
+      const titleInp = document.getElementById("bm-new-title");
+      if (titleInp) titleInp.focus();
+    });
+    onClick("btn-bm-edit-save", () => bmMgrSaveEditPanel());
+    onClick("btn-bm-edit-cancel", () => bmMgrCloseEditPanel());
+    onEnter("bm-edit-title", () => bmMgrSaveEditPanel());
+    onEnter("bm-edit-url", () => bmMgrSaveEditPanel());
     let bmFilterTimer = 0;
     onId("bm-filter-input", "input", () => {
       clearTimeout(bmFilterTimer);
       bmFilterTimer = setTimeout(() => {
         bmFilterTimer = 0;
-        renderBookmarksSheetList();
+        bmMgrRenderActiveItems();
       }, 120);
     });
     onClick("btn-clear-history", () => clearHistoryOnly());

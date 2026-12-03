@@ -1198,20 +1198,64 @@
             </div>
           </section>
 
-          <section class="sg-group" data-search-keywords="bookmarks manage add filter list favorites">
+          <section class="sg-group" data-search-keywords="bookmarks manage add filter list favorites folders tree undo redo duplicates">
             <h2 class="sg-section-title">
               <span data-i18n="bm_add_title">Your Bookmarks</span>
               <span id="bm-count-badge" class="sg-title-meta"></span>
             </h2>
-            <div class="sg-card">
-              <div class="sg-row-col">
-                <div class="sg-inline-form">
-                  <input id="bm-new-title" class="text-field" style="width:180px;" type="text" placeholder="Title (e.g. ProtonMail)" data-i18n-placeholder="bm_title_ph" />
-                  <input id="bm-new-url" class="text-field" style="flex:1;min-width:200px;" type="text" placeholder="URL (e.g. https://mail.proton.me)" data-i18n-placeholder="bm_url_ph" />
-                  <button type="button" id="btn-bm-add-sheet" class="btn-subtle" data-i18n="btn_add">Add</button>
+            <div class="sg-card bm-manager-card">
+              <div class="bm-manager-layout" id="bm-manager-layout">
+                <aside class="bm-tree-pane" aria-label="Bookmark folders">
+                  <div class="bm-tree-head">
+                    <span class="bm-pane-label" data-i18n="bm_folders_title">Folders</span>
+                    <button type="button" id="btn-bm-new-folder" class="btn-subtle sg-btn-sm" data-i18n="bm_btn_new_folder">+ New folder</button>
+                  </div>
+                  <div id="bm-new-folder-bar" class="bm-inline-editor" style="display:none;">
+                    <input id="bm-new-folder-input" class="text-field" type="text" placeholder="Folder name..." data-i18n-placeholder="bm_folder_name_ph" />
+                    <div class="bm-inline-editor-btns">
+                      <button type="button" id="btn-bm-new-folder-save" class="btn-gold sg-btn-sm" data-i18n="btn_save">Save</button>
+                      <button type="button" id="btn-bm-new-folder-cancel" class="btn-subtle sg-btn-sm" data-i18n="btn_cancel">Cancel</button>
+                    </div>
+                  </div>
+                  <div id="bm-folder-tree" class="bm-folder-tree" role="tree"></div>
+                </aside>
+
+                <div class="bm-content-pane">
+                  <div class="bm-content-toolbar">
+                    <div id="bm-breadcrumb" class="bm-breadcrumb" aria-label="Folder path"></div>
+                    <div class="bm-toolbar-actions">
+                      <button type="button" id="btn-bm-undo" class="btn-subtle sg-btn-sm" disabled data-i18n="bm_btn_undo">Undo</button>
+                      <button type="button" id="btn-bm-redo" class="btn-subtle sg-btn-sm" disabled data-i18n="bm_btn_redo">Redo</button>
+                      <button type="button" id="btn-bm-merge-dupes" class="btn-subtle sg-btn-sm" data-i18n="bm_btn_merge_dupes">Merge duplicates</button>
+                      <button type="button" id="btn-bm-toggle-add" class="btn-gold sg-btn-sm" data-i18n="bm_btn_add_bookmark">+ Add bookmark</button>
+                    </div>
+                  </div>
+
+                  <div class="bm-search-row">
+                    <input id="bm-filter-input" class="text-field" type="text" placeholder="Filter your bookmarks..." data-i18n-placeholder="bm_filter_ph" />
+                  </div>
+
+                  <div id="bm-add-form" class="sg-inline-form bm-add-form">
+                    <input id="bm-new-title" class="text-field" style="width:170px;" type="text" placeholder="Title (e.g. ProtonMail)" data-i18n-placeholder="bm_title_ph" />
+                    <input id="bm-new-url" class="text-field" style="flex:1;min-width:190px;" type="text" placeholder="URL (e.g. https://mail.proton.me)" data-i18n-placeholder="bm_url_ph" />
+                    <button type="button" id="btn-bm-add-sheet" class="btn-subtle" data-i18n="btn_add">Add</button>
+                  </div>
+
+                  <div id="bm-edit-panel" class="bm-edit-panel" style="display:none;">
+                    <div class="bm-edit-panel-head">
+                      <span id="bm-edit-panel-title" class="bm-pane-label">Edit bookmark</span>
+                      <button type="button" id="btn-bm-edit-cancel" class="btn-subtle sg-btn-sm" data-i18n="btn_cancel">Cancel</button>
+                    </div>
+                    <div class="sg-inline-form">
+                      <input id="bm-edit-title" class="text-field" style="flex:1;min-width:140px;" type="text" placeholder="Title" data-i18n-placeholder="bm_title_ph" />
+                      <input id="bm-edit-url" class="text-field" style="flex:1.4;min-width:180px;" type="text" placeholder="URL" data-i18n-placeholder="bm_url_ph" />
+                      <select id="bm-edit-parent" class="engine-pill-select" style="min-width:150px;"></select>
+                      <button type="button" id="btn-bm-edit-save" class="btn-gold sg-btn-sm" data-i18n="btn_save">Save</button>
+                    </div>
+                  </div>
+
+                  <div id="bm-sheet-list" class="sg-scroll-list bm-items-list"></div>
                 </div>
-                <input id="bm-filter-input" class="text-field" type="text" placeholder="Filter your bookmarks..." data-i18n-placeholder="bm_filter_ph" />
-                <div id="bm-sheet-list" class="sg-scroll-list"></div>
               </div>
               <div class="sg-row">
                 <div class="sg-row-text">
