@@ -2975,6 +2975,11 @@ pub fn invalidate_adblock_disabled_domains_cache() {
     }
 }
 
+/// Invalidates the cached GPC / HTTPS-upgrade privacy flags so settings changes apply immediately.
+pub fn invalidate_privacy_flags_cache() {
+    PRIVACY_CACHE_UPDATED_MS.store(0, Ordering::Release);
+}
+
 fn is_adblock_disabled_for_host(host: &str, disabled_domains: &[String]) -> bool {
     let h = host.trim().trim_end_matches('.');
     if h.is_empty() || disabled_domains.is_empty() {
@@ -3063,6 +3068,24 @@ fn read_privacy_flags_from_shell(shell: &SingularityBrowserShell) -> (bool, bool
             .map(|e| &e.current_value),
         Some(singularity_settings_registry::schema::SettingValue::Bool(true))
     );
+    let shields_enabled = !matches!(
+        shell
+            .core
+            .settings
+            .get("shields.global.enabled")
+            .map(|e| &e.current_value),
+        Some(singularity_settings_registry::schema::SettingValue::Bool(false))
+    );
+    let shields_https_upgrade = shields_enabled
+        && matches!(
+            shell
+                .core
+                .settings
+                .get("shields.global.upgrade_connections_to_https")
+                .map(|e| &e.current_value),
+            Some(singularity_settings_registry::schema::SettingValue::Text(s))
+                if s.eq_ignore_ascii_case("strict") || s.eq_ignore_ascii_case("standard")
+        );
     let https_only = matches!(
         shell
             .core
@@ -3070,7 +3093,7 @@ fn read_privacy_flags_from_shell(shell: &SingularityBrowserShell) -> (bool, bool
             .get("privacy.https_only_mode")
             .map(|e| &e.current_value),
         Some(singularity_settings_registry::schema::SettingValue::Bool(true))
-    );
+    ) || shields_https_upgrade;
     let now = monotonic_millis();
     CACHED_GPC_ENABLED.store(gpc, Ordering::Relaxed);
     CACHED_HTTPS_ONLY.store(https_only, Ordering::Relaxed);
@@ -3964,10 +3987,31 @@ wrap_load_handler! {
             } else if starts_with_ignore_ascii_case(&u, "https://")
                 || starts_with_ignore_ascii_case(&u, "http://")
             {
+                let doc_host = parse_http_host_port(&u).map(|(h, _)| h).unwrap_or_default();
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
                     tab_id: self.cfg.tab_id,
                     url: u,
                 });
+                if !doc_host.is_empty() && !is_local_or_ambiguous_host(&doc_host) {
+                    let disabled_domains =
+                        cached_adblock_disabled_domains(&self.cfg.shared_shell);
+                    if !is_adblock_disabled_for_host(&doc_host, &disabled_domains) {
+                        crate::adblock_cache::ensure_synced(&self.cfg.shared_shell);
+                        let (cosmetic_css, fp_level, shields_enabled) =
+                            crate::adblock_cache::cosmetic_css_and_fp_level_for_host(&doc_host);
+                        if shields_enabled {
+                            if let Some(js) = crate::adblock_cache::build_shields_injection_script(
+                                &doc_host,
+                                &cosmetic_css,
+                                fp_level,
+                            ) {
+                                let code = CefString::from(js.as_str());
+                                let src = CefString::from("singularity://init/shields_guard.js");
+                                frame.execute_java_script(Some(&code), Some(&src), 0);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -4040,48 +4084,6 @@ fn map_cef_resource_type(rt: ResourceType) -> NetworkResourceType {
     }
 }
 
-fn registrable_site_slice(host: &str) -> &str {
-    let h = host.trim().trim_end_matches('.');
-    let bytes = h.as_bytes();
-    let mut dot_positions = [0usize; 3];
-    let mut dots_found = 0usize;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == b'.' {
-            // Skip consecutive dots so empty labels behave identically to `.filter(|s| !s.is_empty())`
-            if i + 1 < bytes.len() && bytes[i + 1] != b'.' {
-                dot_positions[dots_found] = i;
-                dots_found += 1;
-                if dots_found == 3 {
-                    break;
-                }
-            }
-        }
-    }
-    if dots_found < 2 {
-        return h;
-    }
-    let last2 = &h[dot_positions[1] + 1..];
-    let is_two_part_tld = last2.eq_ignore_ascii_case("co.uk")
-        || last2.eq_ignore_ascii_case("com.au")
-        || last2.eq_ignore_ascii_case("co.jp")
-        || last2.eq_ignore_ascii_case("com.br")
-        || last2.eq_ignore_ascii_case("co.kr")
-        || last2.eq_ignore_ascii_case("co.nz")
-        || last2.eq_ignore_ascii_case("com.mx")
-        || last2.eq_ignore_ascii_case("co.za");
-    if is_two_part_tld {
-        if dots_found >= 3 {
-            &h[dot_positions[2] + 1..]
-        } else {
-            h
-        }
-    } else {
-        last2
-    }
-}
-
 fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     let h = host.trim().trim_end_matches('.');
     if h.len() == domain.len() {
@@ -4094,104 +4096,126 @@ fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     }
 }
 
-fn host_in_list(host: &str, domains: &[&str]) -> bool {
-    let h = host.trim().trim_end_matches('.');
-    domains.iter().any(|d| host_matches_domain_ci(h, d))
+fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
+    crate::adblock_cache::is_same_platform_ecosystem(doc_host, req_host)
 }
 
-fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
-    if doc_host.is_empty() || req_host.is_empty() {
-        return false;
+fn should_allow_cef_cookie(
+    cfg: &ClientConfig,
+    browser: Option<&mut Browser>,
+    frame: Option<&mut Frame>,
+    request: Option<&mut Request>,
+    cookie: Option<&Cookie>,
+) -> ::std::os::raw::c_int {
+    if cfg.is_ui || cfg.is_ext_popup {
+        return 1;
     }
-    if registrable_site_slice(doc_host).eq_ignore_ascii_case(registrable_site_slice(req_host)) {
-        return true;
+    let Some(req) = request else {
+        return 1;
+    };
+    let req_url = cef_str_userfree(req.url());
+    if starts_with_ignore_ascii_case(&req_url, "chrome-extension://") {
+        return 1;
     }
-    const ECOSYSTEMS: &[&[&str]] = &[
-        &[
-            "tiktok.com",
-            "tiktokv.com",
-            "tiktokv.eu",
-            "tiktokv.us",
-            "tiktokw.us",
-            "tiktokw.eu",
-            "tiktokcdn.com",
-            "tiktokcdn-us.com",
-            "tiktokcdn-eu.com",
-            "tiktokcdn-in.com",
-            "byteoversea.com",
-            "bytedance.com",
-            "byteimg.com",
-            "bytescm.com",
-            "ttwstatic.com",
-            "ttlivecdn.com",
-            "tiktokstaticb.com",
-            "ibytedtos.com",
-            "ibyteimg.com",
-            "muscdn.com",
-            "musical.ly",
-            "sgsnssdk.com",
-            "isnssdk.com",
-            "tiktokglobalshop.com",
-        ],
-        &[
-            "youtube.com",
-            "youtu.be",
-            "googlevideo.com",
-            "ytimg.com",
-            "ggpht.com",
-            "google.com",
-            "google.fr",
-            "google.de",
-            "google.co.uk",
-            "google.es",
-            "google.it",
-            "google.ca",
-            "google.co.jp",
-            "google.jp",
-            "google.be",
-            "google.ch",
-            "google.nl",
-            "google.com.au",
-            "google.co.in",
-            "google.com.br",
-            "google.pl",
-            "google.se",
-            "google.pt",
-            "google.at",
-            "google.ie",
-            "google.co.kr",
-            "google.com.mx",
-            "gstatic.com",
-            "googleusercontent.com",
-            "googleapis.com",
-            "withgoogle.com",
-            "gvt1.com",
-            "gvt2.com",
-            "pki.goog",
-        ],
-        &["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"],
-        &[
-            "facebook.com",
-            "fbcdn.net",
-            "instagram.com",
-            "cdninstagram.com",
-            "threads.net",
-            "messenger.com",
-        ],
-        &["x.com", "twitter.com", "twimg.com", "t.co"],
-        &["discord.com", "discordapp.com", "discordapp.net", "discord.gg"],
-        &[
-            "proton.me",
-            "protonmail.com",
-            "protonmail.ch",
-            "proton.ch",
-            "protonvpn.com",
-            "protonstatus.com",
-        ],
-    ];
-    ECOSYSTEMS
-        .iter()
-        .any(|group| host_in_list(doc_host, group) && host_in_list(req_host, group))
+    let first_party_url = cef_str_userfree(req.first_party_for_cookies());
+    if starts_with_ignore_ascii_case(&first_party_url, "chrome-extension://") {
+        return 1;
+    }
+    let mut doc_host = parse_http_host_port(&first_party_url)
+        .map(|(h, _)| h)
+        .unwrap_or_default();
+    if doc_host.is_empty() {
+        let ref_url = cef_str_userfree(req.referrer_url());
+        if starts_with_ignore_ascii_case(&ref_url, "chrome-extension://") {
+            return 1;
+        }
+        if let Some((rh, _)) = parse_http_host_port(&ref_url) {
+            doc_host = rh;
+        }
+    }
+    if doc_host.is_empty() {
+        if let Some(f) = frame {
+            if f.is_valid() != 0 {
+                let frame_url = cef_str_userfree(f.url());
+                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                    return 1;
+                }
+                if let Some((fh, _)) = parse_http_host_port(&frame_url) {
+                    doc_host = fh;
+                }
+            }
+        }
+    }
+    if doc_host.is_empty() {
+        if let Some(main_url) = browser
+            .and_then(|b| b.main_frame())
+            .filter(|f| f.is_valid() != 0)
+            .map(|f| cef_str_userfree(f.url()))
+        {
+            if starts_with_ignore_ascii_case(&main_url, "chrome-extension://") {
+                return 1;
+            }
+            if let Some((mh, _)) = parse_http_host_port(&main_url) {
+                doc_host = mh;
+            }
+        }
+    }
+    if doc_host.is_empty() || is_local_or_ambiguous_host(&doc_host) {
+        return 1;
+    }
+    let disabled_domains = cached_adblock_disabled_domains(&cfg.shared_shell);
+    if is_adblock_disabled_for_host(&doc_host, &disabled_domains) {
+        return 1;
+    }
+    let mut cookie_domain = cookie
+        .map(|c| c.domain.to_string())
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
+    if cookie_domain.is_empty() {
+        if let Some((rh, _)) = parse_http_host_port(&req_url) {
+            cookie_domain = rh;
+        }
+    }
+    if cookie_domain.is_empty() {
+        return 1;
+    }
+    crate::adblock_cache::ensure_synced(&cfg.shared_shell);
+    if crate::adblock_cache::should_block_cookie(&doc_host, &cookie_domain) {
+        0
+    } else {
+        1
+    }
+}
+
+wrap_cookie_access_filter! {
+    struct SingularityCookieAccessFilter {
+        cfg: ClientConfig,
+    }
+
+    impl CookieAccessFilter {
+        fn can_send_cookie(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            cookie: Option<&Cookie>,
+        ) -> ::std::os::raw::c_int {
+            should_allow_cef_cookie(&self.cfg, browser, frame, request, cookie)
+        }
+
+        fn can_save_cookie(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _response: Option<&mut Response>,
+            cookie: Option<&Cookie>,
+        ) -> ::std::os::raw::c_int {
+            should_allow_cef_cookie(&self.cfg, browser, frame, request, cookie)
+        }
+    }
 }
 
 wrap_resource_request_handler! {
@@ -4200,6 +4224,18 @@ wrap_resource_request_handler! {
     }
 
     impl ResourceRequestHandler {
+        fn cookie_access_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<CookieAccessFilter> {
+            if self.cfg.is_ui || self.cfg.is_ext_popup {
+                return None;
+            }
+            Some(SingularityCookieAccessFilter::new(self.cfg.clone()))
+        }
+
         fn on_before_resource_load(
             &self,
             browser: Option<&mut Browser>,
@@ -4380,13 +4416,30 @@ wrap_resource_request_handler! {
                     return ReturnValue::CONTINUE;
                 }
             }
+            let ext_domains = cached_extension_host_domains(&self.cfg.roaming_root);
+            if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
+                return ReturnValue::CONTINUE;
+            }
+            // Enforce per-site / global "Block Scripts" (NoScript) before same-ecosystem allowlist
+            // so first-party and third-party scripts are cancelled when requested by the user.
+            if rtype == ResourceType::SCRIPT && !doc_host.is_empty() {
+                crate::adblock_cache::ensure_synced(&self.cfg.shared_shell);
+                if crate::adblock_cache::should_block_scripts_for_host(&doc_host) {
+                    self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
+                    crate::adblock_cache::record_blocked_delta();
+                    if self.cfg.tab_id != 0 {
+                        (self.cfg.sink)(CefCallbackEvent::AdBlocked {
+                            tab_id: self.cfg.tab_id,
+                            blocked_url: url,
+                            domain: req_host,
+                        });
+                    }
+                    return ReturnValue::CANCEL;
+                }
+            }
             // Never block same-site or same-platform CDN/API resources (TikTok, YouTube, Twitch,
             // Google, Meta, Discord, X) so web SPAs and anti-bot telemetry stay 100% functional!
             if !doc_host.is_empty() && is_same_platform_ecosystem(&doc_host, &req_host) {
-                return ReturnValue::CONTINUE;
-            }
-            let ext_domains = cached_extension_host_domains(&self.cfg.roaming_root);
-            if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
                 return ReturnValue::CONTINUE;
             }
             // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) via the
@@ -9515,6 +9568,13 @@ mod tests {
             );
         }
         assert!(!is_same_platform_ecosystem("accounts.google.com", "evil.example.com"));
+        for tiktok_cdn in ["tiktokv.eu", "tiktokw.eu", "muscdn.com", "ttlivecdn.com"] {
+            assert!(
+                is_same_platform_ecosystem("www.tiktok.com", tiktok_cdn),
+                "Expected www.tiktok.com <-> {tiktok_cdn} to be same ecosystem"
+            );
+        }
+        assert!(is_same_platform_ecosystem("proton.me", "protonmail.com"));
     }
 
     #[test]

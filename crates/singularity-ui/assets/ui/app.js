@@ -451,6 +451,13 @@
     sh_consent_desc: "Masque les fenêtres RGPD intrusives et refuse automatiquement le pistage non essentiel.",
     sh_bounce_title: "Purger automatiquement les traqueurs de rebond",
     sh_bounce_desc: "Nettoie le stockage laissé par les domaines de redirection publicitaire.",
+    sh_lists_section_title: "Listes de filtres (EasyList / EasyPrivacy) & Règles personnalisées",
+    sh_lists_title: "Listes de filtres abonnées",
+    sh_lists_desc: "EasyList, EasyPrivacy et uBlock s'exécutent nativement en Rust sur la couche réseau Chromium.",
+    sh_lists_update: "Mettre à jour les listes",
+    sh_custom_rules_title: "Règles personnalisées (Réseau & Cosmétique)",
+    sh_custom_rules_desc: "Une règle uBlock / Adblock Plus par ligne (ex. ||tracker.example^ ou example.com##.ad-banner).",
+    sh_custom_rules_save: "Enregistrer les règles",
     opt_aggressive: "Agressif",
     opt_standard: "Standard",
     opt_strict: "Strict",
@@ -15084,6 +15091,149 @@
         card.appendChild(row);
         body.appendChild(card);
 
+        // Collapsible Brave-grade per-site advanced controls connected to /api/shields/site_policy
+        if (domain) {
+          const advWrap = el("div", "sg-pop-card");
+          advWrap.style.cssText = "padding:8px 10px;display:flex;flex-direction:column;gap:8px;";
+          const advBtn = el("button", "btn-subtle", L("▸ Advanced controls for this site", "▸ Contrôles avancés pour ce site"));
+          advBtn.type = "button";
+          advBtn.id = "sg-adblock-adv-toggle";
+          advBtn.style.cssText = "width:100%;text-align:left;height:28px;padding:0 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;";
+
+          const advPanel = el("div", "");
+          advPanel.id = "sg-adblock-adv-panel";
+          advPanel.style.cssText = "display:none;flex-direction:column;gap:8px;padding-top:4px;";
+          const advStatus = el("div", "sg-pop-sub", "");
+          advStatus.style.fontSize = "11px";
+
+          const makeSelectRow = (labelText, options, onChange) => {
+            const r = el("div", "");
+            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+            r.appendChild(el("span", "sg-dl-meta", labelText));
+            const sel = el("select", "engine-pill-select");
+            sel.style.cssText = "height:26px;font-size:11.5px;padding:0 8px;min-width:132px;";
+            options.forEach(([val, lbl]) => {
+              const o = el("option", "", lbl);
+              o.value = val;
+              sel.appendChild(o);
+            });
+            sel.addEventListener("change", () => onChange(sel.value));
+            r.appendChild(sel);
+            return { row: r, select: sel };
+          };
+
+          const makeToggleRow = (labelText, onToggle) => {
+            const r = el("div", "");
+            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+            r.appendChild(el("span", "sg-dl-meta", labelText));
+            const btn = el("button", "toggle-pill", "OFF");
+            btn.type = "button";
+            btn.addEventListener("click", () => {
+              const next = !btn.classList.contains("on");
+              btn.classList.toggle("on", next);
+              btn.textContent = next ? "ON" : "OFF";
+              onToggle(next);
+            });
+            r.appendChild(btn);
+            return { row: r, button: btn };
+          };
+
+          const saveSitePolicyPatch = async (patch) => {
+            advStatus.textContent = L("Saving…", "Enregistrement…");
+            const res = await apiPost("/api/shields/site_policy", Object.assign({ site: domain }, patch))
+              .then(x => x.json())
+              .catch(() => ({ ok: false }));
+            advStatus.textContent = res && res.ok !== false
+              ? L("Saved — reload tab to apply", "Enregistré — rechargez l'onglet pour appliquer")
+              : L("Failed to save site policy", "Échec d'enregistrement");
+          };
+
+          const adRow = makeSelectRow(L("Trackers & Ads", "Traqueurs & Pubs"), [
+            ["aggressive", L("Aggressive", "Agressif")],
+            ["standard", L("Standard", "Standard")],
+            ["disabled", L("Disabled", "Désactivé")]
+          ], (v) => saveSitePolicyPatch({ adblock_level: v }));
+
+          const fpRow = makeSelectRow(L("Anti-Fingerprinting", "Anti-Empreinte"), [
+            ["strict", L("Strict", "Strict")],
+            ["standard", L("Standard", "Standard")],
+            ["disabled", L("Disabled", "Désactivé")]
+          ], (v) => saveSitePolicyPatch({ fingerprint_level: v }));
+
+          const ckRow = makeSelectRow(L("Cookies", "Cookies"), [
+            ["block_third_party", L("Block cross-site", "Bloquer tiers")],
+            ["block_all", L("Block all", "Tout bloquer")],
+            ["allow_all", L("Allow all", "Tout autoriser")]
+          ], (v) => saveSitePolicyPatch({ cookie_level: v }));
+
+          const scriptsRow = makeToggleRow(L("Block scripts", "Bloquer scripts"), (v) =>
+            saveSitePolicyPatch({ block_all_scripts: v })
+          );
+          const forgetRow = makeToggleRow(L("Forgetful browsing", "Navigation oublieuse"), (v) =>
+            saveSitePolicyPatch({ forgetful_browsing: v })
+          );
+
+          advPanel.appendChild(adRow.row);
+          advPanel.appendChild(fpRow.row);
+          advPanel.appendChild(ckRow.row);
+          advPanel.appendChild(scriptsRow.row);
+          advPanel.appendChild(forgetRow.row);
+          advPanel.appendChild(advStatus);
+
+          let advLoaded = false;
+          const normAd = (v) => {
+            const s = String(v || "standard").toLowerCase();
+            if (s === "off" || s === "disabled") return "disabled";
+            if (s === "aggressive") return "aggressive";
+            return "standard";
+          };
+          const normFp = (v) => {
+            const s = String(v || "standard").toLowerCase();
+            if (s === "off" || s === "disabled") return "disabled";
+            if (s === "strict") return "strict";
+            return "standard";
+          };
+          const normCk = (v) => {
+            const s = String(v || "block_third_party").toLowerCase();
+            if (s === "allowall" || s === "allow_all") return "allow_all";
+            if (s === "blockall" || s === "block_all") return "block_all";
+            return "block_third_party";
+          };
+
+          const loadSitePolicy = async () => {
+            if (advLoaded) return;
+            advLoaded = true;
+            const res = await apiFetch(`/api/shields/site_policy?site=${encodeURIComponent(domain)}`)
+              .then(x => x.json())
+              .catch(() => null);
+            const pol = res && res.policy ? res.policy : null;
+            if (!pol) return;
+            adRow.select.value = normAd(pol.adblock_level);
+            fpRow.select.value = normFp(pol.fingerprint_level);
+            ckRow.select.value = normCk(pol.cookie_level);
+            const bs = !!pol.block_all_scripts;
+            scriptsRow.button.classList.toggle("on", bs);
+            scriptsRow.button.textContent = bs ? "ON" : "OFF";
+            const fb = !!pol.forgetful_browsing;
+            forgetRow.button.classList.toggle("on", fb);
+            forgetRow.button.textContent = fb ? "ON" : "OFF";
+          };
+
+          let advOpen = false;
+          advBtn.addEventListener("click", () => {
+            advOpen = !advOpen;
+            advPanel.style.display = advOpen ? "flex" : "none";
+            advBtn.textContent = advOpen
+              ? L("▾ Advanced controls for this site", "▾ Contrôles avancés pour ce site")
+              : L("▸ Advanced controls for this site", "▸ Contrôles avancés pour ce site");
+            if (advOpen) loadSitePolicy();
+          });
+
+          advWrap.appendChild(advBtn);
+          advWrap.appendChild(advPanel);
+          body.appendChild(advWrap);
+        }
+
         if (recent.length > 0) {
           body.appendChild(el("div", "sg-pop-sub", L("Recently blocked requests:", "Requêtes bloquées récemment :")));
           recent.slice(0, 12).forEach(item => {
@@ -17124,6 +17274,85 @@
       }
     }
 
+    let shieldsListsLoading = false;
+    function renderShieldsFilterLists(lists) {
+      const box = byId("sh-filter-lists-container");
+      if (!box) return;
+      box.replaceChildren();
+      const arr = Array.isArray(lists) ? lists : [];
+      const sumEl = byId("sh-lists-summary");
+      if (sumEl && arr.length) {
+        const enabledCount = arr.filter(x => x && x.enabled).length;
+        const totalRules = arr.reduce((acc, x) => acc + (Number(x && x.rule_count) || 0), 0);
+        sumEl.textContent = L(
+          `${enabledCount}/${arr.length} lists active · ${totalRules.toLocaleString()} rules loaded`,
+          `${enabledCount}/${arr.length} listes actives · ${totalRules.toLocaleString()} règles chargées`
+        );
+      }
+      if (!arr.length) {
+        box.appendChild(el("div", "sg-row-desc", L("No filter lists configured.", "Aucune liste de filtres configurée.")));
+        return;
+      }
+      arr.forEach((sub) => {
+        const row = el("div", "token-row");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;";
+        const left = el("div", "");
+        left.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;";
+        left.appendChild(el("div", "sg-row-title", String(sub.name || sub.id || "")));
+        const ruleCnt = Number(sub.rule_count || 0);
+        const updTxt = sub.last_updated_unix
+          ? new Date(Number(sub.last_updated_unix) * 1000).toLocaleDateString()
+          : L("Built-in / Not fetched yet", "Intégrée / Non téléchargée");
+        left.appendChild(el("div", "sg-row-desc", `${ruleCnt.toLocaleString()} ${L("rules", "règles")} · ${updTxt}`));
+        const tog = el("button", "toggle-pill" + (sub.enabled ? " on" : ""), sub.enabled ? "ON" : "OFF");
+        tog.type = "button";
+        tog.addEventListener("click", async () => {
+          const next = !tog.classList.contains("on");
+          tog.disabled = true;
+          const res = await apiPost("/api/shields/filter_lists/toggle", { id: sub.id, enabled: next })
+            .then(x => x.json())
+            .catch(() => ({ ok: false }));
+          tog.disabled = false;
+          if (res && res.ok !== false && Array.isArray(res.lists)) {
+            renderShieldsFilterLists(res.lists);
+          } else {
+            tog.classList.toggle("on", next);
+            tog.textContent = next ? "ON" : "OFF";
+          }
+        });
+        row.appendChild(left);
+        row.appendChild(tog);
+        box.appendChild(row);
+      });
+    }
+
+    async function loadShieldsFilterListsAndCustomRules() {
+      if (shieldsListsLoading || IS_POPOVER_MODE) return;
+      const box = byId("sh-filter-lists-container");
+      const inp = byId("sh-custom-rules-input");
+      if (!box && !inp) return;
+      shieldsListsLoading = true;
+      try {
+        const [listsRes, rulesRes] = await Promise.all([
+          apiFetch("/api/shields/filter_lists").then(x => x.json()).catch(() => null),
+          apiFetch("/api/shields/custom_rules").then(x => x.json()).catch(() => null)
+        ]);
+        if (listsRes && Array.isArray(listsRes.lists)) {
+          renderShieldsFilterLists(listsRes.lists);
+        }
+        if (rulesRes && inp && document.activeElement !== inp) {
+          inp.value = String(rulesRes.rules_text || "");
+          const stEl = byId("sh-custom-rules-status");
+          if (stEl) {
+            const cnt = Number(rulesRes.count || 0);
+            stEl.textContent = L(`${cnt} active custom rule(s)`, `${cnt} règle(s) personnalisée(s) active(s)`);
+          }
+        }
+      } finally {
+        shieldsListsLoading = false;
+      }
+    }
+
     function renderVaultNeverSaveSettings() {
       const box = byId("vault-never-save-list");
       if (!box) return;
@@ -17864,9 +18093,12 @@
       if (sectionHint === "general" && dirtyExtDownloads) {
         renderDownloadsSettings();
         dirtyExtDownloads = false;
-      } else if (sectionHint === "mullvad" && dirtyExtMullvad) {
-        renderMullvadExtendedSettings();
-        dirtyExtMullvad = false;
+      } else if (sectionHint === "mullvad") {
+        if (dirtyExtMullvad) {
+          renderMullvadExtendedSettings();
+          dirtyExtMullvad = false;
+        }
+        loadShieldsFilterListsAndCustomRules();
       } else if (sectionHint === "vault" && dirtyExtVault) {
         renderVaultNeverSaveSettings();
         dirtyExtVault = false;
@@ -17875,6 +18107,7 @@
         if (dirtyExtDownloads) { renderDownloadsSettings(); dirtyExtDownloads = false; }
         if (dirtyExtMullvad) { renderMullvadExtendedSettings(); dirtyExtMullvad = false; }
         if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; }
+        loadShieldsFilterListsAndCustomRules();
       }
     }
     window.__sgFlushExtendedSettings = flushExtendedSettingsIfDirty;
@@ -17951,7 +18184,7 @@
         const tab = getActiveTab();
         const host = activeTabHost();
         const st = tab ? adblockStatsByTab.get(tab.id) : null;
-        openFloatingPopover(e.currentTarget, "adblock", 340, 360, {
+        openFloatingPopover(e.currentTarget, "adblock", 356, 440, {
           domain: host,
           tab_id: tab ? tab.id : 0,
           enabled: host ? !isDomainInList(host, adblockDisabledDomains) : true,
@@ -18087,6 +18320,46 @@
       };
       byId("btn-mv-bypass-add")?.addEventListener("click", addBypassFromSettings);
       byId("mv-bypass-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") addBypassFromSettings(); });
+
+      // Shields Filter Lists & Custom Rules controls
+      byId("btn-sh-update-lists")?.addEventListener("click", async () => {
+        const btn = byId("btn-sh-update-lists");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = L("Updating…", "Mise à jour…");
+        }
+        try {
+          const r = await apiPost("/api/shields/filter_lists/update", {}).then(x => x.json()).catch(() => ({ ok: false }));
+          if (r && Array.isArray(r.lists)) renderShieldsFilterLists(r.lists);
+          const updCount = Array.isArray(r && r.updated) ? r.updated.length : 0;
+          const errCount = Array.isArray(r && r.errors) ? r.errors.length : 0;
+          if (updCount > 0) {
+            showToast(L(`Updated ${updCount} filter list(s)`, `${updCount} liste(s) de filtres mise(s) à jour`));
+          } else if (errCount > 0) {
+            showToast(L(`Filter list update failed (${errCount} error(s))`, `Échec de mise à jour (${errCount} erreur(s))`));
+          } else {
+            showToast(L("No enabled filter lists to update", "Aucune liste active à mettre à jour"));
+          }
+        } finally {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = L("Update lists", "Mettre à jour les listes");
+          }
+        }
+      });
+      byId("btn-sh-save-custom-rules")?.addEventListener("click", async () => {
+        const inp = byId("sh-custom-rules-input");
+        const stEl = byId("sh-custom-rules-status");
+        const rules = inp ? String(inp.value || "") : "";
+        const r = await apiPost("/api/shields/custom_rules", { rules }).then(x => x.json()).catch(() => ({ ok: false }));
+        if (r && r.ok !== false) {
+          const cnt = Number(r.count || 0);
+          if (stEl) stEl.textContent = L(`${cnt} active custom rule(s)`, `${cnt} règle(s) personnalisée(s) active(s)`);
+          showToast(L(`Saved ${cnt} custom filter rule(s)`, `${cnt} règle(s) personnalisée(s) enregistrée(s)`));
+        } else {
+          showToast((r && r.error) || L("Failed to save custom rules", "Échec d'enregistrement des règles"));
+        }
+      });
 
       // Keybind filter & Reset All
       byId("v3-kb-filter")?.addEventListener("input", () => {

@@ -420,7 +420,7 @@ pub(super) fn handle(
                     pol.forgetful_browsing = v;
                 }
                 shell.core.adblocker.set_site_policy(site, pol.clone());
-                crate::adblock_cache::invalidate();
+                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
                 let site = params.get("site").map(String::as_str).unwrap_or("");
@@ -435,7 +435,258 @@ pub(super) fn handle(
         }
         "/api/shields/filter_lists" => {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&serde_json::json!({ "lists": shell.core.adblocker.subscriptions() }))
+            let lists = shell.core.adblocker.subscriptions();
+            let enabled_count = lists.iter().filter(|l| l.enabled).count();
+            let total_rules: usize = lists.iter().map(|l| l.rule_count).sum();
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "lists": lists,
+                "enabled_count": enabled_count,
+                "total_rules": total_rules,
+            }))
+        }
+        "/api/shields/filter_lists/toggle" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !is_safe_filter_list_id(id) {
+                return Some(err_json("400 Bad Request", "Invalid or missing filter list id"));
+            }
+            let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                return Some(err_json("400 Bad Request", "Missing boolean enabled field"));
+            };
+            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
+                return Some(err_json("404 Not Found", "Filter list subscription not found"));
+            }
+            let state_map: HashMap<String, bool> = shell
+                .core
+                .adblocker
+                .subscriptions()
+                .iter()
+                .map(|s| (s.id.clone(), s.enabled))
+                .collect();
+            let lists_dir = shell.roaming.root_dir().join("filter_lists");
+            if std::fs::create_dir_all(&lists_dir).is_ok() {
+                if let Ok(json_bytes) = serde_json::to_vec_pretty(&state_map) {
+                    let _ = std::fs::write(lists_dir.join("subscriptions_state.json"), json_bytes);
+                }
+            }
+            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "id": id,
+                "enabled": enabled,
+                "lists": shell.core.adblocker.subscriptions(),
+            }))
+        }
+        "/api/shields/filter_lists/update" => {
+            let body = match require_post(req) {
+                Ok(v) => v,
+                Err(r) => return Some(r),
+            };
+            let target_id = body
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(ref tid) = target_id {
+                if !is_safe_filter_list_id(tid) {
+                    return Some(err_json("400 Bad Request", "Invalid filter list id"));
+                }
+            }
+
+            let (targets, roaming_root, kill_switch) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let subs: Vec<(String, String)> = shell
+                    .core
+                    .adblocker
+                    .subscriptions()
+                    .iter()
+                    .filter(|s| match &target_id {
+                        Some(tid) => s.id == *tid,
+                        None => s.enabled,
+                    })
+                    .map(|s| (s.id.clone(), s.source_url.clone()))
+                    .collect();
+                let ks = Arc::clone(shell.core.mullvad_vpn.kill_switch());
+                (subs, shell.roaming.root_dir().to_path_buf(), ks)
+            };
+
+            if target_id.is_some() && targets.is_empty() {
+                return Some(err_json("404 Not Found", "Filter list subscription not found"));
+            }
+
+            let lists_dir = roaming_root.join("filter_lists");
+            let _ = std::fs::create_dir_all(&lists_dir);
+
+            let mut updated = Vec::new();
+            let mut errors = Vec::new();
+            for (id, source_url) in targets {
+                if !is_safe_filter_list_id(&id) {
+                    errors.push(serde_json::json!({ "id": id, "error": "Invalid filter list id" }));
+                    continue;
+                }
+                match fetch_filter_list_https_safe(&source_url, &kill_switch) {
+                    Ok(text) => {
+                        let out_path = lists_dir.join(format!("{}.txt", id));
+                        if let Err(e) = std::fs::write(&out_path, text.as_bytes()) {
+                            errors.push(serde_json::json!({
+                                "id": id,
+                                "error": format!("Failed to persist filter list: {}", e),
+                            }));
+                            continue;
+                        }
+                        let stats = {
+                            let mut shell =
+                                shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            let st = shell.core.adblocker.update_subscription_content(
+                                &id,
+                                &text,
+                                None,
+                                None,
+                                unix_now(),
+                            );
+                            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+                            st
+                        };
+                        let rules_added = stats.map(|s| s.total_added).unwrap_or(0);
+                        updated.push(serde_json::json!({
+                            "id": id,
+                            "rules_added": rules_added,
+                            "bytes": text.len(),
+                        }));
+                    }
+                    Err(err_msg) => {
+                        errors.push(serde_json::json!({
+                            "id": id,
+                            "error": err_msg,
+                        }));
+                    }
+                }
+            }
+
+            let lists = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.core.adblocker.subscriptions().to_vec()
+            };
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "updated": updated,
+                "errors": errors,
+                "lists": lists,
+            }))
+        }
+        "/api/shields/custom_rules" => {
+            const MAX_CUSTOM_RULES_BYTES: usize = 512 * 1024;
+            const MAX_CUSTOM_RULES_LINES: usize = 10_000;
+            if req.method == "POST" {
+                let body = parse_body(req);
+                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
+
+                let (final_text, added_count) =
+                    if let Some(single_rule) = body.get("rule").and_then(|v| v.as_str()) {
+                        let trimmed = single_rule.trim();
+                        if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains('\0') {
+                            return Some(err_json("400 Bad Request", "Invalid custom filter rule"));
+                        }
+                        let mut existing =
+                            std::fs::read_to_string(&rules_path).unwrap_or_default();
+                        if !existing.is_empty() && !existing.ends_with('\n') {
+                            existing.push('\n');
+                        }
+                        existing.push_str(trimmed);
+                        existing.push('\n');
+                        if existing.len() > MAX_CUSTOM_RULES_BYTES
+                            || existing.lines().count() > MAX_CUSTOM_RULES_LINES
+                        {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Custom rules exceed maximum size limit",
+                            ));
+                        }
+                        if let Err(e) = std::fs::write(&rules_path, existing.as_bytes()) {
+                            return Some(err_json(
+                                "500 Internal Server Error",
+                                format!("Failed to save custom rules: {}", e),
+                            ));
+                        }
+                        let stats = shell.core.adblocker.add_custom_rule(trimmed);
+                        (existing, stats.total_added)
+                    } else {
+                        let raw_text = if let Some(s) = body
+                            .get("rules")
+                            .or_else(|| body.get("rules_text"))
+                            .and_then(|v| v.as_str())
+                        {
+                            s.replace("\r\n", "\n")
+                        } else if let Some(arr) = body.get("rules").and_then(|v| v.as_array()) {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Missing rules or rule field",
+                            ));
+                        };
+                        if raw_text.contains('\0')
+                            || raw_text.len() > MAX_CUSTOM_RULES_BYTES
+                            || raw_text.lines().count() > MAX_CUSTOM_RULES_LINES
+                        {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Custom rules exceed maximum size or contain invalid bytes",
+                            ));
+                        }
+                        if let Err(e) = std::fs::write(&rules_path, raw_text.as_bytes()) {
+                            return Some(err_json(
+                                "500 Internal Server Error",
+                                format!("Failed to save custom rules: {}", e),
+                            ));
+                        }
+                        let stats = shell.core.adblocker.ingest_filter_list(&raw_text);
+                        (raw_text, stats.total_added)
+                    };
+
+                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+                let rules_vec: Vec<String> = final_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('!'))
+                    .map(String::from)
+                    .collect();
+                ok_json(&serde_json::json!({
+                    "ok": true,
+                    "rules_text": final_text,
+                    "rules": rules_vec,
+                    "count": rules_vec.len(),
+                    "added": added_count,
+                }))
+            } else {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
+                let text = std::fs::read_to_string(&rules_path).unwrap_or_default();
+                let rules_vec: Vec<String> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('!'))
+                    .map(String::from)
+                    .collect();
+                ok_json(&serde_json::json!({
+                    "ok": true,
+                    "rules_text": text,
+                    "rules": rules_vec,
+                    "count": rules_vec.len(),
+                }))
+            }
         }
         "/api/shields/cosmetic" => {
             let host = params.get("host").map(String::as_str).unwrap_or("");
@@ -583,7 +834,7 @@ pub(super) fn handle(
             }
             shell.core.hsts_store.purge_partition(&norm);
             shell.core.adblocker.remove_site_policy(&norm);
-            crate::adblock_cache::invalidate();
+            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
             let _ = shell.save_history_store();
             let _ = shell.save_permissions();
             if shell.roaming.profile.history.len() < prof_before {
@@ -597,8 +848,459 @@ pub(super) fn handle(
             }))
         }
 
-
         _ => return None,
     };
     Some(resp)
+}
+
+const FILTER_LIST_MAX_BYTES: usize = 12 * 1024 * 1024;
+const FILTER_LIST_TIMEOUT_MS: u32 = 15_000;
+const FILTER_LIST_UA: &str = "SingularityBrowser-Shields/1.0";
+
+fn is_safe_filter_list_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn validate_filter_list_https_url(
+    raw_url: &str,
+) -> Result<crate::winhttp_client::ParsedHttpUrl, String> {
+    let parsed = crate::winhttp_client::parse_http_url_parts(raw_url)?;
+    if !parsed.is_https {
+        return Err("Filter list URL must use https://".into());
+    }
+    if parsed.port != 443 {
+        return Err("Filter list URL must use standard HTTPS port 443".into());
+    }
+    let host_lower = parsed
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".home.arpa")
+        || !host_lower.contains('.')
+    {
+        return Err("Filter list host is not a public internet domain".into());
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        if !crate::winhttp_client::is_public_routable_ip(ip) {
+            return Err("Filter list IP is non-public (SSRF blocked)".into());
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn parse_curl_filter_list_response(raw: &[u8]) -> Option<(u16, Option<String>, &[u8])> {
+    let mut slice = raw;
+    loop {
+        let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
+        let body = &slice[sep + 4..];
+        let mut lines = header_block.split("\r\n");
+        let status_line = lines.next()?;
+        let mut parts = status_line.split_whitespace();
+        let _http_ver = parts.next()?;
+        let code: u16 = parts.next()?.parse().ok()?;
+        if (100..200).contains(&code)
+            || (code == 200
+                && status_line
+                    .to_ascii_lowercase()
+                    .contains("connection established"))
+        {
+            slice = body;
+            continue;
+        }
+        let location = lines.find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("location") {
+                Some(val.trim().to_string())
+            } else {
+                None
+            }
+        });
+        return Some((code, location, body));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_curl_filter_list_bounded(
+    mut cmd: std::process::Command,
+    max_total_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn HTTPS downloader: {}", e))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Downloader stdout unavailable".to_string())?;
+
+    let cap = max_total_bytes.saturating_add(1);
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut exceeded = false;
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                let take = n.min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() > max_total_bytes {
+                    exceeded = true;
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Read error while downloading filter list: {}", e));
+            }
+        }
+    }
+
+    drop(stdout);
+    if exceeded {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Filter list exceeds maximum allowed size (12 MiB)".into());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Downloader wait failed: {}", e))?;
+    if !status.success() {
+        return Err("HTTPS download failed or timed out".into());
+    }
+    Ok(out)
+}
+
+fn fetch_filter_list_https_safe(
+    initial_url: &str,
+    kill_switch: &Arc<singularity_net_mullvad::killswitch::AtomicSocketKillSwitch>,
+) -> Result<String, String> {
+    let mut current_url = initial_url.trim().to_string();
+    for hop in 0..=2 {
+        let parsed = validate_filter_list_https_url(&current_url)?;
+        let resolved_ips = kill_switch
+            .authorize_outbound_host_and_dns(&parsed.host, parsed.port)
+            .map_err(|e| format!("Blocked by network policy/DNS: {}", e))?;
+        if resolved_ips.is_empty()
+            || resolved_ips
+                .iter()
+                .any(|ip| !crate::winhttp_client::is_public_routable_ip(*ip))
+        {
+            return Err("Resolved IP is non-public (SSRF blocked)".into());
+        }
+
+        let (status_code, location, body_bytes): (u16, Option<String>, Vec<u8>) = {
+            #[cfg(target_os = "windows")]
+            {
+                let resp = crate::winhttp_client::winhttp_get_no_redirect_pinned(
+                    &current_url,
+                    FILTER_LIST_MAX_BYTES,
+                    FILTER_LIST_UA,
+                    FILTER_LIST_TIMEOUT_MS,
+                    resolved_ips.first().copied(),
+                    Some(crate::winhttp_client::is_public_routable_ip),
+                )?;
+                (resp.status_code, resp.location, resp.body)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut cmd = std::process::Command::new("curl");
+                for var in [
+                    "http_proxy",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "all_proxy",
+                    "ALL_PROXY",
+                    "no_proxy",
+                    "NO_PROXY",
+                ] {
+                    cmd.env_remove(var);
+                }
+                let timeout_secs = (FILTER_LIST_TIMEOUT_MS / 1000).max(1).to_string();
+                cmd.args([
+                    "--noproxy",
+                    "*",
+                    "--max-redirs",
+                    "0",
+                    "-sS",
+                    "-i",
+                    "-g",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-filesize",
+                    &FILTER_LIST_MAX_BYTES.to_string(),
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    &timeout_secs,
+                    "-A",
+                    FILTER_LIST_UA,
+                    "-H",
+                    "Accept: text/plain, */*;q=0.1",
+                ]);
+                let bare_host = parsed
+                    .host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.');
+                if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
+                    if let Some(ip) = resolved_ips.first() {
+                        let ip_str = match ip {
+                            std::net::IpAddr::V4(v4) => v4.to_string(),
+                            std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+                        };
+                        cmd.arg("--resolve")
+                            .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
+                    }
+                }
+                cmd.arg("--").arg(&current_url);
+                let raw = run_curl_filter_list_bounded(cmd, FILTER_LIST_MAX_BYTES + 16 * 1024)?;
+                let (code, loc, body_slice) = parse_curl_filter_list_response(&raw)
+                    .ok_or_else(|| "Invalid HTTP response from filter list host".to_string())?;
+                (code, loc, body_slice.to_vec())
+            }
+        };
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop == 2 {
+                return Err("Too many redirects while fetching filter list".into());
+            }
+            let Some(next_loc) = location else {
+                return Err("Redirect missing Location header".into());
+            };
+            if next_loc.starts_with("https://") {
+                current_url = next_loc;
+            } else if next_loc.starts_with('/') {
+                current_url = format!("https://{}{}", parsed.host, next_loc);
+            } else {
+                return Err("Unsafe non-HTTPS redirect rejected".into());
+            }
+            continue;
+        }
+
+        if status_code != 200 {
+            return Err(format!("HTTP {} while downloading filter list", status_code));
+        }
+        if body_bytes.len() > FILTER_LIST_MAX_BYTES {
+            return Err("Filter list exceeds 12 MiB limit".into());
+        }
+        if body_bytes.contains(&0) {
+            return Err("Filter list contains binary NUL bytes".into());
+        }
+        let text = String::from_utf8(body_bytes)
+            .map_err(|_| "Filter list is not valid UTF-8 text".to_string())?;
+        return Ok(text);
+    }
+    Err("Failed to download filter list".into())
+}
+
+#[cfg(test)]
+mod feat06_shields_routes_tests {
+    use super::*;
+
+    fn test_shell(tag: &str) -> (PathBuf, Arc<Mutex<SingularityBrowserShell>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-feat06-routes-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        (dir, Arc::new(Mutex::new(sh)))
+    }
+
+    fn make_req(method: &str, path: &str, body: &str) -> ParsedHttpRequest {
+        ParsedHttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Zeroizing::new(body.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn test_feat06_filter_lists_and_custom_rules_routes() {
+        let (dir, shell) = test_shell("lists-custom");
+        let params = HashMap::new();
+
+        // 1. GET /api/shields/filter_lists returns built-in EasyList & EasyPrivacy subscriptions
+        let req_get = make_req("GET", "/api/shields/filter_lists", "");
+        let resp = handle("/api/shields/filter_lists", &req_get, &params, &shell, None)
+            .expect("filter_lists handled");
+        assert_eq!(resp.status, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let lists = j["lists"].as_array().unwrap();
+        assert!(lists.iter().any(|l| l["id"] == "easylist"));
+        assert!(lists.iter().any(|l| l["id"] == "easyprivacy"));
+
+        // 2. POST /api/shields/filter_lists/toggle disables easyprivacy & persists subscriptions_state.json
+        let req_tog = make_req(
+            "POST",
+            "/api/shields/filter_lists/toggle",
+            r#"{"id":"easyprivacy","enabled":false}"#,
+        );
+        let resp_tog = handle(
+            "/api/shields/filter_lists/toggle",
+            &req_tog,
+            &params,
+            &shell,
+            None,
+        )
+        .expect("toggle handled");
+        assert_eq!(resp_tog.status, "200 OK");
+        let j_tog: serde_json::Value = serde_json::from_slice(&resp_tog.body).unwrap();
+        assert_eq!(j_tog["ok"], true);
+        assert_eq!(j_tog["enabled"], false);
+        assert!(dir.join("filter_lists").join("subscriptions_state.json").is_file());
+
+        // 3. POST /api/shields/custom_rules persists rules to custom_adblock_rules.txt and ingests them
+        let req_custom_post = make_req(
+            "POST",
+            "/api/shields/custom_rules",
+            r#"{"rules":"||evil-custom-tracker.test^\nnews.test##.sticky-nag\n"}"#,
+        );
+        let resp_cp = handle(
+            "/api/shields/custom_rules",
+            &req_custom_post,
+            &params,
+            &shell,
+            None,
+        )
+        .expect("custom_rules POST handled");
+        assert_eq!(resp_cp.status, "200 OK");
+        let j_cp: serde_json::Value = serde_json::from_slice(&resp_cp.body).unwrap();
+        assert_eq!(j_cp["ok"], true);
+        assert_eq!(j_cp["count"], 2);
+        assert!(j_cp["added"].as_u64().unwrap() >= 2);
+        assert!(dir.join("custom_adblock_rules.txt").is_file());
+
+        // Verify ingested network + cosmetic rules are immediately active in adblocker
+        {
+            let sh = shell.lock().unwrap();
+            let dec = sh.core.adblocker.evaluate_request(
+                "https://evil-custom-tracker.test/beacon.js",
+                "evil-custom-tracker.test",
+                "news.test",
+                singularity_core::NetworkResourceType::Script,
+            );
+            assert!(
+                !matches!(
+                    dec,
+                    singularity_core::FilterDecision::Allow
+                        | singularity_core::FilterDecision::AllowByExceptionRule(_)
+                ),
+                "custom network rule must block immediately"
+            );
+            let cos = sh.core.adblocker.cosmetic_resources_for_host("news.test");
+            assert!(cos.css_selectors.iter().any(|s| s == ".sticky-nag"));
+        }
+
+        // 4. GET /api/shields/custom_rules returns persisted rules
+        let req_custom_get = make_req("GET", "/api/shields/custom_rules", "");
+        let resp_cg = handle(
+            "/api/shields/custom_rules",
+            &req_custom_get,
+            &params,
+            &shell,
+            None,
+        )
+        .expect("custom_rules GET handled");
+        assert_eq!(resp_cg.status, "200 OK");
+        let j_cg: serde_json::Value = serde_json::from_slice(&resp_cg.body).unwrap();
+        assert_eq!(j_cg["count"], 2);
+        assert!(j_cg["rules_text"]
+            .as_str()
+            .unwrap()
+            .contains("||evil-custom-tracker.test^"));
+
+        // 5. Relaunching shell at same dir restores persisted subscription toggle + custom rules
+        let relaunched =
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch shell");
+        let ep = relaunched
+            .core
+            .adblocker
+            .subscriptions()
+            .iter()
+            .find(|s| s.id == "easyprivacy")
+            .unwrap();
+        assert!(!ep.enabled, "persisted toggle state must survive restart");
+        let cos2 = relaunched
+            .core
+            .adblocker
+            .cosmetic_resources_for_host("news.test");
+        assert!(
+            cos2.css_selectors.iter().any(|s| s == ".sticky-nag"),
+            "persisted custom rules must reload on startup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_feat06_filter_list_update_ssrf_guards() {
+        assert!(validate_filter_list_https_url("https://easylist.to/easylist/easylist.txt").is_ok());
+        assert!(validate_filter_list_https_url("http://easylist.to/easylist/easylist.txt").is_err());
+        assert!(validate_filter_list_https_url("https://127.0.0.1/list.txt").is_err());
+        assert!(validate_filter_list_https_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_filter_list_https_url("https://localhost/list.txt").is_err());
+        assert!(validate_filter_list_https_url("https://[::1]/list.txt").is_err());
+        assert!(validate_filter_list_https_url("https://easylist.to:8443/list.txt").is_err());
+
+        // Updating a custom subscription pointing to loopback must fail safely via SSRF guard
+        let (dir, shell) = test_shell("ssrf-update");
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.core.adblocker.add_custom_subscription(
+                "ssrf-test",
+                "SSRF Test",
+                "https://127.0.0.1/secret.txt",
+            );
+        }
+        let req_upd = make_req(
+            "POST",
+            "/api/shields/filter_lists/update",
+            r#"{"id":"ssrf-test"}"#,
+        );
+        let resp = handle(
+            "/api/shields/filter_lists/update",
+            &req_upd,
+            &HashMap::new(),
+            &shell,
+            None,
+        )
+        .expect("update handled");
+        assert_eq!(resp.status, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(j["updated"].as_array().unwrap().len(), 0);
+        assert_eq!(j["errors"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

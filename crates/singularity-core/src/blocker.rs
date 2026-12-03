@@ -1812,6 +1812,9 @@ pub struct UBlockNetworkEngine {
     generic_scriptlet_indices: Vec<usize>,
     subscriptions: Vec<FilterListSubscription>,
     dynamic_matrix: DynamicRuleMatrix,
+    global_policy: SiteShieldsPolicy,
+    https_upgrade_mode: String,
+    bounce_tracking_auto_purge: bool,
     site_policies: HashMap<String, SiteShieldsPolicy>,
     logger_enabled: AtomicBool,
     log_buffer: Mutex<VecDeque<ShieldLogEvent>>,
@@ -1855,6 +1858,9 @@ impl Clone for UBlockNetworkEngine {
             generic_scriptlet_indices: self.generic_scriptlet_indices.clone(),
             subscriptions: self.subscriptions.clone(),
             dynamic_matrix: self.dynamic_matrix.clone(),
+            global_policy: self.global_policy.clone(),
+            https_upgrade_mode: self.https_upgrade_mode.clone(),
+            bounce_tracking_auto_purge: self.bounce_tracking_auto_purge,
             site_policies: self.site_policies.clone(),
             logger_enabled: AtomicBool::new(self.logger_enabled.load(Ordering::Relaxed)),
             log_buffer: Mutex::new(VecDeque::new()),
@@ -1951,6 +1957,9 @@ impl UBlockNetworkEngine {
             generic_scriptlet_indices: Vec::new(),
             subscriptions: Self::default_subscriptions(),
             dynamic_matrix: DynamicRuleMatrix::new(),
+            global_policy: SiteShieldsPolicy::default(),
+            https_upgrade_mode: "strict".to_string(),
+            bounce_tracking_auto_purge: true,
             site_policies: HashMap::new(),
             logger_enabled: AtomicBool::new(false),
             log_buffer: Mutex::new(VecDeque::new()),
@@ -2162,6 +2171,20 @@ impl UBlockNetworkEngine {
     /// Parses uBlock Origin / Adblock Plus filter list rules (backward-compatible entrypoint).
     pub fn load_filter_list(&mut self, raw_list: &str) -> usize {
         self.load_filter_list_text(raw_list).total_added
+    }
+
+    /// Ingests an EasyList / EasyPrivacy / uBlock filter list text and returns detailed load stats.
+    pub fn ingest_filter_list(&mut self, raw_list: &str) -> FilterListLoadStats {
+        self.load_filter_list_text(raw_list)
+    }
+
+    /// Ingests a single user-authored custom network or cosmetic filter rule.
+    pub fn add_custom_rule(&mut self, rule: &str) -> FilterListLoadStats {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            return FilterListLoadStats::default();
+        }
+        self.load_filter_list_text(trimmed)
     }
 
     /// Complete uBlock Origin filter parser supporting network rules (`$domain=`, `$badfilter`,
@@ -2544,28 +2567,30 @@ impl UBlockNetworkEngine {
         let hierarchy = host_hierarchy.as_slice();
         let fp_slice = fp_hierarchy.as_slice();
 
-        // 1. Check Per-Site Shields Policy before lowercasing URL or evaluating `$csp=` / `$removeparam=`
+        // 1. Check Global & Per-Site Shields Policy before lowercasing URL or evaluating `$csp=` / `$removeparam=`
         let site_policy = self.lookup_site_policy(fp_slice);
-        if let Some(policy) = site_policy {
-            if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
-                let decision = FilterDecision::Allow;
-                self.record_log_if_enabled(
-                    &fp_lower,
-                    &host_lower,
-                    request_url,
-                    resource_type,
-                    &decision,
-                    None,
-                    false,
-                );
-                return FilterEvaluationResult {
-                    decision,
-                    redirect_resource: None,
-                    csp_directives: Vec::new(),
-                    dynamic_action: None,
-                    rewritten_url: None,
-                };
-            }
+        let effective_policy = site_policy.unwrap_or(&self.global_policy);
+        if !self.global_policy.enabled
+            || !effective_policy.enabled
+            || effective_policy.adblock_level == AdblockLevel::Off
+        {
+            let decision = FilterDecision::Allow;
+            self.record_log_if_enabled(
+                &fp_lower,
+                &host_lower,
+                request_url,
+                resource_type,
+                &decision,
+                None,
+                false,
+            );
+            return FilterEvaluationResult {
+                decision,
+                redirect_resource: None,
+                csp_directives: Vec::new(),
+                dynamic_action: None,
+                rewritten_url: None,
+            };
         }
 
         let url_lower = to_ascii_lowercase_cow(request_url);
@@ -2594,34 +2619,32 @@ impl UBlockNetworkEngine {
             None
         };
 
-        if let Some(policy) = site_policy {
-            if policy.block_all_scripts && resource_type == NetworkResourceType::Script {
-                let script_allowed = policy
-                    .allowed_script_domains
-                    .iter()
-                    .any(|allowed| host_matches_domain(&host_lower, allowed));
-                if !script_allowed {
-                    self.blocked_count.fetch_add(1, Ordering::Relaxed);
-                    let decision = FilterDecision::BlockedByPatternRule(
-                        "site-policy:block_all_scripts".to_string(),
-                    );
-                    self.record_log_if_enabled(
-                        &fp_lower,
-                        &host_lower,
-                        request_url,
-                        resource_type,
-                        &decision,
-                        None,
-                        false,
-                    );
-                    return FilterEvaluationResult {
-                        decision,
-                        redirect_resource: None,
-                        csp_directives,
-                        dynamic_action: None,
-                        rewritten_url,
-                    };
-                }
+        if effective_policy.block_all_scripts && resource_type == NetworkResourceType::Script {
+            let script_allowed = effective_policy
+                .allowed_script_domains
+                .iter()
+                .any(|allowed| host_matches_domain(&host_lower, allowed));
+            if !script_allowed {
+                self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                let decision = FilterDecision::BlockedByPatternRule(
+                    "site-policy:block_all_scripts".to_string(),
+                );
+                self.record_log_if_enabled(
+                    &fp_lower,
+                    &host_lower,
+                    request_url,
+                    resource_type,
+                    &decision,
+                    None,
+                    false,
+                );
+                return FilterEvaluationResult {
+                    decision,
+                    redirect_resource: None,
+                    csp_directives,
+                    dynamic_action: None,
+                    rewritten_url,
+                };
             }
         }
 
@@ -2728,8 +2751,7 @@ impl UBlockNetworkEngine {
 
         // 4. PingBeacon defense (3rd-party always blocked; 1st-party blocked under Aggressive policy)
         if resource_type == NetworkResourceType::PingBeacon {
-            let aggressive = site_policy
-                .is_some_and(|p| p.adblock_level == AdblockLevel::Aggressive);
+            let aggressive = effective_policy.adblock_level == AdblockLevel::Aggressive;
             if is_third_party || aggressive {
                 self.blocked_count.fetch_add(1, Ordering::Relaxed);
                 let decision = FilterDecision::BlockedBeaconOrPing;
@@ -3196,10 +3218,14 @@ impl UBlockNetworkEngine {
         }
         let host_hierarchy = DomainHierarchy::from_host(&host_lower);
         let hierarchy = host_hierarchy.as_slice();
-        if let Some(policy) = self.lookup_site_policy(hierarchy) {
-            if !policy.enabled || policy.adblock_level == AdblockLevel::Off {
-                return CosmeticResources::default();
-            }
+        if !self.global_policy.enabled {
+            return CosmeticResources::default();
+        }
+        let effective_policy = self
+            .lookup_site_policy(hierarchy)
+            .unwrap_or(&self.global_policy);
+        if !effective_policy.enabled || effective_policy.adblock_level == AdblockLevel::Off {
+            return CosmeticResources::default();
         }
 
         let mut excluded_selectors: HashSet<&str> = HashSet::new();
@@ -3404,6 +3430,36 @@ impl UBlockNetworkEngine {
         &mut self.dynamic_matrix
     }
 
+    pub fn global_policy(&self) -> &SiteShieldsPolicy {
+        &self.global_policy
+    }
+
+    pub fn set_global_policy(&mut self, policy: SiteShieldsPolicy) {
+        self.global_policy = policy;
+    }
+
+    pub fn https_upgrade_mode(&self) -> &str {
+        &self.https_upgrade_mode
+    }
+
+    pub fn set_https_upgrade_mode(&mut self, mode: impl Into<String>) {
+        let m = mode.into();
+        let norm = match m.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" => "disabled",
+            "standard" => "standard",
+            _ => "strict",
+        };
+        self.https_upgrade_mode = norm.to_string();
+    }
+
+    pub fn bounce_tracking_auto_purge(&self) -> bool {
+        self.bounce_tracking_auto_purge
+    }
+
+    pub fn set_bounce_tracking_auto_purge(&mut self, enabled: bool) {
+        self.bounce_tracking_auto_purge = enabled;
+    }
+
     pub fn set_site_policy(&mut self, site: &str, policy: SiteShieldsPolicy) {
         let key = normalize_host(site);
         if !key.is_empty() {
@@ -3414,9 +3470,14 @@ impl UBlockNetworkEngine {
     pub fn get_site_policy(&self, site: &str) -> SiteShieldsPolicy {
         let key = normalize_host_cow(site);
         let hierarchy = DomainHierarchy::from_host(&key);
-        self.lookup_site_policy(hierarchy.as_slice())
+        let mut policy = self
+            .lookup_site_policy(hierarchy.as_slice())
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_else(|| self.global_policy.clone());
+        if !self.global_policy.enabled {
+            policy.enabled = false;
+        }
+        policy
     }
 
     pub fn remove_site_policy(&mut self, site: &str) -> Option<SiteShieldsPolicy> {
