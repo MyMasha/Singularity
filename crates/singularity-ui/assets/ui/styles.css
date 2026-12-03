@@ -3199,8 +3199,7 @@
     .tab-strip-row .tab-pill { min-width: 30px; max-width: 140px; }
     .ext-toolbar-strip,
     #btn-v3-split-view,
-    #btn-v3-media,
-    #btn-v3-palette { display: none; }
+    #btn-v3-media { display: none; }
     body.bar-only #toast { max-width: calc(100vw - 24px); }
   }
   #crash-report-modal {
