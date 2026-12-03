@@ -212,3 +212,47 @@ fn test_pick_win32_downloads_folder_uses_null_owner_hwnd_without_iswindow_toctou
         "UiIpcCmd::PickDownloadDir must call pick_win32_downloads_folder"
     );
 }
+
+#[test]
+fn test_windows_loop_http_prefix_check_is_utf8_safe() {
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    assert!(
+        !loop_src.contains("trimmed[..7]"),
+        "windows_loop.rs must not index `&str` directly with `trimmed[..7]` (panics on multi-byte UTF-8)"
+    );
+    assert!(
+        !loop_src.contains("trimmed[..8]"),
+        "windows_loop.rs must not index `&str` directly with `trimmed[..8]` (panics on multi-byte UTF-8)"
+    );
+    assert!(
+        loop_src.contains("is_nonempty_http_url_prefix(trimmed)"),
+        "windows_loop.rs must delegate HTTP(S) prefix validation to UTF-8-safe `is_nonempty_http_url_prefix`"
+    );
+
+    use singularity_ui::server::is_nonempty_http_url_prefix;
+
+    // Multi-byte UTF-8 strings whose char boundaries fall across byte offsets 7 and 8
+    // previously panicked with `byte index 7/8 is not a char boundary`.
+    assert!(!is_nonempty_http_url_prefix("hélloééé"));
+    assert!(!is_nonempty_http_url_prefix("abcdefé"));
+    assert!(!is_nonempty_http_url_prefix("abcdefgé"));
+    assert!(!is_nonempty_http_url_prefix("🚀🔥✨🎉"));
+
+    // Valid HTTP/HTTPS URLs (case-insensitive, trimmed, with non-empty suffix)
+    assert!(is_nonempty_http_url_prefix("http://example.com"));
+    assert!(is_nonempty_http_url_prefix("HTTPS://Example.COM/path"));
+    assert!(is_nonempty_http_url_prefix("  Http://a  "));
+    assert!(is_nonempty_http_url_prefix("http://é"));
+    assert!(is_nonempty_http_url_prefix("https://é"));
+
+    // Bare schemes and non-HTTP schemes are rejected
+    assert!(!is_nonempty_http_url_prefix(""));
+    assert!(!is_nonempty_http_url_prefix("   "));
+    assert!(!is_nonempty_http_url_prefix("http://"));
+    assert!(!is_nonempty_http_url_prefix("https://"));
+    assert!(!is_nonempty_http_url_prefix("ftp://example.com"));
+    assert!(!is_nonempty_http_url_prefix("javascript:alert(1)"));
+    assert!(!is_nonempty_http_url_prefix("singularity://settings"));
+}
+
