@@ -5589,6 +5589,19 @@
       return;
     }
 
+    if (msg.find_result && typeof msg.find_result === "object") {
+      if (!msg.tab_id || msg.tab_id === activeTabId) {
+        if (window.__v3 && typeof window.__v3.onFindResult === "function") {
+          window.__v3.onFindResult(
+            msg.find_result.count,
+            msg.find_result.active_match_ordinal,
+            msg.find_result.final_update
+          );
+        }
+      }
+      return;
+    }
+
     if (typeof msg.zoom_pct === "number") {
       const targetTab = (msg.tab_id
         ? tabs.find(t => t.id === msg.tab_id)
@@ -5599,8 +5612,13 @@
         if (typeof window.__sgPatchMainMenuZoom === "function") {
           window.__sgPatchMainMenuZoom(msg.zoom_pct);
         }
+        if (typeof window.__sgSyncOmnibarZoomPill === "function") {
+          window.__sgSyncOmnibarZoomPill(msg.zoom_pct);
+        }
       }
-      showToast(L(`Zoom ${msg.zoom_pct}%`, `Zoom ${msg.zoom_pct} %`), null, 1100);
+      if (!msg.zoom_silent) {
+        showToast(L(`Zoom ${msg.zoom_pct}%`, `Zoom ${msg.zoom_pct} %`), null, 1100);
+      }
       return;
     }
 
@@ -10305,6 +10323,7 @@
     let verticalMode = false;
     let splitActive = false;
     let findBarOpen = false;
+    let findMatchCase = false;
     let omniTimer = null;
     let omniIdx = -1;
     let omniItems = [];
@@ -10449,6 +10468,11 @@
       const bar = byId("find-in-page-bar");
       const wasOpen = !!(findBarOpen || (bar && bar.classList.contains("open")));
       if (bar) bar.classList.remove("open");
+      const countBadge = byId("find-in-page-count");
+      if (countBadge) {
+        countBadge.textContent = "";
+        countBadge.classList.remove("no-match");
+      }
       if (findBarOpen) {
         findBarOpen = false;
         sendNativeIpc({ cmd: "find_in_page", text: "", forward: true, match_case: false, find_next: false, stop: true });
@@ -13178,6 +13202,40 @@
     }
 
     // --- 7. FIND IN PAGE (Ctrl+F — Docked 42px strip in bar-only mode so live page stays visible!) ---
+    function updateFindMatchCount(count, activeOrdinal) {
+      const badge = byId("find-in-page-count");
+      if (!badge) return;
+      const inp = byId("find-in-page-input");
+      const query = inp ? String(inp.value || "") : "";
+      if (!query) {
+        badge.textContent = "";
+        badge.classList.remove("no-match");
+        return;
+      }
+      const total = Math.max(0, Number(count) || 0);
+      if (total === 0) {
+        badge.textContent = "0 / 0";
+        badge.classList.add("no-match");
+      } else {
+        const active = Math.max(1, Math.min(total, Number(activeOrdinal) || 1));
+        badge.textContent = `${active} / ${total}`;
+        badge.classList.remove("no-match");
+      }
+    }
+
+    function toggleFindMatchCase() {
+      findMatchCase = !findMatchCase;
+      const btn = byId("btn-find-case");
+      if (btn) {
+        btn.setAttribute("aria-pressed", findMatchCase ? "true" : "false");
+        btn.classList.toggle("active", findMatchCase);
+      }
+      const inp = byId("find-in-page-input");
+      if (inp && inp.value) {
+        stepFind(true, false);
+      }
+    }
+
     function openFindBar() {
       const bar = byId("find-in-page-bar");
       const inp = byId("find-in-page-input");
@@ -13189,15 +13247,33 @@
       inp.select();
     }
 
-    function stepFind(forward) {
+    function stepFind(forward, isFindNext) {
       const inp = byId("find-in-page-input");
       if (!inp) return;
+      const text = inp.value || "";
+      if (!text) {
+        const badge = byId("find-in-page-count");
+        if (badge) {
+          badge.textContent = "";
+          badge.classList.remove("no-match");
+        }
+        sendNativeIpc({
+          cmd: "find_in_page",
+          text: "",
+          forward: true,
+          match_case: !!findMatchCase,
+          find_next: false,
+          stop: true
+        });
+        return;
+      }
+      const findNextFlag = typeof isFindNext === "boolean" ? isFindNext : true;
       sendNativeIpc({
         cmd: "find_in_page",
-        text: inp.value || "",
+        text,
         forward: !!forward,
-        match_case: false,
-        find_next: true,
+        match_case: !!findMatchCase,
+        find_next: findNextFlag,
         stop: false
       });
     }
@@ -13372,12 +13448,13 @@
     });
     byId("btn-reader-mode")?.addEventListener("click", openReaderPreview);
     byId("btn-v3-internal-close")?.addEventListener("click", closeInternalPage);
-    byId("btn-find-prev")?.addEventListener("click", () => stepFind(false));
-    byId("btn-find-next")?.addEventListener("click", () => stepFind(true));
+    byId("btn-find-case")?.addEventListener("click", toggleFindMatchCase);
+    byId("btn-find-prev")?.addEventListener("click", () => stepFind(false, true));
+    byId("btn-find-next")?.addEventListener("click", () => stepFind(true, true));
     byId("btn-find-close")?.addEventListener("click", () => closeFindBar(false));
-    byId("find-in-page-input")?.addEventListener("input", () => stepFind(true));
+    byId("find-in-page-input")?.addEventListener("input", () => stepFind(true, false));
     byId("find-in-page-input")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { e.preventDefault(); stepFind(!e.shiftKey); }
+      if (e.key === "Enter") { e.preventDefault(); stepFind(!e.shiftKey, true); }
       else if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -13677,6 +13754,8 @@
       openFindBar,
       closeFindBar,
       stepFind,
+      onFindResult: updateFindMatchCount,
+      toggleFindMatchCase,
       openPopover,
       openReaderPreview,
       openInternalPage,
@@ -14567,7 +14646,30 @@
         keyBtn.style.display = showKey ? "inline-flex" : "none";
         keyBtn.classList.toggle("has-prompt", showKey);
       }
+
+      syncOmnibarZoomPill();
     }
+
+    function syncOmnibarZoomPill(zoomPctOverride) {
+      const btn = byId("btn-addr-zoom");
+      if (!btn) return;
+      const tab = getActiveTab();
+      const hasWeb = !!(tab && tab.url && !isInternalUiUrl(tab.url));
+      const raw = (typeof zoomPctOverride === "number" && isFinite(zoomPctOverride))
+        ? zoomPctOverride
+        : ((tab && typeof tab.zoomPct === "number" && isFinite(tab.zoomPct)) ? tab.zoomPct : currentZoomPct);
+      const pct = Math.round(raw || 100);
+      if (hasWeb && pct !== 100) {
+        btn.textContent = `${pct}%`;
+        btn.style.display = "inline-flex";
+        btn.title = L(`Page zoom: ${pct}%`, `Zoom de la page : ${pct} %`);
+      } else {
+        btn.textContent = "100%";
+        btn.style.display = "none";
+        btn.title = L("Page zoom", "Zoom de la page");
+      }
+    }
+    window.__sgSyncOmnibarZoomPill = syncOmnibarZoomPill;
     window.__sgSyncOmnibarRightIndicators = syncOmnibarRightIndicators;
 
     let adblockPopoverThrottleTimer = 0;
@@ -14914,6 +15016,26 @@
         );
         return true;
       }
+      if (
+        kind === "zoom_control" &&
+        window.__sgLastZoomPopPayload &&
+        window.__sgZoomPopSyncPendingAt > 0 &&
+        (Date.now() - window.__sgZoomPopSyncPendingAt) < 1500
+      ) {
+        window.__sgZoomPopSyncPendingAt = 0;
+        const nextPayload = Object.assign({}, window.__sgLastZoomPopPayload, patch);
+        delete nextPayload.__patch_zoom_only;
+        window.__sgLastZoomPopPayload = nextPayload;
+        openFloatingPopover(
+          byId("btn-addr-zoom"),
+          "zoom_control",
+          248,
+          128,
+          Object.assign({}, nextPayload, { __patch_zoom_only: true }),
+          { forceReopen: true }
+        );
+        return true;
+      }
       return false;
     }
 
@@ -14921,16 +15043,20 @@
       if (typeof zoomPct !== "number" || !isFinite(zoomPct)) return false;
       const pct = Math.round(zoomPct);
       currentZoomPct = pct;
-      if (currentPopoverKind === "main_menu" && currentPopoverPayload) {
+      if ((currentPopoverKind === "main_menu" || currentPopoverKind === "zoom_control") && currentPopoverPayload) {
         currentPopoverPayload.zoom_pct = pct;
         currentPopoverPayload.zoomPct = pct;
+      }
+      const zPopEl = byId("sg-zoom-pop-val");
+      if (zPopEl) {
+        zPopEl.textContent = pct + "%";
       }
       const zEl = byId("sg-menu-zoom-val") || document.querySelector(".sg-bm-zoom-val");
       if (zEl) {
         zEl.textContent = pct + " %";
         return true;
       }
-      return false;
+      return !!zPopEl;
     }
 
     window.__sgPatchMainMenuZoom = (zoomPct) => {
@@ -14940,9 +15066,11 @@
       const patch = { zoom_pct: pct, zoomPct: pct };
       if (IS_POPOVER_MODE || !hasNativeIpc()) {
         updateFloatingPopoverPayload("main_menu", patch);
+        updateFloatingPopoverPayload("zoom_control", patch);
         patchMainMenuZoomDom(pct);
       } else {
         updateFloatingPopoverPayload("main_menu", patch);
+        updateFloatingPopoverPayload("zoom_control", patch);
       }
     };
 
@@ -16229,6 +16357,7 @@
             p.zoom_pct = nextZoom;
             p.zoomPct = nextZoom;
             zVal.textContent = nextZoom + " %";
+            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
           }
           sendPopoverAction("zoom_out", {}, false);
         });
@@ -16247,6 +16376,7 @@
             p.zoom_pct = nextZoom;
             p.zoomPct = nextZoom;
             zVal.textContent = nextZoom + " %";
+            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
           }
           sendPopoverAction("zoom_in", {}, false);
         });
@@ -16616,6 +16746,76 @@
         if (ta.value.trim()) runTr();
       }
 
+      // --- POPOVER: OMNIBAR ZOOM CONTROL (FEAT-11) ---
+      else if (kind === "zoom_control") {
+        shell.classList.add("sg-zoom-pop");
+        const initialZoomPct = (typeof p.zoomPct === "number")
+          ? Math.round(p.zoomPct)
+          : ((typeof p.zoom_pct === "number") ? Math.round(p.zoom_pct) : Math.round(currentZoomPct || 100));
+        currentZoomPct = initialZoomPct;
+        p.zoom_pct = initialZoomPct;
+        p.zoomPct = initialZoomPct;
+
+        const hostLabel = p.host ? String(p.host) : "";
+        setHeader(L("Page zoom", "Zoom de la page"), hostLabel ? `${initialZoomPct}% · ${hostLabel}` : `${initialZoomPct}%`);
+
+        const row = el("div", "sg-zoom-pop-row");
+        const zOut = el("button", "sg-bm-zoom-btn", "−");
+        zOut.type = "button";
+        zOut.title = L("Zoom out", "Zoom arrière");
+        const zVal = el("span", "sg-bm-zoom-val sg-zoom-pop-val", `${initialZoomPct}%`);
+        zVal.id = "sg-zoom-pop-val";
+        const zIn = el("button", "sg-bm-zoom-btn", "+");
+        zIn.type = "button";
+        zIn.title = L("Zoom in", "Zoom avant");
+
+        const applyFallbackZoom = (nextZoom) => {
+          const activeTab = getActiveTab();
+          if (activeTab) activeTab.zoomPct = nextZoom;
+          currentZoomPct = nextZoom;
+          p.zoom_pct = nextZoom;
+          p.zoomPct = nextZoom;
+          zVal.textContent = `${nextZoom}%`;
+          if (typeof window.__sgSyncOmnibarZoomPill === "function") {
+            window.__sgSyncOmnibarZoomPill(nextZoom);
+          }
+        };
+
+        zOut.addEventListener("click", () => {
+          if (!hasNativeIpc()) {
+            const base = (typeof p.zoomPct === "number")
+              ? p.zoomPct
+              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+            applyFallbackZoom(Math.max(25, Math.round(base - 10)));
+          }
+          sendPopoverAction("zoom_out", { source: "zoom_control" }, false);
+        });
+        zIn.addEventListener("click", () => {
+          if (!hasNativeIpc()) {
+            const base = (typeof p.zoomPct === "number")
+              ? p.zoomPct
+              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+            applyFallbackZoom(Math.min(500, Math.round(base + 10)));
+          }
+          sendPopoverAction("zoom_in", { source: "zoom_control" }, false);
+        });
+
+        row.appendChild(zOut);
+        row.appendChild(zVal);
+        row.appendChild(zIn);
+        body.appendChild(row);
+
+        const resetBtn = el("button", "sg-pop-btn sg-zoom-reset-btn", L("Reset 100%", "Réinitialiser 100 %"));
+        resetBtn.type = "button";
+        resetBtn.addEventListener("click", () => {
+          if (!hasNativeIpc()) {
+            applyFallbackZoom(100);
+          }
+          sendPopoverAction("zoom_reset", { source: "zoom_control" }, true);
+        });
+        body.appendChild(resetBtn);
+      }
+
       if (mySeq !== popoverRenderSeq) return;
       if (header.childNodes.length > 0) shell.appendChild(header);
       shell.appendChild(body);
@@ -16678,7 +16878,7 @@
       const root = byId("floating-popover-root");
       if (!root) return;
       const p = payload || {};
-      if (kind === "main_menu" && currentPopoverKind === "main_menu" && p.__patch_zoom_only) {
+      if ((kind === "main_menu" || kind === "zoom_control") && currentPopoverKind === kind && p.__patch_zoom_only) {
         const zp = (typeof p.zoomPct === "number") ? p.zoomPct : p.zoom_pct;
         if (patchMainMenuZoomDom(zp)) return;
       }
@@ -16839,21 +17039,25 @@
           clearBrowsingDataUI(!!p.clear_tokens);
           break;
         case "zoom_in":
-          mainMenuZoomSyncPendingAt = Date.now();
+          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
+          else mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
           break;
         case "zoom_out":
-          mainMenuZoomSyncPendingAt = Date.now();
+          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
+          else mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_out" });
           break;
         case "zoom_reset":
-          mainMenuZoomSyncPendingAt = Date.now();
+          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
+          else mainMenuZoomSyncPendingAt = Date.now();
           sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
           if (!hasNativeIpc()) {
             const activeTab = getActiveTab();
             if (activeTab) activeTab.zoomPct = 100;
             currentZoomPct = 100;
             if (typeof window.__sgPatchMainMenuZoom === "function") window.__sgPatchMainMenuZoom(100);
+            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(100);
           }
           break;
         case "toggle_fullscreen":
@@ -17968,6 +18172,19 @@
         } else {
           openSheet("vault");
         }
+      });
+
+      byId("btn-addr-zoom")?.addEventListener("click", (e) => {
+        const activeTab = getActiveTab();
+        const activeZoomPct = (activeTab && typeof activeTab.zoomPct === "number") ? activeTab.zoomPct : currentZoomPct;
+        currentZoomPct = activeZoomPct;
+        const zoomPayload = {
+          zoom_pct: activeZoomPct,
+          zoomPct: activeZoomPct,
+          host: activeTabHost()
+        };
+        window.__sgLastZoomPopPayload = zoomPayload;
+        openFloatingPopover(e.currentTarget, "zoom_control", 248, 128, zoomPayload);
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {

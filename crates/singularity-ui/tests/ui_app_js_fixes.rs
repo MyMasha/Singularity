@@ -6243,4 +6243,205 @@ async function apiPost(url, payload) {{
     );
 }
 
+#[test]
+fn test_feat_11_find_handler_case_toggle_counter_and_omnibar_zoom_pill() {
+    let js = app_js();
+    let body = read_ui_asset("assets/ui/body.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+    let state_src = read_ui_asset("src/server/windows_state.rs");
+    let tabs_src = read_ui_asset("src/server/windows_tabs.rs");
+    let loop_src = read_ui_asset("src/server/windows_loop.rs");
+
+    // 1. CEF FindHandler + Windows IPC wiring
+    assert!(
+        cef_src.contains("wrap_find_handler!")
+            && cef_src.contains("struct SingularityFindHandler")
+            && cef_src.contains("fn find_handler(&self) -> Option<FindHandler>")
+            && cef_src.contains("CefCallbackEvent::FindResult"),
+        "cef_runtime.rs must implement SingularityFindHandler and wire SingularityCefClient::find_handler()"
+    );
+    assert!(
+        state_src.contains("struct UiFindResultSync")
+            && state_src.contains("pub(super) tab_id: u64")
+            && state_src.contains("pub(super) find_result: UiFindResultPayload"),
+        "windows_state.rs must define UiFindResultSync"
+    );
+    assert!(
+        tabs_src.contains("set_site_zoom")
+            && tabs_src.contains("schedule_save_customization")
+            && tabs_src.contains("apply_site_zoom_for_url")
+            && tabs_src.contains("pct_to_cef_zoom"),
+        "windows_tabs.rs must persist per-site zoom and apply saved zoom on host change"
+    );
+    assert!(
+        loop_src.contains("CefCallbackEvent::FindResult {")
+            && loop_src.matches("apply_site_zoom_for_url(").count() >= 2,
+        "windows_loop.rs must forward FindResult to UI and apply per-site zoom on PageStarted/AddressChanged"
+    );
+
+    // 2. HTML & CSS presence
+    assert!(
+        body.contains("<span id=\"find-in-page-count\" class=\"find-count-badge\"></span>")
+            && body.contains("<button type=\"button\" id=\"btn-find-case\" class=\"v3-chip-btn\" aria-pressed=\"false\" title=\"Match case\">Aa</button>")
+            && body.contains("<button type=\"button\" class=\"omnibar-act-btn omnibar-zoom-pill\" id=\"btn-addr-zoom\" style=\"display:none\" title=\"Page zoom\">100%</button>"),
+        "body.html must define #find-in-page-count, #btn-find-case, and #btn-addr-zoom"
+    );
+    assert!(
+        css.contains(".find-count-badge.no-match")
+            && css.contains("#btn-find-case[aria-pressed=\"true\"]")
+            && css.contains(".omnibar-zoom-pill"),
+        "styles.css must style .find-count-badge.no-match, #btn-find-case[aria-pressed=\"true\"], and .omnibar-zoom-pill"
+    );
+    assert!(
+        js.contains("else if (kind === \"zoom_control\")")
+            && js.contains("byId(\"btn-addr-zoom\")?.addEventListener(\"click\""),
+        "app.js must wire #btn-addr-zoom click to floating popover kind \"zoom_control\""
+    );
+
+    // 3. Node behavioral test executing extracted Find-in-Page + Omnibar Zoom Pill helpers
+    let close_find_fn = slice_between(
+        &js,
+        "function closeFindBar(silent) {",
+        "function closeAllV3Popups(silent) {",
+    );
+    let find_helpers = slice_between(
+        &js,
+        "function updateFindMatchCount(count, activeOrdinal) {",
+        "// --- 8. NEW SETTINGS PANES LOADER ---",
+    );
+    let zoom_pill_fn = slice_between(
+        &js,
+        "function syncOmnibarZoomPill(zoomPctOverride) {",
+        "window.__sgSyncOmnibarRightIndicators = syncOmnibarRightIndicators;",
+    );
+
+    let probe = format!(
+        r#"
+"use strict";
+let findBarOpen = false;
+let findMatchCase = false;
+let currentZoomPct = 100;
+let activeTab = {{ id: 1, url: "https://example.com", zoomPct: 100 }};
+const ipcSent = [];
+const window = {{}};
+
+function makeEl(id) {{
+  const cls = new Set();
+  const attrs = {{}};
+  return {{
+    id,
+    value: "",
+    textContent: "",
+    title: "",
+    style: {{ display: "none" }},
+    classList: {{
+      add: (c) => cls.add(c),
+      remove: (c) => cls.delete(c),
+      contains: (c) => cls.has(c),
+      toggle: (c, f) => (f === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : (f ? cls.add(c) : cls.delete(c)))
+    }},
+    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+    getAttribute: (k) => attrs[k] ?? null,
+    focus: () => {{}},
+    select: () => {{}}
+  }};
+}}
+
+const els = {{
+  "find-in-page-bar": makeEl("find-in-page-bar"),
+  "find-in-page-input": makeEl("find-in-page-input"),
+  "find-in-page-count": makeEl("find-in-page-count"),
+  "btn-find-case": makeEl("btn-find-case"),
+  "btn-addr-zoom": makeEl("btn-addr-zoom")
+}};
+els["btn-find-case"].setAttribute("aria-pressed", "false");
+
+const byId = (id) => els[id] || null;
+const sendNativeIpc = (msg) => ipcSent.push(msg);
+const syncChromeInsets = () => {{}};
+const getActiveTab = () => activeTab;
+const isInternalUiUrl = (u) => String(u || "").startsWith("browser://");
+const L = (en) => en;
+
+{close_find_fn}
+{find_helpers}
+{zoom_pill_fn}
+
+// A) Find-in-Page: match_case toggle + counter formatting + reset on closeFindBar
+openFindBar();
+els["find-in-page-input"].value = "Singularity";
+stepFind(true, false);
+if (ipcSent.length !== 1 || ipcSent[0].cmd !== "find_in_page" || ipcSent[0].match_case !== false || ipcSent[0].find_next !== false) {{
+  throw new Error("Expected initial find_in_page with match_case=false, got: " + JSON.stringify(ipcSent));
+}}
+
+// Toggle Aa -> immediately re-runs search with match_case=true
+toggleFindMatchCase();
+if (els["btn-find-case"].getAttribute("aria-pressed") !== "true") {{
+  throw new Error("Expected #btn-find-case aria-pressed='true'");
+}}
+if (ipcSent.length !== 2 || ipcSent[1].match_case !== true || ipcSent[1].find_next !== false || ipcSent[1].text !== "Singularity") {{
+  throw new Error("Expected immediate re-search with match_case=true, got: " + JSON.stringify(ipcSent[1]));
+}}
+
+// Match result "3 / 12"
+updateFindMatchCount(12, 3);
+if (els["find-in-page-count"].textContent !== "3 / 12" || els["find-in-page-count"].classList.contains("no-match")) {{
+  throw new Error("Expected '3 / 12' without .no-match, got: " + els["find-in-page-count"].textContent);
+}}
+
+// Zero matches "0 / 0" with .no-match
+updateFindMatchCount(0, 0);
+if (els["find-in-page-count"].textContent !== "0 / 0" || !els["find-in-page-count"].classList.contains("no-match")) {{
+  throw new Error("Expected '0 / 0' with .no-match, got: " + els["find-in-page-count"].textContent);
+}}
+
+// closeFindBar resets badge and .no-match
+closeFindBar(false);
+if (els["find-in-page-count"].textContent !== "" || els["find-in-page-count"].classList.contains("no-match")) {{
+  throw new Error("closeFindBar must clear #find-in-page-count and remove .no-match");
+}}
+
+// B) Omnibar Zoom Pill (#btn-addr-zoom)
+syncOmnibarZoomPill(100);
+if (els["btn-addr-zoom"].style.display !== "none") {{
+  throw new Error("Expected #btn-addr-zoom hidden at 100%");
+}}
+
+activeTab.zoomPct = 125;
+syncOmnibarZoomPill(125);
+if (els["btn-addr-zoom"].style.display !== "inline-flex" || els["btn-addr-zoom"].textContent !== "125%") {{
+  throw new Error("Expected #btn-addr-zoom visible with '125%', got display=" + els["btn-addr-zoom"].style.display + " text=" + els["btn-addr-zoom"].textContent);
+}}
+
+activeTab.zoomPct = 75;
+syncOmnibarZoomPill();
+if (els["btn-addr-zoom"].style.display !== "inline-flex" || els["btn-addr-zoom"].textContent !== "75%") {{
+  throw new Error("Expected #btn-addr-zoom visible with '75%' from activeTab.zoomPct");
+}}
+
+// Switching to New Tab hides zoom pill
+activeTab = {{ id: 2, url: "", zoomPct: 125 }};
+syncOmnibarZoomPill();
+if (els["btn-addr-zoom"].style.display !== "none") {{
+  throw new Error("Expected #btn-addr-zoom hidden on New Tab page");
+}}
+"#
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be available to run FEAT-11 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for FEAT-11 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 

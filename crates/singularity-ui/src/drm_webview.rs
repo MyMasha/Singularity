@@ -1428,6 +1428,17 @@ mod windows_drm {
             100
         }
 
+        pub fn set_zoom_level(&self, zoom_level: f64) {
+            if !zoom_level.is_finite() {
+                return;
+            }
+            let clamped = zoom_level.clamp(-8.0, 9.0);
+            let factor = 1.2_f64.powf(clamped).clamp(0.25, 5.0);
+            self.zoom_factor
+                .store(factor.to_bits(), Ordering::Release);
+            let _ = self.webview.zoom(factor);
+        }
+
         pub fn close_force(&self) {
             let _ = self.webview.set_visible(false);
             let _ = unsafe { self.webview.controller().Close() };

@@ -620,18 +620,84 @@ pub(super) fn perform_tab_go_forward(
     }
 }
 
-pub(super) fn perform_tab_zoom(st: &BrowserWindowState, action: &str) {
+pub(super) fn perform_tab_zoom(
+    st: &BrowserWindowState,
+    action: &str,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+) {
     if !st.web_visible || st.overlay_open {
         return;
     }
-    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+    let tab_id = st.active_tab_id;
+    if let Some(b) = st.tab_browsers.get(&tab_id) {
         let pct = match action {
             "zoom_in" => b.zoom_step(0.5),
             "zoom_out" => b.zoom_step(-0.5),
             "zoom_reset" => b.zoom_reset(),
             _ => return,
         };
-        emit_ui_sync(&st.ui_browser, &UiZoomPctSync { zoom_pct: pct });
+        let url_opt = b
+            .url()
+            .or_else(|| st.tab_last_urls.get(&tab_id).cloned());
+        if let Some(url) = url_opt {
+            if let Ok((host, _)) = parse_http_url_authority(&url) {
+                let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+                shell
+                    .customization
+                    .set_site_zoom(&host, pct.clamp(25, 500) as u16);
+                shell.schedule_save_customization();
+            }
+        }
+        emit_ui_sync(
+            &st.ui_browser,
+            &UiZoomPctSync {
+                tab_id,
+                zoom_pct: pct,
+                zoom_silent: false,
+            },
+        );
+    }
+}
+
+pub(super) fn apply_site_zoom_for_url(
+    st: &mut BrowserWindowState,
+    tab_id: u64,
+    url: &str,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    reapply_if_custom: bool,
+) {
+    let Ok((host, _)) = parse_http_url_authority(url) else {
+        return;
+    };
+    let prev_host = st.tab_last_zoom_hosts.get(&tab_id).cloned();
+    let host_changed = prev_host.as_deref() != Some(host.as_str());
+    let saved_pct = shared_shell
+        .lock()
+        .ok()
+        .and_then(|s| s.customization.site_zoom(&host));
+    if host_changed {
+        st.tab_last_zoom_hosts.insert(tab_id, host);
+        let should_sync = saved_pct.is_some() || prev_host.is_some();
+        if should_sync {
+            let target_pct = saved_pct.unwrap_or(100);
+            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                b.set_zoom_level(pct_to_cef_zoom(target_pct));
+            }
+            emit_ui_sync(
+                &st.ui_browser,
+                &UiZoomPctSync {
+                    tab_id,
+                    zoom_pct: target_pct as i32,
+                    zoom_silent: true,
+                },
+            );
+        }
+    } else if reapply_if_custom {
+        if let Some(pct) = saved_pct {
+            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                b.set_zoom_level(pct_to_cef_zoom(pct));
+            }
+        }
     }
 }
 

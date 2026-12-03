@@ -824,6 +824,13 @@ impl TabBrowser {
         }
     }
 
+    pub(super) fn set_zoom_level(&self, zoom_level: f64) {
+        match self {
+            Self::Cef(b) => b.set_zoom_level(zoom_level),
+            Self::Drm(d) => d.set_zoom_level(zoom_level),
+        }
+    }
+
     pub(super) fn set_audio_muted(&self, muted: bool) {
         match self {
             Self::Cef(b) => b.set_audio_muted(muted),
@@ -947,6 +954,7 @@ pub(super) struct BrowserWindowState {
     pub(super) loading_tabs: HashSet<u64>,
     pub(super) tab_last_urls: HashMap<u64, String>,
     pub(super) tab_last_titles: HashMap<u64, String>,
+    pub(super) tab_last_zoom_hosts: HashMap<u64, String>,
     pub(super) blocked_ads_by_tab: HashMap<u64, (u32, Vec<String>)>,
     pub(super) tab_nav_history: HashMap<u64, TabNavHistory>,
     pub(super) tab_media_times: HashMap<u64, u64>,
@@ -1410,7 +1418,23 @@ pub(super) struct UiFullscreenSync {
 
 #[derive(Serialize)]
 pub(super) struct UiZoomPctSync {
+    pub(super) tab_id: u64,
     pub(super) zoom_pct: i32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) zoom_silent: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiFindResultPayload {
+    pub(super) count: i32,
+    pub(super) active_match_ordinal: i32,
+    pub(super) final_update: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UiFindResultSync {
+    pub(super) tab_id: u64,
+    pub(super) find_result: UiFindResultPayload,
 }
 
 #[derive(Serialize)]
@@ -2079,6 +2103,7 @@ pub(super) fn create_browser_window(
         loading_tabs: HashSet::new(),
         tab_last_urls: HashMap::new(),
         tab_last_titles: HashMap::new(),
+        tab_last_zoom_hosts: HashMap::new(),
         blocked_ads_by_tab: HashMap::new(),
         tab_nav_history: HashMap::new(),
         tab_media_times: HashMap::new(),

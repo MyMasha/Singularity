@@ -270,6 +270,12 @@ pub enum CefCallbackEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    FindResult {
+        tab_id: u64,
+        count: i32,
+        active_match_ordinal: i32,
+        final_update: bool,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -470,6 +476,18 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("x", x)
                 .field("y", y)
                 .field("is_editable", is_editable)
+                .finish(),
+            Self::FindResult {
+                tab_id,
+                count,
+                active_match_ordinal,
+                final_update,
+            } => f
+                .debug_struct("FindResult")
+                .field("tab_id", tab_id)
+                .field("count", count)
+                .field("active_match_ordinal", active_match_ordinal)
+                .field("final_update", final_update)
                 .finish(),
         }
     }
@@ -5366,6 +5384,34 @@ wrap_drag_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct SingularityFindHandler {
+        cfg: ClientConfig,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
+        ) {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+                return;
+            }
+            (self.cfg.sink)(CefCallbackEvent::FindResult {
+                tab_id: self.cfg.tab_id,
+                count: count.max(0),
+                active_match_ordinal: active_match_ordinal.max(0),
+                final_update: final_update != 0,
+            });
+        }
+    }
+}
+
 wrap_client! {
     struct SingularityCefClient {
         cfg: ClientConfig,
@@ -5393,6 +5439,14 @@ wrap_client! {
                 None
             } else {
                 Some(SingularityDownloadHandler::new(self.cfg.clone()))
+            }
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            if self.cfg.is_ui || self.cfg.is_ext_popup {
+                None
+            } else {
+                Some(SingularityFindHandler::new(self.cfg.clone()))
             }
         }
 
@@ -5796,7 +5850,7 @@ impl CefBrowserHandle {
 
     pub fn set_zoom_level(&self, zoom_level: f64) {
         if let Some(host) = self.browser.host() {
-            host.set_zoom_level(zoom_level.clamp(-4.0, 5.0));
+            host.set_zoom_level(zoom_level.clamp(-8.0, 9.0));
         }
     }
 
