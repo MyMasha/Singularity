@@ -83,6 +83,10 @@ mod routes_workspace_sync;
 mod tests;
 
 pub(crate) use internal_pages::handle_browser_internal_page;
+pub use routes_vault::{
+    build_vault_autofill_script, classify_password_form_submission, is_safe_autofill_origin,
+    PasswordPromptCheck,
+};
 #[cfg(test)]
 use routes_browsing::{parse_remote_search_suggestions, validate_remote_suggest_url};
 

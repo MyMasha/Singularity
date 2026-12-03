@@ -346,6 +346,11 @@ pub(super) enum UiIpcCmd {
         enabled: bool,
     },
     OpenPrivateWindow,
+    VaultAutofillFill {
+        #[serde(default)]
+        tab_id: u64,
+        entry_id: String,
+    },
 }
 
 pub(super) fn default_true_ipc() -> bool {

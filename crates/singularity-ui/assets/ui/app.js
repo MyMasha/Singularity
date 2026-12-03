@@ -444,6 +444,36 @@
     btn_generate: "Générer",
     v_totp_ph: "Clé 2FA Base32 (optionnel)",
     btn_save: "Sauvegarder",
+    btn_copy: "Copier",
+    vault_adv_gen_title: "Générateur avancé de mots de passe & phrases secrètes",
+    vault_gen_mode_lbl: "Mode",
+    vault_gen_mode_pw: "Mot de passe aléatoire",
+    vault_gen_mode_pp: "Phrase secrète (Diceware)",
+    vault_gen_len_lbl: "Longueur",
+    vault_gen_upper: "Majuscules (A-Z)",
+    vault_gen_lower: "Minuscules (a-z)",
+    vault_gen_digits: "Chiffres (0-9)",
+    vault_gen_symbols: "Symboles (!@#$)",
+    vault_gen_words_lbl: "Mots",
+    vault_gen_sep_lbl: "Séparateur",
+    vault_gen_pp_num: "Inclure un chiffre",
+    vault_gen_out_ph: "Secret généré...",
+    vault_gen_use: "Insérer dans le formulaire",
+    vault_search_ph: "Rechercher un identifiant (site ou utilisateur)...",
+    vault_ie_title: "Importer & Exporter le coffre-fort",
+    vault_import_sub: "Importer depuis un navigateur ou gestionnaire",
+    vault_import_desc: "Prend en charge Chrome / Brave CSV, Firefox CSV, Bitwarden JSON/CSV, 1Password et KeePass.",
+    vault_btn_import_pick: "Choisir un fichier à importer...",
+    vault_import_conflict_lbl: "Conflits",
+    vault_conflict_skip: "Ignorer les doublons",
+    vault_conflict_overwrite: "Remplacer les existants",
+    vault_conflict_keep_both: "Conserver les deux",
+    vault_btn_import_confirm: "Confirmer l'import",
+    vault_export_sub: "Exporter une sauvegarde du coffre",
+    vault_btn_export_enc: "Exporter chiffré (.singularity-vault)",
+    vault_export_warn: "Avertissement : les exports JSON et CSV sont en texte clair NON CHIFFRÉ. Conservez-les en lieu sûr et supprimez-les après migration.",
+    vault_export_confirm_chk: "Je comprends que cet export n'est pas chiffré",
+    vault_btn_export_plain: "Exporter non chiffré",
     vault_audit_title: "Audit d'entropie & filtre de fuites hors-ligne",
     vault_audit_ph: "Vérifier la robustesse d'un mot de passe hors-ligne...",
     btn_analyze: "Analyser",
@@ -9200,9 +9230,42 @@
   }
 
   /* --- TAB 4: ZERO-KNOWLEDGE VAULT (MASTER KEPT STRICTLY IN ZEROIZED RUST MEMORY) --- */
+  let vaultEntriesCache = [];
+  const vaultRevealTimers = new Map();
+  const VAULT_REVEAL_TIMEOUT_MS = 20000;
+  let vaultPendingImportData = "";
+
+  function clearVaultRevealTimers() {
+    for (const t of vaultRevealTimers.values()) {
+      clearTimeout(t);
+    }
+    vaultRevealTimers.clear();
+  }
+
   function clearVaultDomSensitiveFields() {
+    clearVaultRevealTimers();
+    vaultEntriesCache = [];
+    vaultPendingImportData = "";
     const entries = document.getElementById("vault-entries");
     if (entries) entries.textContent = "";
+    const cntEl = document.getElementById("vault-entries-count");
+    if (cntEl) cntEl.textContent = "";
+    const searchEl = document.getElementById("vault-search-input");
+    if (searchEl) searchEl.value = "";
+    const genOut = document.getElementById("vault-gen-output");
+    if (genOut) genOut.value = "";
+    const genEnt = document.getElementById("vault-gen-entropy");
+    if (genEnt) genEnt.textContent = "";
+    const impFile = document.getElementById("vault-import-file");
+    if (impFile) impFile.value = "";
+    const impBox = document.getElementById("vault-import-preview-box");
+    if (impBox) impBox.style.display = "none";
+    const impText = document.getElementById("vault-import-preview-text");
+    if (impText) impText.textContent = "";
+    const expChk = document.getElementById("vault-export-plain-confirm");
+    if (expChk) expChk.checked = false;
+    const expBtn = document.getElementById("btn-vault-export-plain");
+    if (expBtn) expBtn.disabled = true;
     const vPass = document.getElementById("v-pass");
     if (vPass) {
       vPass.value = "";
@@ -9265,6 +9328,9 @@
         area.style.display = "flex";
         await refreshVaultEntries();
         vaultTotpTimer = setInterval(tickVaultTotpCountdowns, 1000);
+      }
+      if (window.__sgRefreshVaultAutofill) {
+        window.__sgRefreshVaultAutofill(true);
       }
     } catch (_) {}
   }
@@ -9373,6 +9439,7 @@
     document.getElementById("v-pass").type = "password";
     document.getElementById("v-totp").value = "";
     await refreshVaultEntries();
+    if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
     showToast(L("Credential encrypted and saved", "Identifiant chiffré et sauvegardé"));
   }
 
@@ -9386,28 +9453,95 @@
     const box = document.getElementById("vault-entries");
     box.replaceChildren();
     if (!items || items.length === 0) {
+      if (typeof vaultEntriesCache !== "undefined") vaultEntriesCache = [];
+      const cntEl = document.getElementById("vault-entries-count");
+      if (cntEl) cntEl.textContent = "";
       const empty = document.createElement("div");
       empty.style.cssText = "font-size:12px;color:var(--text-muted);";
       empty.textContent = L("No credentials saved yet.", "Aucun identifiant enregistré.");
       box.appendChild(empty);
       return;
     }
-    for (const it of items) {
+    vaultEntriesCache = items.slice();
+    renderVaultEntriesList(vaultEntriesCache);
+  }
+
+  async function copyVaultPassword(id) {
+    const res = await apiPost("/api/vault/secret", { id });
+    const d = await res.json();
+    if (d.ok && d.secret) {
+      copySensitiveToClipboard(d.secret, L("Password copied", "Mot de passe copié"));
+    }
+  }
+
+  async function deleteVaultEntryUI(id) {
+    const res = await apiPost("/api/vault/delete", { id });
+    const d = await res.json();
+    if (d.error) showToast(d.error);
+    await refreshVaultEntries();
+    if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
+  }
+
+  function renderVaultEntriesList(sourceItems) {
+    clearVaultRevealTimers();
+    const box = document.getElementById("vault-entries");
+    if (!box) return;
+    box.replaceChildren();
+    const allItems = Array.isArray(sourceItems) ? sourceItems : vaultEntriesCache;
+    const searchEl = document.getElementById("vault-search-input");
+    const q = searchEl ? String(searchEl.value || "").trim().toLowerCase() : "";
+    const filtered = q
+      ? allItems.filter(it => {
+          const site = String(it.origin || "").toLowerCase();
+          const user = String(it.username || "").toLowerCase();
+          return site.includes(q) || user.includes(q);
+        })
+      : allItems;
+
+    const cntEl = document.getElementById("vault-entries-count");
+    if (cntEl) {
+      cntEl.textContent = q
+        ? `${filtered.length} / ${allItems.length}`
+        : L(`${allItems.length} item(s)`, `${allItems.length} entrée(s)`);
+    }
+
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:12px;color:var(--text-muted);";
+      empty.textContent = q
+        ? L("No matching credentials.", "Aucun identifiant correspondant.")
+        : L("No credentials saved yet.", "Aucun identifiant enregistré.");
+      box.appendChild(empty);
+      return;
+    }
+
+    for (const it of filtered) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "display:flex;flex-direction:column;gap:8px;";
+
       const row = document.createElement("div");
       row.className = "token-row";
+      row.style.flexWrap = "wrap";
 
       const info = document.createElement("div");
+      info.style.minWidth = "180px";
       const origEl = document.createElement("div");
       origEl.style.fontWeight = "500";
       origEl.textContent = it.origin || "";
       const userEl = document.createElement("div");
       userEl.style.cssText = "font-size:11.5px;color:var(--text-secondary);";
       userEl.textContent = it.username || "";
+      const pwEl = document.createElement("div");
+      pwEl.className = "mono-val";
+      pwEl.style.cssText = "font-size:11.5px;color:var(--text-muted);margin-top:2px;letter-spacing:0.06em;";
+      pwEl.dataset.vaultPwRevealed = "0";
+      pwEl.textContent = "••••••••";
       info.appendChild(origEl);
       info.appendChild(userEl);
+      info.appendChild(pwEl);
 
       const actions = document.createElement("div");
-      actions.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+      actions.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
 
       if (it.totp_code) {
         const totpBtn = document.createElement("button");
@@ -9426,39 +9560,386 @@
         actions.appendChild(totpBtn);
       }
 
+      const eyeBtn = document.createElement("button");
+      eyeBtn.type = "button";
+      eyeBtn.className = "btn-subtle";
+      eyeBtn.textContent = "👁";
+      eyeBtn.title = L("Show password (auto-hides after 20s)", "Afficher le mot de passe (masquage auto après 20 s)");
+      const maskRowPassword = () => {
+        const existingTimer = vaultRevealTimers.get(it.id);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          vaultRevealTimers.delete(it.id);
+        }
+        pwEl.textContent = "••••••••";
+        pwEl.dataset.vaultPwRevealed = "0";
+        pwEl.style.color = "var(--text-muted)";
+        eyeBtn.textContent = "👁";
+      };
+      eyeBtn.addEventListener("click", async () => {
+        if (pwEl.dataset.vaultPwRevealed === "1") {
+          maskRowPassword();
+          return;
+        }
+        try {
+          const r = await apiPost("/api/vault/secret", { id: it.id });
+          const d = await r.json();
+          if (!d || !d.ok || typeof d.secret !== "string") {
+            showToast(L("Vault is locked or entry unavailable", "Coffre verrouillé ou entrée indisponible"));
+            return;
+          }
+          pwEl.textContent = d.secret;
+          pwEl.dataset.vaultPwRevealed = "1";
+          pwEl.style.color = "var(--gold-bright)";
+          eyeBtn.textContent = "🙈";
+          const prevT = vaultRevealTimers.get(it.id);
+          if (prevT) clearTimeout(prevT);
+          const tid = setTimeout(() => {
+            maskRowPassword();
+          }, VAULT_REVEAL_TIMEOUT_MS);
+          vaultRevealTimers.set(it.id, tid);
+        } catch (_) {}
+      });
+      actions.appendChild(eyeBtn);
+
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "btn-subtle";
-      copyBtn.textContent = L("Copy PW", "Copier MDP");
+      copyBtn.textContent = L("Copy", "Copier");
       copyBtn.addEventListener("click", () => copyVaultPassword(it.id));
       actions.appendChild(copyBtn);
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn-subtle";
+      editBtn.textContent = L("Edit", "Éditer");
+      editBtn.addEventListener("click", () => {
+        const existingEd = wrap.querySelector(".vault-inline-editor");
+        if (existingEd) {
+          existingEd.remove();
+          return;
+        }
+        const ed = document.createElement("div");
+        ed.className = "vault-inline-editor sg-inline-form";
+        ed.style.cssText = "padding:8px 10px;border:1px solid var(--border-hairline);border-radius:10px;background:rgba(255,255,255,0.025);";
+
+        const edOrigin = document.createElement("input");
+        edOrigin.type = "text";
+        edOrigin.className = "text-field";
+        edOrigin.style.width = "180px";
+        edOrigin.value = it.origin || "";
+        edOrigin.placeholder = L("Site URL", "Site URL");
+
+        const edUser = document.createElement("input");
+        edUser.type = "text";
+        edUser.className = "text-field";
+        edUser.style.width = "160px";
+        edUser.value = it.username || "";
+        edUser.placeholder = L("Username / Email", "Identifiant / E-mail");
+
+        const edPass = document.createElement("input");
+        edPass.type = "password";
+        edPass.className = "text-field";
+        edPass.style.cssText = "flex:1;min-width:150px;";
+        edPass.placeholder = L("New password (blank = keep)", "Nouveau MDP (vide = conserver)");
+
+        const edTotp = document.createElement("input");
+        edTotp.type = "password";
+        edTotp.className = "text-field";
+        edTotp.style.width = "160px";
+        edTotp.autocomplete = "off";
+        edTotp.spellcheck = false;
+        edTotp.placeholder = L("2FA Base32 (blank = keep)", "Clé 2FA (vide = conserver)");
+
+        const edSave = document.createElement("button");
+        edSave.type = "button";
+        edSave.className = "btn-gold";
+        edSave.textContent = L("Save", "Enregistrer");
+        edSave.addEventListener("click", async () => {
+          const nextOrigin = edOrigin.value.trim();
+          const nextUser = edUser.value.trim();
+          const nextPass = edPass.value;
+          const nextTotp = edTotp.value.trim();
+          if (!nextOrigin) {
+            showToast(L("Site is required", "Le site est requis"));
+            return;
+          }
+          edSave.disabled = true;
+          try {
+            const payload = {
+              id: it.id,
+              origin: nextOrigin,
+              username: nextUser
+            };
+            if (nextPass) payload.password = nextPass;
+            if (nextTotp) payload.totp = nextTotp;
+            const res = await apiPost("/api/vault/items/upsert", payload);
+            const d = await res.json().catch(() => ({ ok: false }));
+            if (!res.ok || d.error || d.ok === false) {
+              showToast((d && d.error) || L("Failed to update credential", "Échec de la mise à jour"));
+              edSave.disabled = false;
+              return;
+            }
+            edPass.value = "";
+            edTotp.value = "";
+            await refreshVaultEntries();
+            if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
+            showToast(L("Credential updated", "Identifiant mis à jour"));
+          } catch (_) {
+            edSave.disabled = false;
+            showToast(L("Failed to update credential", "Échec de la mise à jour"));
+          }
+        });
+
+        const edCancel = document.createElement("button");
+        edCancel.type = "button";
+        edCancel.className = "btn-subtle";
+        edCancel.textContent = L("Cancel", "Annuler");
+        edCancel.addEventListener("click", () => {
+          edPass.value = "";
+          edTotp.value = "";
+          ed.remove();
+        });
+
+        ed.appendChild(edOrigin);
+        ed.appendChild(edUser);
+        ed.appendChild(edPass);
+        ed.appendChild(edTotp);
+        ed.appendChild(edSave);
+        ed.appendChild(edCancel);
+        wrap.appendChild(ed);
+      });
+      actions.appendChild(editBtn);
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn-subtle btn-danger";
-      delBtn.textContent = L("Remove", "Supprimer");
+      delBtn.textContent = L("Delete", "Supprimer");
       delBtn.addEventListener("click", () => deleteVaultEntryUI(it.id));
       actions.appendChild(delBtn);
 
       row.appendChild(info);
       row.appendChild(actions);
-      box.appendChild(row);
+      wrap.appendChild(row);
+      box.appendChild(wrap);
     }
   }
 
-  async function copyVaultPassword(id) {
-    const res = await apiPost("/api/vault/secret", { id });
-    const d = await res.json();
-    if (d.ok && d.secret) {
-      copySensitiveToClipboard(d.secret, L("Password copied", "Mot de passe copié"));
+  function syncVaultAdvGenModeUI() {
+    const modeSel = document.getElementById("vault-gen-mode");
+    const pwOpts = document.getElementById("vault-gen-pw-opts");
+    const ppOpts = document.getElementById("vault-gen-pp-opts");
+    const isPp = modeSel && modeSel.value === "passphrase";
+    if (pwOpts) pwOpts.style.display = isPp ? "none" : "flex";
+    if (ppOpts) ppOpts.style.display = isPp ? "flex" : "none";
+  }
+
+  async function runVaultAdvGenerator() {
+    const modeSel = document.getElementById("vault-gen-mode");
+    const mode = modeSel ? modeSel.value : "password";
+    let payload;
+    if (mode === "passphrase") {
+      const words = Math.max(3, Math.min(10, parseInt(document.getElementById("vault-gen-words")?.value || "5", 10) || 5));
+      const separator = document.getElementById("vault-gen-sep")?.value ?? "-";
+      const include_number = !!document.getElementById("vault-gen-pp-num")?.checked;
+      payload = {
+        mode: "passphrase",
+        words,
+        separator,
+        include_number,
+        language: currentLang === "fr" ? "fr" : "en"
+      };
+    } else {
+      const length = Math.max(8, Math.min(64, parseInt(document.getElementById("vault-gen-length")?.value || "20", 10) || 20));
+      const uppercase = !!document.getElementById("vault-gen-upper")?.checked;
+      const lowercase = !!document.getElementById("vault-gen-lower")?.checked;
+      const digits = !!document.getElementById("vault-gen-digits")?.checked;
+      const symbols = !!document.getElementById("vault-gen-symbols")?.checked;
+      if (!uppercase && !lowercase && !digits && !symbols) {
+        showToast(L("Select at least one character set", "Sélectionnez au moins un jeu de caractères"));
+        return;
+      }
+      payload = {
+        mode: "password",
+        length,
+        uppercase,
+        lowercase,
+        digits,
+        symbols
+      };
+    }
+    try {
+      const res = await apiPost("/api/vault/generate", payload);
+      const d = await res.json();
+      if (!res.ok || d.error || !d.secret) {
+        showToast((d && d.error) || L("Generation failed", "Échec de la génération"));
+        return;
+      }
+      const outEl = document.getElementById("vault-gen-output");
+      if (outEl) outEl.value = d.secret;
+      const entEl = document.getElementById("vault-gen-entropy");
+      if (entEl && typeof d.entropy_bits === "number") {
+        entEl.textContent = L(
+          `Entropy: ${d.entropy_bits.toFixed(1)} bits`,
+          `Entropie : ${d.entropy_bits.toFixed(1)} bits`
+        );
+      }
+    } catch (_) {
+      showToast(L("Generation request failed", "Échec de la requête de génération"));
     }
   }
 
-  async function deleteVaultEntryUI(id) {
-    const res = await apiPost("/api/vault/delete", { id });
-    const d = await res.json();
-    if (d.error) showToast(d.error);
-    await refreshVaultEntries();
+  function copyVaultAdvGenerated() {
+    const outEl = document.getElementById("vault-gen-output");
+    const val = outEl ? outEl.value : "";
+    if (!val) {
+      showToast(L("Generate a secret first", "Générez d'abord un secret"));
+      return;
+    }
+    copySensitiveToClipboard(val, L("Generated secret copied", "Secret généré copié"));
+  }
+
+  function insertVaultAdvGenerated() {
+    const outEl = document.getElementById("vault-gen-output");
+    const val = outEl ? outEl.value : "";
+    if (!val) {
+      showToast(L("Generate a secret first", "Générez d'abord un secret"));
+      return;
+    }
+    const inp = document.getElementById("v-pass");
+    if (inp) {
+      inp.value = val;
+      inp.type = "text";
+      showToast(L("Inserted into password field", "Inséré dans le champ mot de passe"));
+    }
+  }
+
+  async function handleVaultImportFileSelected(file) {
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      if (!rawText || !rawText.trim()) {
+        showToast(L("Selected file is empty", "Le fichier sélectionné est vide"));
+        return;
+      }
+      const res = await apiPost("/api/vault/import_preview", { data: rawText });
+      const prev = await res.json().catch(() => null);
+      if (!res.ok || !prev || prev.error) {
+        vaultPendingImportData = "";
+        showToast((prev && prev.error) || L("Unsupported or invalid import file", "Fichier d'import invalide ou non pris en charge"));
+        return;
+      }
+      vaultPendingImportData = rawText;
+      const newCnt = Array.isArray(prev.new_items) ? prev.new_items.length : 0;
+      const dupCnt = Array.isArray(prev.duplicates) ? prev.duplicates.length : 0;
+      const confCnt = Array.isArray(prev.conflicts) ? prev.conflicts.length : 0;
+      const fmt = prev.format || "Auto";
+      const previewText = document.getElementById("vault-import-preview-text");
+      if (previewText) {
+        previewText.textContent = L(
+          `Detected format: ${fmt} — ${newCnt} new, ${dupCnt} duplicate(s), ${confCnt} conflict(s).`,
+          `Format détecté : ${fmt} — ${newCnt} nouveau(x), ${dupCnt} doublon(s), ${confCnt} conflit(s).`
+        );
+      }
+      const box = document.getElementById("vault-import-preview-box");
+      if (box) box.style.display = "flex";
+    } catch (_) {
+      vaultPendingImportData = "";
+      showToast(L("Failed to read import file", "Échec de la lecture du fichier d'import"));
+    }
+  }
+
+  async function commitVaultImportUI() {
+    if (!vaultPendingImportData) return;
+    const strategy = document.getElementById("vault-import-strategy")?.value || "skip";
+    const commitBtn = document.getElementById("btn-vault-import-commit");
+    if (commitBtn) commitBtn.disabled = true;
+    try {
+      const res = await apiPost("/api/vault/import_commit", {
+        data: vaultPendingImportData,
+        strategy
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok || !d || d.error) {
+        showToast((d && d.error) || L("Import failed", "Échec de l'import"));
+        return;
+      }
+      cancelVaultImportUI();
+      await refreshVaultEntries();
+      if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
+      showToast(L(
+        `Imported ${d.added || 0} new, ${d.overwritten || 0} overwritten, ${d.skipped || 0} skipped.`,
+        `Importé : ${d.added || 0} ajouté(s), ${d.overwritten || 0} remplacé(s), ${d.skipped || 0} ignoré(s).`
+      ));
+    } catch (_) {
+      showToast(L("Import request failed", "Échec de la requête d'import"));
+    } finally {
+      if (commitBtn) commitBtn.disabled = false;
+    }
+  }
+
+  function cancelVaultImportUI() {
+    vaultPendingImportData = "";
+    const inp = document.getElementById("vault-import-file");
+    if (inp) inp.value = "";
+    const box = document.getElementById("vault-import-preview-box");
+    if (box) box.style.display = "none";
+    const previewText = document.getElementById("vault-import-preview-text");
+    if (previewText) previewText.textContent = "";
+  }
+
+  function triggerVaultTextDownload(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType || "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function exportVaultEncryptedUI() {
+    try {
+      const res = await apiPost("/api/vault/export", {});
+      if (!res.ok) {
+        const msg = await res.text().catch(() => "");
+        showToast(msg || L("Encrypted export failed", "Échec de l'export chiffré"));
+        return;
+      }
+      const data = await res.text();
+      triggerVaultTextDownload("singularity-vault-backup.singularity-vault", data, "application/octet-stream");
+      showToast(L("Encrypted vault exported (.singularity-vault)", "Coffre chiffré exporté (.singularity-vault)"));
+    } catch (_) {
+      showToast(L("Encrypted export failed", "Échec de l'export chiffré"));
+    }
+  }
+
+  async function exportVaultPlainFormatUI() {
+    const chk = document.getElementById("vault-export-plain-confirm");
+    if (!chk || !chk.checked) {
+      showToast(L("Please acknowledge the unencrypted export warning first", "Veuillez confirmer l'avertissement de sécurité d'abord"));
+      return;
+    }
+    const fmt = document.getElementById("vault-export-format")?.value || "json";
+    try {
+      const res = await apiPost("/api/vault/export_format", { format: fmt });
+      const d = await res.json().catch(() => null);
+      if (!res.ok || !d || !d.ok || typeof d.data !== "string") {
+        showToast((d && d.error) || L("Export failed", "Échec de l'export"));
+        return;
+      }
+      const ext = fmt === "csv" ? "csv" : "json";
+      const mime = fmt === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8";
+      triggerVaultTextDownload(`singularity-vault-export.${ext}`, d.data, mime);
+      chk.checked = false;
+      const btn = document.getElementById("btn-vault-export-plain");
+      if (btn) btn.disabled = true;
+      showToast(L(`Unencrypted ${ext.toUpperCase()} exported — delete after use`, `Export ${ext.toUpperCase()} non chiffré téléchargé — supprimez après usage`));
+    } catch (_) {
+      showToast(L("Export failed", "Échec de l'export"));
+    }
   }
 
   async function runVaultAudit() {
@@ -11086,6 +11567,28 @@
     onClick("btn-vault-generate", () => generateStrongPassword());
     onClick("btn-vault-save", () => addVaultEntryUI());
     onClick("btn-vault-audit", () => runVaultAudit());
+    document.getElementById("vault-search-input")?.addEventListener("input", () => renderVaultEntriesList());
+    document.getElementById("vault-gen-mode")?.addEventListener("change", () => syncVaultAdvGenModeUI());
+    document.getElementById("vault-gen-length")?.addEventListener("input", (e) => {
+      const valEl = document.getElementById("vault-gen-length-val");
+      if (valEl) valEl.textContent = String(e.target.value || "20");
+    });
+    onClick("btn-vault-adv-generate", () => runVaultAdvGenerator());
+    onClick("btn-vault-adv-copy", () => copyVaultAdvGenerated());
+    onClick("btn-vault-adv-insert", () => insertVaultAdvGenerated());
+    onClick("btn-vault-import-pick", () => document.getElementById("vault-import-file")?.click());
+    document.getElementById("vault-import-file")?.addEventListener("change", (e) => {
+      const f = e.target && e.target.files && e.target.files[0];
+      if (f) handleVaultImportFileSelected(f);
+    });
+    onClick("btn-vault-import-commit", () => commitVaultImportUI());
+    onClick("btn-vault-import-cancel", () => cancelVaultImportUI());
+    onClick("btn-vault-export-encrypted", () => exportVaultEncryptedUI());
+    document.getElementById("vault-export-plain-confirm")?.addEventListener("change", (e) => {
+      const btn = document.getElementById("btn-vault-export-plain");
+      if (btn) btn.disabled = !(e.target && e.target.checked);
+    });
+    onClick("btn-vault-export-plain", () => exportVaultPlainFormatUI());
 
     onClick("btn-mv-connect", () => connectMullvadUI());
     onClick("btn-mv-disconnect", () => disconnectMullvadUI());
@@ -15384,6 +15887,7 @@
     const TAB_TELEMETRY_MAX = 256;
     const adblockStatsByTab = new Map(); // tabId -> { count, recent: [] }
     const passwordPromptByTab = new Map(); // tabId -> promptObj
+    const autofillMatchesByTab = new Map(); // tabId -> { url, safe, locked, matches: [] }
     const securityInfoByTab = new Map(); // tabId -> { status, scheme, is_secure, cert_status_bits, tls_version, subject, issuer, valid_start_unix, valid_expiry_unix, origin, url }
     const activeDownloadsMap = new Map(); // id/cefId -> rec
     let currentPopoverKind = "";
@@ -15409,6 +15913,7 @@
       if (!tid) return;
       adblockStatsByTab.delete(tid);
       passwordPromptByTab.delete(tid);
+      autofillMatchesByTab.delete(tid);
       securityInfoByTab.delete(tid);
     }
     window.__sgCleanupTabTelemetry = cleanupTabTelemetry;
@@ -15660,14 +16165,88 @@
         const prompt = tab ? passwordPromptByTab.get(tab.id) : null;
         const normHost = host ? String(host).toLowerCase().replace(/\.$/, "").replace(/^www\./, "") : "";
         const normPromptDom = prompt && prompt.domain ? String(prompt.domain).toLowerCase().replace(/\.$/, "").replace(/^www\./, "") : "";
-        const showKey = !!(prompt && normPromptDom && (!normHost || normPromptDom === normHost));
+        const hasPrompt = !!(prompt && normPromptDom && (!normHost || normPromptDom === normHost));
+        const afState = tab ? autofillMatchesByTab.get(tab.id) : null;
+        const hasAutofillMatches = !!(afState && afState.url === (tab && tab.url) && afState.safe && !afState.locked && Array.isArray(afState.matches) && afState.matches.length > 0);
+        const showKey = hasPrompt || hasAutofillMatches;
         keyBtn.style.display = showKey ? "inline-flex" : "none";
-        keyBtn.classList.toggle("has-prompt", showKey);
+        keyBtn.style.opacity = (!hasPrompt && hasAutofillMatches) ? "0.78" : "";
+        keyBtn.classList.toggle("has-prompt", hasPrompt);
+        keyBtn.classList.toggle("has-matches", !hasPrompt && hasAutofillMatches);
+        if (hasPrompt) {
+          keyBtn.title = prompt.is_update
+            ? L("Update password for this site", "Mettre à jour le mot de passe pour ce site")
+            : L("Save password for this site", "Enregistrer le mot de passe pour ce site");
+        } else if (hasAutofillMatches) {
+          keyBtn.title = L(
+            `Autofill credentials (${afState.matches.length} account(s))`,
+            `Remplissage automatique (${afState.matches.length} compte(s))`
+          );
+        }
+        if (tab && tab.url && !isInternalUiUrl(tab.url) && isWebHttpUrl(tab.url)) {
+          const stale = !afState || afState.url !== tab.url || afState.locked !== lastKnownVaultLocked;
+          if (stale) scheduleActiveTabVaultAutofillCheck();
+        }
       }
 
       updateSiteSecurityIndicator(tab);
       syncOmnibarZoomPill();
     }
+
+    let autofillCheckTimer = 0;
+    let autofillCheckSeq = 0;
+    function isSafeClientAutofillUrl(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== "string") return false;
+      try {
+        const u = new URL(rawUrl);
+        if (u.protocol === "https:") return true;
+        if (u.protocol === "http:") {
+          const h = String(u.hostname || "").toLowerCase();
+          return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+        }
+        return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    async function refreshActiveTabVaultAutofillState(forceRefresh) {
+      if (IS_POPOVER_MODE) return;
+      const tab = getActiveTab();
+      if (!tab || !tab.url || isInternalUiUrl(tab.url) || !isSafeClientAutofillUrl(tab.url)) {
+        return;
+      }
+      const prev = autofillMatchesByTab.get(tab.id);
+      if (!forceRefresh && prev && prev.url === tab.url && prev.locked === lastKnownVaultLocked) {
+        return;
+      }
+      const seq = ++autofillCheckSeq;
+      const targetTabId = tab.id;
+      const targetUrl = tab.url;
+      try {
+        const res = await apiFetch("/api/vault/autofill/matches?url=" + encodeURIComponent(targetUrl));
+        const d = await res.json().catch(() => null);
+        if (seq !== autofillCheckSeq || !d || typeof d !== "object") return;
+        setBoundedMapEntry(autofillMatchesByTab, targetTabId, {
+          url: targetUrl,
+          safe: !!d.safe,
+          locked: !!d.locked,
+          matches: Array.isArray(d.matches) ? d.matches : []
+        });
+        const curTab = getActiveTab();
+        if (curTab && curTab.id === targetTabId && curTab.url === targetUrl) {
+          syncOmnibarRightIndicators();
+        }
+      } catch (_) {}
+    }
+    function scheduleActiveTabVaultAutofillCheck() {
+      if (IS_POPOVER_MODE) return;
+      if (autofillCheckTimer) clearTimeout(autofillCheckTimer);
+      autofillCheckTimer = setTimeout(() => {
+        autofillCheckTimer = 0;
+        refreshActiveTabVaultAutofillState(false);
+      }, 150);
+    }
+    window.__sgRefreshVaultAutofill = refreshActiveTabVaultAutofillState;
 
     function syncOmnibarZoomPill(zoomPctOverride) {
       const btn = byId("btn-addr-zoom");
@@ -16402,7 +16981,14 @@
 
       // --- POPOVER 2: PASSWORD SAVE PROMPT ("Oui" / "Non ▾ Jamais") ---
       else if (kind === "password_save") {
-        header.appendChild(el("div", "sg-pop-title", L("Save this password?", "Voulez-vous enregistrer ce mot de passe ?")));
+        const isUpdatePrompt = !!p.is_update;
+        header.appendChild(el(
+          "div",
+          "sg-pop-title",
+          isUpdatePrompt
+            ? L("Update password?", "Mettre à jour le mot de passe ?")
+            : L("Save this password?", "Voulez-vous enregistrer ce mot de passe ?")
+        ));
         header.appendChild(closeBtn);
 
         if (Number(p.dismiss_count || 0) >= 6 || p.suggest_never) {
@@ -16507,6 +17093,7 @@
           try {
             r = await apiPost("/api/vault/save_prompt_decision", {
               prompt_id: p.prompt_id || "",
+              existing_id: p.existing_id || "",
               domain: p.domain || "",
               url: p.origin || "",
               username: userInp.value || "",
@@ -16548,7 +17135,7 @@
         noBtn.addEventListener("click", () => commitDecision("dismiss"));
         neverBtn.addEventListener("click", () => commitDecision("never"));
 
-        const yesBtn = el("button", "btn-gold", L("Yes", "Oui"));
+        const yesBtn = el("button", "btn-gold", isUpdatePrompt ? L("Update", "Mettre à jour") : L("Yes", "Oui"));
         yesBtn.type = "button";
         yesBtn.style.cssText = "height:31px;padding:0 18px;";
         yesBtn.addEventListener("click", () => commitDecision("save"));
@@ -18180,6 +18767,92 @@
         body.appendChild(resetBtn);
       }
 
+      // --- POPOVER: VAULT CLICK-TO-AUTOFILL ---
+      else if (kind === "vault_autofill") {
+        header.appendChild(el("div", "sg-pop-title", L("Autofill credentials", "Remplissage automatique")));
+        header.appendChild(closeBtn);
+
+        if (p.domain) {
+          body.appendChild(el("div", "sg-pop-sub", String(p.domain)));
+        }
+
+        const listBox = el("div", "");
+        listBox.style.cssText = "display:flex;flex-direction:column;gap:6px;";
+        body.appendChild(listBox);
+
+        const renderAutofillState = (state) => {
+          listBox.replaceChildren();
+          if (state.safe === false) {
+            listBox.appendChild(el("div", "sg-pop-sub", L(
+              "Autofill is disabled on non-HTTPS pages.",
+              "Le remplissage automatique est désactivé sur les pages HTTP non sécurisées."
+            )));
+            return;
+          }
+          if (state.locked) {
+            listBox.appendChild(el("div", "sg-pop-sub", L(
+              "Vault is locked. Unlock it to autofill your saved credentials.",
+              "Le coffre-fort est verrouillé. Déverrouillez-le pour remplir vos identifiants."
+            )));
+            const unlockBtn = el("button", "btn-gold", L("Unlock Vault", "Déverrouiller le coffre"));
+            unlockBtn.type = "button";
+            unlockBtn.style.cssText = "height:30px;margin-top:4px;";
+            unlockBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
+            listBox.appendChild(unlockBtn);
+            return;
+          }
+          const matches = Array.isArray(state.matches) ? state.matches : [];
+          if (!matches.length) {
+            listBox.appendChild(el("div", "sg-pop-sub", L(
+              "No saved accounts match this site.",
+              "Aucun compte enregistré ne correspond à ce site."
+            )));
+            return;
+          }
+          for (const m of matches) {
+            const itemBtn = el("button", "sg-pop-item");
+            itemBtn.type = "button";
+            itemBtn.style.cssText = "display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;width:100%;";
+            const uLine = el("div", "", String(m.username || L("(no username)", "(sans identifiant)")));
+            uLine.style.cssText = "font-weight:500;font-size:12.5px;color:var(--text-primary);";
+            const sLine = el("div", "", String(m.site || p.domain || ""));
+            sLine.style.cssText = "font-size:11px;color:var(--text-secondary);";
+            itemBtn.appendChild(uLine);
+            itemBtn.appendChild(sLine);
+            itemBtn.addEventListener("click", () => {
+              sendPopoverAction("vault_autofill_fill", {
+                tab_id: Number(p.tab_id || 0),
+                entry_id: String(m.id || "")
+              }, true);
+            });
+            listBox.appendChild(itemBtn);
+          }
+        };
+
+        renderAutofillState({
+          safe: p.safe !== false,
+          locked: !!p.locked,
+          matches: Array.isArray(p.matches) ? p.matches : []
+        });
+
+        if (p.url) {
+          apiFetch("/api/vault/autofill/matches?url=" + encodeURIComponent(String(p.url)))
+            .then(r => r.json())
+            .then(d => {
+              if (mySeq !== popoverRenderSeq || !d || typeof d !== "object") return;
+              renderAutofillState(d);
+            })
+            .catch(() => {});
+        }
+
+        hasFooter = true;
+        const mgrBtn = el("button", "btn-subtle", L("Manage passwords", "Gérer les mots de passe"));
+        mgrBtn.type = "button";
+        mgrBtn.style.cssText = "width:100%;justify-content:center;";
+        mgrBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
+        footer.appendChild(mgrBtn);
+      }
+
       if (mySeq !== popoverRenderSeq) return;
       if (header.childNodes.length > 0) shell.appendChild(header);
       shell.appendChild(body);
@@ -18623,9 +19296,13 @@
           }
           if (p.tab_id) passwordPromptByTab.delete(Number(p.tab_id));
           syncOmnibarRightIndicators();
+          if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
           await refreshHeaderState(true);
-          if (p.decision === "save") showToast(L("Password saved to encrypted Vault", "Mot de passe enregistré dans le coffre chiffré"));
-          else if (p.decision === "never") showToast(L(`Never asking for ${p.domain}`, `Ne plus demander pour ${p.domain}`));
+          if (p.decision === "save") {
+            showToast((p.result && p.result.updated)
+              ? L("Password updated in encrypted Vault", "Mot de passe mis à jour dans le coffre chiffré")
+              : L("Password saved to encrypted Vault", "Mot de passe enregistré dans le coffre chiffré"));
+          } else if (p.decision === "never") showToast(L(`Never asking for ${p.domain}`, `Ne plus demander pour ${p.domain}`));
           break;
         case "update_now":
           triggerUpdate();
@@ -18637,6 +19314,15 @@
             ignoredUpdateVersion = String(p.version);
             await apiPost("/api/profile/update_prefs", { ignored_update_version: ignoredUpdateVersion }).catch(() => {});
             showToast(L(`Ignored update ${ignoredUpdateVersion}`, `Mise à jour ${ignoredUpdateVersion} ignorée`));
+          }
+          break;
+        case "vault_autofill_fill":
+          if (p.entry_id) {
+            sendNativeIpc({
+              cmd: "vault_autofill_fill",
+              tab_id: Number(p.tab_id || activeTabId || 0),
+              entry_id: String(p.entry_id)
+            });
           }
           break;
       }
@@ -19786,6 +20472,16 @@
         const prompt = tab ? passwordPromptByTab.get(tab.id) : null;
         if (prompt) {
           openFloatingPopover(e.currentTarget, "password_save", 352, prompt.suggest_never ? 316 : 264, prompt, { autoDismiss: false });
+        } else if (tab && tab.url && !isInternalUiUrl(tab.url)) {
+          const afState = autofillMatchesByTab.get(tab.id);
+          openFloatingPopover(e.currentTarget, "vault_autofill", 340, 290, {
+            tab_id: tab.id,
+            url: tab.url,
+            domain: activeTabHost(),
+            safe: afState ? afState.safe : isSafeClientAutofillUrl(tab.url),
+            locked: afState ? !!afState.locked : lastKnownVaultLocked,
+            matches: (afState && afState.url === tab.url && Array.isArray(afState.matches)) ? afState.matches : []
+          });
         } else {
           openSheet("vault");
         }

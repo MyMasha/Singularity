@@ -6380,6 +6380,38 @@ impl CefBrowserHandle {
         }
     }
 
+    /// Injects user-approved `(username, password)` into the active login form of the
+    /// verified main frame ONLY (never cross-origin iframes, never public HTTP).
+    ///
+    /// Re-verifies `is_safe_autofill_origin` against the live main-frame URL at injection time
+    /// to eliminate navigation TOCTOU races. The secret script buffer is zeroized on drop.
+    pub fn autofill_credentials_main_frame(
+        &self,
+        expected_origin: &str,
+        username: &str,
+        password: &str,
+    ) -> bool {
+        let Some(frame) = self.browser.main_frame() else {
+            return false;
+        };
+        if frame.is_valid() == 0 || frame.is_main() == 0 {
+            return false;
+        }
+        let live_url = cef_str_userfree(frame.url());
+        let Some(live_origin) = crate::api_v3::is_safe_autofill_origin(&live_url, &live_url) else {
+            return false;
+        };
+        if live_origin != expected_origin {
+            return false;
+        }
+        let script =
+            crate::api_v3::build_vault_autofill_script(&live_origin, username, password);
+        let code = CefString::from(script.as_str());
+        let src = CefString::from("singularity://vault/autofill");
+        frame.execute_java_script(Some(&code), Some(&src), 0);
+        true
+    }
+
     pub fn reload(&self) {
         self.browser.reload();
     }
