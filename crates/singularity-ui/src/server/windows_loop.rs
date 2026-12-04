@@ -1439,7 +1439,7 @@ pub(super) fn run_windows_frameless_browser(
                     st.sync_layout();
                     st.sync_maximized(false);
                 } else {
-                    for st in windows.values() {
+                    for st in windows.values_mut() {
                         if let Some(ref p) = st.ext_popup {
                             if p.window_id == window_id {
                                 let _ = p.browser.set_bounds(
@@ -1451,14 +1451,36 @@ pub(super) fn run_windows_frameless_browser(
                                 break;
                             }
                         }
-                        if let Some(ref fp) = st.floating_popover {
+                        if let Some(ref mut fp) = st.floating_popover {
                             if fp.window_id == window_id {
-                                let _ = fp.browser.set_bounds(
-                                    0,
-                                    0,
-                                    new_size.width.max(1),
-                                    new_size.height.max(1),
-                                );
+                                let exp_w = fp.expected_size.0.max(1);
+                                let exp_h = fp.expected_size.1.max(1);
+                                if fp.window.is_maximized()
+                                    || fp.window.fullscreen().is_some()
+                                    || new_size.width != exp_w
+                                    || new_size.height != exp_h
+                                {
+                                    fp.window.set_fullscreen(None);
+                                    fp.window.set_maximized(false);
+                                    enforce_floating_popover_style_win32(
+                                        fp.window.hwnd() as *mut core::ffi::c_void,
+                                    );
+                                    fp.window.set_inner_size(Size::Physical(
+                                        tao::dpi::PhysicalSize::new(exp_w, exp_h),
+                                    ));
+                                    fp.window.set_outer_position(TaoPhysicalPosition::new(
+                                        fp.expected_pos.0,
+                                        fp.expected_pos.1,
+                                    ));
+                                    let _ = fp.browser.set_bounds(0, 0, exp_w, exp_h);
+                                } else {
+                                    let _ = fp.browser.set_bounds(
+                                        0,
+                                        0,
+                                        new_size.width.max(1),
+                                        new_size.height.max(1),
+                                    );
+                                }
                                 break;
                             }
                         }
@@ -3615,6 +3637,9 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                     CefCallbackEvent::FullscreenChanged { tab_id, enabled } => {
+                        if tab_id == FLOATING_POPOVER_TAB_ID {
+                            return;
+                        }
                         if let Some(st) = windows.get_mut(&wid) {
                             if enabled
                                 && (tab_id != st.active_tab_id
@@ -3625,6 +3650,7 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             if enabled {
                                 st.close_ext_popup();
+                                st.hide_floating_popover();
                             }
                             let prev_fs = st.html_fullscreen || st.user_f11_fullscreen;
                             st.html_fullscreen = enabled;
@@ -5316,7 +5342,9 @@ pub(super) fn run_windows_frameless_browser(
                                     .with_decorations(open_options)
                                     .with_undecorated_shadow(true)
                                     .with_skip_taskbar(true)
-                                    .with_resizable(true)
+                                    .with_resizable(open_options)
+                                    .with_maximizable(open_options)
+                                    .with_minimizable(open_options)
                                     .with_background_color((16, 17, 22, 255))
                                     .with_inner_size(Size::Logical(LogicalSize::new(pop_w, pop_h)))
                                     .with_position(TaoPhysicalPosition::new(px, py))
@@ -6494,6 +6522,8 @@ pub(super) fn run_windows_frameless_browser(
                                             .with_undecorated_shadow(true)
                                             .with_skip_taskbar(true)
                                             .with_resizable(false)
+                                            .with_maximizable(false)
+                                            .with_minimizable(false)
                                             .with_visible(false)
                                             .with_background_color((14, 15, 20, 255))
                                             .with_inner_size(Size::Physical(
@@ -6547,6 +6577,11 @@ pub(super) fn run_windows_frameless_browser(
                                                     opened_at: std::time::Instant::now(),
                                                     reveal_seq: 0,
                                                     pending_uncloak_deadline: None,
+                                                    expected_size: (
+                                                        phys_w.max(1) as u32,
+                                                        phys_h.max(1) as u32,
+                                                    ),
+                                                    expected_pos: (px, py),
                                                     pending_open: Some((
                                                         kind.clone(),
                                                         payload.clone(),
@@ -6568,20 +6603,23 @@ pub(super) fn run_windows_frameless_browser(
                                         if !was_visible_same_kind {
                                             set_win32_window_cloaked(hwnd, true);
                                         }
+                                        if fp.window.fullscreen().is_some() {
+                                            fp.window.set_fullscreen(None);
+                                        }
+                                        if fp.window.is_maximized() {
+                                            fp.window.set_maximized(false);
+                                        }
+                                        enforce_floating_popover_style_win32(hwnd);
+                                        let target_w = phys_w.max(1) as u32;
+                                        let target_h = phys_h.max(1) as u32;
+                                        fp.expected_size = (target_w, target_h);
+                                        fp.expected_pos = (px, py);
                                         fp.window.set_inner_size(Size::Physical(
-                                            tao::dpi::PhysicalSize::new(
-                                                phys_w.max(1) as u32,
-                                                phys_h.max(1) as u32,
-                                            ),
+                                            tao::dpi::PhysicalSize::new(target_w, target_h),
                                         ));
                                         fp.window
                                             .set_outer_position(TaoPhysicalPosition::new(px, py));
-                                        let _ = fp.browser.set_bounds(
-                                            0,
-                                            0,
-                                            phys_w.max(1) as u32,
-                                            phys_h.max(1) as u32,
-                                        );
+                                        let _ = fp.browser.set_bounds(0, 0, target_w, target_h);
                                         fp.visible = true;
                                         fp.auto_dismiss = want_auto_dismiss;
                                         fp.current_kind = kind.clone();

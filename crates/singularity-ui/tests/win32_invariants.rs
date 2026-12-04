@@ -690,6 +690,34 @@ fn test_complete_windows_default_browser_registration() {
     );
 }
 
+#[test]
+fn test_floating_popover_cannot_maximize_or_fullscreen() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    assert!(
+        state_src.contains("pub(super) fn enforce_floating_popover_style_win32(")
+            && state_src.contains("WS_MAXIMIZEBOX")
+            && state_src.contains("WS_MINIMIZEBOX")
+            && state_src.contains("WS_SYSMENU")
+            && state_src.contains("WS_MAXIMIZE")
+            && state_src.contains("IsZoomed(")
+            && state_src.contains("pub(super) expected_size: (u32, u32),")
+            && state_src.contains("pub(super) expected_pos: (i32, i32),"),
+        "windows_state.rs must strip WS_MAXIMIZEBOX/WS_MINIMIZEBOX/WS_SYSMENU/WS_MAXIMIZE and track expected popover bounds"
+    );
+
+    assert!(
+        loop_src.contains(".with_maximizable(false)")
+            && loop_src.contains(".with_minimizable(false)")
+            && loop_src.contains("fp.window.is_maximized()")
+            && loop_src.contains("fp.window.set_fullscreen(None);")
+            && loop_src.contains("enforce_floating_popover_style_win32("),
+        "windows_loop.rs must disable maximize/minimize on floating popovers and snap back any OS resize/maximize attempt"
+    );
+}
+
+
 
 
 

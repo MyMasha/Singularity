@@ -539,6 +539,8 @@ pub(super) struct FloatingPopoverState {
     pub(super) opened_at: std::time::Instant,
     pub(super) reveal_seq: u64,
     pub(super) pending_uncloak_deadline: Option<std::time::Instant>,
+    pub(super) expected_size: (u32, u32),
+    pub(super) expected_pos: (i32, i32),
     pub(super) pending_open: Option<(String, serde_json::Value)>,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
@@ -595,8 +597,10 @@ pub(super) fn set_child_hwnd_zorder(hwnd: *mut core::ffi::c_void, to_top: bool) 
     }
 }
 
-pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
-    enable_win32_immersive_dark_window(hwnd);
+/// Strips caption, sizing frame, maximize/minimize boxes, system menu, and zoomed state from a
+/// floating popover HWND so Windows shortcuts (`Win+Up`, `Alt+Space -> Maximize`, Aero Snap) can
+/// NEVER maximize or fullscreen a right-click context menu or toolbar popover.
+pub(super) fn enforce_floating_popover_style_win32(hwnd: *mut core::ffi::c_void) {
     if hwnd.is_null() {
         return;
     }
@@ -608,6 +612,8 @@ pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             n_index: i32,
             dw_new_long: isize,
         ) -> isize;
+        fn IsZoomed(hwnd: *mut core::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
         fn SetWindowPos(
             hwnd: *mut core::ffi::c_void,
             hwnd_insert_after: *mut core::ffi::c_void,
@@ -618,34 +624,39 @@ pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             uflags: u32,
         ) -> i32;
     }
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut core::ffi::c_void,
-            dw_attribute: u32,
-            pv_attribute: *const core::ffi::c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
     const WS_POPUP: isize = 0x8000_0000u32 as isize;
+    const WS_MINIMIZE: isize = 0x2000_0000;
     const WS_CLIPCHILDREN: isize = 0x0200_0000;
     const WS_CLIPSIBLINGS: isize = 0x0400_0000;
+    const WS_MAXIMIZE: isize = 0x0100_0000;
     const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_SYSMENU: isize = 0x0008_0000;
     const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SW_RESTORE: i32 = 9;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
     unsafe {
+        if IsZoomed(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let new_style = (style & !(WS_CAPTION | WS_THICKFRAME))
+        let new_style = (style
+            & !(WS_CAPTION
+                | WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MAXIMIZEBOX
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZE
+                | WS_MINIMIZE))
             | WS_POPUP
             | WS_CLIPCHILDREN
             | WS_CLIPSIBLINGS;
@@ -666,6 +677,27 @@ pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+    }
+}
+
+pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
+    enable_win32_immersive_dark_window(hwnd);
+    if hwnd.is_null() {
+        return;
+    }
+    enforce_floating_popover_style_win32(hwnd);
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    unsafe {
         let corner_pref: u32 = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1178,10 +1210,12 @@ impl BrowserWindowState {
             set_win32_window_cloaked(hwnd, false);
             if fp.auto_dismiss {
                 fp.window.set_visible(true);
+                enforce_floating_popover_style_win32(hwnd);
                 super::win32_native::bring_win32_window_to_front(fp.window.hwnd());
                 fp.browser.focus();
             } else {
                 show_floating_popover_noactivate(hwnd);
+                enforce_floating_popover_style_win32(hwnd);
             }
         }
     }
