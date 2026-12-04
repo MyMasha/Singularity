@@ -69,8 +69,11 @@ mod tests;
 
 use favicon::*;
 pub use http::{
-    cef_zoom_to_pct, classify_url_security, is_nonempty_http_url_prefix, parse_http_url_authority,
-    pct_to_cef_zoom, sanitize_suggested_filename, url_decode, validate_safe_save_output_path,
+    cef_zoom_to_pct, classify_external_protocol_url, classify_url_security,
+    extract_protocol_request_origin, is_external_protocol_allowed_for_origin,
+    is_nonempty_http_url_prefix, parse_http_url_authority, pct_to_cef_zoom,
+    remember_external_protocol_for_origin, sanitize_suggested_filename, url_decode,
+    validate_safe_save_output_path, ExternalProtocolVerdict,
 };
 pub(crate) use http::{HttpResponse, ParsedHttpRequest};
 #[cfg(test)]

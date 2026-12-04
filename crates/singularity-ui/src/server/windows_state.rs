@@ -385,6 +385,14 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         remember: bool,
     },
+    ExternalProtocolDecision {
+        #[serde(default)]
+        prompt_id: u64,
+        #[serde(default)]
+        allow: bool,
+        #[serde(default)]
+        remember: bool,
+    },
 }
 
 pub(super) fn default_true_ipc() -> bool {
@@ -1104,6 +1112,16 @@ pub(super) struct BrowserWindowState {
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
     pub(super) recent_hot_tabs: VecDeque<u64>,
     pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
+    pub(super) pending_external_protocol: Option<PendingExternalProtocolPrompt>,
+    pub(super) last_external_protocol_launch: Option<(String, std::time::Instant)>,
+}
+
+pub(super) struct PendingExternalProtocolPrompt {
+    pub(super) prompt_id: u64,
+    pub(super) url: String,
+    pub(super) scheme: String,
+    pub(super) origin: String,
+    pub(super) created_at: std::time::Instant,
 }
 
 impl BrowserWindowState {
@@ -2294,6 +2312,8 @@ pub(super) fn create_browser_window(
         split_layout: None,
         recent_hot_tabs: VecDeque::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
         pending_page_html_saves: HashMap::new(),
+        pending_external_protocol: None,
+        last_external_protocol_launch: None,
     };
     st.capture_geometry(server_cfg, shared_shell);
     st.sync_layout();

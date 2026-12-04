@@ -8280,5 +8280,101 @@ if (sent.length !== 1) {{
     );
 }
 
+#[test]
+fn test_external_protocol_prompt_ui_and_ipc_decision() {
+    let js = app_js();
+
+    assert!(
+        js.contains("if (msg.external_protocol_prompt)")
+            && js.contains("window.__sgOnExternalProtocolPrompt = (prompt) =>")
+            && js.contains("else if (kind === \"external_protocol_prompt\")")
+            && js.contains("case \"external_protocol_decision\":")
+            && js.contains("currentPopoverKind === \"external_protocol_prompt\""),
+        "app.js must wire external_protocol_prompt IPC, popover rendering, Escape cancel, and external_protocol_decision"
+    );
+
+    let ext_branch = slice_between(
+        &js,
+        "else if (kind === \"external_protocol_prompt\") {",
+        "// --- POPOVER: VAULT CLICK-TO-AUTOFILL ---",
+    );
+
+    let probe = format!(
+        r#"
+const IS_POPOVER_MODE = true;
+const hasNativeIpc = () => true;
+const L = (en) => en;
+const sent = [];
+const sendNativeIpc = (msg) => sent.push(msg);
+const sendPopoverAction = () => {{}};
+global.window = {{}};
+global.document = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+
+function makeNode(tag, cls = "", txt = "") {{
+  const listeners = {{}};
+  const node = {{
+    tag,
+    className: cls,
+    textContent: txt,
+    style: {{ cssText: "" }},
+    dataset: {{}},
+    children: [],
+    checked: false,
+    isConnected: true,
+    appendChild(c) {{ this.children.push(c); return c; }},
+    addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+    dispatch(ev) {{ for (const fn of listeners[ev] || []) fn({{ preventDefault() {{}}, stopImmediatePropagation() {{}} }}); }},
+    findAll(pred, out = []) {{
+      if (pred(this)) out.push(this);
+      for (const c of this.children) c.findAll(pred, out);
+      return out;
+    }}
+  }};
+  return node;
+}}
+const el = (tag, cls, txt) => makeNode(tag, cls, txt);
+
+function renderCase(p) {{
+  const header = makeNode("div");
+  const body = makeNode("div");
+  const kind = "external_protocol_prompt";
+  if (false) {{}}
+  {ext_branch}
+  return {{ header, body }};
+}}
+
+// 1. Open with Always Allow checked
+const r1 = renderCase({{ prompt_id: 7, origin: "https://www.roblox.com", scheme: "roblox-player", app_name: "Roblox" }});
+const cb1 = r1.body.findAll((n) => n.tag === "input" && n.type === "checkbox")[0];
+if (!cb1) throw new Error("Expected Always allow checkbox when origin is present");
+cb1.checked = true;
+cb1.dispatch("change");
+const openBtn = r1.body.findAll((n) => n.dataset.extProtoAction === "allow")[0];
+openBtn.dispatch("click");
+if (!sent.some((m) => m.cmd === "external_protocol_decision" && m.prompt_id === 7 && m.allow === true && m.remember === true)) {{
+  throw new Error("Expected allow=true remember=true IPC, got " + JSON.stringify(sent));
+}}
+
+// 2. Cancel via Escape callback
+sent.length = 0;
+renderCase({{ prompt_id: 8, origin: "https://antigravity.dev", scheme: "antigravity", app_name: "Antigravity" }});
+window.__sgCancelActiveExternalProtocolPrompt();
+if (!sent.some((m) => m.cmd === "external_protocol_decision" && m.prompt_id === 8 && m.allow === false && m.remember === false)) {{
+  throw new Error("Expected allow=false remember=false IPC on cancel, got " + JSON.stringify(sent));
+}}
+"#
+    );
+
+    let output = run_node_script(&probe)
+        .expect("node must be available to run external_protocol_prompt test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for external_protocol_prompt failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
 

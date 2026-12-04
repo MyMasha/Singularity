@@ -1277,4 +1277,343 @@ mod feat12_save_path_tests {
     }
 }
 
+/// Classification result for an external application URI scheme (e.g. `roblox-player:`,
+/// `antigravity://`, `vscode://`, `discord://`, `steam://`, `mailto:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalProtocolVerdict {
+    /// Standard web, internal browser, or non-scheme URL that Chromium handles directly.
+    NotExternal,
+    /// Dangerous OS/Windows attack-surface scheme (e.g. `ms-msdt:`, `search-ms:`, `shell:`,
+    /// `cmd:`, `powershell:`, `mshta:`, `smb:`) or malformed payload with control characters.
+    BlockedDangerous,
+    /// Valid external application protocol scheme eligible for OS registration check + prompt.
+    External { scheme: String },
+}
+
+/// Validates and classifies a URL to determine whether it targets an external desktop protocol
+/// handler (such as `roblox-player:`, `antigravity://`, `vscode://`, `discord://`, `steam://`,
+/// `spotify://`, `zoommtg://`, `mailto:`).
+///
+/// Security guarantees:
+/// - Built-in web/browser schemes (`http`, `https`, `ws`, `wss`, `about`, `blob`, `data`,
+///   `chrome-extension`, `file`, `javascript`, etc.) return `NotExternal`.
+/// - Known dangerous Windows/OS schemes (`ms-msdt`, `search-ms`, `ms-officecmd`, `shell`,
+///   `cmd`, `powershell`, `mshta`, `smb`, etc.) return `BlockedDangerous`.
+/// - Control characters and excessively long URLs (`> 8192` bytes) return `BlockedDangerous`.
+pub fn classify_external_protocol_url(raw_url: &str) -> ExternalProtocolVerdict {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return ExternalProtocolVerdict::NotExternal;
+    }
+    let Some((scheme_raw, after_colon)) = trimmed.split_once(':') else {
+        return ExternalProtocolVerdict::NotExternal;
+    };
+    if scheme_raw.is_empty()
+        || scheme_raw.len() > 64
+        || !scheme_raw.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return ExternalProtocolVerdict::NotExternal;
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if matches!(
+        scheme.as_str(),
+        "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "about"
+            | "blob"
+            | "data"
+            | "filesystem"
+            | "chrome"
+            | "chrome-extension"
+            | "chrome-search"
+            | "chrome-untrusted"
+            | "devtools"
+            | "view-source"
+            | "singularity"
+            | "browser"
+            | "ftp"
+            | "sftp"
+            | "file"
+            | "javascript"
+            | "vbscript"
+    ) {
+        return ExternalProtocolVerdict::NotExternal;
+    }
+    if matches!(
+        scheme.as_str(),
+        "ms-msdt"
+            | "search-ms"
+            | "search"
+            | "ms-officecmd"
+            | "ms-appinstaller"
+            | "ms-cxh"
+            | "ms-cxh-full"
+            | "ms-availablenetworks"
+            | "ms-settings"
+            | "ms-word"
+            | "ms-excel"
+            | "ms-powerpoint"
+            | "ms-access"
+            | "ms-visio"
+            | "ms-project"
+            | "ms-publisher"
+            | "mhtml"
+            | "its"
+            | "mk"
+            | "res"
+            | "shell"
+            | "hcp"
+            | "disk"
+            | "disks"
+            | "afp"
+            | "smb"
+            | "nfs"
+            | "dav"
+            | "webdav"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "mshta"
+            | "wscript"
+            | "cscript"
+            | "jscript"
+            | "reg"
+            | "rlogin"
+            | "telnet"
+            | "ldap"
+            | "ldaps"
+            | "jar"
+            | "wyciwyg"
+            | "ie.http"
+            | "ie.https"
+            | "microsoft-edge"
+            | "edge"
+    ) {
+        return ExternalProtocolVerdict::BlockedDangerous;
+    }
+    if after_colon.is_empty()
+        || trimmed.len() > 8192
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return ExternalProtocolVerdict::BlockedDangerous;
+    }
+    ExternalProtocolVerdict::External { scheme }
+}
+
+/// Extracts a normalized `scheme://host[:port]` origin from an HTTP(S) page URL for attributing
+/// external protocol launch prompts and per-origin "Always allow" grants.
+pub fn extract_protocol_request_origin(page_url: &str) -> String {
+    let trimmed = page_url.trim();
+    let scheme = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        "https"
+    } else if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        "http"
+    } else {
+        return String::new();
+    };
+    let Ok((host, port)) = parse_http_url_authority(trimmed) else {
+        return String::new();
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+const EXTERNAL_PROTOCOLS_ALLOWLIST_FILE: &str = "external_protocols.json";
+const MAX_EXTERNAL_PROTOCOL_ORIGINS: usize = 256;
+const MAX_EXTERNAL_PROTOCOL_SCHEMES_PER_ORIGIN: usize = 32;
+
+fn load_external_protocol_allowlist(
+    root_dir: &Path,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let path = root_dir.join(EXTERNAL_PROTOCOLS_ALLOWLIST_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&raw).unwrap_or_default()
+}
+
+/// Returns `true` if the user previously chose "Always allow" for `(origin, scheme)`.
+pub fn is_external_protocol_allowed_for_origin(
+    root_dir: &Path,
+    origin: &str,
+    scheme: &str,
+) -> bool {
+    let norm_origin = origin.trim().to_ascii_lowercase();
+    let norm_scheme = scheme.trim().to_ascii_lowercase();
+    if norm_origin.is_empty() || norm_scheme.is_empty() {
+        return false;
+    }
+    let map = load_external_protocol_allowlist(root_dir);
+    map.get(&norm_origin)
+        .is_some_and(|schemes| schemes.iter().any(|s| s.eq_ignore_ascii_case(&norm_scheme)))
+}
+
+/// Atomically persists an `(origin, scheme)` external protocol auto-launch grant on disk.
+pub fn remember_external_protocol_for_origin(
+    root_dir: &Path,
+    origin: &str,
+    scheme: &str,
+) -> std::io::Result<()> {
+    let norm_origin = origin.trim().to_ascii_lowercase();
+    let norm_scheme = scheme.trim().to_ascii_lowercase();
+    if norm_origin.is_empty() || norm_scheme.is_empty() {
+        return Ok(());
+    }
+    let mut map = load_external_protocol_allowlist(root_dir);
+    if !map.contains_key(&norm_origin) && map.len() >= MAX_EXTERNAL_PROTOCOL_ORIGINS {
+        if let Some(first_key) = map.keys().next().cloned() {
+            map.remove(&first_key);
+        }
+    }
+    let entry = map.entry(norm_origin).or_default();
+    if !entry.iter().any(|s| s.eq_ignore_ascii_case(&norm_scheme)) {
+        if entry.len() >= MAX_EXTERNAL_PROTOCOL_SCHEMES_PER_ORIGIN {
+            entry.remove(0);
+        }
+        entry.push(norm_scheme);
+    }
+    std::fs::create_dir_all(root_dir)?;
+    let target = root_dir.join(EXTERNAL_PROTOCOLS_ALLOWLIST_FILE);
+    let tmp = root_dir.join(format!("{EXTERNAL_PROTOCOLS_ALLOWLIST_FILE}.tmp"));
+    let json = serde_json::to_vec_pretty(&map)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod external_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_external_protocol_url_allows_real_apps_and_blocks_dangerous_schemes() {
+        assert_eq!(
+            classify_external_protocol_url(
+                "roblox-player:1+launchmode:play+gameinfo:abc+launchtime:123"
+            ),
+            ExternalProtocolVerdict::External {
+                scheme: "roblox-player".to_string()
+            }
+        );
+        assert_eq!(
+            classify_external_protocol_url("antigravity://oauth/callback?code=xyz&state=123"),
+            ExternalProtocolVerdict::External {
+                scheme: "antigravity".to_string()
+            }
+        );
+        assert_eq!(
+            classify_external_protocol_url("VSCode://vscode.github-authentication/did-authenticate"),
+            ExternalProtocolVerdict::External {
+                scheme: "vscode".to_string()
+            }
+        );
+        assert_eq!(
+            classify_external_protocol_url("discord://-/channels/@me"),
+            ExternalProtocolVerdict::External {
+                scheme: "discord".to_string()
+            }
+        );
+        assert_eq!(
+            classify_external_protocol_url("steam://rungameid/730"),
+            ExternalProtocolVerdict::External {
+                scheme: "steam".to_string()
+            }
+        );
+        assert_eq!(
+            classify_external_protocol_url("mailto:hello@example.com"),
+            ExternalProtocolVerdict::External {
+                scheme: "mailto".to_string()
+            }
+        );
+
+        // Built-in / web schemes must remain NotExternal
+        for web in [
+            "https://www.roblox.com/games/123",
+            "http://127.0.0.1:8080/callback",
+            "about:blank",
+            "blob:https://example.com/uuid",
+            "data:text/html,hi",
+            "chrome-extension://abcdef/popup.html",
+            "javascript:void(0)",
+            "file:///C:/Windows/win.ini",
+            "singularity://settings",
+        ] {
+            assert_eq!(
+                classify_external_protocol_url(web),
+                ExternalProtocolVerdict::NotExternal,
+                "expected NotExternal for {web}"
+            );
+        }
+
+        // Dangerous Windows / OS schemes must be hard-blocked
+        for bad in [
+            "ms-msdt:/id PCWDiagnostic /skip force",
+            "search-ms:query=calc",
+            "ms-officecmd:ofe|u|https://evil.test/a.docx",
+            "shell:AppsFolder",
+            "cmd:/c calc.exe",
+            "powershell:-enc AAA",
+            "mshta:http://evil.test/x.hta",
+            "smb://evil.test/share",
+            "antigravity://bad\r\ninject",
+            "roblox-player:",
+        ] {
+            assert_eq!(
+                classify_external_protocol_url(bad),
+                ExternalProtocolVerdict::BlockedDangerous,
+                "expected BlockedDangerous for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_protocol_request_origin_and_allowlist_roundtrip() {
+        assert_eq!(
+            extract_protocol_request_origin("https://www.roblox.com/games/123/Play?ref=home"),
+            "https://www.roblox.com"
+        );
+        assert_eq!(
+            extract_protocol_request_origin("http://localhost:3000/auth/callback"),
+            "http://localhost:3000"
+        );
+        assert_eq!(extract_protocol_request_origin("about:blank"), "");
+
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_ext_proto_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!is_external_protocol_allowed_for_origin(
+            &dir,
+            "https://www.roblox.com",
+            "roblox-player"
+        ));
+        remember_external_protocol_for_origin(&dir, "https://www.roblox.com", "roblox-player")
+            .expect("remember grant");
+        assert!(is_external_protocol_allowed_for_origin(
+            &dir,
+            "HTTPS://WWW.ROBLOX.COM",
+            "ROBLOX-PLAYER"
+        ));
+        assert!(!is_external_protocol_allowed_for_origin(
+            &dir,
+            "https://evil.example",
+            "roblox-player"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
 

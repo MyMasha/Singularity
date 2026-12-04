@@ -66,6 +66,63 @@ fn compute_cef_pump_ceiling_ms(
     }
 }
 
+static NEXT_EXTERNAL_PROTOCOL_PROMPT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn handle_external_protocol_request(
+    st: &mut BrowserWindowState,
+    tab_id: u64,
+    url: String,
+    scheme: String,
+    origin: String,
+    root_dir: &Path,
+) -> bool {
+    let Some(app_name) = lookup_windows_external_protocol_app(&scheme) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if let Some((ref prev_url, prev_at)) = st.last_external_protocol_launch {
+        if prev_url == &url && now.saturating_duration_since(prev_at) < Duration::from_millis(1500)
+        {
+            return true;
+        }
+    }
+    if !origin.is_empty() && is_external_protocol_allowed_for_origin(root_dir, &origin, &scheme) {
+        st.last_external_protocol_launch = Some((url.clone(), now));
+        let _ = launch_external_protocol_url_win32(&url);
+        return true;
+    }
+    if let Some(ref existing) = st.pending_external_protocol {
+        if existing.url == url
+            && existing.origin == origin
+            && now.saturating_duration_since(existing.created_at) < Duration::from_millis(1500)
+        {
+            return true;
+        }
+    }
+    let prompt_id = NEXT_EXTERNAL_PROTOCOL_PROMPT_ID.fetch_add(1, Ordering::Relaxed);
+    st.pending_external_protocol = Some(PendingExternalProtocolPrompt {
+        prompt_id,
+        url,
+        scheme: scheme.clone(),
+        origin: origin.clone(),
+        created_at: now,
+    });
+    emit_ui_sync(
+        &st.ui_browser,
+        &serde_json::json!({
+            "external_protocol_prompt": {
+                "tab_id": tab_id,
+                "prompt_id": prompt_id,
+                "origin": origin,
+                "scheme": scheme,
+                "app_name": app_name,
+            }
+        }),
+    );
+    true
+}
+
 fn extract_safe_download_ext(filename_or_path: &str) -> Option<String> {
     if !singularity_core::is_safe_auto_open_filename(filename_or_path) {
         return None;
@@ -2789,6 +2846,24 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
+                    CefCallbackEvent::ExternalProtocolRequested {
+                        tab_id,
+                        url,
+                        scheme,
+                        origin,
+                    } => {
+                        let is_eligible_tab = windows.get(&wid).is_some_and(|st| {
+                            tab_id == 0 || (st.web_visible && st.active_tab_id == tab_id)
+                        });
+                        if !is_eligible_tab {
+                            return;
+                        }
+                        if let Some(st) = windows.get_mut(&wid) {
+                            let _ = handle_external_protocol_request(
+                                st, tab_id, url, scheme, origin, &root_dir,
+                            );
+                        }
+                    }
                     CefCallbackEvent::NavigationStateChanged {
                         tab_id,
                         can_go_back,
@@ -4393,6 +4468,27 @@ pub(super) fn run_windows_frameless_browser(
                                 url,
                                 overlay_open: ov,
                             } => {
+                                if let ExternalProtocolVerdict::External { scheme } =
+                                    classify_external_protocol_url(&url)
+                                {
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        let tid = if tab_id == 0 {
+                                            st.active_tab_id
+                                        } else {
+                                            tab_id
+                                        };
+                                        if handle_external_protocol_request(
+                                            st,
+                                            tid,
+                                            url.trim().to_string(),
+                                            scheme,
+                                            String::new(),
+                                            &root_dir,
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                }
                                 let scrubbed_url = match check_navigation_policy(&url, &shared_shell) {
                                     Ok(u) => u,
                                     Err(reason) => {
@@ -7089,6 +7185,41 @@ pub(super) fn run_windows_frameless_browser(
                                         .is_some_and(|fp| fp.current_kind == "permission_prompt")
                                     {
                                         st.hide_floating_popover();
+                                    }
+                                }
+                            }
+                            UiIpcCmd::ExternalProtocolDecision {
+                                prompt_id,
+                                allow,
+                                remember,
+                            } => {
+                                let is_private = shared_shell
+                                    .lock()
+                                    .map(|s| s.private_browsing_active)
+                                    .unwrap_or(false);
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    let pending = st.pending_external_protocol.take().filter(|p| {
+                                        prompt_id == 0 || p.prompt_id == prompt_id
+                                    });
+                                    if st.floating_popover.as_ref().is_some_and(|fp| {
+                                        fp.current_kind == "external_protocol_prompt"
+                                    }) {
+                                        st.hide_floating_popover();
+                                    }
+                                    if allow {
+                                        if let Some(pending) = pending {
+                                            if remember && !is_private && !pending.origin.is_empty()
+                                            {
+                                                let _ = remember_external_protocol_for_origin(
+                                                    &root_dir,
+                                                    &pending.origin,
+                                                    &pending.scheme,
+                                                );
+                                            }
+                                            st.last_external_protocol_launch =
+                                                Some((pending.url.clone(), std::time::Instant::now()));
+                                            let _ = launch_external_protocol_url_win32(&pending.url);
+                                        }
                                     }
                                 }
                             }

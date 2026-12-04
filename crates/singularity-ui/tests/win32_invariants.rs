@@ -586,5 +586,67 @@ fn test_floating_popover_cloaked_until_painted_no_black_flash() {
     );
 }
 
+#[test]
+fn test_external_protocol_app_launch_pipeline() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. CEF intercepts external protocols across all 3 entry points (browse/iframe/redirect, popup, open_urlfrom_tab)
+    assert!(
+        cef_src.contains("ExternalProtocolRequested {")
+            && cef_src.matches("CefCallbackEvent::ExternalProtocolRequested {").count() >= 3
+            && cef_src.contains("fn resolve_frame_origin("),
+        "cef_runtime.rs must intercept external protocols in on_before_browse, on_before_popup, and on_open_urlfrom_tab"
+    );
+
+    // 2. Win32 Registry + shlwapi verification & hardened ShellExecuteW launcher
+    assert!(
+        win32_src.contains("pub(super) fn lookup_windows_external_protocol_app(")
+            && win32_src.contains("\"URL Protocol\"")
+            && win32_src.contains("AssocQueryStringW")
+            && win32_src.contains("pub(super) fn launch_external_protocol_url_win32(")
+            && win32_src.contains("classify_external_protocol_url(trimmed)"),
+        "win32_native.rs must verify Windows URL Protocol registration and re-validate before ShellExecuteW"
+    );
+
+    // 3. State & event loop wiring (including Remember persistence and Omnibox NavigateWeb support)
+    assert!(
+        state_src.contains("ExternalProtocolDecision {")
+            && state_src.contains("pub(super) struct PendingExternalProtocolPrompt {")
+            && loop_src.contains("CefCallbackEvent::ExternalProtocolRequested {")
+            && loop_src.contains("UiIpcCmd::ExternalProtocolDecision {")
+            && loop_src.contains("handle_external_protocol_request(")
+            && loop_src.contains("launch_external_protocol_url_win32(&pending.url)")
+            && loop_src.contains("remember_external_protocol_for_origin("),
+        "windows_state.rs and windows_loop.rs must wire ExternalProtocolRequested, ExternalProtocolDecision, and ShellExecuteW launch"
+    );
+
+    // 4. Cross-platform classifier sanity check
+    use singularity_ui::server::{classify_external_protocol_url, ExternalProtocolVerdict};
+    assert_eq!(
+        classify_external_protocol_url("roblox-player:1+launchmode:play"),
+        ExternalProtocolVerdict::External {
+            scheme: "roblox-player".to_string()
+        }
+    );
+    assert_eq!(
+        classify_external_protocol_url("antigravity://auth/callback?token=123"),
+        ExternalProtocolVerdict::External {
+            scheme: "antigravity".to_string()
+        }
+    );
+    assert_eq!(
+        classify_external_protocol_url("ms-msdt:/id PCWDiagnostic"),
+        ExternalProtocolVerdict::BlockedDangerous
+    );
+    assert_eq!(
+        classify_external_protocol_url("https://www.roblox.com"),
+        ExternalProtocolVerdict::NotExternal
+    );
+}
+
+
 
 

@@ -6173,6 +6173,12 @@
       }
       return;
     }
+    if (msg.external_protocol_prompt) {
+      if (typeof window.__sgOnExternalProtocolPrompt === "function") {
+        window.__sgOnExternalProtocolPrompt(msg.external_protocol_prompt);
+      }
+      return;
+    }
     if (msg.open_page_context_menu) {
       if (!IS_POPOVER_MODE && typeof window.__sgOpenPageContextMenu === "function") {
         window.__sgOpenPageContextMenu(msg.open_page_context_menu);
@@ -16379,6 +16385,20 @@
       }
     };
 
+    window.__sgOnExternalProtocolPrompt = (prompt) => {
+      if (!prompt || !prompt.scheme) return;
+      const anchor = byId("btn-site-info") || byId("url-input");
+      if (anchor) {
+        openFloatingPopover(anchor, "external_protocol_prompt", 376, 242, {
+          tab_id: Number(prompt.tab_id || activeTabId || 0),
+          prompt_id: Number(prompt.prompt_id || 0),
+          origin: String(prompt.origin || ""),
+          scheme: String(prompt.scheme || ""),
+          app_name: String(prompt.app_name || prompt.scheme || "")
+        }, { alignLeft: true, autoDismiss: false, forceReopen: true });
+      }
+    };
+
     // ------------------------------------------------------------------------
     // 2. DOWNLOADS TOOLBAR RING & LIVE UPDATES
     // ------------------------------------------------------------------------
@@ -18963,6 +18983,122 @@
         }
       }
 
+      // --- POPOVER: EXTERNAL PROTOCOL APP LAUNCH PROMPT (roblox-player:, antigravity://, etc.) ---
+      else if (kind === "external_protocol_prompt") {
+        const originStr = String(p.origin || "").trim();
+        const schemeStr = String(p.scheme || "").trim();
+        const appName = String(p.app_name || schemeStr || L("External application", "Application externe")).trim();
+        const promptId = Number(p.prompt_id || 0);
+        let resolved = false;
+        let rememberChecked = false;
+
+        const dispatchDecision = (allow) => {
+          if (resolved) return;
+          resolved = true;
+          window.__sgCancelActiveExternalProtocolPrompt = null;
+          const outPayload = {
+            prompt_id: promptId,
+            allow: !!allow,
+            remember: !!(allow && rememberChecked && originStr)
+          };
+          if (IS_POPOVER_MODE && hasNativeIpc()) {
+            sendNativeIpc(Object.assign({ cmd: "external_protocol_decision" }, outPayload));
+            sendNativeIpc({ cmd: "close_floating_popover" });
+          } else {
+            sendPopoverAction("external_protocol_decision", outPayload, true);
+          }
+        };
+
+        const cancelExternalPrompt = () => dispatchDecision(false);
+        window.__sgCancelActiveExternalProtocolPrompt = cancelExternalPrompt;
+
+        const extCloseBtn = el("button", "sg-dl-act", "✕");
+        extCloseBtn.type = "button";
+        extCloseBtn.title = L("Cancel", "Annuler");
+        extCloseBtn.addEventListener("click", () => cancelExternalPrompt());
+
+        const titleWrap = el("div", "sg-pop-title");
+        titleWrap.appendChild(el("span", "", L(`Open ${appName}?`, `Ouvrir ${appName} ?`)));
+        header.appendChild(titleWrap);
+        header.appendChild(extCloseBtn);
+
+        const card = el("div", "sg-pop-card");
+        card.style.cssText = "display:flex;flex-direction:column;gap:10px;";
+
+        const msgText = originStr
+          ? L(
+              `${originStr} wants to open this application.`,
+              `${originStr} souhaite ouvrir cette application.`
+            )
+          : L(
+              `Open external application registered for ${schemeStr}:?`,
+              `Ouvrir l'application externe associée à ${schemeStr}: ?`
+            );
+        const promptMsg = el("div", "sg-pop-sub", msgText);
+        promptMsg.style.cssText = "font-size:12.5px;color:var(--text-primary);line-height:1.45;word-break:break-word;";
+        card.appendChild(promptMsg);
+
+        if (schemeStr) {
+          const chipsWrap = el("div", "");
+          chipsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+          const chip = el("span", "sg-domain-chip", `${schemeStr}:`);
+          chip.dataset.externalScheme = schemeStr;
+          chipsWrap.appendChild(chip);
+          card.appendChild(chipsWrap);
+        }
+
+        if (originStr) {
+          const remLabel = el("label", "");
+          remLabel.style.cssText = "display:flex;align-items:flex-start;gap:8px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;line-height:1.35;user-select:none;";
+          const remCb = el("input");
+          remCb.type = "checkbox";
+          remCb.style.cssText = "margin-top:2px;accent-color:var(--accent-gold, #c9a86c);cursor:pointer;";
+          remCb.addEventListener("change", () => { rememberChecked = !!remCb.checked; });
+          remLabel.appendChild(remCb);
+          remLabel.appendChild(el("span", "", L(
+            `Always allow ${originStr} to open links of this type`,
+            `Toujours autoriser ${originStr} à ouvrir ce type de liens`
+          )));
+          card.appendChild(remLabel);
+        }
+
+        const btnRow = el("div", "");
+        btnRow.style.cssText = "display:flex;align-items:center;gap:8px;margin-top:4px;";
+
+        const btnOpen = el("button", "btn-gold", L(`Open ${appName}`, `Ouvrir ${appName}`));
+        btnOpen.type = "button";
+        btnOpen.dataset.extProtoAction = "allow";
+        btnOpen.style.cssText = "flex:1;justify-content:center;height:31px;font-size:12px;";
+        btnOpen.addEventListener("click", () => dispatchDecision(true));
+
+        const btnCancel = el("button", "btn-subtle", L("Cancel", "Annuler"));
+        btnCancel.type = "button";
+        btnCancel.dataset.extProtoAction = "cancel";
+        btnCancel.style.cssText = "justify-content:center;height:31px;padding:0 14px;font-size:12px;";
+        btnCancel.addEventListener("click", () => dispatchDecision(false));
+
+        btnRow.appendChild(btnOpen);
+        btnRow.appendChild(btnCancel);
+        card.appendChild(btnRow);
+        body.appendChild(card);
+
+        if (!IS_POPOVER_MODE) {
+          const onInlineEsc = (ev) => {
+            if (!card.isConnected) {
+              document.removeEventListener("keydown", onInlineEsc, true);
+              return;
+            }
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+              document.removeEventListener("keydown", onInlineEsc, true);
+              cancelExternalPrompt();
+            }
+          };
+          document.addEventListener("keydown", onInlineEsc, true);
+        }
+      }
+
       // --- POPOVER: VAULT CLICK-TO-AUTOFILL ---
       else if (kind === "vault_autofill") {
         header.appendChild(el("div", "sg-pop-title", L("Autofill credentials", "Remplissage automatique")));
@@ -19127,6 +19263,7 @@
       currentPopoverKind = "";
       currentPopoverPayload = null;
       window.__sgCancelActivePermissionPrompt = null;
+      window.__sgCancelActiveExternalProtocolPrompt = null;
       closeAllCustomSelectMenus();
       const root = byId("floating-popover-root");
       if (root) root.textContent = "";
@@ -19141,6 +19278,10 @@
           e.stopPropagation();
           if (currentPopoverKind === "permission_prompt" && typeof window.__sgCancelActivePermissionPrompt === "function") {
             window.__sgCancelActivePermissionPrompt();
+            return;
+          }
+          if (currentPopoverKind === "external_protocol_prompt" && typeof window.__sgCancelActiveExternalProtocolPrompt === "function") {
+            window.__sgCancelActiveExternalProtocolPrompt();
             return;
           }
           sendNativeIpc({ cmd: "close_floating_popover" });
@@ -19160,6 +19301,16 @@
     async function handlePopoverActionInMain(action, payload) {
       const p = payload || {};
       switch (action) {
+        case "external_protocol_decision":
+          if (hasNativeIpc()) {
+            sendNativeIpc({
+              cmd: "external_protocol_decision",
+              prompt_id: Number(p.prompt_id || 0),
+              allow: !!p.allow,
+              remember: !!p.remember
+            });
+          }
+          break;
         case "permission_prompt_decision":
           if (hasNativeIpc()) {
             sendNativeIpc({

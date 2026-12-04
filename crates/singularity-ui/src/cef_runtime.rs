@@ -305,6 +305,12 @@ pub enum CefCallbackEvent {
         origin: String,
         kinds: Vec<String>,
     },
+    ExternalProtocolRequested {
+        tab_id: u64,
+        url: String,
+        scheme: String,
+        origin: String,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -559,6 +565,18 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("prompt_id", prompt_id)
                 .field("origin", origin)
                 .field("kinds", kinds)
+                .finish(),
+            Self::ExternalProtocolRequested {
+                tab_id,
+                url,
+                scheme,
+                origin,
+            } => f
+                .debug_struct("ExternalProtocolRequested")
+                .field("tab_id", tab_id)
+                .field("scheme", scheme)
+                .field("origin", origin)
+                .field("url_len", &url.len())
                 .finish(),
         }
     }
@@ -3934,8 +3952,8 @@ wrap_life_span_handler! {
 
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
@@ -3952,6 +3970,29 @@ wrap_life_span_handler! {
                 self.cfg.record_user_gesture();
             }
             let url = target_url.map(CefString::to_string).unwrap_or_default();
+            let url_trimmed_early = url.trim();
+            if !self.cfg.is_ui {
+                match crate::server::classify_external_protocol_url(url_trimmed_early) {
+                    crate::server::ExternalProtocolVerdict::BlockedDangerous => return 1,
+                    crate::server::ExternalProtocolVerdict::External { scheme } => {
+                        if !self.cfg.kill_switch.is_emergency_lockdown() {
+                            let origin = resolve_frame_origin(
+                                browser.as_deref(),
+                                frame.as_deref(),
+                                None,
+                            );
+                            (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
+                                tab_id: self.cfg.tab_id,
+                                url: url_trimmed_early.to_string(),
+                                scheme,
+                                origin,
+                            });
+                        }
+                        return 1;
+                    }
+                    crate::server::ExternalProtocolVerdict::NotExternal => {}
+                }
+            }
             let is_explicit_popup = popup_features
                 .map(|f| f.is_popup != 0 || f.width_set != 0 || f.height_set != 0)
                 .unwrap_or(false);
@@ -4997,6 +5038,39 @@ wrap_resource_request_handler! {
     }
 }
 
+fn resolve_frame_origin(
+    browser: Option<&Browser>,
+    frame: Option<&Frame>,
+    fallback_referrer: Option<&str>,
+) -> String {
+    if let Some(main_url) = browser
+        .and_then(|b| b.main_frame())
+        .filter(|f| f.is_valid() != 0)
+        .map(|f| cef_str_userfree(f.url()))
+    {
+        let orig = crate::server::extract_protocol_request_origin(&main_url);
+        if !orig.is_empty() {
+            return orig;
+        }
+    }
+    if let Some(frame_url) = frame
+        .filter(|f| f.is_valid() != 0)
+        .map(|f| cef_str_userfree(f.url()))
+    {
+        let orig = crate::server::extract_protocol_request_origin(&frame_url);
+        if !orig.is_empty() {
+            return orig;
+        }
+    }
+    if let Some(ref_url) = fallback_referrer {
+        let orig = crate::server::extract_protocol_request_origin(ref_url);
+        if !orig.is_empty() {
+            return orig;
+        }
+    }
+    String::new()
+}
+
 wrap_request_handler! {
     struct SingularityRequestHandler {
         cfg: ClientConfig,
@@ -5005,7 +5079,7 @@ wrap_request_handler! {
     impl RequestHandler {
         fn on_before_browse(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             user_gesture: ::std::os::raw::c_int,
@@ -5071,6 +5145,27 @@ wrap_request_handler! {
                         return 1;
                     }
                 }
+                match crate::server::classify_external_protocol_url(&url) {
+                    crate::server::ExternalProtocolVerdict::BlockedDangerous => return 1,
+                    crate::server::ExternalProtocolVerdict::External { scheme } => {
+                        if !self.cfg.kill_switch.is_emergency_lockdown() {
+                            let referrer = cef_str_userfree(req.referrer_url());
+                            let origin = resolve_frame_origin(
+                                browser.as_deref(),
+                                frame.as_deref(),
+                                Some(&referrer),
+                            );
+                            (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
+                                tab_id: self.cfg.tab_id,
+                                url: url.trim().to_string(),
+                                scheme,
+                                origin,
+                            });
+                        }
+                        return 1;
+                    }
+                    crate::server::ExternalProtocolVerdict::NotExternal => {}
+                }
                 if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
                     return 1; // Cancel navigation to local IPC port or file://
                 }
@@ -5111,8 +5206,8 @@ wrap_request_handler! {
 
         fn on_open_urlfrom_tab(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
@@ -5135,10 +5230,30 @@ wrap_request_handler! {
             if user_gesture != 0 {
                 self.cfg.record_user_gesture();
             }
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            match crate::server::classify_external_protocol_url(&url) {
+                crate::server::ExternalProtocolVerdict::BlockedDangerous => return 1,
+                crate::server::ExternalProtocolVerdict::External { scheme } => {
+                    if !self.cfg.kill_switch.is_emergency_lockdown() {
+                        let origin = resolve_frame_origin(
+                            browser.as_deref(),
+                            frame.as_deref(),
+                            None,
+                        );
+                        (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
+                            tab_id: self.cfg.tab_id,
+                            url: url.trim().to_string(),
+                            scheme,
+                            origin,
+                        });
+                    }
+                    return 1;
+                }
+                crate::server::ExternalProtocolVerdict::NotExternal => {}
+            }
             if target_disposition == WindowOpenDisposition::CURRENT_TAB {
                 return 0;
             }
-            let url = target_url.map(CefString::to_string).unwrap_or_default();
             if parse_http_host_port(&url).is_some()
                 && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
             {

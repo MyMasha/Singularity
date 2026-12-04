@@ -822,6 +822,302 @@ pub fn open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> {
     }
 }
 
+fn query_friendly_app_name_shlwapi(scheme: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
+    const ASSOCSTR_FRIENDLYAPPNAME: u32 = 4;
+
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn AssocQueryStringW(
+            flags: u32,
+            str_kind: u32,
+            psz_assoc: *const u16,
+            psz_extra: *const u16,
+            psz_out: *mut u16,
+            pcch_out: *mut u32,
+        ) -> i32;
+    }
+
+    let assoc_w: Vec<u16> = std::ffi::OsStr::new(scheme)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buf: Vec<u16> = vec![0u16; 260];
+    let mut len: u32 = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            assoc_w.as_ptr(),
+            core::ptr::null(),
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if hr == 0 && len > 1 {
+        let end = (len as usize)
+            .min(buf.len())
+            .saturating_sub(1);
+        let raw = String::from_utf16_lossy(&buf[..end]);
+        let trimmed = raw.trim().trim_end_matches('\0').trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn read_reg_default_string(hkey: *mut core::ffi::c_void) -> Option<String> {
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegQueryValueExW(
+            hkey: *mut core::ffi::c_void,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+    }
+    let mut reg_type: u32 = 0;
+    let mut buf = [0u8; 512];
+    let mut cb: u32 = buf.len() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut cb,
+        )
+    };
+    if rc != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || cb < 2 {
+        return None;
+    }
+    let byte_len = (cb as usize).min(buf.len());
+    let u16s: Vec<u16> = buf[..byte_len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    let s = String::from_utf16_lossy(&u16s);
+    let cleaned = s.trim();
+    let cleaned = if cleaned.len() >= 4 && cleaned.as_bytes()[..4].eq_ignore_ascii_case(b"url:") {
+        cleaned[4..].trim()
+    } else {
+        cleaned
+    };
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn title_case_scheme(scheme: &str) -> String {
+    let mut chars = scheme.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Checks whether `scheme` is a registered Windows URL Protocol handler (`HKCR\<scheme>\URL Protocol`
+/// or `HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\<scheme>\UserChoice`),
+/// returning the friendly application display name when installed.
+pub(super) fn lookup_windows_external_protocol_app(scheme: &str) -> Option<String> {
+    let norm = scheme.trim().to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.len() > 64
+        || !norm.as_bytes()[0].is_ascii_alphabetic()
+        || !norm
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+    type Hkey = *mut core::ffi::c_void;
+    const HKEY_CLASSES_ROOT: Hkey = 0x8000_0000usize as Hkey;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const KEY_READ: u32 = 0x20019;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    let scheme_w: Vec<u16> = std::ffi::OsStr::new(&norm)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let url_proto_w: Vec<u16> = std::ffi::OsStr::new("URL Protocol")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    // 1. Standard Win32/HKCU/HKLM URL protocol registration (`HKCR\<scheme>\URL Protocol`).
+    let mut hkey: Hkey = core::ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            scheme_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_rc == 0 && !hkey.is_null() {
+        let mut reg_type: u32 = 0;
+        let mut cb: u32 = 0;
+        let has_url_proto = unsafe {
+            RegQueryValueExW(
+                hkey,
+                url_proto_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut reg_type,
+                core::ptr::null_mut(),
+                &mut cb,
+            ) == 0
+        };
+        let fallback_desc = if has_url_proto {
+            read_reg_default_string(hkey)
+        } else {
+            None
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if has_url_proto {
+            return query_friendly_app_name_shlwapi(&norm)
+                .or(fallback_desc)
+                .or_else(|| Some(title_case_scheme(&norm)));
+        }
+    }
+
+    // 2. UWP / MSIX Windows 10/11 UserChoice URL association fallback.
+    let user_choice_subkey = format!(
+        "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\{norm}\\UserChoice"
+    );
+    let uc_w: Vec<u16> = std::ffi::OsStr::new(&user_choice_subkey)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let prog_id_w: Vec<u16> = std::ffi::OsStr::new("ProgId")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut uc_hkey: Hkey = core::ptr::null_mut();
+    let uc_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            uc_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut uc_hkey,
+        )
+    };
+    if uc_rc == 0 && !uc_hkey.is_null() {
+        let mut reg_type: u32 = 0;
+        let mut cb: u32 = 0;
+        let has_prog_id = unsafe {
+            RegQueryValueExW(
+                uc_hkey,
+                prog_id_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut reg_type,
+                core::ptr::null_mut(),
+                &mut cb,
+            ) == 0
+                && cb > 2
+        };
+        unsafe {
+            let _ = RegCloseKey(uc_hkey);
+        }
+        if has_prog_id {
+            return query_friendly_app_name_shlwapi(&norm)
+                .or_else(|| Some(title_case_scheme(&norm)));
+        }
+    }
+
+    None
+}
+
+/// Safely launches an external protocol URI (`roblox-player:`, `antigravity://`, `vscode://`,
+/// `discord://`, `steam://`, `mailto:`, etc.) via Win32 `ShellExecuteW("open", url)` after
+/// re-verifying the scheme denylist and Windows URL Protocol registry registration.
+pub(super) fn launch_external_protocol_url_win32(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let scheme = match crate::server::classify_external_protocol_url(trimmed) {
+        crate::server::ExternalProtocolVerdict::External { scheme } => scheme,
+        _ => return Err("Blocked or unsupported external protocol URL.".to_string()),
+    };
+    if lookup_windows_external_protocol_app(&scheme).is_none() {
+        return Err(format!(
+            "No Windows application is registered for '{scheme}:'."
+        ));
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let uri_w: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            op.as_ptr(),
+            uri_w.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to launch external application (ShellExecuteW code {res})."
+        ))
+    }
+}
+
 /// Read-only local detection of the desktop Mullvad VPN application on the host PC.
 pub fn detect_local_mullvad_vpn() -> (bool, Option<String>) {
     #[cfg(target_os = "windows")]
