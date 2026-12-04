@@ -58,32 +58,41 @@ pub(super) fn handle(
                 max_concurrent: usize,
                 rules: &'a [DownloadRoutingRule],
             }
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let mut enriched: Vec<EnrichedDownloadRecord<'_>> = raw_records
                 .iter()
-                .map(|r| EnrichedDownloadRecord {
-                    id: r.id,
-                    url: &r.url,
-                    referring_page_url: r.referring_page_url.as_deref(),
-                    filename: &r.filename,
-                    destination_path: &r.destination_path,
-                    mime_type: r.mime_type.as_deref(),
-                    category: &r.category,
-                    danger_level: &r.danger_level,
-                    state: &r.state,
-                    total_bytes: r.total_bytes,
-                    received_bytes: r.received_bytes,
-                    bytes_downloaded: r.received_bytes,
-                    expected_sha256: r.expected_sha256.as_deref(),
-                    segments: &r.segments,
-                    created_at_unix: r.created_at_unix,
-                    started_at_unix: r.created_at_unix,
-                    updated_at_unix: r.updated_at_unix,
-                    retry_count: r.retry_count,
-                    cef_download_id: r.cef_download_id,
-                    speed_bps: r.speed_bps,
-                    percent: r.percent,
-                    auto_open: r.auto_open,
-                    file_exists: cached_download_file_exists(&r.destination_path),
+                .map(|r| {
+                    let is_stalled_speed = matches!(r.state, DownloadState::InProgress)
+                        && r.updated_at_unix > 0
+                        && now_unix.saturating_sub(r.updated_at_unix) >= 6;
+                    EnrichedDownloadRecord {
+                        id: r.id,
+                        url: &r.url,
+                        referring_page_url: r.referring_page_url.as_deref(),
+                        filename: &r.filename,
+                        destination_path: &r.destination_path,
+                        mime_type: r.mime_type.as_deref(),
+                        category: &r.category,
+                        danger_level: &r.danger_level,
+                        state: &r.state,
+                        total_bytes: r.total_bytes,
+                        received_bytes: r.received_bytes,
+                        bytes_downloaded: r.received_bytes,
+                        expected_sha256: r.expected_sha256.as_deref(),
+                        segments: &r.segments,
+                        created_at_unix: r.created_at_unix,
+                        started_at_unix: r.created_at_unix,
+                        updated_at_unix: r.updated_at_unix,
+                        retry_count: r.retry_count,
+                        cef_download_id: r.cef_download_id,
+                        speed_bps: if is_stalled_speed { 0 } else { r.speed_bps },
+                        percent: r.percent,
+                        auto_open: r.auto_open,
+                        file_exists: cached_download_file_exists(&r.destination_path),
+                    }
                 })
                 .collect();
             // Always order newest downloads first (active/most-recently-updated at top, tie-broken by creation time and id desc).

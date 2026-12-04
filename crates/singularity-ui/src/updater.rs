@@ -1790,6 +1790,7 @@ fn download_and_run_verified_setup_installer(
     });
 
     let dl_started = std::time::Instant::now();
+    let mut speed_est = singularity_core::DownloadSpeedEstimator::new();
     let mut last_report = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_millis(200))
         .unwrap_or(dl_started);
@@ -1807,12 +1808,12 @@ fn download_and_run_verified_setup_installer(
                 setup_api_size
             };
             let now = std::time::Instant::now();
+            let now_ms = now.duration_since(dl_started).as_millis() as u64;
+            let speed = speed_est.record(now_ms, downloaded, false);
             if now.duration_since(last_report) >= std::time::Duration::from_millis(80)
                 || (total > 0 && downloaded >= total)
             {
                 last_report = now;
-                let elapsed = now.duration_since(dl_started).as_secs_f64().max(0.05);
-                let speed = (downloaded as f64 / elapsed) as u64;
                 let pct = if total > 0 {
                     ((downloaded.saturating_mul(99)) / total).min(99) as u8
                 } else {

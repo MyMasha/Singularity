@@ -2072,6 +2072,145 @@ fn format_unix_date_ymd(unix_sec: u64) -> String {
     format!("{:04}-{:02}-{:02}", year, m, d)
 }
 
+/// Monotonic sliding-window + EWMA download speed estimator (bytes/second).
+///
+/// Computes true real-time throughput directly from `(monotonic_ms, received_bytes)` rather than
+/// relying on Chromium's 10-second 1s-bucket `RateEstimator` (`item.current_speed()`), which
+/// under-reports during ramp-up, sawtooths on 1s bucket edges, gets polluted by OS Save-As dialog
+/// idle time and pause/resume gaps, and lags for up to 10 seconds on throughput changes or stalls.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadSpeedEstimator {
+    samples: std::collections::VecDeque<(u64, u64)>,
+    smoothed_bps: f64,
+    last_advance_ms: u64,
+    last_ewma_ms: u64,
+    last_bytes: u64,
+    was_paused: bool,
+}
+
+impl DownloadSpeedEstimator {
+    /// Sliding measurement window in milliseconds.
+    const WINDOW_MS: u64 = 3_000;
+    /// Minimum spacing between recorded samples to bound queue size (~32 entries max).
+    const MIN_SAMPLE_STEP_MS: u64 = 100;
+    /// Minimum measured span before emitting a rate (avoids sub-100ms TCP buffer spikes).
+    const MIN_ESTIMATE_SPAN_MS: u64 = 250;
+    /// Minimum interval between EWMA blending steps so smoothing is invariant to callback rate.
+    const EWMA_STEP_MS: u64 = 150;
+    /// If `received_bytes` does not advance for this long, snap speed to 0 (stalled download).
+    const STALL_TIMEOUT_MS: u64 = 4_000;
+    /// EWMA blending weight applied per `EWMA_STEP_MS`.
+    const EWMA_ALPHA: f64 = 0.40;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets all accumulated samples and smoothed throughput.
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.smoothed_bps = 0.0;
+        self.last_advance_ms = 0;
+        self.last_ewma_ms = 0;
+        self.last_bytes = 0;
+        self.was_paused = false;
+    }
+
+    /// Returns the most recently estimated throughput in bytes/second.
+    pub fn current_bps(&self) -> u64 {
+        if self.smoothed_bps.is_finite() && self.smoothed_bps > 0.0 {
+            self.smoothed_bps.round() as u64
+        } else {
+            0
+        }
+    }
+
+    /// Records a progress observation `(now_ms, received_bytes, is_paused)` and returns the
+    /// updated smoothed throughput in bytes/second.
+    pub fn record(&mut self, now_ms: u64, received_bytes: u64, is_paused: bool) -> u64 {
+        if is_paused {
+            self.reset();
+            self.was_paused = true;
+            return 0;
+        }
+        if self.was_paused {
+            // Just resumed: discard pause duration and anchor cleanly at current byte offset.
+            self.reset();
+            if received_bytes > 0 {
+                self.samples.push_back((now_ms, received_bytes));
+                self.last_advance_ms = now_ms;
+                self.last_bytes = received_bytes;
+            }
+            return 0;
+        }
+        if received_bytes < self.last_bytes {
+            // Server retry / restart from an earlier byte offset.
+            self.reset();
+        }
+
+        if self.samples.is_empty() {
+            // Wait until actual payload bytes arrive so Save-As dialog / TLS / redirect idle time
+            // never pollutes the transfer window.
+            if received_bytes == 0 {
+                return 0;
+            }
+            self.samples.push_back((now_ms, received_bytes));
+            self.last_advance_ms = now_ms;
+            self.last_bytes = received_bytes;
+            return 0;
+        }
+
+        if received_bytes > self.last_bytes {
+            self.last_bytes = received_bytes;
+            self.last_advance_ms = now_ms;
+        }
+
+        if let Some(back) = self.samples.back_mut() {
+            if now_ms <= back.0 {
+                if received_bytes > back.1 {
+                    back.1 = received_bytes;
+                }
+            } else if now_ms.saturating_sub(back.0) >= Self::MIN_SAMPLE_STEP_MS {
+                self.samples.push_back((now_ms, received_bytes));
+            }
+        }
+
+        // Keep the oldest sample at or just outside `WINDOW_MS` while retaining at least 1 anchor.
+        while self.samples.len() >= 2 && now_ms.saturating_sub(self.samples[1].0) >= Self::WINDOW_MS
+        {
+            self.samples.pop_front();
+        }
+
+        if now_ms.saturating_sub(self.last_advance_ms) >= Self::STALL_TIMEOUT_MS {
+            self.smoothed_bps = 0.0;
+            return 0;
+        }
+
+        let oldest = match self.samples.front() {
+            Some(&s) => s,
+            None => return 0,
+        };
+        let dt_ms = now_ms.saturating_sub(oldest.0);
+        if dt_ms < Self::MIN_ESTIMATE_SPAN_MS {
+            return self.current_bps();
+        }
+
+        let delta_bytes = received_bytes.saturating_sub(oldest.1);
+        let window_bps = (delta_bytes as f64) * 1000.0 / (dt_ms as f64);
+
+        if self.smoothed_bps <= 0.0 {
+            self.smoothed_bps = window_bps;
+            self.last_ewma_ms = now_ms;
+        } else if now_ms.saturating_sub(self.last_ewma_ms) >= Self::EWMA_STEP_MS {
+            self.smoothed_bps =
+                Self::EWMA_ALPHA * window_bps + (1.0 - Self::EWMA_ALPHA) * self.smoothed_bps;
+            self.last_ewma_ms = now_ms;
+        }
+
+        self.current_bps()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3156,5 +3295,81 @@ mod tests {
             DownloadState::InProgress
         );
         assert_eq!(mgr.purge_ephemeral_private(), 0);
+    }
+
+    #[test]
+    fn test_download_speed_estimator_accuracy_save_dialog_pause_step_and_stall() {
+        let mut est = DownloadSpeedEstimator::new();
+
+        // 1. Zero-byte ticks (e.g. while Save As dialog or TLS handshake is open) return 0 and
+        // do not pollute the subsequent transfer speed.
+        assert_eq!(est.record(0, 0, false), 0);
+        assert_eq!(est.record(8_000, 0, false), 0);
+
+        // First payload arrival after an 8-second Save As dialog (already buffered 5 MB).
+        assert_eq!(est.record(8_000, 5_000_000, false), 0);
+        // 100ms later (< 250ms minimum span): still warming up, no bogus burst flashed.
+        assert_eq!(est.record(8_100, 6_000_000, false), 0);
+        // 300ms after first byte: 3 MB transferred in 0.3s => exact 10_000_000 B/s!
+        let spd1 = est.record(8_300, 8_000_000, false);
+        assert!(
+            (9_800_000..=10_200_000).contains(&spd1),
+            "expected ~10 MB/s immediately after 300ms, got {spd1}"
+        );
+
+        // Steady 10 MB/s for 5 seconds must remain accurately ~10 MB/s with zero sawtoothing.
+        let mut t = 8_300u64;
+        let mut bytes = 8_000_000u64;
+        for _ in 0..25 {
+            t += 200;
+            bytes += 2_000_000;
+            let spd = est.record(t, bytes, false);
+            assert!(
+                (9_800_000..=10_200_000).contains(&spd),
+                "steady 10 MB/s drifted to {spd} at t={t}"
+            );
+        }
+
+        // 2. Step-up to 30 MB/s: must converge within 3.5 seconds.
+        for _ in 0..20 {
+            t += 200;
+            bytes += 6_000_000;
+            let _ = est.record(t, bytes, false);
+        }
+        let stepped = est.current_bps();
+        assert!(
+            (28_000_000..=31_000_000).contains(&stepped),
+            "expected convergence to ~30 MB/s, got {stepped}"
+        );
+
+        // 3. Pause for 60 seconds and resume at 20 MB/s: paused time must NEVER distort speed!
+        assert_eq!(est.record(t + 100, bytes, true), 0);
+        assert_eq!(est.current_bps(), 0);
+        t += 60_000;
+        assert_eq!(est.record(t, bytes, false), 0); // resume anchor
+        t += 300;
+        bytes += 6_000_000; // 20 MB/s
+        let resumed_spd = est.record(t, bytes, false);
+        assert!(
+            (19_500_000..=20_500_000).contains(&resumed_spd),
+            "expected ~20 MB/s right after resume, got {resumed_spd}"
+        );
+
+        // 4. Stall for 4.2 seconds (no new bytes) must cleanly drop speed to 0.
+        for _ in 0..21 {
+            t += 200;
+            let _ = est.record(t, bytes, false);
+        }
+        assert_eq!(est.current_bps(), 0, "stalled download must report 0 B/s");
+
+        // 5. Retry / byte regression resets cleanly and tracks the new run accurately.
+        t += 200;
+        assert_eq!(est.record(t, 1_000_000, false), 0);
+        t += 500;
+        let retry_spd = est.record(t, 3_500_000, false); // 2.5 MB in 0.5s => 5 MB/s
+        assert!(
+            (4_900_000..=5_100_000).contains(&retry_spd),
+            "expected ~5 MB/s after retry reset, got {retry_spd}"
+        );
     }
 }

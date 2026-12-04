@@ -3826,6 +3826,9 @@ pub(super) fn run_windows_frameless_browser(
                             surface_mode,
                             is_fr,
                             safe_for_click_open,
+                            rec_total_bytes,
+                            rec_speed_bps,
+                            rec_percent,
                         ) = {
                             let mut shell =
                                 shared_shell.lock().unwrap_or_else(|e| e.into_inner());
@@ -3860,6 +3863,9 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             let cur_rec = shell.core.download_manager.get(rec_id);
                             let cur_state = cur_rec.map(|r| r.state.clone());
+                            let rec_total_bytes = cur_rec.and_then(|r| r.total_bytes);
+                            let rec_speed_bps = cur_rec.map(|r| r.speed_bps).unwrap_or(0);
+                            let rec_percent = cur_rec.map(|r| r.percent).unwrap_or(percent);
                             let rec_auto_open = cur_rec.map(|r| r.auto_open).unwrap_or(false);
                             let rec_ephemeral = cur_rec.map(|r| r.ephemeral_private).unwrap_or(false);
                             let state_changed =
@@ -3913,6 +3919,9 @@ pub(super) fn run_windows_frameless_browser(
                                 shell.roaming.profile.surface_mode.clone(),
                                 shell.roaming.profile.language == "fr",
                                 safe_for_click_open,
+                                rec_total_bytes,
+                                rec_speed_bps,
+                                rec_percent,
                             )
                         };
                         if let Some(st) = windows.get_mut(&wid) {
@@ -3925,9 +3934,9 @@ pub(super) fn run_windows_frameless_browser(
                                     "filename": filename,
                                     "destination_path": full_path,
                                     "received_bytes": received_bytes,
-                                    "total_bytes": total_bytes,
-                                    "speed_bps": current_speed,
-                                    "percent": percent,
+                                    "total_bytes": rec_total_bytes,
+                                    "speed_bps": rec_speed_bps,
+                                    "percent": rec_percent,
                                     "is_paused": is_paused,
                                     "is_complete": is_complete,
                                     "is_canceled": is_canceled

@@ -1068,6 +1068,11 @@ fn wrap_oled_shell(
     } else {
         ctx.api_token.as_str()
     };
+    let sandboxed_relay_js = if ctx.sandboxed_iframe_relay {
+        "true"
+    } else {
+        "false"
+    };
     let token_raw = serde_json::to_string(token_to_embed).unwrap_or_else(|_| "\"\"".into());
     let token_json = safe_json_for_script(&token_raw);
     let api_base_raw = serde_json::to_string(&ctx.api_base_url).unwrap_or_else(|_| "\"\"".into());
@@ -1209,6 +1214,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 (function() {{
   "use strict";
   const SG_TOKEN = {token_json};
+  const SG_SANDBOXED_RELAY = {sandboxed_relay_js};
   const SG_API_BASE = {api_base_json};
   const SG_API_ORIGIN = (function() {{
     if (!SG_API_BASE) return "";
@@ -1248,7 +1254,12 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   window.sgInternalApi = async function(method, path, payload, opts) {{
     const m = (method || "GET").toUpperCase();
     const quiet = Boolean(opts && opts.quiet);
-    if (window.parent && window.parent !== window && window.location.origin === "null") {{
+    const useParentRelay = Boolean(
+      window.parent
+      && window.parent !== window
+      && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")
+    );
+    if (useParentRelay) {{
       const reqId = "sg-" + (++__sgReqSeq) + "-" + Date.now();
       const targetOrigin = SG_API_ORIGIN || "*";
       return new Promise((resolve) => {{
@@ -1368,6 +1379,16 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   }}
 
   document.addEventListener("click", (ev) => {{
+    const internalLink = ev.target.closest("a[href^=\"browser://\"], a[href^=\"singularity://\"], a[href^=\"chrome://\"]");
+    if (internalLink && window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
+      ev.preventDefault();
+      const rawHref = internalLink.getAttribute("href") || "";
+      const slug = rawHref.replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
+      if (slug) {{
+        window.parent.postMessage({{ type: "sg-open-internal", slug }}, SG_API_ORIGIN || "*");
+      }}
+      return;
+    }}
     const backBtn = ev.target.closest("[data-action=\"history-back\"]");
     if (backBtn) {{
       history.back();
@@ -1402,6 +1423,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         body_html = safe_body_html,
         csp_nonce = csp_nonce,
         token_json = token_json,
+        sandboxed_relay_js = sandboxed_relay_js,
         api_base_json = api_base_json,
         export_payload_js = export_payload_js,
         page_script = page_script,
@@ -3802,13 +3824,13 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
 
   function formatEta(remBytes, speedBps) {{
     if (!Number.isFinite(remBytes) || remBytes <= 0 || !Number.isFinite(speedBps) || speedBps <= 0) return "";
-    const secs = Math.ceil(remBytes / speedBps);
+    const secs = Math.max(1, Math.ceil(remBytes / speedBps));
     if (secs < 60) return "~" + secs + "s";
     const mins = Math.floor(secs / 60);
     const remS = secs % 60;
-    if (mins < 60) return "~" + mins + "m " + remS + "s";
+    if (mins < 60) return "~" + mins + "m " + String(remS).padStart(2, "0") + "s";
     const hrs = Math.floor(mins / 60);
-    return "~" + hrs + "h " + (mins % 60) + "m";
+    return "~" + hrs + "h " + String(mins % 60).padStart(2, "0") + "m";
   }}
 
   function toMillis(ts) {{
@@ -4513,6 +4535,14 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
     }}
   }});
 
+  window.addEventListener("message", (ev) => {{
+    if (!ev || ev.source !== window.parent) return;
+    if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+    if (ev.data && ev.data.type === "sg-downloads-changed") {{
+      loadDownloads(true);
+    }}
+  }});
+
   loadDownloads(false);
 }})();
 "##,
@@ -5202,5 +5232,32 @@ mod tests {
                 "browser://history must stay HTML-safe without innerHTML"
             );
         }
+    }
+
+    #[test]
+    fn test_sandboxed_iframe_relay_uses_postmessage_even_with_http_location_origin() {
+        let ctx = InternalPageContext {
+            language: "fr".into(),
+            sandboxed_iframe_relay: true,
+            ..Default::default()
+        };
+        let html = render_internal_page_html("browser://downloads", &ctx)
+            .expect("browser://downloads must render");
+        assert!(
+            html.contains("const SG_SANDBOXED_RELAY = true;"),
+            "sandboxed_iframe_relay=true must emit SG_SANDBOXED_RELAY = true"
+        );
+        assert!(
+            html.contains("SG_SANDBOXED_RELAY || window.origin === \"null\""),
+            "sgInternalApi must detect sandboxed iframe via SG_SANDBOXED_RELAY and window.origin === 'null', not only window.location.origin"
+        );
+        assert!(
+            html.contains("sg-downloads-changed"),
+            "browser://downloads must listen for live sg-downloads-changed notifications from parent"
+        );
+        assert!(
+            html.contains("sg-open-internal"),
+            "sandboxed internal pages must relay browser:// link clicks to parent modal"
+        );
     }
 }

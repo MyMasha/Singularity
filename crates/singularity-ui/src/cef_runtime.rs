@@ -3558,6 +3558,7 @@ struct TrackedDownload {
     last_emit_ms: u64,
     last_paused: bool,
     emitted_once: bool,
+    speed_estimator: singularity_core::DownloadSpeedEstimator,
 }
 
 #[derive(Clone)]
@@ -5582,6 +5583,7 @@ wrap_download_handler! {
                         last_emit_ms: 0,
                         last_paused: false,
                         emitted_once: false,
+                        speed_estimator: singularity_core::DownloadSpeedEstimator::new(),
                     },
                 );
             }
@@ -5633,7 +5635,6 @@ wrap_download_handler! {
             } else {
                 None
             };
-            let current_speed = item.current_speed().max(0) as u64;
             let percent = item.percent_complete();
 
             let item_url = {
@@ -5648,69 +5649,89 @@ wrap_download_handler! {
             let item_suggested = cef_str_userfree(item.suggested_file_name());
             let now_ms = monotonic_millis();
 
-            let (should_emit_update, resolved_url, resolved_filename, resolved_path, had_tracked) =
-                if let Ok(mut map) = self.cfg.downloads.lock() {
-                    if let Some(entry) = map.get_mut(&dl_id) {
-                        if !item_url.is_empty() {
-                            entry.url = item_url.clone();
-                        }
-                        if !item_full_path.is_empty() {
-                            entry.path = item_full_path.clone();
-                            if let Some(fname) = Path::new(&item_full_path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                entry.filename = fname.to_string();
-                            }
-                        } else if entry.filename.is_empty() && !item_suggested.is_empty() {
-                            entry.filename = item_suggested.clone();
-                        }
-                        let state_changed = !entry.emitted_once
-                            || entry.last_paused != is_paused
-                            || is_complete
-                            || is_canceled
-                            || !is_in_progress;
-                        let throttle_due =
-                            now_ms.saturating_sub(entry.last_emit_ms) >= DOWNLOAD_PROGRESS_THROTTLE_MS;
-                        let emit_now = state_changed || throttle_due;
-                        if emit_now {
-                            entry.last_emit_ms = now_ms;
-                            entry.last_paused = is_paused;
-                            entry.emitted_once = true;
-                        }
-                        let url_out = entry.url.clone();
-                        let fname_out = entry.filename.clone();
-                        let path_out = entry.path.clone();
-                        if is_complete || is_canceled {
-                            map.remove(&dl_id);
-                        }
-                        (emit_now, url_out, fname_out, path_out, true)
-                    } else {
-                        let fname = Path::new(&item_full_path)
+            let (
+                should_emit_update,
+                resolved_url,
+                resolved_filename,
+                resolved_path,
+                had_tracked,
+                measured_speed,
+            ) = if let Ok(mut map) = self.cfg.downloads.lock() {
+                if let Some(entry) = map.get_mut(&dl_id) {
+                    if !item_url.is_empty() {
+                        entry.url = item_url.clone();
+                    }
+                    if !item_full_path.is_empty() {
+                        entry.path = item_full_path.clone();
+                        if let Some(fname) = Path::new(&item_full_path)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| item_suggested.clone());
-                        if is_in_progress && !is_complete && !is_canceled {
-                            map.insert(
-                                dl_id,
-                                TrackedDownload {
-                                    url: item_url.clone(),
-                                    filename: fname.clone(),
-                                    path: item_full_path.clone(),
-                                    last_emit_ms: now_ms,
-                                    last_paused: is_paused,
-                                    emitted_once: true,
-                                },
-                            );
+                        {
+                            entry.filename = fname.to_string();
                         }
-                        (true, item_url, fname, item_full_path, false)
+                    } else if entry.filename.is_empty() && !item_suggested.is_empty() {
+                        entry.filename = item_suggested.clone();
                     }
+                    let speed_bps = if is_complete || is_canceled || !is_in_progress {
+                        entry.speed_estimator.reset();
+                        0
+                    } else {
+                        entry
+                            .speed_estimator
+                            .record(now_ms, received_bytes, is_paused)
+                    };
+                    let state_changed = !entry.emitted_once
+                        || entry.last_paused != is_paused
+                        || is_complete
+                        || is_canceled
+                        || !is_in_progress;
+                    let throttle_due =
+                        now_ms.saturating_sub(entry.last_emit_ms) >= DOWNLOAD_PROGRESS_THROTTLE_MS;
+                    let emit_now = state_changed || throttle_due;
+                    if emit_now {
+                        entry.last_emit_ms = now_ms;
+                        entry.last_paused = is_paused;
+                        entry.emitted_once = true;
+                    }
+                    let url_out = entry.url.clone();
+                    let fname_out = entry.filename.clone();
+                    let path_out = entry.path.clone();
+                    if is_complete || is_canceled {
+                        map.remove(&dl_id);
+                    }
+                    (emit_now, url_out, fname_out, path_out, true, speed_bps)
                 } else {
-                    (false, item_url, item_suggested, item_full_path, false)
-                };
+                    let fname = Path::new(&item_full_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item_suggested.clone());
+                    let mut speed_estimator = singularity_core::DownloadSpeedEstimator::new();
+                    let speed_bps = if is_in_progress && !is_complete && !is_canceled {
+                        let s = speed_estimator.record(now_ms, received_bytes, is_paused);
+                        map.insert(
+                            dl_id,
+                            TrackedDownload {
+                                url: item_url.clone(),
+                                filename: fname.clone(),
+                                path: item_full_path.clone(),
+                                last_emit_ms: now_ms,
+                                last_paused: is_paused,
+                                emitted_once: true,
+                                speed_estimator,
+                            },
+                        );
+                        s
+                    } else {
+                        0
+                    };
+                    (true, item_url, fname, item_full_path, false, speed_bps)
+                }
+            } else {
+                (false, item_url, item_suggested, item_full_path, false, 0)
+            };
 
             if should_emit_update {
                 (self.cfg.sink)(CefCallbackEvent::DownloadUpdated {
@@ -5720,7 +5741,7 @@ wrap_download_handler! {
                     full_path: resolved_path.clone(),
                     received_bytes,
                     total_bytes,
-                    current_speed,
+                    current_speed: measured_speed,
                     percent,
                     is_paused,
                     is_in_progress,

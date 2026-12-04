@@ -47,8 +47,8 @@ pub use downloader::{
     plan_parallel_segments, render_filename_template, resolve_collision_filename,
     sanitize_filename_component, sha256_file_hex, split_compound_filename, verify_file_sha256,
     write_mark_of_the_web, CollisionPolicy, DownloadCategory, DownloadDangerLevel, DownloadManager,
-    DownloadRecord, DownloadRoutingRule, DownloadSegmentPlan, DownloadState, MotwWriteOutcome,
-    DANGEROUS_EXECUTABLE_EXTENSIONS, SAFE_AUTO_OPEN_EXTENSIONS,
+    DownloadRecord, DownloadRoutingRule, DownloadSegmentPlan, DownloadSpeedEstimator,
+    DownloadState, MotwWriteOutcome, DANGEROUS_EXECUTABLE_EXTENSIONS, SAFE_AUTO_OPEN_EXTENSIONS,
 };
 pub use limiter::{
     BandwidthTokenBucket, OriginPerformancePolicy, PerformanceProfilePreset, ResourceLimiterConfig,

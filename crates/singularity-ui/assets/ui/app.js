@@ -13670,7 +13670,7 @@
     function formatSidebarBytes(bytes) {
       const b = Number(bytes || 0);
       if (!Number.isFinite(b) || b <= 0) return "0 B";
-      if (b < 1024) return b + " B";
+      if (b < 1024) return Math.round(b) + " B";
       if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
       if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
       return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
@@ -14896,7 +14896,15 @@
       if (!iframe || !iframe.contentWindow || ev.source !== iframe.contentWindow) return;
       if (ev.origin !== "null" || iframe.hasAttribute("srcdoc")) return;
       const msg = ev.data;
-      if (!msg || typeof msg !== "object" || msg.type !== "sg-internal-api") return;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "sg-open-internal") {
+        const rawSlug = String(msg.slug || "").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
+        if (/^[a-z0-9][a-z0-9/_-]{0,63}$/i.test(rawSlug) && !rawSlug.includes("..")) {
+          openInternalPage(rawSlug);
+        }
+        return;
+      }
+      if (msg.type !== "sg-internal-api") return;
       const reqId = typeof msg.reqId === "string" ? msg.reqId.slice(0, 128) : "";
       const reply = (payload) => {
         try {
@@ -16128,7 +16136,7 @@
     function formatBytesShort(bytes) {
       const b = Number(bytes || 0);
       if (!isFinite(b) || b <= 0) return "0 B";
-      if (b < 1024) return b + " B";
+      if (b < 1024) return Math.round(b) + " B";
       if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
       if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
       return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
@@ -16519,6 +16527,7 @@
       }, wait);
     }
 
+    let lastInternalDlNotifyMs = 0;
     window.__sgOnDownloadUpdate = (upd) => {
       if (upd) {
         const key = String(upd.id || upd.cef_download_id || upd.filename || "dl");
@@ -16526,6 +16535,18 @@
         syncDownloadsRing();
         if (window.__v3 && typeof window.__v3.onDownloadUpdate === "function") {
           window.__v3.onDownloadUpdate(upd);
+        }
+      }
+      const intModal = byId("v3-internal-frame-modal");
+      const intFrame = byId("v3-internal-iframe");
+      if (intModal && intModal.classList.contains("open") && intFrame && intFrame.contentWindow) {
+        const nowMs = performance.now();
+        const isTerminal = !!(upd && (upd.is_complete || upd.is_canceled || upd.is_paused));
+        if (isTerminal || (nowMs - lastInternalDlNotifyMs) >= 250) {
+          lastInternalDlNotifyMs = nowMs;
+          try {
+            intFrame.contentWindow.postMessage({ type: "sg-downloads-changed" }, "*");
+          } catch (_) {}
         }
       }
       if (getOpenDownloadsPopoverRoot()) {
