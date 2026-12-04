@@ -1842,13 +1842,13 @@ fn main() {
             "[Singularity-Setup] Installed Singularity v{} to {}",
             APP_VERSION, g.installed_exe
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Err(e) = win32_gui::run_native_installer(custom_dir) {
-            eprintln!("[Singularity-Setup] GUI error: {e}");
-            std::process::exit(1);
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(e) = win32_gui::run_native_installer(custom_dir) {
+                eprintln!("[Singularity-Setup] GUI error: {e}");
+                std::process::exit(1);
+            }
         }
     }
 }
