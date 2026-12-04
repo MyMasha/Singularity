@@ -16734,6 +16734,23 @@
       }
     };
 
+    function notifyPopoverPainted(revealSeq, renderSeq) {
+      if (!IS_POPOVER_MODE || !hasNativeIpc()) return;
+      const seqNum = Number(revealSeq || 0);
+      const notify = () => {
+        if (renderSeq !== undefined && renderSeq !== popoverRenderSeq) return;
+        sendNativeIpc({ cmd: "popover_painted", seq: seqNum });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (renderSeq !== undefined && renderSeq !== popoverRenderSeq) return;
+          requestAnimationFrame(notify);
+        });
+      } else {
+        notify();
+      }
+    }
+
     async function renderPopoverContent(root, kind, payload) {
       if (!root) return;
       const mySeq = ++popoverRenderSeq;
@@ -16790,6 +16807,7 @@
         card.appendChild(barTrack);
         closeAllCustomSelectMenus();
         root.replaceChildren(card);
+        notifyPopoverPainted(p.__reveal_seq, mySeq);
 
         // Animate white bar 0->100% over 12s, pausing smoothly on hover, then fade out
         const totalMs = 12000;
@@ -19038,6 +19056,7 @@
       closeAllCustomSelectMenus();
       root.replaceChildren(shell);
       upgradeAllNativeSelects(root);
+      notifyPopoverPainted(p.__reveal_seq, mySeq);
     }
 
     window.__sgOpenPageContextMenu = (ctx) => {
@@ -19095,7 +19114,10 @@
       const p = payload || {};
       if ((kind === "main_menu" || kind === "zoom_control") && currentPopoverKind === kind && p.__patch_zoom_only) {
         const zp = (typeof p.zoomPct === "number") ? p.zoomPct : p.zoom_pct;
-        if (patchMainMenuZoomDom(zp)) return;
+        if (patchMainMenuZoomDom(zp)) {
+          if (p.__reveal_seq) notifyPopoverPainted(p.__reveal_seq, popoverRenderSeq);
+          return;
+        }
       }
       renderPopoverContent(root, kind, p);
     };

@@ -521,4 +521,70 @@ fn test_feat_12_save_dialog_html_snapshot_pdf_export_and_context_menu_invariants
     assert!(validate_safe_save_output_path("../escape.pdf", &["pdf"]).is_err());
 }
 
+#[test]
+fn test_floating_popover_cloaked_until_painted_no_black_flash() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    assert!(
+        state_src.contains("const DWMWA_CLOAK: u32 = 13;")
+            && state_src.contains("pub(super) fn set_win32_window_cloaked(")
+            && state_src.contains("PopoverPainted {")
+            && state_src.contains("pub(super) reveal_seq: u64,")
+            && state_src.contains("pub(super) pending_uncloak_deadline: Option<std::time::Instant>,")
+            && state_src.contains("\"__reveal_seq\"")
+            && state_src.contains("pub(super) fn reveal_floating_popover_now(&mut self)"),
+        "windows_state.rs must cloak floating popovers via DWMWA_CLOAK and expose PopoverPainted / reveal_floating_popover_now"
+    );
+
+    let cfg_start = state_src
+        .find("pub(super) fn configure_floating_popover_win32(")
+        .expect("configure_floating_popover_win32");
+    let cfg_end = state_src[cfg_start..]
+        .find("pub(super) fn set_win32_window_cloaked(")
+        .map(|i| cfg_start + i)
+        .expect("end of configure_floating_popover_win32");
+    assert!(
+        state_src[cfg_start..cfg_end].contains("set_win32_window_cloaked(hwnd, true);"),
+        "configure_floating_popover_win32 must start new popover HWNDs cloaked"
+    );
+
+    let hide_start = state_src
+        .find("pub(super) fn hide_floating_popover(&mut self)")
+        .expect("hide_floating_popover");
+    let hide_end = state_src[hide_start..]
+        .find("pub(super) fn reveal_floating_popover_now(&mut self)")
+        .map(|i| hide_start + i)
+        .expect("end of hide_floating_popover");
+    assert!(
+        state_src[hide_start..hide_end].contains("set_win32_window_cloaked(hwnd, true);")
+            && state_src[hide_start..hide_end].contains("fp.pending_uncloak_deadline = None;"),
+        "hide_floating_popover must re-cloak HWND and clear pending_uncloak_deadline"
+    );
+
+    let open_start = loop_src
+        .find("UiIpcCmd::OpenFloatingPopover {")
+        .expect("OpenFloatingPopover arm");
+    let close_start = loop_src[open_start..]
+        .find("UiIpcCmd::CloseFloatingPopover =>")
+        .map(|i| open_start + i)
+        .expect("CloseFloatingPopover arm");
+    let open_arm = &loop_src[open_start..close_start];
+    assert!(
+        open_arm.contains("set_win32_window_cloaked(hwnd, true);")
+            && open_arm.contains("fp.pending_uncloak_deadline = Some(")
+            && open_arm.contains("show_floating_popover_noactivate(hwnd);")
+            && !open_arm.contains("bring_win32_window_to_front(fp.window.hwnd())"),
+        "OpenFloatingPopover must show cloaked without flashing or stealing focus before PopoverPainted"
+    );
+
+    assert!(
+        loop_src.contains("UiIpcCmd::PopoverPainted { seq } =>")
+            && loop_src.contains("st.reveal_floating_popover_now();")
+            && loop_src.contains("fp.pending_uncloak_deadline.is_none()"),
+        "windows_loop.rs must uncloak on PopoverPainted / deadline and guard auto-dismiss while cloaked"
+    );
+}
+
+
 

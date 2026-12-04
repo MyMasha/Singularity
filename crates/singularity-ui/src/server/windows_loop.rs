@@ -1005,18 +1005,23 @@ pub(super) fn run_windows_frameless_browser(
     event_loop.run(move |event, elwt, control_flow| {
         let now_tick = std::time::Instant::now();
         let all_minimized = windows.values().all(|st| st.was_minimized);
-        let has_loading_tab = windows
-            .values()
-            .any(|st| !st.was_minimized && !st.loading_tabs.is_empty());
+        let has_pending_popover_reveal = windows.values().any(|st| {
+            st.floating_popover
+                .as_ref()
+                .is_some_and(|fp| fp.visible && fp.pending_uncloak_deadline.is_some())
+        });
+        let has_loading_tab = has_pending_popover_reveal
+            || windows
+                .values()
+                .any(|st| !st.was_minimized && !st.loading_tabs.is_empty());
         let has_active_toast = windows
             .values()
             .any(|st| st.toast_overlay.as_ref().is_some_and(|t| t.is_active()));
         let has_auto_popup = windows.values().any(|st| {
             st.ext_popup.as_ref().is_some_and(|p| p.auto_dismiss)
-                || st
-                    .floating_popover
-                    .as_ref()
-                    .is_some_and(|fp| fp.visible && fp.auto_dismiss)
+                || st.floating_popover.as_ref().is_some_and(|fp| {
+                    fp.visible && (fp.auto_dismiss || fp.pending_uncloak_deadline.is_some())
+                })
         });
         let pump_ceiling_ms = compute_cef_pump_ceiling_ms(
             all_minimized,
@@ -1061,6 +1066,16 @@ pub(super) fn run_windows_frameless_browser(
             }
             Event::MainEventsCleared => {
                 let now = std::time::Instant::now();
+                for st in windows.values_mut() {
+                    if st.floating_popover.as_ref().is_some_and(|fp| {
+                        fp.visible
+                            && fp
+                                .pending_uncloak_deadline
+                                .is_some_and(|deadline| now >= deadline)
+                    }) {
+                        st.reveal_floating_popover_now();
+                    }
+                }
                 if has_active_toast {
                     tick_window_toasts(&mut windows, &shared_shell);
                 }
@@ -1103,6 +1118,18 @@ pub(super) fn run_windows_frameless_browser(
                         std::time::Instant::now() + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
                     if next_cef_pump > toast_deadline {
                         next_cef_pump = toast_deadline;
+                    }
+                }
+                for st in windows.values() {
+                    if let Some(deadline) = st
+                        .floating_popover
+                        .as_ref()
+                        .filter(|fp| fp.visible)
+                        .and_then(|fp| fp.pending_uncloak_deadline)
+                    {
+                        if next_cef_pump > deadline {
+                            next_cef_pump = deadline;
+                        }
                     }
                 }
                 *control_flow = if cef_guard.is_some() {
@@ -1246,7 +1273,7 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                     if let Some(ref fp) = st.floating_popover {
-                        if fp.visible && fp.auto_dismiss {
+                        if fp.visible && fp.auto_dismiss && fp.pending_uncloak_deadline.is_none() {
                             let inside_fp = is_win32_focus_inside_popup(
                                 fp.window.hwnd() as *mut core::ffi::c_void,
                             );
@@ -1296,6 +1323,7 @@ pub(super) fn run_windows_frameless_browser(
                                 fp.window_id == window_id
                                     && fp.visible
                                     && fp.auto_dismiss
+                                    && fp.pending_uncloak_deadline.is_none()
                                     && fp.opened_at.elapsed() >= Duration::from_millis(250)
                                     && !is_win32_focus_inside_popup(
                                         fp.window.hwnd() as *mut core::ffi::c_void,
@@ -1451,6 +1479,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }) || w.floating_popover.as_ref().is_some_and(|fp| {
                                     fp.visible
                                         && fp.auto_dismiss
+                                        && fp.pending_uncloak_deadline.is_none()
                                         && fp.opened_at.elapsed() >= Duration::from_millis(250)
                                 })
                             });
@@ -1483,6 +1512,7 @@ pub(super) fn run_windows_frameless_browser(
                                         .map(|fp| {
                                             fp.visible
                                                 && fp.auto_dismiss
+                                                && fp.pending_uncloak_deadline.is_none()
                                                 && fp.opened_at.elapsed()
                                                     >= Duration::from_millis(250)
                                                 && !is_win32_focus_inside_popup(
@@ -3244,15 +3274,24 @@ pub(super) fn run_windows_frameless_browser(
                                     fp.ready = true;
                                     if fp.visible {
                                         if let Some((kind, payload)) = fp.pending_open.take() {
+                                            if fp.pending_uncloak_deadline.is_some() {
+                                                fp.pending_uncloak_deadline = Some(
+                                                    std::time::Instant::now()
+                                                        + Duration::from_millis(350),
+                                                );
+                                            }
                                             dispatch_floating_popover_open(
                                                 &fp.browser,
                                                 &kind,
                                                 &payload,
+                                                fp.reveal_seq,
                                             );
                                         }
                                     } else {
                                         fp.pending_open = None;
+                                        fp.pending_uncloak_deadline = None;
                                         let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                        set_win32_window_cloaked(hwnd, true);
                                         let _ = fp.browser.set_visible(false);
                                         fp.window.set_visible(false);
                                         hide_floating_popover_win32(hwnd);
@@ -6410,6 +6449,8 @@ pub(super) fn run_windows_frameless_browser(
                                                     auto_dismiss: want_auto_dismiss,
                                                     current_kind: kind.clone(),
                                                     opened_at: std::time::Instant::now(),
+                                                    reveal_seq: 0,
+                                                    pending_uncloak_deadline: None,
                                                     pending_open: Some((
                                                         kind.clone(),
                                                         payload.clone(),
@@ -6424,6 +6465,13 @@ pub(super) fn run_windows_frameless_browser(
                                     }
 
                                     if let Some(ref mut fp) = st.floating_popover {
+                                        let was_visible_same_kind = fp.visible
+                                            && fp.current_kind == kind
+                                            && fp.pending_uncloak_deadline.is_none();
+                                        let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                        if !was_visible_same_kind {
+                                            set_win32_window_cloaked(hwnd, true);
+                                        }
                                         fp.window.set_inner_size(Size::Physical(
                                             tao::dpi::PhysicalSize::new(
                                                 phys_w.max(1) as u32,
@@ -6442,37 +6490,51 @@ pub(super) fn run_windows_frameless_browser(
                                         fp.auto_dismiss = want_auto_dismiss;
                                         fp.current_kind = kind.clone();
                                         fp.opened_at = std::time::Instant::now();
+                                        fp.reveal_seq = fp.reveal_seq.wrapping_add(1).max(1);
+                                        let reveal_seq = fp.reveal_seq;
+                                        let _ = fp.browser.set_visible(true);
+                                        if !was_visible_same_kind {
+                                            let timeout_ms = if fp.ready { 350 } else { 1200 };
+                                            fp.pending_uncloak_deadline = Some(
+                                                std::time::Instant::now()
+                                                    + Duration::from_millis(timeout_ms),
+                                            );
+                                            show_floating_popover_noactivate(hwnd);
+                                        } else if !want_auto_dismiss {
+                                            show_floating_popover_noactivate(hwnd);
+                                        }
                                         if fp.ready {
                                             fp.pending_open = None;
                                             dispatch_floating_popover_open(
                                                 &fp.browser,
                                                 &kind,
                                                 &payload,
+                                                reveal_seq,
                                             );
                                         } else {
                                             fp.pending_open = Some((kind.clone(), payload.clone()));
-                                            dispatch_floating_popover_open(
-                                                &fp.browser,
-                                                &kind,
-                                                &payload,
-                                            );
                                         }
-                                        let _ = fp.browser.set_visible(true);
-                                        if want_auto_dismiss {
-                                            fp.window.set_visible(true);
-                                            bring_win32_window_to_front(fp.window.hwnd());
-                                            fp.browser.focus();
-                                        } else {
-                                            show_floating_popover_noactivate(
-                                                fp.window.hwnd() as *mut core::ffi::c_void,
-                                            );
-                                        }
+                                        next_cef_pump = std::time::Instant::now();
                                     }
                                 }
                             }
                             UiIpcCmd::CloseFloatingPopover => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.hide_floating_popover();
+                                }
+                            }
+                            UiIpcCmd::PopoverPainted { seq } => {
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    let should_reveal = st.floating_popover.as_ref().is_some_and(
+                                        |fp| {
+                                            fp.visible
+                                                && fp.pending_uncloak_deadline.is_some()
+                                                && (seq == 0 || seq == fp.reveal_seq)
+                                        },
+                                    );
+                                    if should_reveal {
+                                        st.reveal_floating_popover_now();
+                                    }
                                 }
                             }
                             UiIpcCmd::PopoverAction {

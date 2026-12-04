@@ -339,6 +339,10 @@ pub(super) enum UiIpcCmd {
         payload: serde_json::Value,
     },
     CloseFloatingPopover,
+    PopoverPainted {
+        #[serde(default)]
+        seq: u64,
+    },
     PopoverAction {
         action: String,
         #[serde(default)]
@@ -525,6 +529,8 @@ pub(super) struct FloatingPopoverState {
     pub(super) auto_dismiss: bool,
     pub(super) current_kind: String,
     pub(super) opened_at: std::time::Instant,
+    pub(super) reveal_seq: u64,
+    pub(super) pending_uncloak_deadline: Option<std::time::Instant>,
     pub(super) pending_open: Option<(String, serde_json::Value)>,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
@@ -660,6 +666,35 @@ pub(super) fn configure_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             core::mem::size_of::<u32>() as u32,
         );
     }
+    set_win32_window_cloaked(hwnd, true);
+}
+
+/// Cloaks or uncloaks a top-level Win32 window via DWM (`DWMWA_CLOAK = 13`).
+/// While cloaked, Chromium CEF still runs `requestAnimationFrame` and paints its GPU frame
+/// off-screen without flashing an empty black window on desktop until the first frame is ready.
+pub(super) fn set_win32_window_cloaked(hwnd: *mut core::ffi::c_void, cloaked: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    let val: u32 = u32::from(cloaked);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 pub(super) fn show_floating_popover_noactivate(hwnd: *mut core::ffi::c_void) {
@@ -738,10 +773,21 @@ pub(super) fn dispatch_floating_popover_open(
     browser: &CefBrowserHandle,
     kind: &str,
     payload: &serde_json::Value,
+    reveal_seq: u64,
 ) {
+    let mut enriched = match payload {
+        serde_json::Value::Object(map) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::json!({}),
+    };
+    if let serde_json::Value::Object(ref mut map) = enriched {
+        map.insert(
+            "__reveal_seq".to_string(),
+            serde_json::Value::Number(reveal_seq.into()),
+        );
+    }
     if let (Ok(kind_json), Ok(payload_json)) = (
         serde_json::to_string(kind),
-        serde_json::to_string(payload),
+        serde_json::to_string(&enriched),
     ) {
         let js = format!(
             "(function(k,p){{try{{if(typeof window.__sgOpenPopover==='function'){{window.__sgOpenPopover(k,p);}}else{{window.__sgPendingPopover={{kind:k,payload:p}};}}}}catch(_){{}}}})({},{});",
@@ -1088,14 +1134,36 @@ impl BrowserWindowState {
         if let Some(ref mut fp) = self.floating_popover {
             let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
             let os_visible = !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 };
-            if fp.visible || os_visible {
+            if fp.visible || os_visible || fp.pending_uncloak_deadline.is_some() {
                 fp.visible = false;
                 fp.pending_open = None;
+                fp.pending_uncloak_deadline = None;
+                set_win32_window_cloaked(hwnd, true);
                 fp.browser
                     .evaluate_script("window.__sgClosePopover && window.__sgClosePopover();");
                 let _ = fp.browser.set_visible(false);
                 fp.window.set_visible(false);
                 hide_floating_popover_win32(hwnd);
+            }
+        }
+    }
+
+    pub(super) fn reveal_floating_popover_now(&mut self) {
+        if let Some(ref mut fp) = self.floating_popover {
+            if !fp.visible {
+                return;
+            }
+            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+            fp.pending_open = None;
+            fp.pending_uncloak_deadline = None;
+            fp.opened_at = std::time::Instant::now();
+            set_win32_window_cloaked(hwnd, false);
+            if fp.auto_dismiss {
+                fp.window.set_visible(true);
+                super::win32_native::bring_win32_window_to_front(fp.window.hwnd());
+                fp.browser.focus();
+            } else {
+                show_floating_popover_noactivate(hwnd);
             }
         }
     }

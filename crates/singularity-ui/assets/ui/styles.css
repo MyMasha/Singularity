@@ -4840,6 +4840,16 @@ body.popover-mode #floating-popover-root {
     transform: translateY(0) scaleY(1);
   }
 }
+@keyframes sgPopRevealNative {
+  from {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 .sg-pop-shell {
   display: flex;
   flex-direction: column;
@@ -4850,8 +4860,12 @@ body.popover-mode #floating-popover-root {
   transform-origin: top right;
   animation: sgPopDrop 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+body.popover-mode .sg-pop-shell {
+  animation: sgPopRevealNative 0.11s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
 @media (prefers-reduced-motion: reduce) {
-  .sg-pop-shell { animation: none; }
+  .sg-pop-shell,
+  body.popover-mode .sg-pop-shell { animation: none; }
 }
 .sg-pop-header {
   display: flex;

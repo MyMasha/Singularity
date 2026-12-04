@@ -8210,4 +8210,75 @@ const runPromptCase = async (actionFn) => {{
     );
 }
 
+#[test]
+fn test_floating_popover_notify_painted_and_no_opacity_zero_flash() {
+    let js = app_js();
+    let css = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/styles.css"),
+    )
+    .expect("read styles.css")
+    .replace("\r\n", "\n");
+
+    let notify_fn = slice_between(
+        &js,
+        "function notifyPopoverPainted(revealSeq, renderSeq) {",
+        "async function renderPopoverContent(root, kind, payload) {",
+    );
+    assert!(
+        js.contains("root.replaceChildren(card);\n        notifyPopoverPainted(p.__reveal_seq, mySeq);")
+            && js.contains("upgradeAllNativeSelects(root);\n      notifyPopoverPainted(p.__reveal_seq, mySeq);"),
+        "app.js must call notifyPopoverPainted after committing DOM for both update_prompt and standard popovers"
+    );
+
+    let reveal_anim = slice_between(&css, "@keyframes sgPopRevealNative {", ".sg-pop-shell {");
+    assert!(
+        reveal_anim.contains("opacity: 1;")
+            && !reveal_anim.contains("opacity: 0")
+            && css.contains("body.popover-mode .sg-pop-shell {\n  animation: sgPopRevealNative"),
+        "native popover mode must animate with opacity: 1 so the popup never appears as an empty dark box before content fades in"
+    );
+
+    let probe = format!(
+        r#"
+const IS_POPOVER_MODE = true;
+const hasNativeIpc = () => true;
+let popoverRenderSeq = 1;
+const sent = [];
+const sendNativeIpc = (msg) => sent.push(msg);
+const rafQueue = [];
+global.requestAnimationFrame = (cb) => rafQueue.push(cb);
+
+{notify_fn}
+
+// 1. Fresh render sends popover_painted only after 2 rAF ticks
+notifyPopoverPainted(42, 1);
+if (sent.length !== 0) throw new Error("Must wait for 2 rAF frames before notifying");
+rafQueue.shift()();
+if (sent.length !== 0) throw new Error("Must wait for second rAF frame before notifying");
+rafQueue.shift()();
+if (sent.length !== 1 || sent[0].cmd !== "popover_painted" || sent[0].seq !== 42) {{
+  throw new Error("Expected popover_painted seq=42, got " + JSON.stringify(sent));
+}}
+
+// 2. Stale render aborted if popoverRenderSeq advances before second rAF
+notifyPopoverPainted(43, 1);
+popoverRenderSeq = 2;
+while (rafQueue.length) rafQueue.shift()();
+if (sent.length !== 1) {{
+  throw new Error("Stale render must not emit popover_painted, got " + JSON.stringify(sent));
+}}
+"#
+    );
+
+    let output = run_node_script(&probe)
+        .expect("node must be available to run popover painted handshake test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for notifyPopoverPainted failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
