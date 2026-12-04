@@ -5,8 +5,21 @@
 
 use singularity_ui::SINGULARITY_UI_HTML;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+
+fn run_node_script(script: &str) -> std::io::Result<Output> {
+    let mut child = Command::new("node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())?;
+    }
+    child.wait_with_output()
+}
 
 fn read_ui_asset(rel: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
@@ -307,7 +320,7 @@ const syncViewportToActiveTab = () => {{}};
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for reopenLastClosedTab failed:\nstdout: {}\nstderr: {}",
@@ -735,7 +748,7 @@ const persistOpenTabsIfEnabled = (d) => {{ if (d === false) persistCalls++; }};
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for openUrlInSplitRight failed:\nstdout: {}\nstderr: {}",
@@ -1458,7 +1471,7 @@ for (const [actual, expected] of cases) {{
 }}
 "#
     );
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-06 failed:\nstdout: {}\nstderr: {}",
@@ -1548,7 +1561,7 @@ const document = {{
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-26 failed:\nstdout: {}\nstderr: {}",
@@ -1677,7 +1690,7 @@ const window = {{
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-01 failed:\nstdout: {}\nstderr: {}",
@@ -1821,7 +1834,7 @@ if (document.listenerCount("keydown", true) !== 0) throw new Error("Disconnected
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-05 failed:\nstdout: {}\nstderr: {}",
@@ -1932,7 +1945,7 @@ if (els["v3-popover-panel"].classList.contains("open") || els["v3-overlay-scrim"
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-07 failed:\nstdout: {}\nstderr: {}",
@@ -2040,7 +2053,7 @@ if (popEl.style.bottom !== "auto" || popEl.style.top !== "88px") {{
 }}
 "#
     );
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-11 failed:\nstdout: {}\nstderr: {}",
@@ -2162,7 +2175,7 @@ if (barOpen !== false || editingGroupId !== null) {{
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-16 failed:\nstdout: {}\nstderr: {}",
@@ -2382,7 +2395,7 @@ if (prevented2 || stopped2 || syncCalls.length !== 2) {{
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-02 custom select failed:\nstdout: {}\nstderr: {}",
@@ -2546,7 +2559,7 @@ if (reopened.length !== 1 || !reopened[0].payload.__patch_zoom_only || reopened[
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-14 failed:\nstdout: {}\nstderr: {}",
@@ -2782,7 +2795,7 @@ if (!telemetryCleaned.includes(41)) throw new Error("removeDetachedTabFromList m
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-17 failed:\nstdout: {}\nstderr: {}",
@@ -3107,7 +3120,7 @@ const apiJson = async (url) => {{
 "#
     );
 
-    if let Ok(output) = Command::new("node").arg("-e").arg(&probe).output() {
+    if let Ok(output) = run_node_script(&probe) {
         assert!(
             output.status.success(),
             "Node behavioral test for BUG-18 failed:\nstdout: {}\nstderr: {}",
@@ -3270,10 +3283,7 @@ if (mainHandled.length !== 1 || mainHandled[0].action !== "show_toast" || toastM
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-24 behavioral test");
     assert!(
         output.status.success(),
@@ -3603,10 +3613,7 @@ if (stage.classList.contains("open") || imageViewerClosedCount !== 5) {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-12 behavioral test");
     assert!(
         output.status.success(),
@@ -3896,10 +3903,7 @@ if (dispatchKeybindCommand("nonexistent.command.id") !== false) {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-13 behavioral test");
     assert!(
         output.status.success(),
@@ -4054,10 +4058,7 @@ if (refreshSelectCalls < 6 || syncInsetsCalls < 6) {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-15 behavioral test");
     assert!(
         output.status.success(),
@@ -4443,10 +4444,7 @@ async function apiJson(url, method, payload) {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-19 behavioral test");
     assert!(
         output.status.success(),
@@ -4667,10 +4665,7 @@ if (!closedTabs.includes(2)) throw new Error("media_control close did not close 
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-20 behavioral test");
     assert!(
         output.status.success(),
@@ -5029,10 +5024,7 @@ if (!offEnabled || offEnabled.body.val !== "false") {{
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run BUG-27 behavioral test");
     assert!(
         output.status.success(),
@@ -5266,10 +5258,7 @@ if (tabs.map(t => t.id).join(",") !== "2,4,5" || tabs[1].pinned !== false) {{
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-01 behavioral test");
     assert!(
         output.status.success(),
@@ -5529,10 +5518,7 @@ assertEq(openedUrls[0].url, "https://example.com", "opened URL matches bookmark"
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-03 behavioral test");
     assert!(
         output.status.success(),
@@ -5778,10 +5764,7 @@ const wait = (ms) => new Promise(r => setTimeout(r, ms));
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-05 behavioral test");
     assert!(
         output.status.success(),
@@ -6235,10 +6218,7 @@ async function apiPost(url, payload) {{
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-09 behavioral test");
     assert!(
         output.status.success(),
@@ -6581,10 +6561,7 @@ assert.strictEqual(audioBtn1.style.display, "none", "unmuted + silent tab hides 
         audio_js_json = serde_json::to_string(audio_observer_js).unwrap()
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-02 behavioral test");
     assert!(
         output.status.success(),
@@ -6856,10 +6833,7 @@ const sendPopoverAction = (action, payload, close) => popoverActions.push({{ act
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-04 behavioral test");
     assert!(
         output.status.success(),
@@ -7114,10 +7088,7 @@ if (els["btn-addr-zoom"].style.display !== "none") {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-11 behavioral test");
     assert!(
         output.status.success(),
@@ -7275,10 +7246,7 @@ for (const [ev, expected] of cases) {{
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-14 behavioral test");
     assert!(
         output.status.success(),
@@ -7603,10 +7571,7 @@ assert.strictEqual(els["clear-data-modal"].classList.contains("open"), false, "E
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-07 behavioral test");
     assert!(
         output.status.success(),
@@ -7795,10 +7760,7 @@ if (iframeEnv.userEl.value !== "" || iframeEnv.pwEl.value !== "") {{
         autofill_script_json = serde_json::to_string(autofill_js.as_str()).unwrap()
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-10 behavioral test");
     assert!(
         output.status.success(),
@@ -7945,10 +7907,7 @@ let mainMenuZoomSyncPendingAt = 0;
 "##
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-12 behavioral test");
     assert!(
         output.status.success(),
@@ -8241,10 +8200,7 @@ const runPromptCase = async (actionFn) => {{
 "#
     );
 
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(&probe)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run FEAT-13 behavioral test");
     assert!(
         output.status.success(),
