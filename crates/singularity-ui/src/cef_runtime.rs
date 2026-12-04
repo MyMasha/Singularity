@@ -8719,9 +8719,9 @@ impl Drop for CookieListFinalize {
     }
 }
 
+// Metadata-only CEF cookie visitor for `/api/privacy/cookies`.
+// SECURITY: NEVER reads `c.value`; only collects domain, name, path, flags, and expiry.
 wrap_cookie_visitor! {
-    /// Metadata-only CEF cookie visitor for `/api/privacy/cookies`.
-    /// SECURITY: NEVER reads `c.value`; only collects domain, name, path, flags, and expiry.
     struct SingularityCookieVisitor {
         fin: Arc<CookieListFinalize>,
     }
