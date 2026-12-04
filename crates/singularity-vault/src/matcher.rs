@@ -388,19 +388,19 @@ pub fn extract_etld_plus_one(input: &str) -> Option<String> {
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let (m, n) = (p.len(), t.len());
+    let n = t.len();
     let mut dp = vec![false; n + 1];
     let mut next = vec![false; n + 1];
     dp[0] = true;
-    for i in 0..m {
-        if p[i] == '*' {
+    for &pat_ch in &p {
+        if pat_ch == '*' {
             for j in 1..=n {
                 dp[j] = dp[j] || dp[j - 1];
             }
         } else {
             next.fill(false);
             for j in 1..=n {
-                if p[i] == '?' || p[i].eq_ignore_ascii_case(&t[j - 1]) {
+                if pat_ch == '?' || pat_ch.eq_ignore_ascii_case(&t[j - 1]) {
                     next[j] = dp[j - 1];
                 }
             }
@@ -615,7 +615,6 @@ fn simple_regex_match_budgeted(
 
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
-    let m = tokens.len();
 
     let mut reachable = if anchored_start {
         let mut r = vec![false; n + 1];
@@ -627,14 +626,13 @@ fn simple_regex_match_budgeted(
 
     let mut next = vec![false; n + 1];
     let token_step_cost = 1 + (n / 32);
-    for ti in 0..m {
+    for (atom, quant) in &tokens {
         if *remaining_steps < token_step_cost {
             *remaining_steps = 0;
             return false;
         }
         *remaining_steps -= token_step_cost;
 
-        let (ref atom, ref quant) = tokens[ti];
         next.fill(false);
         match quant {
             Quant::One => {
@@ -708,10 +706,7 @@ fn is_web_scheme_compatible_ref(stored: &ParsedUriRef<'_>, target: &ParsedUriRef
         _ => return false,
     };
     // Never downgrade an HTTPS-stored credential to an insecure HTTP target URL
-    if stored_scheme == "https" && target_scheme == "http" {
-        return false;
-    }
-    true
+    !(stored_scheme == "https" && target_scheme == "http")
 }
 
 fn matches_uri_rule_with_parsed_target(

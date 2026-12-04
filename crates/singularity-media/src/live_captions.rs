@@ -300,7 +300,7 @@ pub fn downsample_interleaved_stereo_to_16khz_mono(
     }
 
     // Exact integer downsampling fast path (e.g., 48 kHz -> 16 kHz = 3:1, 32 kHz -> 16 kHz = 2:1)
-    if src_sample_rate_hz % VAD_SAMPLE_RATE_HZ == 0 {
+    if src_sample_rate_hz.is_multiple_of(VAD_SAMPLE_RATE_HZ) {
         let step = (src_sample_rate_hz / VAD_SAMPLE_RATE_HZ) as usize;
         let out_len = (stereo_frames / step).min(MAX_DOWNSAMPLED_MONO_FRAMES);
         let mut out = Vec::with_capacity(out_len);

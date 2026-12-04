@@ -134,7 +134,7 @@ impl LocalWireGuardKeypair {
             hasher.update(b"WireGuard v1 -- Singularity Directional Transport KDF:");
             hasher.update(label);
             hasher.update(ephemeral_salt);
-            hasher.update(&shared_secret);
+            hasher.update(shared_secret);
             if let Some(psk) = pq_psk {
                 hasher.update(b":PQ-PSK-MLKEM1024:");
                 hasher.update(psk);

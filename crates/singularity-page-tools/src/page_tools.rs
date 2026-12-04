@@ -560,7 +560,7 @@ impl NotesStore {
                 n.trashed_unix.is_none()
                     && n.source_url
                         .as_deref()
-                        .map_or(false, |u| u.trim().eq_ignore_ascii_case(target))
+                        .is_some_and(|u| u.trim().eq_ignore_ascii_case(target))
             })
             .collect()
     }
@@ -589,7 +589,7 @@ impl NotesStore {
                     || n.tags.iter().any(|t| matches_field(t))
                     || n.source_url
                         .as_deref()
-                        .map_or(false, matches_field)
+                        .is_some_and(matches_field)
             })
             .collect()
     }
@@ -651,8 +651,8 @@ fn render_safe_markdown_html_depth(markdown: &str, depth: usize) -> String {
         }
 
         // Fenced code block ```lang
-        if trimmed.starts_with("```") {
-            let lang = trimmed[3..].trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let lang = rest.trim();
             let safe_lang: String = lang
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -1591,7 +1591,9 @@ pub struct ExtractedArticle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ReaderTheme {
+    #[default]
     OledBlack,
     Slate,
     Sepia,
@@ -1599,11 +1601,6 @@ pub enum ReaderTheme {
     WcagAaa,
 }
 
-impl Default for ReaderTheme {
-    fn default() -> Self {
-        Self::OledBlack
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReaderRenderOptions {
@@ -1832,7 +1829,7 @@ impl ReaderModeExtractor {
              pre{{padding:1rem;overflow-x:auto;border:1px solid var(--border);}}\
              img{{max-width:100%;height:auto;border-radius:8px;}}\
              {focus_css}\
-             </style></head><body data-theme=\"{theme_name}\">{focus_div}\
+             </style></head><body data-theme=\"{theme_name:?}\">{focus_div}\
              <main class=\"reader-shell\">\
              <header><h1>{title}</h1><div class=\"meta\">{byline}<span>{words} words · {mins} min read</span></div></header>\
              {toc}\
@@ -1850,7 +1847,7 @@ impl ReaderModeExtractor {
             lh = opts.line_height.clamp(1.2, 2.6),
             mw = opts.max_width_ch.clamp(40, 100),
             focus_css = focus_css,
-            theme_name = format!("{:?}", opts.theme),
+            theme_name = opts.theme,
             focus_div = focus_div,
             byline = byline_html,
             words = article.word_count,
@@ -2529,8 +2526,8 @@ pub fn build_text_fragment_url(
             let unique = occurrences[1..].iter().all(|&other_pos| {
                 let ob = page_text[..other_pos].trim_end();
                 let oa = page_text[other_pos + sel.len()..].trim_start();
-                let p_match = p.as_deref().map_or(true, |pw| ob.ends_with(pw));
-                let s_match = s.as_deref().map_or(true, |sw| oa.starts_with(sw));
+                let p_match = p.as_deref().is_none_or(|pw| ob.ends_with(pw));
+                let s_match = s.as_deref().is_none_or(|sw| oa.starts_with(sw));
                 !(p_match && s_match)
             });
 
@@ -3254,8 +3251,8 @@ impl<'a> XmlTreeParser<'a> {
                     .find("?>")
                     .ok_or_else(|| PageToolsError::InvalidXml("unterminated PI".into()))?;
                 self.pos += end + 2;
-            } else if rest.starts_with("<!--") {
-                let end = rest[4..]
+            } else if let Some(comment_rest) = rest.strip_prefix("<!--") {
+                let end = comment_rest
                     .find("-->")
                     .ok_or_else(|| PageToolsError::InvalidXml("unterminated comment".into()))?;
                 self.pos += 4 + end + 3;
@@ -3320,17 +3317,17 @@ impl<'a> XmlTreeParser<'a> {
                         )));
                     }
                     break;
-                } else if rest.starts_with("<!--") {
-                    let end = rest[4..]
+                } else if let Some(comment_rest) = rest.strip_prefix("<!--") {
+                    let end = comment_rest
                         .find("-->")
                         .ok_or_else(|| PageToolsError::InvalidXml("unterminated comment".into()))?;
-                    children.push(XmlNode::Comment(rest[4..4 + end].to_string()));
+                    children.push(XmlNode::Comment(comment_rest[..end].to_string()));
                     self.pos += 4 + end + 3;
-                } else if rest.starts_with("<![CDATA[") {
-                    let end = rest[9..]
+                } else if let Some(cdata_rest) = rest.strip_prefix("<![CDATA[") {
+                    let end = cdata_rest
                         .find("]]>")
                         .ok_or_else(|| PageToolsError::InvalidXml("unterminated CDATA".into()))?;
-                    children.push(XmlNode::CData(rest[9..9 + end].to_string()));
+                    children.push(XmlNode::CData(cdata_rest[..end].to_string()));
                     self.pos += 9 + end + 3;
                 } else if rest.starts_with('<') {
                     children.push(XmlNode::Element(self.parse_element()?));
@@ -3659,12 +3656,12 @@ pub fn compute_line_diff(left: &str, right: &str) -> Vec<DiffLine> {
     }
 
     let mut out = Vec::with_capacity(a.len().max(b.len()));
-    for i in 0..prefix {
+    for (i, line) in a.iter().enumerate().take(prefix) {
         out.push(DiffLine {
             kind: DiffLineKind::Equal,
             left_line: Some(i + 1),
             right_line: Some(i + 1),
-            text: a[i].to_string(),
+            text: line.to_string(),
         });
     }
 

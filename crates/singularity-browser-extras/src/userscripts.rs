@@ -36,19 +36,16 @@ fn unix_now() -> u64 {
 /// Execution timing corresponding to `@run-at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum RunAt {
     DocumentStart,
     DocumentBody,
+    #[default]
     DocumentEnd,
     DocumentIdle,
     ContextMenu,
 }
 
-impl Default for RunAt {
-    fn default() -> Self {
-        Self::DocumentEnd
-    }
-}
 
 impl RunAt {
     pub fn parse(raw: &str) -> Self {
@@ -308,11 +305,10 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
                     meta.download_url = Some(val.to_string());
                 }
             }
-            "homepageURL" | "homepage" | "website" | "source" => {
-                if meta.homepage_url.is_none() && !val.is_empty() {
+            "homepageURL" | "homepage" | "website" | "source"
+                if meta.homepage_url.is_none() && !val.is_empty() => {
                     meta.homepage_url = Some(val.to_string());
                 }
-            }
             _ => {}
         }
     }
@@ -1133,7 +1129,7 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
         allowed_hosts.push(h.as_str());
     }
     for h in &record.granted_connect_hosts {
-        if !allowed_hosts.iter().any(|&x| x == h.as_str()) {
+        if !allowed_hosts.contains(&h.as_str()) {
             allowed_hosts.push(h.as_str());
         }
     }
@@ -1795,7 +1791,7 @@ impl UserscriptManager {
             .values()
             .filter(|rec| {
                 rec.enabled
-                    && run_at.map_or(true, |r| rec.meta.run_at == r)
+                    && run_at.is_none_or(|r| rec.meta.run_at == r)
                     && prepared.matches_meta(&rec.meta, is_main_frame)
             })
             .collect()

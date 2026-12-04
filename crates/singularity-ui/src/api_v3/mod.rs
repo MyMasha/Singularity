@@ -97,7 +97,7 @@ use routes_browsing::{parse_remote_search_suggestions, validate_remote_suggest_u
 
 const MAX_STAGE_REVIEW_CRX_BYTES: u64 = 32 * 1024 * 1024;
 
-type CefDownloadControlHook = Arc<dyn Fn(u32, &str) + Send + Sync>;
+pub type CefDownloadControlHook = Arc<dyn Fn(u32, &str) + Send + Sync>;
 type DownloadFsHook = Arc<dyn Fn(&str, &[String], &[String]) -> Result<(), String> + Send + Sync>;
 type DownloadOpenDirHook = Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
 
@@ -108,7 +108,7 @@ static DOWNLOAD_OPEN_DIR_HOOK: OnceLock<DownloadOpenDirHook> = OnceLock::new();
 
 /// Registers the live CEF download control callback (`(cef_download_id, action)` where `action`
 /// is `"pause" | "resume" | "cancel"`). Called by `windows_loop.rs` on Windows startup.
-pub fn register_cef_download_control_hook(cb: Arc<dyn Fn(u32, &str) + Send + Sync>) {
+pub fn register_cef_download_control_hook(cb: CefDownloadControlHook) {
     let _ = CEF_DOWNLOAD_CONTROL_HOOK.set(cb);
 }
 
@@ -344,10 +344,8 @@ fn verify_safe_local_path(
                     return Err("Only local drive paths are permitted.".to_string());
                 }
             }
-            Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted.".to_string());
-                }
+            Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
+                return Err("Alternate data streams are not permitted.".to_string());
             }
             _ => {}
         }
@@ -479,7 +477,7 @@ fn invoke_open_download_file(
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to open file: {}", e))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -488,7 +486,7 @@ fn invoke_open_download_file(
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to open file: {}", e))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -514,7 +512,7 @@ fn invoke_reveal_download_file(
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to reveal file: {}", e))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -524,7 +522,7 @@ fn invoke_reveal_download_file(
             .arg(parent)
             .spawn()
             .map_err(|e| format!("Failed to reveal file: {}", e))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -551,7 +549,7 @@ fn invoke_open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> 
             .arg(&canon)
             .spawn()
             .map_err(|e| format!("Failed to open downloads folder: {}", e))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -1658,7 +1656,7 @@ pub(crate) fn try_handle_v3_route(
 /// Dispatches all v3.0 API routes with optional `ServerConfig` so every `/api/vault/*` route
 /// enforces auto-lock synchronization, activity touch, and `vault_op_lock` serialization
 /// matching `server.rs`'s strict lock hierarchy (`vault_op_lock -> shell_mutex -> vault_session_cache`).
-
+///
 /// Dispatches all v3.0 API routes across all 10 domains with optional [`ServerConfig`] so
 /// vault-mutating routes can persist the encrypted vault off-lock and sync the unlocked hint.
 ///

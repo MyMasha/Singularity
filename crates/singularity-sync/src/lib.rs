@@ -357,7 +357,7 @@ impl SingularitySyncEngine {
                 )
             },
         )?;
-        let local_signing_key = SigningKey::from_bytes(&*seed_arr);
+        let local_signing_key = SigningKey::from_bytes(&seed_arr);
         let pubkey_hex = hex::encode(local_signing_key.verifying_key().as_bytes());
 
         if let Some(existing) = state.device_registry.get(&state.local_device_id) {
@@ -430,7 +430,7 @@ impl SingularitySyncEngine {
         }
 
         let seed_bytes = Zeroizing::new(self.local_signing_key.to_bytes());
-        let seed_hex = Zeroizing::new(hex::encode(&*seed_bytes));
+        let seed_hex = Zeroizing::new(hex::encode(*seed_bytes));
         drop(seed_bytes);
 
         let state_ref = PersistedSyncStateRef {

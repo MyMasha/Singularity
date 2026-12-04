@@ -811,6 +811,7 @@ impl TabSuspensionManager {
     /// Two-stage lifecycle tick:
     /// - Stage 1 (`BackgroundWarm -> FrozenZeroCpu`) after `freeze_timeout_seconds`.
     /// - Stage 2 (`FrozenZeroCpu -> SuspendedFrozen`) after `discard_timeout_seconds`.
+    ///
     /// Returns `(newly_soft_frozen, newly_discarded)`.
     pub fn tick_two_stage_lifecycle(
         &mut self,

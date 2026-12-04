@@ -142,7 +142,7 @@ pub(super) fn record_favicon_miss_in_ram(key: &str) {
         if !map.contains_key(key) && map.len() >= MAX_RAM_FAVICON_MISSES {
             map.retain(|_, ts| now.saturating_duration_since(*ts).as_secs() < FAVICON_MISS_TTL_SECS);
             if map.len() >= MAX_RAM_FAVICON_MISSES {
-                let evict_count = map.len().min(64).max(1);
+                let evict_count = map.len().clamp(1, 64);
                 let victims: Vec<String> = {
                     let mut by_age: Vec<(Instant, &str)> =
                         map.iter().map(|(k, ts)| (*ts, k.as_str())).collect();
@@ -242,9 +242,7 @@ fn wait_for_favicon_singleflight(entry: &InFlightFaviconEntry) -> InFlightFavico
         if let Some(ref res) = *guard {
             return res.as_ref().map(|(b, ct)| (Arc::clone(b), *ct));
         }
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return None;
-        };
+        let rem = deadline.checked_duration_since(Instant::now())?;
         if rem.is_zero() {
             return None;
         }
@@ -265,7 +263,7 @@ static FAVICON_PRUNE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn maybe_prune_favicon_cache(favicons_dir: &std::path::Path) {
     let writes = FAVICON_WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
-    if writes % FAVICON_PRUNE_INTERVAL != 0 {
+    if !writes.is_multiple_of(FAVICON_PRUNE_INTERVAL) {
         return;
     }
     if FAVICON_PRUNE_IN_PROGRESS
@@ -311,9 +309,7 @@ pub(super) fn try_acquire_favicon_fetch_slot() -> Option<FaviconFetchGuard> {
             *active += 1;
             return Some(FaviconFetchGuard);
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return None;
-        };
+        let remaining = deadline.checked_duration_since(Instant::now())?;
         if remaining.is_zero() {
             return None;
         }

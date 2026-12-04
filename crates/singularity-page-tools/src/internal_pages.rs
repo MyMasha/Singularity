@@ -4705,16 +4705,18 @@ mod tests {
 
     #[test]
     fn test_render_all_25_interactive_oled_pages_and_xss_hardening() {
-        let mut ctx = InternalPageContext::default();
-        ctx.api_token = "tok_test_12345".into();
-        ctx.cert_error = Some(CertErrorContext {
-            target_url: "https://evil.test/<script>alert(1)</script>".into(),
-            host: "evil.test\"><script>alert(1)</script>".into(),
-            error_code: "ERR_CERT_REVOKED".into(),
-            issuer: "Evil CA </script><img src=x onerror=alert(1)>".into(),
-            valid_range: "2020-2021".into(),
-            spki_sha256: "deadbeef".into(),
-        });
+        let mut ctx = InternalPageContext {
+            api_token: "tok_test_12345".into(),
+            cert_error: Some(CertErrorContext {
+                target_url: "https://evil.test/<script>alert(1)</script>".into(),
+                host: "evil.test\"><script>alert(1)</script>".into(),
+                error_code: "ERR_CERT_REVOKED".into(),
+                issuer: "Evil CA </script><img src=x onerror=alert(1)>".into(),
+                valid_range: "2020-2021".into(),
+                spki_sha256: "deadbeef".into(),
+            }),
+            ..Default::default()
+        };
 
         let rendered_slugs = [
             "urls",
@@ -4817,19 +4819,21 @@ mod tests {
 
     #[test]
     fn test_csp_nonce_isolation_and_postmessage_relay_hardening() {
-        let mut ctx = InternalPageContext::default();
-        ctx.api_token = "super_secret_token_xyz".into();
-        ctx.api_base_url = "http://127.0.0.1:41901".into();
-        ctx.csp_nonce = Some("nonceAbc123XYZ".into());
-        ctx.sandboxed_iframe_relay = true;
-        ctx.cert_error = Some(CertErrorContext {
-            target_url: "https://evil.test/__CSP_NONCE__".into(),
-            host: "__CSP_NONCE__.evil.test".into(),
-            error_code: "ERR_CERT_INVALID".into(),
-            issuer: "Issuer __CSP_NONCE__".into(),
-            valid_range: "2026".into(),
-            spki_sha256: "abc".into(),
-        });
+        let ctx = InternalPageContext {
+            api_token: "super_secret_token_xyz".into(),
+            api_base_url: "http://127.0.0.1:41901".into(),
+            csp_nonce: Some("nonceAbc123XYZ".into()),
+            sandboxed_iframe_relay: true,
+            cert_error: Some(CertErrorContext {
+                target_url: "https://evil.test/__CSP_NONCE__".into(),
+                host: "__CSP_NONCE__.evil.test".into(),
+                error_code: "ERR_CERT_INVALID".into(),
+                issuer: "Issuer __CSP_NONCE__".into(),
+                valid_range: "2026".into(),
+                spki_sha256: "abc".into(),
+            }),
+            ..Default::default()
+        };
 
         let html = render_internal_page_html("cert-error", &ctx).unwrap();
         // Explicit CSP nonce is rendered into CSP meta and script tag
@@ -4849,10 +4853,12 @@ mod tests {
 
     #[test]
     fn test_render_downloads_page_brave_chrome_ui_and_csp() {
-        let mut ctx = InternalPageContext::default();
-        ctx.language = "fr".into();
-        ctx.api_token = "dl_tok_test".into();
-        ctx.csp_nonce = Some("dlNonce99".into());
+        let mut ctx = InternalPageContext {
+            language: "fr".into(),
+            api_token: "dl_tok_test".into(),
+            csp_nonce: Some("dlNonce99".into()),
+            ..Default::default()
+        };
 
         let html = render_internal_page_html("browser://downloads", &ctx)
             .expect("browser://downloads must render instead of 404");
@@ -4885,10 +4891,12 @@ mod tests {
 
     #[test]
     fn test_render_history_page_brave_chrome_ui_and_csp() {
-        let mut ctx = InternalPageContext::default();
-        ctx.language = "fr".into();
-        ctx.api_token = "hist_tok_test".into();
-        ctx.csp_nonce = Some("histNonce42".into());
+        let mut ctx = InternalPageContext {
+            language: "fr".into(),
+            api_token: "hist_tok_test".into(),
+            csp_nonce: Some("histNonce42".into()),
+            ..Default::default()
+        };
 
         let html = render_internal_page_html("browser://history", &ctx)
             .expect("browser://history must render instead of returning None");
@@ -4928,9 +4936,11 @@ mod tests {
 
     #[test]
     fn test_fix18_history_purge_uses_delete_range_and_downloads_uses_toggle_auto_open() {
-        let mut ctx = InternalPageContext::default();
-        ctx.language = "en".into();
-        ctx.api_token = "tok_fix18".into();
+        let ctx = InternalPageContext {
+            language: "en".into(),
+            api_token: "tok_fix18".into(),
+            ..Default::default()
+        };
 
         let hist_html = render_internal_page_html("browser://history", &ctx)
             .expect("browser://history must render");
@@ -4997,9 +5007,11 @@ mod tests {
         assert!(matches!(neutralized, Cow::Owned(_)));
         assert_eq!(neutralized.as_ref(), "<div>&#95;_CSP_NONCE__</div>");
 
-        let mut ctx = InternalPageContext::default();
-        ctx.language = "en".into();
-        ctx.api_token = "tok_opt12".into();
+        let ctx = InternalPageContext {
+            language: "en".into(),
+            api_token: "tok_opt12".into(),
+            ..Default::default()
+        };
 
         // sgApi delegates to sgInternalApi (single postMessage relay definition)
         let hist_html = render_internal_page_html("browser://history", &ctx).unwrap();
@@ -5072,10 +5084,12 @@ mod tests {
         ];
 
         for lang in ["en", "fr"] {
-            let mut ctx = InternalPageContext::default();
-            ctx.language = lang.into();
-            ctx.api_token = "tok_check".into();
-            ctx.csp_nonce = Some("nonceCheck123".into());
+            let ctx = InternalPageContext {
+                language: lang.into(),
+                api_token: "tok_check".into(),
+                csp_nonce: Some("nonceCheck123".into()),
+                ..Default::default()
+            };
 
             for slug in slugs {
                 let html = render_internal_page_html(slug, &ctx)
@@ -5139,9 +5153,11 @@ mod tests {
                 "Delete all from this site",
             ),
         ] {
-            let mut ctx = InternalPageContext::default();
-            ctx.language = lang.into();
-            ctx.api_token = "tok_feat09".into();
+            let ctx = InternalPageContext {
+                language: lang.into(),
+                api_token: "tok_feat09".into(),
+                ..Default::default()
+            };
 
             let html = render_internal_page_html("browser://history", &ctx)
                 .expect("browser://history must render");

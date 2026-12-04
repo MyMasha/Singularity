@@ -1475,7 +1475,9 @@ type ExtensionsCacheEntry = (PathBuf, Option<String>, Vec<String>, Arc<[ChromeEx
 
 static EXTENSIONS_CACHE: OnceLock<RwLock<Option<ExtensionsCacheEntry>>> = OnceLock::new();
 
-static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, Arc<[String]>)>>> =
+type ExtensionHostDomainsCacheEntry = (PathBuf, Arc<[String]>);
+
+static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<ExtensionHostDomainsCacheEntry>>> =
     OnceLock::new();
 
 /// Returns installed extensions from RAM as a shared `Arc<[ChromeExtensionInfo]>` using the
@@ -1587,15 +1589,14 @@ fn is_public_suffix(host: &str) -> bool {
     if label_count == 2
         && second_label.len() == 2
         && second_label.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        if matches!(
+        && matches!(
             first_label,
             "co" | "com" | "org" | "net" | "gov" | "gob" | "gouv" | "govt" | "edu" | "ac"
                 | "mil" | "nic" | "sch" | "nom" | "asso" | "or" | "ne" | "go" | "ed" | "gr"
                 | "lg" | "gv" | "id" | "me" | "ltd" | "plc"
-        ) {
-            return true;
-        }
+        )
+    {
+        return true;
     }
 
     false
@@ -2272,7 +2273,7 @@ fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
     None
 }
 
-fn extract_all_pb_bytes_fields<'a>(buf: &'a [u8], target_field: u64) -> Option<Vec<&'a [u8]>> {
+fn extract_all_pb_bytes_fields(buf: &[u8], target_field: u64) -> Option<Vec<&[u8]>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < buf.len() {
@@ -2317,15 +2318,10 @@ fn extract_all_pb_bytes_fields<'a>(buf: &'a [u8], target_field: u64) -> Option<V
 /// Streams 64-byte blocks directly in-place with zero heap allocation (avoids copying up to 32 MiB).
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
     #[inline]
-    fn compress_block(state: &mut [u32; 5], chunk: &[u8]) {
+    fn compress_block(state: &mut [u32; 5], chunk: &[u8; 64]) {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
+        for (dst, word_bytes) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*word_bytes);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -2366,8 +2362,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         0xC3D2_E1F0,
     ];
 
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<64>();
     for chunk in chunks {
         compress_block(&mut state, chunk);
     }
@@ -2378,7 +2373,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     tail[rem.len()] = 0x80;
     let tail_len = if rem.len() < 56 { 64 } else { 128 };
     tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    for chunk in tail[..tail_len].chunks_exact(64) {
+    for chunk in tail[..tail_len].as_chunks::<64>().0 {
         compress_block(&mut state, chunk);
     }
 
@@ -2913,7 +2908,7 @@ pub fn extract_crx_public_key_b64(raw: &[u8]) -> Option<String> {
         2 => {
             let pk_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
             let end = 16usize.checked_add(pk_len)?;
-            if pk_len >= 32 && pk_len <= 4096 && end <= raw.len() {
+            if (32..=4096).contains(&pk_len) && end <= raw.len() {
                 return Some(BASE64.encode(&raw[16..end]));
             }
             None
@@ -3181,7 +3176,7 @@ fn has_installed_extension_claiming_id(
     if !is_chrome_store_id(claimed_id) {
         return false;
     }
-    if ignore_dir_id.map_or(true, |ig| !ig.eq_ignore_ascii_case(claimed_id))
+    if ignore_dir_id.is_none_or(|ig| !ig.eq_ignore_ascii_case(claimed_id))
         && locate_extension_dir(roaming_root, claimed_id).is_some()
     {
         return true;
@@ -3433,7 +3428,7 @@ fn is_shared_user_or_root_dir(dir: &Path) -> bool {
     }
     for env_key in ["USERPROFILE", "HOME", "TEMP", "TMP"] {
         if let Some(val) = std::env::var_os(env_key) {
-            if PathBuf::from(val) == dir {
+            if Path::new(&val) == dir {
                 return true;
             }
         }
@@ -5236,11 +5231,13 @@ mod tests {
         assert!(!is_valid_site_access_pattern("javascript:alert(1)"));
         assert!(!is_valid_site_access_pattern("file:///etc/passwd"));
 
-        let mut meta = ExtensionMeta::default();
-        meta.site_access_mode = SiteAccessMode::OnSpecificSites;
-        meta.allowed_sites = vec!["https://*.trusted.example/*".into()];
-        meta.allow_in_incognito = false;
-        meta.allow_file_urls = false;
+        let meta = ExtensionMeta {
+            site_access_mode: SiteAccessMode::OnSpecificSites,
+            allowed_sites: vec!["https://*.trusted.example/*".into()],
+            allow_in_incognito: false,
+            allow_file_urls: false,
+            ..Default::default()
+        };
         assert!(extension_allows_url(&meta, "https://app.trusted.example/page", false));
         assert!(!extension_allows_url(&meta, "https://app.trusted.example/page", true));
         assert!(!extension_allows_url(&meta, "https://trusted.example.evil.test/", false));

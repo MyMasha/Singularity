@@ -552,12 +552,13 @@ pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]
     ("application/octet-stream", false)
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(super) type ParsedCurlHttpResponse<'a> = (u16, Option<String>, Option<String>, &'a [u8]);
+
 /// Parses `curl -i` output (skipping intermediate `1xx` / proxy `CONNECT` headers)
 /// into `(status_code, optional Location header, optional Content-Type header, body_slice)`.
 #[cfg(not(target_os = "windows"))]
-pub(super) fn parse_curl_http_response(
-    raw: &[u8],
-) -> Option<(u16, Option<String>, Option<String>, &[u8])> {
+pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpResponse<'_>> {
     let mut slice = raw;
     loop {
         let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;

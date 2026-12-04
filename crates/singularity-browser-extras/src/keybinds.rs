@@ -527,7 +527,7 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
 
         for (fi, &fb) in f.iter().enumerate() {
             if qi < q.len() && fb == q[qi] {
-                if last_match_idx.map_or(false, |prev| prev + 1 == fi) {
+                if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
                     streak += 1;
                     subseq_bonus += 8 * streak;
                 } else {
@@ -558,7 +558,7 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
 
     for (fi, &fc) in f_chars.iter().enumerate() {
         if qi < q_chars.len() && fc == q_chars[qi] {
-            if last_match_idx.map_or(false, |prev| prev + 1 == fi) {
+            if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
                 streak += 1;
                 subseq_bonus += 8 * streak;
             } else {
@@ -817,18 +817,15 @@ impl KeySequence {
 /// Complete built-in keymap presets selectable by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum KeymapPreset {
+    #[default]
     ChromeEdge,
     Vivaldi,
     Arc,
     VimModal,
 }
 
-impl Default for KeymapPreset {
-    fn default() -> Self {
-        Self::ChromeEdge
-    }
-}
 
 /// Conflict report item returned by [`KeymapTable::find_conflicts`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1800,7 +1797,7 @@ mod tests {
         let c2 = KeyChord::parse("W").unwrap();
         let c3 = KeyChord::parse("V").unwrap();
         assert!(matches!(
-            vim.resolve_input(&[c1.clone()]),
+            vim.resolve_input(std::slice::from_ref(&c1)),
             ChordResolution::PendingPrefix(_)
         ));
         assert!(matches!(

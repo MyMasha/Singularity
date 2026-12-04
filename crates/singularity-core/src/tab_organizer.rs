@@ -268,7 +268,7 @@ pub fn find_duplicate_tabs(tabs: &[BrowserTab]) -> Vec<DuplicateTabCluster> {
             duplicate_tab_ids,
         });
     }
-    clusters.sort_by(|a, b| a.canonical_tab_id.cmp(&b.canonical_tab_id));
+    clusters.sort_by_key(|a| a.canonical_tab_id);
     clusters
 }
 

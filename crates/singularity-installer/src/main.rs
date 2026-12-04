@@ -454,8 +454,8 @@ mod crypto_verify {
 
         fn sub(self, rhs: Fe) -> Fe {
             // Add 2*p to avoid underflow before reducing
-            const P2_0: u64 = 0xffff_ffff_fffd_a; // 2 * (2^51 - 19)
-            const P2_I: u64 = 0xffff_ffff_ffff_e; // 2 * (2^51 - 1)
+            const P2_0: u64 = 0x000f_ffff_ffff_ffda; // 2 * (2^51 - 19)
+            const P2_I: u64 = 0x000f_ffff_ffff_fffe; // 2 * (2^51 - 1)
             Fe::reduce([
                 self.0[0] + P2_0 - rhs.0[0],
                 self.0[1] + P2_I - rhs.0[1],
@@ -1050,6 +1050,8 @@ fn embedded_release_pubkey_hex() -> Option<&'static str> {
     }
 }
 
+type SfxZipResult<R> = Result<Option<(zip::ZipArchive<BoundedSectionReader<R>>, u64)>, String>;
+
 /// Validates an appended `SGX1` SFX ZIP overlay on `reader`:
 /// - Requires a well-formed 116-byte `SGX1` trailer at EOF.
 /// - Streams and verifies the exact SHA-256 digest of `[zip_start .. zip_start + zip_len]`.
@@ -1059,7 +1061,7 @@ fn embedded_release_pubkey_hex() -> Option<&'static str> {
 fn open_verified_sfx_zip<R: Read + Seek>(
     mut reader: R,
     pubkey_hex: Option<&str>,
-) -> Result<Option<(zip::ZipArchive<BoundedSectionReader<R>>, u64)>, String> {
+) -> SfxZipResult<R> {
     let file_len = reader
         .seek(SeekFrom::End(0))
         .map_err(|e| format!("Failed seeking installer executable: {e}"))?;
@@ -1168,8 +1170,7 @@ fn open_verified_sfx_zip<R: Read + Seek>(
     Ok(Some((archive, zip_len)))
 }
 
-fn open_self_sfx_zip(
-) -> Result<Option<(zip::ZipArchive<BoundedSectionReader<BufReader<std::fs::File>>>, u64)>, String> {
+fn open_self_sfx_zip() -> SfxZipResult<BufReader<std::fs::File>> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed locating current installer executable: {e}"))?;
     let file = std::fs::File::open(&exe_path)
@@ -1841,7 +1842,6 @@ fn main() {
             "[Singularity-Setup] Installed Singularity v{} to {}",
             APP_VERSION, g.installed_exe
         );
-        return;
     }
 
     #[cfg(target_os = "windows")]

@@ -261,9 +261,7 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
 
     let value: String = output_chars.iter().collect();
     // Scrub temporary char buffer
-    for c in &mut output_chars {
-        *c = '\0';
-    }
+    output_chars.fill('\0');
 
     let entropy_bits = (effective_length as f64) * (combined_pool.len() as f64).log2();
     Ok(GeneratedSecret {

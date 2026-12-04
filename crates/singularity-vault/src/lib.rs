@@ -954,6 +954,7 @@ impl SingularityVault {
         Ok(&self.v2_payload()?.passkeys)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enroll_passkey_v2(
         &mut self,
         rp_id: &str,
@@ -1219,7 +1220,7 @@ mod tests {
             generate_totp_code("JBSWY3DPEHPK3PXP", 1700000000, 30, 6, TotpAlgorithm::Sha1)
                 .expect("Generate TOTP");
         assert_eq!(code.len(), 6);
-        assert!(remaining <= 30 && remaining >= 1);
+        assert!((1..=30).contains(&remaining));
 
         let vault = SingularityVault::default();
         let (is_breached_weak, _) = vault.audit_password_security("password123");

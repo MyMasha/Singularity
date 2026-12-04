@@ -827,18 +827,17 @@ pub(super) struct LocalPathPolicy {
 }
 
 pub(super) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Shared cross-platform local filesystem path validator rejecting control characters, UNC shares,
@@ -897,10 +896,8 @@ pub(super) fn validate_safe_local_path(
                     return Err("Only local drive paths are permitted.");
                 }
             }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted.");
-                }
+            std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
+                return Err("Alternate data streams are not permitted.");
             }
             _ => {}
         }

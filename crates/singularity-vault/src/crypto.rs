@@ -490,7 +490,7 @@ pub fn format_recovery_key_base32(key: &[u8; 32]) -> String {
     let mut char_count: usize = 0;
 
     let mut push_b32 = |idx: usize| {
-        if char_count > 0 && char_count % 4 == 0 {
+        if char_count > 0 && char_count.is_multiple_of(4) {
             grouped.push('-');
         }
         grouped.push(BASE32_ALPHABET[idx] as char);
@@ -695,7 +695,7 @@ fn decode_15_b64(s: &str) -> Result<[u8; 15], VaultCryptoError> {
 pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
     let mut buf = Zeroizing::new(Vec::with_capacity((s.len() / 4).saturating_mul(3).saturating_add(3)));
     BASE64
-        .decode_vec(s, &mut *buf)
+        .decode_vec(s, &mut buf)
         .map_err(|_| VaultCryptoError::DecryptionFailed)?;
     Ok(buf)
 }
@@ -1300,7 +1300,7 @@ pub fn unseal_attachment_chunks(
         let is_final = idx + 1 == total_chunks;
         chunk_buf.clear();
         BASE64
-            .decode_vec(chunk_b64, &mut *chunk_buf)
+            .decode_vec(chunk_b64, &mut chunk_buf)
             .map_err(|_| VaultCryptoError::DecryptionFailed)?;
         let nonce = build_stream_chunk_nonce(&nonce_prefix, idx as u64, is_final);
         set_stream_chunk_aad_trailer(&mut aad, idx as u64, is_final);
@@ -1458,6 +1458,7 @@ impl SingularitySendEnvelope {
     }
 
     /// Creates a password-protected ephemeral `Singularity Send`.
+    #[allow(clippy::too_many_arguments)]
     pub fn seal_with_password(
         send_id: impl Into<String>,
         plaintext: &[u8],

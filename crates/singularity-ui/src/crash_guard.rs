@@ -107,10 +107,8 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
     if file_len == 0 {
         return String::new();
     }
-    if file_len > max_bytes as u64 {
-        if file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
-            return String::new();
-        }
+    if file_len > max_bytes as u64 && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return String::new();
     }
     let mut bytes = Vec::with_capacity((file_len.min(max_bytes as u64)) as usize);
     if file.take(max_bytes as u64).read_to_end(&mut bytes).is_err() {
@@ -167,7 +165,7 @@ pub fn list_crash_reports(roaming_root: &Path) -> Vec<CrashReport> {
             }
         }
     }
-    reports.sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
+    reports.sort_by_key(|a| std::cmp::Reverse(a.timestamp_unix));
     reports
 }
 

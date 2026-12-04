@@ -49,8 +49,10 @@ fn unix_now() -> u64 {
 /// W3C Manifest `display` and `display_override` presentation modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum PwaDisplayMode {
     Fullscreen,
+    #[default]
     Standalone,
     MinimalUi,
     Browser,
@@ -58,11 +60,6 @@ pub enum PwaDisplayMode {
     Tabbed,
 }
 
-impl Default for PwaDisplayMode {
-    fn default() -> Self {
-        Self::Standalone
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestIcon {

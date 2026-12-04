@@ -178,18 +178,17 @@ pub fn should_use_drm_engine(url: &str, manually_pinned: bool) -> bool {
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn ensure_safe_dir(path: &Path) -> bool {
@@ -1515,7 +1514,9 @@ pub fn inspect_widevine_status(cef_profile_dir: &Path) -> WidevineStatusReport {
         )
         .is_err()
         {
-            if let Some((ver, valid_dir)) = find_newest_widevine_candidate(&[cdm_root.clone()]) {
+            if let Some((ver, valid_dir)) =
+                find_newest_widevine_candidate(std::slice::from_ref(cdm_root))
+            {
                 if read_manifest_version(&valid_dir).is_some() {
                     detected_version = Some(ver);
                     ready_dir = Some(valid_dir);

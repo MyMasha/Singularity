@@ -89,8 +89,8 @@ fn chacha20_quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d
 #[inline]
 fn key_to_words(key: &[u8; 32]) -> [u32; 8] {
     let mut words = [0u32; 8];
-    for (dst, chunk) in words.iter_mut().zip(key.chunks_exact(4)) {
-        *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (dst, chunk) in words.iter_mut().zip(key.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     words
 }
@@ -132,7 +132,7 @@ fn chacha20_block_from_words(key_words: &[u32; 8], counter: u32, nonce: [u32; 3]
     }
 
     let mut out = [0u8; 64];
-    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+    for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let word = working[i].wrapping_add(initial[i]).to_le_bytes();
         dst.copy_from_slice(&word);
     }
@@ -172,7 +172,7 @@ pub fn apply_deterministic_canvas_noise(
     // 1 ChaCha20 block (64 bytes = 128 nibbles) covers 128 RGBA pixels (512 bytes).
     for (block_idx, pixel_block) in rgba_pixels.chunks_mut(512).enumerate() {
         let block = derive_ctr_keystream_block(&key_words, block_idx as u64);
-        for (lane, chunk) in pixel_block.chunks_exact_mut(4).enumerate() {
+        for (lane, chunk) in pixel_block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let byte = block[lane >> 1];
             let nibble = if (lane & 1) == 0 {
                 byte & 0x0F
@@ -278,7 +278,7 @@ mod tests {
         assert_ne!(block0, block2);
 
         // Alpha channel (every 4th byte) must remain untouched
-        for chunk in buf_a.chunks_exact(4) {
+        for chunk in buf_a.as_chunks::<4>().0 {
             assert_eq!(chunk[3], 128);
         }
     }
@@ -334,7 +334,7 @@ mod tests {
 
         let mut perturbed = 0usize;
         let mut channel_hits = [0usize; 3];
-        for chunk in buf.chunks_exact(4) {
+        for chunk in buf.as_chunks::<4>().0 {
             assert_eq!(chunk[3], 128, "alpha channel must never be modified");
             let mut changed_in_pixel = 0usize;
             for ch in 0..3 {

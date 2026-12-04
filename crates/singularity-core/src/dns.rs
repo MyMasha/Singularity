@@ -1147,10 +1147,10 @@ pub fn parse_svcb_https_rdata(
                 port = Some(u16::from_be_bytes([val[0], val[1]]));
             }
             4 => {
-                if val_len == 0 || val_len % 4 != 0 {
+                if val_len == 0 || !val_len.is_multiple_of(4) {
                     return Err("SVCB/HTTPS ipv4hint length must be a positive multiple of 4".into());
                 }
-                for chunk in val.chunks_exact(4) {
+                for chunk in val.as_chunks::<4>().0 {
                     let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]).to_string();
                     if !ipv4hint.contains(&ip) {
                         ipv4hint.push(ip);
@@ -1163,12 +1163,12 @@ pub fn parse_svcb_https_rdata(
                 }
             }
             6 => {
-                if val_len == 0 || val_len % 16 != 0 {
+                if val_len == 0 || !val_len.is_multiple_of(16) {
                     return Err(
                         "SVCB/HTTPS ipv6hint length must be a positive multiple of 16".into(),
                     );
                 }
-                for chunk in val.chunks_exact(16) {
+                for chunk in val.as_chunks::<16>().0 {
                     let mut octets = [0u8; 16];
                     octets.copy_from_slice(chunk);
                     let ip = Ipv6Addr::from(octets).to_string();
@@ -2218,7 +2218,7 @@ $resp.Close()
 
 #[cfg(any(target_os = "windows", test))]
 fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
-    if !s.is_ascii() || s.is_empty() || s.len() % 2 != 0 {
+    if !s.is_ascii() || s.is_empty() || !s.len().is_multiple_of(2) {
         return Err("Invalid hex response from Windows DoH transport".into());
     }
     if s.len() > MAX_DOH_RESPONSE_BYTES * 2 {

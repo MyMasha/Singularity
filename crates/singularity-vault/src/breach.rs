@@ -69,7 +69,7 @@ impl Default for OfflineBreachBloomFilter {
 
 impl OfflineBreachBloomFilter {
     pub fn new(bit_count: usize, k_hashes: u32) -> Self {
-        let words = (bit_count.max(64) + 63) / 64;
+        let words = bit_count.max(64).div_ceil(64);
         Self {
             bits: vec![0u64; words],
             bit_count: words * 64,
@@ -196,9 +196,9 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
     let mut has_symbol = false;
     let mut sequential_or_repeat = 0usize;
     let n: usize;
-    let shannon_per_char: f64;
+    
 
-    if password.is_ascii() {
+    let shannon_per_char: f64 = if password.is_ascii() {
         let bytes = password.as_bytes();
         n = bytes.len();
         let mut freq = Zeroizing::new([0u32; 128]);
@@ -229,7 +229,7 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
                 h -= p * p.log2();
             }
         }
-        shannon_per_char = h;
+        h
     } else {
         let mut freq: HashMap<char, usize> = HashMap::new();
         let mut count_chars = 0usize;
@@ -262,8 +262,8 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
             let p = (count as f64) / nf;
             h -= p * p.log2();
         }
-        shannon_per_char = h;
-    }
+        h
+    };
 
     let nf = n as f64;
     if shannon_per_char <= 0.0 {
@@ -627,10 +627,10 @@ fn detect_repeated_pattern(password: &str) -> bool {
         }
     }
     // Exact half repetition (e.g. "abc123abc123")
-    if char_count >= 6 && char_count % 2 == 0 && password.len() % 2 == 0 {
+    if char_count >= 6 && char_count.is_multiple_of(2) && password.len().is_multiple_of(2) {
         let half_bytes = password.len() / 2;
         if password.is_char_boundary(half_bytes)
-            && &password[..half_bytes] == &password[half_bytes..]
+            && password[..half_bytes] == password[half_bytes..]
         {
             return true;
         }
@@ -1115,7 +1115,7 @@ mod tests {
 
         // Trashed linked passkey must NOT mask MissingPasskey
         let report_trashed =
-            generate_vault_health_report(&[item.clone()], &[trashed_pk.clone()], &bloom, now);
+            generate_vault_health_report(std::slice::from_ref(&item), std::slice::from_ref(&trashed_pk), &bloom, now);
         assert_eq!(report_trashed.missing_passkey_count, 1);
         assert!(report_trashed
             .issues
@@ -1123,7 +1123,7 @@ mod tests {
             .any(|i| i.item_id == "gh-1" && i.category == HealthIssueCategory::MissingPasskey));
 
         // Purged (absent) linked passkey must NOT mask MissingPasskey
-        let report_purged = generate_vault_health_report(&[item.clone()], &[], &bloom, now);
+        let report_purged = generate_vault_health_report(std::slice::from_ref(&item), &[], &bloom, now);
         assert_eq!(report_purged.missing_passkey_count, 1);
 
         // Restoring the linked passkey clears MissingPasskey
@@ -1322,7 +1322,7 @@ mod tests {
         // Subdomain RP ("AUTH.Sub.GitHub.COM") must satisfy passkey check for eTLD+1 "github.com",
         // while secondary HTTP URI still triggers InsecureHttp.
         let sub_pk = make_pk("pk-sub", "AUTH.Sub.GitHub.COM", false);
-        let report_sub = generate_vault_health_report(&[gh_item.clone()], &[sub_pk], &bloom, now);
+        let report_sub = generate_vault_health_report(std::slice::from_ref(&gh_item), &[sub_pk], &bloom, now);
         assert_eq!(report_sub.missing_passkey_count, 0);
         assert_eq!(report_sub.missing_2fa_count, 0);
         assert_eq!(report_sub.insecure_http_count, 1);

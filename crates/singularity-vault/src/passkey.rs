@@ -604,7 +604,7 @@ impl StoredPasskeyCredential {
         hex::decode_to_slice(&self.secret_seed_hex, seed_arr.as_mut())
             .map_err(|_| "Invalid Ed25519 passkey seed length (expected 32 bytes)".to_string())?;
 
-        let signing_key = SigningKey::from_bytes(&*seed_arr);
+        let signing_key = SigningKey::from_bytes(&seed_arr);
         drop(seed_arr);
 
         let verifying_key = signing_key.verifying_key();
@@ -1279,7 +1279,7 @@ mod tests {
             &mut list,
             "github.com",
             &handle,
-            &[keep_id.clone()],
+            std::slice::from_ref(&keep_id),
             21_000,
         )
         .unwrap();

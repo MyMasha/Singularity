@@ -621,11 +621,10 @@ impl ValueConstraint {
                     return false;
                 }
             }
-            SettingValue::ColorHex(c) => {
-                if contains_control_or_nul(c) || !is_valid_hex_color(c) {
+            SettingValue::ColorHex(c)
+                if (contains_control_or_nul(c) || !is_valid_hex_color(c)) => {
                     return false;
                 }
-            }
             _ => {}
         }
 

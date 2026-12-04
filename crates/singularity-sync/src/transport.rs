@@ -493,7 +493,7 @@ pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, Transp
         (s.len() / 4).saturating_mul(3).saturating_add(3),
     ));
     BASE64
-        .decode_vec(s, &mut *buf)
+        .decode_vec(s, &mut buf)
         .map_err(|_| TransportError::DecryptionFailed)?;
     Ok(buf)
 }
@@ -560,7 +560,7 @@ impl SealedSyncEnvelope {
         let prefix_cap = 64 + aad.len() + sender_pubkey_hex.len() + 24;
         let mut buf = Zeroizing::new(Vec::with_capacity(prefix_cap + 512));
         let ct_offset = write_signature_transcript_prefix(
-            &mut *buf,
+            &mut buf,
             SEALED_ENVELOPE_VERSION,
             payload_kind,
             &aad,
@@ -707,7 +707,7 @@ impl SealedSyncEnvelope {
         let prefix_cap = 64 + aad.len() + self.sender_pubkey_hex.len() + 24;
         let mut buf = Zeroizing::new(Vec::with_capacity(prefix_cap.saturating_add(decoded_ct_cap)));
         let ct_offset = write_signature_transcript_prefix(
-            &mut *buf,
+            &mut buf,
             self.version,
             self.payload_kind,
             &aad,
@@ -715,7 +715,7 @@ impl SealedSyncEnvelope {
             &nonce_arr,
         );
         BASE64
-            .decode_vec(&self.ciphertext_base64, &mut *buf)
+            .decode_vec(&self.ciphertext_base64, &mut buf)
             .map_err(|_| TransportError::DecryptionFailed)?;
         let ct_len = buf.len() - ct_offset;
         let ct_len_u32 = u32::try_from(ct_len).map_err(|_| TransportError::DecryptionFailed)?;
@@ -1322,7 +1322,7 @@ mod tests {
             let _ = s.write_all(&(1024u32).to_be_bytes());
             for _ in 0..10 {
                 thread::sleep(Duration::from_millis(50));
-                if s.write_all(&[b'{']).is_err() {
+                if s.write_all(b"{").is_err() {
                     break;
                 }
             }

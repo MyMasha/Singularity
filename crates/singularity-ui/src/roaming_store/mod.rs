@@ -4,7 +4,7 @@
 //! (or `~/.singularity` on Unix):
 //! - `master.dpapi` / `master.key` : 256-bit master key protected by Windows DPAPI (`CryptProtectData`)
 //! - `tokens.enc`                  : XChaCha20-Poly1305 AEAD encrypted OAuth & session tokens
-//!                                   (Google, Microsoft, GitHub, Discord, Twitch, Apple, etc.)
+//!   (Google, Microsoft, GitHub, Discord, Twitch, Apple, etc.)
 //! - `vault.singularity-vault`     : Argon2id + XChaCha20-Poly1305 zero-knowledge password/2FA vault
 //! - `settings.toml`               : Persisted user overrides across all 2,165 engine settings
 //! - `profile.json`                : Bookmarks, search engine, onboarding state, history, preferences
@@ -2268,7 +2268,7 @@ impl RoamingSingularityStore {
                 if self
                     .deleted_token_ids
                     .get(&disk_rec.id)
-                    .map_or(false, |&deleted_at| disk_rec.updated_unix <= deleted_at)
+                    .is_some_and(|&deleted_at| disk_rec.updated_unix <= deleted_at)
                 {
                     disk_needs_rewrite = true;
                     continue;
@@ -2366,7 +2366,7 @@ impl RoamingSingularityStore {
         } else if !self
             .deleted_token_ids
             .get(&record.id)
-            .map_or(false, |&deleted_at| record.updated_unix <= deleted_at)
+            .is_some_and(|&deleted_at| record.updated_unix <= deleted_at)
         {
             self.deleted_token_ids.remove(&record.id);
             self.tokens.sessions.push(record);
@@ -2444,7 +2444,7 @@ impl RoamingSingularityStore {
             } else if !self
                 .deleted_token_ids
                 .get(&rec.id)
-                .map_or(false, |&deleted_at| rec.updated_unix <= deleted_at)
+                .is_some_and(|&deleted_at| rec.updated_unix <= deleted_at)
             {
                 self.deleted_token_ids.remove(&rec.id);
                 let idx = self.tokens.sessions.len();
@@ -2533,7 +2533,7 @@ impl RoamingSingularityStore {
             } else if !self
                 .deleted_token_ids
                 .get(&rec.id)
-                .map_or(false, |&deleted_at| rec.updated_unix <= deleted_at)
+                .is_some_and(|&deleted_at| rec.updated_unix <= deleted_at)
             {
                 self.deleted_token_ids.remove(&rec.id);
                 let idx = self.tokens.sessions.len();
@@ -2702,6 +2702,7 @@ impl InterProcessFileLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(lock_path)
             .map_err(|e| format!("Failed opening lock {}: {}", lock_path.display(), e))?;

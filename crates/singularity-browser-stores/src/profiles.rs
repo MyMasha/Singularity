@@ -2033,6 +2033,7 @@ impl PerOriginZoomStore {
 
 /// Complete advanced customization aggregate store persisted per profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct CustomizationStore {
     pub active_theme: CustomThemeManifest,
     #[serde(default)]
@@ -2052,23 +2053,6 @@ pub struct CustomizationStore {
     pub zoom: PerOriginZoomStore,
 }
 
-impl Default for CustomizationStore {
-    fn default() -> Self {
-        Self {
-            active_theme: CustomThemeManifest::default(),
-            saved_themes: Vec::new(),
-            theme_schedule: None,
-            site_boosts: Vec::new(),
-            web_panels: Vec::new(),
-            toolbar: ToolbarLayout::default(),
-            status_bar: StatusBarConfig::default(),
-            new_tab: NewTabConfig::default(),
-            global_dark_mode: SiteDarkModePolicy::default(),
-            per_domain_dark_mode: BTreeMap::new(),
-            zoom: PerOriginZoomStore::default(),
-        }
-    }
-}
 
 impl CustomizationStore {
     /// Returns all active [`SiteBoostRule`]s matching `host`.

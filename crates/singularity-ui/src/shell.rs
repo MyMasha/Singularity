@@ -646,10 +646,9 @@ impl SingularityBrowserShell {
             sync_engine,
             translate_engine,
             cast_controller: OptInCastController::new(),
-            omnibox: {
-                let mut ob = OmniboxEngine::default();
-                ob.search_engines = search_engines;
-                ob
+            omnibox: OmniboxEngine {
+                search_engines,
+                ..Default::default()
             },
             history_store,
             bookmarks_store,
@@ -1056,10 +1055,11 @@ impl SingularityBrowserShell {
 
     /// Locks the vault automatically if monotonic inactivity exceeds `vault_auto_lock_secs`.
     pub fn enforce_vault_auto_lock(&mut self) {
-        if !self.vault.is_locked() && self.vault_auto_lock_secs > 0 {
-            if self.vault_last_activity.elapsed().as_secs() >= self.vault_auto_lock_secs {
-                self.lock_vault();
-            }
+        if !self.vault.is_locked()
+            && self.vault_auto_lock_secs > 0
+            && self.vault_last_activity.elapsed().as_secs() >= self.vault_auto_lock_secs
+        {
+            self.lock_vault();
         }
     }
 

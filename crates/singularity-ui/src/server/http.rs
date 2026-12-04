@@ -1099,7 +1099,6 @@ pub fn validate_safe_save_output_path(
 
     let ext = last_seg
         .rsplit_once('.')
-        .map(|(stem, ext)| (stem, ext))
         .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
         .map(|(_, ext)| ext)
         .ok_or_else(|| "Output path must include an allowed file extension.".to_string())?;

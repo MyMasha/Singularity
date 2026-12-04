@@ -46,7 +46,9 @@ pub enum HistoryStoreError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum VisitTransitionType {
+    #[default]
     Link,
     Typed,
     Bookmark,
@@ -59,11 +61,6 @@ pub enum VisitTransitionType {
     Other,
 }
 
-impl Default for VisitTransitionType {
-    fn default() -> Self {
-        Self::Link
-    }
-}
 
 impl VisitTransitionType {
     pub fn as_str(self) -> &'static str {
@@ -1101,8 +1098,8 @@ impl HistoryStore {
 
         // Collect clusters (only visits with valid URL records contribute to materialized journeys)
         let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..n {
-            if url_refs[i].is_none() {
+        for (i, url_ref) in url_refs.iter().enumerate().take(n) {
+            if url_ref.is_none() {
                 continue;
             }
             let root = find(&mut parent, i);
@@ -1162,7 +1159,7 @@ impl HistoryStore {
                     if !sq_trim.is_empty()
                         && latest_search_query
                             .as_ref()
-                            .map_or(true, |(t, _)| v.visit_time_unix >= *t)
+                            .is_none_or(|(t, _)| v.visit_time_unix >= *t)
                     {
                         latest_search_query = Some((v.visit_time_unix, sq_trim));
                     }
@@ -1594,7 +1591,7 @@ impl HistoryStore {
                 pairs.push((v, u));
             }
         }
-        pairs.sort_by(|a, b| b.0.visit_time_unix.cmp(&a.0.visit_time_unix));
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.0.visit_time_unix));
         let joined: Vec<HistoryQueryItemRef<'_>> = pairs
             .into_iter()
             .map(|(v, u)| HistoryQueryItemRef {
@@ -1624,7 +1621,7 @@ impl HistoryStore {
             "visit_id,url_id,visit_time_unix,visit_time_iso,url,title,domain,transition_type,dwell_time_ms,search_query\n",
         );
         let mut visits_sorted: Vec<&HistoryVisitRecord> = active.iter().collect();
-        visits_sorted.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
+        visits_sorted.sort_by_key(|a| std::cmp::Reverse(a.visit_time_unix));
 
         for v in visits_sorted {
             let Some(u) = self.urls.get(&v.url_id) else {
@@ -3243,7 +3240,7 @@ mod tests {
                 })
             })
             .collect();
-        reference_items.sort_by(|a, b| b.visit_time_unix.cmp(&a.visit_time_unix));
+        reference_items.sort_by_key(|a| std::cmp::Reverse(a.visit_time_unix));
         let expected_json = serde_json::to_string_pretty(&reference_items).unwrap();
         assert_eq!(exported_json, expected_json);
     }

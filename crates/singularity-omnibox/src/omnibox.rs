@@ -203,10 +203,9 @@ fn fuzzy_score_prepared(
                 }
             }
 
-            for i in 1..m {
+            for (i, &pi_byte) in pat_bytes.iter().enumerate().take(m).skip(1) {
                 curr_dp.fill(NEG_INF);
                 let row = i * n;
-                let pi_byte = pat_bytes[i];
                 let mut best_non_adj_val = NEG_INF;
                 let mut best_non_adj_k = usize::MAX;
 
@@ -263,8 +262,7 @@ fn fuzzy_score_prepared(
 
             let mut best_end_score = NEG_INF;
             let mut best_end_j = usize::MAX;
-            for j in (m - 1)..n {
-                let val = prev_dp[j];
+            for (j, &val) in prev_dp.iter().enumerate().take(n).skip(m - 1) {
                 if val > best_end_score {
                     best_end_score = val;
                     best_end_j = j;
@@ -427,7 +425,7 @@ fn fuzzy_score_prepared(
             }
         }
 
-        for i in 1..m {
+        for (i, &pat_ch) in pat_chars.iter().enumerate().take(m).skip(1) {
             curr_dp.fill(NEG_INF);
             let row = i * n;
             let mut best_non_adj_val = NEG_INF;
@@ -446,7 +444,7 @@ fn fuzzy_score_prepared(
                     }
                 }
 
-                if lowered[j].0 != pat_chars[i] {
+                if lowered[j].0 != pat_ch {
                     continue;
                 }
 
@@ -486,8 +484,7 @@ fn fuzzy_score_prepared(
 
         let mut best_end_score = NEG_INF;
         let mut best_end_j = usize::MAX;
-        for j in (m - 1)..n {
-            let val = prev_dp[j];
+        for (j, &val) in prev_dp.iter().enumerate().take(n).skip(m - 1) {
             if val > best_end_score {
                 best_end_score = val;
                 best_end_j = j;
@@ -1627,13 +1624,13 @@ fn match_quick_actions_with_scratch(
                 } else {
                     sc
                 };
-                if best.map_or(true, |b| adjusted > b) {
+                if best.is_none_or(|b| adjusted > b) {
                     best = Some(adjusted);
                 }
             }
         }
         if let Some((sc, _)) = fuzzy_score_prepared(&mut pat, spec.title_folded, false, scratch) {
-            if best.map_or(true, |b| sc > b) {
+            if best.is_none_or(|b| sc > b) {
                 best = Some(sc);
             }
         }
@@ -1688,16 +1685,13 @@ pub struct TabToSearchHint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
+#[derive(Default)]
 pub enum SearchHttpMethod {
+    #[default]
     Get,
     Post,
 }
 
-impl Default for SearchHttpMethod {
-    fn default() -> Self {
-        Self::Get
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchEngineEntry {
@@ -2122,7 +2116,7 @@ impl SearchEngineRegistry {
                 continue;
             }
             let kw_match = engine.keyword.eq_ignore_ascii_case(stripped);
-            let host_match = engine.host.as_deref().map_or(false, |h| {
+            let host_match = engine.host.as_deref().is_some_and(|h| {
                 let h_bare = strip_ascii_prefix_ci(h, "www.").unwrap_or(h);
                 h_bare.eq_ignore_ascii_case(stripped)
                     || (stripped.len() >= 3 && starts_with_ascii_ci(h_bare, stripped))
@@ -3777,7 +3771,7 @@ fn lookup_timezone(raw: &str) -> Option<&'static TimezoneEntry> {
     let key_str = key.as_ref();
     TIMEZONES
         .iter()
-        .find(|tz| tz.keys.iter().any(|&k| k == key_str))
+        .find(|tz| tz.keys.contains(&key_str))
 }
 
 fn format_utc_offset(offset_minutes: i32) -> String {
@@ -4281,7 +4275,7 @@ impl<'a> MathParser<'a> {
                         "pi" => Some(std::f64::consts::PI),
                         "e" => Some(std::f64::consts::E),
                         "tau" => Some(std::f64::consts::TAU),
-                        "phi" => Some(1.618_033_988_749_895),
+                        "phi" => Some(std::f64::consts::GOLDEN_RATIO),
                         _ => None,
                     }
                 }
@@ -4501,11 +4495,11 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
     let capacity_bits = total_data_cw * 8;
     let term_len = (capacity_bits - bits.len()).min(4);
     push_bits(&mut bits, 0, term_len);
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
     let mut data_codewords = Vec::with_capacity(total_data_cw);
-    for chunk in bits.chunks_exact(8) {
+    for chunk in bits.as_chunks::<8>().0 {
         let mut byte = 0u8;
         for &bit in chunk {
             byte = (byte << 1) | u8::from(bit);
@@ -4751,14 +4745,14 @@ fn draw_version_bits(modules: &mut [bool], is_fn: &mut [bool], size: usize, vers
 
 fn qr_mask_bit(mask: u8, x: usize, y: usize) -> bool {
     match mask {
-        0 => (x + y) % 2 == 0,
-        1 => y % 2 == 0,
-        2 => x % 3 == 0,
-        3 => (x + y) % 3 == 0,
-        4 => ((y / 2) + (x / 3)) % 2 == 0,
+        0 => (x + y).is_multiple_of(2),
+        1 => y.is_multiple_of(2),
+        2 => x.is_multiple_of(3),
+        3 => (x + y).is_multiple_of(3),
+        4 => ((y / 2) + (x / 3)).is_multiple_of(2),
         5 => ((x * y) % 2) + ((x * y) % 3) == 0,
-        6 => (((x * y) % 2) + ((x * y) % 3)) % 2 == 0,
-        7 => (((x + y) % 2) + ((x * y) % 3)) % 2 == 0,
+        6 => (((x * y) % 2) + ((x * y) % 3)).is_multiple_of(2),
+        7 => (((x + y) % 2) + ((x * y) % 3)).is_multiple_of(2),
         _ => false,
     }
 }
@@ -5099,7 +5093,7 @@ impl OmniboxEngine {
                     let nickname_exact = bm
                         .nickname
                         .as_deref()
-                        .map_or(false, |n| !n.is_empty() && n.eq_ignore_ascii_case(effective_query));
+                        .is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(effective_query));
                     if nickname_exact {
                         Some((1200, false))
                     } else {
@@ -6285,7 +6279,7 @@ fn consider_inline_completion(
     }
     if best_inline
         .as_ref()
-        .map_or(true, |(s, _)| inline_score > *s)
+        .is_none_or(|(s, _)| inline_score > *s)
     {
         let mut completion = String::with_capacity(trimmed.len() + suffix.len());
         completion.push_str(trimmed);
@@ -7043,7 +7037,7 @@ mod tests {
                 dp[j] = sc;
             }
         }
-        for i in 1..m {
+        for (i, &pat_ch) in pat_chars.iter().enumerate().take(m).skip(1) {
             let row = i * n;
             let prev_row = row - n;
             let mut best_non_adj_val = NEG_INF;
@@ -7060,7 +7054,7 @@ mod tests {
                         }
                     }
                 }
-                if lowered[j].0 != pat_chars[i] {
+                if lowered[j].0 != pat_ch {
                     continue;
                 }
                 let mut base_bonus: i64 = 16;

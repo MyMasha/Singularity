@@ -473,7 +473,7 @@ impl BookmarksStore {
     fn trash_has_items(&self) -> bool {
         self.children_by_parent
             .get(ROOT_TRASH)
-            .map_or(false, |v| !v.is_empty())
+            .is_some_and(|v| !v.is_empty())
     }
 
     fn remove_child_from_parent_index(&mut self, parent_id: &str, child_id: &str) {
@@ -763,7 +763,7 @@ impl BookmarksStore {
                 {
                     let cid = &valid_ids[0];
                     let new_pos = self.nodes.get(cid).map_or(usize::MAX, |n| n.position);
-                    let last_ok = children.last().map_or(true, |last_id| {
+                    let last_ok = children.last().is_none_or(|last_id| {
                         let lp = self.nodes.get(last_id).map_or(usize::MAX, |n| n.position);
                         lp < new_pos || (lp == new_pos && last_id.as_str() < cid.as_str())
                     });
@@ -900,7 +900,7 @@ impl BookmarksStore {
                 .get(&input.parent_id)
                 .and_then(|v| v.last())
                 .and_then(|last_id| self.nodes.get(last_id))
-                .map_or(true, |last| last.position + 1 == existing_count);
+                .is_none_or(|last| last.position + 1 == existing_count);
 
         if !is_clean_append {
             if let Some(sibling_ids) = self.children_by_parent.get(&input.parent_id).cloned() {
@@ -1134,7 +1134,7 @@ impl BookmarksStore {
             .get(ROOT_TRASH)
             .and_then(|v| v.last())
             .and_then(|last_id| self.nodes.get(last_id))
-            .map_or(true, |last| last.position + 1 == trash_len);
+            .is_none_or(|last| last.position + 1 == trash_len);
 
         if let Some(n) = self.nodes.get_mut(node_id) {
             tx.entries.push((node_id.to_string(), Some(n.clone()), None));
@@ -1179,7 +1179,7 @@ impl BookmarksStore {
             .filter(|pid| {
                 self.nodes
                     .get(*pid)
-                    .map_or(false, |p| p.kind == BookmarkNodeKind::Folder)
+                    .is_some_and(|p| p.kind == BookmarkNodeKind::Folder)
                     && !self.is_in_trash(pid)
                     && *pid != ROOT_TRASH
             })
@@ -1198,7 +1198,7 @@ impl BookmarksStore {
             .get(&target_parent)
             .and_then(|v| v.last())
             .and_then(|last_id| self.nodes.get(last_id))
-            .map_or(true, |last| last.position + 1 == pos);
+            .is_none_or(|last| last.position + 1 == pos);
 
         if let Some(n) = self.nodes.get_mut(node_id) {
             tx.entries.push((node_id.to_string(), Some(n.clone()), None));
@@ -1256,7 +1256,7 @@ impl BookmarksStore {
                     .filter(|id| {
                         self.nodes
                             .get(id.as_str())
-                            .map_or(false, |n| n.trashed_unix.unwrap_or(n.updated_unix) < cutoff)
+                            .is_some_and(|n| n.trashed_unix.unwrap_or(n.updated_unix) < cutoff)
                     })
                     .cloned()
                     .collect()
@@ -1316,7 +1316,7 @@ impl BookmarksStore {
                     if self
                         .nodes
                         .get(cid)
-                        .map_or(false, |n| n.kind == BookmarkNodeKind::Folder)
+                        .is_some_and(|n| n.kind == BookmarkNodeKind::Folder)
                     {
                         stack.push(cid.clone());
                     }
@@ -1481,7 +1481,7 @@ impl BookmarksStore {
                 .filter(|id| {
                     self.nodes
                         .get(id.as_str())
-                        .map_or(false, |n| n.kind == BookmarkNodeKind::Url)
+                        .is_some_and(|n| n.kind == BookmarkNodeKind::Url)
                         && !self.is_in_trash(id)
                 })
                 .cloned()
@@ -1513,7 +1513,7 @@ impl BookmarksStore {
             Some(ids) => ids.iter().any(|id| {
                 self.nodes
                     .get(id.as_str())
-                    .map_or(false, |n| n.kind == BookmarkNodeKind::Url)
+                    .is_some_and(|n| n.kind == BookmarkNodeKind::Url)
                     && !self.is_in_trash(id)
             }),
             None => false,
@@ -1585,7 +1585,7 @@ impl BookmarksStore {
                 && node
                     .description
                     .as_deref()
-                    .map_or(true, |d| d.trim().is_empty())
+                    .is_none_or(|d| d.trim().is_empty())
             {
                 continue;
             }
@@ -1725,7 +1725,7 @@ impl BookmarksStore {
                 if rule.has_note
                     && n.description
                         .as_deref()
-                        .map_or(true, |d| d.trim().is_empty())
+                        .is_none_or(|d| d.trim().is_empty())
                 {
                     return false;
                 }
@@ -1986,7 +1986,7 @@ impl BookmarksStore {
         if self
             .children_by_parent
             .get(ROOT_MOBILE_BOOKMARKS)
-            .map_or(false, |v| !v.is_empty())
+            .is_some_and(|v| !v.is_empty())
         {
             if let Some(mob) = self.nodes.get(ROOT_MOBILE_BOOKMARKS) {
                 let _ = writeln!(
@@ -2218,7 +2218,7 @@ impl BookmarksStore {
             return 0;
         }
         if tree.kind == BookmarkNodeKind::Url
-            && !tree.url.as_deref().map_or(false, is_safe_bookmark_url)
+            && !tree.url.as_deref().is_some_and(is_safe_bookmark_url)
         {
             return 0;
         }
@@ -2618,7 +2618,7 @@ pub fn parse_netscape_html_tree_with_stats(
                     let last_mod = extract_html_attr(raw, "last_modified")
                         .and_then(|v| v.parse::<u64>().ok());
                     let is_bar = extract_html_attr(raw, "personal_toolbar_folder")
-                        .map_or(false, |v| v.eq_ignore_ascii_case("true"));
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                     pending_folder = Some(BookmarkTreeNode {
                         kind: BookmarkNodeKind::Folder,
                         title: String::new(),
@@ -2638,7 +2638,7 @@ pub fn parse_netscape_html_tree_with_stats(
                 }
                 "a" => {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                    let raw_href = extract_html_attr(raw, "href").map(|s| html_unescape(&s));
+                    let raw_href = extract_html_attr(raw, "href").map(html_unescape);
                     let href = match raw_href {
                         Some(ref u) if is_safe_bookmark_url(u) => raw_href,
                         Some(_) => {
@@ -2659,7 +2659,7 @@ pub fn parse_netscape_html_tree_with_stats(
                         .and_then(|v| v.parse::<u64>().ok());
                     let tags: Vec<String> = extract_html_attr(raw, "tags")
                         .map(|t| {
-                            html_unescape(&t)
+                            html_unescape(t)
                                 .split(',')
                                 .map(|x| x.trim().to_string())
                                 .filter(|x| !x.is_empty())
@@ -2667,11 +2667,11 @@ pub fn parse_netscape_html_tree_with_stats(
                         })
                         .unwrap_or_default();
                     let nickname = extract_html_attr(raw, "shortcuturl")
-                        .map(|s| html_unescape(&s))
+                        .map(html_unescape)
                         .filter(|s| !s.trim().is_empty());
                     let custom_icon = extract_html_attr(raw, "icon")
                         .or_else(|| extract_html_attr(raw, "icon_uri"))
-                        .map(|s| html_unescape(&s))
+                        .map(html_unescape)
                         .filter(|s| is_safe_bookmark_icon(s));
 
                     current_a_node = Some(BookmarkTreeNode {
@@ -4072,10 +4072,10 @@ mod tests {
             assert!(!store.can_undo());
             assert_eq!(store.redo_len(), steps);
 
-            for step in 1..=steps {
+            for (step, expected_nodes) in snapshots.iter().enumerate().skip(1).take(steps) {
                 assert!(store.redo(), "redo failed at step {}", step);
                 assert_eq!(
-                    store.nodes, snapshots[step],
+                    store.nodes, *expected_nodes,
                     "node state mismatch after redo to step {}",
                     step
                 );

@@ -436,10 +436,9 @@ fn score_tokens_ascii_lower(entry: &SettingEntry, tokens: &[&str]) -> Option<i64
             total_score += 500 - (pos as i64 * 2);
         } else if let Some(pos) = find_ascii_lower(&entry.description, token) {
             total_score += 200 - (pos as i64).min(150);
-        } else if let Some(subseq_score) = subsequence_score_ascii_lower(&entry.key, token) {
-            total_score += subseq_score;
         } else {
-            return None;
+            let subseq_score = subsequence_score_ascii_lower(&entry.key, token)?;
+            total_score += subseq_score;
         }
     }
 
@@ -475,17 +474,15 @@ fn score_tokens_precomputed(
                 total_score += 500 - (pos as i64 * 2);
             } else if let Some(pos) = desc_lower.find(token) {
                 total_score += 200 - (pos as i64).min(150);
-            } else if let Some(subseq_score) = subsequence_score(key_lower, token) {
-                total_score += subseq_score;
             } else {
-                return None;
+                let subseq_score = subsequence_score(key_lower, token)?;
+                total_score += subseq_score;
             }
         } else if let Some(pos) = title_lower.find(token) {
             total_score += 500 - (pos as i64 * 2);
-        } else if let Some(pos) = desc_lower.find(token) {
-            total_score += 200 - (pos as i64).min(150);
         } else {
-            return None;
+            let pos = desc_lower.find(token)?;
+            total_score += 200 - (pos as i64).min(150);
         }
     }
 
@@ -517,10 +514,9 @@ pub fn score_fuzzy_query(entry: &SettingEntry, query_lower: &str) -> Option<i64>
             total_score += 500 - (pos as i64 * 2);
         } else if let Some(pos) = find_ascii_lower(&entry.description, token) {
             total_score += 200 - (pos as i64).min(150);
-        } else if let Some(subseq_score) = subsequence_score_ascii_lower(&entry.key, token) {
-            total_score += subseq_score;
         } else {
-            return None;
+            let subseq_score = subsequence_score_ascii_lower(&entry.key, token)?;
+            total_score += subseq_score;
         }
     }
 
@@ -544,7 +540,7 @@ fn compute_viewport_bounds(
         return (0, 0, 0, 0, 0);
     }
 
-    let effective_viewport_h = viewport_height_px.min(100_000).max(1);
+    let effective_viewport_h = viewport_height_px.clamp(1, 100_000);
     let max_scroll = total_height_px.saturating_sub(effective_viewport_h);
     let clamped_scroll = scroll_offset_px.min(max_scroll);
     let raw_first_idx = clamped_scroll / row_h;
@@ -666,7 +662,7 @@ fn compute_empty_query_viewport<'a>(
                 mod_idxs
                     .iter()
                     .filter(|&&idx| {
-                        category_filter.map_or(true, |cat| entries[idx].category == cat)
+                        category_filter.is_none_or(|cat| entries[idx].category == cat)
                     })
                     .skip(first_idx)
                     .take(take_count)
@@ -687,7 +683,7 @@ fn compute_empty_query_viewport<'a>(
     let total_matching = entries
         .iter()
         .filter(|e| {
-            category_filter.map_or(true, |cat| e.category == cat)
+            category_filter.is_none_or(|cat| e.category == cat)
                 && (!modified_only || e.is_modified())
         })
         .count();
@@ -709,7 +705,7 @@ fn compute_empty_query_viewport<'a>(
         entries
             .iter()
             .filter(|e| {
-                category_filter.map_or(true, |cat| e.category == cat)
+                category_filter.is_none_or(|cat| e.category == cat)
                     && (!modified_only || e.is_modified())
             })
             .skip(first_idx)

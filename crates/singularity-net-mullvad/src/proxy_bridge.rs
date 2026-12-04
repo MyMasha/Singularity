@@ -4654,7 +4654,7 @@ mod tests {
             rules.push(SplitTunnelRule {
                 pattern,
                 target,
-                enabled: idx % 19 != 0,
+                enabled: !idx.is_multiple_of(19),
                 note: None,
             });
             idx += 1;

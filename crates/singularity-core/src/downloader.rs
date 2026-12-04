@@ -465,11 +465,10 @@ pub fn is_safe_download_destination_path(raw_path: &str) -> bool {
                     return false;
                 }
             }
-            Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
+            Component::Normal(seg)
+                if seg.to_string_lossy().contains(':') => {
                     return false;
                 }
-            }
             _ => {}
         }
     }
@@ -1202,6 +1201,7 @@ pub fn format_zone_identifier(source_url: &str, referrer_url: Option<&str>) -> S
 /// - Windows: NTFS Alternate Data Stream `<file>:Zone.Identifier` (using loss-free `OsString`)
 /// - Linux: `user.xdg.origin.url` (+ `user.xdg.referrer.url`) extended attributes via `lsetxattr`,
 ///   falling back gracefully to `<file>.Zone.Identifier` sidecar created with `O_CREAT|O_EXCL`.
+///
 /// Refuses to follow symbolic links or operate on non-regular files.
 pub fn write_mark_of_the_web(
     file_path: &Path,
@@ -1629,10 +1629,11 @@ impl DownloadManager {
         if let Some(total) = total_bytes {
             rec.total_bytes = Some(total);
         }
-        if let Some(total) = rec.total_bytes {
-            if total > 0 {
-                rec.percent = (received_bytes.saturating_mul(100) / total).min(100) as i32;
-            }
+        if let Some(pct) = rec
+            .total_bytes
+            .and_then(|total| received_bytes.saturating_mul(100).checked_div(total))
+        {
+            rec.percent = pct.min(100) as i32;
         }
         rec.updated_at_unix = now_unix;
         true
@@ -1824,7 +1825,7 @@ impl DownloadManager {
             None,
             None,
         );
-        let resolved_total = total_bytes.or_else(|| {
+        let resolved_total = total_bytes.or({
             if is_complete && received_bytes > 0 {
                 Some(received_bytes)
             } else {

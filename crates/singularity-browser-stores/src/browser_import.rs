@@ -195,18 +195,7 @@ fn clean_title(raw: &str, url: &str) -> String {
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -580,7 +569,7 @@ fn decode_utf16le_lossy(bytes: &[u8]) -> String {
         return String::new();
     }
     let iter = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]));
     let mut out = String::with_capacity(bytes.len() / 2);
     for ch in char::decode_utf16(iter) {
@@ -615,7 +604,9 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
     let mut tab_selected_nav: HashMap<i32, i32> = HashMap::new();
     // Borrow raw (url_utf8_bytes, title_utf16le_bytes) slices during scan; decode lazily
     // only for tabs that remain open in open windows at the end of the stream.
-    let mut tab_navs: HashMap<i32, HashMap<i32, (&[u8], &[u8])>> = HashMap::new();
+    type RawNavEntry<'a> = (&'a [u8], &'a [u8]);
+    type TabNavMap<'a> = HashMap<i32, HashMap<i32, RawNavEntry<'a>>>;
+    let mut tab_navs: TabNavMap<'_> = HashMap::new();
     let mut closed_tabs: HashSet<i32> = HashSet::new();
     let mut closed_windows: HashSet<i32> = HashSet::new();
 
@@ -1296,7 +1287,7 @@ fn extract_firefox_profile(profile_dir: &Path) -> ExtractedBrowserData {
                 Some((mtime, path))
             })
             .collect();
-        backups.sort_by(|a, b| b.0.cmp(&a.0));
+        backups.sort_by_key(|a| std::cmp::Reverse(a.0));
         if let Some((_, newest)) = backups.first() {
             if let Some(bytes) = read_bounded_file(newest) {
                 data.bookmarks = parse_firefox_bookmarks_lz4(&bytes);

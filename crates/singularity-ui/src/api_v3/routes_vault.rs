@@ -45,7 +45,8 @@ fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
         let after = &authority[close_idx + 1..];
         let port = if after.is_empty() {
             None
-        } else if let Some(p_str) = after.strip_prefix(':') {
+        } else {
+            let p_str = after.strip_prefix(':')?;
             if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
@@ -54,8 +55,6 @@ fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
                 return None;
             }
             Some(p)
-        } else {
-            return None;
         };
         (ipv6_inner.to_ascii_lowercase(), true, port)
     } else {

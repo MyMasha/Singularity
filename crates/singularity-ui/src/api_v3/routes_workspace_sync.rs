@@ -151,7 +151,8 @@ pub(super) fn handle(
                     .collect();
 
                 // Extra desktop actions supported by the UI shell alongside CommandRegistry builtins
-                let extra_defs: [(&str, &str, &str, &str, &str, &str, Option<&str>); 6] = [
+                type ExtraKeybindDef<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str, Option<&'a str>);
+                let extra_defs: [ExtraKeybindDef<'_>; 6] = [
                     (
                         "move_tab_left",
                         "Move Tab Left",

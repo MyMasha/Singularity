@@ -1023,7 +1023,7 @@ fn is_public_remote_suggest_ip(ip: std::net::IpAddr) -> bool {
 fn is_remote_suggest_query_blocked(q: &str) -> bool {
     let trimmed = q.trim();
     let char_len = trimmed.chars().count();
-    if char_len < REMOTE_SUGGEST_MIN_QUERY_CHARS || char_len > REMOTE_SUGGEST_MAX_QUERY_CHARS {
+    if !(REMOTE_SUGGEST_MIN_QUERY_CHARS..=REMOTE_SUGGEST_MAX_QUERY_CHARS).contains(&char_len) {
         return true;
     }
     if trimmed.chars().any(|c| c.is_control()) {

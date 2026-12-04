@@ -194,7 +194,7 @@ impl EncryptedSingularityVaultEnvelope {
             // Re-decode only on the rare legacy V1 magic-only AAD fallback path
             buf.clear();
             BASE64
-                .decode_vec(&envelope.ciphertext_base64, &mut *buf)
+                .decode_vec(&envelope.ciphertext_base64, &mut buf)
                 .map_err(|_| VaultCryptoError::DecryptionFailed)?;
             key.decrypt_in_place(&mut buf, &xnonce, envelope.magic.as_bytes())?;
         }
@@ -671,6 +671,7 @@ impl Drop for WifiPayload {
 /// Polymorphic vault item variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "item_type", content = "payload", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum VaultItemKind {
     Login(LoginPayload),
     Card(CardPayload),

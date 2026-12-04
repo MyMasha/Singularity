@@ -368,7 +368,8 @@ fn detect_local_mullvad_vpn_cross_platform() -> (bool, Option<String>) {
 /// repeated filesystem probes on every state revision.
 fn detect_local_mullvad_vpn_cached() -> (bool, Option<String>) {
     const MULLVAD_DETECT_TTL: Duration = Duration::from_secs(30);
-    static CACHE: OnceLock<Mutex<Option<(Instant, bool, Option<String>)>>> = OnceLock::new();
+    type MullvadDetectCacheEntry = (Instant, bool, Option<String>);
+    static CACHE: OnceLock<Mutex<Option<MullvadDetectCacheEntry>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some((ts, detected, ref path)) = *guard {
@@ -1249,21 +1250,21 @@ fn dispatch_static_routes(
                 "singularity_sid={}; HttpOnly; SameSite=Strict; Path=/",
                 cfg.session_cookie
             );
-            return HttpResponse::new(
+            HttpResponse::new(
                 "200 OK",
                 "text/html; charset=utf-8",
                 cfg.render_index_html_with_nonce(&csp_nonce),
             )
             .with_header("X-Frame-Options", "DENY")
             .with_header("Set-Cookie", session_cookie_hdr)
-            .with_header("Content-Security-Policy", csp_header);
+            .with_header("Content-Security-Policy", csp_header)
         }
         "/api/logo.png" => {
             if req.method != "GET" {
                 return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
             }
-            return HttpResponse::static_bytes("200 OK", "image/png", BRAND_LOGO_128_PNG)
-                .with_header("Cache-Control", "private, max-age=86400");
+            HttpResponse::static_bytes("200 OK", "image/png", BRAND_LOGO_128_PNG)
+                .with_header("Cache-Control", "private, max-age=86400")
         }
         "/api/favicon" => {
             if req.method != "GET" {
@@ -1272,7 +1273,7 @@ fn dispatch_static_routes(
             if !cfg.verify_token_or_session_cookie(req) {
                 return HttpResponse::text("401 Unauthorized", "Authentication required");
             }
-            return handle_favicon_request_with_cfg(req, shell_mutex, Some(cfg));
+            handle_favicon_request_with_cfg(req, shell_mutex, Some(cfg))
         }
         "/api/extensions/icon" => {
             if req.method != "GET" {
@@ -1298,7 +1299,7 @@ fn dispatch_static_routes(
                         "default-src 'none'; style-src 'unsafe-inline'; sandbox",
                     );
             }
-            return HttpResponse::text("404 Not Found", "Extension icon not found");
+            HttpResponse::text("404 Not Found", "Extension icon not found")
         }
         "/api/local_media" => {
             if req.method != "GET" {
@@ -1323,7 +1324,7 @@ fn dispatch_static_routes(
                     .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
                     .with_header("X-Content-Type-Options", "nosniff");
             }
-            return HttpResponse::text("404 Not Found", "Local media not found");
+            HttpResponse::text("404 Not Found", "Local media not found")
         }
         "/api/web_proxy" => {
             if req.method != "GET" {
@@ -1332,7 +1333,7 @@ fn dispatch_static_routes(
             if !cfg.verify_token_or_session_cookie(req) {
                 return HttpResponse::text("401 Unauthorized", "Authentication required");
             }
-            return handle_web_proxy(req, shell_mutex);
+            handle_web_proxy(req, shell_mutex)
         }
         p if p == "/browser" || p.starts_with("/browser/") => {
             if req.method != "GET" {
@@ -1342,11 +1343,7 @@ fn dispatch_static_routes(
                 return HttpResponse::text("401 Unauthorized", "Authentication required");
             }
             let slug = p.strip_prefix("/browser/").unwrap_or("urls");
-            return crate::api_v3::handle_browser_internal_page(
-                slug,
-                shell_mutex,
-                &cfg.ipc_token,
-            );
+            crate::api_v3::handle_browser_internal_page(slug, shell_mutex, &cfg.ipc_token)
         }
         "/api/window/adopt_tab" => {
             if req.method != "POST" {
@@ -1400,10 +1397,10 @@ fn dispatch_static_routes(
             if cfg.dispatch_adopt_tab(payload) {
                 return HttpResponse::json_bytes("200 OK", b"{\"ok\":true}");
             }
-            return HttpResponse::json(
+            HttpResponse::json(
                 "503 Service Unavailable",
                 &serde_json::json!({ "error": "Window event loop unavailable." }),
-            );
+            )
         }
 
         _ => HttpResponse::text("404 Not Found", "Not Found"),
@@ -1665,7 +1662,7 @@ fn dispatch_state_and_profile_routes(
                             let strict_killswitch = ks.is_strict_enabled();
                             let ks_blocked = ks.is_emergency_lockdown()
                                 || (strict_killswitch && !ks.is_tunnel_established());
-                            let dropped_packets = ks.dropped_packets() as u64;
+                            let dropped_packets = ks.dropped_packets();
 
                             let mut provider_counts: HashMap<&str, usize> =
                                 HashMap::with_capacity(shell.roaming.tokens.sessions.len().min(16));
@@ -1770,8 +1767,7 @@ fn dispatch_state_and_profile_routes(
                                 blocked_requests: shell
                                     .core
                                     .adblocker
-                                    .total_blocked_requests()
-                                    as u64,
+                                    .total_blocked_requests(),
                                 dropped_packets,
                                 encrypted_tokens_count: shell.roaming.tokens.sessions.len(),
                                 encrypted_providers: provider_counts,
@@ -2579,13 +2575,7 @@ fn dispatch_extensions_and_browsing_routes(
                             t.group_id = if t.pinned {
                                 None
                             } else {
-                                t.group_id.and_then(|gid| {
-                                    if valid_group_ids.contains(&gid) {
-                                        Some(gid)
-                                    } else {
-                                        None
-                                    }
-                                })
+                                t.group_id.filter(|gid| valid_group_ids.contains(gid))
                             };
                             t.favicon_url = t.favicon_url.and_then(|u| {
                                 let trimmed = u.trim();
@@ -2700,7 +2690,7 @@ fn dispatch_extensions_and_browsing_routes(
                     .search("")
                     .into_iter()
                     .filter(|n| {
-                        n.url.as_deref().map_or(false, |u| {
+                        n.url.as_deref().is_some_and(|u| {
                             crate::bookmarks_store::canonicalize_bookmark_url(u) == target_canon
                         })
                     })

@@ -971,7 +971,7 @@ mod tests {
         let (expected_next, _) =
             generate_totp_code(secret, 1_700_000_030, 30, 6, TotpAlgorithm::Sha1).unwrap();
         assert_eq!(next, expected_next);
-        assert!(rem >= 1 && rem <= 30);
+        assert!((1..=30).contains(&rem));
 
         // Clock skew tolerance accepts T+1 with skew=1, rejects with skew=0
         assert!(verify_totp_code_with_skew(
@@ -1022,7 +1022,7 @@ mod tests {
         assert!(steam_code
             .bytes()
             .all(|b| STEAM_ALPHABET.contains(&b)));
-        assert!(steam_rem >= 1 && steam_rem <= 30);
+        assert!((1..=30).contains(&steam_rem));
     }
 
     #[test]

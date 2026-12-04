@@ -336,8 +336,10 @@ impl Default for BTreeRamAssetCache {
 
 impl BTreeRamAssetCache {
     pub fn new(max_capacity_bytes: usize) -> Self {
-        let mut quota_config = CacheQuotaConfig::default();
-        quota_config.ram_max_mb = (max_capacity_bytes / (1024 * 1024)) as u32;
+        let quota_config = CacheQuotaConfig {
+            ram_max_mb: (max_capacity_bytes / (1024 * 1024)) as u32,
+            ..Default::default()
+        };
         Self {
             max_capacity_bytes,
             current_size_bytes: 0,
@@ -410,8 +412,7 @@ impl BTreeRamAssetCache {
     ) -> bool {
         let uncompressed_len = payload.len();
         let will_attempt_compress = is_compressible_mime(mime_type)
-            && uncompressed_len >= MIN_COMPRESS_PAYLOAD_BYTES
-            && uncompressed_len <= MAX_DECOMPRESSED_BYTES;
+            && (MIN_COMPRESS_PAYLOAD_BYTES..=MAX_DECOMPRESSED_BYTES).contains(&uncompressed_len);
 
         // Fast reject oversized non-compressible entries before hashing or compression work.
         if !will_attempt_compress
@@ -854,7 +855,7 @@ mod tests {
             assert!(cache.put(&etld, &url, "application/octet-stream", payload, 999_999));
             assert!(cache.stats().2 <= cap);
         }
-        assert!(cache.len() > 0);
+        assert!(!cache.is_empty());
         let index_total: usize = cache.index.values().map(BTreeMap::len).sum();
         assert_eq!(cache.len(), index_total);
         assert_eq!(cache.len(), cache.lru_order.len());

@@ -80,7 +80,7 @@ pub(crate) fn export_toml_by_indices(
 #[inline]
 fn push_escaped_sql_literal(out: &mut String, input: &str) {
     // Fast path: pure printable ASCII without single quotes requires zero escaping.
-    if !input.bytes().any(|b| b == b'\'' || b < 0x20 || b >= 0x7f) {
+    if !input.bytes().any(|b| b == b'\'' || !(0x20..0x7f).contains(&b)) {
         out.push_str(input);
         return;
     }

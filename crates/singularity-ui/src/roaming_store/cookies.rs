@@ -200,37 +200,37 @@ pub(super) fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str
         }
     }
 
-    if matches_domain_or_sub(d, "github.com") {
-        if matches!(
+    if matches_domain_or_sub(d, "github.com")
+        && matches!(
             n,
             "user_session" | "__host-user_session_same_site" | "logged_in" | "dotcom_user" | "_gh_sess"
-        ) {
-            return Some("GitHub");
-        }
+        )
+    {
+        return Some("GitHub");
     }
 
-    if matches_domain_or_sub(d, "discord.com") {
-        if n.contains("token") || n == "__dcfduid" || n == "__sdcfduid" {
-            return Some("Discord");
-        }
+    if matches_domain_or_sub(d, "discord.com")
+        && (n.contains("token") || n == "__dcfduid" || n == "__sdcfduid")
+    {
+        return Some("Discord");
     }
 
-    if matches_domain_or_sub(d, "twitch.tv") {
-        if matches!(n, "auth-token" | "persistent" | "login" | "twilight-user") {
-            return Some("Twitch");
-        }
+    if matches_domain_or_sub(d, "twitch.tv")
+        && matches!(n, "auth-token" | "persistent" | "login" | "twilight-user")
+    {
+        return Some("Twitch");
     }
 
-    if matches_domain_or_sub(d, "apple.com") || matches_domain_or_sub(d, "icloud.com") {
-        if n.contains("myacinfo") || n.contains("webauth") || n == "dsid" {
-            return Some("Apple");
-        }
+    if (matches_domain_or_sub(d, "apple.com") || matches_domain_or_sub(d, "icloud.com"))
+        && (n.contains("myacinfo") || n.contains("webauth") || n == "dsid")
+    {
+        return Some("Apple");
     }
 
-    if matches_domain_or_sub(d, "x.com") || matches_domain_or_sub(d, "twitter.com") {
-        if matches!(n, "auth_token" | "ct0" | "twid") {
-            return Some("X / Twitter");
-        }
+    if (matches_domain_or_sub(d, "x.com") || matches_domain_or_sub(d, "twitter.com"))
+        && matches!(n, "auth_token" | "ct0" | "twid")
+    {
+        return Some("X / Twitter");
     }
 
     if is_tiktok_domain(d) {

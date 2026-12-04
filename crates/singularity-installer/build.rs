@@ -377,10 +377,7 @@ fn find_windres_exe() -> Option<PathBuf> {
                 .join("x86_64-w64-mingw32-windres"),
         );
     }
-    for cand in candidates {
-        if Command::new(&cand).arg("--version").output().is_ok() {
-            return Some(cand);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|cand| Command::new(cand).arg("--version").output().is_ok())
 }

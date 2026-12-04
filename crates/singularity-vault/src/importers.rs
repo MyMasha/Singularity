@@ -614,51 +614,52 @@ fn get_or_create_folder(
     Some(id)
 }
 
-fn make_login_item(
+struct LoginImportSpec<'a> {
     idx: usize,
-    prefix: &str,
-    name: &str,
-    url: &str,
-    username: &str,
-    password: &str,
-    totp: &str,
-    notes: &str,
+    prefix: &'a str,
+    name: &'a str,
+    url: &'a str,
+    username: &'a str,
+    password: &'a str,
+    totp: &'a str,
+    notes: &'a str,
     favorite: bool,
     folder_id: Option<String>,
     now_unix: u64,
-    warnings: &mut Vec<String>,
-) -> VaultItem {
-    let resolved_name = if !name.trim().is_empty() {
-        name.trim().to_string()
-    } else if let Some(dom) = extract_etld_plus_one(url) {
+}
+
+fn make_login_item(spec: LoginImportSpec<'_>, warnings: &mut Vec<String>) -> VaultItem {
+    let resolved_name = if !spec.name.trim().is_empty() {
+        spec.name.trim().to_string()
+    } else if let Some(dom) = extract_etld_plus_one(spec.url) {
         dom
-    } else if !url.trim().is_empty() {
-        url.trim().to_string()
+    } else if !spec.url.trim().is_empty() {
+        spec.url.trim().to_string()
     } else {
-        format!("Imported Login {}", idx + 1)
+        format!("Imported Login {}", spec.idx + 1)
     };
 
-    let uris = if url.trim().is_empty() {
+    let uris = if spec.url.trim().is_empty() {
         Vec::new()
     } else {
-        vec![VaultUriEntry::new(url.trim(), UriMatchRule::BaseDomain)]
+        vec![VaultUriEntry::new(spec.url.trim(), UriMatchRule::BaseDomain)]
     };
 
     let mut login = LoginPayload::default();
-    login.username = username.to_string();
-    login.password = password.to_string();
+    login.username = spec.username.to_string();
+    login.password = spec.password.to_string();
     login.uris = uris;
-    login.notes = notes.to_string();
-    apply_totp_str(&mut login, totp, warnings);
+    login.notes = spec.notes.to_string();
+    apply_totp_str(&mut login, spec.totp, warnings);
 
     let mut item = VaultItem::new(
-        format!("{}-{}", prefix, idx + 1),
+        format!("{}-{}", spec.prefix, spec.idx + 1),
         resolved_name,
         VaultItemKind::Login(login),
-        now_unix,
+        spec.now_unix,
     );
-    item.favorite = favorite;
-    item.folder_id = folder_id;
+    item.favorite = spec.favorite;
+    item.folder_id = spec.folder_id;
     item
 }
 
@@ -696,17 +697,19 @@ fn parse_csv_bundle_from_rows(
                 let fid =
                     get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
                 items.push(make_login_item(
-                    idx,
-                    "chrome",
-                    name,
-                    url,
-                    user,
-                    pass,
-                    totp,
-                    note,
-                    fav,
-                    fid,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "chrome",
+                        name,
+                        url,
+                        username: user,
+                        password: pass,
+                        totp,
+                        notes: note,
+                        favorite: fav,
+                        folder_id: fid,
+                        now_unix,
+                    },
                     &mut warnings,
                 ));
             }
@@ -715,17 +718,19 @@ fn parse_csv_bundle_from_rows(
                 let user = get_col(row, &cols, &["username"]);
                 let pass = get_col(row, &cols, &["password"]);
                 items.push(make_login_item(
-                    idx,
-                    "firefox",
-                    "",
-                    url,
-                    user,
-                    pass,
-                    "",
-                    "",
-                    false,
-                    None,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "firefox",
+                        name: "",
+                        url,
+                        username: user,
+                        password: pass,
+                        totp: "",
+                        notes: "",
+                        favorite: false,
+                        folder_id: None,
+                        now_unix,
+                    },
                     &mut warnings,
                 ));
             }
@@ -760,17 +765,19 @@ fn parse_csv_bundle_from_rows(
                     let pass = get_col(row, &cols, &["login_password"]);
                     let totp = get_col(row, &cols, &["login_totp"]);
                     let mut it = make_login_item(
-                        idx,
-                        "bw-csv",
-                        name,
-                        uri,
-                        user,
-                        pass,
-                        totp,
-                        notes,
-                        fav,
-                        fid,
-                        now_unix,
+                        LoginImportSpec {
+                            idx,
+                            prefix: "bw-csv",
+                            name,
+                            url: uri,
+                            username: user,
+                            password: pass,
+                            totp,
+                            notes,
+                            favorite: fav,
+                            folder_id: fid,
+                            now_unix,
+                        },
                         &mut warnings,
                     );
                     let fields_raw = get_col(row, &cols, &["fields"]);
@@ -799,17 +806,19 @@ fn parse_csv_bundle_from_rows(
                 );
                 let tags_raw = get_col(row, &cols, &["tags"]);
                 let mut it = make_login_item(
-                    idx,
-                    "1p",
-                    title,
-                    url,
-                    user,
-                    pass,
-                    totp,
-                    notes,
-                    fav,
-                    None,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "1p",
+                        name: title,
+                        url,
+                        username: user,
+                        password: pass,
+                        totp,
+                        notes,
+                        favorite: fav,
+                        folder_id: None,
+                        now_unix,
+                    },
                     &mut warnings,
                 );
                 if !tags_raw.is_empty() {
@@ -832,17 +841,19 @@ fn parse_csv_bundle_from_rows(
                 let totp = get_col(row, &cols, &["totp"]);
                 let notes = get_col(row, &cols, &["notes", "comments"]);
                 items.push(make_login_item(
-                    idx,
-                    "keepass",
-                    title,
-                    url,
-                    user,
-                    pass,
-                    totp,
-                    notes,
-                    false,
-                    fid,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "keepass",
+                        name: title,
+                        url,
+                        username: user,
+                        password: pass,
+                        totp,
+                        notes,
+                        favorite: false,
+                        folder_id: fid,
+                        now_unix,
+                    },
                     &mut warnings,
                 ));
             }
@@ -864,17 +875,19 @@ fn parse_csv_bundle_from_rows(
                 let fid =
                     get_or_create_folder(&mut folders, &mut folder_by_lower_name, vault, now_unix);
                 items.push(make_login_item(
-                    idx,
-                    "proton-csv",
-                    name,
-                    url,
-                    user,
-                    pass,
-                    totp,
-                    note,
-                    false,
-                    fid,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "proton-csv",
+                        name,
+                        url,
+                        username: user,
+                        password: pass,
+                        totp,
+                        notes: note,
+                        favorite: false,
+                        folder_id: fid,
+                        now_unix,
+                    },
                     &mut warnings,
                 ));
             }
@@ -896,17 +909,19 @@ fn parse_csv_bundle_from_rows(
                 let fid =
                     get_or_create_folder(&mut folders, &mut folder_by_lower_name, cat, now_unix);
                 items.push(make_login_item(
-                    idx,
-                    "dashlane",
-                    title,
-                    url,
-                    user,
-                    pass,
-                    totp,
-                    note,
-                    false,
-                    fid,
-                    now_unix,
+                    LoginImportSpec {
+                        idx,
+                        prefix: "dashlane",
+                        name: title,
+                        url,
+                        username: user,
+                        password: pass,
+                        totp,
+                        notes: note,
+                        favorite: false,
+                        folder_id: fid,
+                        now_unix,
+                    },
                     &mut warnings,
                 ));
             }
@@ -939,17 +954,19 @@ fn parse_csv_bundle_from_rows(
                     items.push(it);
                 } else {
                     items.push(make_login_item(
-                        idx,
-                        "lp",
-                        name,
-                        url,
-                        user,
-                        pass,
-                        totp,
-                        extra,
-                        fav,
-                        fid,
-                        now_unix,
+                        LoginImportSpec {
+                            idx,
+                            prefix: "lp",
+                            name,
+                            url,
+                            username: user,
+                            password: pass,
+                            totp,
+                            notes: extra,
+                            favorite: fav,
+                            folder_id: fid,
+                            now_unix,
+                        },
                         &mut warnings,
                     ));
                 }

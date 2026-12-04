@@ -63,7 +63,7 @@ pub(super) fn sort_and_filter_persist_batch(
         .filter(|(root_dir, window_id, _, _, gen_id)| {
             last_written_gen_by_key
                 .get(&(root_dir.clone(), window_id.clone()))
-                .map_or(true, |&prev| *gen_id > prev)
+                .is_none_or(|&prev| *gen_id > prev)
         })
         .collect()
 }

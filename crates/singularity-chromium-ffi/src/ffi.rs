@@ -36,6 +36,12 @@ static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 pub mod c_abi_shim {
     use super::*;
 
+    /// Initializes the C-ABI Chromium engine shim.
+    ///
+    /// # Safety
+    ///
+    /// `params` must be either null (in which case `-1` is returned) or a valid,
+    /// non-dangling pointer to an initialized [`CChromiumInitParams`].
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_init(params: *const CChromiumInitParams) -> i32 {
         if params.is_null() {
@@ -45,6 +51,12 @@ pub mod c_abi_shim {
         0
     }
 
+    /// Creates a new isolated browser view handle in the C-ABI shim.
+    ///
+    /// # Safety
+    ///
+    /// `_initial_url` and `_isolated_origin` must be either null or valid
+    /// NUL-terminated C strings for the duration of the call.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_create_view(
         _initial_url: *const c_char,
@@ -57,16 +69,34 @@ pub mod c_abi_shim {
         }
     }
 
+    /// Freezes a browser view handle in the C-ABI shim.
+    ///
+    /// # Safety
+    ///
+    /// `_handle` must be a handle previously returned by [`singularity_chromium_create_view`]
+    /// that has not yet been destroyed.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_freeze_view(_handle: CBrowserViewHandle) -> i32 {
         0
     }
 
+    /// Resumes a frozen browser view handle in the C-ABI shim.
+    ///
+    /// # Safety
+    ///
+    /// `_handle` must be a handle previously returned by [`singularity_chromium_create_view`]
+    /// that has not yet been destroyed.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_resume_view(_handle: CBrowserViewHandle) -> i32 {
         0
     }
 
+    /// Destroys a browser view handle in the C-ABI shim.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid handle previously returned by [`singularity_chromium_create_view`]
+    /// (or have `view_id == 0`, in which case `-1` is returned) and must not be used afterward.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_destroy_view(handle: CBrowserViewHandle) -> i32 {
         if handle.view_id == 0 {
@@ -75,6 +105,12 @@ pub mod c_abi_shim {
         0
     }
 
+    /// Shuts down the C-ABI Chromium engine shim.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no concurrent engine calls or active views depend on
+    /// initialized engine state while shutting down.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_shutdown() {
         ENGINE_INITIALIZED.store(false, Ordering::SeqCst);

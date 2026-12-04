@@ -253,7 +253,7 @@ impl SyncMnemonic {
         entropy.copy_from_slice(&bits_264[..32]);
         let provided_checksum = bits_264[32];
 
-        let mut digest = Sha256::digest(&*entropy);
+        let mut digest = Sha256::digest(*entropy);
         let expected_checksum = digest[0];
         digest.as_mut_slice().zeroize();
         if !bool::from(provided_checksum.ct_eq(&expected_checksum)) {
@@ -355,7 +355,7 @@ impl SyncMnemonic {
         hkdf_sha256_expand(&prk, DOMAIN_X25519_P2P, x25519_seed.as_mut())
             .expect("32-byte HKDF output");
 
-        let chain_id = hex::encode(&*chain_id_bytes);
+        let chain_id = hex::encode(*chain_id_bytes);
 
         SyncMasterKeys {
             chain_id,

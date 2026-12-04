@@ -1,9 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let mut rnd = [0u8; 6];
         OsRng.fill_bytes(&mut rnd);
@@ -1434,4 +1430,3 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
-}

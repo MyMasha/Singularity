@@ -82,7 +82,7 @@ pub fn validate_luhn(number: &str) -> bool {
         sum += digit;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Detects the payment network / brand from the card BIN/IIN prefix.

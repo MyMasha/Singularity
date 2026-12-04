@@ -681,11 +681,13 @@ mod fix04_security_tests {
 
         // Fail-closed when tracked_paths is empty (both open and reveal)
         assert!(
-            invoke_open_download_file(&untracked_pdf_str, &[dir_str.clone()], &[]).is_err(),
+            invoke_open_download_file(&untracked_pdf_str, std::slice::from_ref(&dir_str), &[])
+                .is_err(),
             "invoke_open_download_file must fail closed when tracked_paths is empty"
         );
         assert!(
-            invoke_reveal_download_file(&untracked_pdf_str, &[dir_str.clone()], &[]).is_err(),
+            invoke_reveal_download_file(&untracked_pdf_str, std::slice::from_ref(&dir_str), &[])
+                .is_err(),
             "invoke_reveal_download_file must fail closed when tracked_paths is empty"
         );
 
@@ -705,22 +707,31 @@ mod fix04_security_tests {
 
             // Also verify untracked_pdf is still rejected when tracked_paths is non-empty
             assert!(
-                invoke_open_download_file(&untracked_pdf_str, &[dir_str.clone()], &[p_str.clone()])
-                    .is_err(),
+                invoke_open_download_file(
+                    &untracked_pdf_str,
+                    std::slice::from_ref(&dir_str),
+                    std::slice::from_ref(&p_str),
+                )
+                .is_err(),
                 "untracked PDF must be rejected even when tracked_paths is non-empty"
             );
             assert!(
                 invoke_reveal_download_file(
                     &untracked_pdf_str,
-                    &[dir_str.clone()],
-                    &[p_str.clone()]
+                    std::slice::from_ref(&dir_str),
+                    std::slice::from_ref(&p_str),
                 )
                 .is_err(),
                 "untracked PDF reveal must be rejected when not in tracked_paths"
             );
 
             assert!(
-                invoke_open_download_file(&p_str, &[dir_str.clone()], &[p_str.clone()]).is_err(),
+                invoke_open_download_file(
+                    &p_str,
+                    std::slice::from_ref(&dir_str),
+                    std::slice::from_ref(&p_str),
+                )
+                .is_err(),
                 "dangerous file '{}' must be blocked by invoke_open_download_file even when tracked",
                 dangerous_name
             );
