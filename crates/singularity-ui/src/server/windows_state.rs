@@ -927,6 +927,18 @@ impl TabBrowser {
         }
     }
 
+    pub(super) fn autofill_credentials_main_frame(
+        &self,
+        expected_origin: &str,
+        username: &str,
+        password: &str,
+    ) -> bool {
+        match self {
+            Self::Cef(b) => b.autofill_credentials_main_frame(expected_origin, username, password),
+            Self::Drm(_) => false,
+        }
+    }
+
     pub(super) fn find(&self, text: &str, forward: bool, match_case: bool, find_next: bool) {
         if let Self::Cef(b) = self {
             b.find(text, forward, match_case, find_next);
