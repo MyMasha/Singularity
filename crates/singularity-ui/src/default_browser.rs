@@ -16,11 +16,29 @@ use serde::Serialize;
 pub const WINDOWS_APP_REG_NAME: &str = "SingularityBrowser";
 pub const WINDOWS_PROG_ID_URL: &str = "SingularityURL";
 pub const WINDOWS_PROG_ID_HTML: &str = "SingularityHTML";
+pub const WINDOWS_PROG_ID_PDF: &str = "SingularityPDF";
 pub const WINDOWS_CAPABILITIES_SUBKEY: &str =
     r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
 
+pub const SUPPORTED_URL_PROTOCOLS: &[&str] = &[
+    "http",
+    "https",
+    "ftp",
+    "mailto",
+    "read",
+    "webcal",
+    "singularity",
+];
+
+pub const SUPPORTED_HTML_FILE_EXTENSIONS: &[&str] = &[
+    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".mht", ".mhtml", ".svg", ".webp", ".avif", ".xml",
+];
+
+pub const SUPPORTED_PDF_FILE_EXTENSIONS: &[&str] = &[".pdf"];
+
 pub const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
-    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".svg", ".webp", ".pdf",
+    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".mht", ".mhtml", ".svg", ".webp", ".avif",
+    ".xml", ".pdf",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,7 +46,12 @@ pub struct DefaultBrowserStatus {
     pub is_default: bool,
     pub http_default: bool,
     pub https_default: bool,
+    pub html_default: bool,
+    pub pdf_default: bool,
+    pub all_defaults_set: bool,
     pub registered: bool,
+    pub registered_protocols_count: usize,
+    pub registered_extensions_count: usize,
     pub current_prog_id: String,
     pub platform: &'static str,
 }
@@ -169,6 +192,7 @@ mod win_impl {
     const KEY_WRITE: u32 = 0x20006;
     const REG_OPTION_NON_VOLATILE: u32 = 0;
     const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
 
@@ -275,6 +299,64 @@ mod win_impl {
         set_rc == 0
     }
 
+    fn set_reg_dword(subkey: &str, value_name: &str, value: u32) -> bool {
+        let sub_w = to_wide(subkey);
+        let mut hkey: Hkey = core::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                core::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                core::ptr::null(),
+                &mut hkey,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return false;
+        }
+        let name_w = to_wide(value_name);
+        let bytes = value.to_le_bytes();
+        let set_rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        set_rc == 0
+    }
+
+    fn delete_reg_value(subkey: &str, value_name: &str) {
+        let sub_w = to_wide(subkey);
+        let mut hkey: Hkey = core::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            )
+        };
+        if rc == 0 && !hkey.is_null() {
+            let val_w = to_wide(value_name);
+            unsafe {
+                let _ = RegDeleteValueW(hkey, val_w.as_ptr());
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
     fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
         let sub_w = to_wide(subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
@@ -334,6 +416,44 @@ mod win_impl {
         Some(String::from_utf16_lossy(&buf))
     }
 
+    fn read_url_assoc_prog_id(scheme: &str) -> String {
+        read_reg_sz(
+            &format!(
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoiceLatest\ProgId"
+            ),
+            "ProgId",
+        )
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            read_reg_sz(
+                &format!(
+                    r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice"
+                ),
+                "ProgId",
+            )
+        })
+        .unwrap_or_default()
+    }
+
+    fn read_file_assoc_prog_id(ext: &str) -> String {
+        read_reg_sz(
+            &format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoiceLatest\ProgId"
+            ),
+            "ProgId",
+        )
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            read_reg_sz(
+                &format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"
+                ),
+                "ProgId",
+            )
+        })
+        .unwrap_or_default()
+    }
+
     fn resolve_exe_and_icon() -> Result<(PathBuf, String), String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Unable to resolve current executable path: {}", e))?;
@@ -350,9 +470,32 @@ mod win_impl {
         Ok((exe, icon))
     }
 
+    fn register_prog_id(
+        prog_id: &str,
+        friendly_type: &str,
+        is_url_protocol: bool,
+        icon: &str,
+        open_cmd: &str,
+        app_desc: &str,
+    ) {
+        let cls = format!(r"Software\Classes\{}", prog_id);
+        let _ = set_reg_sz(&cls, None, friendly_type);
+        if is_url_protocol {
+            let _ = set_reg_sz(&cls, Some("URL Protocol"), "");
+        }
+        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", cls), None, icon);
+        let app_key = format!(r"{}\Application", cls);
+        let _ = set_reg_sz(&app_key, Some("ApplicationName"), "Singularity Browser");
+        let _ = set_reg_sz(&app_key, Some("ApplicationDescription"), app_desc);
+        let _ = set_reg_sz(&app_key, Some("ApplicationIcon"), icon);
+        let _ = set_reg_sz(&app_key, Some("AppUserModelId"), "Singularity.Browser");
+        let _ = set_reg_sz(&format!(r"{}\shell\open\command", cls), None, open_cmd);
+    }
+
     pub fn register_default_browser_capabilities() -> Result<(), String> {
         let (exe, icon) = resolve_exe_and_icon()?;
         let open_cmd = format!("\"{}\" -- \"%1\"", exe.display());
+        let app_desc = "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.";
         let client_root = format!(
             r"Software\Clients\StartMenuInternet\{}",
             WINDOWS_APP_REG_NAME
@@ -368,7 +511,7 @@ mod win_impl {
             return Err("Failed writing HKCU\\Software\\RegisteredApplications.".to_string());
         }
 
-        // 2. StartMenuInternet client + Capabilities (URL & File associations)
+        // 2. StartMenuInternet client + InstallInfo + Capabilities (complete URL & File associations)
         let _ = set_reg_sz(&client_root, None, "Singularity Browser");
         let _ = set_reg_sz(&format!(r"{}\DefaultIcon", client_root), None, &icon);
         let _ = set_reg_sz(
@@ -376,13 +519,14 @@ mod win_impl {
             None,
             &open_cmd,
         );
+        let install_info = format!(r"{}\InstallInfo", client_root);
+        let _ = set_reg_dword(&install_info, "IconsVisible", 1);
+        let _ = set_reg_sz(&install_info, Some("ReinstallCommand"), &open_cmd);
+        let _ = set_reg_sz(&install_info, Some("ShowIconsCommand"), &open_cmd);
+        let _ = set_reg_sz(&install_info, Some("HideIconsCommand"), &open_cmd);
 
         let _ = set_reg_sz(cap_key, Some("ApplicationName"), "Singularity Browser");
-        let _ = set_reg_sz(
-            cap_key,
-            Some("ApplicationDescription"),
-            "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.",
-        );
+        let _ = set_reg_sz(cap_key, Some("ApplicationDescription"), app_desc);
         let _ = set_reg_sz(cap_key, Some("ApplicationIcon"), &icon);
         let _ = set_reg_sz(
             &format!(r"{}\Startmenu", cap_key),
@@ -391,25 +535,62 @@ mod win_impl {
         );
 
         let url_assoc_key = format!(r"{}\URLAssociations", cap_key);
-        let _ = set_reg_sz(&url_assoc_key, Some("http"), WINDOWS_PROG_ID_URL);
-        let _ = set_reg_sz(&url_assoc_key, Some("https"), WINDOWS_PROG_ID_URL);
-
-        let file_assoc_key = format!(r"{}\FileAssociations", cap_key);
-        for ext in SUPPORTED_FILE_EXTENSIONS {
-            let _ = set_reg_sz(&file_assoc_key, Some(ext), WINDOWS_PROG_ID_HTML);
+        for proto in SUPPORTED_URL_PROTOCOLS {
+            let _ = set_reg_sz(&url_assoc_key, Some(proto), WINDOWS_PROG_ID_URL);
         }
 
-        // 3. ProgIDs: SingularityURL and SingularityHTML
-        let url_cls = format!(r"Software\Classes\{}", WINDOWS_PROG_ID_URL);
-        let _ = set_reg_sz(&url_cls, None, "Singularity URL");
-        let _ = set_reg_sz(&url_cls, Some("URL Protocol"), "");
-        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", url_cls), None, &icon);
-        let _ = set_reg_sz(&format!(r"{}\shell\open\command", url_cls), None, &open_cmd);
+        let file_assoc_key = format!(r"{}\FileAssociations", cap_key);
+        for ext in SUPPORTED_HTML_FILE_EXTENSIONS {
+            let _ = set_reg_sz(&file_assoc_key, Some(ext), WINDOWS_PROG_ID_HTML);
+            let _ = set_reg_sz(
+                &format!(r"Software\Classes\{}\OpenWithProgids", ext),
+                Some(WINDOWS_PROG_ID_HTML),
+                "",
+            );
+        }
+        for ext in SUPPORTED_PDF_FILE_EXTENSIONS {
+            let _ = set_reg_sz(&file_assoc_key, Some(ext), WINDOWS_PROG_ID_PDF);
+            let owp = format!(r"Software\Classes\{}\OpenWithProgids", ext);
+            let _ = set_reg_sz(&owp, Some(WINDOWS_PROG_ID_PDF), "");
+            // Clean up legacy faulty `.pdf -> SingularityHTML` entry from older versions.
+            delete_reg_value(&owp, WINDOWS_PROG_ID_HTML);
+        }
 
-        let html_cls = format!(r"Software\Classes\{}", WINDOWS_PROG_ID_HTML);
-        let _ = set_reg_sz(&html_cls, None, "Singularity HTML Document");
-        let _ = set_reg_sz(&format!(r"{}\DefaultIcon", html_cls), None, &icon);
-        let _ = set_reg_sz(&format!(r"{}\shell\open\command", html_cls), None, &open_cmd);
+        // 3. Dedicated ProgIDs: SingularityURL, SingularityHTML, and SingularityPDF (Chromium parity)
+        register_prog_id(
+            WINDOWS_PROG_ID_URL,
+            "Singularity URL",
+            true,
+            &icon,
+            &open_cmd,
+            app_desc,
+        );
+        register_prog_id(
+            WINDOWS_PROG_ID_HTML,
+            "Singularity HTML Document",
+            false,
+            &icon,
+            &open_cmd,
+            app_desc,
+        );
+        register_prog_id(
+            WINDOWS_PROG_ID_PDF,
+            "Singularity PDF Document",
+            false,
+            &icon,
+            &open_cmd,
+            app_desc,
+        );
+
+        // Register `singularity:` URL Protocol so external `singularity://settings` links launch cleanly.
+        let _ = set_reg_sz(r"Software\Classes\singularity", None, "URL:Singularity Protocol");
+        let _ = set_reg_sz(r"Software\Classes\singularity", Some("URL Protocol"), "");
+        let _ = set_reg_sz(r"Software\Classes\singularity\DefaultIcon", None, &icon);
+        let _ = set_reg_sz(
+            r"Software\Classes\singularity\shell\open\command",
+            None,
+            &open_cmd,
+        );
 
         // 4. Applications\singularity.exe entry for "Open with" & Windows 11 Default Apps
         let app_cls = r"Software\Classes\Applications\singularity.exe";
@@ -434,20 +615,25 @@ mod win_impl {
     }
 
     pub fn unregister_default_browser_capabilities() {
+        delete_reg_value(r"Software\RegisteredApplications", WINDOWS_APP_REG_NAME);
+        for ext in SUPPORTED_HTML_FILE_EXTENSIONS {
+            delete_reg_value(
+                &format!(r"Software\Classes\{}\OpenWithProgids", ext),
+                WINDOWS_PROG_ID_HTML,
+            );
+        }
+        for ext in SUPPORTED_PDF_FILE_EXTENSIONS {
+            let owp = format!(r"Software\Classes\{}\OpenWithProgids", ext);
+            delete_reg_value(&owp, WINDOWS_PROG_ID_PDF);
+            delete_reg_value(&owp, WINDOWS_PROG_ID_HTML);
+        }
         unsafe {
-            let reg_apps = to_wide(r"Software\RegisteredApplications");
-            let mut hkey: Hkey = core::ptr::null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, reg_apps.as_ptr(), 0, KEY_WRITE, &mut hkey) == 0
-                && !hkey.is_null()
-            {
-                let val_name = to_wide(WINDOWS_APP_REG_NAME);
-                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
-                let _ = RegCloseKey(hkey);
-            }
             for tree in [
                 r"Software\Clients\StartMenuInternet\SingularityBrowser",
                 r"Software\Classes\SingularityURL",
                 r"Software\Classes\SingularityHTML",
+                r"Software\Classes\SingularityPDF",
+                r"Software\Classes\singularity",
                 r"Software\Classes\Applications\singularity.exe",
             ] {
                 let w = to_wide(tree);
@@ -463,32 +649,36 @@ mod win_impl {
     }
 
     pub fn check_default_browser_status() -> DefaultBrowserStatus {
-        let https_prog = read_reg_sz(
-            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
-            "ProgId",
-        )
-        .unwrap_or_default();
-        let http_prog = read_reg_sz(
-            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
-            "ProgId",
-        )
-        .unwrap_or_default();
+        let https_prog = read_url_assoc_prog_id("https");
+        let http_prog = read_url_assoc_prog_id("http");
+        let html_prog = read_file_assoc_prog_id(".html");
+        let pdf_prog = read_file_assoc_prog_id(".pdf");
         let registered = read_reg_sz(r"Software\RegisteredApplications", WINDOWS_APP_REG_NAME)
             .is_some_and(|v| !v.is_empty());
 
         let is_ours = |prog: &str| {
             prog.eq_ignore_ascii_case(WINDOWS_PROG_ID_URL)
                 || prog.eq_ignore_ascii_case(WINDOWS_PROG_ID_HTML)
+                || prog.eq_ignore_ascii_case(WINDOWS_PROG_ID_PDF)
                 || prog.eq_ignore_ascii_case(WINDOWS_APP_REG_NAME)
         };
         let https_default = is_ours(&https_prog);
         let http_default = is_ours(&http_prog);
+        let html_default = is_ours(&html_prog);
+        let pdf_default = is_ours(&pdf_prog);
+        let is_default = https_default && http_default;
+        let all_defaults_set = is_default && html_default && pdf_default;
 
         DefaultBrowserStatus {
-            is_default: https_default && http_default,
+            is_default,
             http_default,
             https_default,
+            html_default,
+            pdf_default,
+            all_defaults_set,
             registered,
+            registered_protocols_count: SUPPORTED_URL_PROTOCOLS.len(),
+            registered_extensions_count: SUPPORTED_FILE_EXTENSIONS.len(),
             current_prog_id: if !https_prog.is_empty() {
                 https_prog
             } else {
@@ -565,7 +755,12 @@ mod linux_impl {
             is_default: is_ours,
             http_default: is_ours,
             https_default: is_ours,
+            html_default: is_ours,
+            pdf_default: is_ours,
+            all_defaults_set: is_ours,
             registered: true,
+            registered_protocols_count: SUPPORTED_URL_PROTOCOLS.len(),
+            registered_extensions_count: SUPPORTED_FILE_EXTENSIONS.len(),
             current_prog_id: current,
             platform: "linux",
         }
@@ -603,7 +798,12 @@ mod other_impl {
             is_default: false,
             http_default: false,
             https_default: false,
+            html_default: false,
+            pdf_default: false,
+            all_defaults_set: false,
             registered: false,
+            registered_protocols_count: SUPPORTED_URL_PROTOCOLS.len(),
+            registered_extensions_count: SUPPORTED_FILE_EXTENSIONS.len(),
             current_prog_id: String::new(),
             platform: std::env::consts::OS,
         }
@@ -672,6 +872,23 @@ mod tests {
     fn test_default_browser_status_returns_valid_structure() {
         let st = check_default_browser_status();
         assert!(!st.platform.is_empty());
+        assert_eq!(st.registered_protocols_count, SUPPORTED_URL_PROTOCOLS.len());
+        assert_eq!(
+            st.registered_extensions_count,
+            SUPPORTED_FILE_EXTENSIONS.len()
+        );
+        assert!(SUPPORTED_URL_PROTOCOLS.contains(&"http"));
+        assert!(SUPPORTED_URL_PROTOCOLS.contains(&"https"));
+        assert!(SUPPORTED_URL_PROTOCOLS.contains(&"ftp"));
+        assert!(SUPPORTED_URL_PROTOCOLS.contains(&"mailto"));
+        assert!(SUPPORTED_URL_PROTOCOLS.contains(&"read"));
+        assert!(SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".html"));
+        assert!(SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".mhtml"));
+        assert!(SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".svg"));
+        assert!(SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".webp"));
+        assert!(SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".avif"));
+        assert!(SUPPORTED_PDF_FILE_EXTENSIONS.contains(&".pdf"));
+        assert!(!SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".pdf"));
         if st.is_default {
             assert!(st.http_default && st.https_default);
         }

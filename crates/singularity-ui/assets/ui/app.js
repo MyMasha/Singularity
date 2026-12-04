@@ -20855,13 +20855,31 @@
       const btn = byId("btn-set-default-browser");
       if (!titleEl || !btn) return;
       if (st && st.is_default) {
-        titleEl.textContent = L("✓ Singularity is your default browser", "✓ Singularity est votre navigateur par défaut");
+        const full = st.all_defaults_set !== false;
+        titleEl.textContent = full
+          ? L("✓ Singularity is your complete default browser", "✓ Singularity est votre navigateur par défaut complet")
+          : L("✓ Singularity is your default browser", "✓ Singularity est votre navigateur par défaut");
         titleEl.style.color = "var(--gold-bright)";
         if (descEl) {
-          descEl.textContent = L(
-            "Links from external apps (Discord, emails, documents) open automatically in Singularity.",
-            "Les liens depuis vos applications externes (Discord, e-mails, documents) s'ouvrent automatiquement dans Singularity."
-          );
+          if (full) {
+            descEl.textContent = L(
+              "Web links (HTTP/HTTPS), HTML documents, and PDF files open automatically in Singularity.",
+              "Les liens web (HTTP/HTTPS), documents HTML et fichiers PDF s'ouvrent automatiquement dans Singularity."
+            );
+          } else {
+            const missing = [];
+            if (st.html_default === false) missing.push(".html");
+            if (st.pdf_default === false) missing.push(".pdf");
+            descEl.textContent = missing.length
+              ? L(
+                  `Web links open in Singularity. Click "Manage in Windows" to also assign ${missing.join(" / ")}.`,
+                  `Les liens web s'ouvrent dans Singularity. Cliquez sur « Gérer dans Windows » pour associer aussi ${missing.join(" / ")}.`
+                )
+              : L(
+                  "Links from external apps (Discord, emails, documents) open automatically in Singularity.",
+                  "Les liens depuis vos applications externes (Discord, e-mails, documents) s'ouvrent automatiquement dans Singularity."
+                );
+          }
         }
         btn.className = "btn-subtle";
         btn.textContent = L("Manage in Windows", "Gérer dans Windows");
@@ -20870,8 +20888,8 @@
         titleEl.style.color = "";
         if (descEl) {
           descEl.textContent = L(
-            "Set Singularity as your default browser so links from Discord, emails, and apps open directly in Singularity.",
-            "Définissez Singularity par défaut pour ouvrir directement les liens depuis Discord, vos e-mails et vos applications."
+            "Set Singularity as your default browser so web links, HTML pages, and PDFs open directly in Singularity.",
+            "Définissez Singularity par défaut pour ouvrir directement les liens web, pages HTML et fichiers PDF dans Singularity."
           );
         }
         btn.className = "btn-gold";

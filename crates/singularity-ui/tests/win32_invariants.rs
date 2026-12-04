@@ -647,6 +647,50 @@ fn test_external_protocol_app_launch_pipeline() {
     );
 }
 
+#[test]
+fn test_complete_windows_default_browser_registration() {
+    let db_src = read_crate_file("src/default_browser.rs");
+    let installer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../singularity-installer/src/main.rs");
+    let installer_src = std::fs::read_to_string(&installer_path)
+        .expect("read singularity-installer/src/main.rs")
+        .replace("\r\n", "\n");
+
+    for (label, src) in [
+        ("default_browser.rs", &db_src),
+        ("singularity-installer/src/main.rs", &installer_src),
+    ] {
+        for needle in [
+            "SingularityPDF",
+            "OpenWithProgids",
+            "InstallInfo",
+            "IconsVisible",
+            "AppUserModelId",
+            "\"mailto\"",
+            "\"read\"",
+            "\"ftp\"",
+            "\"webcal\"",
+            "\".mhtml\"",
+            "\".avif\"",
+            "\".xml\"",
+            "Software\\Classes\\singularity",
+        ] {
+            assert!(
+                src.contains(needle),
+                "{label} must register complete Windows 11 default browser entry `{needle}`"
+            );
+        }
+    }
+    assert!(
+        db_src.contains("UserChoiceLatest\\ProgId")
+            && db_src.contains("pub html_default: bool")
+            && db_src.contains("pub pdf_default: bool")
+            && db_src.contains("pub all_defaults_set: bool"),
+        "default_browser.rs must check Windows 11 24H2 UserChoiceLatest and expose full html/pdf default status"
+    );
+}
+
+
 
 
 
