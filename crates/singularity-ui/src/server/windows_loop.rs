@@ -1265,6 +1265,9 @@ pub(super) fn run_windows_frameless_browser(
                     st.close_cleanly();
                     if windows.is_empty() {
                         flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
+                        if track_global_process_lifecycle {
+                            crate::crash_guard::mark_clean_shutdown(&root_dir);
+                        }
                         cef_runtime::run_cookie_hygiene_cef(&shared_shell, true, true, None);
                         for _ in 0..8 {
                             cef_runtime::pump_cef_message_loop();
@@ -1277,9 +1280,6 @@ pub(super) fn run_windows_frameless_browser(
                             if track_global_process_lifecycle {
                                 shell.roaming.unregister_live_window();
                             }
-                        }
-                        if track_global_process_lifecycle {
-                            crate::crash_guard::mark_clean_shutdown(&root_dir);
                         }
                         let _ = cef_runtime::drain_browsers_before_shutdown(
                             Duration::from_millis(1200),
@@ -4396,11 +4396,13 @@ pub(super) fn run_windows_frameless_browser(
                             UiIpcCmd::Minimize => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.close_ext_popup();
+                                    st.hide_floating_popover();
                                     st.window.set_minimized(true);
                                 }
                             }
                             UiIpcCmd::ToggleMaximize => {
                                 if let Some(st) = windows.get_mut(&wid) {
+                                    st.hide_floating_popover();
                                     let prev_fs = st.html_fullscreen || st.user_f11_fullscreen;
                                     if prev_fs || st.window.fullscreen().is_some() {
                                         st.html_fullscreen = false;
@@ -4423,6 +4425,7 @@ pub(super) fn run_windows_frameless_browser(
                             UiIpcCmd::ToggleFullscreen => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.close_ext_popup();
+                                    st.hide_floating_popover();
                                     let prev_fs = st.html_fullscreen || st.user_f11_fullscreen;
                                     if prev_fs {
                                         st.html_fullscreen = false;
@@ -5359,9 +5362,15 @@ pub(super) fn run_windows_frameless_browser(
                                 enable_win32_immersive_dark_window(
                                     popup_win.hwnd() as *mut core::ffi::c_void,
                                 );
-                                ensure_win32_clip_children(
-                                    popup_win.hwnd() as *mut core::ffi::c_void,
-                                );
+                                if !open_options {
+                                    enforce_floating_popover_style_win32(
+                                        popup_win.hwnd() as *mut core::ffi::c_void,
+                                    );
+                                } else {
+                                    ensure_win32_clip_children(
+                                        popup_win.hwnd() as *mut core::ffi::c_void,
+                                    );
+                                }
                                 let active_tab_meta: Option<ActiveTabMeta> = {
                                     let is_safe_ext_active_url = |u: &str| -> bool {
                                         let trimmed = u.trim();

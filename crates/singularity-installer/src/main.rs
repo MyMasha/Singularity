@@ -2220,16 +2220,16 @@ fn perform_installation<F: Fn()>(
     #[cfg(target_os = "windows")]
     {
         let terminated_live = win32_ops::terminate_running_singularity(&target_dir, &exe_path)?;
-        if terminated_live {
-            // The installer intentionally closed a running Singularity instance to upgrade it;
-            // remove `running.lock` and set `planned_restart.flag` so the updated browser restores
-            // all open windows cleanly without a false-positive crash dialog.
-            if let Ok(roam) = roaming_singularity_dir() {
-                if ensure_real_root_dir(&roam).is_ok() {
-                    let lock_file = roam.join("running.lock");
-                    if reject_symlink_or_reparse(&lock_file).is_ok() {
-                        let _ = std::fs::remove_file(&lock_file);
-                    }
+        // Clear any running.lock left by a terminated live instance or a previous version before
+        // upgrade so the newly installed version starts cleanly without a stale crash dialog.
+        if let Ok(roam) = roaming_singularity_dir() {
+            if ensure_real_root_dir(&roam).is_ok() {
+                let lock_file = roam.join("running.lock");
+                let had_lock = lock_file.exists();
+                if had_lock && reject_symlink_or_reparse(&lock_file).is_ok() {
+                    let _ = std::fs::remove_file(&lock_file);
+                }
+                if terminated_live || had_lock {
                     let flag_file = roam.join("planned_restart.flag");
                     if reject_symlink_or_reparse(&flag_file).is_ok() {
                         let _ = write_file_safely_no_symlink(&roam, &flag_file, |f| {

@@ -116,8 +116,16 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
     }
     let text = String::from_utf8_lossy(&bytes);
     let mut tail: Vec<&str> = Vec::with_capacity(max_lines);
-    for line in text.lines().rev().take(max_lines) {
+    for line in text.lines().rev() {
+        // Filter harmless Chromium Windows Hyper-V PDH counter spam that fires every 15s and
+        // otherwise drowns out real crash diagnostics in the 35-line tail.
+        if line.contains("cpu_probe_win.cc") && line.contains("PdhAddEnglishCounter") {
+            continue;
+        }
         tail.push(line);
+        if tail.len() >= max_lines {
+            break;
+        }
     }
     tail.reverse();
     tail.join("\n")
@@ -1413,6 +1421,32 @@ mod tests {
         .expect("write bad");
         let _ = detect_previous_crash_and_mark_running_with_cef_log(&root, "");
         assert!(!root.join("escape.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_cef_log_tail_filters_hyperv_pdh_spam() {
+        let root = std::env::temp_dir().join(format!(
+            "singularity_cef_log_filter_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mut lines = vec!["[1:2:1204/120000:ERROR:real_crash.cc:42] Fatal GPU reset".to_string()];
+        for i in 0..40 {
+            lines.push(format!(
+                "[45072:17256:1203/2152{i:02}.973:ERROR:components\\system_cpu\\cpu_probe_win.cc:112] PdhAddEnglishCounter failed for '\\Hyper-V Hypervisor Logical Processor(_Total)\\% Total Run Time'"
+            ));
+        }
+        lines.push("[1:2:1204/120500:ERROR:renderer.cc:99] Renderer exited".to_string());
+        std::fs::write(root.join("cef.log"), lines.join("\n")).expect("write cef.log");
+
+        let tail = read_cef_log_tail(&root, 10);
+        assert!(tail.contains("Fatal GPU reset"));
+        assert!(tail.contains("Renderer exited"));
+        assert!(!tail.contains("cpu_probe_win.cc"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
