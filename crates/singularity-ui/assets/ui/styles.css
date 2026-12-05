@@ -4824,7 +4824,7 @@ body.popover-mode #floating-popover-root {
   background: var(--glass-panel);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: 8px;
   overflow: hidden;
   font-family: var(--font-sans);
 }

@@ -717,6 +717,105 @@ fn test_floating_popover_cannot_maximize_or_fullscreen() {
     );
 }
 
+#[test]
+fn test_borderless_popups_zero_white_nonclient_border() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let css_src = read_crate_file("assets/ui/styles.css");
+
+    // 1. Both floating_popover and ext_popup MUST disable tao's undecorated_shadow(true)
+    //    so WM_NCCALCSIZE never carves out a 7px non-client white/Aero Basic frame around WS_POPUP.
+    let pop_start = loop_src
+        .find(".with_title(\"Singularity Popover\")")
+        .expect("floating popover WindowBuilder");
+    let pop_end = loop_src[pop_start..]
+        .find(".build(elwt)")
+        .map(|i| pop_start + i)
+        .expect("floating popover build");
+    let pop_builder = &loop_src[pop_start..pop_end];
+    assert!(
+        pop_builder.contains(".with_undecorated_shadow(false)")
+            && !pop_builder.contains(".with_undecorated_shadow(true)"),
+        "floating popover WindowBuilder must use with_undecorated_shadow(false) to prevent 7px non-client border"
+    );
+
+    let ext_start = loop_src
+        .find(".with_title(&popup_title)")
+        .expect("ext_popup WindowBuilder");
+    let ext_end = loop_src[ext_start..]
+        .find(".build(elwt)")
+        .map(|i| ext_start + i)
+        .expect("ext_popup build");
+    let ext_builder = &loop_src[ext_start..ext_end];
+    assert!(
+        ext_builder.contains(".with_undecorated_shadow(false)")
+            && !ext_builder.contains(".with_undecorated_shadow(true)"),
+        "extension popup WindowBuilder must use with_undecorated_shadow(false) to prevent 7px non-client border"
+    );
+
+    // 2. enforce_floating_popover_style_win32 must strip all border/edge extended styles and
+    //    re-assert DWMWA_BORDER_COLOR=DWMWA_COLOR_NONE + DWMWA_WINDOW_CORNER_PREFERENCE=DWMWCP_ROUND.
+    let enf_start = state_src
+        .find("pub(super) fn enforce_floating_popover_style_win32(")
+        .expect("enforce_floating_popover_style_win32");
+    let enf_end = state_src[enf_start..]
+        .find("pub(super) fn configure_floating_popover_win32(")
+        .map(|i| enf_start + i)
+        .expect("end of enforce_floating_popover_style_win32");
+    let enf_fn = &state_src[enf_start..enf_end];
+    for needle in [
+        "WS_BORDER",
+        "WS_DLGFRAME",
+        "WS_EX_WINDOWEDGE",
+        "WS_EX_DLGMODALFRAME",
+        "WS_EX_CLIENTEDGE",
+        "WS_EX_STATICEDGE",
+        "DWMWA_BORDER_COLOR",
+        "DWMWA_COLOR_NONE",
+        "DWMWA_WINDOW_CORNER_PREFERENCE",
+        "DWMWCP_ROUND",
+    ] {
+        assert!(
+            enf_fn.contains(needle),
+            "enforce_floating_popover_style_win32 must handle `{needle}`"
+        );
+    }
+
+    // 3. reveal_floating_popover_now must enforce styles BEFORE uncloaking (zero 1-frame border flash).
+    let rev_start = state_src
+        .find("pub(super) fn reveal_floating_popover_now(&mut self)")
+        .expect("reveal_floating_popover_now");
+    let rev_end = state_src[rev_start..]
+        .find("pub(super) fn close_floating_popover(&mut self)")
+        .map(|i| rev_start + i)
+        .expect("end of reveal_floating_popover_now");
+    let rev_fn = &state_src[rev_start..rev_end];
+    let first_enforce = rev_fn
+        .find("enforce_floating_popover_style_win32(hwnd);")
+        .expect("enforce in reveal_floating_popover_now");
+    let first_uncloak = rev_fn
+        .find("set_win32_window_cloaked(hwnd, false);")
+        .expect("uncloak in reveal_floating_popover_now");
+    assert!(
+        first_enforce < first_uncloak,
+        "reveal_floating_popover_now must enforce borderless WS_POPUP style before uncloaking"
+    );
+
+    // 4. CSS popover root corner radius matches Win11 DWMWCP_ROUND (8px).
+    let pop_css_start = css_src
+        .find("body.popover-mode #floating-popover-root {")
+        .expect("popover root CSS");
+    let pop_css_end = css_src[pop_css_start..]
+        .find('}')
+        .map(|i| pop_css_start + i)
+        .expect("end of popover root CSS");
+    assert!(
+        css_src[pop_css_start..pop_css_end].contains("border-radius: 8px;"),
+        "body.popover-mode #floating-popover-root should use 8px border-radius matching DWMWCP_ROUND"
+    );
+}
+
+
 
 
 

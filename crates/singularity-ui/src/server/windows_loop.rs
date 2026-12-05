@@ -2648,6 +2648,11 @@ pub(super) fn run_windows_frameless_browser(
                                             pop_phys_h.max(1) as u32,
                                         ),
                                     ));
+                                    if p.auto_dismiss {
+                                        enforce_floating_popover_style_win32(
+                                            p.window.hwnd() as *mut core::ffi::c_void,
+                                        );
+                                    }
                                     p.window.set_outer_position(TaoPhysicalPosition::new(px, py));
                                     let _ = p.browser.set_bounds(
                                         0,
@@ -5352,7 +5357,11 @@ pub(super) fn run_windows_frameless_browser(
                                     .with_title(&popup_title)
                                     .with_owner_window(st.window.hwnd())
                                     .with_decorations(open_options)
-                                    .with_undecorated_shadow(true)
+                                    // MUST be false: borderless (!open_options) popups strip
+                                    // WS_CAPTION/WS_THICKFRAME, so tao's undecorated_shadow(true)
+                                    // 7px WM_NCCALCSIZE inset would render as a white/Aero frame;
+                                    // decorated options windows already use native OS chrome.
+                                    .with_undecorated_shadow(false)
                                     .with_skip_taskbar(true)
                                     .with_resizable(open_options)
                                     .with_maximizable(open_options)
@@ -6537,7 +6546,13 @@ pub(super) fn run_windows_frameless_browser(
                                             .with_title("Singularity Popover")
                                             .with_owner_window(st.window.hwnd())
                                             .with_decorations(false)
-                                            .with_undecorated_shadow(true)
+                                            // MUST be false for non-resizable WS_POPUP windows:
+                                            // tao's undecorated_shadow(true) insets WM_NCCALCSIZE by
+                                            // 7px left/right/bottom + 1px top assuming WS_THICKFRAME,
+                                            // which Windows paints as a bright white/Aero Basic border
+                                            // once WS_CAPTION/WS_THICKFRAME are absent. DWM rounded
+                                            // corners (DWMWCP_ROUND) provide native Win11 shadow cleanly.
+                                            .with_undecorated_shadow(false)
                                             .with_skip_taskbar(true)
                                             .with_resizable(false)
                                             .with_maximizable(false)
