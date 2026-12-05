@@ -815,6 +815,52 @@ fn test_borderless_popups_zero_white_nonclient_border() {
     );
 }
 
+#[test]
+fn test_permission_prompt_refcell_no_reentrant_borrow_panic() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+
+    let start = cef_src
+        .find("static PENDING_PERMISSION_PROMPTS:")
+        .expect("PENDING_PERMISSION_PROMPTS");
+    let end = cef_src[start..]
+        .find("wrap_permission_handler!")
+        .map(|i| start + i)
+        .expect("end of permission prompt helpers");
+    let section = &cef_src[start..end];
+
+    // Never call .dismiss() or .resolve() inside any PENDING_PERMISSION_PROMPTS.with(|cell| ...) closure,
+    // because CEF synchronously invokes on_dismiss_permission_prompt -> remove_pending_permission_prompt_by_cef_id
+    // on the main thread, which would panic with "RefCell already borrowed".
+    assert!(
+        !section.contains("prune_expired_permission_prompts_locked")
+            && section.contains("fn take_expired_permission_prompts_locked(")
+            && section.contains("fn dismiss_permission_prompts_unlocked("),
+        "cef_runtime.rs must drain expired/evicted/tab permission prompts out of RefCell before dismissing"
+    );
+
+    let mut search_from = 0usize;
+    let mut with_blocks = 0usize;
+    while let Some(rel) = section[search_from..].find("PENDING_PERMISSION_PROMPTS.with(") {
+        let blk_start = search_from + rel;
+        let blk_end = section[blk_start..]
+            .find("});")
+            .map(|i| blk_start + i + 3)
+            .expect("closing }); for PENDING_PERMISSION_PROMPTS.with");
+        let blk = &section[blk_start..blk_end];
+        assert!(
+            !blk.contains(".dismiss(") && !blk.contains(".resolve("),
+            "PENDING_PERMISSION_PROMPTS.with block must not call .dismiss() or .resolve() while RefCell is borrowed:\n{blk}"
+        );
+        with_blocks += 1;
+        search_from = blk_end;
+    }
+    assert_eq!(
+        with_blocks, 4,
+        "Expected all 4 PENDING_PERMISSION_PROMPTS.with blocks (register, remove_by_cef_id, resolve, cancel_tab) to be verified"
+    );
+}
+
+
 
 
 

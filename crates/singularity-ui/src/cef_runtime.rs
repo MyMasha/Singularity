@@ -5616,15 +5616,12 @@ wrap_download_handler! {
             let is_paused = item.is_paused() != 0;
 
             if is_complete || is_canceled {
-                ACTIVE_DOWNLOAD_CALLBACKS.with(|map| {
-                    map.borrow_mut().remove(&dl_id);
-                });
+                let _removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow_mut().remove(&dl_id));
             } else if is_in_progress {
                 if let Some(cb) = callback {
                     let cloned_cb = cb.clone();
-                    ACTIVE_DOWNLOAD_CALLBACKS.with(|map| {
-                        map.borrow_mut().insert(dl_id, cloned_cb);
-                    });
+                    let _replaced =
+                        ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow_mut().insert(dl_id, cloned_cb));
                 }
             }
 
@@ -6294,16 +6291,30 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-fn prune_expired_permission_prompts_locked(map: &mut HashMap<u64, PendingCefPermissionPrompt>) {
+/// Drains expired permission prompts from `map` WITHOUT invoking any CEF callbacks while the
+/// `RefCell` borrow is held (calling `callback.cont(...)` / `callback.cancel()` inside a
+/// `borrow_mut()` synchronously re-enters `on_dismiss_permission_prompt` on the UI thread and
+/// panics with `RefCell already borrowed`).
+fn take_expired_permission_prompts_locked(
+    map: &mut HashMap<u64, PendingCefPermissionPrompt>,
+) -> Vec<PendingCefPermissionPrompt> {
     let expired_ids: Vec<u64> = map
         .iter()
         .filter(|(_, entry)| entry.created_at.elapsed().as_secs() >= PENDING_PERMISSION_PROMPT_TTL_SECS)
         .map(|(&id, _)| id)
         .collect();
+    let mut expired = Vec::with_capacity(expired_ids.len());
     for id in expired_ids {
         if let Some(entry) = map.remove(&id) {
-            entry.callback.dismiss();
+            expired.push(entry);
         }
+    }
+    expired
+}
+
+fn dismiss_permission_prompts_unlocked(entries: Vec<PendingCefPermissionPrompt>) {
+    for entry in entries {
+        entry.callback.dismiss();
     }
 }
 
@@ -6315,17 +6326,17 @@ fn register_pending_permission_prompt(
     callback: PendingCefPermissionCallback,
 ) -> u64 {
     let prompt_id = NEXT_PERMISSION_PROMPT_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING_PERMISSION_PROMPTS.with(|cell| {
+    let to_dismiss = PENDING_PERMISSION_PROMPTS.with(|cell| {
         let mut map = cell.borrow_mut();
-        prune_expired_permission_prompts_locked(&mut map);
+        let mut evicted = take_expired_permission_prompts_locked(&mut map);
         while map.len() >= MAX_PENDING_PERMISSION_PROMPTS {
             let oldest = map
                 .iter()
                 .min_by_key(|(_, e)| e.created_at)
                 .map(|(&id, _)| id);
             if let Some(old_id) = oldest {
-                if let Some(evicted) = map.remove(&old_id) {
-                    evicted.callback.dismiss();
+                if let Some(entry) = map.remove(&old_id) {
+                    evicted.push(entry);
                 }
             } else {
                 break;
@@ -6342,44 +6353,49 @@ fn register_pending_permission_prompt(
                 callback,
             },
         );
+        evicted
     });
+    dismiss_permission_prompts_unlocked(to_dismiss);
     prompt_id
 }
 
 fn remove_pending_permission_prompt_by_cef_id(cef_prompt_id: u64) {
-    PENDING_PERMISSION_PROMPTS.with(|cell| {
+    let (expired, _removed) = PENDING_PERMISSION_PROMPTS.with(|cell| {
         let mut map = cell.borrow_mut();
-        prune_expired_permission_prompts_locked(&mut map);
+        let expired = take_expired_permission_prompts_locked(&mut map);
         let match_id = map
             .iter()
             .find(|(_, e)| e.cef_prompt_id == Some(cef_prompt_id))
             .map(|(&id, _)| id);
-        if let Some(id) = match_id {
-            let _ = map.remove(&id);
-        }
+        let removed = match_id.and_then(|id| map.remove(&id));
+        (expired, removed)
     });
+    dismiss_permission_prompts_unlocked(expired);
 }
 
 /// Resolves a pending CEF permission prompt on the CEF UI thread and returns its
 /// authoritative `(origin, kinds)` if the prompt was still active.
 pub fn cef_resolve_permission_prompt(prompt_id: u64, decision: &str) -> Option<(String, Vec<String>)> {
-    PENDING_PERMISSION_PROMPTS.with(|cell| {
+    let (expired, entry_opt) = PENDING_PERMISSION_PROMPTS.with(|cell| {
         let mut map = cell.borrow_mut();
-        prune_expired_permission_prompts_locked(&mut map);
-        let entry = map.remove(&prompt_id)?;
-        let origin = entry.origin;
-        let kinds = entry.kinds;
-        entry.callback.resolve(decision);
-        Some((origin, kinds))
-    })
+        let expired = take_expired_permission_prompts_locked(&mut map);
+        let entry = map.remove(&prompt_id);
+        (expired, entry)
+    });
+    dismiss_permission_prompts_unlocked(expired);
+    let entry = entry_opt?;
+    let origin = entry.origin;
+    let kinds = entry.kinds;
+    entry.callback.resolve(decision);
+    Some((origin, kinds))
 }
 
 /// Dismisses and removes all pending CEF permission prompts associated with `tab_id`
 /// (and prunes any expired entries >60s).
 pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
-    PENDING_PERMISSION_PROMPTS.with(|cell| {
+    let to_dismiss = PENDING_PERMISSION_PROMPTS.with(|cell| {
         let mut map = cell.borrow_mut();
-        prune_expired_permission_prompts_locked(&mut map);
+        let mut entries = take_expired_permission_prompts_locked(&mut map);
         let tab_ids: Vec<u64> = map
             .iter()
             .filter(|(_, e)| e.tab_id == tab_id)
@@ -6387,10 +6403,12 @@ pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
             .collect();
         for id in tab_ids {
             if let Some(entry) = map.remove(&id) {
-                entry.callback.dismiss();
+                entries.push(entry);
             }
         }
+        entries
     });
+    dismiss_permission_prompts_unlocked(to_dismiss);
 }
 
 wrap_permission_handler! {
