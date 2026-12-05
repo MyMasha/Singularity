@@ -1,0 +1,105 @@
+# AGENT.md — Règles & Workflow Agent pour Singularity Browser
+
+Ce fichier définit les règles opérationnelles obligatoires pour tout agent travaillant sur **Singularity Browser** (`MyMasha/Singularity`). Complète la documentation détaillée du dossier [`.agent/`](.agent/README.md).
+
+---
+
+## 1. Règles d'Or du Projet
+
+### 1.1 Lancer les tâches en `/swarm` via des sub-agents
+- Pour toute tâche non triviale (multi-fichiers, bug complexe, feature complète, refactor, audit), **déléguer le travail en mode `/swarm` avec des sub-agents spécialisés** (ou `invoke_subagent` si `/swarm` n'est pas actif).
+- **Découpage sans collision** : un worker par zone/fichier indépendant (ex. `cef-runtime`, `win32-ui`, `frontend-js`, `tests`), en précisant explicitement ce que chaque worker possède et ne doit pas toucher.
+- **Vérificateur dédié** : assigner au moins un worker `verifier` chargé de relire le diff, lancer `cargo test --workspace --locked`, vérifier la syntaxe JS/CSS/Win32 et tester l'application avant validation.
+- **Briefs autonomes** : chaque worker démarre à froid — fournir le contexte exact, les fichiers cibles et le critère de fin (`[done]`).
+
+### 1.2 Tester le navigateur en local dès que possible
+Avant de considérer un changement terminé, tester le plus près possible des conditions réelles :
+- **Sur Windows (environnement local avec CEF 150)** :
+  1. Compiler et lancer réellement le navigateur :
+     ```powershell
+     python scripts/prepare-cef-win64.py
+     cargo build --release --locked --bin singularity
+     .\target\release\singularity.exe
+     ```
+  2. Vérifier visuellement les zones touchées : fenêtres principales, menus contextuels (`page_context_menu`, `tab_context_menu`), popovers flottants, popups d'extensions, barre d'onglets, téléchargements et permissions.
+  3. Exécuter le smoke test CEF automatisé si disponible et vérifier l'absence de tout rapport `crash-*.txt` ou d'erreur critique dans `cef.log`.
+- **Sur Linux / VM distante (sans GUI Windows)** :
+  1. Exécuter la suite complète : `cargo test --workspace --locked`.
+  2. Compiler le binaire release : `cargo build --release --locked --bin singularity`.
+  3. Valider le serveur/binaire localement (ex. lancement court/healthcheck loopback si applicable) et valider la syntaxe JS (`node --check crates/singularity-ui/assets/ui/app.js`) ainsi que le parsing Rust des fichiers Windows-only (`rustfmt --edition 2021 --emit stdout crates/singularity-ui/src/cef_runtime.rs crates/singularity-ui/src/server/windows_state.rs crates/singularity-ui/src/server/windows_loop.rs >/dev/null`).
+  4. S'appuyer sur le job `build-windows` de GitHub Actions qui exécute de vrais smoke tests CEF Windows end-to-end.
+
+### 1.3 Toujours Release après validation
+Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité validée, **toujours enchaîner jusqu'à la release GitHub complète** (sauf demande explicite contraire) :
+1. Commiter le correctif proprement (`fix(...)`, `feat(...)`, `perf(...)`) avec un test de non-régression dédié.
+2. Incrémenter la version (`vX.Y.Z` → `vX.Y.(Z+1)`) dans **tous** les emplacements synchronisés :
+   - `Cargo.toml` (`[workspace.package] version = "X.Y.Z"`)
+   - `Cargo.lock` (régénérer uniquement le workspace via `cargo update --workspace`)
+   - `.github/workflows/release.yml` (description d'exemple `e.g. vX.Y.Z`)
+   - `crates/singularity-ui/assets/ui/body.html` (`#sidebar-ver-label` → `vX.Y.Z`)
+   - `crates/singularity-ui/tests/source_invariants.rs` (assertions `CARGO_PKG_VERSION` et `vX.Y.Z`)
+   - *(Note : `crates/singularity-ui/build.rs` et `crates/singularity-installer/build.rs` lisent `CARGO_PKG_VERSION` automatiquement.)*
+3. Vérifier localement :
+   ```bash
+   cargo test --workspace --locked
+   cargo build --release --locked --bin singularity
+   ```
+4. Commiter le bump, créer le tag annoté et pousser `main` + le tag :
+   ```bash
+   git commit -m "chore(release): bump version to vX.Y.Z"
+   git tag -a vX.Y.Z -m "Singularity Browser vX.Y.Z"
+   git push origin main
+   git push origin vX.Y.Z
+   ```
+5. **Surveiller le workflow GitHub Actions** (`Build & Publish Verified Release Assets`) jusqu'à publication complète :
+   ```bash
+   gh run list -R MyMasha/Singularity --limit 3
+   gh run watch <run-id> -R MyMasha/Singularity --interval 15 --exit-status
+   gh release view vX.Y.Z -R MyMasha/Singularity
+   ```
+   Si un job échoue (ex. compilation MSVC Windows), corriger immédiatement avant de conclure.
+
+---
+
+## 2. Architecture Actuelle du Workspace
+
+Workspace 100 % Rust (Edition 2021, 16 crates sous `crates/`), Pure Chromium CEF 150 (Alloy) + Hybrid DRM WebView2 + UI OLED embarquée :
+
+| Zone | Fichiers clés |
+| :--- | :--- |
+| **UI Frontend (HTML/CSS/JS)** | `crates/singularity-ui/assets/ui/{head.html,body.html,tail.html,styles.css,app.js}` |
+| **CEF 150 Runtime & Handlers** | `crates/singularity-ui/src/cef_runtime.rs` |
+| **Boucle fenêtres Win32 / `tao`** | `crates/singularity-ui/src/server/{windows_loop.rs,windows_state.rs,win32_native.rs,windows_tabs.rs}` |
+| **API Loopback & Pages internes** | `crates/singularity-ui/src/api_v3/*`, `crates/singularity-ui/src/server/{routes.rs,http.rs,proxy.rs}` |
+| **Crash Guard & Updater Ed25519** | `crates/singularity-ui/src/{crash_guard.rs,updater.rs}` |
+| **Installeur SFX Windows** | `crates/singularity-installer/src/main.rs` |
+| **Tests d'invariants & JS** | `crates/singularity-ui/tests/{source_invariants.rs,ui_app_js_fixes.rs,win32_invariants.rs}` |
+
+---
+
+## 3. Pièges Critiques & Invariants à Respecter Absolument
+
+### 3.1 Win32 / `tao` — Popovers, Menus contextuels et Popups d'extensions
+- **Jamais `.with_undecorated_shadow(true)` sur une fenêtre `WS_POPUP` non redimensionnable** (`floating_popover`, `ext_popup` sans décorations) : dans `tao 0.37`, cette option ajoute une marge `WM_NCCALCSIZE` de `7px` gauche/droite/bas + `1px` haut qui s'affiche en contour blanc/Aero Basic dès que `WS_CAPTION | WS_THICKFRAME` sont retirés. Toujours utiliser `.with_undecorated_shadow(false)`.
+- **Nettoyage des styles Win32** (`enforce_floating_popover_style_win32`) : retirer `WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_MAXIMIZE | WS_MINIMIZE` et les styles étendus `WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE`, tout en ré-appliquant `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` et `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`.
+- **Démasquage sans flash** : toujours appliquer `set_visible(true)` + `enforce_floating_popover_style_win32(hwnd)` **avant** `set_win32_window_cloaked(hwnd, false)`.
+- **Interdit dans `src/server/`** : ne jamais utiliser (ni même mentionner en commentaire) `WM_NCPAINT` ou `SetWindowSubclass` (vérifié par `source_invariants.rs`).
+
+### 3.2 CEF 150 — Interdiction absolue de ré-entrance `RefCell`
+- **Ne jamais invoquer un callback CEF** (`callback.cont(...)`, `callback.cancel()`, `.resolve(...)`, `.dismiss(...)`) ni `Drop` un objet FFI CEF tant qu'un `RefCell::borrow()` / `borrow_mut()` est vivant sur un `thread_local!` (`PENDING_PERMISSION_PROMPTS`, `ACTIVE_DOWNLOAD_CALLBACKS`, `RENDERER_CONFIGS`).
+- CEF rappelle fréquemment nos handlers **de manière synchrone sur le même thread `main`** (ex. `callback.cont(...)` → `on_dismiss_permission_prompt`), provoquant un panic fatal `RefCell already borrowed`.
+- **Pattern obligatoire** : extraire/cloner les entrées hors de `CELL.with(|c| { ... })`, laisser le `RefMut` se libérer, puis seulement appeler les callbacks CEF.
+
+### 3.3 Sécurité & Confidentialité
+- Zéro `allow-same-origin` dans l'UI sandboxée.
+- Zéro mot de passe maître / secret Vault en JavaScript (`zeroize` côté Rust uniquement).
+- Authentification IPC loopback stricte via `X-Singularity-Token` et protection DNS rebinding.
+- Auto-updater fail-closed : signature Ed25519 obligatoire (`SHA256SUMS.txt.sig`).
+- Zéro télémétrie Chromium ; Cast opt-in (0 socket ouvert au repos).
+
+### 3.4 Tests de non-régression obligatoires
+- Chaque correction de bug ou crash doit s'accompagner d'un test ciblé dans :
+  - `crates/singularity-ui/tests/win32_invariants.rs` (Win32, DWM, CEF, lifecycle)
+  - `crates/singularity-ui/tests/ui_app_js_fixes.rs` (comportement JS/CSS vérifié via Node)
+  - `crates/singularity-ui/tests/source_invariants.rs` (invariants sécurité/layout globaux)
+- Ne jamais affaiblir ou supprimer un test existant pour faire passer un build.
