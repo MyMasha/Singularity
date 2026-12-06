@@ -987,6 +987,31 @@ mod windows_drm {
         true
     }
 
+    /// Fail-closed gate for top-level WebView2 DRM navigations and new-window requests.
+    /// Rejects control chars, `file:`, local IPC, non-HTTP(S) schemes, and `nav_policy` denials,
+    /// while normalizing uppercase `HTTP://`/`HTTPS://` schemes before calling `nav_policy`.
+    pub(super) fn is_allowed_drm_navigation_url(
+        url: &str,
+        bind_port: u16,
+        nav_policy: &DrmNavigationPolicyFn,
+    ) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || strip_prefix_ignore_ascii_case(trimmed, "file:").is_some()
+            || is_blocked_local_ipc_url(trimmed, bind_port)
+        {
+            return false;
+        }
+        if extract_http_host_slice(trimmed).is_none() {
+            return false;
+        }
+        match normalize_drm_policy_url(trimmed) {
+            Some(policy_url) => (nav_policy)(&policy_url),
+            None => false,
+        }
+    }
+
     /// Shared WebView2 browser context backed by `<roaming_root>/drm-webview2`.
     pub type DrmWebContext = wry::WebContext;
 
@@ -1027,7 +1052,7 @@ mod windows_drm {
             nav_policy: DrmNavigationPolicyFn,
         ) -> Result<Self, String> {
             // Fail-closed validation of the initial URL before creating any child WebView2.
-            if is_blocked_local_ipc_url(url, bind_port) || !(nav_policy)(url) {
+            if !is_allowed_drm_navigation_url(url, bind_port, &nav_policy) {
                 return Err("Navigation blocked by Singularity DRM security policy".into());
             }
 
@@ -1065,31 +1090,22 @@ mod windows_drm {
                 .with_devtools(cfg!(debug_assertions))
                 .with_url(url)
                 .with_navigation_handler(move |nav_url| {
-                    let trimmed = nav_url.trim();
-                    if strip_prefix_ignore_ascii_case(trimmed, "file:").is_some()
-                        || is_blocked_local_ipc_url(&nav_url, bind_port)
-                        || !(nav_policy_cb)(&nav_url)
-                    {
+                    if !is_allowed_drm_navigation_url(&nav_url, bind_port, &nav_policy_cb) {
                         return false;
                     }
-                    if extract_http_host_slice(&nav_url).is_some() {
-                        if let Ok(mut guard) = nav_last_url.lock() {
-                            if *guard != nav_url {
-                                *guard = nav_url.clone();
-                            }
+                    if let Ok(mut guard) = nav_last_url.lock() {
+                        if *guard != nav_url {
+                            *guard = nav_url.clone();
                         }
-                        (nav_sink)(CefCallbackEvent::AddressChanged {
-                            tab_id,
-                            url: nav_url,
-                        });
                     }
+                    (nav_sink)(CefCallbackEvent::AddressChanged {
+                        tab_id,
+                        url: nav_url,
+                    });
                     true
                 })
                 .with_new_window_req_handler(move |req_url, _features| {
-                    if extract_http_host_slice(&req_url).is_some()
-                        && !is_blocked_local_ipc_url(&req_url, bind_port)
-                        && (nw_policy_cb)(&req_url)
-                    {
+                    if is_allowed_drm_navigation_url(&req_url, bind_port, &nw_policy_cb) {
                         (nw_sink)(CefCallbackEvent::OpenNewTab {
                             url: req_url,
                             background: false,
@@ -2006,6 +2022,36 @@ mod tests {
         assert!(!windows_drm::is_allowed_drm_download(
             "https://cdn.example.com/subtitles.vtt",
             Path::new("C:\\Users\\test\\Downloads\\subtitles.vtt"),
+            bind_port,
+            &deny_all_lockdown
+        ));
+
+        // 3. Top-level navigation gate (normalizes uppercase HTTP(S) before nav_policy, rejects ws/file/IPC)
+        let require_lowercase_http: DrmNavigationPolicyFn = Arc::new(|u: &str| {
+            (u.starts_with("https://") || u.starts_with("http://")) && !u.contains("doubleclick.net")
+        });
+        assert!(windows_drm::is_allowed_drm_navigation_url(
+            "HTTPS://APP.DISNEYPLUS.COM:443/en-us/home",
+            bind_port,
+            &require_lowercase_http
+        ));
+        assert!(!windows_drm::is_allowed_drm_navigation_url(
+            "wss://push.netflix.com/socket",
+            bind_port,
+            &require_lowercase_http
+        ));
+        assert!(!windows_drm::is_allowed_drm_navigation_url(
+            "file:///C:/Windows/win.ini",
+            bind_port,
+            &require_lowercase_http
+        ));
+        assert!(!windows_drm::is_allowed_drm_navigation_url(
+            "http://127.0.0.1:54321/api/state",
+            bind_port,
+            &require_lowercase_http
+        ));
+        assert!(!windows_drm::is_allowed_drm_navigation_url(
+            "https://www.netflix.com/watch/123",
             bind_port,
             &deny_all_lockdown
         ));
