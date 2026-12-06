@@ -531,20 +531,31 @@ impl StoredPasskeyCredential {
         .map_err(|e| e.to_string())?;
         drop(seed_arr);
 
-        let mut first = [0u8; 32];
-        hkdf_sha256(salt1, prf_root.as_ref(), b"WebAuthn PRF\0", &mut first)
+        let mut first = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(salt1, prf_root.as_ref(), b"WebAuthn PRF\0", first.as_mut())
             .map_err(|e| e.to_string())?;
 
         let second = if let Some(s2) = salt2 {
-            let mut out2 = [0u8; 32];
-            hkdf_sha256(s2, prf_root.as_ref(), b"WebAuthn PRF\0", &mut out2)
+            let mut out2 = Zeroizing::new([0u8; 32]);
+            hkdf_sha256(s2, prf_root.as_ref(), b"WebAuthn PRF\0", out2.as_mut())
                 .map_err(|e| e.to_string())?;
-            Some(out2)
+            Some(*out2)
         } else {
             None
         };
 
-        Ok(PrfExtensionOutput { first, second })
+        Ok(PrfExtensionOutput {
+            first: *first,
+            second,
+        })
+    }
+
+    pub(crate) fn push_audit_event(&mut self, event: PasskeyAuditEvent) {
+        self.audit_log.push(event);
+        if self.audit_log.len() > 100 {
+            let drain = self.audit_log.len() - 100;
+            self.audit_log.drain(0..drain);
+        }
     }
 
     /// Generates an asymmetric Ed25519 WebAuthn CTAP2 assertion over `client_data_json`
@@ -641,17 +652,13 @@ impl StoredPasskeyCredential {
         let origin_opt = serde_json::from_slice::<ClientDataOriginProbe<'_>>(client_data_json)
             .ok()
             .and_then(|p| p.origin.map(Cow::into_owned));
-        self.audit_log.push(PasskeyAuditEvent {
+        self.push_audit_event(PasskeyAuditEvent {
             timestamp_unix: now_unix,
             action: "assertion".to_string(),
             rp_id: normalized_self,
             origin: origin_opt,
             user_verified,
         });
-        if self.audit_log.len() > 100 {
-            let drain = self.audit_log.len() - 100;
-            self.audit_log.drain(0..drain);
-        }
 
         Ok(PasskeyAssertionResponse {
             credential_id_hex: self.credential_id_hex.clone(),
@@ -795,7 +802,7 @@ pub fn signal_unknown_credential(
             && pk.trashed_at.is_none()
         {
             pk.trashed_at = Some(now_unix);
-            pk.audit_log.push(PasskeyAuditEvent {
+            pk.push_audit_event(PasskeyAuditEvent {
                 timestamp_unix: now_unix,
                 action: "signal_unknown_credential".to_string(),
                 rp_id: normalized_rp.clone(),
@@ -838,7 +845,7 @@ pub fn signal_all_accepted_credentials(
             };
             if !is_accepted {
                 pk.trashed_at = Some(now_unix);
-                pk.audit_log.push(PasskeyAuditEvent {
+                pk.push_audit_event(PasskeyAuditEvent {
                     timestamp_unix: now_unix,
                     action: "signal_all_accepted_credentials_removed".to_string(),
                     rp_id: normalized_rp.clone(),
@@ -874,7 +881,7 @@ pub fn signal_current_user_details(
         {
             pk.user_name = new_user_name.to_string();
             pk.user_display_name = new_display_name.to_string();
-            pk.audit_log.push(PasskeyAuditEvent {
+            pk.push_audit_event(PasskeyAuditEvent {
                 timestamp_unix: now_unix,
                 action: "signal_current_user_details".to_string(),
                 rp_id: normalized_rp.clone(),
@@ -950,6 +957,19 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         return Err(format!("Invalid WebAuthn origin authority '{}'", origin));
     }
 
+    let parse_strict_port = |port_str: &str| -> Result<u16, String> {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid port in WebAuthn origin".to_string());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "Invalid port in WebAuthn origin".to_string())?;
+        if port == 0 {
+            return Err("Invalid port 0 in WebAuthn origin".into());
+        }
+        Ok(port)
+    };
+
     let host = if let Some(rest) = authority.strip_prefix('[') {
         let (v6, after) = rest
             .split_once(']')
@@ -958,21 +978,11 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
             let port_str = after
                 .strip_prefix(':')
                 .ok_or_else(|| "Malformed port in IPv6 WebAuthn origin".to_string())?;
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| "Invalid port in WebAuthn origin".to_string())?;
-            if port == 0 {
-                return Err("Invalid port 0 in WebAuthn origin".into());
-            }
+            let _ = parse_strict_port(port_str)?;
         }
         format!("[{}]", v6).to_ascii_lowercase()
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| "Invalid port in WebAuthn origin".to_string())?;
-        if port == 0 {
-            return Err("Invalid port 0 in WebAuthn origin".into());
-        }
+        let _ = parse_strict_port(port_str)?;
         h.to_ascii_lowercase()
     } else {
         authority.to_ascii_lowercase()
@@ -988,14 +998,22 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         ));
     }
 
-    let host_matches = host == rp_lower
-        || (host.len() > rp_lower.len()
-            && host.ends_with(&rp_lower)
-            && host.as_bytes()[host.len() - rp_lower.len() - 1] == b'.');
+    // Validate host syntax before suffix matching (rejects ".github.com", "a..github.com", "a:b.github.com")
+    let validated_host = validate_rp_id(&host).map_err(|_| {
+        format!(
+            "WebAuthn origin host '{}' is not a valid domain",
+            host
+        )
+    })?;
+
+    let host_matches = validated_host == rp_lower
+        || (validated_host.len() > rp_lower.len()
+            && validated_host.ends_with(&rp_lower)
+            && validated_host.as_bytes()[validated_host.len() - rp_lower.len() - 1] == b'.');
     if !host_matches {
         return Err(format!(
             "WebAuthn origin host '{}' is not coherent with rp_id '{}'",
-            host, rp_lower
+            validated_host, rp_lower
         ));
     }
 
@@ -1357,5 +1375,45 @@ mod tests {
             assert_eq!(cred.last_used_at_unix, None);
             assert_eq!(cred.audit_log.len(), audit_len_before);
         }
+    }
+
+    #[test]
+    fn test_signal_api_audit_log_cap_and_strict_origin_host_port_validation() {
+        let mut list = vec![StoredPasskeyCredential::enroll_new("github.com", "Alice")];
+        let handle = list[0].user_handle_hex.clone();
+        for i in 0..150u64 {
+            let updated = signal_current_user_details(
+                &mut list,
+                "github.com",
+                &handle,
+                &format!("alice-{}", i),
+                "Alice",
+                1_000 + i,
+            )
+            .unwrap();
+            assert_eq!(updated, 1);
+        }
+        assert_eq!(
+            list[0].audit_log.len(),
+            100,
+            "Signal API audit_log must remain capped at 100 entries"
+        );
+
+        // Malformed origin hosts and signed ports must be rejected
+        for bad_origin in [
+            "https://github.com:+443",
+            "https://.github.com",
+            "https://a..github.com",
+            "https://a:b.github.com:443",
+            "https://-bad.github.com",
+        ] {
+            assert!(
+                validate_origin_matches_rp_id(bad_origin, "github.com").is_err(),
+                "Malformed origin '{}' must be rejected",
+                bad_origin
+            );
+        }
+        assert!(validate_origin_matches_rp_id("https://auth.github.com:8443", "github.com").is_ok());
+        assert!(validate_origin_matches_rp_id("http://localhost:3000", "localhost").is_ok());
     }
 }

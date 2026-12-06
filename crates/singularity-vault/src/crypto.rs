@@ -84,7 +84,9 @@ pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
         .expect("HMAC-SHA256 accepts any key size");
     mac.update(ikm);
     let mut prk = [0u8; 32];
-    prk.copy_from_slice(&mac.finalize().into_bytes());
+    let mut raw = mac.finalize().into_bytes();
+    prk.copy_from_slice(&raw);
+    raw.zeroize();
     prk
 }
 
@@ -210,9 +212,9 @@ impl DerivedVaultKey {
 
     /// Derives a domain-separated 256-bit subkey via HKDF-SHA256.
     pub fn derive_subkey(&self, salt: &[u8], info: &[u8]) -> Result<Self, VaultCryptoError> {
-        let mut okm = [0u8; 32];
-        hkdf_sha256(salt, &self.bytes, info, &mut okm)?;
-        Ok(Self { bytes: okm })
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(salt, &self.bytes, info, okm.as_mut())?;
+        Ok(Self { bytes: *okm })
     }
 
     /// Derives a 256-bit key from `master_password` and a 256-bit random `salt` via Argon2id v0x13.
@@ -394,9 +396,9 @@ impl DataEncryptionKey {
         salt: &[u8],
         info: &[u8],
     ) -> Result<DerivedVaultKey, VaultCryptoError> {
-        let mut okm = [0u8; 32];
-        hkdf_sha256(salt, &self.bytes, info, &mut okm)?;
-        Ok(DerivedVaultKey::from_bytes(okm))
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(salt, &self.bytes, info, okm.as_mut())?;
+        Ok(DerivedVaultKey::from_bytes(*okm))
     }
 
     /// Encrypts `plaintext` directly with this DEK using XChaCha20-Poly1305.
@@ -520,10 +522,21 @@ pub fn parse_recovery_key_base32(formatted: &str) -> Result<[u8; 32], VaultCrypt
     let mut bit_count: u8 = 0;
     let mut out = Zeroizing::new([0u8; 32]);
     let mut out_len: usize = 0;
+    let mut seen_padding = false;
 
     for ch in formatted.chars() {
-        if ch == '-' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '=' {
+        if ch == '-' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
             continue;
+        }
+        if ch == '=' {
+            seen_padding = true;
+            continue;
+        }
+        if seen_padding {
+            return Err(VaultCryptoError::InvalidRecoveryKey(format!(
+                "Unexpected Base32 character '{}' after '=' padding",
+                ch
+            )));
         }
         let upper = ch.to_ascii_uppercase();
         let val: u32 = match upper {
@@ -2074,5 +2087,23 @@ mod tests {
         assert_ne!(*s1, [0u8; 32]);
         assert_ne!(*s2, [0u8; 32]);
         assert_ne!(*s1, *s2);
+    }
+
+    #[test]
+    fn test_recovery_key_rejects_chars_after_padding() {
+        let rk = RecoveryKey256::generate();
+        let formatted = rk.to_formatted_base32();
+        // Trailing '=' padding is allowed
+        let with_trailing = format!("{}====", formatted);
+        assert_eq!(
+            parse_recovery_key_base32(&with_trailing).unwrap(),
+            *rk.as_bytes()
+        );
+        // '=' in the middle followed by Base32 characters must fail
+        let mid_pad = format!("{}={}", &formatted[..8], &formatted[8..]);
+        assert!(matches!(
+            parse_recovery_key_base32(&mid_pad),
+            Err(VaultCryptoError::InvalidRecoveryKey(_))
+        ));
     }
 }

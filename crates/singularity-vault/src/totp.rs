@@ -382,12 +382,13 @@ pub fn verify_totp_code_with_skew(
     let mut matched = false;
     for step in start..=end {
         let bin = compute_hmac_dynamic_truncation(&secret_bytes, step, algorithm);
-        let expected = format_numeric_otp(bin, digits);
+        let mut expected = format_numeric_otp(bin, digits);
         if expected.len() == candidate_trimmed.len()
             && bool::from(expected.as_bytes().ct_eq(candidate_trimmed.as_bytes()))
         {
             matched = true;
         }
+        expected.zeroize();
     }
     secret_bytes.zeroize();
     Ok(matched)
@@ -412,7 +413,13 @@ fn percent_decode_raw(input: &str, plus_as_space: bool) -> Result<String, String
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
+            b'%' => {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return Err("Invalid or truncated percent escape".to_string());
+                }
                 let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3])
                     .map_err(|_| "Invalid UTF-8 in percent escape".to_string())?;
                 let val = u8::from_str_radix(hex_str, 16)
@@ -468,14 +475,22 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
         .split_once('?')
         .ok_or_else(|| TotpError::InvalidOtpAuthUri("Missing query parameters".into()))?;
 
-    let label_decoded = percent_decode_path(label_raw)?;
-    let (label_issuer, account_name) = if let Some((iss, acc)) = label_decoded.split_once(':') {
+    // Split on literal ':' BEFORE percent-decoding so issuers containing "%3A" roundtrip cleanly,
+    // while still accepting QR codes that percent-encode the label separator as "%3A".
+    let (label_issuer, account_name) = if let Some((iss_raw, acc_raw)) = label_raw.split_once(':') {
+        let iss = percent_decode_path(iss_raw)?;
+        let acc = percent_decode_path(acc_raw)?;
         (Some(iss.trim().to_string()), acc.trim().to_string())
     } else {
-        (None, label_decoded.trim().to_string())
+        let label_decoded = percent_decode_path(label_raw)?;
+        if let Some((iss, acc)) = label_decoded.split_once(':') {
+            (Some(iss.trim().to_string()), acc.trim().to_string())
+        } else {
+            (None, label_decoded.trim().to_string())
+        }
     };
 
-    let mut secret: Option<String> = None;
+    let mut secret: Option<Zeroizing<String>> = None;
     let mut query_issuer: Option<String> = None;
     let mut algorithm = TotpAlgorithm::Sha1;
     let mut digits: Option<u32> = None;
@@ -489,33 +504,44 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
         }
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(k_raw)?.to_ascii_lowercase();
-        let val = percent_decode(v_raw)?;
+        let mut val = Zeroizing::new(percent_decode(v_raw)?);
         match key.as_str() {
-            "secret" => secret = Some(val.trim().to_ascii_uppercase()),
+            "secret" => {
+                secret = Some(Zeroizing::new(val.trim().to_ascii_uppercase()));
+            }
             "issuer" if !val.trim().is_empty() => query_issuer = Some(val.trim().to_string()),
             "algorithm" => algorithm = TotpAlgorithm::from_otpauth_str(&val)?,
             "digits" => {
-                let d: u32 = val
-                    .trim()
+                let d_str = val.trim();
+                if d_str.is_empty() || !d_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(TotpError::InvalidOtpAuthUri(format!("Invalid digits '{}'", *val)));
+                }
+                let d: u32 = d_str
                     .parse()
-                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid digits '{}'", val)))?;
+                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid digits '{}'", *val)))?;
                 digits = Some(d);
             }
             "period" => {
-                let p: u64 = val
-                    .trim()
+                let p_str = val.trim();
+                if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(TotpError::InvalidOtpAuthUri(format!("Invalid period '{}'", *val)));
+                }
+                let p: u64 = p_str
                     .parse()
-                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid period '{}'", val)))?;
+                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid period '{}'", *val)))?;
                 if p == 0 {
                     return Err(TotpError::InvalidOtpAuthUri("Period must be > 0".into()));
                 }
                 period_sec = p;
             }
             "counter" => {
-                let c: u64 = val
-                    .trim()
+                let c_str = val.trim();
+                if c_str.is_empty() || !c_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(TotpError::InvalidOtpAuthUri(format!("Invalid counter '{}'", *val)));
+                }
+                let c: u64 = c_str
                     .parse()
-                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid counter '{}'", val)))?;
+                    .map_err(|_| TotpError::InvalidOtpAuthUri(format!("Invalid counter '{}'", *val)))?;
                 counter = Some(c);
             }
             "encoder" if val.eq_ignore_ascii_case("steam") => {
@@ -523,9 +549,10 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
             }
             _ => {}
         }
+        val.zeroize();
     }
 
-    let secret_base32 = secret
+    let mut secret_base32 = secret
         .filter(|s| !s.is_empty())
         .ok_or(TotpError::EmptySecret)?;
     // Validate Base32 secret immediately
@@ -565,8 +592,12 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
         kind,
         issuer,
         account_name,
-        secret_base32,
-        algorithm,
+        secret_base32: std::mem::take(&mut *secret_base32),
+        algorithm: if matches!(kind, OtpKind::Steam) {
+            TotpAlgorithm::Sha1
+        } else {
+            algorithm
+        },
         digits: final_digits,
         period_sec: if matches!(kind, OtpKind::Steam) {
             30
@@ -729,6 +760,11 @@ fn decode_migration_otp_parameters(buf: &[u8]) -> Result<OtpAuthConfig, TotpErro
         let tag = read_protobuf_varint(buf, &mut pos)?;
         let field_number = tag >> 3;
         let wire_type = tag & 0x07;
+        if field_number == 0 {
+            return Err(TotpError::InvalidMigrationPayload(
+                "Invalid protobuf field number 0".into(),
+            ));
+        }
 
         match (field_number, wire_type) {
             (1, 2) => {
@@ -838,7 +874,7 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
         TotpError::InvalidMigrationPayload("Missing query string in migration URI".into())
     })?;
 
-    let mut data_b64: Option<String> = None;
+    let mut data_b64: Option<Zeroizing<String>> = None;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if k.eq_ignore_ascii_case("data") {
@@ -852,14 +888,15 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
     let b64_str = data_b64.ok_or_else(|| {
         TotpError::InvalidMigrationPayload("Missing 'data' query parameter".into())
     })?;
-    let cleaned: String = b64_str.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned: Zeroizing<String> =
+        Zeroizing::new(b64_str.chars().filter(|c| !c.is_whitespace()).collect());
 
     let proto_bytes = Zeroizing::new(
         BASE64_STD
-            .decode(&cleaned)
-            .or_else(|_| BASE64_STD_NO_PAD.decode(&cleaned))
-            .or_else(|_| URL_SAFE.decode(&cleaned))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(&cleaned))
+            .decode(cleaned.as_bytes())
+            .or_else(|_| BASE64_STD_NO_PAD.decode(cleaned.as_bytes()))
+            .or_else(|_| URL_SAFE.decode(cleaned.as_bytes()))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.as_bytes()))
             .map_err(|_| {
                 TotpError::InvalidMigrationPayload("Invalid Base64 data parameter".into())
             })?,
@@ -871,6 +908,11 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
         let tag = read_protobuf_varint(&proto_bytes, &mut pos)?;
         let field_number = tag >> 3;
         let wire_type = tag & 0x07;
+        if field_number == 0 {
+            return Err(TotpError::InvalidMigrationPayload(
+                "Invalid protobuf field number 0".into(),
+            ));
+        }
         match (field_number, wire_type) {
             (1, 2) => {
                 let entry_bytes =
@@ -891,12 +933,20 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
     Ok(accounts)
 }
 
-fn percent_decode_preserve_plus(input: &str) -> Result<String, TotpError> {
+fn percent_decode_preserve_plus(input: &str) -> Result<Zeroizing<String>, TotpError> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(TotpError::InvalidMigrationPayload(
+                    "Invalid or truncated percent escape".into(),
+                ));
+            }
             let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
                 TotpError::InvalidMigrationPayload("Invalid UTF-8 in percent escape".into())
             })?;
@@ -910,9 +960,10 @@ fn percent_decode_preserve_plus(input: &str) -> Result<String, TotpError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| {
+    let decoded = String::from_utf8(std::mem::take(&mut *out)).map_err(|_| {
         TotpError::InvalidMigrationPayload("Invalid UTF-8 in migration data".into())
-    })
+    })?;
+    Ok(Zeroizing::new(decoded))
 }
 
 #[cfg(test)]
@@ -1174,5 +1225,56 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].issuer.as_deref(), Some("GitHub"));
         assert_eq!(imported[0].account_name, "alice+dev@example.com");
+    }
+
+    #[test]
+    fn test_otpauth_edge_cases_percent_escapes_colon_issuer_steam_and_proto_field0() {
+        // Reject signed hex escape %+F and truncated trailing % in otpauth and migration URIs
+        assert!(parse_otpauth_uri("otpauth://totp/Acme:alice%+F?secret=JBSWY3DPEHPK3PXP").is_err());
+        assert!(parse_otpauth_uri("otpauth://totp/Acme:alice%2?secret=JBSWY3DPEHPK3PXP").is_err());
+        assert!(parse_otpauth_uri("otpauth://totp/Acme:alice%?secret=JBSWY3DPEHPK3PXP").is_err());
+        assert!(parse_otpauth_migration_uri("otpauth-migration://offline?data=AAAA%+F").is_err());
+        assert!(parse_otpauth_migration_uri("otpauth-migration://offline?data=AAAA%").is_err());
+
+        // Reject percent-encoded signed numeric parameters (+6, +30, +1)
+        assert!(parse_otpauth_uri("otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&digits=%2B6").is_err());
+        assert!(parse_otpauth_uri("otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&period=%2B30").is_err());
+        assert!(parse_otpauth_uri("otpauth://hotp/Acme:alice?secret=JBSWY3DPEHPK3PXP&counter=%2B1").is_err());
+
+        // Issuer containing ':' roundtrips cleanly via format_otpauth_uri -> parse_otpauth_uri
+        let colon_cfg = OtpAuthConfig {
+            kind: OtpKind::Totp,
+            issuer: Some("Acme:Corp".into()),
+            account_name: "alice@example.com".into(),
+            secret_base32: "JBSWY3DPEHPK3PXP".into(),
+            algorithm: TotpAlgorithm::Sha256,
+            digits: 6,
+            period_sec: 30,
+        };
+        let uri = format_otpauth_uri(&colon_cfg).unwrap();
+        let reparsed = parse_otpauth_uri(&uri).unwrap();
+        assert_eq!(reparsed, colon_cfg);
+
+        // Legacy QR codes encoding label separator as %3A still split issuer and account
+        let legacy_pct = parse_otpauth_uri("otpauth://totp/GitHub%3Aalice%40example.com?secret=JBSWY3DPEHPK3PXP").unwrap();
+        assert_eq!(legacy_pct.issuer.as_deref(), Some("GitHub"));
+        assert_eq!(legacy_pct.account_name, "alice@example.com");
+
+        // Steam URI normalizes algorithm to SHA1 (matching generate_steam_code)
+        let steam = parse_otpauth_uri("otpauth://steam/Steam:gaben?secret=JBSWY3DPEHPK3PXP&algorithm=SHA512").unwrap();
+        assert_eq!(steam.kind, OtpKind::Steam);
+        assert_eq!(steam.algorithm, TotpAlgorithm::Sha1);
+        assert_eq!(steam.digits, 5);
+        assert_eq!(steam.period_sec, 30);
+
+        // Protobuf field number 0 (tag 0x00) must be rejected
+        let zero_tag_uri = format!(
+            "otpauth-migration://offline?data={}",
+            percent_encode(&BASE64_STD.encode([0x00u8, 0x01u8]))
+        );
+        assert!(matches!(
+            parse_otpauth_migration_uri(&zero_tag_uri),
+            Err(TotpError::InvalidMigrationPayload(_))
+        ));
     }
 }

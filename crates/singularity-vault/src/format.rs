@@ -1321,24 +1321,31 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             .map_err(|_| VaultCryptoError::DecryptionFailed)
     }
 
-    /// Unlocks this V2 envelope using its `MasterPassword` KEK slot.
+    /// Unlocks this V2 envelope using its `MasterPassword` KEK slot(s).
     pub fn unseal_with_master_password(
         &self,
         master_password: &[u8],
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let slot = self
+        let mut last_err: Option<VaultCryptoError> = None;
+        for slot in self
             .slots
             .iter()
-            .find(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("master_password".into()))?;
-        let dek = slot.unwrap_master_password(master_password)?;
-        let payload = self.unseal_with_dek(&dek)?;
-        Ok((payload, dek))
+            .filter(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
+        {
+            match slot.unwrap_master_password(master_password) {
+                Ok(dek) => {
+                    let payload = self.unseal_with_dek(&dek)?;
+                    return Ok((payload, dek));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("master_password".into())))
     }
 
     /// Unlocks this V2 envelope using its `PinCode` slot bound to the 32-byte OS keychain
     /// `device_pepper` (mutating `failed_attempts` and permanently self-destructing the slot upon
-    /// reaching `max_attempts`).
+    /// reaching `max_attempts`). Prefers an active (non-destroyed) PIN slot when multiple exist.
     pub fn unseal_with_pin_with_pepper(
         &mut self,
         pin: &[u8],
@@ -1347,7 +1354,12 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         let slot_idx = self
             .slots
             .iter()
-            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }) && !s.is_destroyed())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            })
             .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
         let dek = self.slots[slot_idx].unwrap_pin_code_with_pepper(pin, device_pepper)?;
         let payload = self.unseal_with_dek(&dek)?;
@@ -1366,7 +1378,12 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         let slot_idx = self
             .slots
             .iter()
-            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }) && !s.is_destroyed())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            })
             .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
         #[allow(deprecated)]
         let dek = self.slots[slot_idx].unwrap_pin_code(pin)?;
@@ -1379,29 +1396,43 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         &self,
         biometric_secret: &[u8],
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let slot = self
+        let mut last_err: Option<VaultCryptoError> = None;
+        for slot in self
             .slots
             .iter()
-            .find(|s| matches!(s.kind, DekSlotKind::BiometricOs { .. }) && !s.is_destroyed())
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("biometric_os".into()))?;
-        let dek = slot.unwrap_biometric_os(biometric_secret)?;
-        let payload = self.unseal_with_dek(&dek)?;
-        Ok((payload, dek))
+            .filter(|s| matches!(s.kind, DekSlotKind::BiometricOs { .. }) && !s.is_destroyed())
+        {
+            match slot.unwrap_biometric_os(biometric_secret) {
+                Ok(dek) => {
+                    let payload = self.unseal_with_dek(&dek)?;
+                    return Ok((payload, dek));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("biometric_os".into())))
     }
 
-    /// Unlocks this V2 envelope using its 256-bit Base32 Emergency Recovery Key slot.
+    /// Unlocks this V2 envelope using its 256-bit Base32 Emergency Recovery Key slot(s).
     pub fn unseal_with_recovery_key(
         &self,
         recovery_key_base32: &str,
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let slot = self
+        let mut last_err: Option<VaultCryptoError> = None;
+        for slot in self
             .slots
             .iter()
-            .find(|s| matches!(s.kind, DekSlotKind::RecoveryKey256 { .. }) && !s.is_destroyed())
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("recovery_key_256".into()))?;
-        let dek = slot.unwrap_recovery_key(recovery_key_base32)?;
-        let payload = self.unseal_with_dek(&dek)?;
-        Ok((payload, dek))
+            .filter(|s| matches!(s.kind, DekSlotKind::RecoveryKey256 { .. }) && !s.is_destroyed())
+        {
+            match slot.unwrap_recovery_key(recovery_key_base32) {
+                Ok(dek) => {
+                    let payload = self.unseal_with_dek(&dek)?;
+                    return Ok((payload, dek));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("recovery_key_256".into())))
     }
 
     /// Fast master password rotation: re-wraps the existing `dek` into a fresh `MasterPassword` slot
@@ -1735,5 +1766,58 @@ mod tests {
             unseal_attachment_chunks(&dek, &unsealed.attachments[0]).unwrap(),
             blob
         );
+    }
+
+    #[test]
+    fn test_v2_envelope_multi_slot_same_kind_and_active_pin_after_destroyed() {
+        use crate::crypto::{MIN_PIN_ARGON2_ITERATIONS, MIN_PIN_ARGON2_MEMORY_KIB};
+
+        let payload = VaultPlaintextPayloadV2::default();
+        let (mut env, dek) = EncryptedSingularityVaultEnvelopeV2::seal_with_master_password(
+            &payload,
+            b"master-pw",
+            fast_kdf(),
+            "vault-multi-slot",
+            1_000,
+        )
+        .unwrap();
+
+        // Two distinct biometric devices enrolled -> second device secret must unlock
+        let bio_a = [0x11u8; 32];
+        let bio_b = [0x22u8; 32];
+        env.slots
+            .push(WrappedDekSlot::wrap_biometric_os("bio-a", &dek, "touchid", &bio_a, 1_000).unwrap());
+        env.slots
+            .push(WrappedDekSlot::wrap_biometric_os("bio-b", &dek, "hello", &bio_b, 1_001).unwrap());
+        assert!(env.unseal_with_biometric(&bio_b).is_ok());
+
+        // Two recovery keys -> second recovery key must unlock
+        let rk_a = RecoveryKey256::generate();
+        let rk_b = RecoveryKey256::generate();
+        env.slots
+            .push(WrappedDekSlot::wrap_recovery_key("rk-a", &dek, &rk_a, 1_000).unwrap());
+        env.slots
+            .push(WrappedDekSlot::wrap_recovery_key("rk-b", &dek, &rk_b, 1_001).unwrap());
+        assert!(env.unseal_with_recovery_key(&rk_b.to_formatted_base32()).is_ok());
+
+        // Destroyed PIN slot preceding a newly enrolled active PIN slot -> active slot unlocks
+        let pin_kdf = Argon2idConfig {
+            memory_kib: MIN_PIN_ARGON2_MEMORY_KIB,
+            iterations: MIN_PIN_ARGON2_ITERATIONS,
+            parallelism: 1,
+        };
+        let pepper = [0x77u8; 32];
+        let mut dead_pin = WrappedDekSlot::wrap_pin_code_with_pepper(
+            "pin-old", &dek, b"111111", &pepper, pin_kdf, 3, 1_000,
+        )
+        .unwrap();
+        dead_pin.destroy();
+        let live_pin = WrappedDekSlot::wrap_pin_code_with_pepper(
+            "pin-new", &dek, b"654321", &pepper, pin_kdf, 3, 1_002,
+        )
+        .unwrap();
+        env.slots.push(dead_pin);
+        env.slots.push(live_pin);
+        assert!(env.unseal_with_pin_with_pepper(b"654321", &pepper).is_ok());
     }
 }

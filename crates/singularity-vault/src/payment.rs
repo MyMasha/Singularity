@@ -239,6 +239,7 @@ impl ReauthTokenGuard {
         let Ok(decoded) = hex::decode(presented_token_hex.trim()) else {
             return false;
         };
+        let decoded = zeroize::Zeroizing::new(decoded);
         if decoded.len() != 32 {
             return false;
         }
