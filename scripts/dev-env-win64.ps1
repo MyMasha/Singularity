@@ -42,7 +42,8 @@ if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
     }
 
     $localBin = Join-Path $env:USERPROFILE ".local\bin"
-    if ($InstallLocalNinja -and (Test-Path $localBin)) {
+    if ($InstallLocalNinja) {
+        New-Item -ItemType Directory -Force -Path $localBin | Out-Null
         Copy-Item -Path $vsNinja.FullName -Destination (Join-Path $localBin "ninja.exe") -Force
         Write-Host "[Singularity] Installed ninja.exe into $localBin"
     }

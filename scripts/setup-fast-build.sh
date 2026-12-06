@@ -17,7 +17,15 @@ fi
 JOBS="$CPU_THREADS"
 if [ "$RAM_GB" -lt "$(( JOBS * 2 ))" ]; then
   JOBS="$(( RAM_GB / 2 ))"
-  [ "$JOBS" -lt 2 ] && JOBS=2
+  if [ "$JOBS" -lt 2 ]; then
+    JOBS=2
+  fi
+fi
+if [ "$JOBS" -gt "$CPU_THREADS" ]; then
+  JOBS="$CPU_THREADS"
+fi
+if [ "$JOBS" -lt 1 ]; then
+  JOBS=1
 fi
 
 echo "[Singularity] Detected ${OS}: ${CPU_THREADS} logical threads, ${RAM_GB} GiB RAM -> jobs=${JOBS}"
@@ -30,18 +38,25 @@ fi
 
 TARGET_BLOCK=""
 if [ "$OS" = "Linux" ]; then
-  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-    echo "[Singularity] Fast Linux linker detected: mold + clang"
-    TARGET_BLOCK='[target.x86_64-unknown-linux-gnu]
-linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]'
-  elif command -v ld.lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-    echo "[Singularity] Fast Linux linker detected: lld + clang"
-    TARGET_BLOCK='[target.x86_64-unknown-linux-gnu]
-linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=lld"]'
-  else
-    echo "[Singularity] Tip: install mold + clang (sudo apt-get install -y mold clang) for 5-10x faster linking."
+  LINUX_TARGET=""
+  case "$(uname -m)" in
+    x86_64) LINUX_TARGET="x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64) LINUX_TARGET="aarch64-unknown-linux-gnu" ;;
+  esac
+  if [ -n "$LINUX_TARGET" ]; then
+    if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+      echo "[Singularity] Fast Linux linker detected: mold + clang (${LINUX_TARGET})"
+      TARGET_BLOCK="[target.${LINUX_TARGET}]
+linker = \"clang\"
+rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]"
+    elif command -v ld.lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+      echo "[Singularity] Fast Linux linker detected: lld + clang (${LINUX_TARGET})"
+      TARGET_BLOCK="[target.${LINUX_TARGET}]
+linker = \"clang\"
+rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]"
+    else
+      echo "[Singularity] Tip: install mold + clang (sudo apt-get install -y mold clang) for 5-10x faster linking."
+    fi
   fi
 fi
 

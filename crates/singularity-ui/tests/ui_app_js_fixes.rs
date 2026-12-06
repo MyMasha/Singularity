@@ -16,7 +16,11 @@ fn run_node_script(script: &str) -> std::io::Result<Output> {
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
+        if let Err(err) = stdin.write_all(script.as_bytes()) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err);
+            }
+        }
     }
     child.wait_with_output()
 }
@@ -1407,16 +1411,8 @@ if (saveCalls.length !== 1 || saveCalls[0].payload.active_index !== 1) {{
 "##
     );
 
-    let probe_path = std::env::temp_dir().join(format!(
-        "singularity_opt07_probe_{}.js",
-        std::process::id()
-    ));
-    std::fs::write(&probe_path, &probe).expect("write OPT-07 probe temp script");
-    let output = Command::new("node")
-        .arg(&probe_path)
-        .output()
+    let output = run_node_script(&probe)
         .expect("node must be available to run OPT-07 runtime verification");
-    let _ = std::fs::remove_file(&probe_path);
     assert!(
         output.status.success(),
         "Node behavioral test for OPT-07 failed:\nstdout: {}\nstderr: {}",

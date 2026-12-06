@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 REPO="MyMasha/Singularity"
-INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALL_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 TARGET_BIN="${INSTALL_DIR}/singularity-linux-x86_64"
 TOKEN="${SINGULARITY_GITHUB_TOKEN:-}"
 UA="Singularity-Updater/3.0.1"
@@ -132,7 +132,13 @@ chmod 700 -- "${SINGULARITY_CACHE_DIR}" "${UPDATES_BASE}"
 WORK_DIR="$(mktemp -d "${UPDATES_BASE}/update.XXXXXXXXXX")"
 chmod 700 -- "${WORK_DIR}"
 STAGE_DEST=""
-trap 'rm -rf -- "${WORK_DIR}" "${STAGE_DEST}"' EXIT
+cleanup() {
+  rm -rf -- "${WORK_DIR}"
+  if [ -n "${STAGE_DEST}" ]; then
+    rm -rf -- "${STAGE_DEST}"
+  fi
+}
+trap cleanup EXIT
 
 NEW_BIN="${WORK_DIR}/singularity-linux-x86_64"
 SUMS_FILE="${WORK_DIR}/SHA256SUMS.txt"
@@ -239,7 +245,7 @@ download_allowed_https() {
   local current_url="$start_url"
   local hop=0
 
-  validate_github_https_url "${current_url}" "${label}"
+  validate_github_https_url "${current_url}" "${label}" || return 1
 
   while [ "${hop}" -le "${MAX_REDIRECTS}" ]; do
     local hdr_file="${WORK_DIR}/.hdr.$$.${hop}"
@@ -265,7 +271,7 @@ download_allowed_https() {
           echo "[ERROR] Too many HTTP redirects (exceeded maximum of ${MAX_REDIRECTS} hops) for ${label}." >&2
           return 1
         fi
-        current_url="$(resolve_and_validate_redirect_url "${current_url}" "${raw_loc}" "${label}")"
+        current_url="$(resolve_and_validate_redirect_url "${current_url}" "${raw_loc}" "${label}")" || return 1
         hop=$((hop + 1))
         ;;
       *)
@@ -412,7 +418,7 @@ api_fetch() {
   local initial_url="https://api.github.com/repos/${REPO}/releases/latest"
   local current_url="${initial_url}"
   local hop=0
-  validate_github_https_url "${current_url}" "GitHub Releases API"
+  validate_github_https_url "${current_url}" "GitHub Releases API" || return 1
 
   while [ "${hop}" -le "${MAX_REDIRECTS}" ]; do
     local hdr_file="${WORK_DIR}/.api_hdr.$$.${hop}"
@@ -446,7 +452,7 @@ api_fetch() {
           echo "[ERROR] Too many HTTP redirects (exceeded maximum of ${MAX_REDIRECTS} hops) for GitHub Releases API." >&2
           return 1
         fi
-        current_url="$(resolve_and_validate_redirect_url "${current_url}" "${raw_loc}" "GitHub Releases API")"
+        current_url="$(resolve_and_validate_redirect_url "${current_url}" "${raw_loc}" "GitHub Releases API")" || return 1
         hop=$((hop + 1))
         ;;
       *)

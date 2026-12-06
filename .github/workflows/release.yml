@@ -107,7 +107,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           mkdir -p release-artifacts
-          VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+          VER="$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed -E 's/version = "([^"]+)"/\1/')"
           if [ -z "${VER}" ]; then
             echo "[ERROR] Failed to extract workspace version from Cargo.toml." >&2
             exit 1
@@ -424,7 +424,7 @@ jobs:
           fi
           cd artifacts
           {
-            printf '# Singularity-Release: %s\n' "${{ env.TAG }}"
+            printf '# Singularity-Release: %s\n' "${TAG}"
             sha256sum \
               Singularity-setup.exe \
               Singularity-Debian.deb \
@@ -454,7 +454,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ALLOW_CLOBBER: ${{ inputs.allow_clobber }}
         run: |
-          TARGET_TAG="${{ env.TAG }}"
+          TARGET_TAG="${TAG}"
           if [[ ! "${TARGET_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "[ERROR] Invalid release tag '${TARGET_TAG}'." >&2
             exit 1

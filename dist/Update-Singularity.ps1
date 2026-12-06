@@ -8,7 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # Optional pinned 64-hex-character Ed25519 release signing public key (can also be provided via
 # -ReleasePubKeyHex or the SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX environment variable).
@@ -27,8 +27,8 @@ $MaxUpdateRedirects = 5
 
 function Test-ReparsePoint {
     param([Parameter(Mandatory = $true)][string]$PathToCheck)
-    if (Test-Path -LiteralPath $PathToCheck) {
-        $item = Get-Item -LiteralPath $PathToCheck -Force
+    $item = Get-Item -LiteralPath $PathToCheck -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
         return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
     }
     return $false
@@ -231,7 +231,7 @@ function ConvertTo-Win32QuotedArg {
 function Parse-StrictSemVer {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerText)
     $trimmed = $VerText.Trim()
-    if ($trimmed -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+    if ($trimmed -cmatch '^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
         [uint64]$maj = 0; [uint64]$min = 0; [uint64]$pat = 0
         if ([uint64]::TryParse($Matches[1], [ref]$maj) -and
             [uint64]::TryParse($Matches[2], [ref]$min) -and
@@ -253,7 +253,7 @@ function Parse-SemVer {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerText)
     $strict = Parse-StrictSemVer -VerText $VerText
     if ($null -ne $strict) { return $strict }
-    if ($VerText -match 'v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?') {
+    if ($VerText -cmatch 'v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?') {
         [uint64]$maj = 0; [uint64]$min = 0; [uint64]$pat = 0
         if ([uint64]::TryParse($Matches[1], [ref]$maj) -and
             [uint64]::TryParse($Matches[2], [ref]$min) -and

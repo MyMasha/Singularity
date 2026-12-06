@@ -22,10 +22,11 @@ $ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
 $ramGb = [math]::Floor($ramBytes / 1GB)
 
 # OOM-safe parallelism budget: 100% of threads when RAM >= 2 GB/thread, otherwise clamp safely
-$jobs = $cpuThreads
+$jobs = [int]$cpuThreads
 if ($ramGb -lt ($jobs * 2)) {
-    $jobs = [math]::Max(2, [math]::Floor($ramGb / 2))
+    $jobs = [int][math]::Max(2, [math]::Floor($ramGb / 2))
 }
+$jobs = [int][math]::Max(1, [math]::Min($cpuThreads, $jobs))
 
 Write-Host "[Singularity] Detected Windows: $cpuThreads logical threads, $ramGb GiB RAM -> CARGO_BUILD_JOBS=$jobs"
 
@@ -34,7 +35,7 @@ $hasSccache = $null -ne $sccacheCmd
 if ($hasSccache) {
     Write-Host "[Singularity] sccache detected: $($sccacheCmd.Source)"
 } else {
-    Write-Host "[Singularity] Tip: install sccache for near-instant cached rebuilds (`cargo install sccache --locked` or `winget install Mozilla.sccache`)."
+    Write-Host '[Singularity] Tip: install sccache for near-instant cached rebuilds (`cargo install sccache --locked` or `winget install Mozilla.sccache`).'
 }
 
 $userCargoDir = Join-Path $env:USERPROFILE ".cargo"
@@ -57,7 +58,7 @@ SCCACHE_DIR = "$($sccacheDir -replace '\\', '/')"
 CMAKE_BUILD_PARALLEL_LEVEL = "$cpuThreads"
 "@
 
-Set-Content -Path $userCargoConfig -Value $configContent -Encoding UTF8
+[System.IO.File]::WriteAllText($userCargoConfig, $configContent + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "[OK] Wrote user Cargo config: $userCargoConfig"
 
 $exclusionPaths = @(
@@ -84,6 +85,9 @@ if ($ApplyDefenderExclusions -and $isAdmin) {
     }
     Write-Host "[OK] Added Defender process exclusions for Rust/CEF build toolchain."
 } else {
+    if ($ApplyDefenderExclusions -and -not $isAdmin) {
+        Write-Warning "-ApplyDefenderExclusions requires an elevated (Administrator) PowerShell session; printing commands instead."
+    }
     Write-Host "Run the following commands in an Administrator PowerShell prompt:"
     foreach ($p in $exclusionPaths) {
         Write-Host "  Add-MpPreference -ExclusionPath `"$p`""

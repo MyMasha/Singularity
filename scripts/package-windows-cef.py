@@ -227,49 +227,70 @@ def attach_sfx(
         return 1
 
     os.makedirs(os.path.dirname(output_exe) or ".", exist_ok=True)
+
+    seed32: bytes | None = None
+    if signing_pem:
+        seed32 = parse_ed25519_pkcs8_pem(signing_pem)
+        pub32, _ = ed25519_derive_pubkey_and_sign(seed32, b"")
+        derived_hex = pub32.hex()
+        if expected_pub_hex and not hmac.compare_digest(derived_hex, expected_pub_hex):
+            print(
+                f"ERROR: Ed25519 signing key public key mismatch! derived={derived_hex} expected={expected_pub_hex}",
+                file=sys.stderr,
+            )
+            return 1
+
     zip_hasher = hashlib.sha256()
     zip_len = 0
+    out_dir = os.path.dirname(os.path.abspath(output_exe)) or "."
+    tmp_out_path = os.path.join(
+        out_dir,
+        f".{os.path.basename(output_exe)}.{os.getpid()}.tmp",
+    )
 
-    with open(output_exe, "wb") as out_f:
-        with open(stub_exe, "rb") as stub_f:
-            shutil.copyfileobj(stub_f, out_f, 1024 * 1024)
-        with open(bundle_zip, "rb") as zip_f:
-            while True:
-                chunk = zip_f.read(1024 * 1024)
-                if not chunk:
-                    break
-                out_f.write(chunk)
-                zip_hasher.update(chunk)
-                zip_len += len(chunk)
+    try:
+        with open(tmp_out_path, "wb") as out_f:
+            with open(stub_exe, "rb") as stub_f:
+                shutil.copyfileobj(stub_f, out_f, 1024 * 1024)
+            with open(bundle_zip, "rb") as zip_f:
+                while True:
+                    chunk = zip_f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    zip_hasher.update(chunk)
+                    zip_len += len(chunk)
 
-        zip_sha256 = zip_hasher.digest()
-        flags = SFX_FLAG_ED25519_SIGNED if signing_pem else 0x00
-        signed_header = (
-            SFX_TRAILER_MAGIC
-            + struct.pack("<Q", zip_len)
-            + zip_sha256
-            + bytes([flags, 0, 0, 0])
-        )
-        assert len(signed_header) == 48
+            zip_sha256 = zip_hasher.digest()
+            flags = SFX_FLAG_ED25519_SIGNED if seed32 is not None else 0x00
+            signed_header = (
+                SFX_TRAILER_MAGIC
+                + struct.pack("<Q", zip_len)
+                + zip_sha256
+                + bytes([flags, 0, 0, 0])
+            )
+            assert len(signed_header) == 48
 
-        if signing_pem:
-            seed32 = parse_ed25519_pkcs8_pem(signing_pem)
-            pub32, sig64 = ed25519_derive_pubkey_and_sign(seed32, signed_header)
-            derived_hex = pub32.hex()
-            if expected_pub_hex and not hmac.compare_digest(derived_hex, expected_pub_hex):
-                print(
-                    f"ERROR: Ed25519 signing key public key mismatch! derived={derived_hex} expected={expected_pub_hex}",
-                    file=sys.stderr,
-                )
-                return 1
-            auth_desc = f"SGX1 SHA-256 + Ed25519 (pubkey {derived_hex[:12]}...)"
-        else:
-            sig64 = b"\x00" * 64
-            auth_desc = "SGX1 SHA-256 sealed (unsigned dev/dry-run build)"
+            if seed32 is not None:
+                pub32, sig64 = ed25519_derive_pubkey_and_sign(seed32, signed_header)
+                derived_hex = pub32.hex()
+                auth_desc = f"SGX1 SHA-256 + Ed25519 (pubkey {derived_hex[:12]}...)"
+            else:
+                sig64 = b"\x00" * 64
+                auth_desc = "SGX1 SHA-256 sealed (unsigned dev/dry-run build)"
 
-        trailer = signed_header + sig64 + SFX_TRAILER_MAGIC
-        assert len(trailer) == 116
-        out_f.write(trailer)
+            trailer = signed_header + sig64 + SFX_TRAILER_MAGIC
+            assert len(trailer) == 116
+            out_f.write(trailer)
+
+        os.replace(tmp_out_path, output_exe)
+    except Exception:
+        try:
+            if os.path.exists(tmp_out_path):
+                os.remove(tmp_out_path)
+        except OSError:
+            pass
+        raise
 
     total_mb = os.path.getsize(output_exe) / 1048576.0
     print(
@@ -372,7 +393,14 @@ def main() -> int:
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(locales_dst, loc))
 
-    for required in ("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak"):
+    for required in (
+        "singularity.exe",
+        "libcef.dll",
+        "icudtl.dat",
+        "resources.pak",
+        os.path.join("locales", "en-US.pak"),
+        os.path.join("locales", "fr.pak"),
+    ):
         path = os.path.join(stage_dir, required)
         if not os.path.isfile(path):
             print(f"ERROR: Missing required Pure Chromium runtime file: {path}", file=sys.stderr)
@@ -384,7 +412,8 @@ def main() -> int:
     with zipfile.ZipFile(
         bundle_zip, "w", compression=zip_compression, compresslevel=compress_level
     ) as zf:
-        for dp, _, fns in os.walk(stage_dir):
+        for dp, dns, fns in os.walk(stage_dir):
+            dns.sort()
             for fn in sorted(fns):
                 full = os.path.join(dp, fn)
                 rel = os.path.relpath(full, stage_dir).replace("\\", "/")
