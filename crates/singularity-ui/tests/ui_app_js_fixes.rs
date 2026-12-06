@@ -8722,3 +8722,122 @@ fn test_z11_08_to_12_overlay_consistency_select_refresh_and_no_stale_url_input()
         "prompt handlers must fall back to #omnibar-input rather than nonexistent #url-input"
     );
 }
+
+#[test]
+fn test_wave2_unified_modals_and_qr_popover_preserve_behavior() {
+    let js = app_js();
+    let frame_fns = slice_between(
+        &js,
+        "    function openInternalPage(slug) {",
+        "    function closeFindBar(silent) {",
+    );
+    let search_fn = slice_between(
+        &js,
+        "    function openSearchableModal(modalId, inputId) {",
+        "    // --- 4. VERTICAL TABS & SPLIT VIEW ---",
+    );
+
+    let script = format!(
+        r#"
+const assert = require("assert");
+const makeEl = () => {{
+  const attrs = new Map();
+  const classes = new Set();
+  const obj = {{
+    attrs,
+    src: "",
+    srcdoc: "",
+    value: "stale",
+    textContent: "",
+    focused: false,
+    classList: {{
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+    }},
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    removeAttribute(k) {{
+      attrs.delete(k);
+      if (k === "src") obj.src = "";
+      if (k === "srcdoc") obj.srcdoc = "";
+    }},
+    focus() {{ obj.focused = true; }},
+  }};
+  return obj;
+}};
+const els = {{
+  "v3-internal-frame-modal": makeEl(),
+  "v3-internal-iframe": makeEl(),
+  "v3-internal-frame-title": makeEl(),
+  "command-palette-modal": makeEl(),
+  "command-palette-input": makeEl(),
+  "tab-search-modal": makeEl(),
+  "tab-search-input": makeEl(),
+}};
+const byId = (id) => els[id] || null;
+let closedPopups = 0;
+let overlaySyncs = 0;
+function closeAllV3Popups() {{ closedPopups += 1; }}
+function syncOverlayState() {{ overlaySyncs += 1; }}
+
+{frame_fns}
+{search_fn}
+
+openInternalPage("browser://settings");
+assert.strictEqual(els["v3-internal-frame-title"].textContent, "browser://settings");
+assert.strictEqual(els["v3-internal-iframe"].attrs.get("sandbox"), "allow-scripts");
+assert.strictEqual(els["v3-internal-iframe"].src, "/browser/settings");
+assert.strictEqual(els["v3-internal-frame-modal"].classList.contains("open"), true);
+assert.strictEqual(closedPopups, 1);
+assert.strictEqual(overlaySyncs, 1);
+
+assert.strictEqual(
+  openInternalFrameModal("Reader Mode · Demo", {{ sandbox: "", srcdoc: "<article>ok</article>" }}),
+  true
+);
+assert.strictEqual(els["v3-internal-iframe"].attrs.get("sandbox"), "");
+assert.strictEqual(els["v3-internal-iframe"].srcdoc, "<article>ok</article>");
+
+assert.strictEqual(closeInternalPage(), true);
+assert.strictEqual(els["v3-internal-frame-modal"].classList.contains("open"), false);
+assert.strictEqual(els["v3-internal-iframe"].attrs.get("sandbox"), "");
+assert.strictEqual(els["v3-internal-iframe"].src, "about:blank");
+
+assert.strictEqual(openSearchableModal("command-palette-modal", "command-palette-input"), true);
+assert.strictEqual(els["command-palette-modal"].classList.contains("open"), true);
+assert.strictEqual(els["command-palette-input"].value, "");
+assert.strictEqual(els["command-palette-input"].focused, true);
+
+assert.strictEqual(openSearchableModal("tab-search-modal", "tab-search-input"), true);
+assert.strictEqual(els["tab-search-modal"].classList.contains("open"), true);
+assert.strictEqual(els["tab-search-input"].value, "");
+assert.strictEqual(els["tab-search-input"].focused, true);
+
+assert.strictEqual(openSearchableModal("nonexistent", "tab-search-input"), false);
+console.log("UNIFIED_MODALS_OK");
+"#
+    );
+
+    let out = run_node_script(&script).expect("node execution for unified modals");
+    assert!(
+        out.status.success(),
+        "node script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("UNIFIED_MODALS_OK"),
+        "unified modal verification failed: {stdout}"
+    );
+    assert!(
+        js.contains("openInternalFrameModal(\"Reader Mode · \" + title, { sandbox: \"\", srcdoc: r.html })"),
+        "Reader Mode must route through unified openInternalFrameModal with strict sandbox=\"\""
+    );
+    assert!(
+        js.contains("openSearchableModal(\"command-palette-modal\", \"command-palette-input\")")
+            && js.contains("openSearchableModal(\"tab-search-modal\", \"tab-search-input\")"),
+        "Command palette and tab search must share openSearchableModal"
+    );
+}
+

@@ -3223,3 +3223,49 @@ fn test_zone10_cookie_classifiers_trim_whitespace_and_trailing_fqdn_dots() {
         Some(CookieThreatKind::Advertising)
     );
 }
+
+#[test]
+fn test_wave2_merged_modules_preserve_all_exports_and_catalog_integrity() {
+    // Re-exports from consolidated appearance.rs (merged shaders.rs + theme.rs)
+    let theme = singularity_ui::theme::SingularityThemeManifest::default();
+    assert!(!theme.to_json().expect("theme json").is_empty());
+    assert_eq!(singularity_ui::theme::OLED_PURE_BLACK, "#000000");
+    assert!(!singularity_ui::shaders::BLACK_HOLE_LENSING_WGSL_SHADER.is_empty());
+    assert!(!singularity_ui::shaders::CURSOR_ACCRETION_TRAIL_WGSL_SHADER.is_empty());
+
+    // Consolidated settings catalog (11 flat catalog_*.rs -> 6 cohesive files under src/catalog/)
+    let reg = singularity_settings_registry::SettingsRegistry::new();
+    assert!(
+        reg.len() >= 1000,
+        "consolidated catalog must retain full settings count, got {}",
+        reg.len()
+    );
+    let counts = reg.category_counts();
+    assert!(
+        counts.len() >= 6 && counts.iter().all(|(_, n)| *n > 0),
+        "all consolidated catalog categories must remain populated: {counts:?}"
+    );
+
+    // Consolidated Mullvad account & DAITA re-exports
+    assert!(
+        singularity_net_mullvad::account::MullvadAccountToken::parse("1234567890123456").is_ok()
+    );
+    assert_eq!(
+        singularity_net_mullvad::wireguard::daita::DAITA_MAGIC_DATA_FRAME,
+        0xD1
+    );
+    assert_eq!(
+        singularity_net_mullvad::wireguard::daita::DAITA_MAX_FRAME_SIZE,
+        u16::MAX as usize
+    );
+
+    // Consolidated Sync wordlist inside mnemonic.rs
+    assert!(singularity_sync::mnemonic::lookup_word_index("abandon").is_some());
+    assert!(singularity_sync::mnemonic::lookup_word_index("zoo").is_some());
+
+    // Consolidated API v3 internal pages + internal routes in routes_internal.rs
+    let routes_internal = read_repo_file("src/api_v3/routes_internal.rs");
+    assert!(routes_internal.contains("handle_browser_internal_page"));
+    assert!(routes_internal.contains("/api/flags/set"));
+}
+
