@@ -42,26 +42,21 @@ zeroize = { version = "1.8", features = ["derive"] }
 base64 = "0.22"
 hex = "0.4"
 thiserror = "2.0"
+# Enables `flate2/rust_backend` for `zip` (`deflate-flate2`) without pulling in `zopfli`
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [profile.release]
-# opt-level = 2 + lto = "off" + 16 CGUs eliminates both the 80s cross-crate ThinLTO tail on
-# `singularity` bin and the redundant per-crate ThinLocal LTO second pass across all 80 crates,
-# while keeping 100% of library crates sccache-cacheable and linking in <1s with mold / rust-lld.
-# CPU-bound crypto, compression, DSP, and adblock crates keep targeted opt-level = 3 below.
+# Hardened ThinLTO release profile: cross-crate inlining and dead-code elimination with 16 parallel
+# CGUs, stripped symbols, abort-on-panic, and runtime overflow checks. CPU-bound crypto,
+# compression, DSP, and adblock crates receive targeted opt-level = 3 below.
 opt-level = 2
-lto = "off"
+lto = "thin"
 codegen-units = 16
 panic = "abort"
 strip = "symbols"
 debug = 0
 overflow-checks = true
-
-# Optional cross-crate ThinLTO profile when maximum cross-crate inlining is explicitly desired
-[profile.release-lto]
-inherits = "release"
-lto = "thin"
 
 # Never waste LLVM optimization passes on build scripts or proc-macros during release builds
 [profile.release.build-override]

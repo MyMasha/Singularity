@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Native userspace WireGuard tunnel, 16-digit Mullvad account client, DAITA packet padding, and strict atomic kill-switch"
+description = "Native userspace WireGuard tunnel, 16-digit Mullvad account client, DAITA packet padding, per-profile/tab proxy bridge, and strict atomic kill-switch"
 
 [dependencies]
 serde.workspace = true

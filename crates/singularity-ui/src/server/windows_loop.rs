@@ -37,7 +37,6 @@ const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 1000;
 const MINIMIZED_CEF_PUMP_MS: u64 = 1000;
 const ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(1000);
 
-#[allow(clippy::too_many_arguments)]
 fn compute_cef_pump_ceiling_ms(
     all_minimized: bool,
     has_loading_tab: bool,
