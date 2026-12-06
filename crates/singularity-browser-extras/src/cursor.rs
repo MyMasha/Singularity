@@ -100,11 +100,11 @@ impl CustomCursorEngine {
         }
         // Locate the `anih` sub-chunk inside the RIFF ACON container
         let mut pos = 12usize;
-        while pos + 4 <= bytes.len() {
+        while pos <= bytes.len().saturating_sub(4) {
             if &bytes[pos..pos + 4] == b"anih" {
                 // Full ANIHEADER chunk: 4B tag + 4B chunk_size + 36B struct
                 // struct { cbSize(0), cFrames(4), cSteps(8), cx(12), cy(16), cBitCount(20), cPlanes(24), iDispRate(28), bfAttributes(32) }
-                if pos + 44 <= bytes.len() {
+                if bytes.len() - pos >= 44 {
                     let chunk_size =
                         u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
                     if chunk_size >= 36 {
@@ -127,17 +127,23 @@ impl CustomCursorEngine {
                     jif_rate_60hz: 1,
                 });
             }
-            if pos + 8 > bytes.len() {
+            if bytes.len() - pos < 8 {
                 break;
             }
             let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            let step = 8usize
-                .saturating_add(chunk_len)
-                .saturating_add(chunk_len & 1);
-            if step == 0 {
+            let Some(step) = 8usize
+                .checked_add(chunk_len)
+                .and_then(|v| v.checked_add(chunk_len & 1))
+            else {
+                break;
+            };
+            let Some(next_pos) = pos.checked_add(step) else {
+                break;
+            };
+            if next_pos > bytes.len() {
                 break;
             }
-            pos = pos.saturating_add(step);
+            pos = next_pos;
         }
         Err(CursorFormatError::InvalidAniContainer)
     }
@@ -280,5 +286,21 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn test_parse_ani_header_handles_overflowing_chunk_lengths() {
+        // Malformed RIFF ACON with a huge u32::MAX chunk_len must fail cleanly without overflow panic
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(b"ACON");
+        bytes.extend_from_slice(b"JUNK");
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            CustomCursorEngine::parse_ani_header(&bytes),
+            Err(CursorFormatError::InvalidAniContainer)
+        );
     }
 }

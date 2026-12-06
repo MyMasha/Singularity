@@ -148,12 +148,18 @@ impl Default for TranslationPrefs {
 impl TranslationPrefs {
     pub fn add_always_translate_lang(&mut self, lang: &str) {
         let code = normalize_lang(lang);
+        if code.is_empty() {
+            return;
+        }
         self.never_translate_langs.remove(&code);
         self.always_translate_langs.insert(code);
     }
 
     pub fn add_never_translate_lang(&mut self, lang: &str) {
         let code = normalize_lang(lang);
+        if code.is_empty() {
+            return;
+        }
         self.always_translate_langs.remove(&code);
         self.never_translate_langs.insert(code);
     }
@@ -186,11 +192,13 @@ impl TranslationPrefs {
 
         let host = normalize_host_cow(site_host);
         if !host.is_empty()
-            && self.never_translate_sites.iter().any(|blocked| {
-                host.as_ref() == blocked.as_str()
-                    || host
-                        .strip_suffix(blocked.as_str())
-                        .is_some_and(|prefix| prefix.ends_with('.'))
+            && self.never_translate_sites.iter().any(|raw_blocked| {
+                let blocked = normalize_host_cow(raw_blocked);
+                !blocked.is_empty()
+                    && (host.as_ref() == blocked.as_ref()
+                        || host
+                            .strip_suffix(blocked.as_ref())
+                            .is_some_and(|prefix| prefix.ends_with('.')))
             })
         {
             return PageTranslationAction::NeverTranslateSite;
@@ -2535,5 +2543,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn translation_prefs_ignores_blank_langs_and_normalizes_deserialized_sites() {
+        let mut prefs = TranslationPrefs::default();
+        prefs.add_always_translate_lang("   ");
+        prefs.add_never_translate_lang("");
+        assert!(prefs.always_translate_langs.is_empty());
+        assert!(prefs.never_translate_langs.is_empty());
+
+        // Simulate unnormalized entries loaded directly from hand-edited JSON
+        prefs.add_always_translate_lang("fr");
+        prefs
+            .never_translate_sites
+            .insert("HTTPS://Bank.Example./login".to_string());
+        assert_eq!(
+            prefs.evaluate_page_policy("fr", "https://sub.bank.example/account"),
+            PageTranslationAction::NeverTranslateSite
+        );
     }
 }

@@ -194,7 +194,12 @@ impl SingularitySyncEngine {
         let mnemonic = SyncMnemonic::generate();
         let phrase_24 = mnemonic.to_24_word_phrase();
         let phrase_25 = mnemonic.to_25_word_phrase(now_unix_secs);
-        let engine = Self::from_mnemonic(mnemonic, device_name, platform, now_unix_secs * 1000);
+        let engine = Self::from_mnemonic(
+            mnemonic,
+            device_name,
+            platform,
+            now_unix_secs.saturating_mul(1000),
+        );
         (engine, phrase_24, phrase_25)
     }
 
@@ -211,7 +216,7 @@ impl SingularitySyncEngine {
             mnemonic,
             device_name,
             platform,
-            now_unix_secs * 1000,
+            now_unix_secs.saturating_mul(1000),
         ))
     }
 
@@ -227,7 +232,7 @@ impl SingularitySyncEngine {
             mnemonic,
             device_name,
             platform,
-            now_unix_secs * 1000,
+            now_unix_secs.saturating_mul(1000),
         ))
     }
 
@@ -532,10 +537,16 @@ impl SingularitySyncEngine {
 
         {
             let mut file = File::create(&tmp_path).map_err(TransportError::Io)?;
-            file.write_all(&serialized).map_err(TransportError::Io)?;
-            file.sync_all().map_err(TransportError::Io)?;
+            if let Err(e) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(TransportError::Io(e).into());
+            }
         }
-        fs::rename(&tmp_path, path).map_err(TransportError::Io)?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TransportError::Io(e).into());
+        }
         Ok(())
     }
 
@@ -2286,6 +2297,45 @@ mod tests {
         }
         assert_eq!(dev_a.push_to_encrypted_folder(&folder_dir).unwrap(), 2);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn huge_timestamp_saturates_and_failed_snapshot_save_cleans_up_temp_file() {
+        let (engine, phrase_24, phrase_25) =
+            SingularitySyncEngine::create_new_chain("ExtremeClock", "linux", u64::MAX);
+        assert_eq!(
+            engine
+                .device_registry()
+                .get(engine.local_device_id())
+                .unwrap()
+                .enrolled_at_ms,
+            u64::MAX
+        );
+        let joined_24 =
+            SingularitySyncEngine::join_from_24_words(&phrase_24, u64::MAX, "Peer24", "linux")
+                .expect("join_from_24_words must not overflow");
+        assert_eq!(joined_24.chain_id(), engine.chain_id());
+        let joined_25 =
+            SingularitySyncEngine::join_from_25_words(&phrase_25, u64::MAX, "Peer25", "linux")
+                .expect("join_from_25_words must not overflow");
+        assert_eq!(joined_25.chain_id(), engine.chain_id());
+
+        // Saving snapshot onto an existing non-empty directory fails rename and must not leak .tmp.*
+        let root = unique_temp_dir("snapshot_cleanup");
+        let dir_target = root.join("not_a_file");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        std::fs::write(dir_target.join("keep"), b"x").unwrap();
+        assert!(engine.save_state_snapshot_atomic(&dir_target).is_err());
+        let leaked_tmps: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leaked_tmps.is_empty(),
+            "failed save_state_snapshot_atomic leaked temp files: {leaked_tmps:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
