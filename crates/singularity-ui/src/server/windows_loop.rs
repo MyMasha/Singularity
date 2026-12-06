@@ -162,10 +162,6 @@ fn validate_picked_download_dir(raw: &str) -> Option<String> {
         || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
         || trimmed.split(['/', '\\']).any(|seg| seg == "..")
     {
         return None;
@@ -190,33 +186,118 @@ fn validate_picked_download_dir(raw: &str) -> Option<String> {
             _ => {}
         }
     }
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     for anc in candidate.ancestors() {
         if anc.as_os_str().is_empty() || anc.parent().is_none() {
             break;
         }
         let meta = std::fs::symlink_metadata(anc).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-        #[cfg(target_os = "windows")]
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return None;
-            }
+            return None;
         }
     }
     let canon = std::fs::canonicalize(candidate).ok()?;
     let canon_str = canon.to_string_lossy();
-    if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+    if canon_str.len() >= 8 && canon_str.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         return None;
     }
     let clean = canon_str.strip_prefix("\\\\?\\").unwrap_or(&canon_str);
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn build_single_tab_handoff_session(scrubbed: String) -> (String, WindowTabSession) {
+    let title = scrubbed
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .filter(|h| !h.is_empty())
+        .unwrap_or(scrubbed.as_str())
+        .to_string();
+    let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
+    let sess = WindowTabSession {
+        saved_tabs: vec![SavedTabEntry {
+            title,
+            url: scrubbed,
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+            pinned: false,
+        }],
+        saved_tab_groups: Vec::new(),
+        active_tab_index: 0,
+        geometry: WindowGeometry::default(),
+        is_detached_handoff: true,
+        is_secondary_live_window: true,
+        restored_windows_count: 0,
+    };
+    (sid, sess)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_save_file_picker(
+    wid: tao::window::WindowId,
+    windows: &HashMap<tao::window::WindowId, BrowserWindowState>,
+    proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
+    busy: &'static std::sync::atomic::AtomicBool,
+    kind: SaveDialogKind,
+    ext: &'static str,
+    filter_label: &'static str,
+    filter_pattern: &'static str,
+    thread_name: &'static str,
+) {
+    if busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let active_info = windows.get(&wid).and_then(|st| {
+        let tid = st.active_tab_id;
+        if !st.tab_browsers.contains_key(&tid) {
+            return None;
+        }
+        let raw_title = st
+            .tab_last_titles
+            .get(&tid)
+            .map(String::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                st.tab_last_urls
+                    .get(&tid)
+                    .and_then(|u| u.split("://").nth(1))
+                    .and_then(|r| r.split('/').next())
+                    .filter(|h| !h.is_empty())
+            })
+            .unwrap_or("page");
+        Some((tid, sanitize_suggested_filename(raw_title, ext)))
+    });
+    let Some((tab_id, suggested)) = active_info else {
+        busy.store(false, Ordering::Release);
+        return;
+    };
+    let pick_proxy = proxy.clone();
+    if std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let picked = pick_save_file_dialog(&suggested, filter_label, filter_pattern, ext);
+            busy.store(false, Ordering::Release);
+            if let Some(path) = picked {
+                let _ = pick_proxy.send_event(WinEvent::SaveFilePicked {
+                    win_id: wid,
+                    kind,
+                    tab_id,
+                    path,
+                });
+            }
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Release);
     }
 }
 
@@ -266,10 +347,8 @@ fn tick_window_toasts(
         if let Some(ref mut toast) = st.toast_overlay {
             if toast.is_active() {
                 let _ = toast.tick(st.window.hwnd());
-                if let Some((kind, arg)) = toast.take_clicked_action() {
-                    clicked_actions.push((wid, kind, arg));
-                }
-            } else if let Some((kind, arg)) = toast.take_clicked_action() {
+            }
+            if let Some((kind, arg)) = toast.take_clicked_action() {
                 clicked_actions.push((wid, kind, arg));
             }
         }
@@ -7008,31 +7087,8 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Ok(scrubbed) =
                                         check_navigation_policy(trimmed, &shared_shell)
                                     {
-                                        let title = scrubbed
-                                            .split("://")
-                                            .nth(1)
-                                            .and_then(|rest| rest.split('/').next())
-                                            .filter(|h| !h.is_empty())
-                                            .unwrap_or(scrubbed.as_str())
-                                            .to_string();
-                                        let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
-                                        let sess = WindowTabSession {
-                                            saved_tabs: vec![SavedTabEntry {
-                                                title,
-                                                url: scrubbed,
-                                                media_time_sec: None,
-                                                scroll_y: None,
-                                                group_id: None,
-                                                favicon_url: None,
-                                                pinned: false,
-                                            }],
-                                            saved_tab_groups: Vec::new(),
-                                            active_tab_index: 0,
-                                            geometry: WindowGeometry::default(),
-                                            is_detached_handoff: true,
-                                            is_secondary_live_window: true,
-                                            restored_windows_count: 0,
-                                        };
+                                        let (sid, sess) =
+                                            build_single_tab_handoff_session(scrubbed);
                                         if let Ok((nwid, nst)) = create_browser_window(
                                             elwt,
                                             bind_port,
@@ -7072,31 +7128,8 @@ pub(super) fn run_windows_frameless_browser(
                                                     .is_ok()
                                             });
                                         if !spawned {
-                                            let title = scrubbed
-                                                .split("://")
-                                                .nth(1)
-                                                .and_then(|rest| rest.split('/').next())
-                                                .filter(|h| !h.is_empty())
-                                                .unwrap_or(scrubbed.as_str())
-                                                .to_string();
-                                            let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
-                                            let sess = WindowTabSession {
-                                                saved_tabs: vec![SavedTabEntry {
-                                                    title,
-                                                    url: scrubbed,
-                                                    media_time_sec: None,
-                                                    scroll_y: None,
-                                                    group_id: None,
-                                                    favicon_url: None,
-                                                    pinned: false,
-                                                }],
-                                                saved_tab_groups: Vec::new(),
-                                                active_tab_index: 0,
-                                                geometry: WindowGeometry::default(),
-                                                is_detached_handoff: true,
-                                                is_secondary_live_window: true,
-                                                restored_windows_count: 0,
-                                            };
+                                            let (sid, sess) =
+                                                build_single_tab_handoff_session(scrubbed);
                                             if let Ok((nwid, nst)) = create_browser_window(
                                                 elwt,
                                                 bind_port,
@@ -7120,144 +7153,32 @@ pub(super) fn run_windows_frameless_browser(
                             UiIpcCmd::SavePage => {
                                 static SAVE_PAGE_PICKER_BUSY: std::sync::atomic::AtomicBool =
                                     std::sync::atomic::AtomicBool::new(false);
-                                if SAVE_PAGE_PICKER_BUSY
-                                    .compare_exchange(
-                                        false,
-                                        true,
-                                        std::sync::atomic::Ordering::AcqRel,
-                                        std::sync::atomic::Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    let active_info = windows.get(&wid).and_then(|st| {
-                                        let tid = st.active_tab_id;
-                                        if !st.tab_browsers.contains_key(&tid) {
-                                            return None;
-                                        }
-                                        let raw_title = st
-                                            .tab_last_titles
-                                            .get(&tid)
-                                            .map(String::as_str)
-                                            .filter(|t| !t.trim().is_empty())
-                                            .or_else(|| {
-                                                st.tab_last_urls
-                                                    .get(&tid)
-                                                    .and_then(|u| u.split("://").nth(1))
-                                                    .and_then(|r| r.split('/').next())
-                                                    .filter(|h| !h.is_empty())
-                                            })
-                                            .unwrap_or("page");
-                                        Some((tid, sanitize_suggested_filename(raw_title, "html")))
-                                    });
-                                    if let Some((tab_id, suggested_html)) = active_info {
-                                        let pick_proxy = proxy.clone();
-                                        if std::thread::Builder::new()
-                                            .name("singularity-save-page-picker".into())
-                                            .spawn(move || {
-                                                let picked = pick_save_file_dialog(
-                                                    &suggested_html,
-                                                    "Web Page, HTML Only (*.html;*.htm)",
-                                                    "*.html;*.htm",
-                                                    "html",
-                                                );
-                                                SAVE_PAGE_PICKER_BUSY.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Release,
-                                                );
-                                                if let Some(path) = picked {
-                                                    let _ = pick_proxy.send_event(
-                                                        WinEvent::SaveFilePicked {
-                                                            win_id: wid,
-                                                            kind: SaveDialogKind::PageHtml,
-                                                            tab_id,
-                                                            path,
-                                                        },
-                                                    );
-                                                }
-                                            })
-                                            .is_err()
-                                        {
-                                            SAVE_PAGE_PICKER_BUSY.store(
-                                                false,
-                                                std::sync::atomic::Ordering::Release,
-                                            );
-                                        }
-                                    } else {
-                                        SAVE_PAGE_PICKER_BUSY
-                                            .store(false, std::sync::atomic::Ordering::Release);
-                                    }
-                                }
+                                launch_save_file_picker(
+                                    wid,
+                                    &windows,
+                                    &proxy,
+                                    &SAVE_PAGE_PICKER_BUSY,
+                                    SaveDialogKind::PageHtml,
+                                    "html",
+                                    "Web Page, HTML Only (*.html;*.htm)",
+                                    "*.html;*.htm",
+                                    "singularity-save-page-picker",
+                                );
                             }
                             UiIpcCmd::ExportPagePdf => {
                                 static EXPORT_PDF_PICKER_BUSY: std::sync::atomic::AtomicBool =
                                     std::sync::atomic::AtomicBool::new(false);
-                                if EXPORT_PDF_PICKER_BUSY
-                                    .compare_exchange(
-                                        false,
-                                        true,
-                                        std::sync::atomic::Ordering::AcqRel,
-                                        std::sync::atomic::Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    let active_info = windows.get(&wid).and_then(|st| {
-                                        let tid = st.active_tab_id;
-                                        if !st.tab_browsers.contains_key(&tid) {
-                                            return None;
-                                        }
-                                        let raw_title = st
-                                            .tab_last_titles
-                                            .get(&tid)
-                                            .map(String::as_str)
-                                            .filter(|t| !t.trim().is_empty())
-                                            .or_else(|| {
-                                                st.tab_last_urls
-                                                    .get(&tid)
-                                                    .and_then(|u| u.split("://").nth(1))
-                                                    .and_then(|r| r.split('/').next())
-                                                    .filter(|h| !h.is_empty())
-                                            })
-                                            .unwrap_or("page");
-                                        Some((tid, sanitize_suggested_filename(raw_title, "pdf")))
-                                    });
-                                    if let Some((tab_id, suggested_pdf)) = active_info {
-                                        let pick_proxy = proxy.clone();
-                                        if std::thread::Builder::new()
-                                            .name("singularity-export-pdf-picker".into())
-                                            .spawn(move || {
-                                                let picked = pick_save_file_dialog(
-                                                    &suggested_pdf,
-                                                    "PDF (*.pdf)",
-                                                    "*.pdf",
-                                                    "pdf",
-                                                );
-                                                EXPORT_PDF_PICKER_BUSY.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Release,
-                                                );
-                                                if let Some(path) = picked {
-                                                    let _ = pick_proxy.send_event(
-                                                        WinEvent::SaveFilePicked {
-                                                            win_id: wid,
-                                                            kind: SaveDialogKind::PagePdf,
-                                                            tab_id,
-                                                            path,
-                                                        },
-                                                    );
-                                                }
-                                            })
-                                            .is_err()
-                                        {
-                                            EXPORT_PDF_PICKER_BUSY.store(
-                                                false,
-                                                std::sync::atomic::Ordering::Release,
-                                            );
-                                        }
-                                    } else {
-                                        EXPORT_PDF_PICKER_BUSY
-                                            .store(false, std::sync::atomic::Ordering::Release);
-                                    }
-                                }
+                                launch_save_file_picker(
+                                    wid,
+                                    &windows,
+                                    &proxy,
+                                    &EXPORT_PDF_PICKER_BUSY,
+                                    SaveDialogKind::PagePdf,
+                                    "pdf",
+                                    "PDF (*.pdf)",
+                                    "*.pdf",
+                                    "singularity-export-pdf-picker",
+                                );
                             }
                             UiIpcCmd::PermissionPromptDecision {
                                 prompt_id,

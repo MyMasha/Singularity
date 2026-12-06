@@ -241,6 +241,28 @@ pub(super) fn read_http_request(
     const HTTP_BODY_READ_CHUNK_BYTES: usize = 32 * 1024;
     const TIMEOUT_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
+    fn update_deadline_timeout(
+        stream: &TcpStream,
+        deadline: Instant,
+        last_update: &mut Option<Instant>,
+        timeout_msg: &str,
+    ) -> Result<(), HttpResponse> {
+        let now = Instant::now();
+        let rem = deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| HttpResponse::text("408 Request Timeout", timeout_msg))?;
+        let should_update = last_update.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= TIMEOUT_UPDATE_INTERVAL
+                || rem <= TIMEOUT_UPDATE_INTERVAL
+        });
+        if should_update {
+            let _ = stream.set_read_timeout(Some(rem));
+            *last_update = Some(now);
+        }
+        Ok(())
+    }
+
     let mut raw = Zeroizing::new(Vec::with_capacity(4096.max(residual.len())));
     let mut chunk = Zeroizing::new([0u8; 4096]);
     let mut header_end: Option<usize> = None;
@@ -264,29 +286,7 @@ pub(super) fn read_http_request(
 
     while header_end.is_none() {
         if let Some(dl) = request_deadline {
-            let now = Instant::now();
-            let Some(rem) = dl.checked_duration_since(now) else {
-                return Err(HttpResponse::text(
-                    "408 Request Timeout",
-                    "HTTP request timed out",
-                ));
-            };
-            if rem.is_zero() {
-                return Err(HttpResponse::text(
-                    "408 Request Timeout",
-                    "HTTP request timed out",
-                ));
-            }
-            let should_update = last_timeout_update
-                .map(|prev| {
-                    now.saturating_duration_since(prev) >= TIMEOUT_UPDATE_INTERVAL
-                        || rem <= TIMEOUT_UPDATE_INTERVAL
-                })
-                .unwrap_or(true);
-            if should_update {
-                let _ = stream.set_read_timeout(Some(rem));
-                last_timeout_update = Some(now);
-            }
+            update_deadline_timeout(stream, dl, &mut last_timeout_update, "HTTP request timed out")?;
         } else if !idle_timeout_set {
             let _ = stream.set_read_timeout(Some(idle_timeout));
             idle_timeout_set = true;
@@ -471,29 +471,12 @@ pub(super) fn read_http_request(
         let initial_buf_len = (content_length - body.len()).min(HTTP_BODY_READ_CHUNK_BYTES);
         let mut body_chunk = Zeroizing::new(vec![0u8; initial_buf_len]);
         while body.len() < content_length {
-            let now = Instant::now();
-            let Some(rem) = body_deadline.checked_duration_since(now) else {
-                return Err(HttpResponse::text(
-                    "408 Request Timeout",
-                    "HTTP request body timed out",
-                ));
-            };
-            if rem.is_zero() {
-                return Err(HttpResponse::text(
-                    "408 Request Timeout",
-                    "HTTP request body timed out",
-                ));
-            }
-            let should_update = last_timeout_update
-                .map(|prev| {
-                    now.saturating_duration_since(prev) >= TIMEOUT_UPDATE_INTERVAL
-                        || rem <= TIMEOUT_UPDATE_INTERVAL
-                })
-                .unwrap_or(true);
-            if should_update {
-                let _ = stream.set_read_timeout(Some(rem));
-                last_timeout_update = Some(now);
-            }
+            update_deadline_timeout(
+                stream,
+                body_deadline,
+                &mut last_timeout_update,
+                "HTTP request body timed out",
+            )?;
             let remaining = content_length - body.len();
             let to_read = remaining.min(body_chunk.len());
             match stream.read(&mut body_chunk[..to_read]) {
@@ -524,12 +507,6 @@ pub(super) fn read_http_request(
                 }
             }
         }
-    }
-    if body.len() < content_length {
-        return Err(HttpResponse::text(
-            "400 Bad Request",
-            "Truncated request body",
-        ));
     }
     if body.len() > content_length {
         residual.extend_from_slice(&body[content_length..]);
@@ -612,14 +589,14 @@ pub(super) fn write_http_response(
     resp: &HttpResponse,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let has_cache_ctrl = resp
-        .extra_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
-    let has_nosniff = resp
-        .extra_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options"));
+    let (mut has_cache_ctrl, mut has_nosniff) = (false, false);
+    for (k, _) in &resp.extra_headers {
+        if k.eq_ignore_ascii_case("cache-control") {
+            has_cache_ctrl = true;
+        } else if k.eq_ignore_ascii_case("x-content-type-options") {
+            has_nosniff = true;
+        }
+    }
     let conn_hdr = if keep_alive {
         "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=64\r\n"
     } else {
@@ -709,13 +686,20 @@ pub(super) fn parse_query_params(q: &str) -> HashMap<String, String> {
         if pair.is_empty() {
             continue;
         }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         map.insert(url_decode(k), url_decode(v));
     }
     map
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Safe RFC 3986 / form URL decoder that preserves malformed `%` sequences instead of
@@ -734,15 +718,15 @@ pub fn url_decode(input: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < raw.len() => {
-                let hex_pair = &raw[i + 1..i + 3];
-                if let Ok(s) = std::str::from_utf8(hex_pair) {
-                    if let Ok(val) = u8::from_str_radix(s, 16) {
-                        if val != 0 {
-                            bytes.push(val);
-                        }
-                        i += 3;
-                        continue;
+                if let (Some(hi), Some(lo)) =
+                    (decode_hex_nibble(raw[i + 1]), decode_hex_nibble(raw[i + 2]))
+                {
+                    let val = (hi << 4) | lo;
+                    if val != 0 {
+                        bytes.push(val);
                     }
+                    i += 3;
+                    continue;
                 }
                 bytes.push(b'%');
                 i += 1;
@@ -755,7 +739,10 @@ pub fn url_decode(input: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 /// Returns `true` if `url` (after trimming surrounding whitespace) begins with an ASCII
@@ -886,15 +873,17 @@ pub fn classify_url_security(url: &str, cert_status_bits: u32) -> &'static str {
         trimmed.len() >= prefix.len()
             && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
     };
-    if starts_icase("singularity://")
-        || starts_icase("browser://")
-        || starts_icase("about:")
-        || starts_icase("chrome-extension://")
-        || starts_icase("chrome://")
-        || starts_icase("data:")
-        || starts_icase("blob:")
-        || starts_icase("file://")
-    {
+    const INTERNAL_SCHEMES: &[&str] = &[
+        "singularity://",
+        "browser://",
+        "about:",
+        "chrome-extension://",
+        "chrome://",
+        "data:",
+        "blob:",
+        "file://",
+    ];
+    if INTERNAL_SCHEMES.iter().any(|p| starts_icase(p)) {
         return "internal";
     }
     if starts_icase("https://") {
@@ -1116,13 +1105,7 @@ pub fn validate_safe_save_output_path(
     {
         return Err("Invalid or disallowed save output path.".to_string());
     }
-    if trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
-    {
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
         return Err("UNC and device namespace paths are not permitted.".to_string());
     }
     if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
@@ -1170,18 +1153,21 @@ pub fn validate_safe_save_output_path(
 /// (e.g. `"html"` or `"pdf"`), stripping control/forbidden characters, deduplicating a matching
 /// trailing extension, bounding length, and guarding Windows reserved DOS device names.
 pub fn sanitize_suggested_filename(title: &str, ext: &str) -> String {
-    let clean_ext: String = ext
-        .trim()
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(16)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let final_ext = if clean_ext.is_empty() {
-        "html".to_string()
+    let mut ext_buf = [0u8; 16];
+    let mut ext_len = 0usize;
+    for b in ext.trim().trim_start_matches('.').bytes() {
+        if b.is_ascii_alphanumeric() {
+            ext_buf[ext_len] = b.to_ascii_lowercase();
+            ext_len += 1;
+            if ext_len == ext_buf.len() {
+                break;
+            }
+        }
+    }
+    let final_ext = if ext_len == 0 {
+        "html"
     } else {
-        clean_ext
+        std::str::from_utf8(&ext_buf[..ext_len]).unwrap_or("html")
     };
 
     let mut collapsed = String::with_capacity(title.len().min(140));
@@ -1206,30 +1192,40 @@ pub fn sanitize_suggested_filename(title: &str, ext: &str) -> String {
         }
     }
 
-    let mut stem = collapsed
-        .trim_matches(|c: char| c.is_whitespace() || c == '.')
-        .to_string();
+    let mut stem = collapsed.trim_matches(|c: char| c.is_whitespace() || c == '.');
 
     // Strip redundant trailing extension (e.g. "report.pdf" + "pdf" -> "report", "index.htm" + "html" -> "index")
-    let lower_stem = stem.to_ascii_lowercase();
-    let dot_ext = format!(".{}", final_ext);
-    if lower_stem.ends_with(&dot_ext) && stem.len() > dot_ext.len() {
-        stem.truncate(stem.len() - dot_ext.len());
-    } else if final_ext == "html" && lower_stem.ends_with(".htm") && stem.len() > 4 {
-        stem.truncate(stem.len() - 4);
+    let ext_suffix_len = final_ext.len() + 1;
+    if stem.len() > ext_suffix_len
+        && stem.as_bytes()[stem.len() - ext_suffix_len] == b'.'
+        && stem.as_bytes()[stem.len() - final_ext.len()..].eq_ignore_ascii_case(final_ext.as_bytes())
+    {
+        stem = &stem[..stem.len() - ext_suffix_len];
+    } else if final_ext == "html"
+        && stem.len() > 4
+        && stem.as_bytes()[stem.len() - 4..].eq_ignore_ascii_case(b".htm")
+    {
+        stem = &stem[..stem.len() - 4];
     }
 
-    let truncated: String = stem.chars().take(120).collect();
-    let trimmed = truncated.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    let safe_stem = if trimmed.is_empty() {
-        "page".to_string()
-    } else if is_windows_reserved_device_name(trimmed) {
-        format!("_{}", trimmed)
-    } else {
-        trimmed.to_string()
-    };
+    let trunc_end = stem
+        .char_indices()
+        .nth(120)
+        .map_or(stem.len(), |(idx, _)| idx);
+    let trimmed = stem[..trunc_end].trim_matches(|c: char| c.is_whitespace() || c == '.');
 
-    format!("{}.{}", safe_stem, final_ext)
+    let mut out = String::with_capacity(trimmed.len().max(4) + 2 + final_ext.len());
+    if trimmed.is_empty() {
+        out.push_str("page");
+    } else {
+        if is_windows_reserved_device_name(trimmed) {
+            out.push('_');
+        }
+        out.push_str(trimmed);
+    }
+    out.push('.');
+    out.push_str(final_ext);
+    out
 }
 
 #[cfg(test)]
@@ -1360,13 +1356,14 @@ pub fn classify_external_protocol_url(raw_url: &str) -> ExternalProtocolVerdict 
     {
         return ExternalProtocolVerdict::NotExternal;
     }
+    // Zero-allocation fast path for the overwhelming majority of standard web navigations.
+    if scheme_raw.eq_ignore_ascii_case("https") || scheme_raw.eq_ignore_ascii_case("http") {
+        return ExternalProtocolVerdict::NotExternal;
+    }
     let scheme = scheme_raw.to_ascii_lowercase();
     if matches!(
         scheme.as_str(),
-        "http"
-            | "https"
-            | "ws"
-            | "wss"
+        "ws" | "wss"
             | "about"
             | "blob"
             | "data"
@@ -1491,13 +1488,13 @@ pub fn is_external_protocol_allowed_for_origin(
     scheme: &str,
 ) -> bool {
     let norm_origin = origin.trim().to_ascii_lowercase();
-    let norm_scheme = scheme.trim().to_ascii_lowercase();
+    let norm_scheme = scheme.trim();
     if norm_origin.is_empty() || norm_scheme.is_empty() {
         return false;
     }
     let map = load_external_protocol_allowlist(root_dir);
     map.get(&norm_origin)
-        .is_some_and(|schemes| schemes.iter().any(|s| s.eq_ignore_ascii_case(&norm_scheme)))
+        .is_some_and(|schemes| schemes.iter().any(|s| s.eq_ignore_ascii_case(norm_scheme)))
 }
 
 /// Atomically persists an `(origin, scheme)` external protocol auto-launch grant on disk.

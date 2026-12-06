@@ -125,19 +125,27 @@ pub(super) fn validate_local_image_bytes(bytes: &[u8]) -> Option<&'static str> {
 
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn is_allowed_local_image_extension(path: &Path) -> bool {
+    const ALLOWED_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif", "svg",
+    ];
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("png")
-                || ext.eq_ignore_ascii_case("jpg")
-                || ext.eq_ignore_ascii_case("jpeg")
-                || ext.eq_ignore_ascii_case("webp")
-                || ext.eq_ignore_ascii_case("gif")
-                || ext.eq_ignore_ascii_case("bmp")
-                || ext.eq_ignore_ascii_case("ico")
-                || ext.eq_ignore_ascii_case("avif")
-                || ext.eq_ignore_ascii_case("svg")
-        })
+        .is_some_and(|ext| ALLOWED_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn insert_local_media_bytes(
+    store: &Arc<Mutex<LocalMediaStore>>,
+    bytes: Vec<u8>,
+    mime: &'static str,
+) -> Result<(String, usize), String> {
+    let size = bytes.len();
+    let id = store
+        .lock()
+        .map_err(|_| "Media store unavailable".to_string())?
+        .insert(bytes, mime, String::new())
+        .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
+    Ok((id, size))
 }
 
 /// Safely reads and validates an OS-dropped local image file into the bounded in-memory
@@ -188,12 +196,7 @@ pub(super) fn ingest_dropped_local_image(
     }
     let mime = validate_local_image_bytes(&bytes)
         .ok_or_else(|| "File content is not a valid or safe image".to_string())?;
-    let size = bytes.len();
-    let id = store
-        .lock()
-        .map_err(|_| "Media store unavailable".to_string())?
-        .insert(bytes, mime, String::new())
-        .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
+    let (id, size) = insert_local_media_bytes(store, bytes, mime)?;
     Ok((id, filename, mime, size))
 }
 
@@ -262,112 +265,117 @@ pub(super) fn ingest_dropped_data_image(
         _ => "img",
     };
     let name = format!("image.{ext}");
-    let size = bytes.len();
-    let id = store
-        .lock()
-        .map_err(|_| "Media store unavailable".to_string())?
-        .insert(bytes, mime, String::new())
-        .ok_or_else(|| "Unable to store image in viewer cache".to_string())?;
+    let (id, size) = insert_local_media_bytes(store, bytes, mime)?;
     Ok((id, name, mime, size))
 }
 
 pub(super) fn decode_html_entities_for_scan(input: &str) -> std::borrow::Cow<'_, str> {
+    const NAMED_ENTITIES: &[(&str, char)] = &[
+        ("colon", ':'),
+        ("tab", '\t'),
+        ("newline", '\n'),
+        ("lt", '<'),
+        ("gt", '>'),
+        ("quot", '"'),
+        ("apos", '\''),
+        ("amp", '&'),
+    ];
     let bytes = input.as_bytes();
-    if !bytes.contains(&b'&') {
+    let Some(first_amp) = bytes.iter().position(|&b| b == b'&') else {
         return std::borrow::Cow::Borrowed(input);
-    }
+    };
     let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
+    out.push_str(&input[..first_amp]);
+    let mut i = first_amp;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b'#' {
-                let is_hex = matches!(bytes[i + 2], b'x' | b'X');
-                let mut p = if is_hex { i + 3 } else { i + 2 };
-                let mut had_zero = false;
-                while p < bytes.len() && bytes[p] == b'0' {
-                    had_zero = true;
-                    p += 1;
-                }
-                let radix: u32 = if is_hex { 16 } else { 10 };
-                let mut code: u32 = 0;
-                let mut had_nonzero = false;
-                let mut overflow = false;
-                while p < bytes.len() {
-                    let digit = match bytes[p] {
-                        b'0'..=b'9' => Some((bytes[p] - b'0') as u32),
-                        b'a'..=b'f' if is_hex => Some((bytes[p] - b'a' + 10) as u32),
-                        b'A'..=b'F' if is_hex => Some((bytes[p] - b'A' + 10) as u32),
-                        _ => None,
-                    };
-                    let Some(d) = digit else {
-                        break;
-                    };
-                    had_nonzero = true;
-                    if !overflow {
-                        code = code.saturating_mul(radix).saturating_add(d);
-                        if code > 0x10FFFF {
-                            overflow = true;
-                        }
+        if bytes[i] != b'&' {
+            let next_amp = bytes[i..]
+                .iter()
+                .position(|&b| b == b'&')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&input[i..next_amp]);
+            i = next_amp;
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i + 1] == b'#' {
+            let is_hex = matches!(bytes[i + 2], b'x' | b'X');
+            let mut p = if is_hex { i + 3 } else { i + 2 };
+            let mut had_zero = false;
+            while p < bytes.len() && bytes[p] == b'0' {
+                had_zero = true;
+                p += 1;
+            }
+            let radix: u32 = if is_hex { 16 } else { 10 };
+            let mut code: u32 = 0;
+            let mut had_nonzero = false;
+            let mut overflow = false;
+            while p < bytes.len() {
+                let digit = match bytes[p] {
+                    b'0'..=b'9' => Some((bytes[p] - b'0') as u32),
+                    b'a'..=b'f' if is_hex => Some((bytes[p] - b'a' + 10) as u32),
+                    b'A'..=b'F' if is_hex => Some((bytes[p] - b'A' + 10) as u32),
+                    _ => None,
+                };
+                let Some(d) = digit else {
+                    break;
+                };
+                had_nonzero = true;
+                if !overflow {
+                    code = code.saturating_mul(radix).saturating_add(d);
+                    if code > 0x10FFFF {
+                        overflow = true;
                     }
-                    p += 1;
                 }
-                if had_zero || had_nonzero {
-                    let next_i = if p < bytes.len() && bytes[p] == b';' {
-                        p + 1
-                    } else {
-                        p
-                    };
-                    if !overflow && code != 0 {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                            i = next_i;
-                            continue;
-                        }
-                    }
-                    // Fail-closed: consume the entire entity so leading zeros or overflowed
-                    // codepoints can never leak trailing digits or split dangerous tokens.
-                    if overflow || code != 0 {
-                        out.push('\u{FFFD}');
-                    }
-                    i = next_i;
-                    continue;
-                }
-            } else {
-                let max_end = (i + 12).min(bytes.len());
-                if let Some(semi_rel) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                    let name = &input[i + 1..i + 1 + semi_rel];
-                    let mapped = if name.eq_ignore_ascii_case("colon") {
-                        Some(':')
-                    } else if name.eq_ignore_ascii_case("tab") {
-                        Some('\t')
-                    } else if name.eq_ignore_ascii_case("newline") {
-                        Some('\n')
-                    } else if name.eq_ignore_ascii_case("lt") {
-                        Some('<')
-                    } else if name.eq_ignore_ascii_case("gt") {
-                        Some('>')
-                    } else if name.eq_ignore_ascii_case("quot") {
-                        Some('"')
-                    } else if name.eq_ignore_ascii_case("apos") {
-                        Some('\'')
-                    } else if name.eq_ignore_ascii_case("amp") {
-                        Some('&')
-                    } else {
-                        None
-                    };
-                    if let Some(ch) = mapped {
+                p += 1;
+            }
+            if had_zero || had_nonzero {
+                let next_i = if p < bytes.len() && bytes[p] == b';' {
+                    p + 1
+                } else {
+                    p
+                };
+                if !overflow && code != 0 {
+                    if let Some(ch) = char::from_u32(code) {
                         out.push(ch);
-                        i = i + 1 + semi_rel + 1;
+                        i = next_i;
                         continue;
                     }
                 }
+                // Fail-closed: consume the entire entity so leading zeros or overflowed
+                // codepoints can never leak trailing digits or split dangerous tokens.
+                if overflow || code != 0 {
+                    out.push('\u{FFFD}');
+                }
+                i = next_i;
+                continue;
+            }
+        } else {
+            let max_end = (i + 12).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                let name = &input[i + 1..i + 1 + semi_rel];
+                if let Some(&(_, ch)) = NAMED_ENTITIES
+                    .iter()
+                    .find(|&&(k, _)| name.eq_ignore_ascii_case(k))
+                {
+                    out.push(ch);
+                    i = i + 1 + semi_rel + 1;
+                    continue;
+                }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push('&');
+        i += 1;
     }
     std::borrow::Cow::Owned(out)
+}
+
+fn decode_html_entities_twice(input: &str) -> std::borrow::Cow<'_, str> {
+    match decode_html_entities_for_scan(input) {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+        std::borrow::Cow::Owned(once) => {
+            std::borrow::Cow::Owned(decode_html_entities_for_scan(&once).into_owned())
+        }
+    }
 }
 
 pub(super) fn compact_ascii_lower(s: &str) -> String {
@@ -397,35 +405,38 @@ pub(super) fn contains_forbidden_svg_uri(raw_val: &str, is_xmlns_attr: bool) -> 
     {
         return false;
     }
-    let decoded_once = decode_html_entities_for_scan(raw_val);
-    let decoded_twice = decode_html_entities_for_scan(&decoded_once);
-    let compact = compact_ascii_lower(&decoded_twice);
+    let decoded = decode_html_entities_twice(raw_val);
+    let compact = compact_ascii_lower(&decoded);
 
-    if compact.contains("javascript:")
-        || compact.contains("vbscript:")
-        || compact.contains("livescript:")
-        || compact.contains("data:")
-        || compact.contains("file:")
-        || compact.contains("blob:")
-        || compact.contains('<')
-        || compact.contains('\\')
-    {
+    const FORBIDDEN_URI_TOKENS: &[&str] = &[
+        "javascript:",
+        "vbscript:",
+        "livescript:",
+        "data:",
+        "file:",
+        "blob:",
+        "<",
+        "\\",
+    ];
+    if FORBIDDEN_URI_TOKENS.iter().any(|tok| compact.contains(tok)) {
         return true;
     }
 
     if is_xmlns_attr {
-        let allowed_ns = compact == "http://www.w3.org/2000/svg"
-            || compact == "http://www.w3.org/1999/xlink"
-            || compact == "http://www.w3.org/xml/1998/namespace"
-            || compact == "http://www.w3.org/2000/xmlns/"
-            || compact == "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-            || compact == "http://purl.org/dc/elements/1.1/"
-            || compact == "http://creativecommons.org/ns#"
-            || compact == "http://www.inkscape.org/namespaces/inkscape"
-            || compact == "http://sodipodi.sourceforge.net/dtd/sodipodi-0.dtd"
-            || compact == "http://www.bohemiancoding.com/sketch/ns"
-            || compact == "https://vecta.io/nano"
-            || compact.starts_with("http://ns.adobe.com/")
+        let allowed_ns = matches!(
+            compact.as_str(),
+            "http://www.w3.org/2000/svg"
+                | "http://www.w3.org/1999/xlink"
+                | "http://www.w3.org/xml/1998/namespace"
+                | "http://www.w3.org/2000/xmlns/"
+                | "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                | "http://purl.org/dc/elements/1.1/"
+                | "http://creativecommons.org/ns#"
+                | "http://www.inkscape.org/namespaces/inkscape"
+                | "http://sodipodi.sourceforge.net/dtd/sodipodi-0.dtd"
+                | "http://www.bohemiancoding.com/sketch/ns"
+                | "https://vecta.io/nano"
+        ) || compact.starts_with("http://ns.adobe.com/")
             || compact.starts_with("http://www.serif.com/");
         return !allowed_ns;
     }
@@ -434,46 +445,44 @@ pub(super) fn contains_forbidden_svg_uri(raw_val: &str, is_xmlns_attr: bool) -> 
 }
 
 pub(super) fn is_safe_svg_css(raw_css: &str) -> bool {
-    let decoded_once = decode_html_entities_for_scan(raw_css);
-    let decoded = decode_html_entities_for_scan(&decoded_once);
+    let decoded = decode_html_entities_twice(raw_css);
     // Reject CSS backslash escapes used to obfuscate `@import`, `expression(`, or `javascript:`
     if decoded.contains('\\') || decoded.contains('<') {
         return false;
     }
     // Strip CSS `/* ... */` comments; reject unclosed comments
-    let no_comments: std::borrow::Cow<'_, str> = if decoded.contains("/*") {
+    let no_comments: std::borrow::Cow<'_, str> = if let Some(first_comment) = decoded.find("/*") {
         let mut buf = String::with_capacity(decoded.len());
-        let bytes = decoded.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                if let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"*/") {
-                    i = i + 2 + end_rel + 2;
-                    continue;
-                }
+        buf.push_str(&decoded[..first_comment]);
+        let mut rest = &decoded[first_comment..];
+        while let Some(start) = rest.find("/*") {
+            buf.push_str(&rest[..start]);
+            let after_open = &rest[start + 2..];
+            let Some(end) = after_open.find("*/") else {
                 return false;
-            }
-            let ch = decoded[i..].chars().next().unwrap();
-            buf.push(ch);
-            i += ch.len_utf8();
+            };
+            rest = &after_open[end + 2..];
         }
+        buf.push_str(rest);
         std::borrow::Cow::Owned(buf)
     } else {
         std::borrow::Cow::Borrowed(decoded.as_ref())
     };
 
     let compact = compact_ascii_lower(&no_comments);
-    if compact.contains("@import")
-        || compact.contains("expression(")
-        || compact.contains("javascript:")
-        || compact.contains("vbscript:")
-        || compact.contains("data:")
-        || compact.contains("behavior:")
-        || compact.contains("-moz-binding")
-        || compact.contains("http:")
-        || compact.contains("https:")
-        || compact.contains("//")
-    {
+    const FORBIDDEN_CSS_TOKENS: &[&str] = &[
+        "@import",
+        "expression(",
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "behavior:",
+        "-moz-binding",
+        "http:",
+        "https:",
+        "//",
+    ];
+    if FORBIDDEN_CSS_TOKENS.iter().any(|tok| compact.contains(tok)) {
         return false;
     }
 
@@ -490,6 +499,16 @@ pub(super) fn is_safe_svg_css(raw_css: &str) -> bool {
     true
 }
 
+#[inline]
+fn starts_with_icase(s: &str, prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn xml_local_name(raw: &str) -> &str {
+    raw.rsplit_once(':').map_or(raw, |(_, l)| l)
+}
+
 /// Strict SVG active-content validator rejecting DTD/ENTITY/CDATA/XSLT, `<script>` / `<*:script>`,
 /// `<foreignObject>`, SMIL animation elements (`<set>`, `<animate*>`, `<discard>`, `<mpath>`),
 /// embedded active elements, all `on*` event handler attributes (including namespaced `ev:onload`),
@@ -499,17 +518,14 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
         return false;
     }
     let trimmed = svg.trim_start_matches('\u{feff}').trim_start();
-    let starts_svg = trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"<svg");
-    let starts_xml = trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"<?xml");
-    if !starts_svg && !starts_xml {
+    if !starts_with_icase(trimmed, b"<svg") && !starts_with_icase(trimmed, b"<?xml") {
         return false;
     }
 
     // Reject DTD, entity expansion, CDATA script smuggling, and XSLT processing instructions
-    if find_ascii_case_insensitive(trimmed, "<!doctype").is_some()
-        || find_ascii_case_insensitive(trimmed, "<!entity").is_some()
-        || find_ascii_case_insensitive(trimmed, "<![cdata[").is_some()
-        || find_ascii_case_insensitive(trimmed, "<?xml-stylesheet").is_some()
+    if ["<!doctype", "<!entity", "<![cdata[", "<?xml-stylesheet"]
+        .iter()
+        .any(|tok| find_ascii_case_insensitive(trimmed, tok).is_some())
     {
         return false;
     }
@@ -609,11 +625,7 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             };
             let close_name = trimmed[i + 2..i + 2 + gt_rel].trim();
-            let local = close_name
-                .rsplit_once(':')
-                .map(|(_, l)| l)
-                .unwrap_or(close_name);
-            if is_forbidden_tag(local) {
+            if is_forbidden_tag(xml_local_name(close_name)) {
                 return false;
             }
             i = i + 2 + gt_rel + 1;
@@ -633,11 +645,7 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
         if p == tag_start || p >= bytes.len() {
             return false;
         }
-        let raw_tag = &trimmed[tag_start..p];
-        let local_tag = raw_tag
-            .rsplit_once(':')
-            .map(|(_, l)| l)
-            .unwrap_or(raw_tag);
+        let local_tag = xml_local_name(&trimmed[tag_start..p]);
         if is_forbidden_tag(local_tag) {
             return false;
         }
@@ -677,14 +685,11 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             }
             let attr_raw = &trimmed[attr_start..p];
-            let local_attr = attr_raw
-                .rsplit_once(':')
-                .map(|(_, l)| l)
-                .unwrap_or(attr_raw);
+            let local_attr = xml_local_name(attr_raw);
 
             // Reject all `on*` event handlers (including namespaced `ev:onload`) and active attrs
-            if (local_attr.len() >= 2 && local_attr.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
-                || (attr_raw.len() >= 2 && attr_raw.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
+            if starts_with_icase(local_attr, b"on")
+                || starts_with_icase(attr_raw, b"on")
                 || local_attr.eq_ignore_ascii_case("srcdoc")
                 || local_attr.eq_ignore_ascii_case("formaction")
             {
@@ -729,9 +734,8 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 ""
             };
 
-            let is_xmlns = attr_raw.eq_ignore_ascii_case("xmlns")
-                || (attr_raw.len() >= 6
-                    && attr_raw.as_bytes()[..6].eq_ignore_ascii_case(b"xmlns:"));
+            let is_xmlns =
+                attr_raw.eq_ignore_ascii_case("xmlns") || starts_with_icase(attr_raw, b"xmlns:");
             if contains_forbidden_svg_uri(attr_val, is_xmlns) {
                 return false;
             }
@@ -755,11 +759,7 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             };
             let close_tag = trimmed[close_start + 2..close_start + 2 + gt_rel].trim();
-            let close_local = close_tag
-                .rsplit_once(':')
-                .map(|(_, l)| l)
-                .unwrap_or(close_tag);
-            if !close_local.eq_ignore_ascii_case("style") {
+            if !xml_local_name(close_tag).eq_ignore_ascii_case("style") {
                 return false;
             }
             i = close_start + 2 + gt_rel + 1;

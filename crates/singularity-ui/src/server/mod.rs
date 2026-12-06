@@ -115,10 +115,20 @@ const MAX_LOCAL_MEDIA_ENTRIES: usize = 16;
 const MAX_LOCAL_MEDIA_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 
 static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
-static VAULT_UNLOCKED_HINT: AtomicBool = AtomicBool::new(false);
 
 fn bump_state_revision() -> u64 {
     STATE_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn random_hex<const N: usize>() -> String {
+    let mut raw = [0u8; N];
+    OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+#[inline]
+fn ct_eq_bytes(expected: &[u8], actual: &[u8]) -> bool {
+    expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
 }
 
 #[cfg(target_os = "windows")]
@@ -244,18 +254,10 @@ pub(crate) struct ServerConfig {
 
 impl ServerConfig {
     fn new(bind_port: u16) -> Self {
-        let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
-        let token = hex::encode(raw);
-        let mut cookie_raw = [0u8; 32];
-        OsRng.fill_bytes(&mut cookie_raw);
-        let session_cookie = hex::encode(cookie_raw);
-        let mut xfer_raw = [0u8; 32];
-        OsRng.fill_bytes(&mut xfer_raw);
-        let transfer_token = hex::encode(xfer_raw);
-        let mut boot_raw = [0u8; 24];
-        OsRng.fill_bytes(&mut boot_raw);
-        let bootstrap_nonce = hex::encode(boot_raw);
+        let token = random_hex::<32>();
+        let session_cookie = random_hex::<32>();
+        let transfer_token = random_hex::<32>();
+        let bootstrap_nonce = random_hex::<24>();
         let rendered_html_template =
             SINGULARITY_UI_HTML.replace("__SINGULARITY_IPC_TOKEN__", &token);
         let allowed_hosts = Arc::new([
@@ -330,7 +332,6 @@ impl ServerConfig {
 
     fn set_vault_unlocked_hint(&self, unlocked: bool) {
         self.vault_unlocked_hint.store(unlocked, Ordering::Release);
-        VAULT_UNLOCKED_HINT.store(unlocked, Ordering::Release);
     }
 
     fn is_vault_unlocked_hint(&self) -> bool {
@@ -447,9 +448,7 @@ impl ServerConfig {
 
     #[cfg(target_os = "windows")]
     fn mint_bootstrap_nonce(&self) -> String {
-        let mut boot_raw = [0u8; 24];
-        OsRng.fill_bytes(&mut boot_raw);
-        let fresh = hex::encode(boot_raw);
+        let fresh = random_hex::<24>();
         if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
             if guard.len() > 64 {
                 guard.clear();
@@ -502,30 +501,25 @@ impl ServerConfig {
         let Some(nonce) = provided else {
             return false;
         };
-        let trimmed = nonce.trim();
-        let actual = trimmed.as_bytes();
-        let expected = self.bootstrap_nonce.as_bytes();
-        if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+        let actual = nonce.trim().as_bytes();
+        if ct_eq_bytes(self.bootstrap_nonce.as_bytes(), actual) {
             let ok = !self.bootstrap_consumed.swap(true, Ordering::AcqRel);
             if ok {
                 self.cleanup_bootstrap_file();
             }
             return ok;
         }
-        let matched_extra = if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
-            if let Some(found) = guard
-                .iter()
-                .find(|n| n.len() == actual.len() && bool::from(n.as_bytes().ct_eq(actual)))
-                .cloned()
-            {
-                guard.remove(&found);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let matched_extra = self
+            .extra_bootstrap_nonces
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| {
+                let found = guard
+                    .iter()
+                    .find(|n| ct_eq_bytes(n.as_bytes(), actual))
+                    .cloned();
+                found.is_some_and(|f| guard.remove(&f))
+            });
         if matched_extra {
             self.cleanup_bootstrap_file();
             return true;
@@ -546,12 +540,7 @@ impl ServerConfig {
     }
 
     fn verify_token(&self, provided: Option<&str>) -> bool {
-        let Some(tok) = provided else {
-            return false;
-        };
-        let expected = self.ipc_token.as_bytes();
-        let actual = tok.trim().as_bytes();
-        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+        provided.is_some_and(|tok| ct_eq_bytes(self.ipc_token.as_bytes(), tok.trim().as_bytes()))
     }
 
     fn verify_session_cookie(&self, cookie_header: Option<&str>) -> bool {
@@ -559,17 +548,10 @@ impl ServerConfig {
             return false;
         };
         let expected = self.session_cookie.as_bytes();
-        for part in raw.split(';') {
-            if let Some((k, v)) = part.split_once('=') {
-                if k.trim() == "singularity_sid" {
-                    let actual = v.trim().as_bytes();
-                    if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        raw.split(';').any(|part| {
+            part.split_once('=')
+                .is_some_and(|(k, v)| k.trim() == "singularity_sid" && ct_eq_bytes(expected, v.trim().as_bytes()))
+        })
     }
 
     fn verify_token_or_session_cookie(&self, req: &ParsedHttpRequest) -> bool {
@@ -578,12 +560,7 @@ impl ServerConfig {
     }
 
     fn verify_transfer_token(&self, provided: Option<&str>) -> bool {
-        let Some(tok) = provided else {
-            return false;
-        };
-        let expected = self.transfer_token.as_bytes();
-        let actual = tok.trim().as_bytes();
-        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+        provided.is_some_and(|tok| ct_eq_bytes(self.transfer_token.as_bytes(), tok.trim().as_bytes()))
     }
 }
 
@@ -849,6 +826,14 @@ pub(super) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+#[inline]
+fn is_canonical_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"\\\\?\\UNC\\"))
+}
+
 /// Shared cross-platform local filesystem path validator rejecting control characters, UNC shares,
 /// Windows device namespaces (`\\?\`, `\\.\`), relative/`..` traversal, non-disk prefixes,
 /// Alternate Data Streams (`:`), symlinks, Windows reparse points, and canonicalized UNC targets.
@@ -873,19 +858,15 @@ pub(super) fn validate_safe_local_path(
         })
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
     {
         return Err("Invalid or disallowed local path.");
     }
     if policy.check_file_uri_host {
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("file://")
-            && (!lower.starts_with("file:///")
-                || lower.starts_with("file:////")
-                || trimmed.as_bytes().get(8) == Some(&b'\\'))
+        let tb = trimmed.as_bytes();
+        if tb.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+            && (!tb.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"file:///"))
+                || tb.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"file:////"))
+                || tb.get(8) == Some(&b'\\'))
         {
             return Err("Remote file:// hosts are not permitted.");
         }
@@ -925,11 +906,7 @@ pub(super) fn validate_safe_local_path(
             }
             let canon =
                 std::fs::canonicalize(candidate).map_err(|_| "Unable to resolve local path.")?;
-            if canon
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-            {
+            if is_canonical_unc_path(&canon) {
                 return Err("UNC network paths are not permitted.");
             }
             Ok(canon)
@@ -954,11 +931,7 @@ pub(super) fn validate_safe_local_path(
             }
             let canon = std::fs::canonicalize(candidate)
                 .map_err(|_| "Unable to resolve target directory.")?;
-            if canon
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-            {
+            if is_canonical_unc_path(&canon) {
                 return Err("UNC network paths are not permitted.");
             }
             Ok(canon)
@@ -985,10 +958,10 @@ pub(super) fn validate_safe_local_path(
             }
             let canon_parent = std::fs::canonicalize(parent)
                 .map_err(|_| "Unable to resolve parent directory.")?;
-            let canon_str = canon_parent.to_string_lossy();
-            if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+            if is_canonical_unc_path(&canon_parent) {
                 return Err("UNC network paths are not permitted.");
             }
+            let canon_str = canon_parent.to_string_lossy();
             let normalized_parent = if let Some(rest) = canon_str.strip_prefix("\\\\?\\") {
                 let rb = rest.as_bytes();
                 if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
@@ -1018,13 +991,11 @@ pub(super) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("singularity");
-    let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
     let tmp = parent.join(format!(
         ".{}.{}.{}.tmp",
         file_name,
         std::process::id(),
-        hex::encode(rnd)
+        random_hex::<8>()
     ));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -1381,24 +1352,24 @@ pub fn is_safe_launch_url(url: &str) -> bool {
 }
 
 fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 16);
-    for b in raw.as_bytes() {
-        match *b {
+    use std::fmt::Write as _;
+    let raw = path.to_string_lossy();
+    let starts_slash = matches!(raw.as_bytes().first(), Some(b'/' | b'\\'));
+    let prefix = if starts_slash { "file://" } else { "file:///" };
+    let mut encoded = String::with_capacity(prefix.len() + raw.len() + 16);
+    encoded.push_str(prefix);
+    for &b in raw.as_bytes() {
+        match b {
+            b'\\' => encoded.push('/'),
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                encoded.push(*b as char);
+                encoded.push(b as char);
             }
             other => {
-                use std::fmt::Write as _;
                 let _ = write!(encoded, "%{:02X}", other);
             }
         }
     }
-    if encoded.starts_with('/') {
-        format!("file://{}", encoded)
-    } else {
-        format!("file:///{}", encoded)
-    }
+    encoded
 }
 
 /// Creates a private `0600` ephemeral HTML file inside the user's roaming profile directory that
@@ -1417,9 +1388,7 @@ fn create_ephemeral_bootstrap_file(
         let _ = std::fs::set_permissions(&boot_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let mut rnd = [0u8; 16];
-    OsRng.fill_bytes(&mut rnd);
-    let html_path = boot_dir.join(format!("boot-{}.html", hex::encode(rnd)));
+    let html_path = boot_dir.join(format!("boot-{}.html", random_hex::<16>()));
     let safe_nonce = escape_html_str(bootstrap_nonce);
     let mut html_content = Zeroizing::new(format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Singularity</title></head>\

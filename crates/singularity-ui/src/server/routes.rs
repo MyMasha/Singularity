@@ -54,6 +54,15 @@ fn sanitize_auto_open_safe_extensions(arr: &[serde_json::Value]) -> Vec<String> 
 
 const PROFILE_MULLVAD_BYPASS_RULE_NOTE: &str = "profile_mullvad_bypass";
 
+fn json_ok_err(status: &'static str, msg: &str) -> HttpResponse {
+    #[derive(Serialize)]
+    struct JsonOkErr<'a> {
+        ok: bool,
+        error: &'a str,
+    }
+    HttpResponse::json_serialize(status, &JsonOkErr { ok: false, error: msg })
+}
+
 /// Normalizes and validates a domain or HTTP(S) URL into a lowercase canonical hostname
 /// (e.g. `"https://www.Netflix.com/watch/1"` -> `"netflix.com"`).
 /// When `strict_vpn_bypass` is `true`, rejects `.onion`, loopback/LAN/local TLDs, and ALL
@@ -74,8 +83,6 @@ pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Optio
             return None;
         }
         rest
-    } else if trimmed.contains("://") {
-        return None;
     } else {
         trimmed
     };
@@ -107,15 +114,19 @@ pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Optio
         return None;
     }
 
-    if let Some(stripped) = host.strip_prefix("www.") {
-        if stripped.contains('.') {
-            host = stripped.to_string();
-        }
+    if host.starts_with("www.") && host[4..].contains('.') {
+        host.drain(..4);
     }
 
     if !strict_vpn_bypass && host == "localhost" {
         return Some(host);
     }
+
+    let is_hex_label = |part: &str| {
+        part.strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
 
     if strict_vpn_bypass {
         if host == "localhost"
@@ -129,12 +140,7 @@ pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Optio
         // Fail closed on any dotted host whose labels are all numeric/octal/hex (e.g. `0x7f.0x0.0x0.0x1`,
         // `127.0.0.0x1`, `10.0.0.0x1`) so POSIX/WHATWG IPv4 literals can never bypass VPN rules.
         let all_numeric_or_hex = host.split('.').all(|part| {
-            !part.is_empty()
-                && (part.bytes().all(|b| b.is_ascii_digit())
-                    || part
-                        .strip_prefix("0x")
-                        .or_else(|| part.strip_prefix("0X"))
-                        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+            !part.is_empty() && (part.bytes().all(|b| b.is_ascii_digit()) || is_hex_label(part))
         });
         if all_numeric_or_hex {
             return None;
@@ -163,21 +169,16 @@ pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Optio
         last_label = label;
     }
 
-    if strict_vpn_bypass {
-        let last_is_hex = last_label
-            .strip_prefix("0x")
-            .or_else(|| last_label.strip_prefix("0X"))
-            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        if last_label.len() < 2
+    if strict_vpn_bypass
+        && (last_label.len() < 2
             || last_label.bytes().all(|b| b.is_ascii_digit())
-            || last_is_hex
+            || is_hex_label(last_label)
             || matches!(
                 last_label,
                 "onion" | "local" | "localhost" | "internal" | "lan" | "home" | "arpa"
-            )
-        {
-            return None;
-        }
+            ))
+    {
+        return None;
     }
 
     Some(host)
@@ -267,12 +268,12 @@ fn sync_mullvad_bypass_rules(shell: &mut SingularityBrowserShell, removed_domain
                 singularity_net_mullvad::ProxyMode::Manual { .. }
             ) {
                 let mut updated = existing_proxy;
-                let mut bypass = vec![
-                    "localhost".to_string(),
-                    "127.0.0.1".to_string(),
-                    "::1".to_string(),
-                    "<local>".to_string(),
-                ];
+                let mut bypass = Vec::with_capacity(4 + clean_domains.len() * 2);
+                bypass.extend(
+                    ["localhost", "127.0.0.1", "::1", "<local>"]
+                        .into_iter()
+                        .map(String::from),
+                );
                 for dom in &clean_domains {
                     bypass.push(dom.clone());
                     bypass.push(format!("*.{}", dom));
@@ -719,7 +720,7 @@ fn sync_omnibox_default_engine(shell: &mut SingularityBrowserShell, eng: &str, i
         return;
     }
     let resolved = if shell.omnibox.search_engines.get_engine(trimmed).is_some() {
-        trimmed.to_string()
+        trimmed
     } else if trimmed.eq_ignore_ascii_case("ddg")
         && shell
             .omnibox
@@ -727,18 +728,53 @@ fn sync_omnibox_default_engine(shell: &mut SingularityBrowserShell, eng: &str, i
             .get_engine("duckduckgo")
             .is_some()
     {
-        "duckduckgo".to_string()
+        "duckduckgo"
     } else {
         return;
     };
     if shell
         .omnibox
         .search_engines
-        .set_default_engine(&resolved, is_private)
+        .set_default_engine(resolved, is_private)
         .is_ok()
     {
         let _ = shell.save_search_engines();
     }
+}
+
+fn apply_common_profile_prefs(
+    body: &serde_json::Value,
+    shell: &mut SingularityBrowserShell,
+    sync_omnibox_engine: bool,
+) -> Result<(), &'static str> {
+    if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
+        if is_valid_language(lang) {
+            shell.roaming.profile.language = lang.to_string();
+        }
+    }
+    if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
+        let clean = eng.trim();
+        if !clean.is_empty() {
+            shell.roaming.profile.default_search_engine = clean.to_string();
+            if sync_omnibox_engine {
+                sync_omnibox_default_engine(shell, clean, false);
+            }
+        }
+    }
+    if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
+        if is_valid_theme_id(theme) {
+            shell.roaming.profile.theme_id = theme.to_string();
+        }
+    }
+    if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
+        if matches!(mode, "low" | "medium" | "hard" | "custom") {
+            shell.roaming.profile.tab_unload_mode = mode.to_string();
+        }
+    }
+    if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
+        shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
+    }
+    apply_extended_profile_prefs(body, shell)
 }
 
 fn apply_extended_profile_prefs(
@@ -865,13 +901,10 @@ pub(crate) fn handle_bookmarks_add(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
-    if req.method != "POST" {
-        return HttpResponse::json(
-            "405 Method Not Allowed",
-            &serde_json::json!({ "error": "POST method required." }),
-        );
-    }
-    let body = parse_json_body(req);
+    let body = match require_post_json(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let is_folder = body
         .get("is_folder")
         .and_then(|v| v.as_bool())
@@ -900,27 +933,21 @@ pub(crate) fn handle_bookmarks_add(
         .unwrap_or(crate::bookmarks_store::ROOT_BOOKMARK_BAR)
         .to_string();
     let raw_title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let mut url = body
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if kind == crate::bookmarks_store::BookmarkNodeKind::Url
-        && !url.is_empty()
-        && !(url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
-        && !(url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+    let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let url = if kind == crate::bookmarks_store::BookmarkNodeKind::Url
+        && !raw_url.is_empty()
+        && !(raw_url.len() >= 7 && raw_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+        && !(raw_url.len() >= 8 && raw_url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
     {
-        url = format!("https://{}", url);
-    }
+        format!("https://{}", raw_url)
+    } else {
+        raw_url.to_string()
+    };
     if kind == crate::bookmarks_store::BookmarkNodeKind::Url
         && parse_http_url_authority(&url).is_err()
     {
         if has_v3_fields {
-            return HttpResponse::json(
-                "400 Bad Request",
-                &serde_json::json!({ "ok": false, "error": "Invalid bookmark URL" }),
-            );
+            return json_ok_err("400 Bad Request", "Invalid bookmark URL");
         }
         let bookmarks = {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -1020,10 +1047,7 @@ pub(crate) fn handle_bookmarks_add(
                 },
             )
         }
-        Err(e) => HttpResponse::json(
-            "400 Bad Request",
-            &serde_json::json!({ "ok": false, "error": e }),
-        ),
+        Err(e) => json_ok_err("400 Bad Request", &e),
     }
 }
 
@@ -1053,13 +1077,10 @@ pub(crate) fn handle_bookmarks_delete(
         }
     }
 
-    if req.method != "POST" {
-        return HttpResponse::json(
-            "405 Method Not Allowed",
-            &serde_json::json!({ "error": "POST method required." }),
-        );
-    }
-    let body = parse_json_body(req);
+    let body = match require_post_json(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let bookmarks = {
         let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -1094,13 +1115,8 @@ pub(crate) fn handle_bookmarks_delete(
         let shell_inner = &mut *shell;
         let store_ref = &shell_inner.bookmarks_store;
         shell_inner.roaming.profile.bookmarks.retain(|b| {
-            if deleted_ids.contains(&b.id) {
-                return false;
-            }
-            if deleted_urls.contains(&b.url) && !store_ref.has_canonical_url(&b.url) {
-                return false;
-            }
-            true
+            !deleted_ids.contains(&b.id)
+                && !(deleted_urls.contains(&b.url) && !store_ref.has_canonical_url(&b.url))
         });
         let _ = shell.roaming.save_profile();
         shell.roaming.profile.bookmarks.clone()
@@ -1171,7 +1187,6 @@ pub(super) fn dispatch_http_request(
         _ => {}
     }
 
-
     // 4. All remaining `/api/*` endpoints REQUIRE the per-session constant-time IPC token
     if !cfg.verify_token(req.headers.get("x-singularity-token").map(String::as_str)) {
         return HttpResponse::json_bytes(
@@ -1183,11 +1198,21 @@ pub(super) fn dispatch_http_request(
     let params = parse_query_params(&req.query);
 
     let resp = match req.path.as_str() {
-        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex),
-        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => dispatch_extensions_and_browsing_routes(req, &params, cfg, shell_mutex),
-        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex),
-        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => dispatch_mullvad_and_adblock_routes(req, &params, cfg, shell_mutex),
-        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" | "/api/default_browser/status" | "/api/default_browser/set" => dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex),
+        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => {
+            dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex)
+        }
+        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => {
+            dispatch_extensions_and_browsing_routes(req, cfg, shell_mutex)
+        }
+        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => {
+            dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex)
+        }
+        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => {
+            dispatch_mullvad_and_adblock_routes(req, shell_mutex)
+        }
+        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" | "/api/default_browser/status" | "/api/default_browser/set" => {
+            dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex)
+        }
         _ => {
             ensure_download_fs_hooks_registered();
             crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
@@ -1201,10 +1226,10 @@ pub(super) fn dispatch_http_request(
         if req.path.starts_with("/api/extensions/") {
             extensions::invalidate_extensions_cache();
         }
-        if req.path != "/api/profile/save_tabs"
-            && req.path != "/api/preconnect"
-            && req.path != "/api/clipboard/clear"
-        {
+        if !matches!(
+            req.path.as_str(),
+            "/api/profile/save_tabs" | "/api/preconnect" | "/api/clipboard/clear"
+        ) {
             bump_state_revision();
         }
     }
@@ -1223,6 +1248,16 @@ fn require_post_json(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpR
     Ok(parse_json_body(req))
 }
 
+fn require_get_authed(req: &ParsedHttpRequest, cfg: &ServerConfig) -> Result<(), HttpResponse> {
+    if req.method != "GET" {
+        return Err(HttpResponse::text("405 Method Not Allowed", "Method Not Allowed"));
+    }
+    if !cfg.verify_token_or_session_cookie(req) {
+        return Err(HttpResponse::text("401 Unauthorized", "Authentication required"));
+    }
+    Ok(())
+}
+
 fn dispatch_static_routes(
     req: &ParsedHttpRequest,
     cfg: &ServerConfig,
@@ -1237,11 +1272,9 @@ fn dispatch_static_routes(
             // POST form body from the private `0600` ephemeral bootstrap HTML file).
             let boot_param = if req.method == "POST" {
                 let form_str = Zeroizing::new(String::from_utf8_lossy(&req.body).into_owned());
-                let form = parse_query_params(&form_str);
-                form.get("boot").cloned()
+                parse_query_params(&form_str).remove("boot")
             } else {
-                let q = parse_query_params(&req.query);
-                q.get("boot").cloned()
+                parse_query_params(&req.query).remove("boot")
             };
             if !cfg.consume_bootstrap_nonce(boot_param.as_deref()) {
                 return HttpResponse::text(
@@ -1249,9 +1282,7 @@ fn dispatch_static_routes(
                     "Missing, invalid, or already-consumed Singularity bootstrap nonce.",
                 );
             }
-            let mut csp_nonce_raw = [0u8; 16];
-            OsRng.fill_bytes(&mut csp_nonce_raw);
-            let csp_nonce = hex::encode(csp_nonce_raw);
+            let csp_nonce = random_hex::<16>();
             let csp_header = format!(
                 "default-src 'self'; script-src 'self' 'nonce-{}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';",
                 csp_nonce
@@ -1277,20 +1308,14 @@ fn dispatch_static_routes(
                 .with_header("Cache-Control", "private, max-age=86400")
         }
         "/api/favicon" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
-            }
-            if !cfg.verify_token_or_session_cookie(req) {
-                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
             }
             handle_favicon_request_with_cfg(req, shell_mutex, Some(cfg))
         }
         "/api/extensions/icon" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
-            }
-            if !cfg.verify_token_or_session_cookie(req) {
-                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
             }
             let q = parse_query_params(&req.query);
             let ext_id = q.get("id").map(String::as_str).unwrap_or("");
@@ -1312,11 +1337,8 @@ fn dispatch_static_routes(
             HttpResponse::text("404 Not Found", "Extension icon not found")
         }
         "/api/local_media" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
-            }
-            if !cfg.verify_token_or_session_cookie(req) {
-                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
             }
             let q = parse_query_params(&req.query);
             let media_id = q.get("id").map(String::as_str).unwrap_or("");
@@ -1337,20 +1359,14 @@ fn dispatch_static_routes(
             HttpResponse::text("404 Not Found", "Local media not found")
         }
         "/api/web_proxy" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
-            }
-            if !cfg.verify_token_or_session_cookie(req) {
-                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
             }
             handle_web_proxy(req, shell_mutex)
         }
         p if p == "/browser" || p.starts_with("/browser/") => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
-            }
-            if !cfg.verify_token_or_session_cookie(req) {
-                return HttpResponse::text("401 Unauthorized", "Authentication required");
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
             }
             let slug = p.strip_prefix("/browser/").unwrap_or("urls");
             crate::api_v3::handle_browser_internal_page(slug, shell_mutex, &cfg.ipc_token)
@@ -1365,16 +1381,13 @@ fn dispatch_static_routes(
                     .get("x-singularity-transfer")
                     .map(String::as_str),
             ) {
-                return HttpResponse::json(
+                return HttpResponse::json_error(
                     "403 Forbidden",
-                    &serde_json::json!({ "error": "Invalid cross-window transfer token." }),
+                    "Invalid cross-window transfer token.",
                 );
             }
             let Ok(mut payload) = serde_json::from_slice::<TabHandoffPayload>(&req.body) else {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "error": "Invalid tab handoff payload." }),
-                );
+                return HttpResponse::json_error("400 Bad Request", "Invalid tab handoff payload.");
             };
             let trimmed_url = payload.url.trim().to_string();
             let is_valid_settings = trimmed_url == "singularity://settings"
@@ -1387,10 +1400,7 @@ fn dispatch_static_routes(
                 && parse_http_url_authority(&trimmed_url).is_err()
                 && !is_valid_settings
             {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "error": "Unsupported URL scheme." }),
-                );
+                return HttpResponse::json_error("400 Bad Request", "Unsupported URL scheme.");
             }
             payload.url = trimmed_url;
             payload.title = payload.title.chars().take(180).collect();
@@ -1405,19 +1415,30 @@ fn dispatch_static_routes(
             payload.media_time_sec = payload.media_time_sec.filter(|&s| s >= 2).map(|s| s.min(864_000));
             payload.scroll_y = payload.scroll_y.filter(|&y| y > 0).map(|y| y.min(10_000_000));
             if cfg.dispatch_adopt_tab(payload) {
-                return HttpResponse::json_bytes("200 OK", b"{\"ok\":true}");
+                return HttpResponse::json_ok_true();
             }
-            HttpResponse::json(
-                "503 Service Unavailable",
-                &serde_json::json!({ "error": "Window event loop unavailable." }),
-            )
+            HttpResponse::json_error("503 Service Unavailable", "Window event loop unavailable.")
         }
 
         _ => HttpResponse::text("404 Not Found", "Not Found"),
     }
 }
 
-#[allow(unused_variables)]
+fn unchanged_state_resp(rev: u64) -> HttpResponse {
+    #[derive(Serialize)]
+    struct UnchangedStateResp {
+        unchanged: bool,
+        rev: u64,
+    }
+    HttpResponse::json_serialize(
+        "200 OK",
+        &UnchangedStateResp {
+            unchanged: true,
+            rev,
+        },
+    )
+}
+
 fn dispatch_state_and_profile_routes(
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
@@ -1439,18 +1460,7 @@ fn dispatch_state_and_profile_routes(
             // Lock-free fast-path: when `rev` is unchanged and vault auto-lock cannot fire yet,
             // respond without acquiring `shell_mutex` or `window_sessions`.
             if client_rev == Some(fast_rev) && vault_safe_lockfree {
-                #[derive(Serialize)]
-                struct UnchangedStateResp {
-                    unchanged: bool,
-                    rev: u64,
-                }
-                return HttpResponse::json_serialize(
-                    "200 OK",
-                    &UnchangedStateResp {
-                        unchanged: true,
-                        rev: fast_rev,
-                    },
-                );
+                return unchanged_state_resp(fast_rev);
             }
 
             // Pre-compute off-lock Mullvad PC detection & check cached serialized `/api/state`
@@ -1799,20 +1809,7 @@ fn dispatch_state_and_profile_routes(
                 };
 
                 match step {
-                    StateBuildStep::Unchanged(cur_rev) => {
-                        #[derive(Serialize)]
-                        struct UnchangedStateResp {
-                            unchanged: bool,
-                            rev: u64,
-                        }
-                        return HttpResponse::json_serialize(
-                            "200 OK",
-                            &UnchangedStateResp {
-                                unchanged: true,
-                                rev: cur_rev,
-                            },
-                        );
-                    }
+                    StateBuildStep::Unchanged(cur_rev) => return unchanged_state_resp(cur_rev),
                     StateBuildStep::NeedPrepare { hint, vault_path } => {
                         let exts = extensions::list_extensions_cached_shared_for_lang(
                             &hint.root,
@@ -1859,30 +1856,7 @@ fn dispatch_state_and_profile_routes(
             };
             let res = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
-                    if is_valid_language(lang) {
-                        shell.roaming.profile.language = lang.to_string();
-                    }
-                }
-                if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
-                    if !eng.trim().is_empty() {
-                        shell.roaming.profile.default_search_engine = eng.trim().to_string();
-                    }
-                }
-                if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
-                    if is_valid_theme_id(theme) {
-                        shell.roaming.profile.theme_id = theme.to_string();
-                    }
-                }
-                if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
-                    if matches!(mode, "low" | "medium" | "hard" | "custom") {
-                        shell.roaming.profile.tab_unload_mode = mode.to_string();
-                    }
-                }
-                if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
-                    shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
-                }
-                if let Err(err_msg) = apply_extended_profile_prefs(&body, &mut shell) {
+                if let Err(err_msg) = apply_common_profile_prefs(&body, &mut shell, false) {
                     Err(err_msg)
                 } else {
                     let eff_sec = shell.roaming.effective_tab_unload_seconds();
@@ -1916,10 +1890,7 @@ fn dispatch_state_and_profile_routes(
                         },
                     )
                 }
-                Err(msg) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": msg }),
-                ),
+                Err(msg) => json_ok_err("400 Bad Request", msg),
             }
         }
         "/api/profile/update_prefs" => {
@@ -1930,23 +1901,6 @@ fn dispatch_state_and_profile_routes(
             let private_mode_update = body.get("private_browsing").and_then(|v| v.as_bool());
             let out = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
-                    if is_valid_language(lang) {
-                        shell.roaming.profile.language = lang.to_string();
-                    }
-                }
-                if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
-                    if !eng.trim().is_empty() {
-                        let clean = eng.trim();
-                        shell.roaming.profile.default_search_engine = clean.to_string();
-                        sync_omnibox_default_engine(&mut shell, clean, false);
-                    }
-                }
-                if let Some(theme) = body.get("theme_id").and_then(|v| v.as_str()) {
-                    if is_valid_theme_id(theme) {
-                        shell.roaming.profile.theme_id = theme.to_string();
-                    }
-                }
                 if let Some(tut) = body.get("tutorial_v1_completed").and_then(|v| v.as_bool()) {
                     shell.roaming.profile.tutorial_v1_completed = tut;
                 }
@@ -1967,20 +1921,12 @@ fn dispatch_state_and_profile_routes(
                         shell.core.download_manager.purge_ephemeral_private();
                     }
                 }
-                if let Some(mode) = body.get("tab_unload_mode").and_then(|v| v.as_str()) {
-                    if matches!(mode, "low" | "medium" | "hard" | "custom") {
-                        shell.roaming.profile.tab_unload_mode = mode.to_string();
-                    }
-                }
-                if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
-                    shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
-                }
-                if let Err(err_msg) = apply_extended_profile_prefs(&body, &mut shell) {
+                if let Err(err_msg) = apply_common_profile_prefs(&body, &mut shell, true) {
                     Err(err_msg)
                 } else {
                     let eff_sec = shell.roaming.effective_tab_unload_seconds();
                     shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-                    let eff_dl = effective_download_dir_str(&shell);
+                    let eff_dl = effective_download_dir_cow(&shell);
                     let _ = shell.roaming.save_profile();
                     Ok(serde_json::json!({
                         "ok": true,
@@ -2014,10 +1960,7 @@ fn dispatch_state_and_profile_routes(
                     }
                     HttpResponse::json("200 OK", &val)
                 }
-                Err(msg) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": msg }),
-                ),
+                Err(msg) => json_ok_err("400 Bad Request", msg),
             }
         }
         "/api/import/browsers" => {
@@ -2093,22 +2036,54 @@ fn dispatch_state_and_profile_routes(
     }
 }
 
-#[allow(unused_variables)]
+fn snapshot_extensions_ctx(
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> (PathBuf, Vec<String>) {
+    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        shell.roaming.root_dir().to_path_buf(),
+        shell.roaming.profile.pinned_extensions.clone(),
+    )
+}
+
+fn finalize_installed_extension(
+    root: &Path,
+    mut info: extensions::ChromeExtensionInfo,
+    dynamic: bool,
+    dyn_err: Option<String>,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    extensions::invalidate_extensions_cache();
+    let updated_pinned = {
+        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if !shell.roaming.profile.pinned_extensions.contains(&info.id) {
+            shell.roaming.profile.pinned_extensions.push(info.id.clone());
+            let _ = shell.roaming.save_profile();
+        }
+        shell.roaming.profile.pinned_extensions.clone()
+    };
+    info.pinned = true;
+    let all = extensions::list_extensions(root, &updated_pinned);
+    HttpResponse::json(
+        "200 OK",
+        &serde_json::json!({
+            "ok": true,
+            "dynamic": dynamic,
+            "dynamic_error": dyn_err,
+            "extension": info,
+            "installed": all
+        }),
+    )
+}
+
 fn dispatch_extensions_and_browsing_routes(
     req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
     match req.path.as_str() {
         "/api/extensions/list" => {
-            let (root, pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
-            };
+            let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             let installed = extensions::list_extensions(&root, &pinned);
             let detected = extensions::scan_installed_browsers_extensions();
             #[cfg(target_os = "windows")]
@@ -2130,13 +2105,7 @@ fn dispatch_extensions_and_browsing_routes(
                 Err(r) => return r,
             };
             let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("");
-            let (root, pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
-            };
+            let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             #[cfg(target_os = "windows")]
             if let Some(store_id) = extensions::parse_chrome_web_store_id(input) {
                 let existing = extensions::enabled_extensions_dir(&root).join(&store_id);
@@ -2145,6 +2114,7 @@ fn dispatch_extensions_and_browsing_routes(
                 }
             }
             match extensions::install_from_chrome_web_store(&root, input, &pinned) {
+                #[allow(unused_mut)]
                 Ok(mut info) => {
                     #[cfg(target_os = "windows")]
                     let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
@@ -2166,32 +2136,9 @@ fn dispatch_extensions_and_browsing_routes(
                     #[cfg(not(target_os = "windows"))]
                     let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
 
-                    extensions::invalidate_extensions_cache();
-                    let updated_pinned = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        if !shell.roaming.profile.pinned_extensions.contains(&info.id) {
-                            shell.roaming.profile.pinned_extensions.push(info.id.clone());
-                            let _ = shell.roaming.save_profile();
-                        }
-                        shell.roaming.profile.pinned_extensions.clone()
-                    };
-                    info.pinned = true;
-                    let all = extensions::list_extensions(&root, &updated_pinned);
-                    HttpResponse::json(
-                        "200 OK",
-                        &serde_json::json!({
-                            "ok": true,
-                            "dynamic": dynamic,
-                            "dynamic_error": dyn_err,
-                            "extension": info,
-                            "installed": all
-                        }),
-                    )
+                    finalize_installed_extension(&root, info, dynamic, dyn_err, shell_mutex)
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/extensions/install_local" => {
@@ -2203,28 +2150,14 @@ fn dispatch_extensions_and_browsing_routes(
             let explicit_id = body.get("id").and_then(|v| v.as_str());
             if let Some(eid) = explicit_id {
                 if !extensions::is_valid_extension_dir_id(eid) {
-                    return HttpResponse::json(
-                        "400 Bad Request",
-                        &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
-                    );
+                    return json_ok_err("400 Bad Request", "Invalid extension ID.");
                 }
             }
             let safe_path = match validate_safe_local_extension_path(path_str) {
                 Ok(p) => p,
-                Err(msg) => {
-                    return HttpResponse::json(
-                        "400 Bad Request",
-                        &serde_json::json!({ "ok": false, "error": msg }),
-                    );
-                }
+                Err(msg) => return json_ok_err("400 Bad Request", msg),
             };
-            let (root, pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
-            };
+            let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             #[cfg(target_os = "windows")]
             if let Some(eid) = explicit_id {
                 if let Some((existing, true)) = extensions::locate_extension_dir(&root, eid) {
@@ -2235,6 +2168,7 @@ fn dispatch_extensions_and_browsing_routes(
             }
             let safe_path_str = safe_path.to_string_lossy();
             match extensions::install_from_local_path(&root, &safe_path_str, explicit_id, &pinned) {
+                #[allow(unused_mut)]
                 Ok(mut info) => {
                     #[cfg(target_os = "windows")]
                     let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
@@ -2256,32 +2190,9 @@ fn dispatch_extensions_and_browsing_routes(
                     #[cfg(not(target_os = "windows"))]
                     let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
 
-                    extensions::invalidate_extensions_cache();
-                    let updated_pinned = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        if !shell.roaming.profile.pinned_extensions.contains(&info.id) {
-                            shell.roaming.profile.pinned_extensions.push(info.id.clone());
-                            let _ = shell.roaming.save_profile();
-                        }
-                        shell.roaming.profile.pinned_extensions.clone()
-                    };
-                    info.pinned = true;
-                    let all = extensions::list_extensions(&root, &updated_pinned);
-                    HttpResponse::json(
-                        "200 OK",
-                        &serde_json::json!({
-                            "ok": true,
-                            "dynamic": dynamic,
-                            "dynamic_error": dyn_err,
-                            "extension": info,
-                            "installed": all
-                        }),
-                    )
+                    finalize_installed_extension(&root, info, dynamic, dyn_err, shell_mutex)
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/extensions/reload" => {
@@ -2291,18 +2202,9 @@ fn dispatch_extensions_and_browsing_routes(
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !extensions::is_valid_extension_dir_id(id) {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid extension ID.");
             }
-            let (root, pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
-            };
+            let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             // Unload from Chromium BEFORE refreshing files on disk to avoid Windows file locks.
             #[cfg(target_os = "windows")]
             if let Some((existing_dir, true)) = extensions::locate_extension_dir(&root, id) {
@@ -2350,10 +2252,7 @@ fn dispatch_extensions_and_browsing_routes(
                         }),
                     )
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/extensions/toggle" => {
@@ -2364,18 +2263,9 @@ fn dispatch_extensions_and_browsing_routes(
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             if !extensions::is_valid_extension_dir_id(id) {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid extension ID.");
             }
-            let (root, pinned) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.roaming.profile.pinned_extensions.clone(),
-                )
-            };
+            let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
 
             #[cfg(target_os = "windows")]
             let mut dynamic = false;
@@ -2423,10 +2313,7 @@ fn dispatch_extensions_and_browsing_routes(
                         }),
                     )
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/extensions/pin" => {
@@ -2437,10 +2324,7 @@ fn dispatch_extensions_and_browsing_routes(
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let pinned = body.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
             if !extensions::is_valid_extension_dir_id(id) {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid extension ID.");
             }
             let (root, updated_pinned) = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2470,10 +2354,7 @@ fn dispatch_extensions_and_browsing_routes(
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !extensions::is_valid_extension_dir_id(id) {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": "Invalid extension ID." }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid extension ID.");
             }
             let root = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2519,14 +2400,11 @@ fn dispatch_extensions_and_browsing_routes(
                         }),
                     )
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/profile/save_tabs" => {
-            let body = match require_post_json(req) {
+            let mut body = match require_post_json(req) {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -2534,11 +2412,12 @@ fn dispatch_extensions_and_browsing_routes(
                 Ok(w) => w,
                 Err(resp) => return resp,
             };
-            if let Some(tabs_val) = body.get("tabs") {
-                if let Ok(tabs) = serde_json::from_value::<Vec<SavedTabEntry>>(tabs_val.clone()) {
+            if let Some(tabs_val) = body.get_mut("tabs").map(serde_json::Value::take) {
+                if let Ok(tabs) = serde_json::from_value::<Vec<SavedTabEntry>>(tabs_val) {
                     let clean_groups: Vec<SavedTabGroup> = body
-                        .get("tab_groups")
-                        .and_then(|v| serde_json::from_value::<Vec<SavedTabGroup>>(v.clone()).ok())
+                        .get_mut("tab_groups")
+                        .map(serde_json::Value::take)
+                        .and_then(|v| serde_json::from_value::<Vec<SavedTabGroup>>(v).ok())
                         .unwrap_or_default()
                         .into_iter()
                         .take(32)
@@ -2566,8 +2445,8 @@ fn dispatch_extensions_and_browsing_routes(
                             Some(g)
                         })
                         .collect();
-                    let valid_group_ids: std::collections::HashSet<String> =
-                        clean_groups.iter().map(|g| g.id.clone()).collect();
+                    let valid_group_ids: HashSet<&str> =
+                        clean_groups.iter().map(|g| g.id.as_str()).collect();
 
                     let clean_tabs: Vec<SavedTabEntry> = tabs
                         .into_iter()
@@ -2585,7 +2464,8 @@ fn dispatch_extensions_and_browsing_routes(
                             t.group_id = if t.pinned {
                                 None
                             } else {
-                                t.group_id.filter(|gid| valid_group_ids.contains(gid))
+                                t.group_id
+                                    .filter(|gid| valid_group_ids.contains(gid.as_str()))
                             };
                             t.favicon_url = t.favicon_url.and_then(|u| {
                                 let trimmed = u.trim();
@@ -2599,6 +2479,7 @@ fn dispatch_extensions_and_browsing_routes(
                             t
                         })
                         .collect();
+                    drop(valid_group_ids);
                     let active_idx = body
                         .get("active_index")
                         .and_then(|v| v.as_u64())
@@ -2613,11 +2494,9 @@ fn dispatch_extensions_and_browsing_routes(
                         } else if let Some(wid) = req_win_id {
                             if let Ok(mut map) = cfg.window_sessions.lock() {
                                 if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
-                                    return HttpResponse::json(
+                                    return HttpResponse::json_error(
                                         "400 Bad Request",
-                                        &serde_json::json!({
-                                            "error": "Maximum tracked window sessions exceeded."
-                                        }),
+                                        "Maximum tracked window sessions exceeded.",
                                     );
                                 }
                                 let entry = map.entry(wid.clone()).or_default();
@@ -2647,7 +2526,7 @@ fn dispatch_extensions_and_browsing_routes(
                     }
                 }
             }
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/bookmarks/toggle" => {
             let body = match require_post_json(req) {
@@ -2658,13 +2537,16 @@ fn dispatch_extensions_and_browsing_routes(
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
             let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let target_canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
-            let added = if !target_canon.is_empty()
-                && shell.roaming.profile.bookmarks.iter().any(|b| {
-                    crate::bookmarks_store::canonicalize_bookmark_url(&b.url) == target_canon
-                }) {
+            let removed_existing = if !target_canon.is_empty() {
+                let before = shell.roaming.profile.bookmarks.len();
                 shell.roaming.profile.bookmarks.retain(|b| {
                     crate::bookmarks_store::canonicalize_bookmark_url(&b.url) != target_canon
                 });
+                shell.roaming.profile.bookmarks.len() < before
+            } else {
+                false
+            };
+            let added = if removed_existing {
                 let _ = shell.roaming.save_profile();
                 false
             } else {
@@ -2739,9 +2621,9 @@ fn dispatch_extensions_and_browsing_routes(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if content.trim().is_empty() {
-                return HttpResponse::json(
+                return HttpResponse::json_error(
                     "400 Bad Request",
-                    &serde_json::json!({ "error": "Bookmark file content is empty." }),
+                    "Bookmark file content is empty.",
                 );
             }
             let parsed = browser_import::parse_exported_bookmarks_file(filename, content);
@@ -2806,14 +2688,13 @@ fn dispatch_extensions_and_browsing_routes(
             shell.history_store.clear_all();
             let _ = shell.save_history_store();
             let _ = shell.roaming.save_profile();
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
 
         _ => HttpResponse::text("404 Not Found", "Not Found"),
     }
 }
 
-#[allow(unused_variables)]
 fn dispatch_tokens_and_settings_routes(
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
@@ -2823,57 +2704,52 @@ fn dispatch_tokens_and_settings_routes(
     match req.path.as_str() {
         "/api/tokens/list" => {
             #[derive(Serialize)]
-            struct TokenSummaryDto {
-                id: String,
-                provider: String,
-                domain: String,
-                token_name: String,
+            struct TokenSummaryDto<'a> {
+                id: &'a str,
+                provider: &'a str,
+                domain: &'a str,
+                token_name: &'a str,
                 masked_preview: String,
                 http_only: bool,
                 secure: bool,
                 updated_unix: u64,
-                kind: String,
+                kind: &'a str,
             }
             #[derive(Serialize)]
-            struct TokensListResp {
-                roaming_tokens_file: String,
+            struct TokensListResp<'a> {
+                roaming_tokens_file: std::borrow::Cow<'a, str>,
                 cipher: &'static str,
-                items: Vec<TokenSummaryDto>,
+                items: Vec<TokenSummaryDto<'a>>,
             }
-            let (roaming_tokens_file, items) = {
+            let json_res = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 let sessions = &shell.roaming.tokens.sessions;
                 let mut items = Vec::with_capacity(sessions.len());
                 for t in sessions {
                     items.push(TokenSummaryDto {
-                        id: t.id.clone(),
-                        provider: t.provider.clone(),
-                        domain: t.domain.clone(),
-                        token_name: t.token_name.clone(),
+                        id: t.id.as_str(),
+                        provider: t.provider.as_str(),
+                        domain: t.domain.as_str(),
+                        token_name: t.token_name.as_str(),
                         masked_preview: t.masked_preview(),
                         http_only: t.http_only,
                         secure: t.secure,
                         updated_unix: t.updated_unix,
-                        kind: t.kind.clone(),
+                        kind: t.kind.as_str(),
                     });
                 }
-                (
-                    shell.roaming.tokens_file_path().to_string_lossy().into_owned(),
-                    items,
-                )
-            };
-            HttpResponse::json_serialize(
-                "200 OK",
-                &TokensListResp {
-                    roaming_tokens_file,
+                let path = shell.roaming.tokens_file_path();
+                serde_json::to_vec(&TokensListResp {
+                    roaming_tokens_file: path.to_string_lossy(),
                     cipher: if cfg!(target_os = "windows") {
                         "XChaCha20-Poly1305 AEAD + Windows DPAPI (CryptProtectData)"
                     } else {
                         "XChaCha20-Poly1305 AEAD (OS Keyring / User-Bound Master Key)"
                     },
                     items,
-                },
-            )
+                })
+            };
+            HttpResponse::from_json_result("200 OK", json_res)
         }
         "/api/tokens/add_manual" => {
             let body = match require_post_json(req) {
@@ -2904,10 +2780,7 @@ fn dispatch_tokens_and_settings_routes(
                 .unwrap_or("")
                 .to_string();
             if secret.trim().is_empty() {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "error": "Token value cannot be empty." }),
-                );
+                return HttpResponse::json_error("400 Bad Request", "Token value cannot be empty.");
             }
             let same_site = body
                 .get("same_site")
@@ -2939,8 +2812,8 @@ fn dispatch_tokens_and_settings_routes(
                 shell.roaming.upsert_token(rec)
             };
             match res {
-                Ok(_) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
-                Err(e) => HttpResponse::json("500 Internal Server Error", &serde_json::json!({ "error": e })),
+                Ok(_) => HttpResponse::json_ok_true(),
+                Err(e) => HttpResponse::json_error("500 Internal Server Error", &e),
             }
         }
         "/api/tokens/delete" => {
@@ -2954,10 +2827,7 @@ fn dispatch_tokens_and_settings_routes(
                 Ok(removed) => {
                     HttpResponse::json("200 OK", &serde_json::json!({ "ok": true, "removed": removed }))
                 }
-                Err(e) => HttpResponse::json(
-                    "500 Internal Server Error",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Err(e) => json_ok_err("500 Internal Server Error", &e),
             }
         }
         "/api/tokens/clear_all" => {
@@ -2966,11 +2836,8 @@ fn dispatch_tokens_and_settings_routes(
             }
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell.roaming.clear_all_tokens() {
-                Ok(()) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
-                Err(e) => HttpResponse::json(
-                    "500 Internal Server Error",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Ok(()) => HttpResponse::json_ok_true(),
+                Err(e) => json_ok_err("500 Internal Server Error", &e),
             }
         }
         "/api/settings/categories" => {
@@ -3017,24 +2884,24 @@ fn dispatch_tokens_and_settings_routes(
                 .find(|c| c.slug() == cat_slug);
 
             #[derive(Serialize)]
-            struct RowDto {
+            struct RowDto<'a> {
                 id: usize,
-                key: String,
-                title: String,
-                description: String,
+                key: &'a str,
+                title: &'a str,
+                description: &'a str,
                 val_type: &'static str,
-                val_raw: String,
+                val_raw: std::borrow::Cow<'a, str>,
                 is_modified: bool,
             }
             #[derive(Serialize)]
-            struct VpDto {
+            struct VpDto<'a> {
                 total_matching: usize,
                 top_spacer_px: usize,
                 bottom_spacer_px: usize,
-                rows: Vec<RowDto>,
+                rows: Vec<RowDto<'a>>,
             }
 
-            let out = {
+            let json_res = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 let vp = shell
                     .core
@@ -3043,32 +2910,39 @@ fn dispatch_tokens_and_settings_routes(
 
                 let mut rows = Vec::with_capacity(vp.visible_slice.len());
                 for e in vp.visible_slice {
-                    let (vt, vr) = match &e.current_value {
-                        SettingValue::Bool(b) => ("Bool", b.to_string()),
-                        SettingValue::Int(i) => ("Int", i.to_string()),
-                        SettingValue::Float(f) => ("Float", format!("{:.2}", f)),
-                        SettingValue::Text(s) => ("Text", s.clone()),
-                        SettingValue::ColorHex(c) => ("ColorHex", c.clone()),
-                    };
+                    let (vt, vr): (&'static str, std::borrow::Cow<'_, str>) =
+                        match &e.current_value {
+                            SettingValue::Bool(b) => {
+                                ("Bool", std::borrow::Cow::Borrowed(if *b { "true" } else { "false" }))
+                            }
+                            SettingValue::Int(i) => ("Int", std::borrow::Cow::Owned(i.to_string())),
+                            SettingValue::Float(f) => {
+                                ("Float", std::borrow::Cow::Owned(format!("{:.2}", f)))
+                            }
+                            SettingValue::Text(s) => ("Text", std::borrow::Cow::Borrowed(s.as_str())),
+                            SettingValue::ColorHex(c) => {
+                                ("ColorHex", std::borrow::Cow::Borrowed(c.as_str()))
+                            }
+                        };
                     rows.push(RowDto {
                         id: e.id,
-                        key: e.key.clone(),
-                        title: e.title.clone(),
-                        description: e.description.clone(),
+                        key: e.key.as_str(),
+                        title: e.title.as_str(),
+                        description: e.description.as_str(),
                         val_type: vt,
                         val_raw: vr,
                         is_modified: e.is_modified(),
                     });
                 }
 
-                VpDto {
+                serde_json::to_vec(&VpDto {
                     total_matching: vp.total_matching_items,
                     top_spacer_px: vp.top_spacer_height_px,
                     bottom_spacer_px: vp.bottom_spacer_height_px,
                     rows,
-                }
+                })
             };
-            HttpResponse::json_serialize("200 OK", &out)
+            HttpResponse::from_json_result("200 OK", json_res)
         }
         "/api/settings/set" => {
             let body = match require_post_json(req) {
@@ -3077,14 +2951,10 @@ fn dispatch_tokens_and_settings_routes(
             };
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let vtype = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let val = body
-                .get("val")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let val = body.get("val").and_then(|v| v.as_str()).unwrap_or("");
 
             let parsed_val = match vtype {
-                "Bool" => match val.as_str() {
+                "Bool" => match val {
                     "true" => Some(SettingValue::Bool(true)),
                     "false" => Some(SettingValue::Bool(false)),
                     _ => None,
@@ -3095,14 +2965,11 @@ fn dispatch_tokens_and_settings_routes(
                     .ok()
                     .filter(|f| f.is_finite())
                     .map(SettingValue::Float),
-                "ColorHex" => Some(SettingValue::ColorHex(val)),
-                _ => Some(SettingValue::Text(val)),
+                "ColorHex" => Some(SettingValue::ColorHex(val.to_string())),
+                _ => Some(SettingValue::Text(val.to_string())),
             };
             let Some(sv) = parsed_val else {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": "Invalid setting value." }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid setting value.");
             };
             let set_res = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3119,11 +2986,8 @@ fn dispatch_tokens_and_settings_routes(
                 }
             };
             match set_res {
-                Ok(()) => HttpResponse::json_bytes("200 OK", b"{\"ok\":true}"),
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e }),
-                ),
+                Ok(()) => HttpResponse::json_ok_true(),
+                Err(e) => json_ok_err("400 Bad Request", &e),
             }
         }
         "/api/settings/reset_all" => {
@@ -3161,11 +3025,8 @@ fn dispatch_tokens_and_settings_routes(
     }
 }
 
-#[allow(unused_variables)]
 fn dispatch_mullvad_and_adblock_routes(
     req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
     match req.path.as_str() {
@@ -3264,128 +3125,112 @@ fn dispatch_mullvad_and_adblock_routes(
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("list")
-                .trim()
-                .to_ascii_lowercase();
+                .trim();
             let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-            match action.as_str() {
-                "list" => {
-                    let (domains, rules_count) = {
-                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        (
-                            shell.roaming.profile.mullvad_bypass_domains.clone(),
-                            shell.core.mullvad_vpn.split_tunnel_domain_rules().len(),
-                        )
-                    };
-                    HttpResponse::json(
-                        "200 OK",
-                        &serde_json::json!({
-                            "ok": true,
-                            "action": "list",
-                            "domains": domains,
-                            "bypass_domains": domains,
-                            "split_tunnel_rules_count": rules_count
-                        }),
+            if action.eq_ignore_ascii_case("list") {
+                let (domains, rules_count) = {
+                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        shell.roaming.profile.mullvad_bypass_domains.clone(),
+                        shell.core.mullvad_vpn.split_tunnel_domain_rules().len(),
                     )
-                }
-                "add" => {
-                    let Some(norm_domain) = normalize_safe_domain(raw_domain, true) else {
-                        return HttpResponse::json(
-                            "400 Bad Request",
-                            &serde_json::json!({
-                                "ok": false,
-                                "error": "Invalid or disallowed domain for Mullvad split-tunnel bypass."
-                            }),
-                        );
-                    };
-                    let res: Result<(bool, Vec<String>), &'static str> = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        let already = shell
-                            .roaming
-                            .profile
-                            .mullvad_bypass_domains
-                            .iter()
-                            .any(|d| d.eq_ignore_ascii_case(&norm_domain));
-                        if !already && shell.roaming.profile.mullvad_bypass_domains.len() >= 256 {
-                            Err("Maximum number of Mullvad bypass domains (256) reached.")
-                        } else {
-                            if !already {
-                                shell
-                                    .roaming
-                                    .profile
-                                    .mullvad_bypass_domains
-                                    .push(norm_domain.clone());
-                            }
-                            sync_mullvad_bypass_rules(&mut shell, None);
-                            let _ = shell.roaming.save_profile();
-                            Ok((!already, shell.roaming.profile.mullvad_bypass_domains.clone()))
+                };
+                HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "action": "list",
+                        "domains": domains,
+                        "bypass_domains": domains,
+                        "split_tunnel_rules_count": rules_count
+                    }),
+                )
+            } else if action.eq_ignore_ascii_case("add") {
+                let Some(norm_domain) = normalize_safe_domain(raw_domain, true) else {
+                    return json_ok_err(
+                        "400 Bad Request",
+                        "Invalid or disallowed domain for Mullvad split-tunnel bypass.",
+                    );
+                };
+                let res: Result<(bool, Vec<String>), &'static str> = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let already = shell
+                        .roaming
+                        .profile
+                        .mullvad_bypass_domains
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&norm_domain));
+                    if !already && shell.roaming.profile.mullvad_bypass_domains.len() >= 256 {
+                        Err("Maximum number of Mullvad bypass domains (256) reached.")
+                    } else {
+                        if !already {
+                            shell
+                                .roaming
+                                .profile
+                                .mullvad_bypass_domains
+                                .push(norm_domain.clone());
                         }
-                    };
-                    match res {
-                        Ok((added, domains)) => HttpResponse::json(
-                            "200 OK",
-                            &serde_json::json!({
-                                "ok": true,
-                                "action": "add",
-                                "domain": norm_domain,
-                                "added": added,
-                                "domains": domains,
-                                "bypass_domains": domains
-                            }),
-                        ),
-                        Err(msg) => HttpResponse::json(
-                            "400 Bad Request",
-                            &serde_json::json!({ "ok": false, "error": msg }),
-                        ),
-                    }
-                }
-                "remove" => {
-                    let norm_domain = normalize_safe_domain(raw_domain, true).unwrap_or_else(|| {
-                        raw_domain
-                            .trim()
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase()
-                    });
-                    if norm_domain.is_empty() {
-                        return HttpResponse::json(
-                            "400 Bad Request",
-                            &serde_json::json!({
-                                "ok": false,
-                                "error": "Missing domain to remove from Mullvad bypass list."
-                            }),
-                        );
-                    }
-                    let (removed, domains) = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        let before = shell.roaming.profile.mullvad_bypass_domains.len();
-                        shell
-                            .roaming
-                            .profile
-                            .mullvad_bypass_domains
-                            .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
-                        let removed = shell.roaming.profile.mullvad_bypass_domains.len() < before;
-                        sync_mullvad_bypass_rules(&mut shell, Some(&norm_domain));
+                        sync_mullvad_bypass_rules(&mut shell, None);
                         let _ = shell.roaming.save_profile();
-                        (removed, shell.roaming.profile.mullvad_bypass_domains.clone())
-                    };
-                    HttpResponse::json(
+                        Ok((!already, shell.roaming.profile.mullvad_bypass_domains.clone()))
+                    }
+                };
+                match res {
+                    Ok((added, domains)) => HttpResponse::json(
                         "200 OK",
                         &serde_json::json!({
                             "ok": true,
-                            "action": "remove",
+                            "action": "add",
                             "domain": norm_domain,
-                            "removed": removed,
+                            "added": added,
                             "domains": domains,
                             "bypass_domains": domains
                         }),
-                    )
+                    ),
+                    Err(msg) => json_ok_err("400 Bad Request", msg),
                 }
-                _ => HttpResponse::json(
-                    "400 Bad Request",
+            } else if action.eq_ignore_ascii_case("remove") {
+                let norm_domain = normalize_safe_domain(raw_domain, true).unwrap_or_else(|| {
+                    raw_domain
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                });
+                if norm_domain.is_empty() {
+                    return json_ok_err(
+                        "400 Bad Request",
+                        "Missing domain to remove from Mullvad bypass list.",
+                    );
+                }
+                let (removed, domains) = {
+                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = shell.roaming.profile.mullvad_bypass_domains.len();
+                    shell
+                        .roaming
+                        .profile
+                        .mullvad_bypass_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
+                    let removed = shell.roaming.profile.mullvad_bypass_domains.len() < before;
+                    sync_mullvad_bypass_rules(&mut shell, Some(&norm_domain));
+                    let _ = shell.roaming.save_profile();
+                    (removed, shell.roaming.profile.mullvad_bypass_domains.clone())
+                };
+                HttpResponse::json(
+                    "200 OK",
                     &serde_json::json!({
-                        "ok": false,
-                        "error": "Unknown bypass action. Expected 'add', 'remove', or 'list'."
+                        "ok": true,
+                        "action": "remove",
+                        "domain": norm_domain,
+                        "removed": removed,
+                        "domains": domains,
+                        "bypass_domains": domains
                     }),
-                ),
+                )
+            } else {
+                json_ok_err(
+                    "400 Bad Request",
+                    "Unknown bypass action. Expected 'add', 'remove', or 'list'.",
+                )
             }
         }
         "/api/adblock/site_toggle" => {
@@ -3395,13 +3240,7 @@ fn dispatch_mullvad_and_adblock_routes(
             };
             let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
             let Some(norm_domain) = normalize_safe_domain(raw_domain, false) else {
-                return HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({
-                        "ok": false,
-                        "error": "Invalid or missing domain."
-                    }),
-                );
+                return json_ok_err("400 Bad Request", "Invalid or missing domain.");
             };
             let enabled_opt = body.get("enabled").and_then(|v| v.as_bool());
             let (enabled, disabled_domains) = {
@@ -3419,30 +3258,26 @@ fn dispatch_mullvad_and_adblock_routes(
                         .profile
                         .adblock_disabled_domains
                         .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
-                    let mut pol = shell.core.adblocker.get_site_policy(&norm_domain);
-                    pol.adblock_level = singularity_core::AdblockLevel::Standard;
-                    shell.core.adblocker.set_site_policy(&norm_domain, pol);
-                } else {
-                    if !currently_disabled {
-                        if shell.roaming.profile.adblock_disabled_domains.len() >= 256 {
-                            return HttpResponse::json(
-                                "400 Bad Request",
-                                &serde_json::json!({
-                                    "ok": false,
-                                    "error": "Maximum of 256 adblock-disabled domains reached."
-                                }),
-                            );
-                        }
-                        shell
-                            .roaming
-                            .profile
-                            .adblock_disabled_domains
-                            .push(norm_domain.clone());
+                } else if !currently_disabled {
+                    if shell.roaming.profile.adblock_disabled_domains.len() >= 256 {
+                        return json_ok_err(
+                            "400 Bad Request",
+                            "Maximum of 256 adblock-disabled domains reached.",
+                        );
                     }
-                    let mut pol = shell.core.adblocker.get_site_policy(&norm_domain);
-                    pol.adblock_level = singularity_core::AdblockLevel::Off;
-                    shell.core.adblocker.set_site_policy(&norm_domain, pol);
+                    shell
+                        .roaming
+                        .profile
+                        .adblock_disabled_domains
+                        .push(norm_domain.clone());
                 }
+                let mut pol = shell.core.adblocker.get_site_policy(&norm_domain);
+                pol.adblock_level = if enabled {
+                    singularity_core::AdblockLevel::Standard
+                } else {
+                    singularity_core::AdblockLevel::Off
+                };
+                shell.core.adblocker.set_site_policy(&norm_domain, pol);
                 let _ = shell.roaming.save_profile();
                 crate::adblock_cache::invalidate();
                 #[cfg(target_os = "windows")]
@@ -3534,10 +3369,7 @@ fn dispatch_mullvad_and_adblock_routes(
                         }),
                     )
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
+                Err(e) => HttpResponse::json_error("400 Bad Request", &e.to_string()),
             }
         }
         "/api/mullvad/disconnect" => {
@@ -3548,7 +3380,7 @@ fn dispatch_mullvad_and_adblock_routes(
             shell.core.mullvad_vpn.disconnect_and_engage_killswitch();
             shell.roaming.profile.mullvad_auto_connect = false;
             let _ = shell.roaming.save_profile();
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/mullvad/logout" => {
             if let Err(r) = require_post_json(req) {
@@ -3563,7 +3395,7 @@ fn dispatch_mullvad_and_adblock_routes(
             shell.roaming.profile.strict_mullvad_killswitch = false;
             let _ = shell.roaming.save_tokens();
             let _ = shell.roaming.save_profile();
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/mullvad/switch" => {
             let body = match require_post_json(req) {
@@ -3595,12 +3427,9 @@ fn dispatch_mullvad_and_adblock_routes(
                     shell.roaming.profile.mullvad_exit_relay = exit;
                     shell.roaming.profile.mullvad_multihop = multihop;
                     let _ = shell.roaming.save_profile();
-                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                    HttpResponse::json_ok_true()
                 }
-                Err(e) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({ "ok": false, "error": e.to_string() }),
-                ),
+                Err(e) => json_ok_err("400 Bad Request", &e.to_string()),
             }
         }
         "/api/mullvad/set_strict_ks" => {
@@ -3617,7 +3446,7 @@ fn dispatch_mullvad_and_adblock_routes(
             shell.core.mullvad_vpn.kill_switch().set_block_lan_rfc1918(strict);
             shell.roaming.profile.strict_mullvad_killswitch = strict;
             let _ = shell.roaming.save_profile();
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/mullvad/toggle_killswitch" => {
             if let Err(r) = require_post_json(req) {
@@ -3673,7 +3502,47 @@ fn dispatch_mullvad_and_adblock_routes(
     }
 }
 
-#[allow(unused_variables)]
+fn default_browser_status_response(
+    st: &crate::default_browser::DefaultBrowserStatus,
+    opened_settings: Option<bool>,
+) -> HttpResponse {
+    #[derive(Serialize)]
+    struct DefaultBrowserResp<'a> {
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opened_settings: Option<bool>,
+        is_default: bool,
+        http_default: bool,
+        https_default: bool,
+        html_default: bool,
+        pdf_default: bool,
+        all_defaults_set: bool,
+        registered: bool,
+        registered_protocols_count: usize,
+        registered_extensions_count: usize,
+        current_prog_id: &'a str,
+        platform: &'a str,
+    }
+    HttpResponse::json_serialize(
+        "200 OK",
+        &DefaultBrowserResp {
+            ok: true,
+            opened_settings,
+            is_default: st.is_default,
+            http_default: st.http_default,
+            https_default: st.https_default,
+            html_default: st.html_default,
+            pdf_default: st.pdf_default,
+            all_defaults_set: st.all_defaults_set,
+            registered: st.registered,
+            registered_protocols_count: st.registered_protocols_count,
+            registered_extensions_count: st.registered_extensions_count,
+            current_prog_id: st.current_prog_id.as_str(),
+            platform: st.platform,
+        },
+    )
+}
+
 fn dispatch_vault_and_misc_routes(
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
@@ -3693,9 +3562,9 @@ fn dispatch_vault_and_misc_routes(
                 )
             };
             #[derive(Serialize)]
-            struct VaultStatusResp {
+            struct VaultStatusResp<'a> {
                 has_file: bool,
-                vault_path: String,
+                vault_path: std::borrow::Cow<'a, str>,
                 locked: bool,
                 count: usize,
             }
@@ -3703,7 +3572,7 @@ fn dispatch_vault_and_misc_routes(
                 "200 OK",
                 &VaultStatusResp {
                     has_file: vault_path.is_file(),
-                    vault_path: vault_path.to_string_lossy().into_owned(),
+                    vault_path: vault_path.to_string_lossy(),
                     locked,
                     count,
                 },
@@ -3754,24 +3623,33 @@ fn dispatch_vault_and_misc_routes(
                 )
             };
 
+            let cache_master_and_finish = |master_bytes: &[u8]| {
+                cfg.vault_rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success();
+                if let Ok(mut cache) = cfg.vault_session_cache.lock() {
+                    *cache = Some(VaultSessionCache {
+                        master: Zeroizing::new(master_bytes.to_vec()),
+                    });
+                }
+                bump_state_revision();
+            };
+
             if has_file {
                 if master.chars().count() < 4 {
-                    return HttpResponse::json(
+                    return HttpResponse::json_error(
                         "400 Bad Request",
-                        &serde_json::json!({
-                            "error": "Master password must be at least 4 characters long."
-                        }),
+                        "Master password must be at least 4 characters long.",
                     );
                 }
 
                 let env_str = match std::fs::read_to_string(&vault_path) {
                     Ok(s) => s,
                     Err(e) => {
-                        return HttpResponse::json(
+                        return HttpResponse::json_error(
                             "500 Internal Server Error",
-                            &serde_json::json!({
-                                "error": format!("Impossible de lire le coffre-fort: {}", e)
-                            }),
+                            &format!("Impossible de lire le coffre-fort: {}", e),
                         );
                     }
                 };
@@ -3779,11 +3657,6 @@ fn dispatch_vault_and_misc_routes(
                 let mut candidate = SingularityVault::new_locked(kdf_cfg);
                 match candidate.import_and_unlock_vault(&env_str, master.as_bytes()) {
                     Ok(count) => {
-                        cfg.vault_rate_limiter
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_success();
-
                         {
                             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                             shell.vault = candidate;
@@ -3791,12 +3664,7 @@ fn dispatch_vault_and_misc_routes(
                             shell.set_verified_vault_master(master.as_bytes().to_vec());
                             cfg.note_vault_activity_and_unlock(&shell);
                         }
-                        if let Ok(mut cache) = cfg.vault_session_cache.lock() {
-                            *cache = Some(VaultSessionCache {
-                                master: Zeroizing::new(master.as_bytes().to_vec()),
-                            });
-                        }
-                        bump_state_revision();
+                        cache_master_and_finish(master.as_bytes());
                         HttpResponse::json(
                             "200 OK",
                             &serde_json::json!({ "ok": true, "count": count }),
@@ -3824,11 +3692,9 @@ fn dispatch_vault_and_misc_routes(
             } else {
                 // Require at least 8 Unicode characters when creating a brand-new vault.
                 if master.chars().count() < 8 {
-                    return HttpResponse::json(
+                    return HttpResponse::json_error(
                         "400 Bad Request",
-                        &serde_json::json!({
-                            "error": "Master password must be at least 8 characters long."
-                        }),
+                        "Master password must be at least 8 characters long.",
                     );
                 }
 
@@ -3841,9 +3707,9 @@ fn dispatch_vault_and_misc_routes(
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        return HttpResponse::json(
+                        return HttpResponse::json_error(
                             "500 Internal Server Error",
-                            &serde_json::json!({ "error": e.to_string() }),
+                            &e.to_string(),
                         );
                     }
                 };
@@ -3872,25 +3738,13 @@ fn dispatch_vault_and_misc_routes(
 
                 match write_res {
                     Ok(()) => {
-                        cfg.vault_rate_limiter
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_success();
-                        if let Ok(mut cache) = cfg.vault_session_cache.lock() {
-                            *cache = Some(VaultSessionCache {
-                                master: Zeroizing::new(master.as_bytes().to_vec()),
-                            });
-                        }
-                        bump_state_revision();
+                        cache_master_and_finish(master.as_bytes());
                         HttpResponse::json_bytes("200 OK", b"{\"ok\":true,\"created\":true}")
                     }
                     Err(e) => {
                         cfg.clear_vault_session_cache();
                         cfg.mark_vault_locked();
-                        HttpResponse::json(
-                            "500 Internal Server Error",
-                            &serde_json::json!({ "error": e }),
-                        )
+                        HttpResponse::json_error("500 Internal Server Error", &e)
                     }
                 }
             }
@@ -3907,19 +3761,19 @@ fn dispatch_vault_and_misc_routes(
             cfg.clear_vault_session_cache();
             bump_state_revision();
             cfg.mark_vault_locked();
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/vault/list" => {
             #[derive(Serialize)]
-            struct VaultListItemDto {
-                id: String,
-                origin: String,
-                username: String,
+            struct VaultListItemDto<'a> {
+                id: &'a str,
+                origin: &'a str,
+                username: &'a str,
                 totp_code: Option<String>,
                 totp_rem: u64,
             }
             let now_sec = unix_now();
-            let items: Option<Vec<VaultListItemDto>> = {
+            let serialized_opt: Option<Result<Vec<u8>, serde_json::Error>> = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 shell.vault.credentials().ok().map(|creds| {
@@ -3944,22 +3798,21 @@ fn dispatch_vault_and_misc_routes(
                             None => (None, c.totp_period_sec.max(1)),
                         };
                         out.push(VaultListItemDto {
-                            id: c.id.clone(),
-                            origin: c.origin_url.clone(),
-                            username: c.username.clone(),
+                            id: c.id.as_str(),
+                            origin: c.origin_url.as_str(),
+                            username: c.username.as_str(),
                             totp_code,
                             totp_rem,
                         });
                     }
-                    out
+                    serde_json::to_vec(&out)
                 })
             };
-            let Some(items) = items else {
+            let Some(json_res) = serialized_opt else {
                 return HttpResponse::json_bytes("200 OK", b"[]")
                     .with_header("X-Vault-Locked", "1");
             };
-            HttpResponse::json_serialize("200 OK", &items)
-                .with_header("X-Vault-Locked", "0")
+            HttpResponse::from_json_result("200 OK", json_res).with_header("X-Vault-Locked", "0")
         }
         "/api/vault/secret" => {
             let body = match require_post_json(req) {
@@ -4030,9 +3883,9 @@ fn dispatch_vault_and_misc_routes(
                 .map(String::from);
 
             if origin.is_empty() || pass.is_empty() {
-                return HttpResponse::json(
+                return HttpResponse::json_error(
                     "400 Bad Request",
-                    &serde_json::json!({ "error": "Site and password are required." }),
+                    "Site and password are required.",
                 );
             }
 
@@ -4041,10 +3894,7 @@ fn dispatch_vault_and_misc_routes(
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
-                    return HttpResponse::json(
-                        "401 Unauthorized",
-                        &serde_json::json!({ "error": "Vault is locked." }),
-                    );
+                    return HttpResponse::json_error("401 Unauthorized", "Vault is locked.");
                 }
                 if let Err(e) = shell.vault.add_credential(VaultCredentialEntry {
                     id: id.clone(),
@@ -4057,10 +3907,7 @@ fn dispatch_vault_and_misc_routes(
                     totp_period_sec: 30,
                     notes: String::new(),
                 }) {
-                    return HttpResponse::json(
-                        "400 Bad Request",
-                        &serde_json::json!({ "error": e }),
-                    );
+                    return HttpResponse::json_error("400 Bad Request", &e);
                 }
                 shell.touch_vault_activity();
                 cfg.note_vault_activity(shell.vault_auto_lock_secs);
@@ -4075,12 +3922,12 @@ fn dispatch_vault_and_misc_routes(
             if let Err(e) = persist_res {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = shell.vault.remove_credential(&id);
-                return HttpResponse::json(
+                return HttpResponse::json_error(
                     "500 Internal Server Error",
-                    &serde_json::json!({ "error": format!("Failed to save vault to disk: {}", e) }),
+                    &format!("Failed to save vault to disk: {}", e),
                 );
             }
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/vault/delete" => {
             let body = match require_post_json(req) {
@@ -4088,27 +3935,20 @@ fn dispatch_vault_and_misc_routes(
                 Err(r) => return r,
             };
             let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let id = body
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
             let removed_entry = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
-                    return HttpResponse::json(
-                        "401 Unauthorized",
-                        &serde_json::json!({ "error": "Vault is locked." }),
-                    );
+                    return HttpResponse::json_error("401 Unauthorized", "Vault is locked.");
                 }
                 let removed = shell
                     .vault
                     .credentials()
                     .ok()
                     .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
-                let _ = shell.vault.remove_credential(&id);
+                let _ = shell.vault.remove_credential(id);
                 shell.touch_vault_activity();
                 cfg.note_vault_activity(shell.vault_auto_lock_secs);
                 removed
@@ -4125,12 +3965,12 @@ fn dispatch_vault_and_misc_routes(
                     let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = shell.vault.add_credential(entry);
                 }
-                return HttpResponse::json(
+                return HttpResponse::json_error(
                     "500 Internal Server Error",
-                    &serde_json::json!({ "error": format!("Failed to save vault to disk: {}", e) }),
+                    &format!("Failed to save vault to disk: {}", e),
                 );
             }
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/vault/audit" => {
             let body = match require_post_json(req) {
@@ -4213,8 +4053,7 @@ fn dispatch_vault_and_misc_routes(
             if let Err(r) = require_post_json(req) {
                 return r;
             }
-            let cleared = clear_system_clipboard();
-            HttpResponse::json("200 OK", &serde_json::json!({ "ok": cleared }))
+            HttpResponse::json_ok_flag(clear_system_clipboard())
         }
         "/api/preconnect" => {
             let body = match require_post_json(req) {
@@ -4223,12 +4062,9 @@ fn dispatch_vault_and_misc_routes(
             };
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let Ok(scrubbed_url) = check_navigation_policy(url, shell_mutex) else {
-                return HttpResponse::json(
+                return json_ok_err(
                     "403 Forbidden",
-                    &serde_json::json!({
-                        "ok": false,
-                        "error": "Preconnect blocked by navigation security policy."
-                    }),
+                    "Preconnect blocked by navigation security policy.",
                 );
             };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -4239,7 +4075,7 @@ fn dispatch_vault_and_misc_routes(
                     velocity_px_per_sec: 50.0,
                 },
             );
-            HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+            HttpResponse::json_ok_true()
         }
         "/api/open_isolated_window" => {
             let body = match require_post_json(req) {
@@ -4250,21 +4086,15 @@ fn dispatch_vault_and_misc_routes(
             match check_navigation_policy(url, shell_mutex) {
                 Ok(scrubbed_url) => {
                     if !is_safe_launch_url(&scrubbed_url) {
-                        return HttpResponse::json(
+                        return json_ok_err(
                             "400 Bad Request",
-                            &serde_json::json!({
-                                "ok": false,
-                                "error": "Refused unsafe isolated window URL."
-                            }),
+                            "Refused unsafe isolated window URL.",
                         );
                     }
                     launch_native_chromium_window(&scrubbed_url);
-                    HttpResponse::json_bytes("200 OK", b"{\"ok\":true}")
+                    HttpResponse::json_ok_true()
                 }
-                Err(reason) => HttpResponse::json(
-                    "403 Forbidden",
-                    &serde_json::json!({ "ok": false, "error": reason }),
-                ),
+                Err(reason) => json_ok_err("403 Forbidden", &reason),
             }
         }
         "/api/navigate_check" => {
@@ -4291,10 +4121,7 @@ fn dispatch_vault_and_misc_routes(
             }
         }
         "/api/updater/check" => match crate::updater::check_for_updates() {
-            Ok(info) => {
-                let body = serde_json::to_vec(&info).unwrap_or_default();
-                HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
-            }
+            Ok(info) => HttpResponse::json_serialize("200 OK", &info),
             Err(err) => HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({ "error": err, "current_version": env!("CARGO_PKG_VERSION") }),
@@ -4302,8 +4129,7 @@ fn dispatch_vault_and_misc_routes(
         },
         "/api/updater/progress" => {
             let snap = crate::updater::get_update_progress();
-            let body = serde_json::to_vec(&snap).unwrap_or_default();
-            HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
+            HttpResponse::json_serialize("200 OK", &snap)
         }
         "/api/updater/run" => {
             if let Err(r) = require_post_json(req) {
@@ -4321,54 +4147,15 @@ fn dispatch_vault_and_misc_routes(
 
         "/api/default_browser/status" => {
             let st = crate::default_browser::check_default_browser_status();
-            HttpResponse::json(
-                "200 OK",
-                &serde_json::json!({
-                    "ok": true,
-                    "is_default": st.is_default,
-                    "http_default": st.http_default,
-                    "https_default": st.https_default,
-                    "html_default": st.html_default,
-                    "pdf_default": st.pdf_default,
-                    "all_defaults_set": st.all_defaults_set,
-                    "registered": st.registered,
-                    "registered_protocols_count": st.registered_protocols_count,
-                    "registered_extensions_count": st.registered_extensions_count,
-                    "current_prog_id": st.current_prog_id,
-                    "platform": st.platform,
-                }),
-            )
+            default_browser_status_response(&st, None)
         }
         "/api/default_browser/set" => {
             if let Err(r) = require_post_json(req) {
                 return r;
             }
             match crate::default_browser::request_set_default_browser() {
-                Ok(st) => HttpResponse::json(
-                    "200 OK",
-                    &serde_json::json!({
-                        "ok": true,
-                        "opened_settings": st.platform == "windows",
-                        "is_default": st.is_default,
-                        "http_default": st.http_default,
-                        "https_default": st.https_default,
-                        "html_default": st.html_default,
-                        "pdf_default": st.pdf_default,
-                        "all_defaults_set": st.all_defaults_set,
-                        "registered": st.registered,
-                        "registered_protocols_count": st.registered_protocols_count,
-                        "registered_extensions_count": st.registered_extensions_count,
-                        "current_prog_id": st.current_prog_id,
-                        "platform": st.platform,
-                    }),
-                ),
-                Err(err) => HttpResponse::json(
-                    "400 Bad Request",
-                    &serde_json::json!({
-                        "ok": false,
-                        "error": err,
-                    }),
-                ),
+                Ok(st) => default_browser_status_response(&st, Some(st.platform == "windows")),
+                Err(err) => json_ok_err("400 Bad Request", &err),
             }
         }
 
