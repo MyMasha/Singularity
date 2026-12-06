@@ -6,7 +6,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1647,34 +1646,7 @@ fn classify_direction(dx: f64, dy: f64, allow_diagonals: bool) -> GestureDirecti
 
 /// Atomic file writer (temp sibling + flush + sync_all + rename).
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), KeybindError> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| KeybindError::Io(e.to_string()))?;
-        }
-    }
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("keybinds"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path).map_err(|e| KeybindError::Io(e.to_string()))?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(KeybindError::Io(e.to_string()));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(KeybindError::Io(e.to_string()));
-    }
-    Ok(())
+    crate::atomic_write_file(path, bytes, "keybinds").map_err(|e| KeybindError::Io(e.to_string()))
 }
 
 // ============================================================================

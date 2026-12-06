@@ -22,11 +22,15 @@
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use singularity_browser_stores::common::{
+    contains_ascii_ci, ends_with_ascii_ci, hex_nibble_upper as hex_nibble, starts_with_ascii_ci,
+    unix_now as current_unix_secs, xml_unescape as decode_xml_entities,
+};
+pub use singularity_browser_stores::common::unix_to_utc_components;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 // ============================================================================
@@ -762,51 +766,6 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-#[inline]
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    let start = match s.len().checked_sub(suffix.len()) {
-        Some(v) => v,
-        None => return false,
-    };
-    s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    let hb = haystack.as_bytes();
-    if nb.len() > hb.len() {
-        return false;
-    }
-    let first = nb[0];
-    let limit = hb.len() - nb.len();
-    for i in 0..=limit {
-        if hb[i].to_ascii_lowercase() == first {
-            let mut matched = true;
-            for j in 1..nb.len() {
-                if hb[i + j].to_ascii_lowercase() != nb[j] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn is_valid_ipv4(host: &str) -> bool {
@@ -1703,14 +1662,6 @@ pub fn percent_encode_query(input: &str) -> String {
     out
 }
 
-fn hex_nibble(v: u8) -> char {
-    match v {
-        0..=9 => (b'0' + v) as char,
-        10..=15 => (b'A' + (v - 10)) as char,
-        _ => '0',
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchEngineRegistry {
     pub engines: Vec<SearchEngineEntry>,
@@ -2261,50 +2212,6 @@ fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        let decoded = after
-            .find(';')
-            .filter(|&semi| semi > 0 && semi <= 12)
-            .and_then(|semi| {
-                let entity = &after[..semi];
-                if entity.contains('&') || entity.chars().any(char::is_whitespace) {
-                    return None;
-                }
-                let ch = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                }?;
-                Some((ch, semi))
-            });
-        if let Some((ch, semi)) = decoded {
-            out.push(ch);
-            rest = &after[semi + 1..];
-        } else {
-            out.push('&');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Parses search suggestions from OpenSearch JSON (`["query", ["s1", "s2"]]`),
 /// DuckDuckGo autocomplete JSON (`[{"phrase": "s1"}]`), or Qwant JSON (`{"data": {"items": [{"value": "s1"}]}}`).
 pub fn parse_search_suggestions_json(raw_json: &str) -> Vec<String> {
@@ -2802,13 +2709,6 @@ pub fn evaluate_instant_answer_with_fx(
     None
 }
 
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 // --- 1. UUID v4 ---
 
 fn try_uuid_generator(lower: &str) -> Option<InstantAnswer> {
@@ -2892,27 +2792,6 @@ fn try_unix_timestamp(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
         }
     }
     None
-}
-
-/// Howard Hinnant's civil-from-days algorithm: converts Unix seconds to `(year, month, day, h, m, s)`.
-pub fn unix_to_utc_components(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
-    let hour = sod / 3600;
-    let minute = (sod % 3600) / 60;
-    let second = sod % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d, hour, minute, second)
 }
 
 fn format_unix_iso8601(secs: i64) -> String {

@@ -4,7 +4,9 @@
 //! `singularity-page-tools`, `singularity-browser-extras`) for maximum compilation
 //! parallelism while preserving 100% API backwards compatibility.
 
-pub use singularity_browser_extras::{cursor, keybinds, pwa, shaders, theme, userscripts, vim};
+pub use singularity_browser_extras::{
+    appearance, cursor, keybinds, pwa, shaders, theme, userscripts, vim,
+};
 pub use singularity_browser_stores::{bookmarks_store, browser_import, history_store, profiles};
 pub use singularity_omnibox::omnibox;
 pub use singularity_page_tools::{internal_pages, page_tools};

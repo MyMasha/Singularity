@@ -148,11 +148,6 @@ impl CustomCursorEngine {
         Err(CursorFormatError::InvalidAniContainer)
     }
 
-    #[inline]
-    fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-        s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-    }
-
     fn is_safe_cursor_uri(uri: &str) -> bool {
         if uri.is_empty() || uri.len() > 2048 {
             return false;
@@ -166,7 +161,7 @@ impl CustomCursorEngine {
         }) {
             return false;
         }
-        if Self::starts_with_ascii_ci(uri, "data:image/") {
+        if crate::starts_with_ascii_ci(uri, "data:image/") {
             const ALLOWED_DATA_PREFIXES: &[&str] = &[
                 "data:image/png;base64,",
                 "data:image/svg+xml;base64,",
@@ -177,7 +172,7 @@ impl CustomCursorEngine {
             ];
             let Some(prefix) = ALLOWED_DATA_PREFIXES
                 .iter()
-                .find(|p| Self::starts_with_ascii_ci(uri, p))
+                .find(|p| crate::starts_with_ascii_ci(uri, p))
             else {
                 return false;
             };
@@ -187,8 +182,8 @@ impl CustomCursorEngine {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
         }
-        let allowed_scheme = Self::starts_with_ascii_ci(uri, "singularity://")
-            || Self::starts_with_ascii_ci(uri, "https://");
+        let allowed_scheme = crate::starts_with_ascii_ci(uri, "singularity://")
+            || crate::starts_with_ascii_ci(uri, "https://");
         allowed_scheme && !uri.contains(';')
     }
 

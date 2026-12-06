@@ -14,13 +14,17 @@
 //!   distribution, daily volume, total reading/dwell time)
 //! - Export to JSON (`export_json`) and RFC 4180 CSV (`export_csv`).
 
+use crate::common::{
+    atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
+    domain_matches_ascii_ci, epoch_day_to_ymd, hex_nibble_from_ascii as hex_nibble, unix_now,
+    unix_u64_to_utc_components as unix_u64_to_utc_parts, AtomicJsonWriteError,
+};
+#[cfg(test)]
+use crate::common::unix_to_utc_components as unix_to_utc_parts;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const HISTORY_STORE_FILENAME: &str = "history_store.json";
@@ -153,20 +157,6 @@ impl Default for HistoryRetentionPolicy {
             excluded_domains: Vec::new(),
         }
     }
-}
-
-#[inline]
-fn domain_matches_ascii_ci(domain: &str, target: &str) -> bool {
-    if domain.eq_ignore_ascii_case(target) {
-        return true;
-    }
-    let prefix_len = match domain.len().checked_sub(target.len() + 1) {
-        Some(v) => v,
-        None => return false,
-    };
-    domain.as_bytes()[prefix_len] == b'.'
-        && domain.is_char_boundary(prefix_len + 1)
-        && domain[prefix_len + 1..].eq_ignore_ascii_case(target)
 }
 
 impl HistoryRetentionPolicy {
@@ -1462,11 +1452,7 @@ impl HistoryStore {
 
     /// Computes local visit statistics over the past `range_days` days using current system UTC time.
     pub fn compute_visit_stats(&self, range_days: u32) -> HistoryVisitStats {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.compute_visit_stats_at(range_days, now)
+        self.compute_visit_stats_at(range_days, unix_now())
     }
 
     /// Deterministic variant of `compute_visit_stats` taking an explicit reference Unix timestamp.
@@ -1793,42 +1779,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
-#[inline]
-fn epoch_day_to_ymd(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
-}
-
-fn unix_u64_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let sod = (secs % 86_400) as u32;
-    let hour = sod / 3600;
-    let minute = (sod % 3600) / 60;
-    let second = sod % 60;
-    let (year, m, d) = epoch_day_to_ymd(days);
-    (year, m, d, hour, minute, second)
-}
-
-#[cfg(test)]
-fn unix_to_utc_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
-    let hour = sod / 3600;
-    let minute = (sod % 3600) / 60;
-    let second = sod % 60;
-    let (year, m, d) = epoch_day_to_ymd(days);
-    (year, m, d, hour, minute, second)
-}
-
 fn is_google_search_host(host_no_www: &str) -> bool {
     let Some(rest) = host_no_www.strip_prefix("google.") else {
         return false;
@@ -2001,15 +1951,6 @@ fn infer_search_query_from_url(url: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn percent_decode_plus(raw: &str) -> String {
@@ -2220,89 +2161,14 @@ fn csv_escape_into(out: &mut String, field: &str) {
     }
 }
 
-fn backup_path_for(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
-    name.push(".bak");
-    path.with_file_name(name)
-}
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn unique_tmp_path_for(path: &Path, suffix: &str) -> PathBuf {
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = std::ffi::OsString::from(".");
-    match path.file_name() {
-        Some(f) if !f.is_empty() => name.push(f),
-        _ => name.push("store"),
-    }
-    name.push(format!(".{}.{}.{}", suffix, std::process::id(), seq));
-    path.with_file_name(name)
-}
-
-fn create_unique_tmp_file(path: &Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
-    for _ in 0..32 {
-        let tmp_path = unique_tmp_path_for(path, suffix);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary file",
-    ))
-}
-
 fn atomic_write_with_backup<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), HistoryStoreError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let (tmp_path, tmp_file) = create_unique_tmp_file(path, "tmp")?;
-    let bak_path = backup_path_for(path);
-
-    let write_res: Result<(), HistoryStoreError> = (|| {
-        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
-        serde_json::to_writer(&mut writer, value)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if path.exists() {
-        let bak_tmp_path = unique_tmp_path_for(path, "bak.tmp");
-        let staged = std::fs::hard_link(path, &bak_tmp_path).is_ok()
-            || std::fs::copy(path, &bak_tmp_path).is_ok();
-        if staged {
-            let _ = std::fs::rename(&bak_tmp_path, &bak_path);
-        }
-        // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
-        // src and dst are hard links to the same inode (e.g. concurrent saves before primary swap).
-        let _ = std::fs::remove_file(&bak_tmp_path);
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
+    common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => HistoryStoreError::Io(err),
+        AtomicJsonWriteError::Json(err) => HistoryStoreError::Json(err),
+    })
 }
 
 // ============================================================================

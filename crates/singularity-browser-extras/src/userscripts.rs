@@ -4,6 +4,7 @@
 //!
 //! 100% pure Rust, zero external runtime dependencies.
 
+use crate::{starts_with_ascii_ci, unix_now};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -13,7 +14,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum single userscript size accepted on import (4 MiB).
 pub const MAX_USERSCRIPT_BYTES: usize = 4 * 1024 * 1024;
@@ -21,13 +21,6 @@ pub const MAX_USERSCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ZIP_IMPORT_ENTRIES: usize = 256;
 /// Maximum cumulative decompressed bytes accepted from a userscript ZIP backup (16 MiB).
 const MAX_ZIP_IMPORT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 // ============================================================================
 // 1. Metadata Types & `==UserScript==` Block Parser
@@ -335,13 +328,6 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
         host,
         path_and_query,
     })
-}
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 #[inline]
@@ -1925,26 +1911,7 @@ fn sanitize_filename_stem(name: &str, fallback_id: &str) -> String {
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("us"),
-        std::process::id()
-    ));
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    crate::atomic_write_file(path, bytes, "us").map_err(|e| e.to_string())
 }
 
 // ============================================================================

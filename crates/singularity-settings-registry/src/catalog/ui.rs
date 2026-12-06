@@ -262,7 +262,7 @@ static MATRIX_25_VIM_COMMANDS: StaticMatrixSpec = StaticMatrixSpec {
     ],
 };
 
-pub(crate) static SECTIONS: &[StaticCatalogSection] = &[
+pub(super) static SECTIONS: &[StaticCatalogSection] = &[
     StaticCatalogSection::Batch(&BATCH_08_THEMES_CURSORS_UI_UX),
     StaticCatalogSection::Matrix(&MATRIX_23_UI_COMPONENTS),
     StaticCatalogSection::Matrix(&MATRIX_24_CURSOR_ROLES),

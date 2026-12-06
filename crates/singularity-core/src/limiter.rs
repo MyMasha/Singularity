@@ -1,7 +1,7 @@
 //! Resource Limiter (RAM Soft/Hard Cap, CPU % Cap, EcoQoS, CPU Affinity, Network Throttling),
 //! Lock-Free Atomic Token Bucket Bandwidth Shaper, Performance Profiles, and Per-Origin Policies.
 
-use crate::blocker::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
+use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::wildcard_match;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};

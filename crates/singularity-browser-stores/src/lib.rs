@@ -3,5 +3,6 @@
 
 pub mod bookmarks_store;
 pub mod browser_import;
+pub mod common;
 pub mod history_store;
 pub mod profiles;

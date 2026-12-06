@@ -13,7 +13,6 @@
 pub mod crdt;
 pub mod mnemonic;
 pub mod transport;
-pub(crate) mod wordlist;
 
 pub use crdt::{
     CrdtDeltaPacket, CrdtDocument, CrdtError, CrdtOperation, CrdtOperationKind, LwwAddRecord,

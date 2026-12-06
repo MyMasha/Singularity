@@ -5,9 +5,11 @@
 //! bilingual EN/FR, with live local filtering, JSON copy/export, and `X-Singularity-Token`
 //! authenticated `/api/...` actions.
 
+pub use crate::html_escape;
+use crate::{html_escape_into, starts_with_ascii_ci, HtmlEscaped};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::fmt::{self, Write as FmtWrite};
+use std::fmt::Write as FmtWrite;
 
 // ============================================================================
 // 1. Internal Page Registry & Canonical URL Normalization
@@ -392,13 +394,6 @@ pub const INTERNAL_PAGE_REGISTRY: &[InternalPageSpec] = &[
         aliases: &["insecure-warning", "http-warning"],
     },
 ];
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
 
 /// Looks up a page specification by canonical slug or any registered alias (case-insensitive).
 pub fn find_internal_page(slug_or_alias: &str) -> Option<&'static InternalPageSpec> {
@@ -866,46 +861,6 @@ impl Default for InternalPageContext {
 // ============================================================================
 // 3. Escaping & OLED Pure Black HTML Page Generator
 // ============================================================================
-
-/// Zero-allocation `Display` wrapper that streams HTML-escaped text directly into a formatter.
-struct HtmlEscaped<'a>(&'a str);
-
-impl fmt::Display for HtmlEscaped<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = self.0.as_bytes();
-        let mut last = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'&' => "&amp;",
-                b'<' => "&lt;",
-                b'>' => "&gt;",
-                b'"' => "&quot;",
-                b'\'' => "&#39;",
-                _ => continue,
-            };
-            if i > last {
-                f.write_str(&self.0[last..i])?;
-            }
-            f.write_str(esc)?;
-            last = i + 1;
-        }
-        if last < bytes.len() {
-            f.write_str(&self.0[last..])?;
-        }
-        Ok(())
-    }
-}
-
-fn html_escape_into(out: &mut String, input: &str) {
-    let _ = write!(out, "{}", HtmlEscaped(input));
-}
-
-/// Strictly escapes HTML special characters to prevent XSS in text and attribute contexts.
-pub fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    html_escape_into(&mut out, input);
-    out
-}
 
 /// Escapes a JSON string in a single pass so it can be embedded safely inside an inline `<script>`
 /// tag and neutralizes the legacy `__CSP_NONCE__` placeholder marker (zero-copy when clean).

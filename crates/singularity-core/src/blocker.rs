@@ -3,6 +3,10 @@
 //! Surrogate Scriptlet Catalogue, Extended ClearURLs + Anti-Bounce Debouncer,
 //! uBlock Dynamic Filtering Matrix, Per-Site Shields Policies, and Bounded Live Logger.
 
+use crate::net_util::{
+    host_is_or_subdomain, normalize_host, normalize_host_cow, strip_ascii_prefix_ci,
+    strip_url_scheme, to_ascii_lowercase_cow,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -735,17 +739,6 @@ impl RuleOptions {
             }
         }
         true
-    }
-}
-
-fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
-    if s.len() >= prefix_lower.len()
-        && s.is_char_boundary(prefix_lower.len())
-        && s[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
-    {
-        Some(&s[prefix_lower.len()..])
-    } else {
-        None
     }
 }
 
@@ -3965,84 +3958,6 @@ fn parse_domain_anchored_rule(raw: &str, options: RuleOptions) -> Option<ParsedD
             },
         ),
     })
-}
-
-#[inline]
-pub(crate) fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(s.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(s)
-    }
-}
-
-#[inline]
-pub(crate) fn host_is_or_subdomain(host_lower: &str, domain_lower: &str) -> bool {
-    if host_lower.is_empty() || domain_lower.is_empty() {
-        return false;
-    }
-    host_lower == domain_lower
-        || (host_lower.len() > domain_lower.len()
-            && host_lower.as_bytes()[host_lower.len() - domain_lower.len() - 1] == b'.'
-            && host_lower.ends_with(domain_lower))
-}
-
-pub(crate) fn strip_url_scheme(input: &str) -> &str {
-    if let Some((scheme, rest)) = input.split_once("://") {
-        let valid_scheme = !scheme.is_empty()
-            && scheme.as_bytes()[0].is_ascii_alphabetic()
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-        if valid_scheme {
-            return rest;
-        }
-    }
-    input.strip_prefix("//").unwrap_or(input)
-}
-
-pub(crate) fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Cow::Borrowed("");
-    }
-    let after_scheme = strip_url_scheme(trimmed);
-    let authority = match after_scheme.find(['/', '\\', '?', '#']) {
-        Some(idx) => &after_scheme[..idx],
-        None => after_scheme,
-    };
-    // Strip RFC 3986 userinfo (`user:pass@host`) using the last `@`
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-
-    let host_only = if let Some(rest) = host_port.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((ipv6, after)) if after.is_empty() || after.starts_with(':') => ipv6,
-            _ => return Cow::Borrowed(""),
-        }
-    } else if let Some(first_colon) = host_port.find(':') {
-        // Only strip `:port` when there is a single colon; preserve multi-colon unbracketed IPv6
-        // or malformed hosts intact so IP/SSRF validation never truncates e.g. `fe80::1` to `fe80`.
-        if host_port.rfind(':') == Some(first_colon) {
-            &host_port[..first_colon]
-        } else {
-            host_port
-        }
-    } else {
-        host_port
-    };
-
-    let cleaned = host_only.trim().trim_end_matches('.');
-    if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Cow::Borrowed("");
-    }
-    to_ascii_lowercase_cow(cleaned)
-}
-
-pub(crate) fn normalize_host(raw: &str) -> String {
-    normalize_host_cow(raw).into_owned()
 }
 
 fn host_matches_domain(host_lower: &str, rule_domain: &str) -> bool {

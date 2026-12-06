@@ -10,6 +10,7 @@ pub mod dns;
 pub mod downloader;
 pub mod limiter;
 pub mod memory_pressure;
+pub mod net_util;
 pub mod power;
 pub mod preconnect;
 pub mod tab_organizer;

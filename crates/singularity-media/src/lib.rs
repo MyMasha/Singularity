@@ -45,6 +45,20 @@ pub use tts_engine::{
     TextSentenceSegment, TtsBackendKind, TtsConfig, TtsVoiceInfo, TTS_MAX_RATE, TTS_MIN_RATE,
 };
 
+/// Formats millisecond duration as `HH:MM:SS{frac_sep}mmm` directly into `out` (SRT `,` or WebVTT `.`).
+pub(crate) fn write_hms_ms_timestamp(out: &mut String, ms: u64, frac_sep: char) {
+    use std::fmt::Write as _;
+    let hours = ms / 3_600_000;
+    let minutes = (ms % 3_600_000) / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    let _ = write!(
+        out,
+        "{:02}:{:02}:{:02}{}{:03}",
+        hours, minutes, seconds, frac_sep, millis
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

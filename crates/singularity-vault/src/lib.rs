@@ -12,6 +12,7 @@ pub mod matcher;
 pub mod passkey;
 pub mod payment;
 pub mod totp;
+pub(crate) mod util;
 
 // V1 Backwards-Compatible Public Re-Exports
 pub use breach::{
@@ -78,7 +79,7 @@ pub use totp::{
     OtpKind, TotpAlgorithm, TotpError,
 };
 
-use rand_core::{OsRng, RngCore};
+use util::generate_random_hex_id;
 
 /// High-level runtime vault controller supporting V1 & V2 `.singularity-vault` containers,
 /// multi-slot DEK/KEK unlock (Master Password, PIN, Biometrics, Recovery Key), polymorphic items,
@@ -94,21 +95,6 @@ pub struct SingularityVault {
     dek_slots: Vec<WrappedDekSlot>,
     reauth_guard: Option<ReauthTokenGuard>,
     breach_filter: OfflineBreachBloomFilter,
-}
-
-fn generate_random_hex_id(prefix: &str) -> String {
-    let mut bytes = [0u8; 8];
-    OsRng.fill_bytes(&mut bytes);
-    let mut hex_buf = [0u8; 16];
-    let _ = hex::encode_to_slice(bytes, &mut hex_buf);
-    let mut out = String::with_capacity(prefix.len() + 1 + 16);
-    out.push_str(prefix);
-    out.push('-');
-    // SAFETY/infallible: hex::encode_to_slice only writes ASCII hex digits
-    if let Ok(hex_str) = std::str::from_utf8(&hex_buf) {
-        out.push_str(hex_str);
-    }
-    out
 }
 
 impl Default for SingularityVault {

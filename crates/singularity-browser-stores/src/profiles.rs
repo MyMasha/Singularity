@@ -4,15 +4,16 @@
 //!
 //! 100% pure Rust, atomic JSON persistence, zero external network dependencies.
 
+use crate::common::{
+    atomic_write_json as common_atomic_write_json,
+    domain_matches_ascii_ci as host_matches_domain_ascii_ci, unix_now, AtomicJsonWriteError,
+};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Maximum retained entries in [`ClosedSessionStack`].
@@ -41,13 +42,6 @@ pub enum ProfileError {
     Serialization(String),
     #[error("I/O error: {0}")]
     Io(String),
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn random_hex_id(prefix: &str, bytes_len: usize) -> String {
@@ -84,22 +78,6 @@ fn normalize_host_slice(host: &str) -> &str {
         .next()
         .unwrap_or("")
         .trim_end_matches('.')
-}
-
-#[inline]
-fn host_matches_domain_ascii_ci(host: &str, domain: &str) -> bool {
-    if domain.is_empty() {
-        return false;
-    }
-    if host.eq_ignore_ascii_case(domain) {
-        return true;
-    }
-    let Some(dot_idx) = host.len().checked_sub(domain.len() + 1) else {
-        return false;
-    };
-    host.as_bytes()[dot_idx] == b'.'
-        && host.is_char_boundary(dot_idx + 1)
-        && host[dot_idx + 1..].eq_ignore_ascii_case(domain)
 }
 
 #[inline]
@@ -201,62 +179,11 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
     pi == pattern.len()
 }
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn unique_tmp_path_for(path: &Path) -> PathBuf {
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = std::ffi::OsString::from(".");
-    match path.file_name() {
-        Some(f) if !f.is_empty() => name.push(f),
-        _ => name.push("store"),
-    }
-    name.push(format!(".tmp.{}.{}", std::process::id(), seq));
-    path.with_file_name(name)
-}
-
-fn create_unique_tmp_file(path: &Path) -> Result<(PathBuf, fs::File), ProfileError> {
-    for _ in 0..32 {
-        let tmp = unique_tmp_path_for(path);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => return Ok((tmp, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(ProfileError::Io(e.to_string())),
-        }
-    }
-    Err(ProfileError::Io(
-        "failed to allocate unique temporary file".to_string(),
-    ))
-}
-
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| ProfileError::Serialization(e.to_string()))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| ProfileError::Io(e.to_string()))?;
-        }
-    }
-    let (tmp, mut f) = create_unique_tmp_file(path)?;
-    let write_res: Result<(), ProfileError> = (|| {
-        f.write_all(json.as_bytes())
-            .map_err(|e| ProfileError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| ProfileError::Io(e.to_string()))?;
-        Ok(())
-    })();
-    drop(f);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ProfileError::Io(err.to_string()));
-    }
-    Ok(())
+    common_atomic_write_json(path, value, true).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => ProfileError::Io(err.to_string()),
+        AtomicJsonWriteError::Json(err) => ProfileError::Serialization(err.to_string()),
+    })
 }
 
 fn sanitize_desktop_field(input: &str) -> String {

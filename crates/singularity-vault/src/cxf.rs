@@ -13,6 +13,7 @@ use crate::matcher::VaultUriEntry;
 use crate::passkey::{PasskeyAlgorithm, StoredPasskeyCredential};
 use crate::payment::{detect_card_brand, mask_card_number, CardBrand};
 use crate::totp::{OtpKind, TotpAlgorithm};
+use crate::util::{default_totp_digits, default_totp_period};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -188,9 +189,9 @@ impl Drop for CxfBasicAuthCredential {
 #[serde(rename_all = "camelCase")]
 pub struct CxfTotpCredential {
     pub secret: String,
-    #[serde(default = "default_period_30")]
+    #[serde(default = "default_totp_period")]
     pub period: u64,
-    #[serde(default = "default_digits_6")]
+    #[serde(default = "default_totp_digits")]
     pub digits: u32,
     #[serde(default = "default_sha1_str")]
     pub algorithm: String,
@@ -198,12 +199,6 @@ pub struct CxfTotpCredential {
     pub issuer: Option<String>,
 }
 
-fn default_period_30() -> u64 {
-    30
-}
-fn default_digits_6() -> u32 {
-    6
-}
 fn default_sha1_str() -> String {
     "SHA1".to_string()
 }

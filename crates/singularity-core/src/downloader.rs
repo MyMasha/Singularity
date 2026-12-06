@@ -3,8 +3,11 @@
 //! (Double Extensions, Unicode RLO U+202E, Mixed Downloads, ThreatGuard), Smart Compound Renaming,
 //! Template Routing Rules, and Mark-of-the-Web (MOTW `Zone.Identifier` / `user.xdg.origin.url`).
 
-use crate::blocker::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
-use crate::dns::{host_ends_in_ipv4_number, parse_non_canonical_ipv4};
+use crate::net_util::{
+    contains_ascii_ci, ends_with_ascii_ci, host_ends_in_ipv4_number, host_is_or_subdomain,
+    is_non_global_ip as is_disallowed_download_ip, normalize_host_cow, parse_non_canonical_ipv4,
+    starts_with_ascii_ci, to_ascii_lowercase_cow,
+};
 use crate::tabs::wildcard_match;
 use crate::threat_guard::{ThreatGuard, ThreatVerdict};
 use serde::{Deserialize, Serialize};
@@ -492,40 +495,6 @@ const BENIGN_DECOY_EXTENSIONS: &[&str] = &[
     "png", "gif", "webp", "svg", "mp3", "mp4", "wav", "avi", "mkv", "zip", "rar", "7z",
 ];
 
-#[inline]
-fn ends_with_ascii_ci(s: &str, suffix_lower: &str) -> bool {
-    s.len() >= suffix_lower.len()
-        && s.as_bytes()[s.len() - suffix_lower.len()..].eq_ignore_ascii_case(suffix_lower.as_bytes())
-}
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix_lower: &str) -> bool {
-    s.len() >= prefix_lower.len()
-        && s.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.is_empty() || hay.len() < needle.len() {
-        return false;
-    }
-    let first = needle[0];
-    let first_upper = first.to_ascii_uppercase();
-    let end = hay.len() - needle.len();
-    let mut i = 0;
-    while i <= end {
-        let b = hay[i];
-        if (b == first || b == first_upper) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Splits a filename into `(stem, extension)` while preserving compound extensions
 /// such as `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.user.js`, `.d.ts`.
 pub fn split_compound_filename(filename: &str) -> (&str, &str) {
@@ -860,43 +829,6 @@ fn is_bidi_spoofing_char(ch: char) -> bool {
         ch as u32,
         0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
     )
-}
-
-fn is_disallowed_download_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
-        }
-        std::net::IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xFE00) == 0xFC00 // ULA fc00::/7
-                || (segs[0] & 0xFFC0) == 0xFE80 // Link-local fe80::/10
-            {
-                return true;
-            }
-            if segs[0..6] == [0, 0, 0, 0, 0, 0xFFFF] || segs[0..6] == [0, 0, 0, 0, 0, 0] {
-                let mapped = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xFF) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xFF) as u8,
-                );
-                return is_disallowed_download_ip(std::net::IpAddr::V4(mapped));
-            }
-            false
-        }
-    }
 }
 
 /// Validates a download URL against SSRF and arbitrary-scheme abuse (`file://`, `smb://`,

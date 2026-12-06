@@ -5,13 +5,12 @@
 //!
 //! 100% pure Rust, atomic persistence to `apps/registry.json`.
 
+use crate::unix_now;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Errors produced by PWA parsing, validation, or registry persistence.
@@ -33,13 +32,6 @@ pub enum PwaError {
     NotFound(String),
     #[error("I/O error: {0}")]
     Io(String),
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 // ============================================================================
@@ -1119,28 +1111,11 @@ impl PwaRegistry {
     }
 
     fn save(&self) -> Result<(), PwaError> {
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let payload = RegistryFilePayloadRef { apps: &self.apps };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| PwaError::InvalidManifestJson(e.to_string()))?;
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self.registry_path.with_file_name(format!(
-            ".registry.json.tmp.{}.{seq}",
-            std::process::id()
-        ));
-        {
-            let mut f = fs::File::create(&tmp).map_err(|e| PwaError::Io(e.to_string()))?;
-            if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return Err(PwaError::Io(e.to_string()));
-            }
-        }
-        if let Err(e) = fs::rename(&tmp, &self.registry_path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(PwaError::Io(e.to_string()));
-        }
-        Ok(())
+        crate::atomic_write_file(&self.registry_path, json.as_bytes(), "registry.json")
+            .map_err(|e| PwaError::Io(e.to_string()))
     }
 }
 

@@ -1,0 +1,327 @@
+//! Unified Visual Appearance Engine: Hot-Reloadable OLED Pure Black Theme Tokens
+//! and Hardware-Accelerated WGPU / WGSL Shaders.
+
+/// Hot-Reloadable TOML/JSON OLED Pure Black (`#000000`) Theme & Token Engine.
+pub mod theme {
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    pub const OLED_PURE_BLACK: &str = "#000000";
+    pub const OLED_ELEVATED_SURFACE: &str = "#0C0D12";
+    pub const OLED_BAR_BACKGROUND: &str = "#0B0C10";
+    pub const OBSIDIAN_BORDER: &str = "#1A1B20";
+    pub const ACCRETION_GOLD: &str = "#F0B254";
+    pub const ACCRETION_GOLD_BRIGHT: &str = "#FFDF9E";
+    pub const ACCRETION_VIOLET: &str = "#B975FF";
+    pub const ACCRETION_CYAN: &str = "#38D9F5";
+    pub const TOP_BAR_HEIGHT_PX: u32 = 46;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TabBarPlacement {
+        TopCompact,
+        TopTwoRow,
+        BottomHorizontal,
+        VerticalLeftCollapsible,
+        VerticalRightCollapsible,
+        HiddenZeroChrome,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum ThemeColorScheme {
+        #[default]
+        OledPureBlack,
+        Dark,
+        Light,
+        AutoOs,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum UiDensity {
+        Compact,
+        #[default]
+        Normal,
+        Touch,
+    }
+
+    impl UiDensity {
+        pub fn top_bar_height_px(self) -> u32 {
+            match self {
+                Self::Compact => 38,
+                Self::Normal => TOP_BAR_HEIGHT_PX,
+                Self::Touch => 56,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum WindowBackdropMaterial {
+        #[default]
+        OpaqueOled,
+        Mica,
+        MicaAlt,
+        Acrylic,
+        OsBlur,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum ReaderThemePreset {
+        #[default]
+        OledBlack,
+        SlateDark,
+        Sepia,
+        Light,
+        HighContrast,
+    }
+
+    impl ReaderThemePreset {
+        pub fn palette(self) -> (&'static str, &'static str, &'static str) {
+            match self {
+                Self::OledBlack => ("#000000", "#E2E4E9", "#F0B254"),
+                Self::SlateDark => ("#12151C", "#DCE1EC", "#7CC4FA"),
+                Self::Sepia => ("#F5ECD7", "#3A2F22", "#8C5A2B"),
+                Self::Light => ("#FAF9F6", "#1C1E21", "#1B6EF3"),
+                Self::HighContrast => ("#000000", "#FFFFFF", "#FFE600"),
+            }
+        }
+    }
+
+    fn default_corner_radius() -> u8 {
+        10
+    }
+    fn default_acrylic_opacity() -> u8 {
+        85
+    }
+
+    /// Complete hot-reloadable theme manifest for the Singularity UI shell.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct SingularityThemeManifest {
+        pub theme_name: String,
+        pub background_oled_hex: String,
+        pub surface_elevated_hex: String,
+        pub border_obsidian_hex: String,
+        pub accent_violet_hex: String,
+        pub accent_cyan_hex: String,
+        pub text_primary_hex: String,
+        pub text_muted_hex: String,
+        pub ui_font_family: String,
+        pub mono_font_family: String,
+        pub target_refresh_rate_hz: u32,
+        pub tab_bar_placement: TabBarPlacement,
+        pub black_hole_schwarzschild_radius: f32,
+        pub black_hole_kerr_spin: f32,
+        #[serde(default)]
+        pub color_scheme: ThemeColorScheme,
+        #[serde(default)]
+        pub ui_density: UiDensity,
+        #[serde(default = "default_corner_radius")]
+        pub corner_radius_px: u8,
+        #[serde(default)]
+        pub backdrop_material: WindowBackdropMaterial,
+        #[serde(default = "default_acrylic_opacity")]
+        pub acrylic_opacity_percent: u8,
+        #[serde(default)]
+        pub adaptive_site_accent: bool,
+        #[serde(default)]
+        pub address_bar_bottom: bool,
+        #[serde(default)]
+        pub custom_tokens: BTreeMap<String, String>,
+    }
+
+    impl Default for SingularityThemeManifest {
+        fn default() -> Self {
+            Self {
+                theme_name: "Singularity Event Horizon OLED".into(),
+                background_oled_hex: OLED_PURE_BLACK.into(),
+                surface_elevated_hex: OLED_ELEVATED_SURFACE.into(),
+                border_obsidian_hex: OBSIDIAN_BORDER.into(),
+                accent_violet_hex: ACCRETION_VIOLET.into(),
+                accent_cyan_hex: ACCRETION_CYAN.into(),
+                text_primary_hex: "#F5F3EE".into(),
+                text_muted_hex: "#5C5E65".into(),
+                ui_font_family: "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI Variable Display\", \"Segoe UI\", system-ui, sans-serif".into(),
+                mono_font_family: "\"SF Mono\", \"Cascadia Code\", \"Consolas\", ui-monospace, monospace".into(),
+                target_refresh_rate_hz: 60,
+                tab_bar_placement: TabBarPlacement::TopCompact,
+                black_hole_schwarzschild_radius: 1.0,
+                black_hole_kerr_spin: 0.94,
+                color_scheme: ThemeColorScheme::OledPureBlack,
+                ui_density: UiDensity::Normal,
+                corner_radius_px: default_corner_radius(),
+                backdrop_material: WindowBackdropMaterial::OpaqueOled,
+                acrylic_opacity_percent: default_acrylic_opacity(),
+                adaptive_site_accent: false,
+                address_bar_bottom: false,
+                custom_tokens: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl SingularityThemeManifest {
+        pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+            toml::to_string_pretty(self)
+        }
+
+        pub fn from_toml(raw: &str) -> Result<Self, toml::de::Error> {
+            toml::from_str(raw)
+        }
+
+        pub fn to_json(&self) -> Result<String, serde_json::Error> {
+            serde_json::to_string_pretty(self)
+        }
+
+        pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+            serde_json::from_str(raw)
+        }
+
+        pub fn effective_top_bar_height_px(&self) -> u32 {
+            match self.tab_bar_placement {
+                TabBarPlacement::TopTwoRow => self.ui_density.top_bar_height_px().saturating_add(32),
+                TabBarPlacement::HiddenZeroChrome => 0,
+                _ => self.ui_density.top_bar_height_px(),
+            }
+        }
+    }
+}
+
+/// Hardware-Accelerated WGPU / WGSL Shaders (Schwarzschild Gargantua + 200Hz Cursor Trail).
+pub mod shaders {
+    /// WGSL Fragment Shader for the `singularity://newtab` Schwarzschild Gargantua
+    /// Black Hole Gravitational Lensing background on an OLED Pure Black (`#000000`) canvas.
+    pub const BLACK_HOLE_LENSING_WGSL_SHADER: &str = r#"
+    struct SingularityUniforms {
+        resolution: vec2<f32>,
+        cursor_uv: vec2<f32>,
+        time_seconds: f32,
+        schwarzschild_radius: f32,
+        kerr_spin: f32,
+        accretion_intensity: f32,
+    };
+
+    @group(0) @binding(0)
+    var<uniform> u: SingularityUniforms;
+
+    fn geodesic_accel(p: vec3<f32>, h2: f32) -> vec3<f32> {
+        let r2 = max(dot(p, p), 0.04);
+        let r = sqrt(r2);
+        return (-1.5 * h2 / (r2 * r2 * r)) * p;
+    }
+
+    @fragment
+    fn fs_main(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
+        let min_dim = max(min(u.resolution.x, u.resolution.y), 1.0);
+        var uv = (frag_coord.xy - 0.5 * u.resolution) / min_dim;
+        uv.x = uv.x - 0.14;
+
+        let cam_dist = 15.6 / max(u.schwarzschild_radius, 0.25);
+        let elev = 0.176 + (u.cursor_uv.y - 0.5) * 0.08;
+        let azim = u.time_seconds * 0.032 + (u.cursor_uv.x - 0.5) * 0.14;
+
+        let ro = vec3<f32>(
+            cam_dist * cos(elev) * sin(azim),
+            cam_dist * sin(elev),
+            cam_dist * cos(elev) * cos(azim),
+        );
+        let forward = normalize(-ro);
+        let right0 = normalize(cross(forward, vec3<f32>(0.0, 1.0, 0.0)));
+        let up0 = cross(right0, forward);
+        let roll = -0.155;
+        let right = right0 * cos(roll) + up0 * sin(roll);
+        let up = -right0 * sin(roll) + up0 * cos(roll);
+        let rd = normalize(forward * 1.56 + uv.x * right + uv.y * up);
+
+        var pos = ro;
+        var vel = rd;
+        let h_vec = cross(pos, vel);
+        let h2 = dot(h_vec, h_vec);
+
+        var accum = vec3<f32>(0.0);
+        var trans = 1.0;
+        var captured = false;
+        var closest_r = 100.0;
+
+        let c_hot = vec3<f32>(1.44, 1.28, 0.98);
+        let c_gold = vec3<f32>(1.08, 0.65, 0.22);
+        let c_copper = vec3<f32>(0.58, 0.18, 0.04);
+
+        for (var i: i32 = 0; i < 48; i = i + 1) {
+            let r = length(pos);
+            closest_r = min(closest_r, r);
+            if (r <= 1.015) {
+                captured = true;
+                break;
+            }
+            if (r > 26.0 && i > 8) {
+                break;
+            }
+
+            let dt = clamp(0.165 * (r - 0.90), 0.055, 0.95);
+            let a1 = geodesic_accel(pos, h2);
+            let mid_pos = pos + vel * (0.5 * dt);
+            let mid_vel = vel + a1 * (0.5 * dt);
+            let a2 = geodesic_accel(mid_pos, h2);
+
+            let prev_pos = pos;
+            pos = pos + mid_vel * dt;
+            vel = normalize(vel + a2 * dt);
+
+            if (prev_pos.y * pos.y <= 0.0) {
+                let frac = abs(prev_pos.y) / (abs(prev_pos.y) + abs(pos.y) + 1e-6);
+                let hit = mix(prev_pos, pos, frac);
+                let hr = length(hit.xz);
+                if (hr >= 1.82 && hr <= 9.60) {
+                    let norm_r = clamp((hr - 1.82) / 7.78, 0.0, 1.0);
+                    let tangent = normalize(vec3<f32>(-hit.z, 0.0, hit.x));
+                    let beta = clamp(0.66 / sqrt(max(hr - 0.85, 0.40)), 0.0, 0.78);
+                    let cos_t = dot(tangent, -vel);
+                    let gamma = inverseSqrt(max(1.0 - beta * beta, 0.12));
+                    let doppler = 1.0 / max(gamma * (1.0 - beta * cos_t), 0.24);
+                    let beaming = pow(clamp(doppler, 0.28, 2.35), 2.50);
+
+                    let rings = 0.55 + 0.45 * sin(hr * 11.5 - u.time_seconds * 0.6);
+                    let density = smoothstep(1.82, 2.38, hr) * pow(1.0 - norm_r, 1.95) * rings;
+                    var base_col = mix(c_hot, c_gold, smoothstep(0.0, 0.35, norm_r));
+                    base_col = mix(base_col, c_copper, smoothstep(0.33, 0.94, norm_r));
+
+                    let alpha = clamp(density * (0.42 + 0.50 * beaming), 0.0, 0.96);
+                    accum = accum + base_col * density * beaming * 1.10 * trans * u.accretion_intensity;
+                    trans = trans * (1.0 - alpha);
+                    if (trans < 0.025) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!captured) {
+            let photon_glow = exp(-max(closest_r - 1.50, 0.0) * 8.4);
+            accum = accum + vec3<f32>(1.18, 0.88, 0.52) * photon_glow * 0.42 * trans;
+        }
+
+        let x = max(vec3<f32>(0.0), accum);
+        let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+        return vec4<f32>(pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.92)), 1.0);
+    }
+    "#;
+
+    /// WGSL Shader for the 200Hz+ Custom Cursor Accretion Glow & Trail renderer.
+    pub const CURSOR_ACCRETION_TRAIL_WGSL_SHADER: &str = r#"
+    struct CursorTrailPoint {
+        pos_px: vec2<f32>,
+        age_norm: f32,
+        scale: f32,
+    };
+
+    @fragment
+    fn fs_cursor_glow(@location(0) local_uv: vec2<f32>, @location(1) age_norm: f32) -> @location(0) vec4<f32> {
+        let dist = length(local_uv - vec2<f32>(0.5, 0.5)) * 2.0;
+        let alpha = (1.0 - smoothstep(0.0, 1.0, dist)) * (1.0 - age_norm);
+        let cream = vec3<f32>(1.0, 0.92, 0.74);
+        let amber = vec3<f32>(0.94, 0.62, 0.24);
+        let color = mix(cream, amber, age_norm);
+        return vec4<f32>(color * alpha, alpha);
+    }
+    "#;
+}
+
+pub use shaders::*;
+pub use theme::*;

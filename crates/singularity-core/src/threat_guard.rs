@@ -2,9 +2,8 @@
 //! Uses a local SHA-256 hash-prefix lookup table + pure-Rust Bloom filter, RFC 3492 Punycode
 //! decoding, multi-script Cyrillic/Greek/Latin confusable detection, and Levenshtein distance.
 
-use crate::blocker::{
-    extract_etld_plus_one, normalize_host, normalize_host_cow, registrable_suffix, DomainHierarchy,
-};
+use crate::blocker::{extract_etld_plus_one, registrable_suffix, DomainHierarchy};
+use crate::net_util::{normalize_host, normalize_host_cow, strip_url_scheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -601,7 +600,7 @@ const MAX_DNS_HOSTNAME_BYTES: usize = 253;
 const MAX_DNS_LABEL_BYTES: usize = 63;
 
 fn canonicalize_lowered(lower: &str) -> Cow<'_, str> {
-    let without_scheme = crate::blocker::strip_url_scheme(lower);
+    let without_scheme = strip_url_scheme(lower);
     let without_frag = without_scheme.split('#').next().unwrap_or(without_scheme);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let normalized_slashes: Cow<'_, str> = if without_query.contains('\\') {

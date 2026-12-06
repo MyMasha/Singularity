@@ -5,6 +5,9 @@
 //! LibreWolf, Floorp, Waterfox) on Windows and Linux, and extracts their currently open tabs
 //! and bookmarks purely locally in safe Rust (zero external dependencies, strictly read-only).
 
+use crate::common::{
+    html_escape_into as escape_html_text_into, html_unescape as decode_html_entities,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1286,53 +1289,6 @@ pub fn extract_from_browser_ids(browser_ids: &[String]) -> ExtractedBrowserData 
     combined
 }
 
-fn decode_html_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi_rel) = input[i..].find(';') {
-                if semi_rel <= 12 {
-                    let ent = &input[i + 1..i + semi_rel];
-                    let decoded = match ent {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        "nbsp" => Some(' '),
-                        _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                            u32::from_str_radix(&ent[2..], 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                        }
-                        _ if ent.starts_with('#') => {
-                            ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                        }
-                        _ => None,
-                    };
-                    if let Some(ch) = decoded {
-                        out.push(ch);
-                        i += semi_rel + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn extract_href_from_anchor_attrs(attrs: &str) -> Option<String> {
     let bytes = attrs.as_bytes();
     let len = bytes.len();
@@ -1709,19 +1665,6 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
     }
 
     parse_netscape_bookmarks_html(trimmed)
-}
-
-fn escape_html_text_into(out: &mut String, input: &str) {
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
 }
 
 /// Formats Singularity bookmarks as a standards-compliant Netscape Bookmarks HTML file

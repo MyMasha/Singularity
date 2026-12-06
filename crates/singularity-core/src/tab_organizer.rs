@@ -1,10 +1,8 @@
 //! Automatic Tab Organizer: eTLD+1 Domain Auto-Grouping, Glob URL Grouping Rules,
 //! Normalized Duplicate Tab Detection, and Domain Clustering.
 
-use crate::blocker::{
-    extract_etld_plus_one, host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow,
-    UBlockNetworkEngine,
-};
+use crate::blocker::{extract_etld_plus_one, UBlockNetworkEngine};
+use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::{wildcard_match, BrowserTab, TabLifecycleState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
