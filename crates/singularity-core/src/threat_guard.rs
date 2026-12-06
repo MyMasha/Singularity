@@ -303,7 +303,7 @@ impl ThreatGuard {
 
             let record = ThreatIndicatorRecord {
                 full_sha256: digest,
-                canonical_indicator: canonical,
+                canonical_indicator: canonical.into_owned(),
                 source: kind.clone(),
             };
             let inserted = match self.prefix_table.entry(prefix) {
@@ -358,7 +358,7 @@ impl ThreatGuard {
     pub fn add_session_exception(&mut self, host_or_url: &str) {
         let canon = canonicalize_threat_indicator(host_or_url);
         if !canon.is_empty() {
-            self.session_exceptions.insert(canon);
+            self.session_exceptions.insert(canon.into_owned());
         } else {
             let host = normalize_host(host_or_url);
             if !host.is_empty() {
@@ -371,10 +371,10 @@ impl ThreatGuard {
         let canon = canonicalize_threat_indicator(host_or_url);
         if !canon.is_empty() {
             if canon.contains('/') {
-                return self.session_exceptions.remove(&canon);
+                return self.session_exceptions.remove(canon.as_ref());
             }
             let host = normalize_host(host_or_url);
-            let a = self.session_exceptions.remove(&canon);
+            let a = self.session_exceptions.remove(canon.as_ref());
             let b = !host.is_empty() && self.session_exceptions.remove(&host);
             a || b
         } else {
@@ -411,7 +411,7 @@ impl ThreatGuard {
 
         // 1. Session exception check
         if !self.session_exceptions.is_empty()
-            && (self.session_exceptions.contains(&canonical_url)
+            && (self.session_exceptions.contains(canonical_url.as_ref())
                 || self.session_exceptions.contains(host.as_ref()))
         {
             return ThreatVerdict::Safe;
@@ -419,12 +419,12 @@ impl ThreatGuard {
 
         // 2. Bloom filter + SHA-256 prefix verification (full canonical URL, then host labels)
         if self.bloom.item_count() > 0 {
-            if let Some(rec) = self.lookup_indicator(&canonical_url) {
+            if let Some(rec) = self.lookup_indicator(canonical_url.as_ref()) {
                 return record_to_verdict(rec);
             }
             let host_hierarchy = DomainHierarchy::from_host(&host);
             for &candidate_host in host_hierarchy.as_slice() {
-                if candidate_host == canonical_url {
+                if candidate_host == canonical_url.as_ref() {
                     continue;
                 }
                 if let Some(rec) = self.lookup_indicator(candidate_host) {
@@ -594,29 +594,20 @@ fn record_to_verdict(rec: &ThreatIndicatorRecord) -> ThreatVerdict {
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let result = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
+    Sha256::digest(data).into()
 }
 
 const MAX_DNS_HOSTNAME_BYTES: usize = 253;
 const MAX_DNS_LABEL_BYTES: usize = 63;
 
-fn canonicalize_threat_indicator(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return String::new();
-    }
-    let without_scheme = crate::blocker::strip_url_scheme(&lower);
+fn canonicalize_lowered(lower: &str) -> Cow<'_, str> {
+    let without_scheme = crate::blocker::strip_url_scheme(lower);
     let without_frag = without_scheme.split('#').next().unwrap_or(without_scheme);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    let normalized_slashes = if without_query.contains('\\') {
-        std::borrow::Cow::Owned(without_query.replace('\\', "/"))
+    let normalized_slashes: Cow<'_, str> = if without_query.contains('\\') {
+        Cow::Owned(without_query.replace('\\', "/"))
     } else {
-        std::borrow::Cow::Borrowed(without_query)
+        Cow::Borrowed(without_query)
     };
 
     let (authority, path) = match normalized_slashes.find('/') {
@@ -631,40 +622,58 @@ fn canonicalize_threat_indicator(raw: &str) -> String {
         .unwrap_or(authority);
 
     // Strip trailing dot on host and default HTTP/HTTPS ports (:80 / :443)
-    let clean_authority = if let Some(rest) = host_port.strip_prefix('[') {
+    let clean_authority: Cow<'_, str> = if let Some(rest) = host_port.strip_prefix('[') {
         match rest.split_once(']') {
-            Some((ipv6, after_bracket)) => {
-                let port = after_bracket.strip_prefix(':');
-                match port {
-                    None | Some("") | Some("80") | Some("443") => format!("[{}]", ipv6),
-                    Some(p) => format!("[{}]:{}", ipv6, p),
-                }
-            }
-            None => return String::new(),
+            Some((ipv6, after_bracket)) => match after_bracket.strip_prefix(':') {
+                None | Some("") | Some("80") | Some("443") => Cow::Owned(format!("[{}]", ipv6)),
+                Some(p) => Cow::Owned(format!("[{}]:{}", ipv6, p)),
+            },
+            None => return Cow::Borrowed(""),
         }
     } else if let Some((h, port)) = host_port.rsplit_once(':') {
         let clean_h = h.trim().trim_end_matches('.');
         if clean_h.is_empty() {
-            return String::new();
+            return Cow::Borrowed("");
         }
         match port {
-            "" | "80" | "443" => clean_h.to_string(),
-            p => format!("{}:{}", clean_h, p),
+            "" | "80" | "443" => Cow::Borrowed(clean_h),
+            p => Cow::Owned(format!("{}:{}", clean_h, p)),
         }
     } else {
-        host_port.trim().trim_end_matches('.').to_string()
+        Cow::Borrowed(host_port.trim().trim_end_matches('.'))
     };
 
     if clean_authority.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     let trimmed_path = path.trim_end_matches('/');
-    if trimmed_path.is_empty() {
-        clean_authority
-    } else {
-        format!("{}{}", clean_authority, trimmed_path)
+    if matches!(normalized_slashes, Cow::Borrowed(_))
+        && matches!(clean_authority, Cow::Borrowed(_))
+        && clean_authority.as_ref() == authority
+    {
+        return Cow::Borrowed(&without_query[..authority.len() + trimmed_path.len()]);
     }
+
+    if trimmed_path.is_empty() {
+        Cow::Owned(clean_authority.into_owned())
+    } else {
+        let mut out = String::with_capacity(clean_authority.len() + trimmed_path.len());
+        out.push_str(&clean_authority);
+        out.push_str(trimmed_path);
+        Cow::Owned(out)
+    }
+}
+
+fn canonicalize_threat_indicator(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Owned(canonicalize_lowered(&trimmed.to_ascii_lowercase()).into_owned());
+    }
+    canonicalize_lowered(trimmed)
 }
 
 #[inline]
@@ -674,6 +683,39 @@ fn contains_punycode_label(host: &str) -> bool {
             && label.len() <= MAX_DNS_LABEL_BYTES
             && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
     })
+}
+
+fn levenshtein_stack_dp<T: PartialEq>(mut a: &[T], mut b: &[T]) -> usize {
+    // Trim common prefix & suffix to shrink the DP table.
+    while !a.is_empty() && !b.is_empty() && a[0] == b[0] {
+        a = &a[1..];
+        b = &b[1..];
+    }
+    while !a.is_empty() && !b.is_empty() && a[a.len() - 1] == b[b.len() - 1] {
+        a = &a[..a.len() - 1];
+        b = &b[..b.len() - 1];
+    }
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let blen = b.len();
+    let mut prev = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+    let mut curr = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
+    for (j, slot) in prev[..=blen].iter_mut().enumerate() {
+        *slot = j;
+    }
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        prev[..=blen].copy_from_slice(&curr[..=blen]);
+    }
+    prev[blen]
 }
 
 /// Computes exact Unicode character Levenshtein edit distance between `a` and `b`
@@ -688,38 +730,7 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     }
 
     if a.is_ascii() && b.is_ascii() {
-        let mut ab = a.as_bytes();
-        let mut bb = b.as_bytes();
-        // Trim common prefix & suffix to shrink the DP table.
-        while !ab.is_empty() && !bb.is_empty() && ab[0] == bb[0] {
-            ab = &ab[1..];
-            bb = &bb[1..];
-        }
-        while !ab.is_empty() && !bb.is_empty() && ab[ab.len() - 1] == bb[bb.len() - 1] {
-            ab = &ab[..ab.len() - 1];
-            bb = &bb[..bb.len() - 1];
-        }
-        if ab.is_empty() {
-            return bb.len();
-        }
-        if bb.is_empty() {
-            return ab.len();
-        }
-        let mut prev = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
-        let mut curr = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
-        let blen = bb.len();
-        for (j, slot) in prev.iter_mut().enumerate().take(blen + 1) {
-            *slot = j;
-        }
-        for (i, &ca) in ab.iter().enumerate() {
-            curr[0] = i + 1;
-            for (j, &cb) in bb.iter().enumerate() {
-                let cost = usize::from(ca != cb);
-                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            }
-            prev[..=blen].copy_from_slice(&curr[..=blen]);
-        }
-        return prev[blen];
+        return levenshtein_stack_dp(a.as_bytes(), b.as_bytes());
     }
 
     let mut a_buf = ['\0'; MAX_DNS_HOSTNAME_BYTES];
@@ -734,27 +745,7 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
         b_buf[b_len] = ch;
         b_len += 1;
     }
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let mut prev = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
-    let mut curr = [0usize; MAX_DNS_HOSTNAME_BYTES + 1];
-    for (j, slot) in prev.iter_mut().enumerate().take(b_len + 1) {
-        *slot = j;
-    }
-    for (i, &ca) in a_buf[..a_len].iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b_buf[..b_len].iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        prev[..=b_len].copy_from_slice(&curr[..=b_len]);
-    }
-    prev[b_len]
+    levenshtein_stack_dp(&a_buf[..a_len], &b_buf[..b_len])
 }
 
 /// Computes exact Levenshtein distance up to `max_dist` (returns `None` when distance > `max_dist`)

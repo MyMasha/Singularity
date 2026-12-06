@@ -262,21 +262,32 @@ pub fn parse_csv_rfc4180(input: &str) -> Result<Vec<Vec<String>>, ImportError> {
     Ok(rows)
 }
 
-fn encode_csv_field_rfc4180(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        let escaped = field.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
+fn write_csv_field_rfc4180(out: &mut String, field: &str) {
+    if field
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'))
+    {
+        out.push('"');
+        for (i, chunk) in field.split('"').enumerate() {
+            if i > 0 {
+                out.push_str("\"\"");
+            }
+            out.push_str(chunk);
+        }
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }
 
-fn encode_csv_row_rfc4180(fields: &[String]) -> String {
-    fields
-        .iter()
-        .map(|f| encode_csv_field_rfc4180(f))
-        .collect::<Vec<_>>()
-        .join(",")
+fn write_csv_row_rfc4180(out: &mut String, fields: &[&str]) {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_csv_field_rfc4180(out, field);
+    }
 }
 
 // ============================================================================
@@ -552,17 +563,6 @@ fn col_map(header: &[String]) -> HashMap<String, usize> {
         .collect()
 }
 
-fn get_col<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&str]) -> &'a str {
-    for &n in names {
-        if let Some(&idx) = cols.get(n) {
-            if let Some(val) = row.get(idx) {
-                return val.trim();
-            }
-        }
-    }
-    ""
-}
-
 fn get_col_raw<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&str]) -> &'a str {
     for &n in names {
         if let Some(&idx) = cols.get(n) {
@@ -574,12 +574,20 @@ fn get_col_raw<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&s
     ""
 }
 
+fn get_col<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&str]) -> &'a str {
+    get_col_raw(row, cols, names).trim()
+}
+
+fn is_csv_truthy(val: &str, allow_yes: bool) -> bool {
+    val == "1" || val.eq_ignore_ascii_case("true") || (allow_yes && val.eq_ignore_ascii_case("yes"))
+}
+
 fn apply_totp_str(login: &mut LoginPayload, raw_totp: &str, warnings: &mut Vec<String>) {
     let trimmed = raw_totp.trim();
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+    if trimmed.len() >= 10 && trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"otpauth://") {
         match parse_otpauth_uri(trimmed) {
             Ok(cfg) => {
                 login.totp_secret_base32 = Some(cfg.secret_base32.clone());
@@ -641,20 +649,22 @@ struct LoginImportSpec<'a> {
 }
 
 fn make_login_item(spec: LoginImportSpec<'_>, warnings: &mut Vec<String>) -> VaultItem {
-    let resolved_name = if !spec.name.trim().is_empty() {
-        spec.name.trim().to_string()
-    } else if let Some(dom) = extract_etld_plus_one(spec.url) {
+    let name_trimmed = spec.name.trim();
+    let url_trimmed = spec.url.trim();
+    let resolved_name = if !name_trimmed.is_empty() {
+        name_trimmed.to_string()
+    } else if let Some(dom) = extract_etld_plus_one(url_trimmed) {
         dom
-    } else if !spec.url.trim().is_empty() {
-        spec.url.trim().to_string()
+    } else if !url_trimmed.is_empty() {
+        url_trimmed.to_string()
     } else {
         format!("Imported Login {}", spec.idx + 1)
     };
 
-    let uris = if spec.url.trim().is_empty() {
+    let uris = if url_trimmed.is_empty() {
         Vec::new()
     } else {
-        vec![VaultUriEntry::new(spec.url.trim(), UriMatchRule::BaseDomain)]
+        vec![VaultUriEntry::new(url_trimmed, UriMatchRule::BaseDomain)]
     };
 
     let mut login = LoginPayload::default();
@@ -675,6 +685,153 @@ fn make_login_item(spec: LoginImportSpec<'_>, warnings: &mut Vec<String>) -> Vau
     item
 }
 
+fn make_secure_note_item(
+    id: String,
+    name: &str,
+    default_name: &str,
+    body: &str,
+    favorite: bool,
+    folder_id: Option<String>,
+    now_unix: u64,
+) -> VaultItem {
+    let mut item = VaultItem::new(
+        id,
+        if name.is_empty() { default_name } else { name },
+        VaultItemKind::SecureNote(SecureNotePayload {
+            body: body.to_string(),
+            markdown: false,
+        }),
+        now_unix,
+    );
+    item.favorite = favorite;
+    item.folder_id = folder_id;
+    item
+}
+
+struct CsvColumnSchema {
+    prefix: &'static str,
+    name: &'static [&'static str],
+    url: &'static [&'static str],
+    username_primary: &'static [&'static str],
+    username_fallback: &'static [&'static str],
+    password: &'static [&'static str],
+    totp: &'static [&'static str],
+    notes: &'static [&'static str],
+    folder: &'static [&'static str],
+    favorite: &'static [&'static str],
+    fav_allow_yes: bool,
+}
+
+fn csv_login_schema(format: ImportFormat) -> CsvColumnSchema {
+    match format {
+        ImportFormat::ChromeCsv => CsvColumnSchema {
+            prefix: "chrome",
+            name: &["name", "title"],
+            url: &["url", "origin"],
+            username_primary: &["username"],
+            username_fallback: &[],
+            password: &["password"],
+            totp: &["totp"],
+            notes: &["note", "notes"],
+            folder: &["folder"],
+            favorite: &["favorite"],
+            fav_allow_yes: true,
+        },
+        ImportFormat::FirefoxCsv => CsvColumnSchema {
+            prefix: "firefox",
+            name: &[],
+            url: &["url"],
+            username_primary: &["username"],
+            username_fallback: &[],
+            password: &["password"],
+            totp: &[],
+            notes: &[],
+            folder: &[],
+            favorite: &[],
+            fav_allow_yes: false,
+        },
+        ImportFormat::BitwardenCsv => CsvColumnSchema {
+            prefix: "bw-csv",
+            name: &["name"],
+            url: &["login_uri"],
+            username_primary: &["login_username"],
+            username_fallback: &[],
+            password: &["login_password"],
+            totp: &["login_totp"],
+            notes: &["notes"],
+            folder: &["folder"],
+            favorite: &["favorite"],
+            fav_allow_yes: false,
+        },
+        ImportFormat::OnePasswordCsv => CsvColumnSchema {
+            prefix: "1p",
+            name: &["title"],
+            url: &["url", "website"],
+            username_primary: &["username"],
+            username_fallback: &[],
+            password: &["password"],
+            totp: &["otpauth", "one-time password"],
+            notes: &["notes"],
+            folder: &[],
+            favorite: &["favorite"],
+            fav_allow_yes: false,
+        },
+        ImportFormat::KeePassCsv => CsvColumnSchema {
+            prefix: "keepass",
+            name: &["title", "account"],
+            url: &["url", "web site"],
+            username_primary: &["username", "login name"],
+            username_fallback: &[],
+            password: &["password"],
+            totp: &["totp"],
+            notes: &["notes", "comments"],
+            folder: &["group"],
+            favorite: &[],
+            fav_allow_yes: false,
+        },
+        ImportFormat::ProtonPassCsv => CsvColumnSchema {
+            prefix: "proton-csv",
+            name: &["name"],
+            url: &["url"],
+            username_primary: &["username"],
+            username_fallback: &["email"],
+            password: &["password"],
+            totp: &["totp"],
+            notes: &["note"],
+            folder: &["vault"],
+            favorite: &[],
+            fav_allow_yes: false,
+        },
+        ImportFormat::DashlaneCsv => CsvColumnSchema {
+            prefix: "dashlane",
+            name: &["title"],
+            url: &["url"],
+            username_primary: &["username"],
+            username_fallback: &["username2", "username3"],
+            password: &["password"],
+            totp: &["otpsecret"],
+            notes: &["note"],
+            folder: &["category"],
+            favorite: &[],
+            fav_allow_yes: false,
+        },
+        ImportFormat::LastPassCsv => CsvColumnSchema {
+            prefix: "lp",
+            name: &["name"],
+            url: &["url"],
+            username_primary: &["username"],
+            username_fallback: &[],
+            password: &["password"],
+            totp: &["totp"],
+            notes: &["extra"],
+            folder: &["grouping"],
+            favorite: &["fav"],
+            fav_allow_yes: false,
+        },
+        _ => unreachable!(),
+    }
+}
+
 fn parse_csv_bundle_from_rows(
     format: ImportFormat,
     rows: &[Vec<String>],
@@ -684,6 +841,7 @@ fn parse_csv_bundle_from_rows(
         return Err(ImportError::InvalidCsv("Empty CSV document".into()));
     }
     let cols = col_map(&rows[0]);
+    let schema = csv_login_schema(format);
     let mut items = Vec::with_capacity(rows.len().saturating_sub(1));
     let mut folders = Vec::new();
     let mut folder_by_lower_name: HashMap<String, String> = HashMap::new();
@@ -693,298 +851,90 @@ fn parse_csv_bundle_from_rows(
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        match format {
-            ImportFormat::ChromeCsv => {
-                let name = get_col(row, &cols, &["name", "title"]);
-                let url = get_col(row, &cols, &["url", "origin"]);
-                let user = get_col(row, &cols, &["username"]);
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let note = get_col(row, &cols, &["note", "notes"]);
-                let totp = get_col(row, &cols, &["totp"]);
-                let folder = get_col(row, &cols, &["folder"]);
-                let fav = matches!(
-                    get_col(row, &cols, &["favorite"]).to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes"
-                );
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
-                items.push(make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "chrome",
-                        name,
-                        url,
-                        username: user,
-                        password: pass,
-                        totp,
-                        notes: note,
-                        favorite: fav,
-                        folder_id: fid,
-                        now_unix,
-                    },
-                    &mut warnings,
-                ));
-            }
-            ImportFormat::FirefoxCsv => {
-                let url = get_col(row, &cols, &["url"]);
-                let user = get_col(row, &cols, &["username"]);
-                let pass = get_col_raw(row, &cols, &["password"]);
-                items.push(make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "firefox",
-                        name: "",
-                        url,
-                        username: user,
-                        password: pass,
-                        totp: "",
-                        notes: "",
-                        favorite: false,
-                        folder_id: None,
-                        now_unix,
-                    },
-                    &mut warnings,
-                ));
-            }
-            ImportFormat::BitwardenCsv => {
-                let item_type = get_col(row, &cols, &["type"]).to_ascii_lowercase();
-                let folder = get_col(row, &cols, &["folder"]);
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
-                let fav = matches!(
-                    get_col(row, &cols, &["favorite"]).to_ascii_lowercase().as_str(),
-                    "1" | "true"
-                );
-                let name = get_col(row, &cols, &["name"]);
-                let notes = get_col(row, &cols, &["notes"]);
 
-                if item_type == "note" {
-                    let mut it = VaultItem::new(
-                        format!("bw-csv-{}", idx + 1),
-                        if name.is_empty() { "Note" } else { name },
-                        VaultItemKind::SecureNote(SecureNotePayload {
-                            body: notes.to_string(),
-                            markdown: false,
-                        }),
-                        now_unix,
-                    );
-                    it.favorite = fav;
-                    it.folder_id = fid;
-                    items.push(it);
-                } else {
-                    let uri = get_col(row, &cols, &["login_uri"]);
-                    let user = get_col(row, &cols, &["login_username"]);
-                    let pass = get_col_raw(row, &cols, &["login_password"]);
-                    let totp = get_col(row, &cols, &["login_totp"]);
-                    let mut it = make_login_item(
-                        LoginImportSpec {
-                            idx,
-                            prefix: "bw-csv",
-                            name,
-                            url: uri,
-                            username: user,
-                            password: pass,
-                            totp,
-                            notes,
-                            favorite: fav,
-                            folder_id: fid,
-                            now_unix,
-                        },
-                        &mut warnings,
-                    );
-                    let fields_raw = get_col(row, &cols, &["fields"]);
-                    for line in fields_raw.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            it.custom_fields.push(CustomField {
-                                name: k.trim().to_string(),
-                                value: v.trim().to_string(),
-                                kind: CustomFieldKind::Text,
-                            });
-                        }
+        let name = get_col(row, &cols, schema.name);
+        let url = get_col(row, &cols, schema.url);
+        let notes = get_col(row, &cols, schema.notes);
+        let folder = get_col(row, &cols, schema.folder);
+        let fav = is_csv_truthy(get_col(row, &cols, schema.favorite), schema.fav_allow_yes);
+        let fid = get_or_create_folder(&mut folders, &mut folder_by_lower_name, folder, now_unix);
+
+        if format == ImportFormat::BitwardenCsv
+            && get_col(row, &cols, &["type"]).eq_ignore_ascii_case("note")
+        {
+            items.push(make_secure_note_item(
+                format!("{}-{}", schema.prefix, idx + 1),
+                name,
+                "Note",
+                notes,
+                fav,
+                fid,
+                now_unix,
+            ));
+            continue;
+        }
+        if format == ImportFormat::LastPassCsv && url.eq_ignore_ascii_case("http://sn") {
+            items.push(make_secure_note_item(
+                format!("{}-{}", schema.prefix, idx + 1),
+                name,
+                "Secure Note",
+                notes,
+                fav,
+                fid,
+                now_unix,
+            ));
+            continue;
+        }
+
+        let primary_user = get_col(row, &cols, schema.username_primary);
+        let username = if !primary_user.is_empty() || schema.username_fallback.is_empty() {
+            primary_user
+        } else {
+            get_col(row, &cols, schema.username_fallback)
+        };
+        let mut item = make_login_item(
+            LoginImportSpec {
+                idx,
+                prefix: schema.prefix,
+                name,
+                url,
+                username,
+                password: get_col_raw(row, &cols, schema.password),
+                totp: get_col(row, &cols, schema.totp),
+                notes,
+                favorite: fav,
+                folder_id: fid,
+                now_unix,
+            },
+            &mut warnings,
+        );
+
+        match format {
+            ImportFormat::BitwardenCsv => {
+                for line in get_col(row, &cols, &["fields"]).lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        item.custom_fields.push(CustomField {
+                            name: k.trim().to_string(),
+                            value: v.trim().to_string(),
+                            kind: CustomFieldKind::Text,
+                        });
                     }
-                    items.push(it);
                 }
             }
             ImportFormat::OnePasswordCsv => {
-                let title = get_col(row, &cols, &["title"]);
-                let url = get_col(row, &cols, &["url", "website"]);
-                let user = get_col(row, &cols, &["username"]);
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let totp = get_col(row, &cols, &["otpauth", "one-time password"]);
-                let notes = get_col(row, &cols, &["notes"]);
-                let fav = matches!(
-                    get_col(row, &cols, &["favorite"]).to_ascii_lowercase().as_str(),
-                    "1" | "true"
-                );
                 let tags_raw = get_col(row, &cols, &["tags"]);
-                let mut it = make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "1p",
-                        name: title,
-                        url,
-                        username: user,
-                        password: pass,
-                        totp,
-                        notes,
-                        favorite: fav,
-                        folder_id: None,
-                        now_unix,
-                    },
-                    &mut warnings,
-                );
                 if !tags_raw.is_empty() {
-                    it.tags = tags_raw
+                    item.tags = tags_raw
                         .split([',', ';'])
-                        .map(|t| t.trim().to_string())
+                        .map(|t| t.trim())
                         .filter(|t| !t.is_empty())
+                        .map(String::from)
                         .collect();
                 }
-                items.push(it);
             }
-            ImportFormat::KeePassCsv => {
-                let group = get_col(row, &cols, &["group"]);
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, group, now_unix);
-                let title = get_col(row, &cols, &["title", "account"]);
-                let url = get_col(row, &cols, &["url", "web site"]);
-                let user = get_col(row, &cols, &["username", "login name"]);
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let totp = get_col(row, &cols, &["totp"]);
-                let notes = get_col(row, &cols, &["notes", "comments"]);
-                items.push(make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "keepass",
-                        name: title,
-                        url,
-                        username: user,
-                        password: pass,
-                        totp,
-                        notes,
-                        favorite: false,
-                        folder_id: fid,
-                        now_unix,
-                    },
-                    &mut warnings,
-                ));
-            }
-            ImportFormat::ProtonPassCsv => {
-                let name = get_col(row, &cols, &["name"]);
-                let url = get_col(row, &cols, &["url"]);
-                let user = {
-                    let u = get_col(row, &cols, &["username"]);
-                    if u.is_empty() {
-                        get_col(row, &cols, &["email"])
-                    } else {
-                        u
-                    }
-                };
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let totp = get_col(row, &cols, &["totp"]);
-                let note = get_col(row, &cols, &["note"]);
-                let vault = get_col(row, &cols, &["vault"]);
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, vault, now_unix);
-                items.push(make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "proton-csv",
-                        name,
-                        url,
-                        username: user,
-                        password: pass,
-                        totp,
-                        notes: note,
-                        favorite: false,
-                        folder_id: fid,
-                        now_unix,
-                    },
-                    &mut warnings,
-                ));
-            }
-            ImportFormat::DashlaneCsv => {
-                let title = get_col(row, &cols, &["title"]);
-                let url = get_col(row, &cols, &["url"]);
-                let user = {
-                    let u1 = get_col(row, &cols, &["username"]);
-                    if !u1.is_empty() {
-                        u1
-                    } else {
-                        get_col(row, &cols, &["username2", "username3"])
-                    }
-                };
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let totp = get_col(row, &cols, &["otpsecret"]);
-                let note = get_col(row, &cols, &["note"]);
-                let cat = get_col(row, &cols, &["category"]);
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, cat, now_unix);
-                items.push(make_login_item(
-                    LoginImportSpec {
-                        idx,
-                        prefix: "dashlane",
-                        name: title,
-                        url,
-                        username: user,
-                        password: pass,
-                        totp,
-                        notes: note,
-                        favorite: false,
-                        folder_id: fid,
-                        now_unix,
-                    },
-                    &mut warnings,
-                ));
-            }
-            ImportFormat::LastPassCsv => {
-                let url = get_col(row, &cols, &["url"]);
-                let name = get_col(row, &cols, &["name"]);
-                let user = get_col(row, &cols, &["username"]);
-                let pass = get_col_raw(row, &cols, &["password"]);
-                let totp = get_col(row, &cols, &["totp"]);
-                let extra = get_col(row, &cols, &["extra"]);
-                let group = get_col(row, &cols, &["grouping"]);
-                let fav = matches!(
-                    get_col(row, &cols, &["fav"]).to_ascii_lowercase().as_str(),
-                    "1" | "true"
-                );
-                let fid =
-                    get_or_create_folder(&mut folders, &mut folder_by_lower_name, group, now_unix);
-                if url.eq_ignore_ascii_case("http://sn") {
-                    let mut it = VaultItem::new(
-                        format!("lp-{}", idx + 1),
-                        if name.is_empty() { "Secure Note" } else { name },
-                        VaultItemKind::SecureNote(SecureNotePayload {
-                            body: extra.to_string(),
-                            markdown: false,
-                        }),
-                        now_unix,
-                    );
-                    it.favorite = fav;
-                    it.folder_id = fid;
-                    items.push(it);
-                } else {
-                    items.push(make_login_item(
-                        LoginImportSpec {
-                            idx,
-                            prefix: "lp",
-                            name,
-                            url,
-                            username: user,
-                            password: pass,
-                            totp,
-                            notes: extra,
-                            favorite: fav,
-                            folder_id: fid,
-                            now_unix,
-                        },
-                        &mut warnings,
-                    ));
-                }
-            }
-            _ => unreachable!(),
+            _ => {}
         }
+        items.push(item);
     }
 
     Ok(ParsedBundle {
@@ -1669,28 +1619,30 @@ pub fn apply_import_atomic(
         item_idx_by_id.entry(it.id.clone()).or_insert(idx);
     }
 
-    let ensure_unique_id = |map: &HashMap<String, usize>, base_id: &str| -> String {
-        if !map.contains_key(base_id) {
-            return base_id.to_string();
-        }
-        let mut n = 1usize;
-        loop {
-            let cand = format!("{}-copy-{}", base_id, n);
-            if !map.contains_key(&cand) {
-                return cand;
+    let append_unique_item = |payload_items: &mut Vec<VaultItem>,
+                              map: &mut HashMap<String, usize>,
+                              mut item: VaultItem| {
+        if map.contains_key(&item.id) {
+            let mut n = 1usize;
+            loop {
+                let cand = format!("{}-copy-{}", item.id, n);
+                if !map.contains_key(&cand) {
+                    item.id = cand;
+                    break;
+                }
+                n += 1;
             }
-            n += 1;
         }
+        let new_idx = payload_items.len();
+        map.insert(item.id.clone(), new_idx);
+        payload_items.push(item);
     };
 
     // 2. Add new items
     payload.items.reserve(preview.new_items.len());
     for mut item in preview.new_items {
         remap_folder(&mut item);
-        item.id = ensure_unique_id(&item_idx_by_id, &item.id);
-        let new_idx = payload.items.len();
-        item_idx_by_id.insert(item.id.clone(), new_idx);
-        payload.items.push(item);
+        append_unique_item(&mut payload.items, &mut item_idx_by_id, item);
         result.added += 1;
     }
 
@@ -1742,19 +1694,13 @@ pub fn apply_import_atomic(
                     existing.revision = existing.revision.saturating_add(1);
                     result.overwritten += 1;
                 } else {
-                    incoming.id = ensure_unique_id(&item_idx_by_id, &incoming.id);
-                    let new_idx = payload.items.len();
-                    item_idx_by_id.insert(incoming.id.clone(), new_idx);
-                    payload.items.push(incoming);
+                    append_unique_item(&mut payload.items, &mut item_idx_by_id, incoming);
                     result.added += 1;
                 }
             }
             ConflictResolution::KeepBoth => {
-                incoming.id = ensure_unique_id(&item_idx_by_id, &incoming.id);
                 incoming.name = format!("{} (Imported)", incoming.name);
-                let new_idx = payload.items.len();
-                item_idx_by_id.insert(incoming.id.clone(), new_idx);
-                payload.items.push(incoming);
+                append_unique_item(&mut payload.items, &mut item_idx_by_id, incoming);
                 result.kept_both += 1;
             }
         }
@@ -1791,8 +1737,9 @@ pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
         .map(|f| (f.id.as_str(), f.name.as_str()))
         .collect();
 
-    let mut lines = Vec::new();
-    lines.push("name,url,username,password,totp,folder,favorite,notes".to_string());
+    let header = "name,url,username,password,totp,folder,favorite,notes";
+    let mut out = String::with_capacity(header.len() + items.len().saturating_mul(96));
+    out.push_str(header);
 
     for item in items {
         if item.is_trashed() {
@@ -1801,48 +1748,48 @@ pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
         let VaultItemKind::Login(ref l) = item.kind else {
             continue;
         };
-        let url = l.primary_uri().unwrap_or("").to_string();
-        let totp_uri = l
-            .totp_secret_base32
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|sec| {
-                format_otpauth_uri(&OtpAuthConfig {
-                    kind: l.otp_kind,
-                    issuer: Some(item.name.clone()),
-                    account_name: l.username.clone(),
-                    secret_base32: sec.to_string(),
-                    algorithm: l.totp_algorithm,
-                    digits: l.totp_digits,
-                    period_sec: l.totp_period_sec,
+        let url = l.primary_uri().unwrap_or("");
+        let totp_uri = Zeroizing::new(
+            l.totp_secret_base32
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|sec| {
+                    format_otpauth_uri(&OtpAuthConfig {
+                        kind: l.otp_kind,
+                        issuer: Some(item.name.clone()),
+                        account_name: l.username.clone(),
+                        secret_base32: sec.to_string(),
+                        algorithm: l.totp_algorithm,
+                        digits: l.totp_digits,
+                        period_sec: l.totp_period_sec,
+                    })
+                    .ok()
                 })
-                .ok()
-            })
-            .unwrap_or_default();
+                .unwrap_or_default(),
+        );
         let folder = item
             .folder_id
             .as_deref()
             .and_then(|fid| folder_names.get(fid).copied())
-            .unwrap_or("")
-            .to_string();
-        let fav = if item.favorite { "1" } else { "0" }.to_string();
-        let mut row = vec![
-            item.name.clone(),
-            url,
-            l.username.clone(),
-            l.password.clone(),
-            totp_uri,
-            folder,
-            fav,
-            l.notes.clone(),
-        ];
-        lines.push(encode_csv_row_rfc4180(&row));
-        for field in &mut row {
-            field.zeroize();
-        }
+            .unwrap_or("");
+        let fav = if item.favorite { "1" } else { "0" };
+        out.push('\n');
+        write_csv_row_rfc4180(
+            &mut out,
+            &[
+                item.name.as_str(),
+                url,
+                l.username.as_str(),
+                l.password.as_str(),
+                totp_uri.as_str(),
+                folder,
+                fav,
+                l.notes.as_str(),
+            ],
+        );
     }
 
-    lines.join("\n")
+    out
 }
 
 /// Exports the unlocked V2 vault payload as pretty-printed plaintext Singularity JSON.

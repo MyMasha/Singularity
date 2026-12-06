@@ -908,26 +908,21 @@ fn estimate_cxf_doc_json_capacity(doc: &CxfExportDocument) -> usize {
 }
 
 impl CxpEncryptedEnvelope {
-    /// Seals a `CxfExportDocument` into a password-protected CXP envelope (Argon2id + XChaCha20-Poly1305).
-    pub fn seal_with_password(
+    fn seal_with_key_and_extra(
         doc: &CxfExportDocument,
-        password: &[u8],
-        kdf_config: Argon2idConfig,
+        key: &DerivedVaultKey,
+        extra: &[u8],
+        xnonce: [u8; 24],
+        protection: CxpProtection,
     ) -> Result<Self, CxfError> {
-        kdf_config.validate_bounds()?;
-        let (salt, xnonce) = generate_salt_and_xnonce();
-        let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
-
         let mut buf = Zeroizing::new(Vec::with_capacity(estimate_cxf_doc_json_capacity(doc)));
         serde_json::to_writer(&mut *buf, doc).map_err(|e| CxfError::Json(e.to_string()))?;
-        let extra = build_cxp_pwd_extra(kdf_config, &salt);
-
         let aad = build_cxp_aad(
             CXP_ENVELOPE_MAGIC,
             doc.version,
             &doc.exporter,
             doc.timestamp,
-            &extra,
+            extra,
             &xnonce,
         );
         key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
@@ -937,13 +932,59 @@ impl CxpEncryptedEnvelope {
             cxf_version: doc.version,
             exporter: doc.exporter.clone(),
             timestamp: doc.timestamp,
-            protection: CxpProtection::Password {
-                kdf_config,
-                salt_base64: BASE64.encode(salt),
-            },
+            protection,
             xnonce_base64: BASE64.encode(xnonce),
             ciphertext_base64: BASE64.encode(&*buf),
         })
+    }
+
+    fn unseal_with_key_and_extra(
+        &self,
+        key: &DerivedVaultKey,
+        extra: &[u8],
+        xnonce: &[u8; 24],
+    ) -> Result<CxfExportDocument, CxfError> {
+        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
+        let aad = build_cxp_aad(
+            &self.magic,
+            self.cxf_version,
+            &self.exporter,
+            self.timestamp,
+            extra,
+            xnonce,
+        );
+        key.decrypt_in_place(&mut buf, xnonce, &aad)?;
+        let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
+            .map_err(|e| CxfError::Json(e.to_string()))?;
+        if doc.version.major != 1 {
+            return Err(CxfError::UnsupportedVersion {
+                major: doc.version.major,
+                minor: doc.version.minor,
+            });
+        }
+        Ok(doc)
+    }
+
+    /// Seals a `CxfExportDocument` into a password-protected CXP envelope (Argon2id + XChaCha20-Poly1305).
+    pub fn seal_with_password(
+        doc: &CxfExportDocument,
+        password: &[u8],
+        kdf_config: Argon2idConfig,
+    ) -> Result<Self, CxfError> {
+        kdf_config.validate_bounds()?;
+        let (salt, xnonce) = generate_salt_and_xnonce();
+        let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
+        let extra = build_cxp_pwd_extra(kdf_config, &salt);
+        Self::seal_with_key_and_extra(
+            doc,
+            &key,
+            &extra,
+            xnonce,
+            CxpProtection::Password {
+                kdf_config,
+                salt_base64: BASE64.encode(salt),
+            },
+        )
     }
 
     /// Seals a `CxfExportDocument` into an X25519-encrypted CXP envelope for a recipient public key.
@@ -964,33 +1005,18 @@ impl CxpEncryptedEnvelope {
         let mut key_bytes = Zeroizing::new([0u8; 32]);
         hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
         let key = DerivedVaultKey::from_bytes(*key_bytes);
-
-        let mut buf = Zeroizing::new(Vec::with_capacity(estimate_cxf_doc_json_capacity(doc)));
-        serde_json::to_writer(&mut *buf, doc).map_err(|e| CxfError::Json(e.to_string()))?;
         let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
 
-        let aad = build_cxp_aad(
-            CXP_ENVELOPE_MAGIC,
-            doc.version,
-            &doc.exporter,
-            doc.timestamp,
+        Self::seal_with_key_and_extra(
+            doc,
+            &key,
             &extra,
-            &xnonce,
-        );
-        key.encrypt_in_place(&mut buf, &xnonce, &aad)?;
-
-        Ok(Self {
-            magic: CXP_ENVELOPE_MAGIC.to_string(),
-            cxf_version: doc.version,
-            exporter: doc.exporter.clone(),
-            timestamp: doc.timestamp,
-            protection: CxpProtection::X25519 {
+            xnonce,
+            CxpProtection::X25519 {
                 ephemeral_public_key_base64: BASE64.encode(eph_pub.as_bytes()),
                 salt_base64: BASE64.encode(salt),
             },
-            xnonce_base64: BASE64.encode(xnonce),
-            ciphertext_base64: BASE64.encode(&*buf),
-        })
+        )
     }
 
     /// Unseals a password-protected CXP envelope back into a `CxfExportDocument`.
@@ -1008,29 +1034,9 @@ impl CxpEncryptedEnvelope {
         kdf_config.validate_bounds()?;
         let salt = decode_32_b64(salt_base64)?;
         let xnonce = decode_24_b64(&self.xnonce_base64)?;
-        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
-
         let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
         let extra = build_cxp_pwd_extra(kdf_config, &salt);
-
-        let aad = build_cxp_aad(
-            &self.magic,
-            self.cxf_version,
-            &self.exporter,
-            self.timestamp,
-            &extra,
-            &xnonce,
-        );
-        key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
-            .map_err(|e| CxfError::Json(e.to_string()))?;
-        if doc.version.major != 1 {
-            return Err(CxfError::UnsupportedVersion {
-                major: doc.version.major,
-                minor: doc.version.minor,
-            });
-        }
-        Ok(doc)
+        self.unseal_with_key_and_extra(&key, &extra, &xnonce)
     }
 
     /// Unseals an X25519-protected CXP envelope using the recipient's 32-byte private key.
@@ -1051,7 +1057,6 @@ impl CxpEncryptedEnvelope {
         let eph_pub_arr = decode_32_b64(ephemeral_public_key_base64)?;
         let salt = decode_32_b64(salt_base64)?;
         let xnonce = decode_24_b64(&self.xnonce_base64)?;
-        let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let rec_secret = X25519StaticSecret::from(*recipient_secret_bytes);
         let rec_pub = X25519PublicKey::from(&rec_secret);
@@ -1065,27 +1070,8 @@ impl CxpEncryptedEnvelope {
         let mut key_bytes = Zeroizing::new([0u8; 32]);
         hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
         let key = DerivedVaultKey::from_bytes(*key_bytes);
-
         let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
-
-        let aad = build_cxp_aad(
-            &self.magic,
-            self.cxf_version,
-            &self.exporter,
-            self.timestamp,
-            &extra,
-            &xnonce,
-        );
-        key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
-            .map_err(|e| CxfError::Json(e.to_string()))?;
-        if doc.version.major != 1 {
-            return Err(CxfError::UnsupportedVersion {
-                major: doc.version.major,
-                minor: doc.version.minor,
-            });
-        }
-        Ok(doc)
+        self.unseal_with_key_and_extra(&key, &extra, &xnonce)
     }
 }
 

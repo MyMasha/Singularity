@@ -1041,7 +1041,7 @@ impl VaultPlaintextPayloadV2 {
             }
         }
 
-        if !self.passkeys.is_empty() {
+        if self.passkeys.iter().any(|pk| pk.linked_item_id.is_some()) {
             let live_item_ids: std::collections::HashSet<&str> =
                 self.items.iter().map(|item| item.id.as_str()).collect();
             for pk in &mut self.passkeys {
@@ -1060,34 +1060,34 @@ impl VaultPlaintextPayloadV2 {
     /// Permanently removes trashed items and trashed passkeys whose `trashed_at` is older than
     /// 30 days (`TRASH_RETENTION_SECONDS`) relative to `now_unix`. Returns total purged count.
     pub fn purge_expired_trash(&mut self, now_unix: u64) -> usize {
+        let keep = |ts: Option<u64>| ts.is_none_or(|t| now_unix.saturating_sub(t) < TRASH_RETENTION_SECONDS);
+
         let before_items = self.items.len();
-        self.items.retain(|item| match item.trashed_at {
-            Some(ts) => now_unix.saturating_sub(ts) < TRASH_RETENTION_SECONDS,
-            None => true,
-        });
+        self.items.retain(|item| keep(item.trashed_at));
         let purged_items = before_items - self.items.len();
 
         let before_pks = self.passkeys.len();
-        self.passkeys.retain(|pk| match pk.trashed_at {
-            Some(ts) => now_unix.saturating_sub(ts) < TRASH_RETENTION_SECONDS,
-            None => true,
-        });
+        self.passkeys.retain(|pk| keep(pk.trashed_at));
         let purged_pks = before_pks - self.passkeys.len();
 
-        let remaining_pk_ids: std::collections::HashSet<&str> = self
-            .passkeys
-            .iter()
-            .map(|pk| pk.credential_id_hex.as_str())
-            .collect();
         let mut cleaned_passkey_refs = false;
-        for item in &mut self.items {
-            if let VaultItemKind::Login(ref mut login) = item.kind {
-                let before_len = login.passkey_ids.len();
-                login
-                    .passkey_ids
-                    .retain(|id| remaining_pk_ids.contains(id.as_str()));
-                if login.passkey_ids.len() != before_len {
-                    cleaned_passkey_refs = true;
+        if self.items.iter().any(|item| {
+            matches!(&item.kind, VaultItemKind::Login(login) if !login.passkey_ids.is_empty())
+        }) {
+            let remaining_pk_ids: std::collections::HashSet<&str> = self
+                .passkeys
+                .iter()
+                .map(|pk| pk.credential_id_hex.as_str())
+                .collect();
+            for item in &mut self.items {
+                if let VaultItemKind::Login(ref mut login) = item.kind {
+                    let before_len = login.passkey_ids.len();
+                    login
+                        .passkey_ids
+                        .retain(|id| remaining_pk_ids.contains(id.as_str()));
+                    if login.passkey_ids.len() != before_len {
+                        cleaned_passkey_refs = true;
+                    }
                 }
             }
         }
@@ -1132,8 +1132,7 @@ impl VaultPlaintextPayloadV2 {
         let raw_trimmed = domain_or_uri.trim();
         let normalized = extract_etld_plus_one(raw_trimmed);
         self.never_save_domains.iter().any(|d| {
-            d.eq_ignore_ascii_case(raw_trimmed)
-                || normalized.as_deref().map(|n| d == n).unwrap_or(false)
+            d.eq_ignore_ascii_case(raw_trimmed) || normalized.as_deref() == Some(d.as_str())
         })
     }
 }
@@ -1321,18 +1320,19 @@ impl EncryptedSingularityVaultEnvelopeV2 {
             .map_err(|_| VaultCryptoError::DecryptionFailed)
     }
 
-    /// Unlocks this V2 envelope using its `MasterPassword` KEK slot(s).
-    pub fn unseal_with_master_password(
+    fn unseal_matching_slot(
         &self,
-        master_password: &[u8],
+        slot_name: &str,
+        matches_kind: impl Fn(&DekSlotKind) -> bool,
+        unwrap_fn: impl Fn(&WrappedDekSlot) -> Result<DataEncryptionKey, VaultCryptoError>,
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
         let mut last_err: Option<VaultCryptoError> = None;
         for slot in self
             .slots
             .iter()
-            .filter(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
+            .filter(|s| matches_kind(&s.kind) && !s.is_destroyed())
         {
-            match slot.unwrap_master_password(master_password) {
+            match unwrap_fn(slot) {
                 Ok(dek) => {
                     let payload = self.unseal_with_dek(&dek)?;
                     return Ok((payload, dek));
@@ -1340,7 +1340,31 @@ impl EncryptedSingularityVaultEnvelopeV2 {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("master_password".into())))
+        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound(slot_name.into())))
+    }
+
+    fn find_pin_slot_idx(&self) -> Result<usize, VaultCryptoError> {
+        self.slots
+            .iter()
+            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }) && !s.is_destroyed())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
+            })
+            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))
+    }
+
+    /// Unlocks this V2 envelope using its `MasterPassword` KEK slot(s).
+    pub fn unseal_with_master_password(
+        &self,
+        master_password: &[u8],
+    ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
+        self.unseal_matching_slot(
+            "master_password",
+            |k| matches!(k, DekSlotKind::MasterPassword { .. }),
+            |slot| slot.unwrap_master_password(master_password),
+        )
     }
 
     /// Unlocks this V2 envelope using its `PinCode` slot bound to the 32-byte OS keychain
@@ -1351,16 +1375,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         pin: &[u8],
         device_pepper: &[u8; 32],
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let slot_idx = self
-            .slots
-            .iter()
-            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }) && !s.is_destroyed())
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
-            })
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
+        let slot_idx = self.find_pin_slot_idx()?;
         let dek = self.slots[slot_idx].unwrap_pin_code_with_pepper(pin, device_pepper)?;
         let payload = self.unseal_with_dek(&dek)?;
         Ok((payload, dek))
@@ -1375,16 +1390,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         &mut self,
         pin: &[u8],
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let slot_idx = self
-            .slots
-            .iter()
-            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }) && !s.is_destroyed())
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
-            })
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
+        let slot_idx = self.find_pin_slot_idx()?;
         #[allow(deprecated)]
         let dek = self.slots[slot_idx].unwrap_pin_code(pin)?;
         let payload = self.unseal_with_dek(&dek)?;
@@ -1396,21 +1402,11 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         &self,
         biometric_secret: &[u8],
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let mut last_err: Option<VaultCryptoError> = None;
-        for slot in self
-            .slots
-            .iter()
-            .filter(|s| matches!(s.kind, DekSlotKind::BiometricOs { .. }) && !s.is_destroyed())
-        {
-            match slot.unwrap_biometric_os(biometric_secret) {
-                Ok(dek) => {
-                    let payload = self.unseal_with_dek(&dek)?;
-                    return Ok((payload, dek));
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("biometric_os".into())))
+        self.unseal_matching_slot(
+            "biometric_os",
+            |k| matches!(k, DekSlotKind::BiometricOs { .. }),
+            |slot| slot.unwrap_biometric_os(biometric_secret),
+        )
     }
 
     /// Unlocks this V2 envelope using its 256-bit Base32 Emergency Recovery Key slot(s).
@@ -1418,21 +1414,11 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         &self,
         recovery_key_base32: &str,
     ) -> Result<(VaultPlaintextPayloadV2, DataEncryptionKey), VaultCryptoError> {
-        let mut last_err: Option<VaultCryptoError> = None;
-        for slot in self
-            .slots
-            .iter()
-            .filter(|s| matches!(s.kind, DekSlotKind::RecoveryKey256 { .. }) && !s.is_destroyed())
-        {
-            match slot.unwrap_recovery_key(recovery_key_base32) {
-                Ok(dek) => {
-                    let payload = self.unseal_with_dek(&dek)?;
-                    return Ok((payload, dek));
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| VaultCryptoError::SlotNotFound("recovery_key_256".into())))
+        self.unseal_matching_slot(
+            "recovery_key_256",
+            |k| matches!(k, DekSlotKind::RecoveryKey256 { .. }),
+            |slot| slot.unwrap_recovery_key(recovery_key_base32),
+        )
     }
 
     /// Fast master password rotation: re-wraps the existing `dek` into a fresh `MasterPassword` slot

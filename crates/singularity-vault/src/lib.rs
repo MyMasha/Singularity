@@ -186,24 +186,49 @@ impl SingularityVault {
         let _ = self.domain_index_cache.take();
     }
 
+    fn unlocked_v2_mut(&mut self) -> Result<&mut VaultPlaintextPayloadV2, String> {
+        self.unlocked_v2
+            .as_mut()
+            .ok_or_else(|| "Vault is locked".to_string())
+    }
+
+    fn domain_index(&self, v2: &VaultPlaintextPayloadV2) -> &matcher::VaultDomainIndex {
+        self.domain_index_cache
+            .get_or_init(|| matcher::VaultDomainIndex::build(&v2.items, &v2.passkeys))
+    }
+
+    fn record_generated_secret(
+        &mut self,
+        generated: GeneratedSecret,
+        kind: &str,
+        origin_hint: Option<String>,
+        now_unix: u64,
+    ) -> Result<GeneratedSecret, String> {
+        let v2 = self.unlocked_v2_mut()?;
+        v2.push_generator_history(GeneratedSecretRecord {
+            id: generate_random_hex_id("gen"),
+            secret: generated.value.clone(),
+            kind: kind.to_string(),
+            entropy_bits: generated.entropy_bits,
+            origin_hint,
+            created_at_unix: now_unix,
+        });
+        v2.bump_revision(now_unix);
+        Ok(generated)
+    }
+
     // ========================================================================
     // V1 BACKWARDS-COMPATIBLE API
     // ========================================================================
 
     pub fn credentials(&self) -> Result<&[VaultCredentialEntry], String> {
-        let v2 = self
-            .unlocked_v2
-            .as_ref()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.v2_payload()?;
         let payload = self.v1_projection_cache.get_or_init(|| v2.to_v1());
         Ok(&payload.credentials)
     }
 
     pub fn add_credential(&mut self, entry: VaultCredentialEntry) -> Result<(), String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
 
         let v2_item = VaultItem::from_v1_credential(&entry, v2.updated_at_unix);
         if let Some(existing) = v2.items.iter_mut().find(|it| it.id == entry.id) {
@@ -232,10 +257,7 @@ impl SingularityVault {
     }
 
     pub fn remove_credential(&mut self, id: &str) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let before = v2.items.len();
         v2.items.retain(|it| it.id != id);
         let removed = v2.items.len() < before;
@@ -252,10 +274,7 @@ impl SingularityVault {
         rp_id: &str,
         user_display_name: &str,
     ) -> Result<StoredPasskeyCredential, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let pk = StoredPasskeyCredential::enroll_new(rp_id, user_display_name);
         v2.passkeys.push(pk.clone());
         v2.revision = v2.revision.saturating_add(1);
@@ -480,18 +499,15 @@ impl SingularityVault {
         master_password: &[u8],
         now_unix: u64,
     ) -> Result<String, VaultCryptoError> {
-        if self.active_dek.is_none() {
-            return Err(VaultCryptoError::EncryptionFailed);
-        }
+        let active_dek = self
+            .active_dek
+            .as_ref()
+            .ok_or(VaultCryptoError::EncryptionFailed)?;
         if let Some(existing_slot) = self
             .dek_slots
             .iter()
             .find(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
         {
-            let active_dek = self
-                .active_dek
-                .as_ref()
-                .ok_or(VaultCryptoError::EncryptionFailed)?;
             let unwrapped = existing_slot.unwrap_master_password(master_password)?;
             if !constant_time_eq(unwrapped.as_bytes(), active_dek.as_bytes()) {
                 return Err(VaultCryptoError::DecryptionFailed);
@@ -610,10 +626,7 @@ impl SingularityVault {
     }
 
     pub fn upsert_item(&mut self, mut item: VaultItem, now_unix: u64) -> Result<(), String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let mut attachment_refs_changed = false;
         if let Some(existing) = v2.items.iter_mut().find(|i| i.id == item.id) {
             attachment_refs_changed = existing.attachment_ids != item.attachment_ids;
@@ -653,10 +666,7 @@ impl SingularityVault {
     }
 
     pub fn trash_item(&mut self, id: &str, now_unix: u64) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         if let Some(item) = v2.items.iter_mut().find(|i| i.id == id) {
             item.move_to_trash(now_unix);
             v2.bump_revision(now_unix);
@@ -667,10 +677,7 @@ impl SingularityVault {
     }
 
     pub fn restore_item(&mut self, id: &str, now_unix: u64) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         if let Some(item) = v2.items.iter_mut().find(|i| i.id == id) {
             item.restore_from_trash(now_unix);
             v2.bump_revision(now_unix);
@@ -681,10 +688,7 @@ impl SingularityVault {
     }
 
     pub fn delete_item_permanently(&mut self, id: &str, now_unix: u64) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let before = v2.items.len();
         v2.items.retain(|i| i.id != id);
         let removed = v2.items.len() < before;
@@ -697,10 +701,7 @@ impl SingularityVault {
     }
 
     pub fn purge_expired_trash(&mut self, now_unix: u64) -> Result<usize, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let purged = v2.purge_expired_trash(now_unix);
         if purged > 0 {
             self.invalidate_v1_projection();
@@ -713,10 +714,7 @@ impl SingularityVault {
     }
 
     pub fn upsert_folder(&mut self, mut folder: VaultFolder, now_unix: u64) -> Result<(), String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         if let Some(existing) = v2.folders.iter_mut().find(|f| f.id == folder.id) {
             folder.revision = existing.revision.saturating_add(1);
             folder.updated_at_unix = now_unix;
@@ -730,10 +728,7 @@ impl SingularityVault {
     }
 
     pub fn remove_folder(&mut self, folder_id: &str, now_unix: u64) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let before = v2.folders.len();
         v2.folders.retain(|f| f.id != folder_id);
         let removed = v2.folders.len() < before;
@@ -758,11 +753,9 @@ impl SingularityVault {
         domain_or_uri: &str,
         now_unix: u64,
     ) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
-        Ok(v2.add_never_save_domain(domain_or_uri, now_unix))
+        Ok(self
+            .unlocked_v2_mut()?
+            .add_never_save_domain(domain_or_uri, now_unix))
     }
 
     pub fn is_never_save_domain(&self, domain_or_uri: &str) -> Result<bool, String> {
@@ -779,18 +772,12 @@ impl SingularityVault {
 
     pub fn match_for_uri(&self, target_uri: &str) -> Result<Vec<UriMatchResult<'_>>, String> {
         let v2 = self.v2_payload()?;
-        let index = self
-            .domain_index_cache
-            .get_or_init(|| matcher::VaultDomainIndex::build(&v2.items, &v2.passkeys));
-        Ok(index.match_items(&v2.items, target_uri))
+        Ok(self.domain_index(v2).match_items(&v2.items, target_uri))
     }
 
     pub fn assess_uri_phishing(&self, candidate_uri: &str) -> Result<PhishingAssessment, String> {
         let v2 = self.v2_payload()?;
-        let index = self
-            .domain_index_cache
-            .get_or_init(|| matcher::VaultDomainIndex::build(&v2.items, &v2.passkeys));
-        Ok(index.assess_phishing(candidate_uri))
+        Ok(self.domain_index(v2).assess_phishing(candidate_uri))
     }
 
     pub fn search_items(
@@ -816,20 +803,7 @@ impl SingularityVault {
         now_unix: u64,
     ) -> Result<GeneratedSecret, String> {
         let generated = generate_password(cfg).map_err(|e| e.to_string())?;
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
-        v2.push_generator_history(GeneratedSecretRecord {
-            id: generate_random_hex_id("gen"),
-            secret: generated.value.clone(),
-            kind: "password".to_string(),
-            entropy_bits: generated.entropy_bits,
-            origin_hint,
-            created_at_unix: now_unix,
-        });
-        v2.bump_revision(now_unix);
-        Ok(generated)
+        self.record_generated_secret(generated, "password", origin_hint, now_unix)
     }
 
     pub fn generate_and_record_passphrase(
@@ -839,20 +813,7 @@ impl SingularityVault {
         now_unix: u64,
     ) -> Result<GeneratedSecret, String> {
         let generated = generate_passphrase(cfg).map_err(|e| e.to_string())?;
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
-        v2.push_generator_history(GeneratedSecretRecord {
-            id: generate_random_hex_id("gen"),
-            secret: generated.value.clone(),
-            kind: "passphrase".to_string(),
-            entropy_bits: generated.entropy_bits,
-            origin_hint,
-            created_at_unix: now_unix,
-        });
-        v2.bump_revision(now_unix);
-        Ok(generated)
+        self.record_generated_secret(generated, "passphrase", origin_hint, now_unix)
     }
 
     pub fn generator_history(&self) -> Result<&[GeneratedSecretRecord], String> {
@@ -949,8 +910,7 @@ impl SingularityVault {
     pub fn verify_reauth_token(&self, token_hex: &str, now_unix: u64) -> bool {
         self.reauth_guard
             .as_ref()
-            .map(|g| g.verify(token_hex, now_unix))
-            .unwrap_or(false)
+            .is_some_and(|g| g.verify(token_hex, now_unix))
     }
 
     // ========================================================================
@@ -979,10 +939,7 @@ impl SingularityVault {
             ));
         }
         let normalized_rp = validate_rp_id(rp_id)?;
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let pk = StoredPasskeyCredential::enroll_new_with_metadata(
             &normalized_rp,
             rp_name,
@@ -1013,10 +970,7 @@ impl SingularityVault {
         credential_id_hex: &str,
         now_unix: u64,
     ) -> Result<bool, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let found =
             signal_unknown_credential(&mut v2.passkeys, rp_id, credential_id_hex, now_unix)?;
         if found {
@@ -1033,10 +987,7 @@ impl SingularityVault {
         accepted_credential_ids: &[String],
         now_unix: u64,
     ) -> Result<usize, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let count = signal_all_accepted_credentials(
             &mut v2.passkeys,
             rp_id,
@@ -1059,10 +1010,7 @@ impl SingularityVault {
         new_display_name: &str,
         now_unix: u64,
     ) -> Result<usize, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let count = signal_current_user_details(
             &mut v2.passkeys,
             rp_id,
@@ -1098,10 +1046,7 @@ impl SingularityVault {
         resolution: ConflictResolution,
         now_unix: u64,
     ) -> Result<ImportApplyResult, String> {
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let res = apply_import_atomic(v2, preview, resolution, now_unix);
         self.invalidate_v1_projection();
         Ok(res)
@@ -1149,10 +1094,7 @@ impl SingularityVault {
             }
             .to_string());
         }
-        let v2 = self
-            .unlocked_v2
-            .as_mut()
-            .ok_or_else(|| "Vault is locked".to_string())?;
+        let v2 = self.unlocked_v2_mut()?;
         let (items, folders, passkeys) = import_cxf_to_vault_parts(doc, now_unix);
         let preview = importers::preview_import_from_bundle(
             &v2.items,

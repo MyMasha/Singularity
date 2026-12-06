@@ -217,45 +217,15 @@ fn domain_rule_matches(norm_host: &str, host_etld: &str, raw_rule: &str) -> bool
     host_is_or_subdomain(norm_host, &clean_rule) || host_etld == clean_rule.as_ref()
 }
 
-pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
-    if pattern.is_ascii() && text.is_ascii() {
-        let p = pattern.as_bytes();
-        let t = text.as_bytes();
-        let (mut pi, mut ti) = (0usize, 0usize);
-        let (mut star_idx, mut match_idx) = (None, 0usize);
-
-        while ti < t.len() {
-            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-                pi += 1;
-                ti += 1;
-            } else if pi < p.len() && p[pi] == b'*' {
-                star_idx = Some(pi);
-                match_idx = ti;
-                pi += 1;
-            } else if let Some(si) = star_idx {
-                pi = si + 1;
-                match_idx += 1;
-                ti = match_idx;
-            } else {
-                return false;
-            }
-        }
-        while pi < p.len() && p[pi] == b'*' {
-            pi += 1;
-        }
-        return pi == p.len();
-    }
-
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match_slice<T: Copy + PartialEq>(p: &[T], t: &[T], star: T, q: T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == q || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
@@ -267,10 +237,19 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
+}
+
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    wildcard_match_slice(&p, &t, '*', '?')
 }
 
 /// Orientation of a split container in the workspace tiling tree.
@@ -609,20 +588,13 @@ impl TabSuspensionManager {
     }
 
     pub fn tab_protection_flags(&self, tab_id: u64) -> TabProtectionFlags {
-        let mut flags = self
-            .protection_flags
+        if let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
+            return self.flags_for_tab(tab);
+        }
+        self.protection_flags
             .get(&tab_id)
             .copied()
-            .unwrap_or(TabProtectionFlags::NONE);
-        if let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
-            if tab.playing_audio {
-                flags.insert(TabProtectionFlags::AUDIO_ACTIVE);
-            }
-            if tab.pinned {
-                flags.insert(TabProtectionFlags::PINNED);
-            }
-        }
-        flags
+            .unwrap_or(TabProtectionFlags::NONE)
     }
 
     #[inline]
@@ -639,6 +611,56 @@ impl TabSuspensionManager {
             flags.insert(TabProtectionFlags::PINNED);
         }
         flags
+    }
+
+    fn suspend_tab_snapshot(
+        tab: &mut BrowserTab,
+        handle: CBrowserViewHandle,
+        reclaimed_ram_bytes: u64,
+        total_reclaimed_ram_bytes: &mut u64,
+        bridge: &ChromiumEngineBridge,
+    ) -> bool {
+        let snapshot = serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
+            .unwrap_or_default();
+        if !bridge.freeze_view(handle) {
+            return false;
+        }
+        let reclaimed_mb = u32::try_from(reclaimed_ram_bytes / (1024 * 1024)).unwrap_or(u32::MAX);
+        tab.lifecycle = TabLifecycleState::SuspendedFrozen {
+            compressed_snapshot_bytes: snapshot,
+            reclaimed_ram_mb: reclaimed_mb,
+        };
+        *total_reclaimed_ram_bytes = total_reclaimed_ram_bytes.saturating_add(reclaimed_ram_bytes);
+        true
+    }
+
+    fn restore_tab_to_foreground(
+        tab: &mut BrowserTab,
+        handle: Option<CBrowserViewHandle>,
+        bridge: Option<&ChromiumEngineBridge>,
+    ) {
+        match tab.lifecycle {
+            TabLifecycleState::SuspendedFrozen {
+                ref compressed_snapshot_bytes,
+                ..
+            } => {
+                if let Ok((_url, _title, saved_scroll)) =
+                    serde_json::from_slice::<(String, String, f64)>(compressed_snapshot_bytes)
+                {
+                    tab.scroll_position_y_px = saved_scroll;
+                }
+                if let (Some(b), Some(h)) = (bridge, handle) {
+                    let _ = b.resume_view(h);
+                }
+            }
+            TabLifecycleState::FrozenZeroCpu { .. } => {
+                if let (Some(b), Some(h)) = (bridge, handle) {
+                    let _ = b.resume_view(h);
+                }
+            }
+            TabLifecycleState::ActiveForeground | TabLifecycleState::BackgroundWarm { .. } => {}
+        }
+        tab.lifecycle = TabLifecycleState::ActiveForeground;
     }
 
     fn is_tab_entry_protected(&self, tab: &BrowserTab) -> bool {
@@ -692,8 +714,7 @@ impl TabSuspensionManager {
         ) {
             return false;
         }
-        let ok = bridge.freeze_view(handle);
-        if ok {
+        if bridge.freeze_view(handle) {
             tab.lifecycle = TabLifecycleState::FrozenZeroCpu {
                 frozen_since_unix: now_unix,
                 rss_bytes,
@@ -726,22 +747,13 @@ impl TabSuspensionManager {
         ) {
             return false;
         }
-        let snapshot = serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
-            .unwrap_or_default();
-        let ok = bridge.freeze_view(handle);
-        if ok {
-            let reclaimed_mb = u32::try_from(reclaimed_ram_bytes / (1024 * 1024)).unwrap_or(u32::MAX);
-            tab.lifecycle = TabLifecycleState::SuspendedFrozen {
-                compressed_snapshot_bytes: snapshot,
-                reclaimed_ram_mb: reclaimed_mb,
-            };
-            self.total_reclaimed_ram_bytes = self
-                .total_reclaimed_ram_bytes
-                .saturating_add(reclaimed_ram_bytes);
-            true
-        } else {
-            false
-        }
+        Self::suspend_tab_snapshot(
+            tab,
+            handle,
+            reclaimed_ram_bytes,
+            &mut self.total_reclaimed_ram_bytes,
+            bridge,
+        )
     }
 
     /// Advances idle timers by `elapsed_sec` and automatically suspends background tabs
@@ -782,24 +794,16 @@ impl TabSuspensionManager {
 
             let updated = idle_seconds.saturating_add(elapsed_sec);
             if updated >= effective_timeout {
-                let Some(handle) = self.tab_view_handle(tab_id) else {
-                    continue;
-                };
-                let tab = &mut self.tabs[idx];
-                let snapshot =
-                    serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
-                        .unwrap_or_default();
-                let ok = bridge.freeze_view(handle);
-                if ok {
-                    let reclaimed_mb: u32 = 185;
-                    tab.lifecycle = TabLifecycleState::SuspendedFrozen {
-                        compressed_snapshot_bytes: snapshot,
-                        reclaimed_ram_mb: reclaimed_mb,
-                    };
-                    self.total_reclaimed_ram_bytes = self
-                        .total_reclaimed_ram_bytes
-                        .saturating_add(u64::from(reclaimed_mb) * 1024 * 1024);
-                    newly_frozen += 1;
+                if let Some(handle) = self.tab_view_handle(tab_id) {
+                    if Self::suspend_tab_snapshot(
+                        &mut self.tabs[idx],
+                        handle,
+                        185 * 1024 * 1024,
+                        &mut self.total_reclaimed_ram_bytes,
+                        bridge,
+                    ) {
+                        newly_frozen += 1;
+                    }
                 }
             } else {
                 self.tabs[idx].lifecycle = TabLifecycleState::BackgroundWarm {
@@ -891,22 +895,13 @@ impl TabSuspensionManager {
                             default_rss_bytes
                         };
                         if let Some(handle) = self.tab_view_handle(tab_id) {
-                            let tab = &mut self.tabs[idx];
-                            let snapshot = serde_json::to_vec(&(
-                                &tab.url,
-                                &tab.title,
-                                tab.scroll_position_y_px,
-                            ))
-                            .unwrap_or_default();
-                            if bridge.freeze_view(handle) {
-                                let reclaimed_mb =
-                                    u32::try_from(reclaim / (1024 * 1024)).unwrap_or(u32::MAX);
-                                tab.lifecycle = TabLifecycleState::SuspendedFrozen {
-                                    compressed_snapshot_bytes: snapshot,
-                                    reclaimed_ram_mb: reclaimed_mb,
-                                };
-                                self.total_reclaimed_ram_bytes =
-                                    self.total_reclaimed_ram_bytes.saturating_add(reclaim);
+                            if Self::suspend_tab_snapshot(
+                                &mut self.tabs[idx],
+                                handle,
+                                reclaim,
+                                &mut self.total_reclaimed_ram_bytes,
+                                bridge,
+                            ) {
                                 discarded += 1;
                             }
                         }
@@ -928,31 +923,7 @@ impl TabSuspensionManager {
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if idx == target_idx {
-                match tab.lifecycle {
-                    TabLifecycleState::SuspendedFrozen {
-                        ref compressed_snapshot_bytes,
-                        ..
-                    } => {
-                        if let Ok((_url, _title, saved_scroll)) =
-                            serde_json::from_slice::<(String, String, f64)>(
-                                compressed_snapshot_bytes,
-                            )
-                        {
-                            tab.scroll_position_y_px = saved_scroll;
-                        }
-                        if let Some(handle) = target_handle {
-                            let _ = bridge.resume_view(handle);
-                        }
-                    }
-                    TabLifecycleState::FrozenZeroCpu { .. } => {
-                        if let Some(handle) = target_handle {
-                            let _ = bridge.resume_view(handle);
-                        }
-                    }
-                    TabLifecycleState::ActiveForeground
-                    | TabLifecycleState::BackgroundWarm { .. } => {}
-                }
-                tab.lifecycle = TabLifecycleState::ActiveForeground;
+                Self::restore_tab_to_foreground(tab, target_handle, Some(bridge));
                 self.active_tab_id = tab_id;
             } else if matches!(tab.lifecycle, TabLifecycleState::ActiveForeground) {
                 tab.lifecycle = TabLifecycleState::BackgroundWarm { idle_seconds: 0 };
@@ -1026,31 +997,7 @@ impl TabSuspensionManager {
                 let fallback_id = self.tabs[fallback_idx].tab_id;
                 let fallback_handle = self.tab_view_handle(fallback_id);
                 if let Some(fallback_tab) = self.tabs.get_mut(fallback_idx) {
-                    match fallback_tab.lifecycle {
-                        TabLifecycleState::SuspendedFrozen {
-                            ref compressed_snapshot_bytes,
-                            ..
-                        } => {
-                            if let Ok((_url, _title, saved_scroll)) =
-                                serde_json::from_slice::<(String, String, f64)>(
-                                    compressed_snapshot_bytes,
-                                )
-                            {
-                                fallback_tab.scroll_position_y_px = saved_scroll;
-                            }
-                            if let (Some(b), Some(h)) = (bridge, fallback_handle) {
-                                let _ = b.resume_view(h);
-                            }
-                        }
-                        TabLifecycleState::FrozenZeroCpu { .. } => {
-                            if let (Some(b), Some(h)) = (bridge, fallback_handle) {
-                                let _ = b.resume_view(h);
-                            }
-                        }
-                        TabLifecycleState::ActiveForeground
-                        | TabLifecycleState::BackgroundWarm { .. } => {}
-                    }
-                    fallback_tab.lifecycle = TabLifecycleState::ActiveForeground;
+                    Self::restore_tab_to_foreground(fallback_tab, fallback_handle, bridge);
                 }
                 self.active_tab_id = fallback_id;
             } else {

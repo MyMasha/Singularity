@@ -51,13 +51,7 @@ pub fn is_compressible_mime(mime_type: &str) -> bool {
         "application/x-javascript",
         "application/ecmascript",
         "application/json",
-        "application/ld+json",
-        "application/manifest+json",
         "application/xml",
-        "application/xhtml+xml",
-        "application/rss+xml",
-        "application/atom+xml",
-        "image/svg+xml",
     ];
     COMPRESSIBLE_EXACT
         .iter()
@@ -76,7 +70,7 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
 
     const HASH_BITS: usize = 12;
     const HASH_SIZE: usize = 1 << HASH_BITS;
-    let mut hash_table = vec![u32::MAX; HASH_SIZE];
+    let mut hash_table = [u32::MAX; HASH_SIZE];
 
     let mut pos = 0usize;
     let mut literals = [0u8; 128];

@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::OnceLock;
 
 /// Lifecycle state of a download item in [`DownloadManager`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,9 +342,33 @@ pub const SAFE_AUTO_OPEN_EXTENSIONS: &[&str] = &[
     "ico", "mp4", "webm", "mkv", "mov", "avi", "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus",
 ];
 
-/// Extracts a normalized lowercase file extension from a filename or path (handling trailing
-/// dots/spaces and hyphenated Windows shell extensions like `library-ms` / `searchConnector-ms`).
-pub fn extract_clean_file_extension(path_or_name: &str) -> Option<String> {
+fn dangerous_extensions_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| DANGEROUS_EXECUTABLE_EXTENSIONS.iter().copied().collect())
+}
+
+#[inline]
+fn is_dangerous_ext_clean(clean: &str) -> bool {
+    if clean.is_empty() {
+        return true;
+    }
+    if !clean.is_ascii() || clean.len() > 24 {
+        return false;
+    }
+    let set = dangerous_extensions_set();
+    if !clean.bytes().any(|b| b.is_ascii_uppercase()) {
+        return set.contains(clean);
+    }
+    let mut buf = [0u8; 24];
+    for (dst, &b) in buf.iter_mut().zip(clean.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..clean.len()])
+        .ok()
+        .is_some_and(|lower| set.contains(lower))
+}
+
+fn extract_clean_file_extension_ref(path_or_name: &str) -> Option<&str> {
     let base = path_or_name
         .trim()
         .rsplit(['/', '\\'])
@@ -358,7 +383,7 @@ pub fn extract_clean_file_extension(path_or_name: &str) -> Option<String> {
     if stem.trim().is_empty() {
         return None;
     }
-    let ext = ext_raw.trim().to_ascii_lowercase();
+    let ext = ext_raw.trim();
     if ext.is_empty()
         || ext.len() > 24
         || !ext
@@ -370,18 +395,19 @@ pub fn extract_clean_file_extension(path_or_name: &str) -> Option<String> {
     Some(ext)
 }
 
+/// Extracts a normalized lowercase file extension from a filename or path (handling trailing
+/// dots/spaces and hyphenated Windows shell extensions like `library-ms` / `searchConnector-ms`).
+pub fn extract_clean_file_extension(path_or_name: &str) -> Option<String> {
+    extract_clean_file_extension_ref(path_or_name).map(str::to_ascii_lowercase)
+}
+
 /// Returns `true` if `ext` (with or without leading `.`) is on the dangerous executable / NTLM-leak deny-list.
 pub fn is_dangerous_download_extension(ext: &str) -> bool {
     let clean = ext
         .trim()
         .trim_start_matches('.')
         .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
-    if clean.is_empty() {
-        return true;
-    }
-    DANGEROUS_EXECUTABLE_EXTENSIONS
-        .iter()
-        .any(|&d| clean.eq_ignore_ascii_case(d))
+    is_dangerous_ext_clean(clean)
 }
 
 /// Returns `true` ONLY if `ext` is on the strict passive-media/document allowlist for `auto_open`.
@@ -390,7 +416,7 @@ pub fn is_safe_auto_open_extension(ext: &str) -> bool {
         .trim()
         .trim_start_matches('.')
         .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
-    if clean.is_empty() || clean.len() > 24 || is_dangerous_download_extension(clean) {
+    if clean.is_empty() || clean.len() > 24 || is_dangerous_ext_clean(clean) {
         return false;
     }
     SAFE_AUTO_OPEN_EXTENSIONS
@@ -410,7 +436,7 @@ pub fn is_safe_auto_open_filename(path_or_name: &str) -> bool {
     if base.is_empty() || !classify_filename_danger(base).is_safe() {
         return false;
     }
-    extract_clean_file_extension(base).is_some_and(|ext| is_safe_auto_open_extension(&ext))
+    extract_clean_file_extension_ref(base).is_some_and(is_safe_auto_open_extension)
 }
 
 /// Returns `true` if directly opening `path_or_name` via OS shell (`ShellExecuteW("open", ...)`)
@@ -425,10 +451,7 @@ pub fn is_blocked_open_download_path(path_or_name: &str) -> bool {
     if base.is_empty() || !classify_filename_danger(base).is_safe() {
         return true;
     }
-    match extract_clean_file_extension(base) {
-        Some(ext) => is_dangerous_download_extension(&ext),
-        None => true,
-    }
+    extract_clean_file_extension_ref(base).is_none_or(is_dangerous_ext_clean)
 }
 
 /// Validates that a tracked download destination path is a safe absolute local drive path with
@@ -442,10 +465,6 @@ pub fn is_safe_download_destination_path(raw_path: &str) -> bool {
             .any(|b| b <= 0x1f || b == 0x7f || b == b'"')
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
     {
         return false;
     }
@@ -453,22 +472,15 @@ pub fn is_safe_download_destination_path(raw_path: &str) -> bool {
         return false;
     }
     let path = Path::new(trimmed);
-    let is_unix_rooted = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    let is_unix_rooted = trimmed.starts_with('/');
     if !path.is_absolute() && !is_unix_rooted {
         return false;
     }
     for comp in path.components() {
         match comp {
             Component::ParentDir => return false,
-            Component::Prefix(pref) => {
-                if !matches!(pref.kind(), Prefix::Disk(_)) {
-                    return false;
-                }
-            }
-            Component::Normal(seg)
-                if seg.to_string_lossy().contains(':') => {
-                    return false;
-                }
+            Component::Prefix(pref) if !matches!(pref.kind(), Prefix::Disk(_)) => return false,
+            Component::Normal(seg) if seg.to_string_lossy().contains(':') => return false,
             _ => {}
         }
     }
@@ -661,15 +673,19 @@ pub fn sanitize_filename_component(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    let base = if trimmed.is_empty() {
-        "download".to_string()
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        let mut prefixed = String::with_capacity(trimmed.len() + 1);
+        prefixed.push('_');
+        prefixed.push_str(trimmed);
+        return prefixed;
+    }
+    if trimmed.len() == out.len() {
+        out
     } else {
         trimmed.to_string()
-    };
-    if is_windows_reserved_device_name(&base) {
-        format!("_{}", base)
-    } else {
-        base
     }
 }
 
@@ -685,14 +701,42 @@ pub fn render_filename_template(
     let (stem, ext) = split_compound_filename(&clean_name);
     let clean_domain = sanitize_filename_component(domain);
     let clean_date = sanitize_filename_component(date_ymd);
+    let cat = category.as_folder_name();
 
-    let rendered = template
-        .replace("{name}", &clean_name)
-        .replace("{stem}", stem)
-        .replace("{ext}", ext)
-        .replace("{domain}", &clean_domain)
-        .replace("{date}", &clean_date)
-        .replace("{category}", category.as_folder_name());
+    let mut rendered = String::with_capacity(template.len() + clean_name.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let matched = if let Some(after) = rest.strip_prefix("{name}") {
+            rendered.push_str(&clean_name);
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix("{stem}") {
+            rendered.push_str(stem);
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix("{ext}") {
+            rendered.push_str(ext);
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix("{domain}") {
+            rendered.push_str(&clean_domain);
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix("{date}") {
+            rendered.push_str(&clean_date);
+            Some(after)
+        } else if let Some(after) = rest.strip_prefix("{category}") {
+            rendered.push_str(cat);
+            Some(after)
+        } else {
+            None
+        };
+        if let Some(after) = matched {
+            rest = after;
+        } else {
+            rendered.push('{');
+            rest = &rest[1..];
+        }
+    }
+    rendered.push_str(rest);
 
     sanitize_filename_component(&rendered)
 }
@@ -913,19 +957,8 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Classifies filename-only security hazards (Unicode bidi spoofing, double-extension
-/// masquerading, and dangerous executable/script/NTLM-leak extensions) independent of URL.
-pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
-    // 1. Unicode RLO (U+202E) / bidi override spoofing check
-    for ch in filename.chars() {
-        if is_bidi_spoofing_char(ch) {
-            return DownloadDangerLevel::DangerousUnicodeSpoofing {
-                codepoint: format!("U+{:04X}", ch as u32),
-            };
-        }
-    }
-
-    // 2. Double-extension masquerading check (e.g. `report.pdf.exe`, `photo.jpg.vbs`, `evil.exe .`)
+fn classify_filename_extensions(filename: &str) -> DownloadDangerLevel {
+    // Double-extension masquerading check (e.g. `report.pdf.exe`, `photo.jpg.vbs`, `evil.exe .`)
     let trimmed_name = filename
         .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
         .trim_start();
@@ -938,9 +971,7 @@ pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
     let has_third = rev_parts.next().is_some();
 
     if let (Some(final_ext), Some(prev_ext)) = (last_ext, second_last) {
-        let is_dangerous_exec = DANGEROUS_EXECUTABLE_EXTENSIONS
-            .iter()
-            .any(|&d| final_ext.eq_ignore_ascii_case(d));
+        let is_dangerous_exec = is_dangerous_ext_clean(final_ext);
         if has_third
             && is_dangerous_exec
             && BENIGN_DECOY_EXTENSIONS
@@ -951,7 +982,6 @@ pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
                 filename: filename.to_string(),
             };
         }
-        // 3. Potentially dangerous executable / NTLM-leak extension check
         if is_dangerous_exec {
             return DownloadDangerLevel::PotentiallyDangerousExecutable {
                 extension: final_ext.to_ascii_lowercase(),
@@ -960,6 +990,20 @@ pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
     }
 
     DownloadDangerLevel::Safe
+}
+
+/// Classifies filename-only security hazards (Unicode bidi spoofing, double-extension
+/// masquerading, and dangerous executable/script/NTLM-leak extensions) independent of URL.
+pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
+    // 1. Unicode RLO (U+202E) / bidi override spoofing check
+    if let Some(ch) = filename.chars().find(|&ch| is_bidi_spoofing_char(ch)) {
+        return DownloadDangerLevel::DangerousUnicodeSpoofing {
+            codepoint: format!("U+{:04X}", ch as u32),
+        };
+    }
+
+    // 2 & 3. Double-extension masquerading + dangerous executable / NTLM-leak extension check
+    classify_filename_extensions(filename)
 }
 
 /// Evaluates download danger across URL (when present), `filename`, AND the actual on-disk
@@ -971,18 +1015,13 @@ pub fn classify_download_danger_for_paths(
     referring_page_url: Option<&str>,
     threat_guard: Option<&ThreatGuard>,
 ) -> DownloadDangerLevel {
-    if !download_url.trim().is_empty() {
-        // `classify_download_danger` already checks `classify_filename_danger(filename)` when safe.
-        let url_verdict =
-            classify_download_danger(filename, download_url, referring_page_url, threat_guard);
-        if !url_verdict.is_safe() {
-            return url_verdict;
-        }
+    let primary = if !download_url.trim().is_empty() {
+        classify_download_danger(filename, download_url, referring_page_url, threat_guard)
     } else {
-        let name_verdict = classify_filename_danger(filename);
-        if !name_verdict.is_safe() {
-            return name_verdict;
-        }
+        classify_filename_danger(filename)
+    };
+    if !primary.is_safe() {
+        return primary;
     }
     let trimmed_dest = destination_path.trim();
     if !trimmed_dest.is_empty() {
@@ -1046,12 +1085,10 @@ pub fn classify_download_danger(
     }
 
     // 2. Unicode RLO (U+202E) / bidi override spoofing check (before mixed-content so spoofing keeps priority)
-    for ch in filename.chars() {
-        if is_bidi_spoofing_char(ch) {
-            return DownloadDangerLevel::DangerousUnicodeSpoofing {
-                codepoint: format!("U+{:04X}", ch as u32),
-            };
-        }
+    if let Some(ch) = filename.chars().find(|&ch| is_bidi_spoofing_char(ch)) {
+        return DownloadDangerLevel::DangerousUnicodeSpoofing {
+            codepoint: format!("U+{:04X}", ch as u32),
+        };
     }
 
     // 3. Mixed-content download check (HTTPS page -> cleartext HTTP download)
@@ -1067,7 +1104,7 @@ pub fn classify_download_danger(
     }
 
     // 4 & 5. Double-extension masquerading + dangerous executable/NTLM extension check
-    classify_filename_danger(filename)
+    classify_filename_extensions(filename)
 }
 
 /// Plans contiguous, non-overlapping HTTP `Range` segments covering `0..total_bytes`
@@ -1305,6 +1342,7 @@ fn apply_linux_xdg_origin_xattr(
     source_url: &str,
     referrer_url: Option<&str>,
 ) -> bool {
+    use std::borrow::Cow;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -1324,7 +1362,15 @@ fn apply_linux_xdg_origin_xattr(
     let Ok(c_attr) = CString::new("user.xdg.origin.url") else {
         return false;
     };
-    let clean_src = source_url.replace(['\r', '\n', '\0'], "");
+    fn strip_xattr_ctl(s: &str) -> Cow<'_, str> {
+        if s.contains(['\r', '\n', '\0']) {
+            Cow::Owned(s.replace(['\r', '\n', '\0'], ""))
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+
+    let clean_src = strip_xattr_ctl(source_url);
     let rc = unsafe {
         lsetxattr(
             c_path.as_ptr(),
@@ -1339,7 +1385,7 @@ fn apply_linux_xdg_origin_xattr(
     }
 
     if let Some(ref_url) = referrer_url {
-        let clean_ref = ref_url.replace(['\r', '\n', '\0'], "");
+        let clean_ref = strip_xattr_ctl(ref_url);
         if !clean_ref.is_empty() {
             if let Ok(c_ref_attr) = CString::new("user.xdg.referrer.url") {
                 let _ = unsafe {
@@ -1908,37 +1954,40 @@ impl DownloadManager {
         before - self.records.len()
     }
 
-    pub fn set_auto_open(&mut self, id: u64, auto_open: bool) -> bool {
-        if let Some(rec) = self.records.iter_mut().find(|r| r.id == id) {
-            if auto_open {
-                let recomputed = classify_download_danger_for_paths(
-                    &rec.filename,
-                    &rec.destination_path,
-                    &rec.url,
-                    rec.referring_page_url.as_deref(),
-                    None,
-                );
-                if !recomputed.is_safe()
-                    && (!rec.danger_level.should_auto_block() || recomputed.should_auto_block())
-                {
-                    rec.danger_level = recomputed;
-                }
-                let dest_ok = rec.destination_path.trim().is_empty()
-                    || (is_safe_download_destination_path(&rec.destination_path)
-                        && is_safe_auto_open_filename(&rec.destination_path));
-                if !rec.danger_level.is_safe()
-                    || !is_safe_auto_open_filename(&rec.filename)
-                    || !dest_ok
-                {
-                    rec.auto_open = false;
-                    return false;
-                }
-            }
-            rec.auto_open = auto_open;
-            true
-        } else {
-            false
+    fn recompute_record_danger(rec: &mut DownloadRecord) {
+        let recomputed = classify_download_danger_for_paths(
+            &rec.filename,
+            &rec.destination_path,
+            &rec.url,
+            rec.referring_page_url.as_deref(),
+            None,
+        );
+        if !recomputed.is_safe()
+            && (!rec.danger_level.should_auto_block() || recomputed.should_auto_block())
+        {
+            rec.danger_level = recomputed;
         }
+    }
+
+    pub fn set_auto_open(&mut self, id: u64, auto_open: bool) -> bool {
+        let Some(rec) = self.records.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        if auto_open {
+            Self::recompute_record_danger(rec);
+            let dest_ok = rec.destination_path.trim().is_empty()
+                || (is_safe_download_destination_path(&rec.destination_path)
+                    && is_safe_auto_open_filename(&rec.destination_path));
+            if !rec.danger_level.is_safe()
+                || !is_safe_auto_open_filename(&rec.filename)
+                || !dest_ok
+            {
+                rec.auto_open = false;
+                return false;
+            }
+        }
+        rec.auto_open = auto_open;
+        true
     }
 
     pub fn export_records(&self) -> Vec<DownloadRecord> {
@@ -1963,18 +2012,7 @@ impl DownloadManager {
             {
                 rec.destination_path.clear();
             }
-            let recomputed = classify_download_danger_for_paths(
-                &rec.filename,
-                &rec.destination_path,
-                &rec.url,
-                rec.referring_page_url.as_deref(),
-                None,
-            );
-            if !recomputed.is_safe()
-                && (!rec.danger_level.should_auto_block() || recomputed.should_auto_block())
-            {
-                rec.danger_level = recomputed;
-            }
+            Self::recompute_record_danger(rec);
             if rec.auto_open
                 && (!rec.danger_level.is_safe()
                     || !is_safe_auto_open_filename(&rec.filename)
@@ -2150,30 +2188,19 @@ impl DownloadSpeedEstimator {
             self.was_paused = true;
             return 0;
         }
-        if self.was_paused {
-            // Just resumed: discard pause duration and anchor cleanly at current byte offset.
-            self.reset();
-            if received_bytes > 0 {
-                self.samples.push_back((now_ms, received_bytes));
-                self.last_advance_ms = now_ms;
-                self.last_bytes = received_bytes;
-            }
-            return 0;
-        }
-        if received_bytes < self.last_bytes {
-            // Server retry / restart from an earlier byte offset.
+        if self.was_paused || received_bytes < self.last_bytes {
+            // Just resumed or restarted from an earlier byte offset: reset and re-anchor cleanly.
             self.reset();
         }
 
         if self.samples.is_empty() {
             // Wait until actual payload bytes arrive so Save-As dialog / TLS / redirect idle time
             // never pollutes the transfer window.
-            if received_bytes == 0 {
-                return 0;
+            if received_bytes > 0 {
+                self.samples.push_back((now_ms, received_bytes));
+                self.last_advance_ms = now_ms;
+                self.last_bytes = received_bytes;
             }
-            self.samples.push_back((now_ms, received_bytes));
-            self.last_advance_ms = now_ms;
-            self.last_bytes = received_bytes;
             return 0;
         }
 

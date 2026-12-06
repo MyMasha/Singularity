@@ -793,12 +793,12 @@ pub fn signal_unknown_credential(
     now_unix: u64,
 ) -> Result<bool, String> {
     let normalized_rp = validate_rp_id(rp_id)?;
-    let target_id = credential_id_hex.trim().to_ascii_lowercase();
+    let target_id = credential_id_hex.trim();
     let mut found = false;
 
     for pk in passkeys.iter_mut() {
         if pk.rp_id.eq_ignore_ascii_case(&normalized_rp)
-            && pk.credential_id_hex.eq_ignore_ascii_case(&target_id)
+            && pk.credential_id_hex.eq_ignore_ascii_case(target_id)
             && pk.trashed_at.is_none()
         {
             pk.trashed_at = Some(now_unix);
@@ -826,7 +826,7 @@ pub fn signal_all_accepted_credentials(
     now_unix: u64,
 ) -> Result<usize, String> {
     let normalized_rp = validate_rp_id(rp_id)?;
-    let target_handle = user_handle_hex.trim().to_ascii_lowercase();
+    let target_handle = user_handle_hex.trim();
     let accepted: HashSet<String> = accepted_credential_ids_hex
         .iter()
         .map(|id| id.trim().to_ascii_lowercase())
@@ -835,7 +835,7 @@ pub fn signal_all_accepted_credentials(
     let mut trashed_count = 0usize;
     for pk in passkeys.iter_mut() {
         if pk.rp_id.eq_ignore_ascii_case(&normalized_rp)
-            && pk.user_handle_hex.eq_ignore_ascii_case(&target_handle)
+            && pk.user_handle_hex.eq_ignore_ascii_case(target_handle)
             && pk.trashed_at.is_none()
         {
             let is_accepted = if pk.credential_id_hex.bytes().all(|b| !b.is_ascii_uppercase()) {
@@ -871,12 +871,12 @@ pub fn signal_current_user_details(
     now_unix: u64,
 ) -> Result<usize, String> {
     let normalized_rp = validate_rp_id(rp_id)?;
-    let target_handle = user_handle_hex.trim().to_ascii_lowercase();
+    let target_handle = user_handle_hex.trim();
 
     let mut updated = 0usize;
     for pk in passkeys.iter_mut() {
         if pk.rp_id.eq_ignore_ascii_case(&normalized_rp)
-            && pk.user_handle_hex.eq_ignore_ascii_case(&target_handle)
+            && pk.user_handle_hex.eq_ignore_ascii_case(target_handle)
             && pk.trashed_at.is_none()
         {
             pk.user_name = new_user_name.to_string();
