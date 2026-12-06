@@ -141,7 +141,11 @@ def download_with_hashes(url: str, dest: Path) -> tuple[str, str, int]:
             sha1 = hashlib.sha1()
             total = 0
             with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
-                content_len = int(resp.headers.get("Content-Length") or 0)
+                raw_cl = resp.headers.get("Content-Length")
+                try:
+                    content_len = int(raw_cl) if raw_cl else 0
+                except ValueError:
+                    content_len = 0
                 last_pct = -10
                 while True:
                     chunk = resp.read(1024 * 1024)
@@ -158,6 +162,10 @@ def download_with_hashes(url: str, dest: Path) -> tuple[str, str, int]:
                             print(
                                 f"[INFO]   {pct}% ({total / 1048576:.1f} / {content_len / 1048576:.1f} MB)"
                             )
+                if content_len > 0 and total != content_len:
+                    raise RuntimeError(
+                        f"Truncated download: received {total} bytes, expected {content_len}"
+                    )
             return sha256.hexdigest(), sha1.hexdigest(), total
         except Exception as exc:
             last_err = exc
@@ -248,7 +256,7 @@ def stage_sdk(cef_dir: Path) -> int:
         zip_path = tmp_path / "cef_binary_7871_windows_x64.zip"
         got_sha256, got_sha1, total_bytes = download_with_hashes(OBS_CEF_URL, zip_path)
         print(f"[INFO] Downloaded {total_bytes / 1048576:.2f} MB (SHA-256: {got_sha256})")
-        if got_sha256.lower() != OBS_CEF_SHA256.lower():
+        if not hmac.compare_digest(got_sha256.lower(), OBS_CEF_SHA256.lower()):
             raise RuntimeError(
                 f"SHA-256 mismatch for {OBS_CEF_URL}: expected {OBS_CEF_SHA256}, got {got_sha256}"
             )
@@ -327,8 +335,10 @@ def stage_sdk(cef_dir: Path) -> int:
 
         if cef_dir.is_symlink():
             cef_dir.unlink()
-        elif cef_dir.exists():
+        elif cef_dir.is_dir():
             shutil.rmtree(cef_dir)
+        elif cef_dir.exists():
+            cef_dir.unlink()
         shutil.move(str(staging), str(cef_dir))
 
     print_staged_summary(cef_dir)
@@ -337,9 +347,9 @@ def stage_sdk(cef_dir: Path) -> int:
 
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1].strip():
-        target_dir = Path(sys.argv[1].strip())
+        target_dir = Path(os.path.abspath(sys.argv[1].strip()))
     elif os.environ.get("CEF_PATH", "").strip():
-        target_dir = Path(os.environ["CEF_PATH"].strip())
+        target_dir = Path(os.path.abspath(os.environ["CEF_PATH"].strip()))
     else:
         print("Usage: prepare-cef-win64.py <CEF_PATH>", file=sys.stderr)
         return 2

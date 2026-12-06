@@ -8,13 +8,13 @@ RAW_VER="${2:?Missing version (e.g. 1.0.0)}"
 OUT_DIR="${3:?Missing output directory}"
 
 VERSION="${RAW_VER#v}"
-if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*|\.[0-9A-Za-z]+)?$ ]]; then
   echo "[ERROR] Invalid version '${RAW_VER}' (expected X.Y.Z or X.Y.Z-prerelease)." >&2
   exit 1
 fi
 RPM_VERSION="${VERSION//-/\~}"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 ICON_SRC="${REPO_ROOT}/assets/logo.png"
 
 if [ ! -f "${BIN_PATH}" ]; then
@@ -54,13 +54,13 @@ build_deb() {
     "${pkg_root}/usr/share/applications" \
     "${pkg_root}/usr/share/icons/hicolor/512x512/apps"
 
-  install -m 0755 "${BIN_PATH}" "${pkg_root}/usr/bin/singularity"
+  install -m 0755 -- "${BIN_PATH}" "${pkg_root}/usr/bin/singularity"
   printf '%s' "${DESKTOP_ENTRY}" > "${pkg_root}/usr/share/applications/singularity.desktop"
   chmod 0644 "${pkg_root}/usr/share/applications/singularity.desktop"
-  install -m 0644 "${ICON_SRC}" "${pkg_root}/usr/share/icons/hicolor/512x512/apps/singularity.png"
+  install -m 0644 -- "${ICON_SRC}" "${pkg_root}/usr/share/icons/hicolor/512x512/apps/singularity.png"
 
   local installed_kb
-  installed_kb="$(du -sk "${pkg_root}/usr" | awk '{print $1}')"
+  installed_kb="$(du -sk -- "${pkg_root}/usr" | awk '{print $1}')"
 
   cat > "${pkg_root}/DEBIAN/control" <<EOF
 Package: singularity-browser
@@ -113,12 +113,12 @@ extension support. Built as a self-contained static x86_64 package for Bazzite
 and Fedora Atomic desktops.
 
 %install
-mkdir -p %{buildroot}/usr/bin
-mkdir -p %{buildroot}/usr/share/applications
-mkdir -p %{buildroot}/usr/share/icons/hicolor/512x512/apps
-install -m 0755 %{_sourcedir}/singularity %{buildroot}/usr/bin/singularity
-install -m 0644 %{_sourcedir}/singularity.desktop %{buildroot}/usr/share/applications/singularity.desktop
-install -m 0644 %{_sourcedir}/singularity.png %{buildroot}/usr/share/icons/hicolor/512x512/apps/singularity.png
+mkdir -p "%{buildroot}/usr/bin"
+mkdir -p "%{buildroot}/usr/share/applications"
+mkdir -p "%{buildroot}/usr/share/icons/hicolor/512x512/apps"
+install -m 0755 "%{_sourcedir}/singularity" "%{buildroot}/usr/bin/singularity"
+install -m 0644 "%{_sourcedir}/singularity.desktop" "%{buildroot}/usr/share/applications/singularity.desktop"
+install -m 0644 "%{_sourcedir}/singularity.png" "%{buildroot}/usr/share/icons/hicolor/512x512/apps/singularity.png"
 
 %files
 /usr/bin/singularity
@@ -132,12 +132,12 @@ EOF
     --define "_tmppath ${rpm_top}/tmp" \
     -bb "${rpm_top}/SPECS/singularity-browser.spec"
   local built_rpm
-  built_rpm="$(find "${rpm_top}/RPMS" -name '*.rpm' | head -n 1)"
+  built_rpm="$(find "${rpm_top}/RPMS" -type f -name '*.rpm' -print -quit)"
   if [ -z "${built_rpm}" ] || [ ! -f "${built_rpm}" ]; then
     echo "[ERROR] rpmbuild did not produce an .rpm package" >&2
     exit 1
   fi
-  cp "${built_rpm}" "${out_file}"
+  cp -- "${built_rpm}" "${out_file}"
   echo "[OK] Built ${out_file}"
 }
 

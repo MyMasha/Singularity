@@ -22,6 +22,7 @@ fn read_repo_file(manifest_rel: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest_rel);
     std::fs::read_to_string(&full)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", full.display(), e))
+        .replace("\r\n", "\n")
 }
 
 fn server_src() -> &'static str {
