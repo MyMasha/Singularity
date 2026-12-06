@@ -848,9 +848,11 @@ fn is_safe_non_unc_local_image_path(raw: &str) -> Option<PathBuf> {
     }
     let p = Path::new(trimmed);
     let mut saw_disk_prefix = false;
+    let mut saw_root_dir = false;
     for comp in p.components() {
         match comp {
             std::path::Component::ParentDir => return None,
+            std::path::Component::RootDir => saw_root_dir = true,
             std::path::Component::Prefix(pref) => {
                 if matches!(pref.kind(), std::path::Prefix::Disk(_)) {
                     saw_disk_prefix = true;
@@ -861,7 +863,11 @@ fn is_safe_non_unc_local_image_path(raw: &str) -> Option<PathBuf> {
             _ => {}
         }
     }
-    if !saw_disk_prefix {
+    if !saw_disk_prefix || !saw_root_dir {
+        return None;
+    }
+    // Reject NTFS alternate data streams after drive colon (e.g. `C:\dir\file.txt:evil.png`).
+    if trimmed.get(2..).is_some_and(|rest| rest.contains(':')) {
         return None;
     }
     Some(p.to_path_buf())
@@ -1444,14 +1450,14 @@ fn unwrap_single_redirect_hop(url: &str) -> RedirectHopResult {
         return RedirectHopResult::NotARedirector;
     };
     let after_auth = rest
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|idx| &rest[idx..])
         .unwrap_or("");
     let before_frag = after_auth.split('#').next().unwrap_or("");
     let Some((raw_path, query)) = before_frag.split_once('?') else {
         return RedirectHopResult::NotARedirector;
     };
-    let path_lower = raw_path.to_ascii_lowercase();
+    let path_lower = raw_path.replace('\\', "/").to_ascii_lowercase();
 
     if (host == "bing.com" || host == "www.bing.com") && path_lower == "/ck/a" {
         let Some(raw_u) = find_query_param(query, &["u"]) else {
@@ -1655,9 +1661,10 @@ wrap_v8_handler! {
                             && frame
                                 .browser()
                                 .map(|b| {
+                                    let bid = b.identifier();
                                     RENDERER_CONFIGS.with(|map| {
                                         map.borrow()
-                                            .get(&b.identifier())
+                                            .get(&bid)
                                             .is_some_and(|cfg| {
                                                 cfg.is_ui
                                                     && is_exact_local_ui_origin(
@@ -1721,8 +1728,9 @@ wrap_v8_handler! {
                                     && frame
                                         .browser()
                                         .map(|b| {
+                                            let bid = b.identifier();
                                             RENDERER_CONFIGS.with(|map| {
-                                                map.borrow().get(&b.identifier()).is_some_and(
+                                                map.borrow().get(&bid).is_some_and(
                                                     |cfg| cfg.is_ext_popup && !cfg.is_ui,
                                                 )
                                             })
@@ -1769,12 +1777,14 @@ wrap_v8_handler! {
             if fn_name != "__sg_pw_report" {
                 return 0;
             }
-            let payload = arguments
-                .and_then(|args| args.first())
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_string() != 0)
-                .map(|v| cef_str_userfree(v.string_value()))
-                .unwrap_or_default();
+            let payload = Zeroizing::new(
+                arguments
+                    .and_then(|args| args.first())
+                    .and_then(|v| v.as_ref())
+                    .filter(|v| v.is_string() != 0)
+                    .map(|v| cef_str_userfree(v.string_value()))
+                    .unwrap_or_default(),
+            );
             if !payload.is_empty() && payload.len() <= 8_192 {
                 if let Some(ctx) = v8_context_get_current_context() {
                     if let Some(frame) = ctx.frame() {
@@ -1785,8 +1795,9 @@ wrap_v8_handler! {
                                 && frame
                                     .browser()
                                     .map(|b| {
+                                        let bid = b.identifier();
                                         RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                            map.borrow().get(&bid).is_some_and(|cfg| {
                                                 !cfg.is_ui
                                                     && !cfg.is_ext_popup
                                                     && (cfg.ui_port == 0
@@ -1855,8 +1866,9 @@ wrap_v8_handler! {
                                 && frame
                                     .browser()
                                     .map(|b| {
+                                        let bid = b.identifier();
                                         RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                            map.borrow().get(&bid).is_some_and(|cfg| {
                                                 !cfg.is_ui
                                                     && !cfg.is_ext_popup
                                                     && (cfg.ui_port == 0
@@ -1934,8 +1946,9 @@ wrap_v8_handler! {
                                 && frame
                                     .browser()
                                     .map(|b| {
+                                        let bid = b.identifier();
                                         RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&b.identifier()).is_some_and(|cfg| {
+                                            map.borrow().get(&bid).is_some_and(|cfg| {
                                                 !cfg.is_ui
                                                     && !cfg.is_ext_popup
                                                     && (cfg.ui_port == 0
@@ -2699,7 +2712,8 @@ wrap_render_process_handler! {
                 return;
             }
             let is_main = frame.is_main() != 0;
-            let cfg_opt = RENDERER_CONFIGS.with(|map| map.borrow().get(&browser.identifier()).cloned());
+            let bid = browser.identifier();
+            let cfg_opt = RENDERER_CONFIGS.with(|map| map.borrow().get(&bid).cloned());
             let Some(cfg) = cfg_opt else {
                 return;
             };
@@ -3283,6 +3297,9 @@ impl CefRuntimeGuard {
 impl Drop for CefRuntimeGuard {
     fn drop(&mut self) {
         if self._initialized {
+            // Release all thread-local CEF FFI callback wrappers BEFORE `cef::shutdown()`
+            // so none drop at thread exit after `libcef.dll` has torn down.
+            drain_cef_thread_local_callbacks();
             shutdown();
         }
         // Release the Windows sandbox context STRICTLY after `cef::shutdown()`.
@@ -3806,6 +3823,7 @@ pub fn open_cef_browser_count() -> usize {
 /// Pumps CEF's external message loop until all closing child browsers complete `on_before_close`
 /// (up to `timeout`) so `cef::shutdown()` never hits Chromium's open-browser teardown assertion.
 pub fn drain_browsers_before_shutdown(timeout: std::time::Duration) -> usize {
+    drain_cef_thread_local_callbacks();
     if let Some(mgr) = cookie_manager_get_global_manager(None) {
         let _ = mgr.flush_store(None);
     }
@@ -3832,13 +3850,14 @@ pub(crate) fn is_legitimate_oauth_popup_url(url: &str) -> bool {
         return false;
     };
     let after_auth = rest
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|idx| &rest[idx..])
         .unwrap_or("/");
     let path_lower = after_auth
         .split(['?', '#'])
         .next()
         .unwrap_or("/")
+        .replace('\\', "/")
         .to_ascii_lowercase();
 
     match host.as_str() {
@@ -3878,13 +3897,14 @@ pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool
         return false;
     }
     let after_auth = rest
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|idx| &rest[idx..])
         .unwrap_or("/");
     let path_lower = after_auth
         .split(['?', '#'])
         .next()
         .unwrap_or("/")
+        .replace('\\', "/")
         .to_ascii_lowercase();
 
     if path_lower == "/connect/google"
@@ -4115,6 +4135,7 @@ wrap_life_span_handler! {
             if target_disposition == WindowOpenDisposition::NEW_PICTURE_IN_PICTURE
                 && !self.cfg.is_ui
                 && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                && !self.cfg.is_blocked_by_kill_switch(&url)
             {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
@@ -4190,8 +4211,10 @@ wrap_life_span_handler! {
                 }
                 return 0;
             }
-            if !self.cfg.is_ui && parse_http_host_port(&url).is_some()
+            if !self.cfg.is_ui
+                && parse_http_host_port(&url).is_some()
                 && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                && !self.cfg.is_blocked_by_kill_switch(&url)
             {
                 let background = !is_explicit_popup
                     && (target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
@@ -4464,7 +4487,11 @@ wrap_display_handler! {
             }
             (self.cfg.sink)(CefCallbackEvent::LoadingProgress {
                 tab_id: self.cfg.tab_id,
-                progress: progress.clamp(0.0, 1.0),
+                progress: if progress.is_finite() {
+                    progress.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             });
         }
 
@@ -4596,7 +4623,9 @@ wrap_load_handler! {
                 return;
             }
             let u = cef_str_userfree(frame.url());
-            if u.starts_with("https://") || u.starts_with("http://") {
+            if starts_with_ignore_ascii_case(&u, "https://")
+                || starts_with_ignore_ascii_case(&u, "http://")
+            {
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
                     tab_id: self.cfg.tab_id,
                     url: u.clone(),
@@ -5252,12 +5281,15 @@ wrap_request_handler! {
                 }
                 crate::server::ExternalProtocolVerdict::NotExternal => {}
             }
+            if is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                || self.cfg.is_blocked_by_kill_switch(&url)
+            {
+                return 1;
+            }
             if target_disposition == WindowOpenDisposition::CURRENT_TAB {
                 return 0;
             }
-            if parse_http_host_port(&url).is_some()
-                && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
-            {
+            if parse_http_host_port(&url).is_some() {
                 let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                     || is_ctrl_or_mbutton_down_cef();
                 (self.cfg.sink)(CefCallbackEvent::OpenNewTab {
@@ -5407,6 +5439,9 @@ pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
 }
 
 fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
@@ -5418,9 +5453,11 @@ fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
     }
     let p = Path::new(trimmed);
     let mut saw_disk_prefix = false;
+    let mut saw_root_dir = false;
     for comp in p.components() {
         match comp {
             std::path::Component::ParentDir => return None,
+            std::path::Component::RootDir => saw_root_dir = true,
             std::path::Component::Prefix(pref) => {
                 if matches!(pref.kind(), std::path::Prefix::Disk(_)) {
                     saw_disk_prefix = true;
@@ -5431,19 +5468,35 @@ fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
             _ => {}
         }
     }
-    if !saw_disk_prefix {
+    if !saw_disk_prefix || !saw_root_dir {
         return None;
     }
     // Reject NTFS alternate data streams after drive colon (`C:\dir:stream`).
-    if trimmed.len() > 2 && trimmed[2..].contains(':') {
+    if trimmed.get(2..).is_some_and(|rest| rest.contains(':')) {
         return None;
     }
-    if std::fs::create_dir_all(p).is_err() {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(p).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    match std::fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_dir()
+            {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(p).is_err() {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(p).ok()?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_dir()
+            {
+                return None;
+            }
+        }
+        Err(_) => return None,
     }
     Some(p.to_path_buf())
 }
@@ -6568,6 +6621,29 @@ wrap_permission_handler! {
     }
 }
 
+/// Drains and releases all thread-local CEF FFI callbacks (`PENDING_PERMISSION_PROMPTS` and
+/// `ACTIVE_DOWNLOAD_CALLBACKS`) OUTSIDE any `RefCell` borrow so zero CEF refcounted objects
+/// survive across `cef::shutdown()` (preventing shutdown assertions and thread-exit UAF crashes).
+fn drain_cef_thread_local_callbacks() {
+    let pending_prompts: Vec<PendingCefPermissionPrompt> = PENDING_PERMISSION_PROMPTS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, entry)| entry).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    dismiss_permission_prompts_unlocked(pending_prompts);
+
+    let pending_downloads: Vec<DownloadItemCallback> = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, cb)| cb).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    drop(pending_downloads);
+}
+
 wrap_client! {
     struct SingularityCefClient {
         cfg: ClientConfig,
@@ -6914,7 +6990,7 @@ wrap_client! {
             let Some(frame) = frame else {
                 return 1;
             };
-            if frame.is_main() == 0 {
+            if frame.is_valid() == 0 || frame.is_main() == 0 {
                 return 1;
             }
             let frame_url = cef_str_userfree(frame.url());
@@ -6979,8 +7055,8 @@ impl CefBrowserHandle {
                 core::ptr::null_mut(),
                 x,
                 y,
-                w.max(1) as i32,
-                h.max(1) as i32,
+                w.clamp(1, i32::MAX as u32) as i32,
+                h.clamp(1, i32::MAX as u32) as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -7106,7 +7182,11 @@ impl CefBrowserHandle {
     pub fn zoom_step(&self, delta: f64) -> i32 {
         if let Some(host) = self.browser.host() {
             let cur = host.zoom_level();
-            let mut next = (cur + delta).clamp(-4.0, 5.0);
+            let safe_cur = if cur.is_finite() { cur.clamp(-4.0, 5.0) } else { 0.0 };
+            if !delta.is_finite() {
+                return (1.2_f64.powf(safe_cur) * 100.0).round() as i32;
+            }
+            let mut next = (safe_cur + delta).clamp(-4.0, 5.0);
             if next.abs() < 0.05 {
                 next = 0.0;
             }
@@ -7124,6 +7204,9 @@ impl CefBrowserHandle {
     }
 
     pub fn set_zoom_level(&self, zoom_level: f64) {
+        if !zoom_level.is_finite() {
+            return;
+        }
         if let Some(host) = self.browser.host() {
             host.set_zoom_level(zoom_level.clamp(-8.0, 9.0));
         }
@@ -7197,8 +7280,8 @@ impl CefBrowserHandle {
                     let r = Rect {
                         x,
                         y,
-                        width: w.max(1) as i32,
-                        height: h.max(1) as i32,
+                        width: w.clamp(1, i32::MAX as u32) as i32,
+                        height: h.clamp(1, i32::MAX as u32) as i32,
                     };
                     WindowInfo {
                         runtime_style: RuntimeStyle::ALLOY,
@@ -7326,8 +7409,8 @@ fn spawn_cef_child_browser_inner(
     let rect = Rect {
         x,
         y,
-        width: width.max(1) as i32,
-        height: height.max(1) as i32,
+        width: width.clamp(1, i32::MAX as u32) as i32,
+        height: height.clamp(1, i32::MAX as u32) as i32,
     };
     let mut window_info = WindowInfo {
         runtime_style: RuntimeStyle::ALLOY,
@@ -7641,9 +7724,9 @@ wrap_cookie_visitor! {
                             deleted = true;
                             if let Ok(mut st) = self.fin.stats.lock() {
                                 match kind {
-                                    CookieThreatKind::Tracker => st.0 += 1,
-                                    CookieThreatKind::Advertising => st.1 += 1,
-                                    CookieThreatKind::Malicious => st.2 += 1,
+                                    CookieThreatKind::Tracker => st.0 = st.0.saturating_add(1),
+                                    CookieThreatKind::Advertising => st.1 = st.1.saturating_add(1),
+                                    CookieThreatKind::Malicious => st.2 = st.2.saturating_add(1),
                                 }
                             }
                         }
@@ -7878,12 +7961,17 @@ struct HydrateFinalize {
     seen: Mutex<HydrateSeenSets>,
     manager: CookieManager,
     visit_done: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
     pending_sets: Arc<AtomicUsize>,
     hydrated_count: Arc<AtomicUsize>,
 }
 
 impl Drop for HydrateFinalize {
     fn drop(&mut self) {
+        if self.aborted.load(Ordering::Acquire) {
+            self.visit_done.store(true, Ordering::Release);
+            return;
+        }
         let sessions = self
             .shared_shell
             .lock()
@@ -8232,12 +8320,17 @@ pub(crate) fn is_google_cookie_mismatch_url(url: &str) -> bool {
         return false;
     };
     let after_auth = rest
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|idx| &rest[idx..])
         .unwrap_or("/");
-    let path = after_auth.split(['?', '#']).next().unwrap_or("/");
-    path.eq_ignore_ascii_case("/cookiemismatch")
-        || starts_with_ignore_ascii_case(path, "/cookiemismatch/")
+    let raw_path = after_auth.split(['?', '#']).next().unwrap_or("/");
+    let path_norm: Cow<'_, str> = if raw_path.contains('\\') {
+        Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw_path)
+    };
+    path_norm.eq_ignore_ascii_case("/cookiemismatch")
+        || starts_with_ignore_ascii_case(&path_norm, "/cookiemismatch/")
 }
 
 /// Picks the best login/destination URL to reload after recovering from `accounts.google.com/CookieMismatch`.
@@ -8554,8 +8647,10 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 
-    let mut total_repaired =
-        visitor_deleted.load(Ordering::Acquire) + cb_deleted.load(Ordering::Acquire);
+    let pass2_cb_deleted = cb_deleted.load(Ordering::Acquire);
+    let mut total_repaired = visitor_deleted
+        .load(Ordering::Acquire)
+        .saturating_add(pass2_cb_deleted);
 
     // Fallback for residual partitioned duplicates not matched by `delete_cookies(url, name)`:
     // remove exact `(domain, name, path)` rows via a second `visit_all_cookies` pass.
@@ -8564,7 +8659,7 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
         .ok()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if !residual.is_empty() && total_repaired == 0 && start.elapsed() < timeout {
+    if !residual.is_empty() && pass2_cb_deleted == 0 && start.elapsed() < timeout {
         let targets: HashSet<(String, String, String)> = residual
             .into_iter()
             .map(|c| {
@@ -8592,13 +8687,14 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
                 fin,
             );
             if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+                drop(visitor);
                 while !pass2_done.load(Ordering::Acquire) && start.elapsed() < timeout {
                     pump_cef_message_loop();
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
         }
-        total_repaired += pass2_deleted.load(Ordering::Acquire);
+        total_repaired = total_repaired.saturating_add(pass2_deleted.load(Ordering::Acquire));
     }
 
     if total_repaired > 0 {
@@ -8652,13 +8748,14 @@ pub fn recover_google_cookie_mismatch_cef_sync(
         let mut visitor =
             SingularityGoogleAccountsLoginPurgeVisitor::new(Arc::clone(&purge_deleted), fin);
         if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
+            drop(visitor);
             while !purge_done.load(Ordering::Acquire) && start.elapsed() < timeout {
                 pump_cef_message_loop();
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
     }
-    removed += purge_deleted.load(Ordering::Acquire);
+    removed = removed.saturating_add(purge_deleted.load(Ordering::Acquire));
 
     // 2. Also delete the critical Google auth cookies matching `https://accounts.google.com/`
     //    so a stale/mismatched `.google.com` `SID` pair can never keep triggering `CookieMismatch`.
@@ -8696,7 +8793,7 @@ pub fn recover_google_cookie_mismatch_cef_sync(
         pump_cef_message_loop();
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    removed += cb_deleted.load(Ordering::Acquire);
+    removed = removed.saturating_add(cb_deleted.load(Ordering::Acquire));
 
     if start.elapsed() < timeout {
         let flushed = Arc::new(AtomicBool::new(false));
@@ -8733,6 +8830,7 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
     };
 
     let visit_done = Arc::new(AtomicBool::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
     let pending_sets = Arc::new(AtomicUsize::new(0));
     let hydrated_count = Arc::new(AtomicUsize::new(0));
 
@@ -8742,12 +8840,14 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
             seen: Mutex::new(HydrateSeenSets::default()),
             manager: mgr.clone(),
             visit_done: Arc::clone(&visit_done),
+            aborted: Arc::clone(&aborted),
             pending_sets: Arc::clone(&pending_sets),
             hydrated_count: Arc::clone(&hydrated_count),
         });
         let mut visitor = SingularityHydrateCollector::new(fin);
         let ok = mgr.visit_all_cookies(Some(&mut visitor));
         if ok == 0 {
+            aborted.store(true, Ordering::Release);
             return 0;
         }
     }
@@ -8859,7 +8959,6 @@ pub fn clear_all_cookies_cef() {
 }
 
 struct CookieListFinalize {
-    grouped: Mutex<std::collections::BTreeMap<String, Vec<crate::api_v3::CookieMetadataItem>>>,
     done: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -8877,7 +8976,8 @@ impl Drop for CookieListFinalize {
 // SECURITY: NEVER reads `c.value`; only collects domain, name, path, flags, and expiry.
 wrap_cookie_visitor! {
     struct SingularityCookieVisitor {
-        fin: Arc<CookieListFinalize>,
+        grouped: Arc<Mutex<std::collections::BTreeMap<String, Vec<crate::api_v3::CookieMetadataItem>>>>,
+        _fin: Arc<CookieListFinalize>,
     }
 
     impl CookieVisitor {
@@ -8928,7 +9028,7 @@ wrap_cookie_visitor! {
                     same_site,
                     expires_unix,
                 };
-                if let Ok(mut map) = self.fin.grouped.lock() {
+                if let Ok(mut map) = self.grouped.lock() {
                     map.entry(group_domain).or_default().push(item);
                 }
             }
@@ -9080,19 +9180,21 @@ pub fn list_cookies_metadata_cef_sync(
         return Vec::new();
     };
     let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let grouped = Arc::new(Mutex::new(std::collections::BTreeMap::<
+        String,
+        Vec<crate::api_v3::CookieMetadataItem>,
+    >::new()));
     let fin = Arc::new(CookieListFinalize {
-        grouped: Mutex::new(std::collections::BTreeMap::new()),
         done: Arc::clone(&done),
     });
-    let fin_reader = Arc::clone(&fin);
-    let mut visitor = SingularityCookieVisitor::new(fin);
+    let mut visitor = SingularityCookieVisitor::new(Arc::clone(&grouped), fin);
     if mgr.visit_all_cookies(Some(&mut visitor)) == 0 {
         return Vec::new();
     }
     drop(visitor);
     wait_condvar_flag(&done, timeout);
 
-    let Ok(mut map) = fin_reader.grouped.lock() else {
+    let Ok(mut map) = grouped.lock() else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(map.len());
@@ -9109,11 +9211,19 @@ pub fn list_cookies_metadata_cef_sync(
     out
 }
 
+fn is_valid_cookie_domain_token(dom: &str) -> bool {
+    !dom.is_empty()
+        && dom.len() <= 253
+        && !dom.bytes().any(|b| {
+            b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b':')
+        })
+}
+
 /// Deletes all Chromium cookies for `domain` (and its subdomains) via `delete_cookies(url, None)`
 /// plus a subdomain visitor pass, returning the total number of deleted cookies.
 pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Duration) -> u32 {
     let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if clean_dom.is_empty() {
+    if !is_valid_cookie_domain_token(&clean_dom) {
         return 0;
     }
     let Some(mgr) = cookie_manager_get_global_manager(None) else {
@@ -9186,7 +9296,7 @@ pub fn delete_single_cookie_cef_sync(
 ) -> bool {
     let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
     let clean_name = name.trim();
-    if clean_dom.is_empty() || clean_name.is_empty() {
+    if !is_valid_cookie_domain_token(&clean_dom) || clean_name.is_empty() {
         return false;
     }
     let eff_path = {
@@ -9528,6 +9638,18 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     }
                 }
             }
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = val
+                    .get("params")
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                        reg.remove(sid);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -9665,7 +9787,8 @@ fn init_cdp_pipe_bridge() -> Option<&'static CdpPipeBridge> {
                         if ok == 0 || nread == 0 {
                             break;
                         }
-                        let mut slice = &chunk[..nread as usize];
+                        let n = (nread as usize).min(chunk.len());
+                        let mut slice = &chunk[..n];
                         while !slice.is_empty() {
                             if discarding_oversized {
                                 // Drain oversized frame bytes up to the terminating `\0` so all
@@ -9767,6 +9890,9 @@ fn cdp_call_session(
             .pending
             .lock()
             .map_err(|_| "CDP pending lock poisoned".to_string())?;
+        if !bridge.alive.load(Ordering::Acquire) {
+            return Err("CDP pipe is closed".into());
+        }
         map.insert(id, tx);
     }
 
