@@ -219,10 +219,16 @@ impl SpeculativePreConnectPool {
         if self.preload_level == PreloadLevel::Disabled {
             return None;
         }
-        let host = target_origin_host.trim();
-        if host.is_empty() || host.len() > 253 {
+        let host_trimmed = target_origin_host.trim();
+        if host_trimmed.is_empty()
+            || host_trimmed.len() > 253
+            || host_trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
             return None;
         }
+        let host = host_trimmed.to_ascii_lowercase();
 
         let effective_dwell = match self.preload_level {
             PreloadLevel::Disabled => return None,
@@ -254,7 +260,7 @@ impl SpeculativePreConnectPool {
             return None;
         }
 
-        if !self.warm_sessions.contains_key(host) {
+        if !self.warm_sessions.contains_key(&host) {
             while self.warm_sessions.len() >= MAX_WARM_SESSIONS {
                 if let Some(oldest) = self.insertion_order.pop_front() {
                     self.warm_sessions.remove(&oldest);
@@ -262,24 +268,28 @@ impl SpeculativePreConnectPool {
                     break;
                 }
             }
-            self.insertion_order.push_back(host.to_string());
+            self.insertion_order.push_back(host.clone());
         }
 
         let session = PreConnectedSession {
-            origin_host: host.to_string(),
+            origin_host: host.clone(),
             dns_resolved_ip: String::new(),
             tls13_zero_rtt_ticket_ready: true,
             h3_quic_stream_warm: true,
             estimated_rtt_saved_ms: 115,
         };
 
-        self.warm_sessions
-            .insert(host.to_string(), session.clone());
+        self.warm_sessions.insert(host, session.clone());
         Some(session)
     }
 
     pub fn get_warm_session(&self, origin_host: &str) -> Option<&PreConnectedSession> {
-        self.warm_sessions.get(origin_host)
+        let trimmed = origin_host.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.warm_sessions.get(&trimmed.to_ascii_lowercase())
+        } else {
+            self.warm_sessions.get(trimmed)
+        }
     }
 
     pub fn warm_session_count(&self) -> usize {
@@ -419,5 +429,24 @@ mod tests {
             ),
             SpeculationDecision::DeniedPrivateMode
         );
+    }
+
+    #[test]
+    fn test_zone01_preconnect_case_insensitive_host_and_control_char_rejection() {
+        let mut pool = SpeculativePreConnectPool::default();
+        assert!(pool
+            .evaluate_link_intent("GitHub.COM", HoverIntentSignal::MouseDownImmediate)
+            .is_some());
+        assert!(pool.get_warm_session("github.com").is_some());
+        assert!(pool.get_warm_session("GITHUB.COM").is_some());
+        // Updating with lowercase must not create a duplicate entry
+        assert!(pool
+            .evaluate_link_intent("github.com", HoverIntentSignal::MouseDownImmediate)
+            .is_some());
+        assert_eq!(pool.warm_session_count(), 1);
+        // Control chars / embedded whitespace rejected
+        assert!(pool
+            .evaluate_link_intent("bad\r\nhost.test", HoverIntentSignal::MouseDownImmediate)
+            .is_none());
     }
 }

@@ -116,11 +116,13 @@ impl SystemMemorySnapshot {
             let Some((key, rest)) = line.split_once(':') else {
                 continue;
             };
-            let val_kb = rest
+            let Some(val_kb) = rest
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+            else {
+                continue;
+            };
             match key.trim() {
                 "MemTotal" => mem_total_kb = Some(val_kb),
                 "MemAvailable" => mem_available_kb = Some(val_kb),
@@ -295,7 +297,9 @@ impl TabEvictionScorer {
         } else {
             1.0
         };
-        let freq_divisor = 1.0 + (candidate.visit_frequency as f64).ln_1p() * self.frequency_penalty;
+        let freq_divisor = (1.0
+            + (candidate.visit_frequency as f64).ln_1p() * self.frequency_penalty)
+            .max(0.01);
 
         let raw = (rss_mb * self.rss_weight + idle_min * self.idle_weight)
             * pressure_mult
@@ -303,7 +307,7 @@ impl TabEvictionScorer {
             * fast_bonus
             / freq_divisor;
 
-        Some(raw.max(0.0))
+        Some(if raw.is_finite() { raw.max(0.0) } else { 0.0 })
     }
 
     /// Ranks eligible eviction candidates carrying `(tab_id, score, rss_bytes)`
@@ -320,11 +324,7 @@ impl TabEvictionScorer {
                     .map(|s| (c.tab_id, s, c.rss_bytes))
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked
     }
 
@@ -505,5 +505,50 @@ SwapFree:        3500000 kB
         assert!(off_scorer
             .select_tabs_to_reclaim(&candidates, target, pressure)
             .is_empty());
+    }
+
+    #[test]
+    fn test_zone01_meminfo_malformed_available_and_nan_scorer_weights_safe() {
+        // Malformed MemAvailable line must fall back to MemFree + Buffers + Cached instead of 0
+        let malformed = "\
+MemTotal:       8000000 kB
+MemAvailable:   corrupt kB
+MemFree:        2000000 kB
+Buffers:         500000 kB
+Cached:         1500000 kB
+";
+        let snap = SystemMemorySnapshot::parse_proc_meminfo(malformed).expect("parse fallback");
+        assert_eq!(snap.available_bytes, 4_000_000 * 1024);
+        assert_eq!(snap.pressure_level(), MemoryPressureLevel::Normal);
+
+        // Adversarial NaN / negative scorer weights must never panic during sort
+        let mut scorer = TabEvictionScorer::new(AdaptiveMemoryMode::Balanced);
+        scorer.rss_weight = f64::NAN;
+        scorer.frequency_penalty = -10.0;
+        let cands = vec![
+            TabEvictionCandidate {
+                tab_id: 1,
+                idle_seconds: 100,
+                rss_bytes: 100 * 1024 * 1024,
+                protection_flags: TabProtectionFlags::NONE,
+                is_active: false,
+                is_never_sleep_domain: false,
+                is_fast_sleep_domain: false,
+                visit_frequency: 5,
+            },
+            TabEvictionCandidate {
+                tab_id: 2,
+                idle_seconds: 200,
+                rss_bytes: 200 * 1024 * 1024,
+                protection_flags: TabProtectionFlags::NONE,
+                is_active: false,
+                is_never_sleep_domain: false,
+                is_fast_sleep_domain: false,
+                visit_frequency: 1,
+            },
+        ];
+        let victims = scorer.rank_eviction_victims(&cands, MemoryPressureLevel::Critical);
+        assert_eq!(victims.len(), 2);
+        assert!(victims.iter().all(|(_, s)| s.is_finite() && *s >= 0.0));
     }
 }

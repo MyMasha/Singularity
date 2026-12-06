@@ -614,10 +614,22 @@ fn resolve_safe_routing_target_dir(base_dir: &str, dir: &str) -> Option<PathBuf>
     };
 
     // If `base_dir` exists on disk, verify symlink-resolved containment on `candidate`
-    // or its deepest existing ancestor to defeat symlinked parent escapes.
+    // or its deepest existing ancestor to defeat symlinked parent escapes (including dangling symlinks).
     if let Ok(canon_base) = std::fs::canonicalize(base_trimmed) {
         let mut check_path = candidate.as_path();
         loop {
+            if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon_cand) = std::fs::canonicalize(check_path) {
+                        if !canon_cand.starts_with(&canon_base) {
+                            return None;
+                        }
+                    } else {
+                        // Dangling symlink inside routing path: fail closed
+                        return None;
+                    }
+                }
+            }
             if let Ok(canon_cand) = std::fs::canonicalize(check_path) {
                 if !canon_cand.starts_with(&canon_base) {
                     return None;
@@ -858,7 +870,11 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
         return Err("Disallowed download URL scheme (only http/https permitted)".to_string());
     };
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('%')
+        || (!authority.starts_with('[') && authority.find(':') != authority.rfind(':'))
+    {
         return Err("Invalid download URL authority or embedded credentials".into());
     }
     let host = normalize_host_cow(trimmed);
@@ -1075,7 +1091,7 @@ pub fn plan_parallel_segments(
         }];
     }
 
-    let max_by_size = (total_bytes / min_seg) as usize;
+    let max_by_size = usize::try_from(total_bytes / min_seg).unwrap_or(usize::MAX);
     let segment_count = max_segments.min(max_by_size).max(1);
     let base_chunk = total_bytes / (segment_count as u64);
     let remainder = total_bytes % (segment_count as u64);
@@ -1092,7 +1108,7 @@ pub fn plan_parallel_segments(
             end_byte: end,
             range_header: format!("bytes={}-{}", cursor, end),
         });
-        cursor = end + 1;
+        cursor = end.saturating_add(1);
     }
     plans
 }
@@ -1425,7 +1441,7 @@ impl DownloadManager {
         now_unix: u64,
     ) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
 
         let mut danger_level =
             classify_download_danger(raw_filename, url, referring_page_url, threat_guard);
@@ -1631,7 +1647,8 @@ impl DownloadManager {
         }
         if let Some(pct) = rec
             .total_bytes
-            .and_then(|total| received_bytes.saturating_mul(100).checked_div(total))
+            .filter(|&total| total > 0)
+            .map(|total| (u128::from(received_bytes) * 100) / u128::from(total))
         {
             rec.percent = pct.min(100) as i32;
         }
@@ -3371,5 +3388,82 @@ mod tests {
             (4_900_000..=5_100_000).contains(&retry_spd),
             "expected ~5 MB/s after retry reset, got {retry_spd}"
         );
+    }
+
+    #[test]
+    fn test_zone01_downloader_unbracketed_ipv6_ssrf_next_id_overflow_dangling_symlink_and_progress() {
+        // 1. Unbracketed IPv6 SSRF hosts must be blocked (not truncated to `fe80` / `fc00`)
+        for bad_url in [
+            "http://fe80::1/secret.bin",
+            "https://fc00::1/admin.zip",
+            "http://::1/local",
+            "https://[1.1.1.1]evil/file.zip",
+        ] {
+            assert!(
+                validate_download_url(bad_url).is_err(),
+                "expected anti-SSRF Err for {}",
+                bad_url
+            );
+        }
+
+        // 2. Importing a record with id == u64::MAX must not panic on subsequent enqueue_download
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl-z01", 2);
+        let id0 = mgr.enqueue_download(
+            "https://example.org/a.pdf",
+            "a.pdf",
+            None,
+            Some("application/pdf"),
+            Some(u64::MAX),
+            false,
+            None,
+            1_700_000_000,
+        );
+        assert!(mgr.update_progress(id0, u64::MAX, Some(u64::MAX), 1_700_000_001));
+        assert_eq!(mgr.get(id0).unwrap().percent, 100);
+
+        let mut exported = mgr.export_records();
+        exported[0].id = u64::MAX;
+        let mut restored = DownloadManager::new("/tmp/singularity-dl-z01", 2);
+        restored.import_records(exported);
+        let _id_after_max = restored.enqueue_download(
+            "https://example.org/b.pdf",
+            "b.pdf",
+            None,
+            Some("application/pdf"),
+            Some(1024),
+            false,
+            None,
+            1_700_000_002,
+        );
+
+        // 3. Dangling symlink inside base download directory must be rejected by add_routing_rule
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let base = std::env::temp_dir().join(format!(
+                "singularity_dl_dangling_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let link = base.join("escape_link");
+            let _ = symlink("/nonexistent_outside_singularity_target", &link);
+
+            let mut sym_mgr = DownloadManager::new(base.to_string_lossy().as_ref(), 2);
+            sym_mgr.add_routing_rule(DownloadRoutingRule {
+                id: "dangling".into(),
+                category: None,
+                extension_glob: None,
+                source_domain_glob: None,
+                target_dir: "escape_link/sub".into(),
+                filename_template: None,
+                enabled: true,
+            });
+            assert!(
+                sym_mgr.routing_rules().is_empty(),
+                "dangling symlink routing target must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

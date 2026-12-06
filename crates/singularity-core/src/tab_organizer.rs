@@ -156,10 +156,11 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
         None => (path_and_query, None),
     };
 
-    let normalized_path = if path_raw.is_empty() || path_raw == "/" {
-        "/".to_string()
+    let trimmed_path = path_raw.trim_end_matches('/');
+    let normalized_path = if trimmed_path.is_empty() {
+        "/"
     } else {
-        path_raw.trim_end_matches('/').to_string()
+        trimmed_path
     };
 
     let mut out = String::with_capacity(without_frag.len());
@@ -431,5 +432,17 @@ mod tests {
         assert_eq!(rust_group.title, "Rust Dev");
         assert_eq!(rust_group.color, TabGroupColor::Orange);
         assert_eq!(rust_group.tab_ids, vec![5, 6]);
+    }
+
+    #[test]
+    fn test_zone01_normalize_url_for_dedup_multi_slash_root() {
+        assert_eq!(
+            normalize_url_for_dedup("https://example.com///"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            normalize_url_for_dedup("https://example.com///"),
+            normalize_url_for_dedup("https://example.com")
+        );
     }
 }
