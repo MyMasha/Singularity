@@ -341,6 +341,7 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
             || lower.contains(".%2e")
             || lower.contains("%2f")
             || lower.contains("%5c")
+            || lower.contains("%00")
         {
             return true;
         }
@@ -417,10 +418,13 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
             if !allow_private_proxy && (v6.is_loopback() || is_ula) {
                 return true;
             }
-            // Check IPv4-mapped (::ffff:a.b.c.d) and deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1)
-            if seg[0..5] == [0, 0, 0, 0, 0]
-                && (seg[5] == 0xffff || (seg[5] == 0 && (seg[6] != 0 || seg[7] > 1)))
-            {
+            // Check IPv4-mapped (::ffff:a.b.c.d), deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1),
+            // IPv4-translated (::ffff:0:a.b.c.d), and NAT64 well-known prefix (64:ff9b::a.b.c.d)
+            let has_embedded_v4 = (seg[0..5] == [0, 0, 0, 0, 0]
+                && (seg[5] == 0xffff || (seg[5] == 0 && (seg[6] != 0 || seg[7] > 1))))
+                || (seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0]);
+            if has_embedded_v4 {
                 let mapped = std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     (seg[6] & 0xff) as u8,
@@ -1347,5 +1351,40 @@ mod tests {
             custom_mib.to_chromium_cli_arg(),
             Some("--custom-cache-bytes=67108864".into())
         );
+    }
+
+    #[test]
+    fn test_zone04_ipv6_nat64_ssrf_and_percent_nul_path_rejection() {
+        let ep = sample_entry(
+            "translate.engine.custom_endpoint_url",
+            SettingValue::Text(String::new()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        for ssrf in [
+            "https://[64:ff9b::169.254.169.254]/latest",
+            "https://[64:ff9b::127.0.0.1]/admin",
+            "https://[::ffff:0:127.0.0.1]/admin",
+            "https://[::ffff:0:169.254.169.254]/meta",
+        ] {
+            assert!(
+                !ep.validate_value(&SettingValue::Text(ssrf.into())),
+                "Expected embedded-IPv4 IPv6 SSRF URL to be rejected: {ssrf}"
+            );
+        }
+        // Public NAT64 destination (e.g. 93.184.216.34) remains valid
+        assert!(ep.validate_value(&SettingValue::Text(
+            "https://[64:ff9b::93.184.216.34]/v2".into()
+        )));
+
+        let path_entry = sample_entry(
+            "vault.storage.file_path",
+            SettingValue::Text("~/.config/singularity/vault.db".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(!path_entry.validate_value(&SettingValue::Text(
+            "~/.config/singularity/vault%00.db".into()
+        )));
     }
 }

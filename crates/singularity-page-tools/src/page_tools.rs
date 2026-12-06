@@ -133,8 +133,9 @@ impl CollectionsStore {
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
-        let id = format!("{}_{}", prefix, self.next_id.max(1));
-        self.next_id = self.next_id.max(1) + 1;
+        let cur = self.next_id.max(1);
+        let id = format!("{}_{}", prefix, cur);
+        self.next_id = cur.saturating_add(1);
         id
     }
 
@@ -421,8 +422,9 @@ impl NotesStore {
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
-        let id = format!("{}_{}", prefix, self.next_id.max(1));
-        self.next_id = self.next_id.max(1) + 1;
+        let cur = self.next_id.max(1);
+        let id = format!("{}_{}", prefix, cur);
+        self.next_id = cur.saturating_add(1);
         id
     }
 
@@ -822,6 +824,9 @@ fn render_safe_markdown_html_depth(markdown: &str, depth: usize) -> String {
                 || parse_atx_heading(t).is_some()
                 || is_ul_item(t)
                 || parse_ol_item(t).is_some()
+                || (i + 1 < lines.len()
+                    && lines[i].contains('|')
+                    && is_gfm_table_separator(lines[i + 1]))
             {
                 break;
             }
@@ -1159,6 +1164,22 @@ fn parse_flexible_ipv4_pt(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(addr))
 }
 
+fn is_non_public_ipv4_pt(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    let is_link_local = a == 169 && b == 254;
+    let is_private =
+        a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    a == 0
+        || v4.is_loopback()
+        || v4.is_unspecified()
+        || is_link_local
+        || is_private
+        || is_cgnat
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
 fn is_loopback_or_local_url_host(url: &str) -> bool {
     let trimmed = url.trim();
     let Some(sep) = trimmed.find("://") else {
@@ -1187,30 +1208,37 @@ fn is_loopback_or_local_url_host(url: &str) -> bool {
     if bare.is_empty()
         || bare == "localhost"
         || bare.ends_with(".localhost")
+        || bare == "metadata.google.internal"
         || bare == "::1"
         || bare == "::"
     {
         return true;
     }
     if let Some(v4) = parse_flexible_ipv4_pt(bare) {
-        return v4.is_loopback() || v4.is_unspecified();
+        return is_non_public_ipv4_pt(v4);
     }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V4(v4) => is_non_public_ipv4_pt(v4),
             std::net::IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() {
+                let segs = v6.segments();
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                if v6.is_loopback() || v6.is_unspecified() || is_ula || is_link_local || v6.is_multicast() {
                     return true;
                 }
-                let segs = v6.segments();
-                if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                let has_embedded_v4 = (segs[0..5] == [0, 0, 0, 0, 0]
+                    && (segs[5] == 0xffff || (segs[5] == 0 && (segs[6] != 0 || segs[7] > 1))))
+                    || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0)
+                    || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]);
+                if has_embedded_v4 {
                     let mapped = std::net::Ipv4Addr::new(
                         (segs[6] >> 8) as u8,
                         (segs[6] & 0xff) as u8,
                         (segs[7] >> 8) as u8,
                         (segs[7] & 0xff) as u8,
                     );
-                    return mapped.is_loopback() || mapped.is_unspecified();
+                    return is_non_public_ipv4_pt(mapped);
                 }
                 false
             }
@@ -1224,11 +1252,14 @@ fn is_safe_public_http_url(url: &str) -> bool {
 }
 
 fn is_safe_link_url(url: &str) -> bool {
-    let l = url.trim().to_ascii_lowercase();
-    l.starts_with("https://")
-        || l.starts_with("http://")
-        || l.starts_with("mailto:")
-        || l.starts_with('#')
+    let t = url.trim();
+    if t.is_empty() || t.len() > 8192 || t.chars().any(char::is_control) {
+        return false;
+    }
+    starts_with_ignore_ascii_case(t, "https://")
+        || starts_with_ignore_ascii_case(t, "http://")
+        || starts_with_ignore_ascii_case(t, "mailto:")
+        || t.starts_with('#')
 }
 
 // ============================================================================
@@ -1320,8 +1351,9 @@ impl ReadingListStore {
             return existing.id.clone();
         }
 
-        let id = format!("rl_{}", self.next_id.max(1));
-        self.next_id = self.next_id.max(1) + 1;
+        let cur_id = self.next_id.max(1);
+        let id = format!("rl_{}", cur_id);
+        self.next_id = cur_id.saturating_add(1);
         self.entries.push(ReadingListEntry {
             id: id.clone(),
             url: url.trim().to_string(),
@@ -1360,7 +1392,11 @@ impl ReadingListStore {
             .iter_mut()
             .find(|e| e.id == id)
             .ok_or_else(|| PageToolsError::NotFound(id.to_string()))?;
-        let clamped = scroll_percent.clamp(0.0, 100.0);
+        let clamped = if scroll_percent.is_nan() {
+            0.0
+        } else {
+            scroll_percent.clamp(0.0, 100.0)
+        };
         entry.scroll_percent = clamped;
         if clamped >= 90.0 {
             entry.read = true;
@@ -1759,6 +1795,11 @@ impl ReaderModeExtractor {
             sanitize_css_font_family(&opts.font_family)
         };
 
+        let safe_lh = if opts.line_height.is_finite() {
+            opts.line_height.clamp(1.2, 2.6)
+        } else {
+            1.7
+        };
         let focus_lines = opts
             .line_focus_lines
             .map(|n| match n {
@@ -1768,7 +1809,7 @@ impl ReaderModeExtractor {
                 _ => 5,
             });
         let focus_css = if let Some(lines) = focus_lines {
-            let band_em = (lines as f32) * opts.line_height;
+            let band_em = (lines as f32) * safe_lh;
             format!(
                 ".line-focus-mask{{position:fixed;inset:0;pointer-events:none;z-index:20;\
                  background:linear-gradient(to bottom,rgba(0,0,0,.78) calc(50vh - {half:.2}em),\
@@ -1844,7 +1885,7 @@ impl ReaderModeExtractor {
             border = border,
             font = font_stack,
             fs = opts.font_size_px.clamp(12, 36),
-            lh = opts.line_height.clamp(1.2, 2.6),
+            lh = safe_lh,
             mw = opts.max_width_ch.clamp(40, 100),
             focus_css = focus_css,
             theme_name = opts.theme,
@@ -2104,8 +2145,9 @@ impl PdfAnnotationStore {
         author: Option<String>,
         now_unix: u64,
     ) -> String {
-        let id = format!("pdfa_{}", self.next_id.max(1));
-        self.next_id = self.next_id.max(1) + 1;
+        let cur_id = self.next_id.max(1);
+        let id = format!("pdfa_{}", cur_id);
+        self.next_id = cur_id.saturating_add(1);
         let doc = self
             .documents
             .entry(document_id.to_string())
@@ -2307,13 +2349,14 @@ impl CaptureAnnotationDocument {
             })
             .max()
             .unwrap_or(0)
-            + 1
+            .saturating_add(1)
     }
 
     pub fn add_item(&mut self, tool: CaptureToolKind) -> String {
         self.redo_stack.clear();
-        let id = format!("cap_{}", self.next_id.max(1));
-        self.next_id = self.next_id.max(1) + 1;
+        let cur_id = self.next_id.max(1);
+        let id = format!("cap_{}", cur_id);
+        self.next_id = cur_id.saturating_add(1);
         let z = self.items.len() as i32;
         let item = CaptureAnnotationItem {
             id: id.clone(),
@@ -3212,6 +3255,7 @@ impl XmlElement {
 
 /// Parses an XML document into an `XmlElement` tree safely (rejects `<!ENTITY`, caps depth).
 pub fn parse_xml_tree(xml: &str) -> Result<XmlElement, PageToolsError> {
+    let xml = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
     if xml.len() > 16 * 1024 * 1024 {
         return Err(PageToolsError::InvalidXml("XML exceeds 16 MiB".into()));
     }
@@ -3227,6 +3271,28 @@ pub fn parse_xml_tree(xml: &str) -> Result<XmlElement, PageToolsError> {
     };
     parser.skip_prolog()?;
     parser.parse_element()
+}
+
+fn find_doctype_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut bracket_depth: usize = 0;
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 struct XmlTreeParser<'a> {
@@ -3257,8 +3323,7 @@ impl<'a> XmlTreeParser<'a> {
                     .ok_or_else(|| PageToolsError::InvalidXml("unterminated comment".into()))?;
                 self.pos += 4 + end + 3;
             } else if rest.starts_with("<!DOCTYPE") {
-                let end = rest
-                    .find('>')
+                let end = find_doctype_end(rest)
                     .ok_or_else(|| PageToolsError::InvalidXml("unterminated DOCTYPE".into()))?;
                 self.pos += end + 1;
             } else {
@@ -3289,7 +3354,7 @@ impl<'a> XmlTreeParser<'a> {
         let core = raw_tag.trim().trim_end_matches('/').trim();
         let mut parts = core.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("").to_string();
-        if name.is_empty() || name.starts_with('/') {
+        if name.is_empty() || name.starts_with(['/', '!', '?']) {
             return Err(PageToolsError::InvalidXml(format!("invalid tag name '{}'", name)));
         }
         let attributes = parse_tag_attributes(parts.next().unwrap_or(""));
@@ -3317,6 +3382,11 @@ impl<'a> XmlTreeParser<'a> {
                         )));
                     }
                     break;
+                } else if let Some(pi_rest) = rest.strip_prefix("<?") {
+                    let end = pi_rest
+                        .find("?>")
+                        .ok_or_else(|| PageToolsError::InvalidXml("unterminated PI".into()))?;
+                    self.pos += 2 + end + 2;
                 } else if let Some(comment_rest) = rest.strip_prefix("<!--") {
                     let end = comment_rest
                         .find("-->")
@@ -3351,6 +3421,28 @@ impl<'a> XmlTreeParser<'a> {
     }
 }
 
+fn find_next_xpath_slash(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut bracket_depth: usize = 0;
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'/' if bracket_depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Evaluates simple XPath expressions (`/root/item`, `//item`, `//item[1]`, `//item[@id='2']`,
 /// `//item/@href`, `//title/text()`) against a parsed `XmlElement` with strict step/match bounds.
 pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
@@ -3378,7 +3470,7 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
         if steps.len() >= MAX_QUERY_STEPS {
             return Vec::new();
         }
-        let next_slash = rest.find('/').unwrap_or(rest.len());
+        let next_slash = find_next_xpath_slash(rest).unwrap_or(rest.len());
         steps.push((recursive, &rest[..next_slash]));
         rest = &rest[next_slash..];
     }
@@ -3392,6 +3484,7 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
     let mut visit_budget = MAX_QUERY_VISITS;
 
     // Handle root step
+    let is_absolute = trimmed.starts_with('/');
     let (first_rec, first_seg) = steps[0];
     if first_rec {
         let mut all = Vec::new();
@@ -3402,9 +3495,11 @@ pub fn evaluate_xpath_simple(root: &XmlElement, expr: &str) -> Vec<String> {
     } else if xml_matches_segment(root, first_seg) {
         current.push(root);
         start_step = 1;
-    } else {
+    } else if !is_absolute {
         // Relative to root children
         current.push(root);
+    } else {
+        return Vec::new();
     }
 
     for &(recursive, seg) in &steps[start_step..] {
@@ -3508,7 +3603,11 @@ fn xml_matches_segment(el: &XmlElement, seg: &str) -> bool {
         return false;
     }
     if let Some(p) = pred {
-        if let Some(attr_expr) = p.strip_prefix('@') {
+        let pt = p.trim();
+        if let Ok(one_based) = pt.parse::<usize>() {
+            return one_based == 1;
+        }
+        if let Some(attr_expr) = pt.strip_prefix('@') {
             if let Some((ak, av)) = attr_expr.split_once('=') {
                 let clean_v = av.trim().trim_matches('\'').trim_matches('"');
                 return el.attr(ak.trim()) == Some(clean_v);
@@ -4011,19 +4110,23 @@ fn resolve_relative_url(base_url: Option<&str>, href: &str) -> String {
         return trimmed.to_string();
     }
     if let Some(base) = base_url.map(str::trim) {
+        let base_no_qf = base.split(['?', '#']).next().unwrap_or(base);
         if trimmed.starts_with("//") {
-            let scheme = base.split("://").next().unwrap_or("https");
+            let scheme = base_no_qf.split("://").next().unwrap_or("https");
             return format!("{}:{}", scheme, trimmed);
         }
-        if let Some((scheme, rest)) = base.split_once("://") {
+        if let Some((scheme, rest)) = base_no_qf.split_once("://") {
             let origin = rest.split('/').next().unwrap_or(rest);
             if trimmed.starts_with('/') {
                 return format!("{}://{}{}", scheme, origin, trimmed);
             }
             let dir = if rest.contains('/') {
-                base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base)
+                base_no_qf
+                    .rsplit_once('/')
+                    .map(|(d, _)| d)
+                    .unwrap_or(base_no_qf)
             } else {
-                base
+                base_no_qf
             };
             return format!("{}/{}", dir.trim_end_matches('/'), trimmed);
         }
@@ -4171,39 +4274,49 @@ fn html_unescape(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        let semi_opt = after
+            .as_bytes()
+            .iter()
+            .take(17)
+            .position(|&b| b == b';');
+        if let Some(semi) = semi_opt {
             let ent = &after[..semi];
-            match ent {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" | "#39" | "#x27" => out.push('\''),
-                "nbsp" => out.push(' '),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    if let Some(ch) = u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        out.push(ch);
+            if !ent.is_empty()
+                && !ent.contains('&')
+                && !ent.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                match ent {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" | "#39" | "#x27" => out.push('\''),
+                    "nbsp" => out.push(' '),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        if let Some(ch) = u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(ch);
+                        }
+                    }
+                    _ if ent.starts_with('#') => {
+                        if let Some(ch) = ent[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => {
+                        out.push('&');
+                        out.push_str(ent);
+                        out.push(';');
                     }
                 }
-                _ if ent.starts_with('#') => {
-                    if let Some(ch) = ent[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                        out.push(ch);
-                    }
-                }
-                _ => {
-                    out.push('&');
-                    out.push_str(ent);
-                    out.push(';');
-                }
+                rest = &after[semi + 1..];
+                continue;
             }
-            rest = &after[semi + 1..];
-        } else {
-            out.push('&');
-            rest = after;
         }
+        out.push('&');
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -4516,32 +4629,42 @@ fn extract_meta_content(html: &str, key_attr: &str, key_val: &str) -> Option<Str
 }
 
 fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    let base_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no file name",
+        )
+    })?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-    let mut tmp_name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
+    let mut tmp_name = base_name.to_os_string();
     tmp_name.push(".tmp");
     let tmp_path = path.with_file_name(tmp_name);
 
-    let mut bak_name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
+    let mut bak_name = base_name.to_os_string();
     bak_name.push(".bak");
     let bak_path: PathBuf = path.with_file_name(bak_name);
 
-    {
+    let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = std::fs::File::create(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
     if path.exists() {
         let _ = std::fs::copy(path, &bak_path);
     }
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -5176,5 +5299,121 @@ mod tests {
         assert!(rendered.contains("hello &lt;world&gt;"));
         assert!(rendered.contains("&lt;!-- cmt --&gt;"));
         assert!(rendered.contains("empty</span>/&gt;"));
+    }
+
+    #[test]
+    fn test_zone04_nan_scroll_reader_line_height_and_id_overflow() {
+        // NaN scroll progress must not corrupt persisted ReadingListStore JSON
+        let mut rl = ReadingListStore::new();
+        let rid = rl.add_or_update("https://example.org/a", "Article", None, 100);
+        assert!(!rl.update_scroll_progress(&rid, f32::NAN, 101).unwrap());
+        assert_eq!(rl.get(&rid).unwrap().scroll_percent, 0.0);
+        let serialized = serde_json::to_string(&rl).unwrap();
+        let roundtrip: ReadingListStore = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.get(&rid).unwrap().scroll_percent, 0.0);
+        assert!(rl.update_scroll_progress(&rid, f32::INFINITY, 102).unwrap());
+        assert_eq!(rl.get(&rid).unwrap().scroll_percent, 100.0);
+
+        // Non-finite or out-of-range ReaderRenderOptions::line_height must not emit NaN/inf CSS
+        let article = ReaderModeExtractor::extract_article("https://example.org/a", "<article><p>Hello world</p></article>");
+        let html_nan = ReaderModeExtractor::render_reader_page_html(
+            &article,
+            &ReaderRenderOptions {
+                line_height: f32::NAN,
+                line_focus_lines: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(!html_nan.contains("NaN"));
+        assert!(html_nan.contains("line-height:1.7;"));
+
+        // Saturated step_number and next_id must not panic on + 1
+        let mut cap = CaptureAnnotationDocument::new("cap_max", None, 100, 100);
+        cap.next_id = u64::MAX;
+        cap.add_item(CaptureToolKind::StepBadge {
+            x: 10.0,
+            y: 10.0,
+            step_number: u32::MAX,
+            radius: 10.0,
+            color_hex: "#FFFFFF".into(),
+        });
+        assert_eq!(cap.next_step_number(), u32::MAX);
+    }
+
+    #[test]
+    fn test_zone04_html_unescape_link_control_ssrf_relative_url_and_gfm_table() {
+        // Bare '&' must not swallow subsequent HTML entities
+        assert_eq!(html_unescape("R&D &amp; Q&A: 1 &lt; 2"), "R&D & Q&A: 1 < 2");
+        assert_eq!(html_unescape("&&#106;avascript:alert(1)"), "&javascript:alert(1)");
+        // Thousands of bare '&' without ';' must remain linear
+        let many_amps = "&".repeat(20_000);
+        assert_eq!(html_unescape(&many_amps).len(), 20_000);
+
+        // Control chars rejected in is_safe_link_url
+        assert!(!is_safe_link_url("mailto:a@example.org\r\nBcc:evil@example.org"));
+        assert!(!is_safe_link_url("https://example.org/ok\0evil"));
+        assert!(is_safe_link_url("https://example.org/ok"));
+
+        // RSS discovery rejects cloud metadata, RFC1918, CGNAT, and NAT64/ULA IPv6
+        let hostile_rss = r#"<head>
+            <link rel="alternate" type="application/rss+xml" title="Meta" href="http://169.254.169.254/latest/meta-data"/>
+            <link rel="alternate" type="application/rss+xml" title="Gcp" href="https://metadata.google.internal/feed"/>
+            <link rel="alternate" type="application/rss+xml" title="Lan" href="https://10.0.0.1/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="Lan2" href="https://192.168.1.1/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="Nat64" href="https://[64:ff9b::169.254.169.254]/feed.xml"/>
+            <link rel="alternate" type="application/rss+xml" title="Rel" href="/rss.xml"/>
+        </head>"#;
+        let feeds = extract_rss_feeds_from_html_with_base(
+            hostile_rss,
+            Some("https://blog.example.org/post?next=/other/path#sec"),
+        );
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].url, "https://blog.example.org/rss.xml");
+
+        // Relative URL without leading slash against base containing ?query with '/'
+        assert_eq!(
+            resolve_relative_url(Some("https://example.org/blog/post?ref=a/b"), "feed.xml"),
+            "https://example.org/blog/feed.xml"
+        );
+        assert_eq!(
+            resolve_relative_url(Some("https://example.org?next=/x"), "/feed.xml"),
+            "https://example.org/feed.xml"
+        );
+
+        // GFM table immediately following a paragraph without a blank line
+        let md = "Summary:\n| Key | Val |\n|---|---|\n| A | 1 |\n";
+        let rendered = render_safe_markdown_html(md);
+        assert!(rendered.contains("<p>Summary:</p>"));
+        assert!(rendered.contains("<table><thead><tr><th>Key</th><th>Val</th></tr></thead>"));
+    }
+
+    #[test]
+    fn test_zone04_xml_bom_doctype_pi_xpath_predicates_and_atomic_write() {
+        // UTF-8 BOM + DOCTYPE internal subset (no ENTITY) + PI inside element
+        let xml = "\u{FEFF}<?xml version=\"1.0\"?><!DOCTYPE catalog [<!ELEMENT catalog (book*)>]><catalog><?pi test?><book href=\"https://example.org/a/b\">Alpha</book><wrongroot>Trap</wrongroot></catalog>";
+        let tree = parse_xml_tree(xml).expect("valid XML with BOM, DOCTYPE subset, and inner PI");
+        assert_eq!(tree.name, "catalog");
+
+        // Slash inside XPath attribute predicate must not split the path
+        assert_eq!(
+            evaluate_xpath_simple(&tree, "//book[@href='https://example.org/a/b']"),
+            vec!["Alpha"]
+        );
+        // Absolute path with wrong root must return empty instead of matching child <wrongroot>
+        assert!(evaluate_xpath_simple(&tree, "/wrongroot").is_empty());
+        // Numeric root predicate [2] must not match single root
+        assert!(evaluate_xpath_simple(&tree, "/catalog[2]/book").is_empty());
+        assert_eq!(
+            evaluate_xpath_simple(&tree, "/catalog[1]/book"),
+            vec!["Alpha"]
+        );
+        // Relative path without leading '/' still resolves root children
+        assert_eq!(evaluate_xpath_simple(&tree, "book"), vec!["Alpha"]);
+
+        // Malformed tag names starting with '!' or '?' rejected
+        assert!(parse_xml_tree("<!bogus/>").is_err());
+
+        // atomic_write_with_backup rejects empty path without filename
+        assert!(atomic_write_with_backup(Path::new(""), b"hi").is_err());
     }
 }

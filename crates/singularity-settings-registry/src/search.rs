@@ -496,7 +496,7 @@ fn score_tokens_precomputed(
 /// Computes a fast zero-allocation Smith-Waterman / subsequence fuzzy match score
 /// across `key`, `title`, and `description`.
 pub fn score_fuzzy_query(entry: &SettingEntry, query_lower: &str) -> Option<i64> {
-    if query_lower.is_empty() {
+    if query_lower.trim().is_empty() {
         return Some(100);
     }
 
@@ -1334,5 +1334,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_zone04_score_fuzzy_query_whitespace_only() {
+        let entries = dummy_entries(1);
+        assert_eq!(score_fuzzy_query(&entries[0], ""), Some(100));
+        assert_eq!(score_fuzzy_query(&entries[0], "   \t "), Some(100));
     }
 }
