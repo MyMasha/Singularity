@@ -409,6 +409,7 @@ impl OptInCastController {
                 };
             }
             CastPlaybackCommand::Play => match &self.session_state {
+                CastSessionState::Playing { .. } => {}
                 CastSessionState::Paused { .. } => {
                     if let CastSessionState::Paused {
                         device_id,
@@ -427,7 +428,6 @@ impl OptInCastController {
                         };
                     }
                 }
-                CastSessionState::Playing { .. } => {}
                 _ => {
                     return Err(CastError::InvalidParameter(
                         "Cannot Play before LoadMedia".into(),
@@ -435,6 +435,7 @@ impl OptInCastController {
                 }
             },
             CastPlaybackCommand::Pause => match &self.session_state {
+                CastSessionState::Paused { .. } => {}
                 CastSessionState::Playing { .. } => {
                     if let CastSessionState::Playing {
                         device_id,
@@ -453,7 +454,6 @@ impl OptInCastController {
                         };
                     }
                 }
-                CastSessionState::Paused { .. } => {}
                 _ => {
                     return Err(CastError::InvalidParameter(
                         "Cannot Pause before LoadMedia".into(),
@@ -963,22 +963,14 @@ pub fn parse_mdns_response(
                     raw[offset + 2],
                     raw[offset + 3],
                 ));
-                if let Some(ips) = host_ips.get_mut(&rr_name_buf) {
-                    ips.push(ip);
-                } else {
-                    host_ips.insert(rr_name_buf.clone(), vec![ip]);
-                }
+                push_host_ip(&mut host_ips, &rr_name_buf, ip);
             }
             DNS_TYPE_AAAA if rdlength == 16 => {
                 rr_name_buf.make_ascii_lowercase();
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&raw[offset..rdata_end]);
-                let ip = IpAddr::V6(Ipv6Addr::from(octets));
-                if let Some(ips) = host_ips.get_mut(&rr_name_buf) {
-                    ips.push(ip);
-                } else {
-                    host_ips.insert(rr_name_buf.clone(), vec![ip]);
-                }
+                let octets: [u8; 16] = raw[offset..rdata_end]
+                    .try_into()
+                    .expect("rdlength == 16");
+                push_host_ip(&mut host_ips, &rr_name_buf, IpAddr::V6(Ipv6Addr::from(octets)));
             }
             _ => {}
         }
@@ -1068,6 +1060,14 @@ pub fn parse_mdns_response(
     Ok(devices)
 }
 
+fn push_host_ip(host_ips: &mut BTreeMap<String, Vec<IpAddr>>, key: &str, ip: IpAddr) {
+    if let Some(ips) = host_ips.get_mut(key) {
+        ips.push(ip);
+    } else {
+        host_ips.insert(key.to_owned(), vec![ip]);
+    }
+}
+
 fn classify_mdns_service(service_type: &str, instance_name: &str) -> Option<CastProtocol> {
     if contains_ignore_ascii_case(service_type, "_googlecast")
         || contains_ignore_ascii_case(instance_name, "_googlecast")
@@ -1095,83 +1095,7 @@ fn infer_service_from_instance(instance: &str) -> Option<&'static str> {
 }
 
 fn skip_dns_name(packet: &[u8], start_offset: usize) -> Result<usize, CastError> {
-    let mut offset = start_offset;
-    let mut end_offset = start_offset;
-    let mut jumped = false;
-    let mut hops = 0usize;
-    let mut total_octets = 0usize;
-
-    loop {
-        if offset >= packet.len() {
-            return Err(CastError::MalformedMdns("DNS name out of bounds".into()));
-        }
-        let len_byte = packet[offset];
-        if len_byte == 0 {
-            total_octets = total_octets.saturating_add(1);
-            if total_octets > MAX_DNS_NAME_OCTETS {
-                return Err(CastError::MalformedMdns(
-                    "DNS name exceeds maximum 255 octets (RFC 1035)".into(),
-                ));
-            }
-            if !jumped {
-                end_offset = offset + 1;
-            }
-            break;
-        }
-        // RFC 1035 compression pointer (`11xxxxxx xxxxxxxx`)
-        if (len_byte & 0xC0) == 0xC0 {
-            if offset + 1 >= packet.len() {
-                return Err(CastError::MalformedMdns(
-                    "Truncated DNS compression pointer".into(),
-                ));
-            }
-            hops += 1;
-            if hops > MAX_DNS_COMPRESSION_HOPS {
-                return Err(CastError::MalformedMdns(
-                    "DNS compression pointer loop detected".into(),
-                ));
-            }
-            let ptr = (u16::from(len_byte & 0x3F) << 8) | u16::from(packet[offset + 1]);
-            let ptr_usize = ptr as usize;
-            if ptr_usize >= packet.len() {
-                return Err(CastError::MalformedMdns(
-                    "DNS compression pointer target out of bounds".into(),
-                ));
-            }
-            if !jumped {
-                end_offset = offset + 2;
-                jumped = true;
-            }
-            offset = ptr_usize;
-        } else if (len_byte & 0xC0) != 0 {
-            return Err(CastError::MalformedMdns(
-                "Invalid DNS label length prefix bits".into(),
-            ));
-        } else {
-            let label_len = len_byte as usize;
-            total_octets = total_octets.saturating_add(label_len + 1);
-            if total_octets > MAX_DNS_NAME_OCTETS {
-                return Err(CastError::MalformedMdns(
-                    "DNS name exceeds maximum 255 octets (RFC 1035)".into(),
-                ));
-            }
-            let label_start = offset + 1;
-            let label_end = label_start
-                .checked_add(label_len)
-                .ok_or_else(|| CastError::MalformedMdns("DNS label overflow".into()))?;
-            if label_end > packet.len() {
-                return Err(CastError::MalformedMdns("DNS label exceeds packet length".into()));
-            }
-            std::str::from_utf8(&packet[label_start..label_end])
-                .map_err(|_| CastError::MalformedMdns("Non-UTF-8 DNS label".into()))?;
-            offset = label_end;
-            if !jumped {
-                end_offset = offset;
-            }
-        }
-    }
-
-    Ok(end_offset)
+    parse_dns_name_inner(packet, start_offset, None)
 }
 
 fn read_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize), CastError> {
@@ -1184,6 +1108,14 @@ fn read_dns_name_into(
     packet: &[u8],
     start_offset: usize,
     out: &mut String,
+) -> Result<usize, CastError> {
+    parse_dns_name_inner(packet, start_offset, Some(out))
+}
+
+fn parse_dns_name_inner(
+    packet: &[u8],
+    start_offset: usize,
+    mut out: Option<&mut String>,
 ) -> Result<usize, CastError> {
     let mut offset = start_offset;
     let mut end_offset = start_offset;
@@ -1255,11 +1187,13 @@ fn read_dns_name_into(
             }
             let label = std::str::from_utf8(&packet[label_start..label_end])
                 .map_err(|_| CastError::MalformedMdns("Non-UTF-8 DNS label".into()))?;
-            if !first_label {
-                out.push('.');
+            if let Some(buf) = out.as_deref_mut() {
+                if !first_label {
+                    buf.push('.');
+                }
+                buf.push_str(label);
+                first_label = false;
             }
-            out.push_str(label);
-            first_label = false;
             offset = label_end;
             if !jumped {
                 end_offset = offset;
@@ -1470,78 +1404,72 @@ fn is_forbidden_media_ipv6(v6: Ipv6Addr) -> bool {
 }
 
 fn validate_media_url(url: &str) -> Result<(), CastError> {
+    let err = || CastError::InvalidMediaUrl(url.to_string());
     if url.len() <= 10
         || url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     let rest = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
         &url[7..]
     } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         &url[8..]
     } else {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     };
     let authority = rest.split(&['/', '\\', '?', '#'][..]).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ip_str, after)) = bracketed.split_once(']') else {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
-        };
-        if !after.is_empty() {
-            let Some(port_str) = after.strip_prefix(':') else {
-                return Err(CastError::InvalidMediaUrl(url.to_string()));
-            };
-            if !is_valid_media_port(port_str) {
-                return Err(CastError::InvalidMediaUrl(url.to_string()));
-            }
+        let (ip_str, after) = bracketed.split_once(']').ok_or_else(err)?;
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(is_valid_media_port) {
+            return Err(err());
         }
         // Reject Zone-IDs (e.g. `%eth0` / `%25eth0`) and any non-canonical IPv6 bracket literal
         if ip_str.contains('%') {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
+            return Err(err());
         }
-        let Ok(v6) = ip_str.parse::<Ipv6Addr>() else {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        let v6 = ip_str.parse::<Ipv6Addr>().map_err(|_| err())?;
+        return if is_forbidden_media_ipv6(v6) {
+            Err(err())
+        } else {
+            Ok(())
         };
-        if is_forbidden_media_ipv6(v6) {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
-        }
-        return Ok(());
     }
 
     if authority.contains('[') || authority.contains(']') {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     let host = if let Some((h, port_str)) = authority.rsplit_once(':') {
         if h.contains(':') || !is_valid_media_port(port_str) {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
+            return Err(err());
         }
         h
     } else {
         authority
     };
     if host.contains('%') || host.starts_with('.') || host.contains("..") {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     let host_clean = host.trim_end_matches('.');
     if host_clean.is_empty()
         || host_clean.eq_ignore_ascii_case("localhost")
         || ends_with_ignore_ascii_case(host_clean, ".localhost")
     {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     if let Some((v4, is_canonical)) = parse_extended_ipv4(host_clean) {
-        if !is_canonical || is_forbidden_media_ipv4(v4) {
-            return Err(CastError::InvalidMediaUrl(url.to_string()));
-        }
-        return Ok(());
+        return if !is_canonical || is_forbidden_media_ipv4(v4) {
+            Err(err())
+        } else {
+            Ok(())
+        };
     }
     if host_ends_in_number(host_clean) {
-        return Err(CastError::InvalidMediaUrl(url.to_string()));
+        return Err(err());
     }
     Ok(())
 }
@@ -1596,170 +1524,146 @@ fn build_protocol_wire_command(
     device: &CastDevice,
     command: &CastPlaybackCommand,
 ) -> CastWireCommand {
-    match device.protocol {
-        CastProtocol::Chromecast => {
-            let (namespace, payload) = match command {
-                CastPlaybackCommand::LoadMedia {
-                    url,
-                    title,
-                    content_type,
-                    start_position_sec,
-                } => (
-                    "urn:x-cast:com.google.cast.media",
-                    serde_json::to_string(&ChromecastLoadPayload {
-                        msg_type: "LOAD",
-                        autoplay: true,
-                        current_time: *start_position_sec,
-                        media: ChromecastMediaDescriptor {
-                            content_id: url,
-                            content_type,
-                            stream_type: "BUFFERED",
-                            metadata: ChromecastMediaMetadata { title },
-                        },
-                    })
-                    .unwrap_or_default(),
+    let (endpoint_hint, payload) = match device.protocol {
+        CastProtocol::Chromecast => match command {
+            CastPlaybackCommand::LoadMedia {
+                url,
+                title,
+                content_type,
+                start_position_sec,
+            } => (
+                "urn:x-cast:com.google.cast.media",
+                serde_json::to_string(&ChromecastLoadPayload {
+                    msg_type: "LOAD",
+                    autoplay: true,
+                    current_time: *start_position_sec,
+                    media: ChromecastMediaDescriptor {
+                        content_id: url,
+                        content_type,
+                        stream_type: "BUFFERED",
+                        metadata: ChromecastMediaMetadata { title },
+                    },
+                })
+                .unwrap_or_default(),
+            ),
+            CastPlaybackCommand::Play => (
+                "urn:x-cast:com.google.cast.media",
+                r#"{"type":"PLAY"}"#.to_string(),
+            ),
+            CastPlaybackCommand::Pause => (
+                "urn:x-cast:com.google.cast.media",
+                r#"{"type":"PAUSE"}"#.to_string(),
+            ),
+            CastPlaybackCommand::Seek(pos) => (
+                "urn:x-cast:com.google.cast.media",
+                serde_json::to_string(&ChromecastSeekPayload {
+                    msg_type: "SEEK",
+                    current_time: *pos,
+                })
+                .unwrap_or_default(),
+            ),
+            CastPlaybackCommand::SetVolume(vol) => (
+                "urn:x-cast:com.google.cast.receiver",
+                serde_json::to_string(&ChromecastSetVolumePayload {
+                    msg_type: "SET_VOLUME",
+                    volume: ChromecastVolumeLevel {
+                        level: vol.clamp(0.0, 1.0),
+                    },
+                })
+                .unwrap_or_default(),
+            ),
+            CastPlaybackCommand::Stop => (
+                "urn:x-cast:com.google.cast.media",
+                r#"{"type":"STOP"}"#.to_string(),
+            ),
+        },
+        CastProtocol::DlnaUpnp => match command {
+            CastPlaybackCommand::LoadMedia { url, .. } => (
+                "AVTransport#SetAVTransportURI",
+                format!(
+                    "<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
+                     <InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI>\
+                     <CurrentURIMetaData></CurrentURIMetaData></u:SetAVTransportURI>",
+                    escape_xml(url)
                 ),
-                CastPlaybackCommand::Play => (
-                    "urn:x-cast:com.google.cast.media",
-                    r#"{"type":"PLAY"}"#.to_string(),
-                ),
-                CastPlaybackCommand::Pause => (
-                    "urn:x-cast:com.google.cast.media",
-                    r#"{"type":"PAUSE"}"#.to_string(),
-                ),
-                CastPlaybackCommand::Seek(pos) => (
-                    "urn:x-cast:com.google.cast.media",
-                    serde_json::to_string(&ChromecastSeekPayload {
-                        msg_type: "SEEK",
-                        current_time: *pos,
-                    })
-                    .unwrap_or_default(),
-                ),
-                CastPlaybackCommand::SetVolume(vol) => (
-                    "urn:x-cast:com.google.cast.receiver",
-                    serde_json::to_string(&ChromecastSetVolumePayload {
-                        msg_type: "SET_VOLUME",
-                        volume: ChromecastVolumeLevel {
-                            level: vol.clamp(0.0, 1.0),
-                        },
-                    })
-                    .unwrap_or_default(),
-                ),
-                CastPlaybackCommand::Stop => (
-                    "urn:x-cast:com.google.cast.media",
-                    r#"{"type":"STOP"}"#.to_string(),
-                ),
-            };
-            CastWireCommand {
-                protocol: CastProtocol::Chromecast,
-                target_ip: device.ip_addr,
-                target_port: device.port,
-                endpoint_hint: namespace.to_string(),
-                payload,
-            }
-        }
-        CastProtocol::DlnaUpnp => {
-            let (action, soap_body) = match command {
-                CastPlaybackCommand::LoadMedia { url, .. } => (
-                    "AVTransport#SetAVTransportURI",
+            ),
+            CastPlaybackCommand::Play => (
+                "AVTransport#Play",
+                "<u:Play xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
+                 <InstanceID>0</InstanceID><Speed>1</Speed></u:Play>"
+                    .to_string(),
+            ),
+            CastPlaybackCommand::Pause => (
+                "AVTransport#Pause",
+                "<u:Pause xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
+                 <InstanceID>0</InstanceID></u:Pause>"
+                    .to_string(),
+            ),
+            CastPlaybackCommand::Seek(pos) => {
+                let secs = pos.max(0.0).floor() as u64;
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                let s = secs % 60;
+                (
+                    "AVTransport#Seek",
                     format!(
-                        "<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
-                         <InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI>\
-                         <CurrentURIMetaData></CurrentURIMetaData></u:SetAVTransportURI>",
-                        escape_xml(url)
+                        "<u:Seek xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
+                         <InstanceID>0</InstanceID><Unit>REL_TIME</Unit>\
+                         <Target>{h:02}:{m:02}:{s:02}</Target></u:Seek>"
                     ),
-                ),
-                CastPlaybackCommand::Play => (
-                    "AVTransport#Play",
-                    "<u:Play xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
-                     <InstanceID>0</InstanceID><Speed>1</Speed></u:Play>"
-                        .to_string(),
-                ),
-                CastPlaybackCommand::Pause => (
-                    "AVTransport#Pause",
-                    "<u:Pause xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
-                     <InstanceID>0</InstanceID></u:Pause>"
-                        .to_string(),
-                ),
-                CastPlaybackCommand::Seek(pos) => {
-                    let secs = pos.max(0.0).floor() as u64;
-                    let h = secs / 3600;
-                    let m = (secs % 3600) / 60;
-                    let s = secs % 60;
-                    (
-                        "AVTransport#Seek",
-                        format!(
-                            "<u:Seek xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
-                             <InstanceID>0</InstanceID><Unit>REL_TIME</Unit>\
-                             <Target>{h:02}:{m:02}:{s:02}</Target></u:Seek>"
-                        ),
-                    )
-                }
-                CastPlaybackCommand::SetVolume(vol) => {
-                    let pct = (vol.clamp(0.0, 1.0) * 100.0).round() as u8;
-                    (
-                        "RenderingControl#SetVolume",
-                        format!(
-                            "<u:SetVolume xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\">\
-                             <InstanceID>0</InstanceID><Channel>Master</Channel>\
-                             <DesiredVolume>{pct}</DesiredVolume></u:SetVolume>"
-                        ),
-                    )
-                }
-                CastPlaybackCommand::Stop => (
-                    "AVTransport#Stop",
-                    "<u:Stop xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
-                     <InstanceID>0</InstanceID></u:Stop>"
-                        .to_string(),
-                ),
-            };
-            CastWireCommand {
-                protocol: CastProtocol::DlnaUpnp,
-                target_ip: device.ip_addr,
-                target_port: device.port,
-                endpoint_hint: action.to_string(),
-                payload: soap_body,
+                )
             }
-        }
-        CastProtocol::AirPlay => {
-            let (endpoint, body) = match command {
-                CastPlaybackCommand::LoadMedia {
-                    url,
-                    start_position_sec,
-                    ..
-                } => (
-                    "POST /play",
-                    format!("Content-Location: {url}\nStart-Position: {start_position_sec}\n"),
-                ),
-                CastPlaybackCommand::Play => ("POST /rate?value=1.0", String::new()),
-                CastPlaybackCommand::Pause => ("POST /rate?value=0.0", String::new()),
-                CastPlaybackCommand::Seek(pos) => (
-                    "POST /scrub",
-                    format!("position={pos:.3}"),
-                ),
-                CastPlaybackCommand::SetVolume(vol) => (
-                    "POST /volume",
-                    format!("volume={:.3}", vol.clamp(0.0, 1.0)),
-                ),
-                CastPlaybackCommand::Stop => ("POST /stop", String::new()),
-            };
-            CastWireCommand {
-                protocol: CastProtocol::AirPlay,
-                target_ip: device.ip_addr,
-                target_port: device.port,
-                endpoint_hint: endpoint.to_string(),
-                payload: body,
+            CastPlaybackCommand::SetVolume(vol) => {
+                let pct = (vol.clamp(0.0, 1.0) * 100.0).round() as u8;
+                (
+                    "RenderingControl#SetVolume",
+                    format!(
+                        "<u:SetVolume xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\">\
+                         <InstanceID>0</InstanceID><Channel>Master</Channel>\
+                         <DesiredVolume>{pct}</DesiredVolume></u:SetVolume>"
+                    ),
+                )
             }
-        }
+            CastPlaybackCommand::Stop => (
+                "AVTransport#Stop",
+                "<u:Stop xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">\
+                 <InstanceID>0</InstanceID></u:Stop>"
+                    .to_string(),
+            ),
+        },
+        CastProtocol::AirPlay => match command {
+            CastPlaybackCommand::LoadMedia {
+                url,
+                start_position_sec,
+                ..
+            } => (
+                "POST /play",
+                format!("Content-Location: {url}\nStart-Position: {start_position_sec}\n"),
+            ),
+            CastPlaybackCommand::Play => ("POST /rate?value=1.0", String::new()),
+            CastPlaybackCommand::Pause => ("POST /rate?value=0.0", String::new()),
+            CastPlaybackCommand::Seek(pos) => ("POST /scrub", format!("position={pos:.3}")),
+            CastPlaybackCommand::SetVolume(vol) => {
+                ("POST /volume", format!("volume={:.3}", vol.clamp(0.0, 1.0)))
+            }
+            CastPlaybackCommand::Stop => ("POST /stop", String::new()),
+        },
+    };
+    CastWireCommand {
+        protocol: device.protocol,
+        target_ip: device.ip_addr,
+        target_port: device.port,
+        endpoint_hint: endpoint_hint.to_string(),
+        payload,
     }
 }
 
-fn escape_xml(input: &str) -> String {
+fn escape_xml(input: &str) -> std::borrow::Cow<'_, str> {
     if !input
         .bytes()
         .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
     {
-        return input.to_string();
+        return std::borrow::Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len() + 16);
     for ch in input.chars() {
@@ -1772,7 +1676,7 @@ fn escape_xml(input: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]

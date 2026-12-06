@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 const PACK_SIGNING_DOMAIN: &[u8] = b"SINGULARITY-TRANSLATE-PACK-V1";
@@ -18,7 +19,7 @@ const MAX_PACK_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 /// Linux `aarch64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000` per
 /// `arch/arm64/include/uapi/asm/fcntl.h`; `0x10000` is `O_DIRECT` on arm64).
-#[allow(dead_code)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const O_NOFOLLOW_LINUX_AARCH64: i32 = 0o100000;
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TranslateError> {
@@ -240,20 +241,21 @@ impl OfflineLanguagePack {
         root.join("models").join("translate")
     }
 
-    /// Returns the payload path `<root>/models/translate/<src>-<dst>.json`.
-    pub fn payload_path(&self, root: &Path) -> Result<PathBuf, TranslateError> {
+    fn pack_file_path(&self, root: &Path, suffix: &str) -> Result<PathBuf, TranslateError> {
         validate_lang_code(&self.source_lang)?;
         validate_lang_code(&self.target_lang)?;
         Ok(Self::models_translate_dir(root)
-            .join(format!("{}-{}.json", self.source_lang, self.target_lang)))
+            .join(format!("{}-{}{suffix}", self.source_lang, self.target_lang)))
+    }
+
+    /// Returns the payload path `<root>/models/translate/<src>-<dst>.json`.
+    pub fn payload_path(&self, root: &Path) -> Result<PathBuf, TranslateError> {
+        self.pack_file_path(root, ".json")
     }
 
     /// Returns the manifest path `<root>/models/translate/<src>-<dst>.pack.json`.
     pub fn manifest_path(&self, root: &Path) -> Result<PathBuf, TranslateError> {
-        validate_lang_code(&self.source_lang)?;
-        validate_lang_code(&self.target_lang)?;
-        Ok(Self::models_translate_dir(root)
-            .join(format!("{}-{}.pack.json", self.source_lang, self.target_lang)))
+        self.pack_file_path(root, ".pack.json")
     }
 
     /// Creates a signed `OfflineLanguagePack` manifest over `payload_bytes` using `signing_key`.
@@ -307,11 +309,15 @@ impl OfflineLanguagePack {
         validate_lang_code(&self.source_lang)?;
         validate_lang_code(&self.target_lang)?;
 
-        let expected_id = format!("{}-{}", self.source_lang, self.target_lang);
-        if self.id != expected_id {
+        let id_matches = self
+            .id
+            .strip_prefix(&self.source_lang)
+            .and_then(|s| s.strip_prefix('-'))
+            == Some(self.target_lang.as_str());
+        if !id_matches {
             return Err(TranslateError::InvalidSignature(format!(
-                "Pack id '{}' does not match '{expected_id}'",
-                self.id
+                "Pack id '{}' does not match '{}-{}'",
+                self.id, self.source_lang, self.target_lang
             )));
         }
 
@@ -344,19 +350,15 @@ impl OfflineLanguagePack {
             return Err(TranslateError::UntrustedSigner);
         }
 
-        let pubkey_vec = hex::decode(trusted_pubkey_hex)
+        let mut pubkey_arr = [0u8; 32];
+        hex::decode_to_slice(trusted_pubkey_hex, &mut pubkey_arr)
             .map_err(|e| TranslateError::InvalidSignature(e.to_string()))?;
-        let pubkey_arr: [u8; 32] = pubkey_vec
-            .try_into()
-            .map_err(|_| TranslateError::InvalidSignature("public key must be 32 bytes".into()))?;
         let verifying_key = VerifyingKey::from_bytes(&pubkey_arr)
             .map_err(|e| TranslateError::InvalidSignature(e.to_string()))?;
 
-        let sig_vec = hex::decode(&self.ed25519_signature_hex)
+        let mut sig_arr = [0u8; 64];
+        hex::decode_to_slice(&self.ed25519_signature_hex, &mut sig_arr)
             .map_err(|e| TranslateError::InvalidSignature(e.to_string()))?;
-        let sig_arr: [u8; 64] = sig_vec
-            .try_into()
-            .map_err(|_| TranslateError::InvalidSignature("signature must be 64 bytes".into()))?;
         let signature = Signature::from_bytes(&sig_arr);
 
         let msg = canonical_pack_signing_bytes(
@@ -386,30 +388,29 @@ impl OfflineLanguagePack {
         self.verify_payload(payload_bytes, trusted_pubkey_hex)?;
         let table: LocalTranslationTable = serde_json::from_slice(payload_bytes)
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
-        if normalize_lang(&table.source_lang) != self.source_lang
-            || normalize_lang(&table.target_lang) != self.target_lang
+        if normalize_lang_cow(&table.source_lang) != self.source_lang
+            || normalize_lang_cow(&table.target_lang) != self.target_lang
         {
             return Err(TranslateError::InvalidPackJson(
                 "Payload language pair does not match signed manifest".to_string(),
             ));
         }
 
-        let models_dir = root.join("models");
-        if let Ok(meta) = fs::symlink_metadata(&models_dir) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(TranslateError::InvalidPackJson(
-                    "Refused symlinked translation models parent directory".to_string(),
-                ));
+        let check_dir = |p: &Path, msg: &str| -> Result<(), TranslateError> {
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(TranslateError::InvalidPackJson(msg.to_string()));
+                }
             }
-        }
+            Ok(())
+        };
+
+        check_dir(
+            &root.join("models"),
+            "Refused symlinked translation models parent directory",
+        )?;
         let dir = Self::models_translate_dir(root);
-        if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(TranslateError::InvalidPackJson(
-                    "Refused symlinked translation models directory".to_string(),
-                ));
-            }
-        }
+        check_dir(&dir, "Refused symlinked translation models directory")?;
         fs::create_dir_all(&dir)?;
         let dir_meta = fs::symlink_metadata(&dir)?;
         if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -557,11 +558,39 @@ impl LexiconPair {
     }
 }
 
+static BUILTIN_LEXICONS: OnceLock<[(&'static str, &'static str, Arc<LexiconPair>); 6]> =
+    OnceLock::new();
+
+fn builtin_lexicons() -> &'static [(&'static str, &'static str, Arc<LexiconPair>); 6] {
+    BUILTIN_LEXICONS.get_or_init(|| {
+        [
+            ("fr", "en", Arc::new(builtin_fr_en())),
+            ("en", "fr", Arc::new(builtin_en_fr())),
+            ("es", "en", Arc::new(builtin_es_en())),
+            ("en", "es", Arc::new(builtin_en_es())),
+            ("de", "en", Arc::new(builtin_de_en())),
+            ("en", "de", Arc::new(builtin_en_de())),
+        ]
+    })
+}
+
+enum ResolvedLexicons<'a> {
+    SameLang,
+    Direct(&'a LexiconPair),
+    Pivot(&'a LexiconPair, &'a LexiconPair),
+}
+
+struct TranslateCtx<'a> {
+    lexicon: &'a LexiconPair,
+    src_lang: &'a str,
+    dst_lang: &'a str,
+}
+
 /// 100% offline DOM batch translation engine with built-in FR↔EN, ES↔EN, DE↔EN dictionaries
 /// and cryptographically verified local JSON pack loading.
 pub struct OfflineTranslationEngine {
     prefs: TranslationPrefs,
-    lexicons: BTreeMap<String, BTreeMap<String, LexiconPair>>,
+    lexicons: BTreeMap<String, BTreeMap<String, Arc<LexiconPair>>>,
     installed_packs: BTreeMap<String, OfflineLanguagePack>,
 }
 
@@ -574,25 +603,13 @@ impl Default for OfflineTranslationEngine {
 impl OfflineTranslationEngine {
     /// Creates an offline translation engine preloaded with built-in FR↔EN, ES↔EN, and DE↔EN packs.
     pub fn new(prefs: TranslationPrefs) -> Self {
-        fn insert_builtin(
-            lexicons: &mut BTreeMap<String, BTreeMap<String, LexiconPair>>,
-            src: &str,
-            dst: &str,
-            pair: LexiconPair,
-        ) {
+        let mut lexicons: BTreeMap<String, BTreeMap<String, Arc<LexiconPair>>> = BTreeMap::new();
+        for (src, dst, pair) in builtin_lexicons() {
             lexicons
-                .entry(src.to_string())
+                .entry((*src).to_string())
                 .or_default()
-                .insert(dst.to_string(), pair);
+                .insert((*dst).to_string(), Arc::clone(pair));
         }
-
-        let mut lexicons = BTreeMap::new();
-        insert_builtin(&mut lexicons, "fr", "en", builtin_fr_en());
-        insert_builtin(&mut lexicons, "en", "fr", builtin_en_fr());
-        insert_builtin(&mut lexicons, "es", "en", builtin_es_en());
-        insert_builtin(&mut lexicons, "en", "es", builtin_en_es());
-        insert_builtin(&mut lexicons, "de", "en", builtin_de_en());
-        insert_builtin(&mut lexicons, "en", "de", builtin_en_de());
 
         Self {
             prefs,
@@ -603,7 +620,10 @@ impl OfflineTranslationEngine {
 
     #[inline]
     fn get_lexicon(&self, src: &str, dst: &str) -> Option<&LexiconPair> {
-        self.lexicons.get(src).and_then(|targets| targets.get(dst))
+        self.lexicons
+            .get(src)
+            .and_then(|targets| targets.get(dst))
+            .map(Arc::as_ref)
     }
 
     pub fn prefs(&self) -> &TranslationPrefs {
@@ -635,12 +655,13 @@ impl OfflineTranslationEngine {
         let dst = normalize_lang(&table.target_lang);
         validate_lang_code(&src)?;
         validate_lang_code(&dst)?;
-        self.lexicons
+        let entry = self
+            .lexicons
             .entry(src)
             .or_default()
             .entry(dst)
-            .or_default()
-            .merge_table(&table);
+            .or_default();
+        Arc::make_mut(entry).merge_table(&table);
         Ok(())
     }
 
@@ -721,8 +742,8 @@ impl OfflineTranslationEngine {
             let Ok(table) = serde_json::from_slice::<LocalTranslationTable>(&payload_bytes) else {
                 continue;
             };
-            if normalize_lang(&table.source_lang) != pack.source_lang
-                || normalize_lang(&table.target_lang) != pack.target_lang
+            if normalize_lang_cow(&table.source_lang) != pack.source_lang
+                || normalize_lang_cow(&table.target_lang) != pack.target_lang
             {
                 continue;
             }
@@ -740,6 +761,79 @@ impl OfflineTranslationEngine {
         detect_language(text)
     }
 
+    fn resolve_lexicons<'a>(
+        &'a self,
+        src: &'a str,
+        dst: &'a str,
+    ) -> Result<(Cow<'a, str>, Cow<'a, str>, ResolvedLexicons<'a>), TranslateError> {
+        let src_norm = normalize_lang_cow(src);
+        let dst_norm = normalize_lang_cow(dst);
+        validate_lang_code(&src_norm)?;
+        validate_lang_code(&dst_norm)?;
+
+        if src_norm == dst_norm {
+            return Ok((src_norm, dst_norm, ResolvedLexicons::SameLang));
+        }
+        if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
+            return Ok((src_norm, dst_norm, ResolvedLexicons::Direct(direct)));
+        }
+        // Offline pivot via English if both legs exist (e.g. fr -> en -> de)
+        if src_norm != "en" && dst_norm != "en" {
+            if let (Some(leg1), Some(leg2)) = (
+                self.get_lexicon(&src_norm, "en"),
+                self.get_lexicon("en", &dst_norm),
+            ) {
+                return Ok((src_norm, dst_norm, ResolvedLexicons::Pivot(leg1, leg2)));
+            }
+        }
+        Err(TranslateError::UnsupportedLanguagePair {
+            src: src_norm.into_owned(),
+            dst: dst_norm.into_owned(),
+        })
+    }
+
+    fn translate_one_node(
+        text: &str,
+        src_lang: &str,
+        dst_lang: &str,
+        resolved: &ResolvedLexicons<'_>,
+        scratch: &mut TranslateScratch,
+    ) -> String {
+        match resolved {
+            ResolvedLexicons::SameLang => text.to_string(),
+            ResolvedLexicons::Direct(lexicon) => {
+                let mut out = String::with_capacity(text.len().saturating_add(16));
+                let ctx = TranslateCtx {
+                    lexicon,
+                    src_lang,
+                    dst_lang,
+                };
+                translate_node_preserving_markup_into(text, &ctx, scratch, &mut out);
+                out
+            }
+            ResolvedLexicons::Pivot(leg1, leg2) => {
+                scratch.mid_buf.clear();
+                scratch.mid_buf.reserve(text.len().saturating_add(16));
+                let ctx1 = TranslateCtx {
+                    lexicon: leg1,
+                    src_lang,
+                    dst_lang: "en",
+                };
+                let mut mid = std::mem::take(&mut scratch.mid_buf);
+                translate_node_preserving_markup_into(text, &ctx1, scratch, &mut mid);
+                let mut out = String::with_capacity(mid.len().saturating_add(16));
+                let ctx2 = TranslateCtx {
+                    lexicon: leg2,
+                    src_lang: "en",
+                    dst_lang,
+                };
+                translate_node_preserving_markup_into(&mid, &ctx2, scratch, &mut out);
+                scratch.mid_buf = mid;
+                out
+            }
+        }
+    }
+
     /// Translates a batch of DOM text / inline-HTML nodes completely offline,
     /// preserving inline tags, numbers, URLs, punctuation, whitespace, and capitalization.
     pub fn translate_batch(
@@ -748,74 +842,22 @@ impl OfflineTranslationEngine {
         dst: &str,
         nodes: &[String],
     ) -> Result<Vec<String>, TranslateError> {
-        let src_norm = normalize_lang_cow(src);
-        let dst_norm = normalize_lang_cow(dst);
-        validate_lang_code(&src_norm)?;
-        validate_lang_code(&dst_norm)?;
-
-        if src_norm == dst_norm {
+        let (src_norm, dst_norm, resolved) = self.resolve_lexicons(src, dst)?;
+        if matches!(resolved, ResolvedLexicons::SameLang) {
             return Ok(nodes.to_vec());
         }
-
         let mut scratch = TranslateScratch::new();
-        if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
-            let mut out = Vec::with_capacity(nodes.len());
-            for node in nodes {
-                let mut translated = String::with_capacity(node.len().saturating_add(16));
-                translate_node_preserving_markup_into(
-                    node,
-                    direct,
-                    &src_norm,
-                    &dst_norm,
-                    &mut scratch.key_buf,
-                    &mut scratch.tokens,
-                    &mut translated,
-                );
-                out.push(translated);
-            }
-            return Ok(out);
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            out.push(Self::translate_one_node(
+                node,
+                &src_norm,
+                &dst_norm,
+                &resolved,
+                &mut scratch,
+            ));
         }
-
-        // Offline pivot via English if both legs exist (e.g. fr -> en -> de)
-        if src_norm != "en" && dst_norm != "en" {
-            if let (Some(leg1), Some(leg2)) = (
-                self.get_lexicon(&src_norm, "en"),
-                self.get_lexicon("en", &dst_norm),
-            ) {
-                let mut out = Vec::with_capacity(nodes.len());
-                for node in nodes {
-                    scratch.mid_buf.clear();
-                    scratch.mid_buf.reserve(node.len().saturating_add(16));
-                    translate_node_preserving_markup_into(
-                        node,
-                        leg1,
-                        &src_norm,
-                        "en",
-                        &mut scratch.key_buf,
-                        &mut scratch.tokens,
-                        &mut scratch.mid_buf,
-                    );
-                    let mut translated =
-                        String::with_capacity(scratch.mid_buf.len().saturating_add(16));
-                    translate_node_preserving_markup_into(
-                        &scratch.mid_buf,
-                        leg2,
-                        "en",
-                        &dst_norm,
-                        &mut scratch.key_buf,
-                        &mut scratch.tokens,
-                        &mut translated,
-                    );
-                    out.push(translated);
-                }
-                return Ok(out);
-            }
-        }
-
-        Err(TranslateError::UnsupportedLanguagePair {
-            src: src_norm.into_owned(),
-            dst: dst_norm.into_owned(),
-        })
+        Ok(out)
     }
 
     /// Translates a single text/HTML node offline.
@@ -825,63 +867,18 @@ impl OfflineTranslationEngine {
         dst: &str,
         text: &str,
     ) -> Result<String, TranslateError> {
-        let src_norm = normalize_lang_cow(src);
-        let dst_norm = normalize_lang_cow(dst);
-        validate_lang_code(&src_norm)?;
-        validate_lang_code(&dst_norm)?;
-
-        if src_norm == dst_norm {
+        let (src_norm, dst_norm, resolved) = self.resolve_lexicons(src, dst)?;
+        if matches!(resolved, ResolvedLexicons::SameLang) {
             return Ok(text.to_string());
         }
-
         let mut scratch = TranslateScratch::new();
-        if let Some(direct) = self.get_lexicon(&src_norm, &dst_norm) {
-            let mut out = String::with_capacity(text.len().saturating_add(16));
-            translate_node_preserving_markup_into(
-                text,
-                direct,
-                &src_norm,
-                &dst_norm,
-                &mut scratch.key_buf,
-                &mut scratch.tokens,
-                &mut out,
-            );
-            return Ok(out);
-        }
-
-        if src_norm != "en" && dst_norm != "en" {
-            if let (Some(leg1), Some(leg2)) = (
-                self.get_lexicon(&src_norm, "en"),
-                self.get_lexicon("en", &dst_norm),
-            ) {
-                scratch.mid_buf.reserve(text.len().saturating_add(16));
-                translate_node_preserving_markup_into(
-                    text,
-                    leg1,
-                    &src_norm,
-                    "en",
-                    &mut scratch.key_buf,
-                    &mut scratch.tokens,
-                    &mut scratch.mid_buf,
-                );
-                let mut out = String::with_capacity(scratch.mid_buf.len().saturating_add(16));
-                translate_node_preserving_markup_into(
-                    &scratch.mid_buf,
-                    leg2,
-                    "en",
-                    &dst_norm,
-                    &mut scratch.key_buf,
-                    &mut scratch.tokens,
-                    &mut out,
-                );
-                return Ok(out);
-            }
-        }
-
-        Err(TranslateError::UnsupportedLanguagePair {
-            src: src_norm.into_owned(),
-            dst: dst_norm.into_owned(),
-        })
+        Ok(Self::translate_one_node(
+            text,
+            &src_norm,
+            &dst_norm,
+            &resolved,
+            &mut scratch,
+        ))
     }
 }
 
@@ -1107,26 +1104,14 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
 
 fn translate_node_preserving_markup_into(
     node: &str,
-    lexicon: &LexiconPair,
-    src_lang: &str,
-    dst_lang: &str,
-    key_buf: &mut String,
-    tokens: &mut Vec<TokenSpan>,
+    ctx: &TranslateCtx<'_>,
+    scratch: &mut TranslateScratch,
     out: &mut String,
 ) {
     let mut at_sentence_start = true;
     if !node.as_bytes().contains(&b'<') {
         if !node.is_empty() {
-            translate_text_segment_into(
-                node,
-                lexicon,
-                src_lang,
-                dst_lang,
-                &mut at_sentence_start,
-                out,
-                key_buf,
-                tokens,
-            );
+            translate_text_segment_into(node, ctx, &mut at_sentence_start, scratch, out);
         }
         return;
     }
@@ -1134,16 +1119,7 @@ fn translate_node_preserving_markup_into(
     for_each_markup_segment(node, |seg| match seg {
         MarkupSegment::Tag(tag) => out.push_str(tag),
         MarkupSegment::Text(text) => {
-            translate_text_segment_into(
-                text,
-                lexicon,
-                src_lang,
-                dst_lang,
-                &mut at_sentence_start,
-                out,
-                key_buf,
-                tokens,
-            );
+            translate_text_segment_into(text, ctx, &mut at_sentence_start, scratch, out);
         }
     });
 }
@@ -1162,17 +1138,15 @@ fn push_normalized_word(buf: &mut String, word: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn translate_text_segment_into(
     text: &str,
-    lexicon: &LexiconPair,
-    src_lang: &str,
-    dst_lang: &str,
+    ctx: &TranslateCtx<'_>,
     at_sentence_start: &mut bool,
+    scratch: &mut TranslateScratch,
     out: &mut String,
-    key_buf: &mut String,
-    tokens: &mut Vec<TokenSpan>,
 ) {
+    let key_buf = &mut scratch.key_buf;
+    let tokens = &mut scratch.tokens;
     tokenize_text_preserving_punctuation_into(text, tokens);
     let text_bytes = text.as_bytes();
     let mut orig_words = [""; MAX_PHRASE_WINDOW];
@@ -1206,7 +1180,7 @@ fn translate_text_segment_into(
 
         // Single HashMap lookup resolves both word/1-word-phrase translation AND whether any
         // multi-word phrase starts with this word.
-        let word_entry = lexicon.entries.get(key_buf.as_str());
+        let word_entry = ctx.lexicon.entries.get(key_buf.as_str());
         let mut matched_phrase: Option<(usize, &str, usize)> = None;
 
         if let Some(entry) = word_entry {
@@ -1249,7 +1223,7 @@ fn translate_text_segment_into(
                                 continue;
                             }
                             if let Some(translated) =
-                                lexicon.phrases.get(&key_buf[..prefix_lens[wc - 1]])
+                                ctx.lexicon.phrases.get(&key_buf[..prefix_lens[wc - 1]])
                             {
                                 matched_phrase = Some((i + wc * 2 - 1, translated.as_str(), wc));
                                 break;
@@ -1272,9 +1246,7 @@ fn translate_text_segment_into(
             first_word,
             &key_buf[..first_word_len],
             word_entry,
-            lexicon,
-            src_lang,
-            dst_lang,
+            ctx,
             *at_sentence_start,
             out,
         );
@@ -1283,18 +1255,16 @@ fn translate_text_segment_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn translate_single_word_resolved_into(
     word: &str,
     norm_word: &str,
     word_entry: Option<&LexiconWordEntry>,
-    lexicon: &LexiconPair,
-    src_lang: &str,
-    dst_lang: &str,
+    ctx: &TranslateCtx<'_>,
     at_sentence_start: bool,
     out: &mut String,
 ) {
-    let suppress_mid_sentence_title = src_lang == "de" && dst_lang != "de" && !at_sentence_start;
+    let suppress_mid_sentence_title =
+        ctx.src_lang == "de" && ctx.dst_lang != "de" && !at_sentence_start;
     if let Some(direct) = word_entry.and_then(|e| {
         e.word_translation
             .as_deref()
@@ -1307,7 +1277,7 @@ fn translate_single_word_resolved_into(
     // Handle French elisions (l', d', qu', n', c', j', s') cleanly without injecting English
     // into non-English target languages: translate the full prefix via `lexicon.entries` first,
     // and only fall back to literal English defaults when `dst_lang == "en"`.
-    if src_lang == "fr" {
+    if ctx.src_lang == "fr" {
         if let Some((prefix, stem)) = norm_word.split_once('\'') {
             let elision_spec = match prefix {
                 "l" => Some(("le", "the")),
@@ -1320,13 +1290,15 @@ fn translate_single_word_resolved_into(
                 _ => None,
             };
             if let Some((full_prefix, en_fallback)) = elision_spec {
-                let translated_prefix = lexicon
+                let translated_prefix = ctx
+                    .lexicon
                     .entries
                     .get(full_prefix)
                     .and_then(|e| e.word_translation.as_deref())
-                    .or_else(|| (dst_lang == "en").then_some(en_fallback));
+                    .or_else(|| (ctx.dst_lang == "en").then_some(en_fallback));
                 if let Some(p_tr) = translated_prefix {
-                    let stem_tr = lexicon
+                    let stem_tr = ctx
+                        .lexicon
                         .entries
                         .get(stem)
                         .and_then(|e| e.word_translation.as_deref())

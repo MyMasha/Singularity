@@ -977,9 +977,14 @@ pub struct InstalledPwa {
     pub installed_unix: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct RegistryFilePayload {
     apps: BTreeMap<String, InstalledPwa>,
+}
+
+#[derive(Serialize)]
+struct RegistryFilePayloadRef<'a> {
+    apps: &'a BTreeMap<String, InstalledPwa>,
 }
 
 /// Persistent PWA installation registry backed by `<root>/apps/registry.json`.
@@ -1022,7 +1027,6 @@ impl PwaRegistry {
         is_synthetic: bool,
     ) -> Result<InstalledPwa, PwaError> {
         let app_id = compute_pwa_id(&manifest.id);
-        let now = unix_now();
         let record = InstalledPwa {
             id: app_id.clone(),
             manifest,
@@ -1031,7 +1035,7 @@ impl PwaRegistry {
             launch_at_os_login: false,
             capture_links: true,
             badge_count: 0,
-            installed_unix: now,
+            installed_unix: unix_now(),
         };
         self.apps.insert(app_id, record.clone());
         self.save()?;
@@ -1065,31 +1069,29 @@ impl PwaRegistry {
         self.apps.values().collect()
     }
 
-    pub fn set_badge_count(&mut self, app_id: &str, count: u32) -> Result<(), PwaError> {
+    fn update_app(
+        &mut self,
+        app_id: &str,
+        mutate: impl FnOnce(&mut InstalledPwa),
+    ) -> Result<(), PwaError> {
         let app = self
             .apps
             .get_mut(app_id)
             .ok_or_else(|| PwaError::NotFound(app_id.to_string()))?;
-        app.badge_count = count;
+        mutate(app);
         self.save()
+    }
+
+    pub fn set_badge_count(&mut self, app_id: &str, count: u32) -> Result<(), PwaError> {
+        self.update_app(app_id, |app| app.badge_count = count)
     }
 
     pub fn set_launch_at_os_login(&mut self, app_id: &str, enabled: bool) -> Result<(), PwaError> {
-        let app = self
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| PwaError::NotFound(app_id.to_string()))?;
-        app.launch_at_os_login = enabled;
-        self.save()
+        self.update_app(app_id, |app| app.launch_at_os_login = enabled)
     }
 
     pub fn set_capture_links(&mut self, app_id: &str, enabled: bool) -> Result<(), PwaError> {
-        let app = self
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| PwaError::NotFound(app_id.to_string()))?;
-        app.capture_links = enabled;
-        self.save()
+        self.update_app(app_id, |app| app.capture_links = enabled)
     }
 
     /// Finds the most specific installed PWA capturing links for `url`.
@@ -1102,13 +1104,13 @@ impl PwaRegistry {
 
     /// Finds an installed PWA registered to handle a custom protocol scheme (e.g. `web+notes`).
     pub fn find_protocol_handler(&self, protocol: &str) -> Option<(&InstalledPwa, &ManifestProtocolHandler)> {
-        let p = protocol.trim().to_ascii_lowercase();
+        let p = protocol.trim();
         for app in self.apps.values() {
             if let Some(h) = app
                 .manifest
                 .protocol_handlers
                 .iter()
-                .find(|h| h.protocol.eq_ignore_ascii_case(&p))
+                .find(|h| h.protocol.eq_ignore_ascii_case(p))
             {
                 return Some((app, h));
             }
@@ -1118,9 +1120,7 @@ impl PwaRegistry {
 
     fn save(&self) -> Result<(), PwaError> {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let payload = RegistryFilePayload {
-            apps: self.apps.clone(),
-        };
+        let payload = RegistryFilePayloadRef { apps: &self.apps };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| PwaError::InvalidManifestJson(e.to_string()))?;
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1158,9 +1158,8 @@ fn sanitize_xdg_value(raw: &str) -> String {
 ///   the backslash per the Desktop Entry general `string` value escape rule (`\` -> `\\\\`,
 ///   `"` -> `\\"`, `$` -> `\\$`, `` ` `` -> `` \\` ``).
 fn escape_xdg_exec_quoted_arg(raw: &str) -> String {
-    let clean = sanitize_xdg_value(raw);
-    let mut out = String::with_capacity(clean.len() + 8);
-    for ch in clean.chars() {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars().filter(|&c| c != '\r' && c != '\n' && !c.is_control()) {
         match ch {
             '\\' => out.push_str(r"\\\\"),
             '"' => out.push_str(r#"\\""#),
@@ -1180,6 +1179,8 @@ pub fn generate_linux_desktop_file(
     executable_path: &str,
     icon_path: Option<&str>,
 ) -> String {
+    use std::fmt::Write as _;
+
     let exe = escape_xdg_exec_quoted_arg(executable_path);
     let safe_id = escape_xdg_exec_quoted_arg(&app.id);
     let name = sanitize_xdg_value(app.manifest.display_title());
@@ -1190,11 +1191,6 @@ pub fn generate_linux_desktop_file(
             .unwrap_or("Singularity Installed Web Application"),
     );
     let icon = sanitize_xdg_value(icon_path.unwrap_or("singularity"));
-
-    let mut action_ids = Vec::new();
-    for idx in 0..app.manifest.shortcuts.len() {
-        action_ids.push(format!("shortcut-{}", idx));
-    }
 
     let mut mime_types: Vec<String> = Vec::new();
     for ph in &app.manifest.protocol_handlers {
@@ -1219,34 +1215,36 @@ pub fn generate_linux_desktop_file(
          Type=Application\n\
          Name={name}\n\
          Comment={comment}\n\
-         Exec=\"{exe}\" --app-id={id} %u\n\
+         Exec=\"{exe}\" --app-id={safe_id} %u\n\
          Icon={icon}\n\
          Terminal=false\n\
          Categories=Network;WebBrowser;\n\
-         StartupWMClass=singularity-pwa-{id}\n",
-        name = name,
-        comment = comment,
-        exe = exe,
-        id = safe_id,
-        icon = icon,
+         StartupWMClass=singularity-pwa-{safe_id}\n",
     );
 
     if !mime_types.is_empty() {
-        out.push_str(&format!("MimeType={};\n", mime_types.join(";")));
+        out.push_str("MimeType=");
+        for m in &mime_types {
+            out.push_str(m);
+            out.push(';');
+        }
+        out.push('\n');
     }
-    if !action_ids.is_empty() {
-        out.push_str(&format!("Actions={};\n", action_ids.join(";")));
+    if !app.manifest.shortcuts.is_empty() {
+        out.push_str("Actions=");
+        for idx in 0..app.manifest.shortcuts.len() {
+            let _ = write!(out, "shortcut-{idx};");
+        }
+        out.push('\n');
         for (idx, shortcut) in app.manifest.shortcuts.iter().enumerate() {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "\n[Desktop Action shortcut-{idx}]\n\
-                 Name={sname}\n\
-                 Exec=\"{exe}\" --app-id={id} --app-url=\"{surl}\"\n",
-                idx = idx,
-                sname = sanitize_xdg_value(&shortcut.name),
-                exe = exe,
-                id = safe_id,
-                surl = escape_xdg_exec_quoted_arg(&shortcut.url),
-            ));
+                 Name={}\n\
+                 Exec=\"{exe}\" --app-id={safe_id} --app-url=\"{}\"\n",
+                sanitize_xdg_value(&shortcut.name),
+                escape_xdg_exec_quoted_arg(&shortcut.url),
+            );
         }
     }
 

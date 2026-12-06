@@ -148,6 +148,11 @@ impl CustomCursorEngine {
         Err(CursorFormatError::InvalidAniContainer)
     }
 
+    #[inline]
+    fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+        s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    }
+
     fn is_safe_cursor_uri(uri: &str) -> bool {
         if uri.is_empty() || uri.len() > 2048 {
             return false;
@@ -161,8 +166,7 @@ impl CustomCursorEngine {
         }) {
             return false;
         }
-        let lower = uri.to_ascii_lowercase();
-        if lower.starts_with("data:image/") {
+        if Self::starts_with_ascii_ci(uri, "data:image/") {
             const ALLOWED_DATA_PREFIXES: &[&str] = &[
                 "data:image/png;base64,",
                 "data:image/svg+xml;base64,",
@@ -173,7 +177,7 @@ impl CustomCursorEngine {
             ];
             let Some(prefix) = ALLOWED_DATA_PREFIXES
                 .iter()
-                .find(|p| lower.starts_with(*p))
+                .find(|p| Self::starts_with_ascii_ci(uri, p))
             else {
                 return false;
             };
@@ -183,11 +187,9 @@ impl CustomCursorEngine {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
         }
-        let allowed_scheme = lower.starts_with("singularity://") || lower.starts_with("https://");
-        if !allowed_scheme {
-            return false;
-        }
-        !uri.contains(';')
+        let allowed_scheme = Self::starts_with_ascii_ci(uri, "singularity://")
+            || Self::starts_with_ascii_ci(uri, "https://");
+        allowed_scheme && !uri.contains(';')
     }
 
     /// Registers a per-domain custom cursor override rule (rejects unsafe CSS-injectable URIs).
@@ -203,13 +205,20 @@ impl CustomCursorEngine {
     /// Generates the high-specificity CSS stylesheet injected into Blink frames to override
     /// website-defined `cursor:` declarations globally or per-domain.
     pub fn generate_css_cursor_override_sheet(&self, current_domain: &str) -> Option<String> {
-        let domain_lower = current_domain.to_ascii_lowercase();
-        if let Some(uri) = self.per_domain_overrides.get(&domain_lower) {
-            if Self::is_safe_cursor_uri(uri) {
-                return Some(format!(
-                    "*, *::before, *::after {{ cursor: url('{}') {} {}, auto !important; }}",
-                    uri, self.hotspot_offset.0, self.hotspot_offset.1
-                ));
+        if !self.per_domain_overrides.is_empty() {
+            let domain_lookup: std::borrow::Cow<'_, str> =
+                if current_domain.bytes().any(|b| b.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(current_domain.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(current_domain)
+                };
+            if let Some(uri) = self.per_domain_overrides.get(domain_lookup.as_ref()) {
+                if Self::is_safe_cursor_uri(uri) {
+                    return Some(format!(
+                        "*, *::before, *::after {{ cursor: url('{}') {} {}, auto !important; }}",
+                        uri, self.hotspot_offset.0, self.hotspot_offset.1
+                    ));
+                }
             }
         }
         if self.global_override_website_css {

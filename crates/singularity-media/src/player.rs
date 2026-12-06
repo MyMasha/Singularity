@@ -108,18 +108,22 @@ impl VideoEnhancementConfig {
     /// Builds a CSS compositor filter string for contrast/saturation fallback rendering.
     pub fn to_css_filter_string(&self) -> String {
         let s = self.sanitized();
-        let mut parts = Vec::new();
-        if (s.contrast_boost - 1.0).abs() > 1e-3 {
-            parts.push(format!("contrast({:.2})", s.contrast_boost));
+        let has_contrast = (s.contrast_boost - 1.0).abs() > 1e-3;
+        let has_saturation = (s.saturation_boost - 1.0).abs() > 1e-3;
+        if !has_contrast && !has_saturation {
+            return "none".into();
         }
-        if (s.saturation_boost - 1.0).abs() > 1e-3 {
-            parts.push(format!("saturate({:.2})", s.saturation_boost));
+        let mut out = String::with_capacity(32);
+        if has_contrast {
+            let _ = write!(out, "contrast({:.2})", s.contrast_boost);
         }
-        if parts.is_empty() {
-            "none".into()
-        } else {
-            parts.join(" ")
+        if has_saturation {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "saturate({:.2})", s.saturation_boost);
         }
+        out
     }
 }
 
@@ -227,6 +231,22 @@ pub enum PlayerDockMode {
     DockedSidebarMiniPlayer,
 }
 
+#[inline]
+fn normalize_viewport(viewport_width: u32, viewport_height: u32) -> (u32, u32) {
+    (
+        if viewport_width == 0 {
+            DEFAULT_VIEWPORT_WIDTH_PX
+        } else {
+            viewport_width
+        },
+        if viewport_height == 0 {
+            DEFAULT_VIEWPORT_HEIGHT_PX
+        } else {
+            viewport_height
+        },
+    )
+}
+
 /// Computes bounded bottom-right Picture-in-Picture coordinates guaranteed to remain fully
 /// visible inside `viewport_width x viewport_height` (falling back to `1280x720` if zero).
 pub fn compute_bounded_pip_rect(
@@ -235,16 +255,7 @@ pub fn compute_bounded_pip_rect(
     desired_width: u32,
     desired_height: u32,
 ) -> (i32, i32, u32, u32) {
-    let vw = if viewport_width == 0 {
-        DEFAULT_VIEWPORT_WIDTH_PX
-    } else {
-        viewport_width
-    };
-    let vh = if viewport_height == 0 {
-        DEFAULT_VIEWPORT_HEIGHT_PX
-    } else {
-        viewport_height
-    };
+    let (vw, vh) = normalize_viewport(viewport_width, viewport_height);
 
     let margin_x = PIP_EDGE_MARGIN_PX.min(vw / 10);
     let margin_y = PIP_EDGE_MARGIN_PX.min(vh / 10);
@@ -309,6 +320,15 @@ impl Default for OledMediaPlayer {
 }
 
 impl OledMediaPlayer {
+    #[inline]
+    fn sanitized_duration_sec(&self) -> f64 {
+        if self.duration_sec.is_finite() {
+            self.duration_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Sets playback speed strictly clamped within the `0.1x` to `16.0x` range.
     pub fn set_playback_speed(&mut self, speed: f64) {
         if speed.is_finite() {
@@ -325,18 +345,13 @@ impl OledMediaPlayer {
         } else {
             60.0
         };
-        let max_dur = if self.duration_sec.is_finite() {
-            self.duration_sec.max(0.0)
-        } else {
-            0.0
-        };
+        let max_dur = self.sanitized_duration_sec();
         let cur = if self.current_time_sec.is_finite() {
             self.current_time_sec
         } else {
             0.0
         };
-        let frame_duration = 1.0 / fps;
-        let next_time = (cur + (delta_frames as f64) * frame_duration).clamp(0.0, max_dur);
+        let next_time = (cur + (delta_frames as f64) / fps).clamp(0.0, max_dur);
         self.current_time_sec = next_time;
         next_time
     }
@@ -347,11 +362,7 @@ impl OledMediaPlayer {
         if !start_sec.is_finite() || !end_sec.is_finite() {
             return false;
         }
-        let max_dur = if self.duration_sec.is_finite() {
-            self.duration_sec.max(0.0)
-        } else {
-            0.0
-        };
+        let max_dur = self.sanitized_duration_sec();
         let mut a = start_sec.clamp(0.0, max_dur);
         let mut b = end_sec.clamp(0.0, max_dur);
         if a > b {
@@ -368,24 +379,14 @@ impl OledMediaPlayer {
     /// Sets A-B loop point A (`ab_loop_start_sec`), clamped to `[0.0, duration_sec]`.
     pub fn set_ab_loop_point_a(&mut self, start_sec: f64) {
         if start_sec.is_finite() {
-            let max_dur = if self.duration_sec.is_finite() {
-                self.duration_sec.max(0.0)
-            } else {
-                0.0
-            };
-            self.ab_loop_start_sec = Some(start_sec.clamp(0.0, max_dur));
+            self.ab_loop_start_sec = Some(start_sec.clamp(0.0, self.sanitized_duration_sec()));
         }
     }
 
     /// Sets A-B loop point B (`ab_loop_end_sec`), clamped to `[0.0, duration_sec]`.
     pub fn set_ab_loop_point_b(&mut self, end_sec: f64) {
         if end_sec.is_finite() {
-            let max_dur = if self.duration_sec.is_finite() {
-                self.duration_sec.max(0.0)
-            } else {
-                0.0
-            };
-            self.ab_loop_end_sec = Some(end_sec.clamp(0.0, max_dur));
+            self.ab_loop_end_sec = Some(end_sec.clamp(0.0, self.sanitized_duration_sec()));
         }
     }
 
@@ -426,11 +427,7 @@ impl OledMediaPlayer {
             self.current_time_sec = cur;
             return self.current_time_sec;
         }
-        let max_dur = if self.duration_sec.is_finite() {
-            self.duration_sec.max(0.0)
-        } else {
-            0.0
-        };
+        let max_dur = self.sanitized_duration_sec();
         let speed = if self.playback_speed.is_finite() {
             self.playback_speed.clamp(0.1, 16.0)
         } else {
@@ -485,16 +482,7 @@ impl OledMediaPlayer {
         viewport_width: u32,
         viewport_height: u32,
     ) {
-        let vw = if viewport_width == 0 {
-            DEFAULT_VIEWPORT_WIDTH_PX
-        } else {
-            viewport_width
-        };
-        let vh = if viewport_height == 0 {
-            DEFAULT_VIEWPORT_HEIGHT_PX
-        } else {
-            viewport_height
-        };
+        let (vw, vh) = normalize_viewport(viewport_width, viewport_height);
         let clamped_w = width.clamp(1, vw);
         let clamped_h = height.clamp(1, vh);
         let max_x = vw.saturating_sub(clamped_w).min(i32::MAX as u32) as i32;

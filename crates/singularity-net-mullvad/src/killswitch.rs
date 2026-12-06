@@ -79,39 +79,42 @@ impl AtomicSocketKillSwitch {
         self.dropped_packets_count.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    fn drop_with(&self, reason: KillSwitchBlockReason) -> KillSwitchBlockReason {
+        self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
+        reason
+    }
+
+    #[inline]
+    fn is_strict_disconnected(&self) -> bool {
+        self.strict_enabled.load(Ordering::SeqCst)
+            && !self.tunnel_established.load(Ordering::SeqCst)
+    }
+
     /// Evaluates whether an outbound socket packet to `destination_host` is permitted to leave.
     pub fn authorize_outbound_packet(&self, destination_host: &str) -> Result<(), KillSwitchBlockReason> {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::EmergencyLockdown);
+            return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
         }
-
         if self.block_lan_rfc1918.load(Ordering::SeqCst) && is_rfc1918_or_local(destination_host) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::LanAccessBlocked);
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
-
-        if self.strict_enabled.load(Ordering::SeqCst) && !self.tunnel_established.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::TunnelDisconnected);
+        if self.is_strict_disconnected() {
+            return Err(self.drop_with(KillSwitchBlockReason::TunnelDisconnected));
         }
-
         Ok(())
     }
 
     /// Evaluates a resolved `IpAddr` directly (blocks loopback, RFC1918, CGNAT, link-local, ULA, IPv4-mapped IPv6).
     pub fn authorize_outbound_ip(&self, ip: IpAddr) -> Result<(), KillSwitchBlockReason> {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::EmergencyLockdown);
+            return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
         }
         if is_non_global_ip(ip) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::LanAccessBlocked);
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
-        if self.strict_enabled.load(Ordering::SeqCst) && !self.tunnel_established.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::TunnelDisconnected);
+        if self.is_strict_disconnected() {
+            return Err(self.drop_with(KillSwitchBlockReason::TunnelDisconnected));
         }
         Ok(())
     }
@@ -124,54 +127,42 @@ impl AtomicSocketKillSwitch {
         port: u16,
     ) -> Result<Vec<IpAddr>, KillSwitchBlockReason> {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::EmergencyLockdown);
+            return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
         }
 
         let clean = strip_host_brackets_and_dot(destination_host);
         let is_local_name = is_local_hostname_cleaned(clean);
-        let parsed_ip = if is_local_name {
-            None
-        } else {
-            parse_any_ip_representation(clean)
-        };
+        let parsed_ip = (!is_local_name)
+            .then(|| parse_any_ip_representation(clean))
+            .flatten();
         let is_local_or_non_global = is_local_name || parsed_ip.is_some_and(is_non_global_ip);
 
         if self.block_lan_rfc1918.load(Ordering::SeqCst) && is_local_or_non_global {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::LanAccessBlocked);
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
-
-        if self.strict_enabled.load(Ordering::SeqCst) && !self.tunnel_established.load(Ordering::SeqCst) {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::TunnelDisconnected);
+        if self.is_strict_disconnected() {
+            return Err(self.drop_with(KillSwitchBlockReason::TunnelDisconnected));
         }
-
         if is_local_or_non_global {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::LanAccessBlocked);
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
-
         if let Some(ip) = parsed_ip {
             return Ok(vec![ip]);
         }
 
-        let addrs = (clean, port).to_socket_addrs().map_err(|_| {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            KillSwitchBlockReason::LanAccessBlocked
-        })?;
+        let addrs = (clean, port)
+            .to_socket_addrs()
+            .map_err(|_| self.drop_with(KillSwitchBlockReason::LanAccessBlocked))?;
         let mut resolved = Vec::new();
         for sa in addrs {
             let ip = sa.ip();
             if is_non_global_ip(ip) {
-                self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-                return Err(KillSwitchBlockReason::LanAccessBlocked);
+                return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
             }
             resolved.push(ip);
         }
         if resolved.is_empty() {
-            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
-            return Err(KillSwitchBlockReason::LanAccessBlocked);
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
         Ok(resolved)
     }
@@ -232,24 +223,16 @@ pub fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
 /// exceptions), IPv4-mapped/compatible/SIIT (`::ffff:0:0/96`), or an IPv6 transition/tunneling
 /// prefix (NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`).
 pub fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_non_global_ipv4(v4);
-    }
-    if let Some(v4) = ip.to_ipv4() {
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
         return is_non_global_ipv4(v4);
     }
     let segs = ip.segments();
     // SIIT IPv4-translated prefix ::ffff:0:0/96 (RFC 2765) — non-global per RFC 6890
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0xffff
-        && segs[5] == 0
-    {
+    if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return true;
     }
-    // 2001::/23 IETF Protocol Assignments (RFC 2928), excluding IANA globally-reachable exceptions
+    // 2001::/23 IETF Protocol Assignments (RFC 2928, incl. Teredo 2001::/32),
+    // excluding IANA globally-reachable exceptions
     let is_ietf_protocol_non_global = segs[0] == 0x2001
         && segs[1] < 0x0200
         && !(segs == [0x2001, 0x0001, 0, 0, 0, 0, 0, 1]
@@ -265,19 +248,13 @@ pub fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local Addresses
         || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
         || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 Deprecated Site-Local (RFC 3879)
-        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 Discard-Only (RFC 6666)
+        || segs[..4] == [0x0100, 0, 0, 0] // 100::/64 Discard-Only (RFC 6666)
         || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 Benchmarking (RFC 5180)
         || is_ietf_protocol_non_global // 2001::/23 non-global IETF protocol assignments (incl. Teredo 2001::/32)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 Documentation
-        || (segs[0] == 0x0064
-            && segs[1] == 0xff9b
-            && segs[2] == 0
-            && segs[3] == 0
-            && segs[4] == 0
-            && segs[5] == 0) // 64:ff9b::/96 NAT64 Well-Known Prefix (RFC 6052)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48 NAT64 Local-Use Prefix (RFC 8215)
+        || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] // 64:ff9b::/96 NAT64 Well-Known Prefix (RFC 6052)
+        || segs[..3] == [0x0064, 0xff9b, 0x0001] // 64:ff9b:1::/48 NAT64 Local-Use Prefix (RFC 8215)
         || segs[0] == 0x2002 // 2002::/16 6to4 Transition Prefix (RFC 3056)
-        || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 Teredo Tunneling Prefix (RFC 4380)
 }
 
 pub fn is_non_global_ip(ip: IpAddr) -> bool {

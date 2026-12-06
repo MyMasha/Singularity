@@ -110,33 +110,22 @@ pub struct UserScriptMeta {
     pub raw_meta_block: String,
 }
 
+fn lookup_localized<'a>(map: &'a BTreeMap<String, String>, lang: &str) -> Option<&'a str> {
+    let lower = lang.trim().to_ascii_lowercase();
+    map.get(&lower)
+        .or_else(|| lower.split(['-', '_']).next().and_then(|b| map.get(b)))
+        .map(String::as_str)
+}
+
 impl UserScriptMeta {
     /// Returns `@name:<lang>` (or base language prefix) if available, otherwise `@name`.
     pub fn display_name(&self, lang: &str) -> &str {
-        let lower = lang.trim().to_ascii_lowercase();
-        if let Some(loc) = self.localized_names.get(&lower) {
-            return loc.as_str();
-        }
-        if let Some(base) = lower.split(['-', '_']).next() {
-            if let Some(loc) = self.localized_names.get(base) {
-                return loc.as_str();
-            }
-        }
-        self.name.as_str()
+        lookup_localized(&self.localized_names, lang).unwrap_or(self.name.as_str())
     }
 
     /// Returns `@description:<lang>` if available, otherwise `@description`.
     pub fn display_description(&self, lang: &str) -> Option<&str> {
-        let lower = lang.trim().to_ascii_lowercase();
-        if let Some(loc) = self.localized_descriptions.get(&lower) {
-            return Some(loc.as_str());
-        }
-        if let Some(base) = lower.split(['-', '_']).next() {
-            if let Some(loc) = self.localized_descriptions.get(base) {
-                return Some(loc.as_str());
-            }
-        }
-        self.description.as_deref()
+        lookup_localized(&self.localized_descriptions, lang).or(self.description.as_deref())
     }
 
     /// Checks whether a specific `GM_*` or `GM.*` API was requested via `@grant`.
@@ -166,7 +155,6 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
 
     let mut in_block = false;
     let mut found_end = false;
-    let mut raw_lines: Vec<&str> = Vec::new();
     let mut meta = UserScriptMeta::default();
 
     for raw_line in source.lines() {
@@ -174,16 +162,18 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
         let trimmed = line.trim();
 
         if !in_block {
-            if let Some(rest) = trimmed.strip_prefix("//") {
-                if rest.trim() == "==UserScript==" {
-                    in_block = true;
-                    raw_lines.push(line);
-                }
+            if trimmed
+                .strip_prefix("//")
+                .is_some_and(|rest| rest.trim() == "==UserScript==")
+            {
+                in_block = true;
+                meta.raw_meta_block.push_str(line);
             }
             continue;
         }
 
-        raw_lines.push(line);
+        meta.raw_meta_block.push('\n');
+        meta.raw_meta_block.push_str(line);
         let Some(comment_body) = trimmed.strip_prefix("//") else {
             continue;
         };
@@ -217,66 +207,26 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
         }
 
         match key {
-            "name" => {
-                if meta.name.is_empty() && !val.is_empty() {
-                    meta.name = val.to_string();
-                }
+            "name" if meta.name.is_empty() && !val.is_empty() => meta.name = val.to_string(),
+            "namespace" if !val.is_empty() => meta.namespace = Some(val.to_string()),
+            "version" if !val.is_empty() => meta.version = Some(val.to_string()),
+            "description" if meta.description.is_none() && !val.is_empty() => {
+                meta.description = Some(val.to_string());
             }
-            "namespace" => {
-                if !val.is_empty() {
-                    meta.namespace = Some(val.to_string());
-                }
+            "author" if !val.is_empty() => meta.author = Some(val.to_string()),
+            "icon" | "iconURL" | "icon64" | "icon64URL"
+                if meta.icon.is_none() && !val.is_empty() =>
+            {
+                meta.icon = Some(val.to_string());
             }
-            "version" => {
-                if !val.is_empty() {
-                    meta.version = Some(val.to_string());
-                }
+            "match" if !val.is_empty() => meta.matches.push(val.to_string()),
+            "include" if !val.is_empty() => meta.includes.push(val.to_string()),
+            "exclude" if !val.is_empty() => meta.excludes.push(val.to_string()),
+            "exclude-match" if !val.is_empty() => meta.exclude_matches.push(val.to_string()),
+            "grant" if !val.is_empty() && !meta.grants.iter().any(|g| g == val) => {
+                meta.grants.push(val.to_string());
             }
-            "description" => {
-                if meta.description.is_none() && !val.is_empty() {
-                    meta.description = Some(val.to_string());
-                }
-            }
-            "author" => {
-                if !val.is_empty() {
-                    meta.author = Some(val.to_string());
-                }
-            }
-            "icon" | "iconURL" | "icon64" | "icon64URL" => {
-                if meta.icon.is_none() && !val.is_empty() {
-                    meta.icon = Some(val.to_string());
-                }
-            }
-            "match" => {
-                if !val.is_empty() {
-                    meta.matches.push(val.to_string());
-                }
-            }
-            "include" => {
-                if !val.is_empty() {
-                    meta.includes.push(val.to_string());
-                }
-            }
-            "exclude" => {
-                if !val.is_empty() {
-                    meta.excludes.push(val.to_string());
-                }
-            }
-            "exclude-match" => {
-                if !val.is_empty() {
-                    meta.exclude_matches.push(val.to_string());
-                }
-            }
-            "grant" => {
-                if !val.is_empty() && !meta.grants.iter().any(|g| g == val) {
-                    meta.grants.push(val.to_string());
-                }
-            }
-            "require" => {
-                if !val.is_empty() {
-                    meta.requires.push(val.to_string());
-                }
-            }
+            "require" if !val.is_empty() => meta.requires.push(val.to_string()),
             "resource" => {
                 let mut parts = val.split_whitespace();
                 if let (Some(res_name), Some(res_url)) = (parts.next(), parts.next()) {
@@ -284,31 +234,18 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
                         .insert(res_name.to_string(), res_url.to_string());
                 }
             }
-            "run-at" => {
-                meta.run_at = RunAt::parse(val);
+            "run-at" => meta.run_at = RunAt::parse(val),
+            "connect" if !val.is_empty() && !meta.connects.iter().any(|c| c == val) => {
+                meta.connects.push(val.to_string());
             }
-            "connect" => {
-                if !val.is_empty() && !meta.connects.iter().any(|c| c == val) {
-                    meta.connects.push(val.to_string());
-                }
-            }
-            "noframes" => {
-                meta.noframes = true;
-            }
-            "updateURL" => {
-                if !val.is_empty() {
-                    meta.update_url = Some(val.to_string());
-                }
-            }
-            "downloadURL" => {
-                if !val.is_empty() {
-                    meta.download_url = Some(val.to_string());
-                }
-            }
+            "noframes" => meta.noframes = true,
+            "updateURL" if !val.is_empty() => meta.update_url = Some(val.to_string()),
+            "downloadURL" if !val.is_empty() => meta.download_url = Some(val.to_string()),
             "homepageURL" | "homepage" | "website" | "source"
-                if meta.homepage_url.is_none() && !val.is_empty() => {
-                    meta.homepage_url = Some(val.to_string());
-                }
+                if meta.homepage_url.is_none() && !val.is_empty() =>
+            {
+                meta.homepage_url = Some(val.to_string());
+            }
             _ => {}
         }
     }
@@ -322,7 +259,6 @@ pub fn parse_userscript_metadata(source: &str) -> Result<UserScriptMeta, String>
     if meta.grants.is_empty() {
         meta.grants.push("none".into());
     }
-    meta.raw_meta_block = raw_lines.join("\n");
     Ok(meta)
 }
 
@@ -335,6 +271,25 @@ struct ParsedUrlParts<'a> {
     scheme: &'a str,
     host: &'a str,
     path_and_query: Cow<'a, str>,
+}
+
+fn extract_bracketed_or_plain_host(host_port: &str, allow_wildcard_port: bool) -> Option<&str> {
+    if host_port.starts_with('[') {
+        // IPv6 literal [::1]:8080 — reject unclosed bracket or non-port trailing garbage
+        let end = host_port.find(']')?;
+        let after = &host_port[end + 1..];
+        if !after.is_empty()
+            && !after.strip_prefix(':').is_some_and(|p| {
+                (allow_wildcard_port && p == "*")
+                    || (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            return None;
+        }
+        Some(&host_port[..=end])
+    } else {
+        Some(host_port.split(':').next().unwrap_or(host_port))
+    }
 }
 
 fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
@@ -374,21 +329,7 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
     };
     // Strip userinfo@ and :port from host
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        // IPv6 literal [::1]:8080 — reject unclosed bracket or non-port trailing garbage
-        let end = host_port.find(']')?;
-        let after = &host_port[end + 1..];
-        if !after.is_empty()
-            && !after
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return None;
-        }
-        &host_port[..=end]
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
+    let host = extract_bracketed_or_plain_host(host_port, false)?;
     Some(ParsedUrlParts {
         scheme,
         host,
@@ -405,9 +346,8 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
 
 #[inline]
 fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    let start = match s.len().checked_sub(suffix.len()) {
-        Some(v) => v,
-        None => return false,
+    let Some(start) = s.len().checked_sub(suffix.len()) else {
+        return false;
     };
     s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
 }
@@ -420,9 +360,8 @@ fn host_matches_wildcard_base(u_host: &str, base: &str) -> bool {
     if u_host.eq_ignore_ascii_case(base) {
         return true;
     }
-    let dot_idx = match u_host.len().checked_sub(base.len() + 1) {
-        Some(v) => v,
-        None => return false,
+    let Some(dot_idx) = u_host.len().checked_sub(base.len() + 1) else {
+        return false;
     };
     u_host.as_bytes()[dot_idx] == b'.'
         && u_host.is_char_boundary(dot_idx + 1)
@@ -436,12 +375,9 @@ fn match_chromium_pattern_parts(pattern: &str, u: &ParsedUrlParts<'_>) -> bool {
     }
 
     if pat == "<all_urls>" {
-        return u.scheme.eq_ignore_ascii_case("http")
-            || u.scheme.eq_ignore_ascii_case("https")
-            || u.scheme.eq_ignore_ascii_case("file")
-            || u.scheme.eq_ignore_ascii_case("ftp")
-            || u.scheme.eq_ignore_ascii_case("ws")
-            || u.scheme.eq_ignore_ascii_case("wss");
+        return ["http", "https", "file", "ftp", "ws", "wss"]
+            .iter()
+            .any(|s| u.scheme.eq_ignore_ascii_case(s));
     }
 
     let Some(sep) = pat.find("://") else {
@@ -467,22 +403,8 @@ fn match_chromium_pattern_parts(pattern: &str, u: &ParsedUrlParts<'_>) -> bool {
     let Some(slash_idx) = rest.find('/') else {
         return false;
     };
-    let p_host_raw = &rest[..slash_idx];
-    let p_host = if p_host_raw.starts_with('[') {
-        let Some(end) = p_host_raw.find(']') else {
-            return false;
-        };
-        let after = &p_host_raw[end + 1..];
-        if !after.is_empty()
-            && !after
-                .strip_prefix(':')
-                .is_some_and(|p| p == "*" || (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
-        {
-            return false;
-        }
-        &p_host_raw[..=end]
-    } else {
-        p_host_raw.split(':').next().unwrap_or(p_host_raw)
+    let Some(p_host) = extract_bracketed_or_plain_host(&rest[..slash_idx], true) else {
+        return false;
     };
     let p_path = &rest[slash_idx..];
 
@@ -511,16 +433,18 @@ fn match_chromium_pattern_parts(pattern: &str, u: &ParsedUrlParts<'_>) -> bool {
 /// `https://example.com/docs/*`, or `file:///home/*`.
 pub fn match_chromium_pattern(pattern: &str, url: &str) -> bool {
     let pat = pattern.trim();
-    if pat.is_empty() {
-        return false;
-    }
-    let Some(u) = split_url_parts(url) else {
-        return false;
-    };
-    match_chromium_pattern_parts(pat, &u)
+    !pat.is_empty()
+        && split_url_parts(url).is_some_and(|u| match_chromium_pattern_parts(pat, &u))
 }
 
-fn normalize_scheme_host_ascii_lowercase(input: &str) -> Cow<'_, str> {
+#[inline]
+fn push_ascii_lowercased(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
+}
+
+fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> {
     let Some(sep) = input.find("://") else {
         return Cow::Borrowed(input);
     };
@@ -539,55 +463,24 @@ fn normalize_scheme_host_ascii_lowercase(input: &str) -> Cow<'_, str> {
 
     let needs_lower = scheme.bytes().any(|b| b.is_ascii_uppercase())
         || host_port.bytes().any(|b| b.is_ascii_uppercase());
-    if !needs_lower {
+    let needs_rest_norm = normalize_rest && (rest.starts_with('?') || rest.contains('\\'));
+    if !needs_lower && !needs_rest_norm {
         return Cow::Borrowed(input);
     }
 
-    let mut out = String::with_capacity(input.len());
-    out.push_str(&scheme.to_ascii_lowercase());
+    let mut out = String::with_capacity(input.len() + usize::from(needs_rest_norm));
+    push_ascii_lowercased(&mut out, scheme);
     out.push_str("://");
     out.push_str(userinfo_prefix);
-    out.push_str(&host_port.to_ascii_lowercase());
-    out.push_str(rest);
-    Cow::Owned(out)
-}
-
-fn normalize_url_for_glob(url: &str) -> Cow<'_, str> {
-    let Some(sep) = url.find("://") else {
-        return Cow::Borrowed(url);
-    };
-    let scheme = &url[..sep];
-    let after_scheme = &url[sep + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#', '\\'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let rest = &after_scheme[authority_end..];
-
-    let (userinfo_prefix, host_port) = match authority.rfind('@') {
-        Some(at_idx) => (&authority[..=at_idx], &authority[at_idx + 1..]),
-        None => ("", authority),
-    };
-
-    let needs_lower = scheme.bytes().any(|b| b.is_ascii_uppercase())
-        || host_port.bytes().any(|b| b.is_ascii_uppercase());
-    let needs_rest_norm = rest.starts_with('?') || rest.contains('\\');
-    if !needs_lower && !needs_rest_norm {
-        return Cow::Borrowed(url);
-    }
-
-    let mut out = String::with_capacity(url.len() + 1);
-    out.push_str(&scheme.to_ascii_lowercase());
-    out.push_str("://");
-    out.push_str(userinfo_prefix);
-    out.push_str(&host_port.to_ascii_lowercase());
-    if rest.contains('\\') {
-        let normalized_rest = rest.replace('\\', "/");
-        if !normalized_rest.starts_with('/') {
+    push_ascii_lowercased(&mut out, host_port);
+    if needs_rest_norm && rest.contains('\\') {
+        if !rest.starts_with('/') && !rest.starts_with('\\') {
             out.push('/');
         }
-        out.push_str(&normalized_rest);
-    } else if rest.starts_with('?') {
+        for ch in rest.chars() {
+            out.push(if ch == '\\' { '/' } else { ch });
+        }
+    } else if needs_rest_norm && rest.starts_with('?') {
         out.push('/');
         out.push_str(rest);
     } else {
@@ -604,7 +497,7 @@ fn match_glob_normalized(pattern: &str, norm_url: &str) -> bool {
     if pat == "*" || pat == "<all_urls>" {
         return true;
     }
-    let norm_pat = normalize_scheme_host_ascii_lowercase(pat);
+    let norm_pat = normalize_url_scheme_host(pat, false);
     // Support Greasemonkey `.tld/` magic TLD by expanding to `.*` without allocating if absent
     if norm_pat.contains(".tld/") || norm_pat.contains(".tld:") {
         let expanded = norm_pat.replace(".tld/", ".*/").replace(".tld:", ".*:");
@@ -623,42 +516,11 @@ pub fn match_glob_url(pattern: &str, url: &str) -> bool {
     if pat == "*" || pat == "<all_urls>" {
         return true;
     }
-    let norm_url = normalize_url_for_glob(url);
+    let norm_url = normalize_url_scheme_host(url, true);
     match_glob_normalized(pat, &norm_url)
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    if pattern.is_ascii() && text.is_ascii() {
-        let p = pattern.as_bytes();
-        let t = text.as_bytes();
-        let (mut pi, mut ti) = (0usize, 0usize);
-        let mut star_pi: Option<usize> = None;
-        let mut star_ti = 0usize;
-
-        while ti < t.len() {
-            if pi < p.len() && p[pi] == t[ti] {
-                pi += 1;
-                ti += 1;
-            } else if pi < p.len() && p[pi] == b'*' {
-                star_pi = Some(pi);
-                pi += 1;
-                star_ti = ti;
-            } else if let Some(sp) = star_pi {
-                pi = sp + 1;
-                star_ti += 1;
-                ti = star_ti;
-            } else {
-                return false;
-            }
-        }
-        while pi < p.len() && p[pi] == b'*' {
-            pi += 1;
-        }
-        return pi == p.len();
-    }
-
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn glob_match_slice<T: PartialEq>(p: &[T], t: &[T], star: T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -667,7 +529,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         if pi < p.len() && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -679,12 +541,21 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*')
+    } else {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        glob_match_slice(&p, &t, '*')
+    }
+}
 
 fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     let mut vals = [0u32; 4];
@@ -718,20 +589,6 @@ fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(addr))
 }
 
-fn is_ipv6_mapped_loopback_or_unspecified(v6: std::net::Ipv6Addr) -> bool {
-    let segs = v6.segments();
-    if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return v4.is_loopback() || v4.is_unspecified();
-    }
-    false
-}
-
 fn is_loopback_or_local_host(raw_host: &str) -> bool {
     let trimmed = raw_host.trim().trim_end_matches('.');
     if trimmed.is_empty() {
@@ -755,7 +612,9 @@ fn is_loopback_or_local_host(raw_host: &str) -> bool {
             std::net::IpAddr::V6(v6) => {
                 v6.is_loopback()
                     || v6.is_unspecified()
-                    || is_ipv6_mapped_loopback_or_unspecified(v6)
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
             }
         };
     }
@@ -798,7 +657,7 @@ impl<'a> PreparedWebUrl<'a> {
     #[inline]
     fn glob_url(&self) -> &str {
         self.norm_glob
-            .get_or_init(|| normalize_url_for_glob(self.trimmed))
+            .get_or_init(|| normalize_url_scheme_host(self.trimmed, true))
             .as_ref()
     }
 
@@ -807,17 +666,17 @@ impl<'a> PreparedWebUrl<'a> {
             return false;
         }
         // Exclusions take absolute precedence
-        for ex in &meta.exclude_matches {
-            if match_chromium_pattern_parts(ex, &self.parts) {
-                return false;
-            }
+        if meta
+            .exclude_matches
+            .iter()
+            .any(|ex| match_chromium_pattern_parts(ex, &self.parts))
+        {
+            return false;
         }
         if !meta.excludes.is_empty() {
             let norm_url = self.glob_url();
-            for ex in &meta.excludes {
-                if match_glob_normalized(ex, norm_url) {
-                    return false;
-                }
+            if meta.excludes.iter().any(|ex| match_glob_normalized(ex, norm_url)) {
+                return false;
             }
         }
 
@@ -846,10 +705,7 @@ pub fn matches_url(meta: &UserScriptMeta, url: &str, is_main_frame: bool) -> boo
     if meta.noframes && !is_main_frame {
         return false;
     }
-    let Some(prepared) = PreparedWebUrl::parse(url) else {
-        return false;
-    };
-    prepared.matches_meta(meta, is_main_frame)
+    PreparedWebUrl::parse(url).is_some_and(|prepared| prepared.matches_meta(meta, is_main_frame))
 }
 
 // ============================================================================
@@ -879,18 +735,28 @@ pub fn verify_sri_hash(bytes: &[u8], sri_spec: &str) -> Result<bool, String> {
             continue;
         };
 
-        let computed: Vec<u8> = match alg {
-            "sha256" => Sha256::digest(bytes).to_vec(),
-            "sha384" => Sha384::digest(bytes).to_vec(),
-            "sha512" => Sha512::digest(bytes).to_vec(),
+        let mut computed_buf = [0u8; 64];
+        let digest_len = match alg {
+            "sha256" => {
+                computed_buf[..32].copy_from_slice(&Sha256::digest(bytes));
+                32
+            }
+            "sha384" => {
+                computed_buf[..48].copy_from_slice(&Sha384::digest(bytes));
+                48
+            }
+            "sha512" => {
+                computed_buf[..64].copy_from_slice(&Sha512::digest(bytes));
+                64
+            }
             _ => continue,
         };
 
-        let expected = decode_digest_bytes(encoded, computed.len())
+        let expected = decode_digest_bytes(encoded, digest_len)
             .ok_or_else(|| format!("Invalid {} digest encoding '{}'", alg, encoded))?;
 
         evaluated_any = true;
-        if !ct_eq(&computed, &expected) {
+        if !ct_eq(&computed_buf[..digest_len], &expected) {
             return Ok(false);
         }
     }
@@ -932,11 +798,7 @@ fn decode_digest_bytes(encoded: &str, expected_len: usize) -> Option<Vec<u8>> {
         return hex::decode(encoded).ok();
     }
     let decoded = BASE64.decode(encoded).ok()?;
-    if decoded.len() == expected_len {
-        Some(decoded)
-    } else {
-        None
-    }
+    (decoded.len() == expected_len).then_some(decoded)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -974,27 +836,33 @@ pub struct ScriptRiskBadge {
     pub detail: String,
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Inspects parsed metadata and source code to produce actionable security risk badges.
 pub fn analyze_script_risks(meta: &UserScriptMeta, source: &str) -> Vec<ScriptRiskBadge> {
     let mut badges = Vec::new();
+    let mut push_badge =
+        |code: &str, severity: RiskSeverity, title_en: &str, title_fr: &str, detail: String| {
+            badges.push(ScriptRiskBadge {
+                code: code.into(),
+                severity,
+                title_en: title_en.into(),
+                title_fr: title_fr.into(),
+                detail,
+            });
+        };
 
-    let has_xhr = meta.has_grant("GM_xmlhttpRequest") || meta.has_grant("GM.xmlHttpRequest");
-    if has_xhr {
+    if meta.has_grant("GM_xmlhttpRequest") || meta.has_grant("GM.xmlHttpRequest") {
         let wildcard_connect = meta.connects.is_empty() || meta.connects.iter().any(|c| c == "*");
-        badges.push(ScriptRiskBadge {
-            code: if wildcard_connect {
-                "gm_xhr_wildcard".into()
-            } else {
-                "gm_xhr".into()
-            },
-            severity: if wildcard_connect {
-                RiskSeverity::Critical
-            } else {
-                RiskSeverity::High
-            },
-            title_en: "Cross-Origin Network Requests".into(),
-            title_fr: "Requêtes réseau inter-origines".into(),
-            detail: if wildcard_connect {
+        push_badge(
+            if wildcard_connect { "gm_xhr_wildcard" } else { "gm_xhr" },
+            if wildcard_connect { RiskSeverity::Critical } else { RiskSeverity::High },
+            "Cross-Origin Network Requests",
+            "Requêtes réseau inter-origines",
+            if wildcard_connect {
                 "Script requests GM_xmlhttpRequest with unrestricted @connect * access.".into()
             } else {
                 format!(
@@ -1002,93 +870,94 @@ pub fn analyze_script_risks(meta: &UserScriptMeta, source: &str) -> Vec<ScriptRi
                     meta.connects.join(", ")
                 )
             },
-        });
+        );
     }
 
     if meta.has_grant("unsafeWindow") {
-        badges.push(ScriptRiskBadge {
-            code: "unsafe_window".into(),
-            severity: RiskSeverity::High,
-            title_en: "Direct Page Context Access (unsafeWindow)".into(),
-            title_fr: "Accès direct au contexte de la page (unsafeWindow)".into(),
-            detail: "Bypasses isolated-world boundary and shares JavaScript objects with the host webpage.".into(),
-        });
+        push_badge(
+            "unsafe_window",
+            RiskSeverity::High,
+            "Direct Page Context Access (unsafeWindow)",
+            "Accès direct au contexte de la page (unsafeWindow)",
+            "Bypasses isolated-world boundary and shares JavaScript objects with the host webpage.".into(),
+        );
     }
 
     if meta.has_grant("GM_cookie") || meta.has_grant("GM.cookie") {
-        badges.push(ScriptRiskBadge {
-            code: "gm_cookie".into(),
-            severity: RiskSeverity::Critical,
-            title_en: "Cookie Jar Access (GM_cookie)".into(),
-            title_fr: "Accès aux cookies (GM_cookie)".into(),
-            detail: "Can read or modify authentication cookies on matched sites.".into(),
-        });
+        push_badge(
+            "gm_cookie",
+            RiskSeverity::Critical,
+            "Cookie Jar Access (GM_cookie)",
+            "Accès aux cookies (GM_cookie)",
+            "Can read or modify authentication cookies on matched sites.".into(),
+        );
     }
 
     if meta.has_grant("GM_download") || meta.has_grant("GM.download") {
-        badges.push(ScriptRiskBadge {
-            code: "gm_download".into(),
-            severity: RiskSeverity::High,
-            title_en: "File Download Capability (GM_download)".into(),
-            title_fr: "Téléchargement de fichiers (GM_download)".into(),
-            detail: "Can trigger background downloads directly to disk.".into(),
-        });
+        push_badge(
+            "gm_download",
+            RiskSeverity::High,
+            "File Download Capability (GM_download)",
+            "Téléchargement de fichiers (GM_download)",
+            "Can trigger background downloads directly to disk.".into(),
+        );
     }
 
     if meta.has_grant("GM_setClipboard") || meta.has_grant("GM.setClipboard") {
-        badges.push(ScriptRiskBadge {
-            code: "gm_clipboard".into(),
-            severity: RiskSeverity::Medium,
-            title_en: "Clipboard Write Access".into(),
-            title_fr: "Accès en écriture au presse-papiers".into(),
-            detail: "Can overwrite the system clipboard contents.".into(),
-        });
+        push_badge(
+            "gm_clipboard",
+            RiskSeverity::Medium,
+            "Clipboard Write Access",
+            "Accès en écriture au presse-papiers",
+            "Can overwrite the system clipboard contents.".into(),
+        );
     }
 
     let broad_scope = meta
         .matches
         .iter()
         .chain(meta.includes.iter())
-        .any(|p| p == "<all_urls>" || p == "*://*/*" || p == "*" || p == "http*://*/*");
+        .any(|p| matches!(p.as_str(), "<all_urls>" | "*://*/*" | "*" | "http*://*/*"));
     if broad_scope {
-        badges.push(ScriptRiskBadge {
-            code: "broad_match_all_sites".into(),
-            severity: RiskSeverity::Medium,
-            title_en: "Runs on All Websites".into(),
-            title_fr: "Exécuté sur tous les sites web".into(),
-            detail: "Script matches every website instead of specific domains.".into(),
-        });
+        push_badge(
+            "broad_match_all_sites",
+            RiskSeverity::Medium,
+            "Runs on All Websites",
+            "Exécuté sur tous les sites web",
+            "Script matches every website instead of specific domains.".into(),
+        );
     }
 
-    let unverified_requires: Vec<&String> = meta
+    let unverified_count = meta
         .requires
         .iter()
         .filter(|r| {
-            let low = r.to_ascii_lowercase();
-            !low.contains("#sha256=") && !low.contains("#sha384=") && !low.contains("#sha512=")
+            !contains_ascii_ci(r, "#sha256=")
+                && !contains_ascii_ci(r, "#sha384=")
+                && !contains_ascii_ci(r, "#sha512=")
         })
-        .collect();
-    if !unverified_requires.is_empty() {
-        badges.push(ScriptRiskBadge {
-            code: "unverified_require".into(),
-            severity: RiskSeverity::Medium,
-            title_en: "External @require Without SRI Hash".into(),
-            title_fr: "Dépendance @require sans empreinte SRI".into(),
-            detail: format!(
+        .count();
+    if unverified_count > 0 {
+        push_badge(
+            "unverified_require",
+            RiskSeverity::Medium,
+            "External @require Without SRI Hash",
+            "Dépendance @require sans empreinte SRI",
+            format!(
                 "{} external @require script(s) lack a #sha256/#sha384/#sha512 integrity pin.",
-                unverified_requires.len()
+                unverified_count
             ),
-        });
+        );
     }
 
     if source.contains("eval(") || source.contains("new Function(") {
-        badges.push(ScriptRiskBadge {
-            code: "dynamic_code_eval".into(),
-            severity: RiskSeverity::High,
-            title_en: "Dynamic Code Execution (eval / Function)".into(),
-            title_fr: "Exécution dynamique de code (eval / Function)".into(),
-            detail: "Script body invokes eval() or new Function().".into(),
-        });
+        push_badge(
+            "dynamic_code_eval",
+            RiskSeverity::High,
+            "Dynamic Code Execution (eval / Function)",
+            "Exécution dynamique de code (eval / Function)",
+            "Script body invokes eval() or new Function().".into(),
+        );
     }
 
     badges.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.code.cmp(&b.code)));
@@ -1579,10 +1448,7 @@ struct UserscriptIndexEntryRef<'a> {
 
 #[derive(Debug, Clone, Deserialize)]
 struct UserscriptExportBundle {
-    #[allow(dead_code)]
     format: String,
-    #[allow(dead_code)]
-    exported_unix: u64,
     scripts: Vec<UserScriptRecord>,
 }
 
@@ -1651,6 +1517,30 @@ impl UserscriptManager {
         &self.root_dir
     }
 
+    fn upsert_parsed_in_memory(&mut self, id: &str, meta: UserScriptMeta, source: &str) {
+        let now = unix_now();
+        if let Some(prev) = self.scripts.get_mut(id) {
+            prev.meta = meta;
+            prev.source.clear();
+            prev.source.push_str(source);
+            prev.updated_unix = now;
+        } else {
+            self.scripts.insert(
+                id.to_string(),
+                UserScriptRecord {
+                    id: id.to_string(),
+                    meta,
+                    source: source.to_string(),
+                    enabled: true,
+                    kv_storage: BTreeMap::new(),
+                    granted_connect_hosts: Vec::new(),
+                    installed_unix: now,
+                    updated_unix: now,
+                },
+            );
+        }
+    }
+
     /// Inserts or updates a parsed userscript in memory (preserving local enabled/KV/connect state on update)
     /// without performing any disk I/O.
     fn upsert_script_in_memory(&mut self, source: &str) -> Result<String, String> {
@@ -1659,27 +1549,7 @@ impl UserscriptManager {
         if !is_valid_userscript_id(&id) {
             return Err(format!("Invalid userscript id '{}'", id));
         }
-        let now = unix_now();
-        if let Some(prev) = self.scripts.get_mut(&id) {
-            prev.meta = meta;
-            prev.source.clear();
-            prev.source.push_str(source);
-            prev.updated_unix = now;
-        } else {
-            self.scripts.insert(
-                id.clone(),
-                UserScriptRecord {
-                    id: id.clone(),
-                    meta,
-                    source: source.to_string(),
-                    enabled: true,
-                    kv_storage: BTreeMap::new(),
-                    granted_connect_hosts: Vec::new(),
-                    installed_unix: now,
-                    updated_unix: now,
-                },
-            );
-        }
+        self.upsert_parsed_in_memory(&id, meta, source);
         Ok(id)
     }
 
@@ -1688,27 +1558,7 @@ impl UserscriptManager {
         let meta = parse_userscript_metadata(source)?;
         let id = meta.compute_id();
         self.write_script_source(&id, source)?;
-        let now = unix_now();
-        if let Some(prev) = self.scripts.get_mut(&id) {
-            prev.meta = meta;
-            prev.source.clear();
-            prev.source.push_str(source);
-            prev.updated_unix = now;
-        } else {
-            self.scripts.insert(
-                id.clone(),
-                UserScriptRecord {
-                    id: id.clone(),
-                    meta,
-                    source: source.to_string(),
-                    enabled: true,
-                    kv_storage: BTreeMap::new(),
-                    granted_connect_hosts: Vec::new(),
-                    installed_unix: now,
-                    updated_unix: now,
-                },
-            );
-        }
+        self.upsert_parsed_in_memory(&id, meta, source);
         self.save_index()?;
         Ok(self.scripts[&id].clone())
     }
@@ -1832,23 +1682,25 @@ impl UserscriptManager {
     /// Imports scripts from Singularity JSON or Tampermonkey/Violentmonkey JSON export.
     pub fn import_json(&mut self, raw_json: &str) -> Result<usize, String> {
         if let Ok(bundle) = serde_json::from_str::<UserscriptExportBundle>(raw_json) {
-            let mut imported = 0usize;
-            for rec in bundle.scripts {
-                let id = self.upsert_script_in_memory(&rec.source)?;
-                if let Some(entry) = self.scripts.get_mut(&id) {
-                    entry.enabled = rec.enabled;
-                    entry.kv_storage.extend(rec.kv_storage);
-                    // Never trust `granted_connect_hosts` from an imported JSON export;
-                    // `upsert_script_in_memory` already preserves only hosts granted locally
-                    // on this device.
+            if !bundle.format.is_empty() {
+                let mut imported = 0usize;
+                for rec in bundle.scripts {
+                    let id = self.upsert_script_in_memory(&rec.source)?;
+                    if let Some(entry) = self.scripts.get_mut(&id) {
+                        entry.enabled = rec.enabled;
+                        entry.kv_storage.extend(rec.kv_storage);
+                        // Never trust `granted_connect_hosts` from an imported JSON export;
+                        // `upsert_script_in_memory` already preserves only hosts granted locally
+                        // on this device.
+                    }
+                    if let Some(entry) = self.scripts.get(&id) {
+                        self.write_script_source(&entry.id, &entry.source)?;
+                    }
+                    imported += 1;
                 }
-                if let Some(entry) = self.scripts.get(&id) {
-                    self.write_script_source(&entry.id, &entry.source)?;
-                }
-                imported += 1;
+                self.save_index()?;
+                return Ok(imported);
             }
-            self.save_index()?;
-            return Ok(imported);
         }
 
         // Tampermonkey/Violentmonkey generic JSON fallback (`{ "scripts": [{ "source": "...", ... }] }`)
@@ -1895,36 +1747,28 @@ impl UserscriptManager {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
+            let mut write_entry = |name: String, data: &[u8]| -> Result<(), String> {
+                zw.start_file(name, opts).map_err(|e| e.to_string())?;
+                zw.write_all(data).map_err(|e| e.to_string())
+            };
 
             for rec in self.scripts.values() {
                 let stem = sanitize_filename_stem(&rec.meta.name, &rec.id);
-                zw.start_file(format!("{}.user.js", stem), opts)
-                    .map_err(|e| e.to_string())?;
-                zw.write_all(rec.source.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                write_entry(format!("{}.user.js", stem), rec.source.as_bytes())?;
 
-                let storage_payload = serde_json::json!({ "data": rec.kv_storage });
-                zw.start_file(format!("{}.storage.json", stem), opts)
-                    .map_err(|e| e.to_string())?;
-                zw.write_all(storage_payload.to_string().as_bytes())
-                    .map_err(|e| e.to_string())?;
+                let storage_payload = serde_json::json!({ "data": rec.kv_storage }).to_string();
+                write_entry(format!("{}.storage.json", stem), storage_payload.as_bytes())?;
 
                 let options_payload = serde_json::json!({
                     "enabled": rec.enabled,
                     "granted_connect_hosts": rec.granted_connect_hosts
-                });
-                zw.start_file(format!("{}.options.json", stem), opts)
-                    .map_err(|e| e.to_string())?;
-                zw.write_all(options_payload.to_string().as_bytes())
-                    .map_err(|e| e.to_string())?;
+                })
+                .to_string();
+                write_entry(format!("{}.options.json", stem), options_payload.as_bytes())?;
             }
 
             let manifest_json = self.export_json()?;
-            zw.start_file("singularity-userscripts.json", opts)
-                .map_err(|e| e.to_string())?;
-            zw.write_all(manifest_json.as_bytes())
-                .map_err(|e| e.to_string())?;
-
+            write_entry("singularity-userscripts.json".into(), manifest_json.as_bytes())?;
             zw.finish().map_err(|e| e.to_string())?;
         }
         Ok(buf)

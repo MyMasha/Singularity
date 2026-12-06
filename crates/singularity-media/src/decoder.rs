@@ -260,6 +260,21 @@ impl MediaPipelineSnapshot {
     }
 }
 
+fn software_fallback_capabilities() -> HardwareDecoderCapabilities {
+    HardwareDecoderCapabilities {
+        active_backend: HardwareDecodeBackend::SoftwareDav1dFfmpeg,
+        zero_copy_dmabuf: false,
+        max_resolution: (3840, 2160),
+        max_framerate_fps: 60,
+        codec_priority: vec![
+            VideoCodec::Av1,
+            VideoCodec::Vp9,
+            VideoCodec::H264,
+            VideoCodec::Hevc,
+        ],
+    }
+}
+
 /// Deterministic capability resolver for a given `(os, arch, has_nvidia_device, has_drm_render_node)`.
 pub fn probe_capabilities_for_target(
     os: &str,
@@ -269,52 +284,34 @@ pub fn probe_capabilities_for_target(
 ) -> HardwareDecoderCapabilities {
     let is_64bit_desktop = matches!(arch, "x86_64" | "aarch64");
     match os {
-        "linux" => {
-            if has_nvidia_device {
-                HardwareDecoderCapabilities {
-                    active_backend: HardwareDecodeBackend::NvdecCudaDmaBuf,
-                    zero_copy_dmabuf: true,
-                    max_resolution: (7680, 4320),
-                    max_framerate_fps: 240,
-                    codec_priority: vec![
-                        VideoCodec::Av1,
-                        VideoCodec::Hevc,
-                        VideoCodec::Vp9,
-                        VideoCodec::H264,
-                    ],
-                }
-            } else if has_drm_render_node {
-                HardwareDecoderCapabilities {
-                    active_backend: HardwareDecodeBackend::VaapiDrmZeroCopy,
-                    zero_copy_dmabuf: true,
-                    max_resolution: if is_64bit_desktop {
-                        (7680, 4320)
-                    } else {
-                        (3840, 2160)
-                    },
-                    max_framerate_fps: if is_64bit_desktop { 240 } else { 60 },
-                    codec_priority: vec![
-                        VideoCodec::Av1,
-                        VideoCodec::Vp9,
-                        VideoCodec::Hevc,
-                        VideoCodec::H264,
-                    ],
-                }
+        "linux" if has_nvidia_device => HardwareDecoderCapabilities {
+            active_backend: HardwareDecodeBackend::NvdecCudaDmaBuf,
+            zero_copy_dmabuf: true,
+            max_resolution: (7680, 4320),
+            max_framerate_fps: 240,
+            codec_priority: vec![
+                VideoCodec::Av1,
+                VideoCodec::Hevc,
+                VideoCodec::Vp9,
+                VideoCodec::H264,
+            ],
+        },
+        "linux" if has_drm_render_node => HardwareDecoderCapabilities {
+            active_backend: HardwareDecodeBackend::VaapiDrmZeroCopy,
+            zero_copy_dmabuf: true,
+            max_resolution: if is_64bit_desktop {
+                (7680, 4320)
             } else {
-                HardwareDecoderCapabilities {
-                    active_backend: HardwareDecodeBackend::SoftwareDav1dFfmpeg,
-                    zero_copy_dmabuf: false,
-                    max_resolution: (3840, 2160),
-                    max_framerate_fps: 60,
-                    codec_priority: vec![
-                        VideoCodec::Av1,
-                        VideoCodec::Vp9,
-                        VideoCodec::H264,
-                        VideoCodec::Hevc,
-                    ],
-                }
-            }
-        }
+                (3840, 2160)
+            },
+            max_framerate_fps: if is_64bit_desktop { 240 } else { 60 },
+            codec_priority: vec![
+                VideoCodec::Av1,
+                VideoCodec::Vp9,
+                VideoCodec::Hevc,
+                VideoCodec::H264,
+            ],
+        },
         "windows" => HardwareDecoderCapabilities {
             active_backend: HardwareDecodeBackend::Dxva2D3d11,
             zero_copy_dmabuf: false,
@@ -352,18 +349,7 @@ pub fn probe_capabilities_for_target(
                 ]
             },
         },
-        _ => HardwareDecoderCapabilities {
-            active_backend: HardwareDecodeBackend::SoftwareDav1dFfmpeg,
-            zero_copy_dmabuf: false,
-            max_resolution: (3840, 2160),
-            max_framerate_fps: 60,
-            codec_priority: vec![
-                VideoCodec::Av1,
-                VideoCodec::Vp9,
-                VideoCodec::H264,
-                VideoCodec::Hevc,
-            ],
-        },
+        _ => software_fallback_capabilities(),
     }
 }
 

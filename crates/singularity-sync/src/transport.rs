@@ -291,7 +291,8 @@ impl DeviceRegistry {
 }
 
 mod replay_guard_entries_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
 
     pub fn serialize<S>(
@@ -301,13 +302,14 @@ mod replay_guard_entries_serde {
     where
         S: Serializer,
     {
-        let mut entries: Vec<(&str, &str, u64)> = Vec::new();
+        let total_len: usize = map.values().map(BTreeMap::len).sum();
+        let mut seq = serializer.serialize_seq(Some(total_len))?;
         for (dev, streams) in map {
-            for (stream, &seq) in streams {
-                entries.push((dev.as_str(), stream.as_str(), seq));
+            for (stream, &s) in streams {
+                seq.serialize_element(&(dev.as_str(), stream.as_str(), s))?;
             }
         }
-        entries.serialize(serializer)
+        seq.end()
     }
 
     pub fn deserialize<'de, D>(
@@ -452,40 +454,30 @@ pub(crate) fn collection_replay_stream_str(collection: SyncCollectionKind) -> &'
     }
 }
 
-pub(crate) fn decode_24_b64(s: &str) -> Result<[u8; 24], TransportError> {
-    if s.len() > 36 {
-        return Err(TransportError::DecryptionFailed);
+fn decode_fixed_b64<const N: usize, const TMP: usize>(s: &str) -> Result<[u8; N], Option<String>> {
+    if s.len() > TMP {
+        return Err(None);
     }
-    let mut tmp = [0u8; 36];
+    let mut tmp = [0u8; TMP];
     let n = BASE64
         .decode_slice(s, &mut tmp)
-        .map_err(|_| TransportError::DecryptionFailed)?;
-    if n != 24 {
-        return Err(TransportError::DecryptionFailed);
+        .map_err(|e| Some(e.to_string()))?;
+    if n != N {
+        return Err(None);
     }
-    let mut out = [0u8; 24];
-    out.copy_from_slice(&tmp[..24]);
+    let mut out = [0u8; N];
+    out.copy_from_slice(&tmp[..N]);
     Ok(out)
 }
 
+pub(crate) fn decode_24_b64(s: &str) -> Result<[u8; 24], TransportError> {
+    decode_fixed_b64::<24, 36>(s).map_err(|_| TransportError::DecryptionFailed)
+}
+
 fn decode_64_b64_sig(s: &str) -> Result<[u8; 64], TransportError> {
-    if s.len() > 96 {
-        return Err(TransportError::InvalidSignature(
-            "signature must be 64 bytes".into(),
-        ));
-    }
-    let mut tmp = [0u8; 96];
-    let n = BASE64
-        .decode_slice(s, &mut tmp)
-        .map_err(|e| TransportError::InvalidSignature(e.to_string()))?;
-    if n != 64 {
-        return Err(TransportError::InvalidSignature(
-            "signature must be 64 bytes".into(),
-        ));
-    }
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&tmp[..64]);
-    Ok(out)
+    decode_fixed_b64::<64, 96>(s).map_err(|msg| {
+        TransportError::InvalidSignature(msg.unwrap_or_else(|| "signature must be 64 bytes".into()))
+    })
 }
 
 pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, TransportError> {
@@ -901,25 +893,19 @@ impl EncryptedFolderBackend {
 
         {
             let mut file = File::create(&tmp_path)?;
-            {
+            let write_res: Result<(), TransportError> = (|| {
                 let mut writer = BufWriter::new(&mut file);
-                if let Err(e) = serde_json::to_writer(&mut writer, envelope) {
-                    drop(writer);
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(TransportError::Serialization(e.to_string()));
-                }
-                if let Err(e) = writer.flush() {
-                    drop(writer);
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(TransportError::Io(e));
-                }
-            }
-            if let Err(e) = file.sync_all() {
+                serde_json::to_writer(&mut writer, envelope)
+                    .map_err(|e| TransportError::Serialization(e.to_string()))?;
+                writer.flush()?;
+                drop(writer);
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
                 drop(file);
                 let _ = fs::remove_file(&tmp_path);
-                return Err(TransportError::Io(e));
+                return Err(e);
             }
         }
 
@@ -1225,23 +1211,23 @@ impl LanSyncTransport {
                 ))
             })?;
 
+        let remaining_until = |msg: &'static str| -> Result<(std::time::Instant, Duration), TransportError> {
+            let now = std::time::Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if now >= deadline || remaining.is_zero() {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    msg,
+                )));
+            }
+            Ok((now, remaining))
+        };
+
         let mut header = [0u8; 8];
         let mut header_read = 0usize;
         while header_read < header.len() {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "LAN TCP frame header read exceeded overall deadline",
-                )));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "LAN TCP frame header read exceeded overall deadline",
-                )));
-            }
+            let (_, remaining) =
+                remaining_until("LAN TCP frame header read exceeded overall deadline")?;
             stream.set_read_timeout(Some(remaining))?;
             let n = match stream.read(&mut header[header_read..]) {
                 Ok(n) => n,
@@ -1274,20 +1260,8 @@ impl LanSyncTransport {
         let mut chunk = [0u8; 16 * 1024];
         let mut last_timeout_update: Option<std::time::Instant> = None;
         while body.len() < body_len {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "LAN TCP frame read exceeded overall deadline",
-                )));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "LAN TCP frame read exceeded overall deadline",
-                )));
-            }
+            let (now, remaining) =
+                remaining_until("LAN TCP frame read exceeded overall deadline")?;
             let should_update_timeout = match last_timeout_update {
                 None => true,
                 Some(last) => {

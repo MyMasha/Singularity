@@ -83,13 +83,19 @@ impl Default for VimModalEngine {
 impl VimModalEngine {
     /// Returns true if Vim modal shortcuts should pass through to the web app on `host`.
     pub fn is_domain_excluded(&self, host: &str) -> bool {
-        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if lower.is_empty() {
+        let host = host.trim().trim_end_matches('.');
+        if host.is_empty() {
             return false;
         }
         self.excluded_domains.iter().any(|rule| {
-            let r = rule.trim().trim_end_matches('.').to_ascii_lowercase();
-            !r.is_empty() && (lower == r || lower.ends_with(&format!(".{r}")))
+            let r = rule.trim().trim_end_matches('.');
+            if r.is_empty() {
+                return false;
+            }
+            host.eq_ignore_ascii_case(r)
+                || (host.len() > r.len()
+                    && host.as_bytes()[host.len() - r.len() - 1] == b'.'
+                    && host[host.len() - r.len()..].eq_ignore_ascii_case(r))
         })
     }
 
@@ -105,7 +111,9 @@ impl VimModalEngine {
     pub fn generate_home_row_hints(&mut self, links: &[(String, u32, u32)]) -> &[LinkHintBadge] {
         const ALPHABET: &[u8] = b"sadfjklewcmpgh";
         let base = ALPHABET.len();
+        let max_hints = base * base * base;
         self.active_hints.clear();
+        self.active_hints.reserve(links.len().min(max_hints));
 
         let width = if links.len() <= base {
             1
@@ -115,20 +123,17 @@ impl VimModalEngine {
             3
         };
 
-        for (idx, (url, x, y)) in links.iter().enumerate() {
-            if idx >= base * base * base {
-                break;
-            }
-            let mut label = String::with_capacity(width);
+        for (idx, (url, x, y)) in links.iter().take(max_hints).enumerate() {
             let mut rem = idx;
-            let mut chars = vec!['s'; width];
+            let mut buf = [b's'; 3];
             for pos in (0..width).rev() {
-                chars[pos] = ALPHABET[rem % base] as char;
+                buf[pos] = ALPHABET[rem % base];
                 rem /= base;
             }
-            for ch in chars {
-                label.push(ch);
-            }
+            // ALPHABET is pure ASCII, so `buf[..width]` is always valid UTF-8.
+            let label = std::str::from_utf8(&buf[..width])
+                .unwrap_or_default()
+                .to_owned();
             self.active_hints.push(LinkHintBadge {
                 label,
                 target_url: url.clone(),
@@ -252,25 +257,22 @@ impl VimModalEngine {
                     return VimAction::NoOp;
                 }
                 typed_prefix.push_str(key);
-                let current_prefix = typed_prefix.clone();
                 let new_tab = *open_in_new_tab;
 
-                if let Some(exact) = self
+                if let Some(target_url) = self
                     .active_hints
                     .iter()
-                    .find(|h| h.label == current_prefix)
-                    .cloned()
+                    .find(|h| h.label == *typed_prefix)
+                    .map(|h| h.target_url.clone())
                 {
                     let yank_only = self.hint_yank_only;
                     self.hint_yank_only = false;
                     self.mode = VimMode::Normal;
                     return if yank_only {
-                        VimAction::YankLinkUrl {
-                            url: exact.target_url,
-                        }
+                        VimAction::YankLinkUrl { url: target_url }
                     } else {
                         VimAction::ActivateLinkUrl {
-                            url: exact.target_url,
+                            url: target_url,
                             new_tab,
                         }
                     };
@@ -279,7 +281,7 @@ impl VimModalEngine {
                 if !self
                     .active_hints
                     .iter()
-                    .any(|h| h.label.starts_with(&current_prefix))
+                    .any(|h| h.label.starts_with(typed_prefix.as_str()))
                 {
                     self.mode = VimMode::Normal;
                     self.hint_yank_only = false;

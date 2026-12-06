@@ -403,25 +403,32 @@ impl MullvadVpnController {
             }
         }
 
+        let target_to_decision = |target: &SplitTunnelTarget,
+                                  source: RouteSource,
+                                  reason: &dyn Fn() -> String|
+         -> RouteDecision {
+            match target {
+                SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect { reason: reason() },
+                SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
+                    relay_hostname: relay.clone(),
+                    source,
+                },
+                SplitTunnelTarget::UseProxyProfile(profile) => RouteDecision::ProxyProfile {
+                    profile_name: profile.clone(),
+                    source,
+                },
+                SplitTunnelTarget::Block => RouteDecision::Blocked { reason: reason() },
+            }
+        };
+
         // 2. Domain-level split-tunnel rules (first matching enabled rule wins)
         for rule in &self.split_tunnel_domain_rules {
             if rule.enabled && parsed_host_matches_pattern(&parsed, &rule.pattern) {
-                return match &rule.target {
-                    SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect {
-                        reason: format!("Matched domain rule '{}'", rule.pattern),
-                    },
-                    SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
-                        relay_hostname: relay.clone(),
-                        source: RouteSource::DomainRule,
-                    },
-                    SplitTunnelTarget::UseProxyProfile(profile) => RouteDecision::ProxyProfile {
-                        profile_name: profile.clone(),
-                        source: RouteSource::DomainRule,
-                    },
-                    SplitTunnelTarget::Block => RouteDecision::Blocked {
-                        reason: format!("Matched domain rule '{}'", rule.pattern),
-                    },
-                };
+                return target_to_decision(
+                    &rule.target,
+                    RouteSource::DomainRule,
+                    &|| format!("Matched domain rule '{}'", rule.pattern),
+                );
             }
         }
 
@@ -444,22 +451,11 @@ impl MullvadVpnController {
                 };
             }
             if let Some(target) = self.container_split_targets.get(cid) {
-                return match target {
-                    SplitTunnelTarget::BypassDirect => RouteDecision::BypassDirect {
-                        reason: format!("Matched container '{}' rule", cid),
-                    },
-                    SplitTunnelTarget::ForceRelay(relay) => RouteDecision::MullvadRelay {
-                        relay_hostname: relay.clone(),
-                        source: RouteSource::ContainerRule,
-                    },
-                    SplitTunnelTarget::UseProxyProfile(profile) => RouteDecision::ProxyProfile {
-                        profile_name: profile.clone(),
-                        source: RouteSource::ContainerRule,
-                    },
-                    SplitTunnelTarget::Block => RouteDecision::Blocked {
-                        reason: format!("Matched container '{}' rule", cid),
-                    },
-                };
+                return target_to_decision(
+                    target,
+                    RouteSource::ContainerRule,
+                    &|| format!("Matched container '{}' rule", cid),
+                );
             }
         }
 
@@ -536,9 +532,7 @@ impl MullvadVpnController {
     }
 
     pub fn logout(&mut self) {
-        self.kill_switch.set_tunnel_established(false);
-        self.real_os_tunnel_active = false;
-        self.tunnel = None;
+        self.disconnect_and_engage_killswitch();
         self.device_assignment = None;
         self.account = None;
     }
