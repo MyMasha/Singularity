@@ -915,7 +915,7 @@ fn is_localhost_or_ip_host(host: &str) -> bool {
 }
 
 fn looks_like_localhost_or_ip(s: &str) -> bool {
-    let authority = s.split('/').next().unwrap_or(s);
+    let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
     if authority.starts_with('[') {
         if let Some(end) = authority.find(']') {
             let host = &authority[1..end];
@@ -930,7 +930,7 @@ fn looks_like_localhost_or_ip(s: &str) -> bool {
         return false;
     }
     let (host, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
+        Some((h, p)) if p.parse::<u16>().ok().is_some() => (h, Some(p)),
         _ => (authority, None),
     };
     let _ = port_opt;
@@ -946,7 +946,7 @@ fn looks_like_domain_url(s: &str) -> bool {
         return false;
     }
     // Reject email addresses
-    let authority = s.split('/').next().unwrap_or(s).split('?').next().unwrap_or(s);
+    let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
     if authority.contains('@') {
         return false;
     }
@@ -1027,7 +1027,7 @@ pub fn segment_url_for_display(raw_url: &str) -> UrlDisplaySegments {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
             && !maybe_scheme.contains('.')
             && trimmed[idx + 1..]
-                .split('/')
+                .split(['/', '?', '#'])
                 .next()
                 .and_then(|p| p.parse::<u16>().ok())
                 .is_none()
@@ -2190,7 +2190,7 @@ pub fn parse_opensearch_xml(xml: &str) -> Result<SearchEngineEntry, OmniboxError
     let mut cursor = 0usize;
     while let Some(rel_start) = find_xml_open_tag(&xml[cursor..], "Url") {
         let tag_start = cursor + rel_start;
-        let Some(rel_end) = xml[tag_start..].find('>') else {
+        let Some(rel_end) = find_xml_tag_end(&xml[tag_start..]) else {
             break;
         };
         let open_tag_end = tag_start + rel_end;
@@ -2215,7 +2215,7 @@ pub fn parse_opensearch_xml(xml: &str) -> Result<SearchEngineEntry, OmniboxError
             let mut pcur = 0usize;
             while let Some(ps) = find_xml_open_tag(&body[pcur..], "Param") {
                 let p_abs = pcur + ps;
-                if let Some(pe) = body[p_abs..].find('>') {
+                if let Some(pe) = find_xml_tag_end(&body[p_abs..]) {
                     let ptag = &body[p_abs..=p_abs + pe];
                     if let (Some(k), Some(v)) = (
                         extract_xml_attr(ptag, "name"),
@@ -2304,14 +2304,48 @@ fn is_safe_http_template(url: &str) -> bool {
     l.starts_with("https://") || l.starts_with("http://")
 }
 
+fn find_xml_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: u8 = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_valid_xml_prefix(prefix: &[u8]) -> bool {
+    !prefix.is_empty()
+        && (prefix[0].is_ascii_alphabetic() || prefix[0] == b'_' || prefix[0] >= 0x80)
+        && prefix
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b >= 0x80)
+}
+
 fn find_xml_open_tag(haystack: &str, tag_name: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let needle = tag_name.as_bytes();
     let mut i = 0;
     while i + needle.len() + 1 < bytes.len() {
         if bytes[i] == b'<' {
+            // Skip XML comments <!-- ... -->
+            if haystack[i..].starts_with("<!--") {
+                if let Some(end_rel) = haystack[i + 4..].find("-->") {
+                    i += 4 + end_rel + 3;
+                    continue;
+                } else {
+                    return None;
+                }
+            }
             let after = &bytes[i + 1..];
-            // Support optional namespace prefix like os:Url
+            // Support optional valid XML namespace prefix like os:Url (never closing tags `</os:Url>`)
             let match_at = if after.len() >= needle.len()
                 && after[..needle.len()].eq_ignore_ascii_case(needle)
             {
@@ -2322,7 +2356,9 @@ fn find_xml_open_tag(haystack: &str, tag_name: &str) -> Option<usize> {
                 .position(|&b| b == b':')
             {
                 let rest = &after[colon + 1..];
-                if rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
+                if is_valid_xml_prefix(&after[..colon])
+                    && rest.len() >= needle.len()
+                    && rest[..needle.len()].eq_ignore_ascii_case(needle)
                 {
                     Some(colon + 1 + needle.len())
                 } else {
@@ -2344,31 +2380,47 @@ fn find_xml_open_tag(haystack: &str, tag_name: &str) -> Option<usize> {
 }
 
 fn find_xml_close_tag(haystack: &str, tag_name: &str) -> Option<(usize, usize)> {
-    let lower = haystack.to_ascii_lowercase();
-    let target = format!("</{}>", tag_name.to_ascii_lowercase());
-    if let Some(pos) = lower.find(&target) {
-        return Some((pos, target.len()));
-    }
-    // Also check namespace-prefixed close tags like </os:ShortName>
-    let suff = format!(":{}>", tag_name.to_ascii_lowercase());
-    let mut search_from = 0usize;
-    while let Some(rel_pos) = lower[search_from..].find(&suff) {
-        let pos = search_from + rel_pos;
-        if let Some(open) = lower[..pos].rfind("</") {
-            let prefix = &lower[open + 2..pos];
-            if !prefix.is_empty() && !prefix.contains(['<', '>', '/', ' ', '\t', '\r', '\n']) {
-                let end = pos + suff.len();
-                return Some((open, end - open));
+    let bytes = haystack.as_bytes();
+    let needle = tag_name.as_bytes();
+    let mut i = 0usize;
+    while i + 2 + needle.len() < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let after = &bytes[i + 2..];
+            let end_offset = if after.len() >= needle.len()
+                && after[..needle.len()].eq_ignore_ascii_case(needle)
+            {
+                Some(needle.len())
+            } else if let Some(colon) = after.iter().take(16).position(|&b| b == b':') {
+                let rest = &after[colon + 1..];
+                if is_valid_xml_prefix(&after[..colon])
+                    && rest.len() >= needle.len()
+                    && rest[..needle.len()].eq_ignore_ascii_case(needle)
+                {
+                    Some(colon + 1 + needle.len())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(off) = end_offset {
+                let mut end = i + 2 + off;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'>' {
+                    return Some((i, end + 1 - i));
+                }
             }
         }
-        search_from = pos + suff.len();
+        i += 1;
     }
     None
 }
 
 fn extract_xml_tag_text<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
     let start = find_xml_open_tag(xml, tag_name)?;
-    let open_end = start + xml[start..].find('>')?;
+    let open_end = start + find_xml_tag_end(&xml[start..])?;
     if xml[start..=open_end].ends_with("/>") {
         return Some("");
     }
@@ -2378,39 +2430,80 @@ fn extract_xml_tag_text<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
 }
 
 fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let lower_tag = tag.to_ascii_lowercase();
-    let lower_attr = attr_name.to_ascii_lowercase();
-    let bytes = lower_tag.as_bytes();
-    let mut i = 0;
+    let bytes = tag.as_bytes();
+    let attr_bytes = attr_name.as_bytes();
+    if attr_bytes.is_empty() || bytes.is_empty() {
+        return None;
+    }
+    // Skip leading '<' and tag name
+    let mut i = 0usize;
+    if bytes[i] == b'<' {
+        i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
     while i < bytes.len() {
-        if let Some(pos) = lower_tag[i..].find(&lower_attr) {
-            let abs = i + pos;
-            let before_ok = abs == 0
-                || matches!(bytes[abs - 1], b' ' | b'\t' | b'\r' | b'\n');
-            let after_idx = abs + lower_attr.len();
-            if before_ok && after_idx < bytes.len() {
-                let mut eq = after_idx;
-                while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                    eq += 1;
-                }
-                if eq < bytes.len() && bytes[eq] == b'=' {
-                    eq += 1;
-                    while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                        eq += 1;
-                    }
-                    if eq < bytes.len() && (bytes[eq] == b'"' || bytes[eq] == b'\'') {
-                        let quote = bytes[eq];
-                        let val_start = eq + 1;
-                        if let Some(rel_end) = tag[val_start..].find(quote as char) {
-                            return Some(tag[val_start..val_start + rel_end].to_string());
-                        }
-                    }
-                }
-            }
-            i = after_idx;
-        } else {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
             break;
         }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            if i == name_start {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let (val_start, val_end, next_i) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let vs = i + 1;
+            let mut j = vs;
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            (vs, j, (j + 1).min(bytes.len()))
+        } else {
+            let vs = i;
+            let mut j = vs;
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            (vs, j, j)
+        };
+        if bytes[name_start..name_end].eq_ignore_ascii_case(attr_bytes)
+            && val_start <= val_end
+            && tag.is_char_boundary(val_start)
+            && tag.is_char_boundary(val_end)
+        {
+            return Some(tag[val_start..val_end].to_string());
+        }
+        i = next_i.max(name_start + 1);
     }
     None
 }
@@ -2421,33 +2514,34 @@ fn decode_xml_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            match entity {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" => out.push('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    if let Some(ch) = u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        out.push(ch);
+        let decoded = after
+            .find(';')
+            .filter(|&semi| semi > 0 && semi <= 12)
+            .and_then(|semi| {
+                let entity = &after[..semi];
+                if entity.contains('&') || entity.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                let ch = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
                     }
-                }
-                _ if entity.starts_with('#') => {
-                    if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                        out.push(ch);
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
                     }
-                }
-                _ => {
-                    out.push('&');
-                    out.push_str(entity);
-                    out.push(';');
-                }
-            }
+                    _ => None,
+                }?;
+                Some((ch, semi))
+            });
+        if let Some((ch, semi)) = decoded {
+            out.push(ch);
             rest = &after[semi + 1..];
         } else {
             out.push('&');
@@ -2794,7 +2888,7 @@ impl FxRatesCache {
         let mut cursor = 0usize;
         while let Some(rel) = find_xml_open_tag(&xml[cursor..], "Cube") {
             let start = cursor + rel;
-            let Some(rel_end) = xml[start..].find('>') else {
+            let Some(rel_end) = find_xml_tag_end(&xml[start..]) else {
                 break;
             };
             let tag = &xml[start..=start + rel_end];
@@ -2844,12 +2938,20 @@ impl FxRatesCache {
     }
 
     pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
-        let f = self.lookup_rate(from)?;
-        let t = self.lookup_rate(to)?;
-        if f <= 0.0 || !f.is_finite() || !t.is_finite() {
+        if !amount.is_finite() {
             return None;
         }
-        Some(amount * (t / f))
+        let f = self.lookup_rate(from)?;
+        let t = self.lookup_rate(to)?;
+        if f <= 0.0 || t <= 0.0 || !f.is_finite() || !t.is_finite() {
+            return None;
+        }
+        let converted = amount * (t / f);
+        if converted.is_finite() {
+            Some(converted)
+        } else {
+            None
+        }
     }
 }
 
@@ -2998,7 +3100,7 @@ fn try_unix_timestamp(lower: &str, now_unix: u64) -> Option<InstantAnswer> {
         lower,
         "unix now" | "epoch now" | "timestamp now" | "ts now" | "unix timestamp"
     ) {
-        let iso = format_unix_iso8601(now_unix as i64);
+        let iso = format_unix_iso8601(now_unix.min(i64::MAX as u64) as i64);
         return Some(InstantAnswer {
             kind: InstantAnswerKind::UnixTimestamp,
             headline: "Current Unix Timestamp".into(),
@@ -3127,6 +3229,18 @@ fn try_color_conversion(input: &str, lower: &str) -> Option<InstantAnswer> {
     })
 }
 
+fn parse_color_alpha(tok: &str) -> Option<f64> {
+    let val = if let Some(pct) = tok.strip_suffix('%') {
+        pct.parse::<f64>().ok()? / 100.0
+    } else {
+        tok.parse::<f64>().ok()?
+    };
+    if !val.is_finite() {
+        return None;
+    }
+    Some(val.clamp(0.0, 1.0))
+}
+
 fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>)> {
     let t = input.trim();
     if let Some(hex) = t.strip_prefix('#') {
@@ -3180,7 +3294,7 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
             let g = parts[1].parse::<u8>().ok()?;
             let b = parts[2].parse::<u8>().ok()?;
             let a = if parts.len() == 4 {
-                Some(parts[3].trim_end_matches('%').parse::<f64>().ok()?.clamp(0.0, 1.0))
+                Some(parse_color_alpha(parts[3])?)
             } else {
                 None
             };
@@ -3202,9 +3316,12 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
             let h = parts[0].trim_end_matches("deg").parse::<f64>().ok()?;
             let s = parts[1].trim_end_matches('%').parse::<f64>().ok()? / 100.0;
             let l = parts[2].trim_end_matches('%').parse::<f64>().ok()? / 100.0;
+            if !h.is_finite() || !s.is_finite() || !l.is_finite() {
+                return None;
+            }
             let (r, g, b) = hsl_to_rgb(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
             let a = if parts.len() == 4 {
-                Some(parts[3].trim_end_matches('%').parse::<f64>().ok()?.clamp(0.0, 1.0))
+                Some(parse_color_alpha(parts[3])?)
             } else {
                 None
             };
@@ -3701,6 +3818,9 @@ fn try_unit_conversion(lower: &str) -> Option<InstantAnswer> {
     } else {
         (value * from_u.to_base) / to_u.to_base
     };
+    if !result.is_finite() {
+        return None;
+    }
 
     let clean = format_clean_float(result);
     let formatted = format!("{} {}", clean, to_u.canonical_symbol);
@@ -3801,7 +3921,8 @@ fn try_timezone_conversion(lower: &str, now_unix: u64) -> Option<InstantAnswer> 
     ] {
         if let Some(city) = folded.strip_prefix(prefix) {
             if let Some(tz) = lookup_timezone(city.trim_end_matches('?')) {
-                let shifted = (now_unix as i64) + (tz.offset_minutes as i64) * 60;
+                let shifted = (now_unix.min(i64::MAX as u64) as i64)
+                    .saturating_add((tz.offset_minutes as i64) * 60);
                 let (y, m, d, hh, mm, _) = unix_to_utc_components(shifted);
                 let time_str = format!("{:02}:{:02}", hh, mm);
                 return Some(InstantAnswer {
@@ -4286,7 +4407,7 @@ impl<'a> MathParser<'a> {
 }
 
 fn compute_factorial(v: f64) -> Option<f64> {
-    if v < 0.0 || v > 170.0 || (v - v.round()).abs() > 1e-9 {
+    if !v.is_finite() || v < 0.0 || v > 170.0 || (v - v.round()).abs() > 1e-9 {
         return None;
     }
     let n = v.round() as u32;
@@ -4298,7 +4419,10 @@ fn compute_factorial(v: f64) -> Option<f64> {
 }
 
 fn eval_math_func(name: &str, args: &[f64]) -> Option<f64> {
-    match (name, args.len()) {
+    if args.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let res = match (name, args.len()) {
         ("sqrt", 1) if args[0] >= 0.0 => Some(args[0].sqrt()),
         ("cbrt", 1) => Some(args[0].cbrt()),
         ("sin", 1) => Some(args[0].sin()),
@@ -4324,7 +4448,8 @@ fn eval_math_func(name: &str, args: &[f64]) -> Option<f64> {
         ("min", n) if n >= 1 => args.iter().copied().reduce(f64::min),
         ("max", n) if n >= 1 => args.iter().copied().reduce(f64::max),
         _ => None,
-    }
+    };
+    res.filter(|v| v.is_finite())
 }
 
 /// Evaluates a scientific math expression cleanly using recursive descent parsing.
@@ -4384,7 +4509,13 @@ pub struct QrMatrix {
 
 impl QrMatrix {
     pub fn get(&self, x: usize, y: usize) -> bool {
-        self.modules[y * self.size + x]
+        if x >= self.size || y >= self.size {
+            return false;
+        }
+        self.modules
+            .get(y.saturating_mul(self.size).saturating_add(x))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -5733,8 +5864,7 @@ impl OmniboxEngine {
         // preserving exact stable-sort tie-breaking via `order`.
         let cmp = |a: &RankedCandidate<'_>, b: &RankedCandidate<'_>| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
                 .then_with(|| a.title(ctx).cmp(b.title(ctx)))
                 .then_with(|| a.order.cmp(&b.order))
         };
@@ -7785,5 +7915,70 @@ mod tests {
             canonical_dedup_key_cow("SINGULARITY://Settings"),
             Cow::Owned(ref s) if s == "singularity://settings"
         ));
+    }
+
+    #[test]
+    fn test_zone03_xml_math_nan_color_alpha_fx_tz_url_and_qr_safety() {
+        // 1. OpenSearch XML: closing </os:Url>, commented <Url>, quoted attr decoys, bare '&' entities
+        let xml = r#"<os:OpenSearchDescription>
+            <!-- <Url type="text/html" template="https://commented.invalid/?q={searchTerms}"/> -->
+            <os:ShortName>Demo &amp; Co</os:ShortName>
+            <os:Url title="a template='https://evil.invalid/?q={searchTerms}'" type="text/html" template="https://search.example.org/?a=1&b=2&amp;q={searchTerms}"></os:Url>
+        </os:OpenSearchDescription>"#;
+        let parsed = parse_opensearch_xml(xml).expect("parse valid OpenSearch XML");
+        assert_eq!(parsed.name, "Demo & Co");
+        assert_eq!(
+            parsed.search_url_template,
+            "https://search.example.org/?a=1&b=2&q={searchTerms}"
+        );
+        // Closing </os:Url> must never be matched as an open tag
+        assert_eq!(find_xml_open_tag("</os:Url>", "Url"), None);
+        assert_eq!(decode_xml_entities("a=1&b=2&amp;c=3 &#bad;"), "a=1&b=2&c=3 &#bad;");
+
+        // 2. Math NaN rejection: acos(2)! and min(1, acos(2)) must return None
+        assert_eq!(eval_math_expr("acos(2)!"), None);
+        assert_eq!(eval_math_expr("min(1, acos(2))"), None);
+        assert_eq!(eval_math_expr("5!"), Some(120.0));
+
+        // 3. Color alpha percentage divided by 100 and NaN/Inf rejected
+        let col = evaluate_instant_answer("rgba(255, 0, 0, 50%)").expect("50% alpha rgba");
+        assert_eq!(col.copy_value, "#FF000080");
+        assert!(evaluate_instant_answer("rgba(255, 0, 0, NaN)").is_none());
+        assert!(evaluate_instant_answer("hsl(NaN, 50%, 50%)").is_none());
+        assert!(evaluate_instant_answer("hsl(inf, 50%, 50%)").is_none());
+
+        // 4. FX and unit overflow / NaN / zero-rate rejected
+        let mut fx = FxRatesCache::default();
+        fx.rates_per_eur.insert("ZERO".into(), 0.0);
+        assert!(fx.convert(f64::NAN, "EUR", "USD").is_none());
+        assert!(fx.convert(10.0, "EUR", "ZERO").is_none());
+        assert!(fx.convert(1e308, "EUR", "JPY").is_none());
+        assert!(evaluate_instant_answer("1e305 PB to bit").is_none());
+
+        // 5. Extreme u64::MAX / i64::MAX now_unix in timezone & unix timestamp does not panic
+        let tz_ans = evaluate_instant_answer_with_fx("time in tokyo", &fx, i64::MAX as u64);
+        assert!(tz_ans.is_some());
+        let ts_ans = evaluate_instant_answer_with_fx("unix now", &fx, u64::MAX);
+        assert!(ts_ans.is_some());
+
+        // 6. Localhost/domain classification & segmentation with '?' and '#'
+        assert!(matches!(
+            classify_omnibox_input("localhost:3000?debug=1"),
+            OmniboxInputKind::LocalHostOrIp { .. }
+        ));
+        assert!(matches!(
+            classify_omnibox_input("example.com#section"),
+            OmniboxInputKind::DirectUrl { .. }
+        ));
+        let seg = segment_url_for_display("localhost:3000?a=1");
+        assert_eq!(seg.display_host, "localhost");
+        assert_eq!(seg.port, Some(3000));
+        assert_eq!(seg.query_and_hash, "?a=1");
+
+        // 7. QrMatrix::get returns false instead of panicking on out-of-bounds coordinates
+        let qr = encode_qr_matrix("https://example.org", QrEcLevel::L).unwrap();
+        assert!(!qr.get(qr.size, 0));
+        assert!(!qr.get(0, qr.size));
+        assert!(!qr.get(usize::MAX, usize::MAX));
     }
 }

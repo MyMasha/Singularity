@@ -72,7 +72,14 @@ pub fn validate_safe_id(id: &str) -> Result<(), ProfileError> {
 
 #[inline]
 fn normalize_host_slice(host: &str) -> &str {
-    host.trim()
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            return &trimmed[..=end];
+        }
+        return "";
+    }
+    trimmed
         .split(':')
         .next()
         .unwrap_or("")
@@ -104,13 +111,24 @@ fn domain_pattern_matches_clean_host(pattern: &str, clean_host: &str) -> bool {
     if p == "*" {
         return true;
     }
-    if let Some(base) = p.strip_prefix("*.") {
-        return host_matches_domain_ascii_ci(clean_host, base);
+    if let Some(raw_base) = p.strip_prefix("*.") {
+        let base = raw_base.trim_end_matches('.');
+        if base.is_empty() {
+            return false;
+        }
+        if !base.contains('*') && !base.contains('?') {
+            return host_matches_domain_ascii_ci(clean_host, base);
+        }
+        return wildcard_glob_match(p.trim_end_matches('.'), clean_host);
     }
-    if p.contains('*') {
-        return wildcard_glob_match(p, clean_host);
+    let p_trimmed = p.trim_end_matches('.');
+    if p_trimmed.is_empty() {
+        return false;
     }
-    host_matches_domain_ascii_ci(clean_host, p)
+    if p_trimmed.contains('*') || p_trimmed.contains('?') {
+        return wildcard_glob_match(p_trimmed, clean_host);
+    }
+    host_matches_domain_ascii_ci(clean_host, p_trimmed)
 }
 
 /// Matches a domain/host pattern (`example.com`, `*.example.com`, `*bank*`) against a hostname.
@@ -428,6 +446,8 @@ impl ProfileRegistry {
             fs::remove_dir_all(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
         }
         self.profiles.retain(|p| p.id != guest_id);
+        self.routing_rules
+            .retain(|r| r.target_profile_id != guest_id);
         if self.active_profile_id == guest_id {
             if let Some(first) = self.profiles.iter().find(|p| !p.is_guest) {
                 self.active_profile_id = first.id.clone();
@@ -1085,7 +1105,13 @@ impl WorkspaceSessionStore {
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| ProfileError::SnapshotNotFound(snapshot_id.to_string()))?;
         let items = extract_title_urls_from_windows_json(&snap.windows_json);
-        let mut md = String::with_capacity(items.len() * 80 + snap.name.len() + 64);
+        let mut md = String::with_capacity(
+            items
+                .len()
+                .saturating_mul(80)
+                .saturating_add(snap.name.len())
+                .saturating_add(64),
+        );
         let _ = write!(md, "# {}\n\n", snap.name);
         if !snap.tags.is_empty() {
             md.push_str("Tags: `");
@@ -1105,10 +1131,11 @@ impl WorkspaceSessionStore {
             };
             md.push_str("- [");
             for ch in safe_title.chars() {
-                if ch == ']' {
-                    md.push_str("\\]");
-                } else {
-                    md.push(ch);
+                match ch {
+                    '[' => md.push_str("\\["),
+                    ']' => md.push_str("\\]"),
+                    '\r' | '\n' => md.push(' '),
+                    _ => md.push(ch),
                 }
             }
             let _ = writeln!(md, "]({})", url);
@@ -1434,7 +1461,8 @@ pub struct RgbaToken {
 impl RgbaToken {
     /// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings.
     pub fn from_hex(raw: &str) -> Result<Self, ProfileError> {
-        let s = raw.trim().trim_start_matches('#');
+        let trimmed = raw.trim();
+        let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
         if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ProfileError::InvalidHexColor(raw.to_string()));
         }
@@ -1614,8 +1642,16 @@ pub fn compute_noaa_sunrise_sunset(
     utc_offset_minutes: i16,
 ) -> SolarDayPhase {
     let doy = (day_of_year.clamp(1, 366) - 1) as f64;
-    let lat_deg = latitude_deg.clamp(-89.9, 89.9);
-    let lon_deg = longitude_deg.clamp(-180.0, 180.0);
+    let lat_deg = if latitude_deg.is_finite() {
+        latitude_deg.clamp(-89.9, 89.9)
+    } else {
+        0.0
+    };
+    let lon_deg = if longitude_deg.is_finite() {
+        longitude_deg.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
 
     // Fractional year gamma (radians) at solar noon
     let gamma = (2.0 * std::f64::consts::PI / 365.0) * doy;
@@ -1701,7 +1737,9 @@ impl ThemeScheduleRule {
             } => {
                 let start = light_start_minute % 1440;
                 let end = dark_start_minute % 1440;
-                let is_day = if start < end {
+                let is_day = if start == end {
+                    false
+                } else if start < end {
                     minute >= start && minute < end
                 } else {
                     minute >= start || minute < end
@@ -1728,7 +1766,9 @@ impl ThemeScheduleRule {
                     sunrise_minute,
                     sunset_minute,
                 } => {
-                    let is_day = if sunrise_minute < sunset_minute {
+                    let is_day = if sunrise_minute == sunset_minute {
+                        false
+                    } else if sunrise_minute < sunset_minute {
                         minute >= sunrise_minute && minute < sunset_minute
                     } else {
                         minute >= sunrise_minute || minute < sunset_minute
@@ -1770,18 +1810,29 @@ impl SiteBoostRule {
         }
         let mut css = String::new();
         if !self.palette_overrides.is_empty() {
-            css.push_str(":root {\n");
+            let mut valid_entries = Vec::new();
             for (var, val) in &self.palette_overrides {
                 let clean_var = var.trim();
-                let clean_val = val.replace([';', '{', '}'], "");
-                if clean_var.starts_with("--") {
-                    css.push_str(&format!("  {}: {} !important;\n", clean_var, clean_val));
+                let valid_var = clean_var.len() > 2
+                    && clean_var.starts_with("--")
+                    && clean_var[2..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                let clean_val = val.replace([';', '{', '}', '\r', '\n'], "");
+                if valid_var && !clean_val.trim().is_empty() {
+                    valid_entries.push((clean_var, clean_val));
                 }
             }
-            css.push_str("}\n");
+            if !valid_entries.is_empty() {
+                css.push_str(":root {\n");
+                for (clean_var, clean_val) in valid_entries {
+                    css.push_str(&format!("  {}: {} !important;\n", clean_var, clean_val));
+                }
+                css.push_str("}\n");
+            }
         }
         if let Some(font) = &self.font_family_override {
-            let clean_font = font.replace([';', '{', '}'], "");
+            let clean_font = font.replace([';', '{', '}', '\r', '\n'], "");
             if !clean_font.trim().is_empty() {
                 css.push_str(&format!(
                     "html, body, p, li, span, div {{ font-family: {} !important; }}\n",
@@ -1791,7 +1842,9 @@ impl SiteBoostRule {
         }
         for sel in &self.zapped_selectors {
             let trimmed = sel.trim();
-            if !trimmed.is_empty() && !trimmed.contains('{') && !trimmed.contains('}') {
+            if !trimmed.is_empty()
+                && !trimmed.contains(['{', '}', '\r', '\n'])
+            {
                 css.push_str(&format!("{} {{ display: none !important; }}\n", trimmed));
             }
         }
@@ -2588,5 +2641,76 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zone03_profiles_domain_glob_css_injection_noaa_nan_and_hex() {
+        // 1. Trailing dot, '?' without '*', multi-wildcard '*.foo.*', and IPv6 host
+        assert!(domain_pattern_matches("*.example.com.", "sub.example.com"));
+        assert!(domain_pattern_matches("api-?.example.com", "api-3.example.com"));
+        assert!(!domain_pattern_matches("api-?.example.com", "api-34.example.com"));
+        assert!(domain_pattern_matches("*.corp.*.example.com", "a.corp.eu.example.com"));
+        assert!(domain_pattern_matches("[::1]", "[::1]:8080"));
+
+        // 2. cleanup_guest_profile also cleans routing_rules referencing the guest
+        let root = std::env::temp_dir().join(format!(
+            "singularity_prof_zone03_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut reg = ProfileRegistry::new_default();
+        let guest = reg.create_guest_profile();
+        reg.routing_rules.push(ProfileRoutingRule {
+            domain_pattern: "guest.example".into(),
+            target_profile_id: guest.id.clone(),
+            auto_switch: true,
+        });
+        assert!(reg.cleanup_guest_profile(&root, &guest.id).unwrap());
+        assert!(reg.routing_rules.is_empty());
+
+        // 3. Reject multiple leading '#' in RgbaToken::from_hex
+        assert!(RgbaToken::from_hex("##FFFFFF").is_err());
+        assert!(RgbaToken::from_hex("###000").is_err());
+        assert!(RgbaToken::from_hex("#FFFFFF").is_ok());
+
+        // 4. NOAA NaN/Inf does not produce 0/0 degenerate sunrise/sunset, and start==end is night
+        match compute_noaa_sunrise_sunset(172, f64::NAN, f64::INFINITY, 0) {
+            SolarDayPhase::Normal {
+                sunrise_minute,
+                sunset_minute,
+            } => {
+                assert_ne!(sunrise_minute, sunset_minute);
+            }
+            other => panic!("expected finite Normal phase for equator fallback, got {:?}", other),
+        }
+        let eq_sched = ThemeScheduleRule {
+            enabled: true,
+            day_theme_id: "day".into(),
+            night_theme_id: "night".into(),
+            trigger: ThemeScheduleTrigger::FixedHours {
+                light_start_minute: 480,
+                dark_start_minute: 480,
+            },
+        };
+        assert_eq!(eq_sched.active_theme_id(100, 480), "night");
+
+        // 5. SiteBoostRule::compile_css rejects CSS variable name injection
+        let boost = SiteBoostRule {
+            id: "sec".into(),
+            domain_pattern: "example.com".into(),
+            enabled: true,
+            custom_css: String::new(),
+            custom_js: String::new(),
+            zapped_selectors: vec!["body\n{ color: red }".into()],
+            font_family_override: None,
+            palette_overrides: BTreeMap::from([
+                ("--good-var".into(), "#112233".into()),
+                ("--bad: red; } body { display: none".into(), "#000".into()),
+            ]),
+        };
+        let compiled = boost.compile_css();
+        assert!(compiled.contains("--good-var: #112233 !important;"));
+        assert!(!compiled.contains("display: none"));
+        assert!(!compiled.contains("--bad"));
     }
 }

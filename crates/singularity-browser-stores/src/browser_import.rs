@@ -185,13 +185,28 @@ fn clean_title(raw: &str, url: &str) -> String {
     if !cleaned.is_empty() {
         return cleaned;
     }
-    url.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
+    let trimmed_url = url.trim();
+    let without_scheme = if trimmed_url.len() >= 8
+        && trimmed_url.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+    {
+        &trimmed_url[8..]
+    } else if trimmed_url.len() >= 7
+        && trimmed_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+    {
+        &trimmed_url[7..]
+    } else {
+        trimmed_url
+    };
+    let host = without_scheme
+        .split(['/', '?', '#'])
         .next()
-        .unwrap_or(url)
-        .trim_start_matches("www.")
-        .to_string()
+        .unwrap_or(trimmed_url);
+    let clean_host = if host.len() >= 4 && host.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        &host[4..]
+    } else {
+        host
+    };
+    clean_host.to_string()
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -710,10 +725,13 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
         if closed_tabs.contains(&tab_id) {
             continue;
         }
-        let win_id = tab_window.get(&tab_id).copied().unwrap_or(0);
-        if win_id != 0 && closed_windows.contains(&win_id) {
-            continue;
+        let win_id_opt = tab_window.get(&tab_id).copied();
+        if let Some(win_id) = win_id_opt {
+            if closed_windows.contains(&win_id) {
+                continue;
+            }
         }
+        let win_id = win_id_opt.unwrap_or(0);
         let chosen = tab_selected_nav
             .get(&tab_id)
             .and_then(|sel| nav_map.get(sel))
@@ -1099,7 +1117,7 @@ pub fn parse_firefox_session(bytes: &[u8]) -> Vec<ImportedTab> {
             // Firefox `tab.index` is 1-based; clamp safely to 1..=entries.len()
             let idx_1based = tab
                 .index
-                .map(|i| i as usize)
+                .map(|i| usize::try_from(i).unwrap_or(usize::MAX))
                 .unwrap_or(entries.len())
                 .clamp(1, entries.len());
             let entry = &entries[idx_1based - 1];
@@ -1287,10 +1305,14 @@ fn extract_firefox_profile(profile_dir: &Path) -> ExtractedBrowserData {
                 Some((mtime, path))
             })
             .collect();
-        backups.sort_by_key(|a| std::cmp::Reverse(a.0));
-        if let Some((_, newest)) = backups.first() {
-            if let Some(bytes) = read_bounded_file(newest) {
-                data.bookmarks = parse_firefox_bookmarks_lz4(&bytes);
+        backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, candidate) in backups.into_iter().take(2) {
+            if let Some(bytes) = read_bounded_file(&candidate) {
+                let parsed = parse_firefox_bookmarks_lz4(&bytes);
+                if !parsed.is_empty() {
+                    data.bookmarks = parsed;
+                    break;
+                }
             }
         }
     }
@@ -1865,7 +1887,9 @@ fn escape_html_text_into(out: &mut String, input: &str) {
 /// Formats Singularity bookmarks as a standards-compliant Netscape Bookmarks HTML file
 /// directly importable by Chrome, Edge, Firefox, Brave, Opera, Safari, and Singularity.
 pub fn format_netscape_bookmarks_html(bookmarks: &[(String, String)]) -> String {
-    let mut out = String::with_capacity(bookmarks.len() * 112 + 320);
+    let mut out = String::with_capacity(
+        bookmarks.len().saturating_mul(112).saturating_add(320),
+    );
     out.push_str(
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
          <!-- This is an automatically generated file exported by Singularity Browser. -->\n\
@@ -2352,5 +2376,41 @@ mod tests {
         assert_eq!(snss_tabs.len(), 1);
         assert_eq!(snss_tabs[0].url, "https://singularity.example/");
         assert_eq!(snss_tabs[0].title, "Café 🚀");
+    }
+
+    #[test]
+    fn test_zone03_clean_title_and_snss_closed_window_zero() {
+        assert_eq!(
+            clean_title("", "  HTTPS://WWW.EXAMPLE.ORG/docs?a=1  "),
+            "EXAMPLE.ORG"
+        );
+        assert_eq!(clean_title("   ", "http://rust-lang.org#top"), "rust-lang.org");
+
+        // SNSS window with explicit ID 0 closed via kCommandWindowClosed(0) must be skipped
+        let mut snss = Vec::new();
+        snss.extend_from_slice(b"SNSS");
+        snss.extend_from_slice(&3u32.to_le_bytes());
+
+        let mut set_win = Vec::new();
+        set_win.extend_from_slice(&0i32.to_le_bytes());
+        set_win.extend_from_slice(&1i32.to_le_bytes());
+        push_snss_cmd(&mut snss, 0, &set_win);
+        push_snss_cmd(
+            &mut snss,
+            6,
+            &build_nav_pickle(1, 0, "https://closed-win0.example.org/", "Closed Win 0"),
+        );
+        push_snss_cmd(&mut snss, 17, &0i32.to_le_bytes());
+
+        // Tab 2 has no kCommandSetTabWindow entry -> still kept
+        push_snss_cmd(
+            &mut snss,
+            6,
+            &build_nav_pickle(2, 0, "https://open-tab.example.org/", "Open Tab"),
+        );
+
+        let tabs = parse_chromium_snss_session(&snss);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, "https://open-tab.example.org/");
     }
 }
