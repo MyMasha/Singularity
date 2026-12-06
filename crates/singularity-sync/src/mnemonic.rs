@@ -219,27 +219,13 @@ impl SyncMnemonic {
 
     /// Returns the 25-word time-bound enrollment phrase (24 permanent words + daily 25th word).
     pub fn to_25_word_phrase(&self, utc_unix_secs: u64) -> String {
-        let mut words = Vec::with_capacity(ENROLLMENT_WORD_COUNT);
-        words.extend_from_slice(&self.to_24_words());
-        words.push(self.daily_25th_word(utc_unix_secs));
+        let mut words = [""; ENROLLMENT_WORD_COUNT];
+        words[..PERMANENT_WORD_COUNT].copy_from_slice(&self.to_24_words());
+        words[PERMANENT_WORD_COUNT] = self.daily_25th_word(utc_unix_secs);
         words.join(" ")
     }
 
-    /// Parses and validates a permanent 24-word mnemonic phrase (verifying the 8-bit SHA-256 checksum).
-    pub fn from_24_words(phrase: &str) -> Result<Self, MnemonicError> {
-        let tokens = ZeroizingWords(
-            phrase
-                .split_whitespace()
-                .map(|w| w.trim().to_ascii_lowercase())
-                .collect(),
-        );
-        if tokens.len() != PERMANENT_WORD_COUNT {
-            return Err(MnemonicError::InvalidWordCount {
-                expected: PERMANENT_WORD_COUNT,
-                actual: tokens.len(),
-            });
-        }
-
+    fn from_24_tokens(tokens: &[String]) -> Result<Self, MnemonicError> {
         let mut bits_264 = Zeroizing::new([0u8; 33]);
         for (i, token) in tokens.iter().enumerate() {
             let idx = lookup_word_index(token).ok_or_else(|| MnemonicError::UnknownWord {
@@ -261,6 +247,23 @@ impl SyncMnemonic {
         }
 
         Ok(Self { entropy: *entropy })
+    }
+
+    /// Parses and validates a permanent 24-word mnemonic phrase (verifying the 8-bit SHA-256 checksum).
+    pub fn from_24_words(phrase: &str) -> Result<Self, MnemonicError> {
+        let tokens = ZeroizingWords(
+            phrase
+                .split_whitespace()
+                .map(|w| w.trim().to_ascii_lowercase())
+                .collect(),
+        );
+        if tokens.len() != PERMANENT_WORD_COUNT {
+            return Err(MnemonicError::InvalidWordCount {
+                expected: PERMANENT_WORD_COUNT,
+                actual: tokens.len(),
+            });
+        }
+        Self::from_24_tokens(&tokens)
     }
 
     /// Parses and strictly validates a 25-word enrollment phrase against `utc_unix_secs`
@@ -289,8 +292,7 @@ impl SyncMnemonic {
             });
         }
 
-        let permanent_phrase = Zeroizing::new(tokens[..PERMANENT_WORD_COUNT].join(" "));
-        let mnemonic = Self::from_24_words(&permanent_phrase)?;
+        let mnemonic = Self::from_24_tokens(&tokens[..PERMANENT_WORD_COUNT])?;
 
         let provided_25th = &tokens[PERMANENT_WORD_COUNT];
         let provided_idx = lookup_word_index(provided_25th).ok_or_else(|| {
@@ -338,22 +340,17 @@ impl SyncMnemonic {
         let prk = Zeroizing::new(hkdf_sha256_extract(&salt, &self.entropy));
         drop(salt);
 
-        let mut chain_id_bytes = Zeroizing::new([0u8; 32]);
-        let mut identity_seed = Zeroizing::new([0u8; 32]);
-        let mut content_key = Zeroizing::new([0u8; 32]);
-        let mut vault_subkey = Zeroizing::new([0u8; 32]);
-        let mut x25519_seed = Zeroizing::new([0u8; 32]);
+        let expand32 = |domain: &[u8]| -> Zeroizing<[u8; 32]> {
+            let mut out = Zeroizing::new([0u8; 32]);
+            hkdf_sha256_expand(&prk, domain, out.as_mut()).expect("32-byte HKDF output");
+            out
+        };
 
-        hkdf_sha256_expand(&prk, DOMAIN_CHAIN_ID, chain_id_bytes.as_mut())
-            .expect("32-byte HKDF output");
-        hkdf_sha256_expand(&prk, DOMAIN_ED25519_IDENTITY, identity_seed.as_mut())
-            .expect("32-byte HKDF output");
-        hkdf_sha256_expand(&prk, DOMAIN_CONTENT_KEY, content_key.as_mut())
-            .expect("32-byte HKDF output");
-        hkdf_sha256_expand(&prk, DOMAIN_VAULT_SUBKEY, vault_subkey.as_mut())
-            .expect("32-byte HKDF output");
-        hkdf_sha256_expand(&prk, DOMAIN_X25519_P2P, x25519_seed.as_mut())
-            .expect("32-byte HKDF output");
+        let chain_id_bytes = expand32(DOMAIN_CHAIN_ID);
+        let identity_seed = expand32(DOMAIN_ED25519_IDENTITY);
+        let content_key = expand32(DOMAIN_CONTENT_KEY);
+        let vault_subkey = expand32(DOMAIN_VAULT_SUBKEY);
+        let x25519_seed = expand32(DOMAIN_X25519_P2P);
 
         let chain_id = hex::encode(*chain_id_bytes);
 

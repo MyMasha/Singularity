@@ -86,6 +86,19 @@ fn is_ambiguous_numeric_artwork_host(host: &str) -> bool {
     false
 }
 
+#[inline]
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -106,14 +119,8 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
     }
     let host = if let Some(after_lb) = authority.strip_prefix('[') {
         let (v6_str, after_rb) = after_lb.split_once(']')?;
-        if !after_rb.is_empty() {
-            let port_str = after_rb.strip_prefix(':')?;
-            if port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-                || !port_str.parse::<u16>().is_ok_and(|p| p > 0)
-            {
-                return None;
-            }
+        if !after_rb.is_empty() && !after_rb.strip_prefix(':').is_some_and(is_valid_port) {
+            return None;
         }
         let v6: std::net::Ipv6Addr = v6_str.parse().ok()?;
         let seg = v6.segments();
@@ -135,10 +142,8 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
             || is_nat64
             || is_6to4
             || is_teredo
+            || (seg[0..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0))
         {
-            return None;
-        }
-        if seg[0..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0) {
             return None;
         }
         v6_str
@@ -147,13 +152,8 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
             Some((h, p)) => (h, Some(p)),
             None => (authority, None),
         };
-        if let Some(port_str) = port_opt {
-            if port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-                || !port_str.parse::<u16>().is_ok_and(|p| p > 0)
-            {
-                return None;
-            }
+        if port_opt.is_some_and(|p| !is_valid_port(p)) {
+            return None;
         }
         if h.is_empty()
             || h.starts_with('.')
@@ -162,26 +162,25 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
             || h.ends_with('-')
             || h.contains("..")
             || !h
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         {
             return None;
         }
         h
     };
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower.is_empty()
-        || host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower == "metadata.google.internal"
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || ends_with_ascii_ci(host, ".localhost")
+        || ends_with_ascii_ci(host, ".local")
+        || host.eq_ignore_ascii_case("metadata.google.internal")
     {
         return None;
     }
-    if !authority.starts_with('[') && is_ambiguous_numeric_artwork_host(&host_lower) {
+    if !authority.starts_with('[') && is_ambiguous_numeric_artwork_host(host) {
         return None;
     }
-    if let Ok(v4) = host_lower.parse::<std::net::Ipv4Addr>() {
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
         let [a, b, _, _] = v4.octets();
         let is_priv = a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
         let is_ll = a == 169 && b == 254;
@@ -258,13 +257,8 @@ impl TabMediaSession {
         }
     }
 
-    /// Produces sanitized OS transport metadata (SMTC / MPRIS2), masking title, artist, album,
-    /// artwork URL, and origin when privacy scrubbing applies.
-    pub fn to_os_transport_metadata(
-        &self,
-        scrub_private: bool,
-        force_scrub_all: bool,
-    ) -> OsTransportMetadata {
+    #[inline]
+    fn sanitized_timing(&self) -> (f64, f64, f64) {
         let duration_sec = if self.duration_sec.is_finite() {
             self.duration_sec.max(0.0)
         } else {
@@ -284,6 +278,17 @@ impl TabMediaSession {
         } else {
             1.0
         };
+        (duration_sec, position_sec, playback_rate)
+    }
+
+    /// Produces sanitized OS transport metadata (SMTC / MPRIS2), masking title, artist, album,
+    /// artwork URL, and origin when privacy scrubbing applies.
+    pub fn to_os_transport_metadata(
+        &self,
+        scrub_private: bool,
+        force_scrub_all: bool,
+    ) -> OsTransportMetadata {
+        let (duration_sec, position_sec, playback_rate) = self.sanitized_timing();
 
         let should_scrub = force_scrub_all || (scrub_private && self.is_private);
         if should_scrub {
@@ -331,11 +336,7 @@ impl TabMediaSession {
         sanitize_metadata_in_place(&mut self.origin, MAX_METADATA_FIELD_LEN);
         self.artwork_url = self.artwork_url.take().and_then(|url| {
             let sanitized = sanitize_os_artwork_url(&url)?;
-            if sanitized == url {
-                Some(url)
-            } else {
-                Some(sanitized)
-            }
+            Some(if sanitized == url { url } else { sanitized })
         });
         if let Some(ref mut id) = self.output_device_id {
             sanitize_metadata_in_place(id, MAX_METADATA_FIELD_LEN);
@@ -343,25 +344,10 @@ impl TabMediaSession {
                 self.output_device_id = None;
             }
         }
-        self.duration_sec = if self.duration_sec.is_finite() {
-            self.duration_sec.max(0.0)
-        } else {
-            0.0
-        };
-        self.position_sec = if self.position_sec.is_finite() {
-            if self.duration_sec > 0.0 {
-                self.position_sec.clamp(0.0, self.duration_sec)
-            } else {
-                self.position_sec.max(0.0)
-            }
-        } else {
-            0.0
-        };
-        self.playback_rate = if self.playback_rate.is_finite() {
-            self.playback_rate.clamp(0.1, 16.0)
-        } else {
-            1.0
-        };
+        let (duration_sec, position_sec, playback_rate) = self.sanitized_timing();
+        self.duration_sec = duration_sec;
+        self.position_sec = position_sec;
+        self.playback_rate = playback_rate;
         self.volume_pct = if self.volume_pct.is_finite() {
             self.volume_pct.clamp(0.0, MAX_VOLUME_BOOST_PERCENT)
         } else {

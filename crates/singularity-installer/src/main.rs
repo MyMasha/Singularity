@@ -130,9 +130,7 @@ mod crypto_verify {
                 }
             }
             while data.len() >= 64 {
-                let mut block = [0u8; 64];
-                block.copy_from_slice(&data[..64]);
-                self.compress(&block);
+                self.compress(data[..64].try_into().unwrap());
                 data = &data[64..];
             }
             if !data.is_empty() {
@@ -146,16 +144,12 @@ mod crypto_verify {
             self.buf[self.buf_len] = 0x80;
             self.buf_len += 1;
             if self.buf_len > 56 {
-                for b in &mut self.buf[self.buf_len..64] {
-                    *b = 0;
-                }
+                self.buf[self.buf_len..64].fill(0);
                 let block = self.buf;
                 self.compress(&block);
                 self.buf_len = 0;
             }
-            for b in &mut self.buf[self.buf_len..56] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..56].fill(0);
             self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
             let block = self.buf;
             self.compress(&block);
@@ -264,9 +258,7 @@ mod crypto_verify {
                 }
             }
             while data.len() >= 128 {
-                let mut block = [0u8; 128];
-                block.copy_from_slice(&data[..128]);
-                self.compress(&block);
+                self.compress(data[..128].try_into().unwrap());
                 data = &data[128..];
             }
             if !data.is_empty() {
@@ -280,16 +272,12 @@ mod crypto_verify {
             self.buf[self.buf_len] = 0x80;
             self.buf_len += 1;
             if self.buf_len > 112 {
-                for b in &mut self.buf[self.buf_len..128] {
-                    *b = 0;
-                }
+                self.buf[self.buf_len..128].fill(0);
                 let block = self.buf;
                 self.compress(&block);
                 self.buf_len = 0;
             }
-            for b in &mut self.buf[self.buf_len..112] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..112].fill(0);
             self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
             let block = self.buf;
             self.compress(&block);
@@ -521,34 +509,9 @@ mod crypto_verify {
             self
         }
 
-        fn pow22523(self) -> Fe {
-            // self^((p - 5) / 8) = self^(2^252 - 3)
-            let t0 = self.sq();
-            let t1 = t0.pow_sq_n(2);
-            let t1 = self.mul(t1);
-            let t0 = t0.mul(t1);
-            let t0 = t0.sq();
-            let t0 = t1.mul(t0);
-            let t1 = t0.pow_sq_n(5);
-            let t0 = t1.mul(t0);
-            let t1 = t0.pow_sq_n(10);
-            let t1 = t1.mul(t0);
-            let t2 = t1.pow_sq_n(20);
-            let t1 = t2.mul(t1);
-            let t1 = t1.pow_sq_n(10);
-            let t0 = t1.mul(t0);
-            let t1 = t0.pow_sq_n(50);
-            let t1 = t1.mul(t0);
-            let t2 = t1.pow_sq_n(100);
-            let t1 = t2.mul(t1);
-            let t1 = t1.pow_sq_n(50);
-            let t0 = t1.mul(t0);
-            let t0 = t0.pow_sq_n(2);
-            t0.mul(self)
-        }
-
-        fn invert(self) -> Fe {
-            // self^(p - 2) = self^(2^255 - 21)
+        /// Computes `(self^(2^250 - 1), self^11)` via the shared addition chain used by
+        /// both `pow22523` and `invert`.
+        fn pow22501(self) -> (Fe, Fe) {
             let t0 = self.sq();
             let t1 = t0.pow_sq_n(2);
             let t1 = self.mul(t1);
@@ -569,8 +532,18 @@ mod crypto_verify {
             let t2 = t3.mul(t2);
             let t2 = t2.pow_sq_n(50);
             let t1 = t2.mul(t1);
-            let t1 = t1.pow_sq_n(5);
-            t1.mul(t0)
+            (t1, t0)
+        }
+
+        fn pow22523(self) -> Fe {
+            // self^((p - 5) / 8) = self^(2^252 - 3)
+            self.pow22501().0.pow_sq_n(2).mul(self)
+        }
+
+        fn invert(self) -> Fe {
+            // self^(p - 2) = self^(2^255 - 21)
+            let (t1, t0) = self.pow22501();
+            t1.pow_sq_n(5).mul(t0)
         }
 
         fn to_bytes(self) -> [u8; 32] {
@@ -955,14 +928,15 @@ fn resolve_unix_home_dir() -> Result<PathBuf, String> {
         {
             if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
                 for line in passwd.lines() {
-                    let fields: Vec<&str> = line.split(':').collect();
-                    if fields.len() >= 6 && fields[2] == uid_str {
-                        let home = fields[5].trim();
-                        if !home.is_empty()
-                            && Path::new(home).is_absolute()
-                            && Path::new(home).is_dir()
-                        {
-                            return Ok(PathBuf::from(home));
+                    let mut fields = line.split(':');
+                    if fields.nth(2) == Some(uid_str) {
+                        if let Some(home) = fields.nth(2).map(str::trim) {
+                            if !home.is_empty()
+                                && Path::new(home).is_absolute()
+                                && Path::new(home).is_dir()
+                            {
+                                return Ok(PathBuf::from(home));
+                            }
                         }
                     }
                 }
@@ -1058,6 +1032,56 @@ fn embedded_release_pubkey_hex() -> Option<&'static str> {
 
 type SfxZipResult<R> = Result<Option<(zip::ZipArchive<BoundedSectionReader<R>>, u64)>, String>;
 
+struct Sgx1Trailer {
+    raw: [u8; SFX_TRAILER_LEN],
+    zip_len: u64,
+    zip_start: u64,
+    flags: u8,
+}
+
+/// Reads and structurally validates the trailing 116-byte `SGX1` SFX trailer at EOF.
+/// Returns `Ok(None)` when no `SGX1` trailer magic is present, or `Err(...)` when a trailer
+/// header is present but malformed / out of bounds.
+fn read_sgx1_trailer<R: Read + Seek>(reader: &mut R) -> Result<Option<Sgx1Trailer>, String> {
+    let file_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Failed seeking installer executable: {e}"))?;
+    if file_len < SFX_TRAILER_LEN as u64 {
+        return Ok(None);
+    }
+    let mut raw = [0u8; SFX_TRAILER_LEN];
+    reader
+        .seek(SeekFrom::End(-(SFX_TRAILER_LEN as i64)))
+        .map_err(|e| format!("Failed reading SFX integrity trailer: {e}"))?;
+    reader
+        .read_exact(&mut raw)
+        .map_err(|e| format!("Failed reading SFX integrity trailer: {e}"))?;
+    if &raw[0..4] != SFX_TRAILER_MAGIC
+        || &raw[SFX_TRAILER_LEN - 4..SFX_TRAILER_LEN] != SFX_TRAILER_MAGIC
+    {
+        return Ok(None);
+    }
+
+    let zip_len = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+    let flags = raw[44];
+    if (flags & !SFX_FLAG_ED25519_SIGNED) != 0 || raw[45..48] != [0u8; 3] {
+        return Err("Malformed SGX1 SFX integrity trailer (invalid flags or reserved bytes).".into());
+    }
+
+    let trailer_offset = file_len - SFX_TRAILER_LEN as u64;
+    if zip_len < 22 || zip_len >= trailer_offset {
+        return Err(format!(
+            "Invalid SGX1 SFX payload length ({zip_len} bytes vs executable size {file_len})."
+        ));
+    }
+    Ok(Some(Sgx1Trailer {
+        raw,
+        zip_len,
+        zip_start: trailer_offset - zip_len,
+        flags,
+    }))
+}
+
 /// Validates an appended `SGX1` SFX ZIP overlay on `reader`:
 /// - Requires a well-formed 116-byte `SGX1` trailer at EOF.
 /// - Streams and verifies the exact SHA-256 digest of `[zip_start .. zip_start + zip_len]`.
@@ -1068,27 +1092,7 @@ fn open_verified_sfx_zip<R: Read + Seek>(
     mut reader: R,
     pubkey_hex: Option<&str>,
 ) -> SfxZipResult<R> {
-    let file_len = reader
-        .seek(SeekFrom::End(0))
-        .map_err(|e| format!("Failed seeking installer executable: {e}"))?;
-
-    let mut has_sgx1_trailer = false;
-    let mut trailer = [0u8; SFX_TRAILER_LEN];
-    if file_len >= SFX_TRAILER_LEN as u64 {
-        reader
-            .seek(SeekFrom::End(-(SFX_TRAILER_LEN as i64)))
-            .map_err(|e| format!("Failed reading SFX integrity trailer: {e}"))?;
-        reader
-            .read_exact(&mut trailer)
-            .map_err(|e| format!("Failed reading SFX integrity trailer: {e}"))?;
-        if &trailer[0..4] == SFX_TRAILER_MAGIC
-            && &trailer[SFX_TRAILER_LEN - 4..SFX_TRAILER_LEN] == SFX_TRAILER_MAGIC
-        {
-            has_sgx1_trailer = true;
-        }
-    }
-
-    if !has_sgx1_trailer {
+    let Some(trailer) = read_sgx1_trailer(&mut reader)? else {
         // Detect and reject any arbitrary unsealed ZIP overlay appended to the executable!
         if reader.seek(SeekFrom::Start(0)).is_ok() {
             if let Ok(raw_zip) = zip::ZipArchive::new(&mut reader) {
@@ -1101,38 +1105,25 @@ fn open_verified_sfx_zip<R: Read + Seek>(
             }
         }
         return Ok(None);
-    }
+    };
 
-    let zip_len = u64::from_le_bytes(trailer[4..12].try_into().unwrap());
-    let mut expected_sha256 = [0u8; 32];
-    expected_sha256.copy_from_slice(&trailer[12..44]);
-    let flags = trailer[44];
-    let reserved = &trailer[45..48];
-    let mut sig_bytes = [0u8; 64];
-    sig_bytes.copy_from_slice(&trailer[48..112]);
-
-    if (flags & !SFX_FLAG_ED25519_SIGNED) != 0 || reserved != [0u8; 3] {
-        return Err("Malformed SGX1 SFX integrity trailer (invalid flags or reserved bytes).".into());
-    }
-
-    let trailer_offset = file_len - SFX_TRAILER_LEN as u64;
-    if zip_len < 22 || zip_len >= trailer_offset {
-        return Err(format!(
-            "Invalid SGX1 SFX payload length ({zip_len} bytes vs executable size {file_len})."
-        ));
-    }
-    let zip_start = trailer_offset - zip_len;
+    let expected_sha256: [u8; 32] = trailer.raw[12..44].try_into().unwrap();
+    let sig_bytes: [u8; 64] = trailer.raw[48..112].try_into().unwrap();
 
     if let Some(pk_hex) = pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        if (flags & SFX_FLAG_ED25519_SIGNED) == 0 {
+        if (trailer.flags & SFX_FLAG_ED25519_SIGNED) == 0 {
             return Err(
                 "SFX bundle is unsigned, but this release installer requires a valid Ed25519 signature."
                     .to_string(),
             );
         }
         let pk_bytes = crypto_verify::decode_hex_32(pk_hex)?;
-        crypto_verify::ed25519_verify(&pk_bytes, &trailer[0..SFX_SIGNED_HEADER_LEN], &sig_bytes)
-            .map_err(|e| format!("SFX overlay Ed25519 signature verification failed: {e}"))?;
+        crypto_verify::ed25519_verify(
+            &pk_bytes,
+            &trailer.raw[0..SFX_SIGNED_HEADER_LEN],
+            &sig_bytes,
+        )
+        .map_err(|e| format!("SFX overlay Ed25519 signature verification failed: {e}"))?;
     } else {
         #[cfg(not(debug_assertions))]
         {
@@ -1145,11 +1136,11 @@ fn open_verified_sfx_zip<R: Read + Seek>(
 
     // Stream exact ZIP slice `[zip_start .. zip_start + zip_len]` through SHA-256 on the same handle
     reader
-        .seek(SeekFrom::Start(zip_start))
+        .seek(SeekFrom::Start(trailer.zip_start))
         .map_err(|e| format!("Failed seeking to SFX ZIP overlay: {e}"))?;
     let mut hasher = crypto_verify::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
-    let mut remaining = zip_len;
+    let mut remaining = trailer.zip_len;
     while remaining > 0 {
         let to_read = remaining.min(buf.len() as u64) as usize;
         reader
@@ -1166,14 +1157,14 @@ fn open_verified_sfx_zip<R: Read + Seek>(
         );
     }
 
-    let bounded = BoundedSectionReader::new(reader, zip_start, zip_len)
+    let bounded = BoundedSectionReader::new(reader, trailer.zip_start, trailer.zip_len)
         .map_err(|e| format!("Failed initializing bounded SFX reader: {e}"))?;
     let archive = zip::ZipArchive::new(bounded)
         .map_err(|e| format!("Failed parsing verified SGX1 SFX ZIP archive: {e}"))?;
     if archive.is_empty() {
         return Err("Verified SGX1 SFX ZIP archive is empty.".to_string());
     }
-    Ok(Some((archive, zip_len)))
+    Ok(Some((archive, trailer.zip_len)))
 }
 
 fn open_self_sfx_zip() -> SfxZipResult<BufReader<std::fs::File>> {
@@ -1192,35 +1183,7 @@ fn open_self_sfx_zip() -> SfxZipResult<BufReader<std::fs::File>> {
 /// Full SHA-256 + Ed25519 verification remains unconditionally enforced by
 /// `open_verified_sfx_zip()` for `--verify-only` and `perform_installation()`.
 fn peek_sfx_payload_size_from_reader<R: Read + Seek>(mut reader: R) -> Option<u64> {
-    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
-    if file_len < SFX_TRAILER_LEN as u64 {
-        return None;
-    }
-    reader
-        .seek(SeekFrom::End(-(SFX_TRAILER_LEN as i64)))
-        .ok()?;
-    let mut trailer = [0u8; SFX_TRAILER_LEN];
-    reader.read_exact(&mut trailer).ok()?;
-
-    if &trailer[0..4] != SFX_TRAILER_MAGIC
-        || &trailer[SFX_TRAILER_LEN - 4..SFX_TRAILER_LEN] != SFX_TRAILER_MAGIC
-    {
-        return None;
-    }
-
-    let zip_len = u64::from_le_bytes(trailer[4..12].try_into().ok()?);
-    let flags = trailer[44];
-    let reserved = &trailer[45..48];
-    if (flags & !SFX_FLAG_ED25519_SIGNED) != 0 || reserved != [0u8; 3] {
-        return None;
-    }
-
-    let trailer_offset = file_len - SFX_TRAILER_LEN as u64;
-    if zip_len < 22 || zip_len >= trailer_offset {
-        return None;
-    }
-
-    Some(zip_len)
+    read_sgx1_trailer(&mut reader).ok().flatten().map(|t| t.zip_len)
 }
 
 fn peek_self_sfx_payload_size_bytes() -> Option<u64> {
@@ -1314,6 +1277,26 @@ fn resolve_canonical_with_existing_ancestor(target_dir: &Path) -> Result<PathBuf
     Ok(resolved)
 }
 
+/// Ensures `dir` is an existing real directory (not a symlink/reparse point or non-directory),
+/// creating it if absent and re-checking immediately after creation.
+fn ensure_dir_segment_no_symlink(dir: &Path, not_dir_label: &str) -> Result<(), String> {
+    reject_symlink_or_reparse(dir)?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!("{not_dir_label} '{}'.", dir.display()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dir)
+                .map_err(|e| format!("Failed to create directory '{}': {e}", dir.display()))?;
+            reject_symlink_or_reparse(dir)
+        }
+        Err(e) => Err(format!("Failed inspecting '{}': {e}", dir.display())),
+    }
+}
+
 /// Ensures `base_dir` exists and is a real directory by walking and creating missing segments
 /// one by one without ever traversing a symlink or NTFS junction ancestor.
 fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
@@ -1331,26 +1314,10 @@ fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
             }
             Component::Normal(seg) => {
                 cur.push(seg);
-                reject_symlink_or_reparse(&cur)?;
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if !meta.is_dir() {
-                            return Err(format!(
-                                "Target path '{}' exists and is not a directory.",
-                                cur.display()
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
-                            format!("Failed to create directory '{}': {e}", cur.display())
-                        })?;
-                        reject_symlink_or_reparse(&cur)?;
-                    }
-                    Err(e) => {
-                        return Err(format!("Failed inspecting '{}': {e}", cur.display()));
-                    }
-                }
+                ensure_dir_segment_no_symlink(
+                    &cur,
+                    "Target path exists and is not a directory:",
+                )?;
             }
         }
     }
@@ -1395,26 +1362,10 @@ fn ensure_subpath_dirs_no_symlink(target_dir: &Path, rel_dir: &Path) -> Result<P
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                reject_symlink_or_reparse(&cur)?;
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if !meta.is_dir() {
-                            return Err(format!(
-                                "Expected directory but found non-directory at '{}'.",
-                                cur.display()
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur).map_err(|e| {
-                            format!("Failed to create directory '{}': {e}", cur.display())
-                        })?;
-                        reject_symlink_or_reparse(&cur)?;
-                    }
-                    Err(e) => {
-                        return Err(format!("Failed inspecting '{}': {e}", cur.display()));
-                    }
-                }
+                ensure_dir_segment_no_symlink(
+                    &cur,
+                    "Expected directory but found non-directory at",
+                )?;
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -1900,10 +1851,18 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn normalize_win_path_str(raw: &str) -> String {
-    let stripped = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
-    let mut s = stripped.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let mut s = String::with_capacity(stripped.len() + 1);
+    for ch in stripped.chars() {
+        if ch == '/' {
+            s.push('\\');
+        } else {
+            s.push(ch.to_ascii_lowercase());
+        }
+    }
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
     }
@@ -1913,28 +1872,44 @@ fn normalize_win_path_str(raw: &str) -> String {
     s
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
+fn append_normalized_win_segments<'a>(
+    out: &mut String,
+    parts: impl Iterator<Item = &'a str>,
+    prepend_sep_before_first: bool,
+) {
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in parts {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    for (idx, seg) in segs.into_iter().enumerate() {
+        if idx > 0 || prepend_sep_before_first {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn lexically_normalize_win_str(raw: &str) -> String {
     let s = normalize_win_path_str(raw);
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = &s[..2];
-        let rest = s[2..].trim_start_matches('\\');
-        let mut segs: Vec<&str> = Vec::new();
-        for seg in rest.split('\\') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    segs.pop();
-                }
-                other => segs.push(other),
-            }
-        }
-        if segs.is_empty() {
-            format!("{drive}\\")
-        } else {
-            format!("{drive}\\{}", segs.join("\\"))
-        }
+        let mut out = String::with_capacity(s.len());
+        out.push_str(&s[..2]);
+        out.push('\\');
+        append_normalized_win_segments(
+            &mut out,
+            s[2..].trim_start_matches('\\').split('\\'),
+            false,
+        );
+        out
     } else if let Some(unc_rest) = s.strip_prefix(r"\\") {
         let mut parts = unc_rest.split('\\').filter(|seg| !seg.is_empty());
         let Some(server) = parts.next() else {
@@ -1943,27 +1918,19 @@ fn lexically_normalize_win_str(raw: &str) -> String {
         let Some(share) = parts.next() else {
             return format!(r"\\{server}");
         };
-        let mut segs: Vec<&str> = Vec::new();
-        for seg in parts {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    segs.pop();
-                }
-                other => segs.push(other),
-            }
-        }
-        if segs.is_empty() {
-            format!(r"\\{server}\{share}")
-        } else {
-            format!(r"\\{server}\{share}\{}", segs.join("\\"))
-        }
+        let mut out = String::with_capacity(s.len());
+        out.push_str(r"\\");
+        out.push_str(server);
+        out.push('\\');
+        out.push_str(share);
+        append_normalized_win_segments(&mut out, parts, true);
+        out
     } else {
         s
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Result<(), String> {
     let norm = lexically_normalize_win_str(raw);
     if norm.is_empty() {
@@ -2023,12 +1990,11 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
             continue;
         }
         if matches!(var_name, "SystemRoot" | "WINDIR") {
-            let prefix = if env_norm.ends_with('\\') {
-                env_norm.clone()
-            } else {
-                format!("{env_norm}\\")
-            };
-            if norm == env_norm || norm.starts_with(&prefix) {
+            let is_under = norm == env_norm
+                || norm
+                    .strip_prefix(&env_norm)
+                    .is_some_and(|rest| env_norm.ends_with('\\') || rest.starts_with('\\'));
+            if is_under {
                 return Err(format!(
                     "Refusing protected system directory '{}' (%{}%).",
                     raw, var_name
@@ -2042,31 +2008,34 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
                 raw, var_name
             ));
         }
-        if var_name.eq_ignore_ascii_case("LOCALAPPDATA") {
-            for sub in ["programs", "temp"] {
-                if norm == format!("{env_norm}\\{sub}") {
-                    return Err(format!(
-                        "Refusing shared directory '{}'. Choose a dedicated Singularity subfolder.",
-                        raw
-                    ));
-                }
+        if let Some(sub) = norm
+            .strip_prefix(&env_norm)
+            .and_then(|rest| rest.strip_prefix('\\'))
+        {
+            if var_name.eq_ignore_ascii_case("LOCALAPPDATA")
+                && matches!(sub, "programs" | "temp")
+            {
+                return Err(format!(
+                    "Refusing shared directory '{}'. Choose a dedicated Singularity subfolder.",
+                    raw
+                ));
             }
-        } else if var_name.eq_ignore_ascii_case("USERPROFILE") {
-            for sub in [
-                "desktop",
-                "documents",
-                "downloads",
-                "appdata",
-                "appdata\\local",
-                "appdata\\local\\programs",
-                "appdata\\roaming",
-            ] {
-                if norm == format!("{env_norm}\\{sub}") {
-                    return Err(format!(
-                        "Refusing shared user profile directory '{}'. Choose a dedicated Singularity subfolder.",
-                        raw
-                    ));
-                }
+            if var_name.eq_ignore_ascii_case("USERPROFILE")
+                && matches!(
+                    sub,
+                    "desktop"
+                        | "documents"
+                        | "downloads"
+                        | "appdata"
+                        | "appdata\\local"
+                        | "appdata\\local\\programs"
+                        | "appdata\\roaming"
+                )
+            {
+                return Err(format!(
+                    "Refusing shared user profile directory '{}'. Choose a dedicated Singularity subfolder.",
+                    raw
+                ));
             }
         }
     }
@@ -2096,8 +2065,10 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
         ));
     }
 
-    let mut candidates = vec![lexical];
-    candidates.push(resolve_canonical_with_existing_ancestor(target_dir)?);
+    let candidates = [
+        lexical,
+        resolve_canonical_with_existing_ancestor(target_dir)?,
+    ];
 
     #[cfg(target_os = "windows")]
     {
@@ -2172,16 +2143,16 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
                 ));
             }
             if let Some(ref home) = home_opt {
-                if norm == *home
-                    || norm == home.join(".local")
-                    || norm == home.join(".local").join("share")
-                    || norm == home.join(".local").join("bin")
-                    || norm == home.join(".config")
-                {
-                    return Err(format!(
-                        "Refusing shared home directory '{}'. Choose a dedicated Singularity subfolder.",
-                        target_dir.display()
-                    ));
+                if let Ok(rel) = norm.strip_prefix(home) {
+                    if matches!(
+                        rel.to_str(),
+                        Some("" | ".local" | ".local/share" | ".local/bin" | ".config")
+                    ) {
+                        return Err(format!(
+                            "Refusing shared home directory '{}'. Choose a dedicated Singularity subfolder.",
+                            target_dir.display()
+                        ));
+                    }
                 }
             }
         }
@@ -2192,7 +2163,7 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
 
 /// Returns `true` ONLY when `actual_norm_path` refers strictly to an executable named
 /// `singularity.exe` (case-insensitive) located under `target_dir`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn is_matching_singularity_process_path(
     actual_norm_path: &str,
     expected_dir_prefix: &str,

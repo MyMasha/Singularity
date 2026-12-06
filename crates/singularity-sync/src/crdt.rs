@@ -792,9 +792,11 @@ impl CrdtDocument {
         }
     }
 
-    fn apply_operation_inner(
+    /// Applies an incoming `Cow<CrdtOperation>`, avoiding cloning borrowed operations when already
+    /// seen or dominated, and moving owned operations zero-copy into `op_log`.
+    fn apply_operation_cow(
         &mut self,
-        op: CrdtOperation,
+        op: std::borrow::Cow<'_, CrdtOperation>,
         purge_op_log_immediately: bool,
     ) -> (bool, bool) {
         if let Some(existing_op) = self
@@ -802,7 +804,7 @@ impl CrdtDocument {
             .get(op.device_id.as_str())
             .and_then(|dev_ops| dev_ops.get(&op.device_seq))
         {
-            if existing_op == &op {
+            if existing_op == op.as_ref() {
                 return (false, false);
             }
             // Byzantine equivocation: same (device_id, device_seq) with a different payload.
@@ -829,103 +831,61 @@ impl CrdtDocument {
         let saw_vault_delete =
             self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
-        self.insert_op_log_entry(op);
+        self.insert_op_log_entry(op.into_owned());
         (true, saw_vault_delete)
     }
 
     /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
     /// had not been seen previously.
     pub fn apply_operation(&mut self, op: CrdtOperation) -> bool {
-        self.apply_operation_inner(op, true).0
+        self.apply_operation_cow(std::borrow::Cow::Owned(op), true).0
     }
 
-    /// Applies an incoming `&CrdtOperation` without cloning it when already seen or dominated.
-    fn apply_operation_ref_inner(
+    fn merge_delta_iter<'a>(
         &mut self,
-        op: &CrdtOperation,
-        purge_op_log_immediately: bool,
-    ) -> (bool, bool) {
-        if let Some(existing_op) = self
-            .op_log
-            .get(op.device_id.as_str())
-            .and_then(|dev_ops| dev_ops.get(&op.device_seq))
-        {
-            if existing_op == op {
-                return (false, false);
-            }
-            // Byzantine equivocation: same (device_id, device_seq) with a different payload.
-            // Observe clocks and apply deterministically to elements without overwriting op_log.
-            self.vector_clock.observe(&op.device_id, op.device_seq);
-            self.observe_hlc_timestamp(op.timestamp());
-            if self.is_dominated_vault_upsert(&op.kind) {
-                return (false, false);
-            }
-            let saw_vault_delete =
-                self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
-            return (false, saw_vault_delete);
+        collection: SyncCollectionKind,
+        ops: impl IntoIterator<Item = std::borrow::Cow<'a, CrdtOperation>>,
+        clock: &VectorClock,
+    ) -> Result<usize, CrdtError> {
+        if collection != self.collection {
+            return Err(CrdtError::CollectionMismatch {
+                expected: self.collection,
+                actual: collection,
+            });
         }
-
-        self.vector_clock.observe(&op.device_id, op.device_seq);
-        self.observe_hlc_timestamp(op.timestamp());
-
-        if self.is_dominated_vault_upsert(&op.kind) {
-            return (false, false);
+        let mut newly_applied = 0usize;
+        let mut saw_vault_delete = false;
+        for op in ops {
+            let (applied, deleted_vault) = self.apply_operation_cow(op, false);
+            if applied {
+                newly_applied += 1;
+            }
+            saw_vault_delete |= deleted_vault;
         }
-
-        let saw_vault_delete =
-            self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
-
-        self.insert_op_log_entry(op.clone());
-        (true, saw_vault_delete)
+        if saw_vault_delete {
+            self.purge_all_dominated_vault_op_log_entries();
+        }
+        self.vector_clock.merge(clock);
+        Ok(newly_applied)
     }
 
     /// Merges an incoming `CrdtDeltaPacket` into this document.
     /// Returns the number of newly applied operations.
     pub fn merge_delta(&mut self, delta: &CrdtDeltaPacket) -> Result<usize, CrdtError> {
-        if delta.collection != self.collection {
-            return Err(CrdtError::CollectionMismatch {
-                expected: self.collection,
-                actual: delta.collection,
-            });
-        }
-        let mut newly_applied = 0usize;
-        let mut saw_vault_delete = false;
-        for op in &delta.operations {
-            let (applied, deleted_vault) = self.apply_operation_ref_inner(op, false);
-            if applied {
-                newly_applied += 1;
-            }
-            saw_vault_delete |= deleted_vault;
-        }
-        if saw_vault_delete {
-            self.purge_all_dominated_vault_op_log_entries();
-        }
-        self.vector_clock.merge(&delta.vector_clock);
-        Ok(newly_applied)
+        self.merge_delta_iter(
+            delta.collection,
+            delta.operations.iter().map(std::borrow::Cow::Borrowed),
+            &delta.vector_clock,
+        )
     }
 
     /// Zero-clone owned variant of [`Self::merge_delta`] for already-owned packets.
     pub(crate) fn merge_delta_owned(&mut self, delta: CrdtDeltaPacket) -> Result<usize, CrdtError> {
-        if delta.collection != self.collection {
-            return Err(CrdtError::CollectionMismatch {
-                expected: self.collection,
-                actual: delta.collection,
-            });
-        }
-        let mut newly_applied = 0usize;
-        let mut saw_vault_delete = false;
-        for op in delta.operations {
-            let (applied, deleted_vault) = self.apply_operation_inner(op, false);
-            if applied {
-                newly_applied += 1;
-            }
-            saw_vault_delete |= deleted_vault;
-        }
-        if saw_vault_delete {
-            self.purge_all_dominated_vault_op_log_entries();
-        }
-        self.vector_clock.merge(&delta.vector_clock);
-        Ok(newly_applied)
+        self.merge_delta_iter(
+            delta.collection,
+            delta.operations.into_iter().map(std::borrow::Cow::Owned),
+            &delta.vector_clock,
+        )
     }
 
     /// Merges another full `CrdtDocument` into `self` (commutative, associative, idempotent).

@@ -178,6 +178,28 @@ impl fmt::Debug for UserspaceWireGuardTunnel {
 }
 
 impl UserspaceWireGuardTunnel {
+    fn from_keys(
+        tx_key: [u8; 32],
+        rx_key: [u8; 32],
+        local_index: u32,
+        remote_index: u32,
+        daita_enabled: bool,
+        daita_block_size: usize,
+        quantum_resistant_active: bool,
+    ) -> Self {
+        Self {
+            tx_key,
+            rx_key,
+            local_index,
+            remote_index,
+            tx_counter: AtomicU64::new(1),
+            replay_window: Mutex::new(ReplayWindow::default()),
+            daita_enabled,
+            daita_block_size,
+            quantum_resistant_active,
+        }
+    }
+
     /// Fallible constructor that rejects low-order X25519 peer public keys.
     pub fn try_new(
         local_keys: &LocalWireGuardKeypair,
@@ -193,20 +215,16 @@ impl UserspaceWireGuardTunnel {
             &ephemeral_salt,
             pq_psk,
         )?;
-        let mut idx_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut idx_bytes);
-        let idx = u32::from_le_bytes(idx_bytes);
-        Ok(Self {
+        let idx = OsRng.next_u32();
+        Ok(Self::from_keys(
             tx_key,
             rx_key,
-            local_index: idx,
-            remote_index: idx,
-            tx_counter: AtomicU64::new(1),
-            replay_window: Mutex::new(ReplayWindow::default()),
+            idx,
+            idx,
             daita_enabled,
             daita_block_size,
-            quantum_resistant_active: pq_psk.is_some(),
-        })
+            pq_psk.is_some(),
+        ))
     }
 
     pub fn new(
@@ -242,39 +260,16 @@ impl UserspaceWireGuardTunnel {
             &ephemeral_salt,
             pq_psk,
         )?;
-        let mut idx_a_bytes = [0u8; 4];
-        let mut idx_b_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut idx_a_bytes);
-        OsRng.fill_bytes(&mut idx_b_bytes);
-        let idx_a = u32::from_le_bytes(idx_a_bytes);
-        let mut idx_b = u32::from_le_bytes(idx_b_bytes);
+        let idx_a = OsRng.next_u32();
+        let mut idx_b = OsRng.next_u32();
         if idx_b == idx_a {
             idx_b = idx_a.wrapping_add(1);
         }
-
-        let initiator = Self {
-            tx_key: i2r,
-            rx_key: r2i,
-            local_index: idx_a,
-            remote_index: idx_b,
-            tx_counter: AtomicU64::new(1),
-            replay_window: Mutex::new(ReplayWindow::default()),
-            daita_enabled,
-            daita_block_size,
-            quantum_resistant_active: pq_psk.is_some(),
-        };
-        let responder = Self {
-            tx_key: r2i,
-            rx_key: i2r,
-            local_index: idx_b,
-            remote_index: idx_a,
-            tx_counter: AtomicU64::new(1),
-            replay_window: Mutex::new(ReplayWindow::default()),
-            daita_enabled,
-            daita_block_size,
-            quantum_resistant_active: pq_psk.is_some(),
-        };
-        Ok((initiator, responder))
+        let pq = pq_psk.is_some();
+        Ok((
+            Self::from_keys(i2r, r2i, idx_a, idx_b, daita_enabled, daita_block_size, pq),
+            Self::from_keys(r2i, i2r, idx_b, idx_a, daita_enabled, daita_block_size, pq),
+        ))
     }
 
     /// Creates a matching `(initiator, responder)` tunnel pair with inverse directional keys

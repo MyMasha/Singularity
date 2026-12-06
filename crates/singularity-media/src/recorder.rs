@@ -224,6 +224,35 @@ impl DirectStreamRecorder {
         }
     }
 
+    fn reset_session_counters(&mut self) {
+        self.captured_packets.clear();
+        self.total_bytes_captured = 0;
+        self.total_payload_bytes_u64 = 0;
+        self.packet_count = 0;
+        self.first_pts_ms = None;
+        self.last_pts_ms = 0;
+    }
+
+    #[inline]
+    fn record_packet_stats(&mut self, len: usize, pts_ms: u64) {
+        self.total_bytes_captured = self.total_bytes_captured.saturating_add(len);
+        self.total_payload_bytes_u64 = self.total_payload_bytes_u64.saturating_add(len as u64);
+        self.packet_count = self.packet_count.saturating_add(1);
+        self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
+        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+    }
+
+    #[inline]
+    fn track_params(&self) -> TrackStreamParams {
+        TrackStreamParams {
+            width: self.video_width,
+            height: self.video_height,
+            audio_only: self.audio_only,
+            sample_rate_hz: self.audio_sample_rate_hz,
+            channels: self.audio_channels,
+        }
+    }
+
     /// Associates this recorder with a browser tab and its DRM/EME protection state.
     pub fn set_tab_context(&mut self, tab_id: Option<u64>, is_drm_protected: bool) {
         self.tab_id = tab_id;
@@ -239,12 +268,7 @@ impl DirectStreamRecorder {
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            self.captured_packets.clear();
-            self.total_bytes_captured = 0;
-            self.total_payload_bytes_u64 = 0;
-            self.packet_count = 0;
-            self.first_pts_ms = None;
-            self.last_pts_ms = 0;
+            self.reset_session_counters();
         }
     }
 
@@ -305,12 +329,7 @@ impl DirectStreamRecorder {
             self.video_width = 1920;
             self.video_height = 1080;
         }
-        self.captured_packets.clear();
-        self.total_bytes_captured = 0;
-        self.total_payload_bytes_u64 = 0;
-        self.packet_count = 0;
-        self.first_pts_ms = None;
-        self.last_pts_ms = 0;
+        self.reset_session_counters();
     }
 
     /// Checked variant of [`start_recording`](Self::start_recording) returning a [`RecorderError`]
@@ -391,6 +410,13 @@ impl DirectStreamRecorder {
         } else {
             height.clamp(16, 8640)
         };
+        let params = TrackStreamParams {
+            width: eff_w,
+            height: eff_h,
+            audio_only: effective_audio_only,
+            sample_rate_hz: self.audio_sample_rate_hz,
+            channels: self.audio_channels,
+        };
 
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -403,12 +429,7 @@ impl DirectStreamRecorder {
             StreamContainerFormat::MatroskaMkvLossless
             | StreamContainerFormat::WebmOpusVp9
             | StreamContainerFormat::WebmOpusAudioOnly => (|| {
-                let (doc_type, codec_id): (&[u8], &[u8]) = match (container, effective_audio_only) {
-                    (StreamContainerFormat::MatroskaMkvLossless, false) => (b"matroska", b"V_AV1"),
-                    (StreamContainerFormat::MatroskaMkvLossless, true) => (b"matroska", b"A_OPUS"),
-                    (_, true) => (b"webm", b"A_OPUS"),
-                    (_, false) => (b"webm", b"V_VP9"),
-                };
+                let (doc_type, codec_id) = ebml_doc_and_codec(container, effective_audio_only);
                 let ebml_header = build_ebml_header_element(doc_type);
                 writer.write_all(&ebml_header).map_err(io_err)?;
 
@@ -420,14 +441,7 @@ impl DirectStreamRecorder {
                     .map_err(io_err)?;
                 let segment_body_start = segment_size_offset + 8;
 
-                let info_and_tracks = build_ebml_info_and_tracks(
-                    codec_id,
-                    eff_w,
-                    eff_h,
-                    effective_audio_only,
-                    self.audio_sample_rate_hz,
-                    self.audio_channels,
-                );
+                let info_and_tracks = build_ebml_info_and_tracks(codec_id, params);
                 writer.write_all(&info_and_tracks).map_err(io_err)?;
 
                 Ok(DiskFormatState::Ebml {
@@ -483,12 +497,7 @@ impl DirectStreamRecorder {
         self.audio_only = effective_audio_only;
         self.explicit_audio_only = false;
         self.target_format = Some(container);
-        self.captured_packets.clear();
-        self.total_bytes_captured = 0;
-        self.total_payload_bytes_u64 = 0;
-        self.packet_count = 0;
-        self.first_pts_ms = None;
-        self.last_pts_ms = 0;
+        self.reset_session_counters();
         self.disk_sink = Some(DiskStreamSink {
             path: path_buf,
             writer,
@@ -527,40 +536,31 @@ impl DirectStreamRecorder {
                     cluster_opened,
                     current_cluster_body,
                     ..
-                } => {
+                } => (|| {
                     if !*cluster_opened {
                         *cluster_base_ts_ms = pts_ms;
                         current_cluster_body.clear();
                         push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
                         *cluster_opened = true;
-                    } else {
-                        let rel_ts = pts_ms.saturating_sub(*cluster_base_ts_ms);
-                        if pts_ms < *cluster_base_ts_ms
-                            || rel_ts > i16::MAX as u64
-                            || current_cluster_body.len() >= DISK_EBML_CLUSTER_FLUSH_BYTES
-                        {
-                            if let Err(e) = write_ebml_element_to(
-                                &mut sink.writer,
-                                &[0x1F, 0x43, 0xB6, 0x75],
-                                current_cluster_body,
-                            ) {
-                                return {
-                                    let _ = e;
-                                    self.is_recording = false;
-                                    false
-                                };
-                            }
-                            current_cluster_body.clear();
-                            *cluster_base_ts_ms = pts_ms;
-                            push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
-                        }
+                    } else if pts_ms < *cluster_base_ts_ms
+                        || pts_ms.saturating_sub(*cluster_base_ts_ms) > i16::MAX as u64
+                        || current_cluster_body.len() >= DISK_EBML_CLUSTER_FLUSH_BYTES
+                    {
+                        write_ebml_element_to(
+                            &mut sink.writer,
+                            &[0x1F, 0x43, 0xB6, 0x75],
+                            current_cluster_body,
+                        )?;
+                        current_cluster_body.clear();
+                        *cluster_base_ts_ms = pts_ms;
+                        push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
                     }
 
                     let rel_i16 =
                         pts_ms.saturating_sub(*cluster_base_ts_ms).min(i16::MAX as u64) as i16;
                     push_ebml_simple_block(current_cluster_body, rel_i16, is_keyframe, packet_bytes);
                     Ok(())
-                }
+                })(),
                 DiskFormatState::Mp4 { samples, .. } => {
                     if samples.len() >= MAX_MP4_DISK_SAMPLES {
                         Err(std::io::Error::other(
@@ -586,14 +586,7 @@ impl DirectStreamRecorder {
                 return false;
             }
 
-            self.total_payload_bytes_u64 = self
-                .total_payload_bytes_u64
-                .saturating_add(packet_bytes.len() as u64);
-            self.total_bytes_captured =
-                self.total_bytes_captured.saturating_add(packet_bytes.len());
-            self.packet_count = self.packet_count.saturating_add(1);
-            self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
-            self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+            self.record_packet_stats(packet_bytes.len(), pts_ms);
             return true;
         }
 
@@ -603,18 +596,11 @@ impl DirectStreamRecorder {
         } else {
             self.max_capacity_bytes
         };
-        let next_total = self.total_bytes_captured.saturating_add(packet_bytes.len());
-        if next_total > limit {
+        if self.total_bytes_captured.saturating_add(packet_bytes.len()) > limit {
             self.is_recording = false;
             return false;
         }
-        self.total_bytes_captured = next_total;
-        self.total_payload_bytes_u64 = self
-            .total_payload_bytes_u64
-            .saturating_add(packet_bytes.len() as u64);
-        self.packet_count = self.packet_count.saturating_add(1);
-        self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
-        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+        self.record_packet_stats(packet_bytes.len(), pts_ms);
         self.captured_packets.push(RamPacket {
             data: packet_bytes.to_vec(),
             meta: RecordedPacketMeta {
@@ -643,11 +629,8 @@ impl DirectStreamRecorder {
                 .saturating_add(DEFAULT_FRAME_STEP_MS),
             None => 0,
         };
-        self.total_bytes_captured = 0;
-        self.total_payload_bytes_u64 = 0;
-        self.packet_count = 0;
-        self.first_pts_ms = None;
-        self.last_pts_ms = 0;
+        let params = self.track_params();
+        self.reset_session_counters();
 
         match &mut sink.state {
             DiskFormatState::Ebml {
@@ -712,15 +695,7 @@ impl DirectStreamRecorder {
 
                 // Append moov box at end of file
                 sink.writer.seek(SeekFrom::End(0)).map_err(io_err)?;
-                let moov = build_mp4_moov_box(
-                    samples,
-                    *mdat_payload_offset,
-                    self.video_width,
-                    self.video_height,
-                    self.audio_only,
-                    self.audio_sample_rate_hz,
-                    self.audio_channels,
-                );
+                let moov = build_mp4_moov_box(samples, *mdat_payload_offset, params);
                 sink.writer.write_all(&moov).map_err(io_err)?;
             }
             DiskFormatState::Wav => {
@@ -770,51 +745,32 @@ impl DirectStreamRecorder {
 
         self.is_recording = false;
         let packets: Vec<RamPacket> = std::mem::take(&mut self.captured_packets);
-        self.total_bytes_captured = 0;
-        self.total_payload_bytes_u64 = 0;
-        self.packet_count = 0;
-        self.first_pts_ms = None;
-        self.last_pts_ms = 0;
+        let params = self.track_params();
+        self.reset_session_counters();
 
         match self.target_format {
-            Some(StreamContainerFormat::MatroskaMkvLossless) => mux_ebml_matroska_container(
-                &packets,
-                b"matroska",
-                if self.audio_only { b"A_OPUS" } else { b"V_AV1" },
-                self.video_width,
-                self.video_height,
-                self.audio_only,
-                self.audio_sample_rate_hz,
-                self.audio_channels,
-            ),
-            Some(StreamContainerFormat::WebmOpusVp9) => mux_ebml_matroska_container(
-                &packets,
-                b"webm",
-                if self.audio_only { b"A_OPUS" } else { b"V_VP9" },
-                self.video_width,
-                self.video_height,
-                self.audio_only,
-                self.audio_sample_rate_hz,
-                self.audio_channels,
-            ),
-            Some(StreamContainerFormat::WebmOpusAudioOnly) => mux_ebml_matroska_container(
-                &packets,
-                b"webm",
-                b"A_OPUS",
-                0,
-                0,
-                true,
-                self.audio_sample_rate_hz,
-                self.audio_channels,
-            ),
-            Some(StreamContainerFormat::FragmentedMp4) => mux_iso_bmff_mp4_container(
-                &packets,
-                self.video_width,
-                self.video_height,
-                self.audio_only,
-                self.audio_sample_rate_hz,
-                self.audio_channels,
-            ),
+            Some(
+                fmt @ (StreamContainerFormat::MatroskaMkvLossless
+                | StreamContainerFormat::WebmOpusVp9
+                | StreamContainerFormat::WebmOpusAudioOnly),
+            ) => {
+                let effective_audio_only = params.audio_only || fmt.is_audio_only();
+                let eff_params = if effective_audio_only {
+                    TrackStreamParams {
+                        width: 0,
+                        height: 0,
+                        audio_only: true,
+                        ..params
+                    }
+                } else {
+                    params
+                };
+                let (doc_type, codec_id) = ebml_doc_and_codec(fmt, effective_audio_only);
+                mux_ebml_matroska_container(&packets, doc_type, codec_id, eff_params)
+            }
+            Some(StreamContainerFormat::FragmentedMp4) => {
+                mux_iso_bmff_mp4_container(&packets, params)
+            }
             Some(StreamContainerFormat::WavPcmAudioOnly) => mux_wav_pcm_container(
                 &packets,
                 self.audio_sample_rate_hz,
@@ -855,6 +811,27 @@ impl DirectStreamRecorder {
 
     pub fn is_audio_only(&self) -> bool {
         self.audio_only
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackStreamParams {
+    width: u32,
+    height: u32,
+    audio_only: bool,
+    sample_rate_hz: u32,
+    channels: u16,
+}
+
+fn ebml_doc_and_codec(
+    format: StreamContainerFormat,
+    audio_only: bool,
+) -> (&'static [u8], &'static [u8]) {
+    match (format, audio_only) {
+        (StreamContainerFormat::MatroskaMkvLossless, false) => (b"matroska", b"V_AV1"),
+        (StreamContainerFormat::MatroskaMkvLossless, true) => (b"matroska", b"A_OPUS"),
+        (_, true) => (b"webm", b"A_OPUS"),
+        (_, false) => (b"webm", b"V_VP9"),
     }
 }
 
@@ -981,14 +958,7 @@ fn build_ebml_header_element(doc_type: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_ebml_info_and_tracks(
-    codec_id: &[u8],
-    width: u32,
-    height: u32,
-    audio_only: bool,
-    sample_rate_hz: u32,
-    channels: u16,
-) -> Vec<u8> {
+fn build_ebml_info_and_tracks(codec_id: &[u8], params: TrackStreamParams) -> Vec<u8> {
     // Segment Info (ID 0x1549A966)
     let mut info_body = Vec::with_capacity(96);
     push_ebml_uint(&mut info_body, &[0x2A, 0xD7, 0xB1], 1_000_000); // TimestampScale = 1ms
@@ -999,20 +969,20 @@ fn build_ebml_info_and_tracks(
     let mut track_entry_body = Vec::with_capacity(64);
     push_ebml_uint(&mut track_entry_body, &[0xD7], 1); // TrackNumber = 1
     push_ebml_uint(&mut track_entry_body, &[0x73, 0xC5], 1); // TrackUID = 1
-    if audio_only {
+    if params.audio_only {
         push_ebml_uint(&mut track_entry_body, &[0x83], 2); // TrackType = 2 (audio)
         push_ebml_element(&mut track_entry_body, &[0x86], codec_id); // CodecID (e.g. A_OPUS)
         let mut audio_body = Vec::with_capacity(16);
-        let sr_f32 = (sample_rate_hz.max(8000) as f32).to_be_bytes();
+        let sr_f32 = (params.sample_rate_hz.max(8000) as f32).to_be_bytes();
         push_ebml_element(&mut audio_body, &[0xB5], &sr_f32); // SamplingFrequency (float32)
-        push_ebml_uint(&mut audio_body, &[0x9F], channels.max(1) as u64); // Channels
+        push_ebml_uint(&mut audio_body, &[0x9F], params.channels.max(1) as u64); // Channels
         push_ebml_element(&mut track_entry_body, &[0xE1], &audio_body); // Audio
     } else {
         push_ebml_uint(&mut track_entry_body, &[0x83], 1); // TrackType = 1 (video)
         push_ebml_element(&mut track_entry_body, &[0x86], codec_id); // CodecID
         let mut video_body = Vec::with_capacity(16);
-        push_ebml_uint(&mut video_body, &[0xB0], width.max(16) as u64); // PixelWidth
-        push_ebml_uint(&mut video_body, &[0xBA], height.max(16) as u64); // PixelHeight
+        push_ebml_uint(&mut video_body, &[0xB0], params.width.max(16) as u64); // PixelWidth
+        push_ebml_uint(&mut video_body, &[0xBA], params.height.max(16) as u64); // PixelHeight
         push_ebml_element(&mut track_entry_body, &[0xE0], &video_body); // Video
     }
 
@@ -1032,26 +1002,14 @@ struct EbmlClusterSpan {
     body_len: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mux_ebml_matroska_container(
     packets: &[RamPacket],
     doc_type: &[u8],
     codec_id: &[u8],
-    width: u32,
-    height: u32,
-    audio_only: bool,
-    sample_rate_hz: u32,
-    channels: u16,
+    params: TrackStreamParams,
 ) -> Vec<u8> {
     let ebml_header = build_ebml_header_element(doc_type);
-    let info_and_tracks = build_ebml_info_and_tracks(
-        codec_id,
-        width,
-        height,
-        audio_only,
-        sample_rate_hz,
-        channels,
-    );
+    let info_and_tracks = build_ebml_info_and_tracks(codec_id, params);
 
     // Pass 1: O(packets.len()) cluster partitioning and exact byte-length accounting
     let mut clusters: Vec<EbmlClusterSpan> = Vec::with_capacity(1);
@@ -1244,11 +1202,7 @@ fn push_unity_matrix(buf: &mut Vec<u8>) {
 fn build_mp4_moov_box(
     samples: &[Mp4DiskSampleRecord],
     mdat_data_offset: u64,
-    width: u32,
-    height: u32,
-    audio_only: bool,
-    sample_rate_hz: u32,
-    channels: u16,
+    params: TrackStreamParams,
 ) -> Vec<u8> {
     let sample_count = samples.len() as u32;
 
@@ -1295,8 +1249,16 @@ fn build_mp4_moov_box(
         }
     }
 
-    let eff_w = if audio_only { 0 } else { width.max(16) };
-    let eff_h = if audio_only { 0 } else { height.max(16) };
+    let eff_w = if params.audio_only {
+        0
+    } else {
+        params.width.max(16)
+    };
+    let eff_h = if params.audio_only {
+        0
+    } else {
+        params.height.max(16)
+    };
 
     let estimated_cap = 768usize
         .saturating_add(stts_runs.len().saturating_mul(8))
@@ -1334,7 +1296,9 @@ fn build_mp4_moov_box(
                 out.extend_from_slice(&[0u8; 8]);
                 out.extend_from_slice(&0u16.to_be_bytes()); // layer
                 out.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
-                out.extend_from_slice(&(if audio_only { 0x0100u16 } else { 0u16 }).to_be_bytes());
+                out.extend_from_slice(
+                    &(if params.audio_only { 0x0100u16 } else { 0u16 }).to_be_bytes(),
+                );
                 out.extend_from_slice(&0u16.to_be_bytes());
                 push_unity_matrix(out);
                 out.extend_from_slice(&(eff_w.min(u16::MAX as u32) << 16).to_be_bytes()); // width 16.16
@@ -1355,7 +1319,7 @@ fn build_mp4_moov_box(
                 // hdlr
                 write_mp4_full_box(out, b"hdlr", 0, 0, |out| {
                     out.extend_from_slice(&0u32.to_be_bytes());
-                    if audio_only {
+                    if params.audio_only {
                         out.extend_from_slice(b"soun");
                         out.extend_from_slice(&[0u8; 12]);
                         out.extend_from_slice(b"Singularity Audio\0");
@@ -1368,7 +1332,7 @@ fn build_mp4_moov_box(
 
                 write_mp4_box(out, b"minf", |out| {
                     // vmhd / smhd
-                    if audio_only {
+                    if params.audio_only {
                         write_mp4_full_box(out, b"smhd", 0, 0, |out| {
                             out.extend_from_slice(&[0u8; 4]);
                         });
@@ -1390,16 +1354,17 @@ fn build_mp4_moov_box(
                         // stsd (AudioSampleEntry `Opus` or VisualSampleEntry `av01` with dynamic dimensions)
                         write_mp4_full_box(out, b"stsd", 0, 0, |out| {
                             out.extend_from_slice(&1u32.to_be_bytes());
-                            if audio_only {
+                            if params.audio_only {
                                 write_mp4_box(out, b"Opus", |out| {
                                     out.extend_from_slice(&[0u8; 6]); // reserved
                                     out.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
                                     out.extend_from_slice(&[0u8; 8]); // reserved
-                                    out.extend_from_slice(&channels.max(1).to_be_bytes());
+                                    out.extend_from_slice(&params.channels.max(1).to_be_bytes());
                                     out.extend_from_slice(&16u16.to_be_bytes()); // sample size
                                     out.extend_from_slice(&0u32.to_be_bytes()); // pre_defined + reserved
                                     out.extend_from_slice(
-                                        &(sample_rate_hz.clamp(8_000, u16::MAX as u32) << 16)
+                                        &(params.sample_rate_hz.clamp(8_000, u16::MAX as u32)
+                                            << 16)
                                             .to_be_bytes(),
                                     );
                                 });
@@ -1495,14 +1460,7 @@ fn build_mp4_moov_box(
     out
 }
 
-fn mux_iso_bmff_mp4_container(
-    packets: &[RamPacket],
-    width: u32,
-    height: u32,
-    audio_only: bool,
-    sample_rate_hz: u32,
-    channels: u16,
-) -> Vec<u8> {
+fn mux_iso_bmff_mp4_container(packets: &[RamPacket], params: TrackStreamParams) -> Vec<u8> {
     let ftyp = build_mp4_ftyp_box();
 
     let mut total_payload: usize = 0;
@@ -1520,15 +1478,7 @@ fn mux_iso_bmff_mp4_container(
     let mdat_header_len: u64 = if use_64bit_mdat { 16 } else { 8 };
     let mdat_data_offset = (ftyp.len() as u64).saturating_add(mdat_header_len);
 
-    let moov = build_mp4_moov_box(
-        &records,
-        mdat_data_offset,
-        width,
-        height,
-        audio_only,
-        sample_rate_hz,
-        channels,
-    );
+    let moov = build_mp4_moov_box(&records, mdat_data_offset, params);
 
     let mut out = Vec::with_capacity(
         ftyp.len()

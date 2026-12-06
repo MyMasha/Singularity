@@ -106,6 +106,16 @@ pub fn detect_language(text: &str) -> DetectionResult {
     }
 
     let max_of = |vals: &[u32]| vals.iter().copied().max().unwrap_or(0);
+    let single_script = |code: &str, count: u32, base: f32, scale: f32, script: DetectedScript| {
+        let ratio = count as f32 / total_letters as f32;
+        let conf = (base + scale * ratio).clamp(0.0, 0.99);
+        DetectionResult {
+            language: code.to_string(),
+            confidence: conf,
+            script,
+            candidates: vec![(code.to_string(), conf)],
+        }
+    };
 
     // Japanese: presence of Hiragana/Katakana alongside optional Kanji strongly identifies Japanese,
     // without letting 1-2 stray Kana characters hijack a page written in another dominant script.
@@ -114,79 +124,33 @@ pub fn detect_language(text: &str) -> DetectionResult {
     if hiragana_katakana >= 1
         && (ja_count >= max_non_ja || (hiragana_katakana >= 2 && ja_count * 3 >= total_letters))
     {
-        let ratio = ja_count as f32 / total_letters as f32;
-        let conf = (0.72 + 0.27 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "ja".to_string(),
-            confidence: conf,
-            script: DetectedScript::Japanese,
-            candidates: vec![("ja".to_string(), conf)],
-        };
+        return single_script("ja", ja_count, 0.72, 0.27, DetectedScript::Japanese);
     }
 
     // Hangul -> Korean
     let max_non_ko = max_of(&[latin, cyrillic, cjk, arabic, devanagari, greek, hiragana_katakana]);
     if hangul > 0 && hangul >= max_non_ko && hangul * 3 >= total_letters {
-        let ratio = hangul as f32 / total_letters as f32;
-        let conf = (0.75 + 0.24 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "ko".to_string(),
-            confidence: conf,
-            script: DetectedScript::Hangul,
-            candidates: vec![("ko".to_string(), conf)],
-        };
+        return single_script("ko", hangul, 0.75, 0.24, DetectedScript::Hangul);
     }
 
     // CJK without dominant Kana/Hangul -> Chinese
-    let max_non_cjk = max_of(&[latin, cyrillic, arabic, devanagari, greek, hangul]);
-    if cjk > 0 && cjk >= max_non_cjk {
-        let ratio = cjk as f32 / total_letters as f32;
-        let conf = (0.70 + 0.28 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "zh".to_string(),
-            confidence: conf,
-            script: DetectedScript::Cjk,
-            candidates: vec![("zh".to_string(), conf)],
-        };
+    if cjk > 0 && cjk >= max_of(&[latin, cyrillic, arabic, devanagari, greek, hangul]) {
+        return single_script("zh", cjk, 0.70, 0.28, DetectedScript::Cjk);
     }
 
     // Arabic
-    let max_non_ar = max_of(&[latin, cyrillic, cjk, devanagari, greek, hangul]);
-    if arabic > 0 && arabic >= max_non_ar {
-        let ratio = arabic as f32 / total_letters as f32;
-        let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "ar".to_string(),
-            confidence: conf,
-            script: DetectedScript::Arabic,
-            candidates: vec![("ar".to_string(), conf)],
-        };
+    if arabic > 0 && arabic >= max_of(&[latin, cyrillic, cjk, devanagari, greek, hangul]) {
+        return single_script("ar", arabic, 0.76, 0.23, DetectedScript::Arabic);
     }
 
     // Devanagari -> Hindi
-    let max_non_hi = max_of(&[latin, cyrillic, cjk, arabic, greek, hangul]);
-    if devanagari > 0 && devanagari >= max_non_hi {
-        let ratio = devanagari as f32 / total_letters as f32;
-        let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "hi".to_string(),
-            confidence: conf,
-            script: DetectedScript::Devanagari,
-            candidates: vec![("hi".to_string(), conf)],
-        };
+    if devanagari > 0 && devanagari >= max_of(&[latin, cyrillic, cjk, arabic, greek, hangul]) {
+        return single_script("hi", devanagari, 0.76, 0.23, DetectedScript::Devanagari);
     }
 
     // Greek
-    let max_non_el = max_of(&[latin, cyrillic, cjk, arabic, devanagari, hangul]);
-    if greek > 0 && greek >= max_non_el {
-        let ratio = greek as f32 / total_letters as f32;
-        let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
-        return DetectionResult {
-            language: "el".to_string(),
-            confidence: conf,
-            script: DetectedScript::Greek,
-            candidates: vec![("el".to_string(), conf)],
-        };
+    if greek > 0 && greek >= max_of(&[latin, cyrillic, cjk, arabic, devanagari, hangul]) {
+        return single_script("el", greek, 0.76, 0.23, DetectedScript::Greek);
     }
 
     let sample = &text[..sample_byte_end];
@@ -397,10 +361,7 @@ fn detect_latin_lower(lower: &str, has_turkish_dotted_cap_i: bool) -> DetectionR
         }
     }
 
-    let mut ranked: [(&'static str, f32); 12] = [("", 0.0); 12];
-    for i in 0..12 {
-        ranked[i] = (LATIN_CODES[i], scores[i]);
-    }
+    let mut ranked = std::array::from_fn::<_, 12, _>(|i| (LATIN_CODES[i], scores[i]));
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let top_score = ranked[0].1;

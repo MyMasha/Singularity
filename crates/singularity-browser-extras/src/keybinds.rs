@@ -492,6 +492,46 @@ fn fold_ascii_lowercase(input: &str) -> String {
     out
 }
 
+fn subseq_score<T: Copy + PartialEq>(
+    q: &[T],
+    f: &[T],
+    weight: i32,
+    is_sep: impl Fn(T) -> bool,
+) -> Option<i32> {
+    if q.len() > f.len() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut streak = 0i32;
+    let mut subseq_bonus = 0i32;
+    let mut last_match_idx: Option<usize> = None;
+
+    for (fi, &fc) in f.iter().enumerate() {
+        if qi < q.len() && fc == q[qi] {
+            if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
+                streak = streak.saturating_add(1);
+                subseq_bonus = subseq_bonus.saturating_add(8i32.saturating_mul(streak));
+            } else {
+                streak = 0;
+            }
+            if fi == 0 || is_sep(f[fi - 1]) {
+                subseq_bonus = subseq_bonus.saturating_add(12);
+            }
+            last_match_idx = Some(fi);
+            qi += 1;
+        }
+    }
+
+    if qi == q.len() {
+        let penalty = i32::try_from(f.len().saturating_sub(q.len()))
+            .unwrap_or(60)
+            .min(60);
+        Some(weight.saturating_add(subseq_bonus).saturating_sub(penalty).max(1))
+    } else {
+        None
+    }
+}
+
 /// Scores a folded query token against a folded target field.
 fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
     if token.is_empty() || field.is_empty() {
@@ -516,72 +556,15 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
 
     // Subsequence fuzzy match with consecutive-character & word-boundary bonuses
     if token.is_ascii() && field.is_ascii() {
-        let q = token.as_bytes();
-        let f = field.as_bytes();
-        if q.len() > f.len() {
-            return None;
-        }
-        let mut qi = 0usize;
-        let mut streak = 0i32;
-        let mut subseq_bonus = 0i32;
-        let mut last_match_idx: Option<usize> = None;
-
-        for (fi, &fb) in f.iter().enumerate() {
-            if qi < q.len() && fb == q[qi] {
-                if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
-                    streak = streak.saturating_add(1);
-                    subseq_bonus = subseq_bonus.saturating_add(8i32.saturating_mul(streak));
-                } else {
-                    streak = 0;
-                }
-                if fi == 0 || matches!(f[fi - 1], b' ' | b'.' | b'_' | b'-' | b'/') {
-                    subseq_bonus = subseq_bonus.saturating_add(12);
-                }
-                last_match_idx = Some(fi);
-                qi += 1;
-            }
-        }
-
-        return if qi == q.len() {
-            let penalty = i32::try_from(f.len().saturating_sub(q.len()))
-                .unwrap_or(60)
-                .min(60);
-            Some(weight.saturating_add(subseq_bonus).saturating_sub(penalty).max(1))
-        } else {
-            None
-        };
-    }
-
-    let q_chars: Vec<char> = token.chars().collect();
-    let f_chars: Vec<char> = field.chars().collect();
-    let mut qi = 0usize;
-    let mut streak = 0i32;
-    let mut subseq_bonus = 0i32;
-    let mut last_match_idx: Option<usize> = None;
-
-    for (fi, &fc) in f_chars.iter().enumerate() {
-        if qi < q_chars.len() && fc == q_chars[qi] {
-            if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
-                streak = streak.saturating_add(1);
-                subseq_bonus = subseq_bonus.saturating_add(8i32.saturating_mul(streak));
-            } else {
-                streak = 0;
-            }
-            if fi == 0 || matches!(f_chars[fi - 1], ' ' | '.' | '_' | '-' | '/') {
-                subseq_bonus = subseq_bonus.saturating_add(12);
-            }
-            last_match_idx = Some(fi);
-            qi += 1;
-        }
-    }
-
-    if qi == q_chars.len() {
-        let penalty = i32::try_from(f_chars.len().saturating_sub(q_chars.len()))
-            .unwrap_or(60)
-            .min(60);
-        Some(weight.saturating_add(subseq_bonus).saturating_sub(penalty).max(1))
+        subseq_score(token.as_bytes(), field.as_bytes(), weight, |b| {
+            matches!(b, b' ' | b'.' | b'_' | b'-' | b'/')
+        })
     } else {
-        None
+        let q_chars: Vec<char> = token.chars().collect();
+        let f_chars: Vec<char> = field.chars().collect();
+        subseq_score(&q_chars, &f_chars, weight, |c| {
+            matches!(c, ' ' | '.' | '_' | '-' | '/')
+        })
     }
 }
 
@@ -635,28 +618,30 @@ impl KeyChord {
         let mut alt = false;
         let mut shift = false;
         let mut meta = false;
-        let mut key: Option<String> = if trailing_plus {
-            Some("+".into())
-        } else {
-            None
-        };
+        let mut key: Option<String> = trailing_plus.then(|| "+".into());
 
-        for part in parts_str.split('+').filter(|p| !p.trim().is_empty()) {
-            let p = part.trim();
-            match p.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => ctrl = true,
-                "alt" | "option" => alt = true,
-                "shift" => shift = true,
-                "meta" | "cmd" | "command" | "super" | "win" => meta = true,
-                _ => {
-                    if key.is_some() {
-                        return Err(KeybindError::InvalidChord(format!(
-                            "multiple non-modifier keys in '{}'",
-                            raw
-                        )));
-                    }
-                    key = Some(canonicalize_key_name(p)?);
+        for part in parts_str.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+            if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
+                ctrl = true;
+            } else if part.eq_ignore_ascii_case("alt") || part.eq_ignore_ascii_case("option") {
+                alt = true;
+            } else if part.eq_ignore_ascii_case("shift") {
+                shift = true;
+            } else if part.eq_ignore_ascii_case("meta")
+                || part.eq_ignore_ascii_case("cmd")
+                || part.eq_ignore_ascii_case("command")
+                || part.eq_ignore_ascii_case("super")
+                || part.eq_ignore_ascii_case("win")
+            {
+                meta = true;
+            } else {
+                if key.is_some() {
+                    return Err(KeybindError::InvalidChord(format!(
+                        "multiple non-modifier keys in '{}'",
+                        raw
+                    )));
                 }
+                key = Some(canonicalize_key_name(part)?);
             }
         }
 
@@ -673,23 +658,27 @@ impl KeyChord {
         })
     }
 
-    /// Formats the chord in canonical deterministic order (`Ctrl+Alt+Shift+Meta+Key`).
-    pub fn to_canonical_string(&self) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
+    fn write_canonical_into(&self, out: &mut String) {
         if self.ctrl {
-            parts.push("Ctrl");
+            out.push_str("Ctrl+");
         }
         if self.alt {
-            parts.push("Alt");
+            out.push_str("Alt+");
         }
         if self.shift {
-            parts.push("Shift");
+            out.push_str("Shift+");
         }
         if self.meta {
-            parts.push("Meta");
+            out.push_str("Meta+");
         }
-        parts.push(&self.key);
-        parts.join("+")
+        out.push_str(&self.key);
+    }
+
+    /// Formats the chord in canonical deterministic order (`Ctrl+Alt+Shift+Meta+Key`).
+    pub fn to_canonical_string(&self) -> String {
+        let mut out = String::with_capacity(self.key.len() + 20);
+        self.write_canonical_into(&mut out);
+        out
     }
 }
 
@@ -760,50 +749,44 @@ impl KeySequence {
             return Err(KeybindError::EmptySequence);
         }
 
-        // Split on ", " (or comma that is NOT immediately preceded by '+' or standalone ",")
-        let mut segments = Vec::new();
-        let mut current = String::new();
-        let chars: Vec<char> = trimmed.chars().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            let ch = chars[i];
-            if ch == ',' {
+        // Split on comma that is NOT immediately preceded by '+' or standalone ","
+        let mut chords = Vec::with_capacity(2);
+        let mut seg_start = 0usize;
+        let bytes = trimmed.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b',' {
+                let current = &trimmed[seg_start..i];
                 let prev_is_plus = current.trim_end().ends_with('+');
                 let current_empty = current.trim().is_empty();
-                if prev_is_plus || (current_empty && i + 1 == chars.len()) {
-                    current.push(ch);
-                } else {
-                    if !current.trim().is_empty() {
-                        segments.push(current.trim().to_string());
-                    }
-                    current.clear();
+                if prev_is_plus || (current_empty && i + 1 == bytes.len()) {
+                    continue;
                 }
-            } else {
-                current.push(ch);
+                let seg = current.trim();
+                if !seg.is_empty() {
+                    chords.push(KeyChord::parse(seg)?);
+                }
+                seg_start = i + 1;
             }
-            i += 1;
         }
-        if !current.trim().is_empty() {
-            segments.push(current.trim().to_string());
+        let tail = trimmed[seg_start..].trim();
+        if !tail.is_empty() {
+            chords.push(KeyChord::parse(tail)?);
         }
-
-        if segments.is_empty() {
+        if chords.is_empty() {
             return Err(KeybindError::EmptySequence);
-        }
-
-        let mut chords = Vec::with_capacity(segments.len());
-        for seg in segments {
-            chords.push(KeyChord::parse(&seg)?);
         }
         Ok(Self(chords))
     }
 
     pub fn to_canonical_string(&self) -> String {
-        self.0
-            .iter()
-            .map(KeyChord::to_canonical_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut out = String::with_capacity(self.0.len() * 12);
+        for (i, chord) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            chord.write_canonical_into(&mut out);
+        }
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -1064,8 +1047,10 @@ impl KeymapTable {
             return ChordResolution::NoMatch;
         }
         let preset = Self::preset_bindings_ref(self.preset);
+        let mut exact_match: Option<&str> = None;
+        let mut prefix_candidates: Vec<&str> = Vec::new();
+
         if self.user_overrides.is_empty() {
-            let mut prefix_candidates: Vec<&str> = Vec::new();
             for (cmd_id, seq) in preset {
                 if seq.0 == buffer {
                     return ChordResolution::Matched(cmd_id.clone());
@@ -1074,41 +1059,33 @@ impl KeymapTable {
                     prefix_candidates.push(cmd_id.as_str());
                 }
             }
-            return if !prefix_candidates.is_empty() {
+            return if prefix_candidates.is_empty() {
+                ChordResolution::NoMatch
+            } else {
                 ChordResolution::PendingPrefix(
                     prefix_candidates.into_iter().map(str::to_string).collect(),
                 )
-            } else {
-                ChordResolution::NoMatch
             };
         }
 
-        let mut exact_match: Option<&str> = None;
-        let mut prefix_candidates: Vec<&str> = Vec::new();
-        for (cmd_id, seq) in preset {
-            if self.user_overrides.contains_key(cmd_id) {
-                continue;
-            }
+        let effective_iter = preset
+            .iter()
+            .filter(|(cmd_id, _)| !self.user_overrides.contains_key(cmd_id.as_str()))
+            .map(|(cmd_id, seq)| (cmd_id.as_str(), seq))
+            .chain(
+                self.user_overrides
+                    .iter()
+                    .filter_map(|(cmd_id, opt)| opt.as_ref().map(|seq| (cmd_id.as_str(), seq))),
+            );
+
+        for (cmd_id, seq) in effective_iter {
             if seq.0 == buffer {
                 exact_match = Some(match exact_match {
-                    Some(prev) if prev < cmd_id.as_str() => prev,
-                    _ => cmd_id.as_str(),
+                    Some(prev) if prev < cmd_id => prev,
+                    _ => cmd_id,
                 });
             } else if exact_match.is_none() && seq.len() > buffer.len() && seq.starts_with(buffer) {
-                prefix_candidates.push(cmd_id.as_str());
-            }
-        }
-        for (cmd_id, override_seq) in &self.user_overrides {
-            let Some(seq) = override_seq else {
-                continue;
-            };
-            if seq.0 == buffer {
-                exact_match = Some(match exact_match {
-                    Some(prev) if prev < cmd_id.as_str() => prev,
-                    _ => cmd_id.as_str(),
-                });
-            } else if exact_match.is_none() && seq.len() > buffer.len() && seq.starts_with(buffer) {
-                prefix_candidates.push(cmd_id.as_str());
+                prefix_candidates.push(cmd_id);
             }
         }
 
@@ -1287,59 +1264,51 @@ impl CommandChainStore {
             return Err(KeybindError::CyclicChain(chain_id.to_string()));
         }
 
-        *expanded_ops += 1;
-        if *expanded_ops > MAX_EXPANDED_OPS {
-            visiting.remove(chain_id);
-            return Err(KeybindError::TooManySteps(
-                chain_id.to_string(),
-                MAX_EXPANDED_OPS,
-            ));
-        }
-
-        let chain = match self.chains.get(chain_id) {
-            Some(chain) => chain,
-            None => {
-                visiting.remove(chain_id);
-                return Err(KeybindError::ChainNotFound(chain_id.to_string()));
-            }
-        };
-
-        for step in &chain.steps {
+        let res = (|| {
             *expanded_ops += 1;
             if *expanded_ops > MAX_EXPANDED_OPS {
-                visiting.remove(chain_id);
                 return Err(KeybindError::TooManySteps(
                     chain_id.to_string(),
                     MAX_EXPANDED_OPS,
                 ));
             }
-            match step {
-                ChainStep::ExecuteCommand { command_id, .. }
-                    if command_id.starts_with("chain:") =>
-                {
-                    let nested_id = &command_id["chain:".len()..];
-                    if let Err(err) =
-                        self.expand_recursive(nested_id, depth + 1, visiting, out, expanded_ops)
-                    {
-                        visiting.remove(chain_id);
-                        return Err(err);
-                    }
+
+            let chain = self
+                .chains
+                .get(chain_id)
+                .ok_or_else(|| KeybindError::ChainNotFound(chain_id.to_string()))?;
+
+            for step in &chain.steps {
+                *expanded_ops += 1;
+                if *expanded_ops > MAX_EXPANDED_OPS {
+                    return Err(KeybindError::TooManySteps(
+                        chain_id.to_string(),
+                        MAX_EXPANDED_OPS,
+                    ));
                 }
-                other => {
-                    if out.len() >= MAX_CHAIN_STEPS {
-                        visiting.remove(chain_id);
-                        return Err(KeybindError::TooManySteps(
-                            chain_id.to_string(),
-                            MAX_CHAIN_STEPS,
-                        ));
+                match step {
+                    ChainStep::ExecuteCommand { command_id, .. }
+                        if command_id.starts_with("chain:") =>
+                    {
+                        let nested_id = &command_id["chain:".len()..];
+                        self.expand_recursive(nested_id, depth + 1, visiting, out, expanded_ops)?;
                     }
-                    out.push(other.clone());
+                    other => {
+                        if out.len() >= MAX_CHAIN_STEPS {
+                            return Err(KeybindError::TooManySteps(
+                                chain_id.to_string(),
+                                MAX_CHAIN_STEPS,
+                            ));
+                        }
+                        out.push(other.clone());
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
 
         visiting.remove(chain_id);
-        Ok(())
+        res
     }
 
     pub fn to_json(&self) -> Result<String, KeybindError> {
@@ -1460,13 +1429,7 @@ impl MruTabCycler {
             return None;
         }
         let current = self.active_cursor.unwrap_or(0) as isize;
-        let step = if delta > 0 {
-            1isize
-        } else if delta < 0 {
-            -1isize
-        } else {
-            0isize
-        };
+        let step = delta.signum() as isize;
         let next = (current + step).rem_euclid(len as isize) as usize;
         self.active_cursor = Some(next);
         self.mru_order.get(next).cloned()
@@ -1506,18 +1469,23 @@ pub struct MouseGestureRecognizer {
 
 impl Default for MouseGestureRecognizer {
     fn default() -> Self {
-        let mut bindings = HashMap::new();
-        bindings.insert("L".into(), "nav.back".into());
-        bindings.insert("R".into(), "nav.forward".into());
-        bindings.insert("D".into(), "tab.new".into());
-        bindings.insert("DR".into(), "tab.close".into());
-        bindings.insert("UD".into(), "nav.reload".into());
-        bindings.insert("RU".into(), "tab.reopen_closed".into());
-        bindings.insert("U".into(), "nav.stop".into());
-        bindings.insert("DU".into(), "tab.duplicate".into());
-        bindings.insert("LU".into(), "tab.prev".into());
-        bindings.insert("LD".into(), "tab.next".into());
-        bindings.insert("RL".into(), "zoom.reset".into());
+        const DEFAULTS: &[(&str, &str)] = &[
+            ("L", "nav.back"),
+            ("R", "nav.forward"),
+            ("D", "tab.new"),
+            ("DR", "tab.close"),
+            ("UD", "nav.reload"),
+            ("RU", "tab.reopen_closed"),
+            ("U", "nav.stop"),
+            ("DU", "tab.duplicate"),
+            ("LU", "tab.prev"),
+            ("LD", "tab.next"),
+            ("RL", "zoom.reset"),
+        ];
+        let bindings = DEFAULTS
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
 
         Self {
             enabled: true,
@@ -1580,8 +1548,7 @@ impl MouseGestureRecognizer {
         self.directions_from_points(points)
             .into_iter()
             .map(|d| d.code())
-            .collect::<Vec<_>>()
-            .join("")
+            .collect()
     }
 
     /// Recognizes a stroke from raw `(x, y)` samples and returns the mapped command ID.
@@ -1590,10 +1557,9 @@ impl MouseGestureRecognizer {
             return None;
         }
         let code = self.gesture_code_from_points(points);
-        if code.is_empty() {
-            return None;
-        }
-        self.bindings.get(&code).cloned()
+        (!code.is_empty())
+            .then(|| self.bindings.get(&code).cloned())
+            .flatten()
     }
 
     /// Resolves a [`RockerGesture`] directly to its configured command ID.
@@ -1605,7 +1571,7 @@ impl MouseGestureRecognizer {
             RockerGesture::RockerLeft => self.rocker_left_command.as_str(),
             RockerGesture::RockerRight => self.rocker_right_command.as_str(),
         };
-        if cmd.is_empty() { None } else { Some(cmd) }
+        (!cmd.is_empty()).then_some(cmd)
     }
 
     /// Stateful mouse-down handler detecting Rocker Gestures (`RockerLeft` / `RockerRight`).
@@ -1658,35 +1624,24 @@ impl MouseGestureRecognizer {
 
 fn classify_direction(dx: f64, dy: f64, allow_diagonals: bool) -> GestureDirection {
     // Screen coordinates: +x right (0 rad), +y down (+pi/2 rad)
-    let angle_deg = dy.atan2(dx).to_degrees(); // -180..=180
-    if allow_diagonals {
-        if (-22.5..22.5).contains(&angle_deg) {
-            GestureDirection::Right
-        } else if (22.5..67.5).contains(&angle_deg) {
-            GestureDirection::DownRight
-        } else if (67.5..112.5).contains(&angle_deg) {
+    if !allow_diagonals {
+        return if dx.abs() >= dy.abs() {
+            if dx >= 0.0 { GestureDirection::Right } else { GestureDirection::Left }
+        } else if dy >= 0.0 {
             GestureDirection::Down
-        } else if (112.5..157.5).contains(&angle_deg) {
-            GestureDirection::DownLeft
-        } else if (-67.5..-22.5).contains(&angle_deg) {
-            GestureDirection::UpRight
-        } else if (-112.5..-67.5).contains(&angle_deg) {
+        } else {
             GestureDirection::Up
-        } else if (-157.5..-112.5).contains(&angle_deg) {
-            GestureDirection::UpLeft
-        } else {
-            GestureDirection::Left
-        }
-    } else if dx.abs() >= dy.abs() {
-        if dx >= 0.0 {
-            GestureDirection::Right
-        } else {
-            GestureDirection::Left
-        }
-    } else if dy >= 0.0 {
-        GestureDirection::Down
-    } else {
-        GestureDirection::Up
+        };
+    }
+    match dy.atan2(dx).to_degrees() {
+        a if (-22.5..22.5).contains(&a) => GestureDirection::Right,
+        a if (22.5..67.5).contains(&a) => GestureDirection::DownRight,
+        a if (67.5..112.5).contains(&a) => GestureDirection::Down,
+        a if (112.5..157.5).contains(&a) => GestureDirection::DownLeft,
+        a if (-67.5..-22.5).contains(&a) => GestureDirection::UpRight,
+        a if (-112.5..-67.5).contains(&a) => GestureDirection::Up,
+        a if (-157.5..-112.5).contains(&a) => GestureDirection::UpLeft,
+        _ => GestureDirection::Left,
     }
 }
 

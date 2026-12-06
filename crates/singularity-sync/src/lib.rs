@@ -518,8 +518,6 @@ impl SingularitySyncEngine {
     /// (write-to-temp + `sync_all()` + atomic rename).
     pub fn save_state_snapshot_atomic(&self, path: &Path) -> Result<(), SyncError> {
         let snapshot = self.seal_state_snapshot()?;
-        let serialized = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
 
         let parent = path
             .parent()
@@ -537,10 +535,19 @@ impl SingularitySyncEngine {
 
         {
             let mut file = File::create(&tmp_path).map_err(TransportError::Io)?;
-            if let Err(e) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+            let write_res: Result<(), SyncError> = (|| {
+                let mut writer = std::io::BufWriter::new(&mut file);
+                serde_json::to_writer_pretty(&mut writer, &snapshot)
+                    .map_err(|e| TransportError::Serialization(e.to_string()))?;
+                writer.flush().map_err(TransportError::Io)?;
+                drop(writer);
+                file.sync_all().map_err(TransportError::Io)?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
                 drop(file);
                 let _ = fs::remove_file(&tmp_path);
-                return Err(TransportError::Io(e).into());
+                return Err(e);
             }
         }
         if let Err(e) = fs::rename(&tmp_path, path) {
@@ -756,18 +763,12 @@ impl SingularitySyncEngine {
         self.seal_collection_delta_since(collection, &VectorClock::new())
     }
 
-    fn seal_collection_delta_since_inner(
+    fn seal_delta_packet_inner(
         &mut self,
         collection: SyncCollectionKind,
-        peer_clock: &VectorClock,
+        delta: CrdtDeltaPacket,
         persist: bool,
     ) -> Result<SealedSyncEnvelope, SyncError> {
-        if !self.collection_prefs.is_enabled(collection) {
-            return Err(SyncError::CollectionDisabled(collection));
-        }
-        let delta = self
-            .document(collection)
-            .export_delta_since(&self.local_device_id, peer_clock);
         let stream = collection_replay_stream_str(collection);
         let seq = self.next_send_seq(stream);
         let envelope = SealedSyncEnvelope::seal(
@@ -790,7 +791,13 @@ impl SingularitySyncEngine {
         collection: SyncCollectionKind,
         peer_clock: &VectorClock,
     ) -> Result<SealedSyncEnvelope, SyncError> {
-        self.seal_collection_delta_since_inner(collection, peer_clock, true)
+        if !self.collection_prefs.is_enabled(collection) {
+            return Err(SyncError::CollectionDisabled(collection));
+        }
+        let delta = self
+            .document(collection)
+            .export_delta_since(&self.local_device_id, peer_clock);
+        self.seal_delta_packet_inner(collection, delta, true)
     }
 
     /// Seals a `SendTabPayload` (instant tab & media timestamp handoff) into an E2EE envelope.
@@ -977,8 +984,8 @@ impl SingularitySyncEngine {
             if !doc.has_ops_since(last_pushed_clock) {
                 continue;
             }
-            let since_clock = last_pushed_clock.clone();
-            match self.seal_collection_delta_since_inner(kind, &since_clock, false) {
+            let delta = doc.export_delta_since(&self.local_device_id, last_pushed_clock);
+            match self.seal_delta_packet_inner(kind, delta, false) {
                 Ok(env) => {
                     state_dirty = true;
                     if let Err(e) = backend.write_envelope_atomic(&env) {

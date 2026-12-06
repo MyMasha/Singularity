@@ -123,34 +123,22 @@ pub fn unpad_daita_frame(frame: &[u8]) -> Result<Option<Vec<u8>>, DaitaError> {
 /// - Returns `Ok(false)` when `frame` is a Maybenot cover dummy packet (`frame` is zeroized and cleared).
 /// - Returns `Err(DaitaError::MalformedFrame)` on malformed header/length (`frame` is zeroized and cleared).
 pub(crate) fn unpad_daita_frame_in_place(frame: &mut Vec<u8>) -> Result<bool, DaitaError> {
-    if frame.len() < 3 {
-        frame.zeroize();
-        frame.clear();
-        return Err(DaitaError::MalformedFrame);
-    }
-    match frame[0] {
-        DAITA_MAGIC_COVER_DUMMY => {
-            frame.zeroize();
-            frame.clear();
-            Ok(false)
-        }
-        DAITA_MAGIC_DATA_FRAME => {
-            let len = u16::from_be_bytes([frame[1], frame[2]]) as usize;
-            if 3 + len > frame.len() {
-                frame.zeroize();
-                frame.clear();
-                return Err(DaitaError::MalformedFrame);
-            }
+    if frame.len() >= 3 && frame[0] == DAITA_MAGIC_DATA_FRAME {
+        let len = u16::from_be_bytes([frame[1], frame[2]]) as usize;
+        if 3 + len <= frame.len() {
             frame.copy_within(3..3 + len, 0);
             frame[len..].zeroize();
             frame.truncate(len);
-            Ok(true)
+            return Ok(true);
         }
-        _ => {
-            frame.zeroize();
-            frame.clear();
-            Err(DaitaError::MalformedFrame)
-        }
+    }
+    let is_dummy = frame.len() >= 3 && frame[0] == DAITA_MAGIC_COVER_DUMMY;
+    frame.zeroize();
+    frame.clear();
+    if is_dummy {
+        Ok(false)
+    } else {
+        Err(DaitaError::MalformedFrame)
     }
 }
 
