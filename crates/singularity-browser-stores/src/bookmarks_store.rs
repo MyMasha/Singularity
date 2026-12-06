@@ -1182,6 +1182,8 @@ impl BookmarksStore {
                     .is_some_and(|p| p.kind == BookmarkNodeKind::Folder)
                     && !self.is_in_trash(pid)
                     && *pid != ROOT_TRASH
+                    && (node.kind != BookmarkNodeKind::Folder
+                        || !self.is_descendant_or_self(node_id, pid))
             })
             .unwrap_or(ROOT_OTHER_BOOKMARKS)
             .to_string();
@@ -1793,7 +1795,9 @@ impl BookmarksStore {
             if node.kind != BookmarkNodeKind::Url || self.is_in_trash(&node.id) {
                 continue;
             }
-            let url = node.url.as_deref()?;
+            let Some(url) = node.url.as_deref() else {
+                continue;
+            };
             if let Some(arg_str) = arg {
                 let encoded = percent_encode_arg(arg_str);
                 if url.contains("%s") {
@@ -1801,8 +1805,8 @@ impl BookmarksStore {
                 } else if url.contains("{searchTerms}") {
                     return Some(url.replace("{searchTerms}", &encoded));
                 }
-                // Bookmark has no placeholder; only match if no extra argument was provided
-                return None;
+                // Bookmark has no placeholder; try other candidates sharing this nickname
+                continue;
             } else {
                 return Some(url.to_string());
             }
@@ -1955,7 +1959,9 @@ impl BookmarksStore {
     /// preserving folders, `PERSONAL_TOOLBAR_FOLDER`, `ADD_DATE`, `LAST_MODIFIED`, `TAGS`,
     /// `SHORTCUTURL` (nickname), `ICON`, `<DD>` descriptions, and `<HR>` separators.
     pub fn export_netscape_html_tree(&self) -> String {
-        let mut out = String::with_capacity(self.nodes.len() * 128 + 256);
+        let mut out = String::with_capacity(
+            self.nodes.len().saturating_mul(128).saturating_add(256),
+        );
         out.push_str(
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
              <!-- This is an automatically generated file. -->\n\
@@ -2455,6 +2461,7 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
                     text_start = i;
                     continue;
                 } else {
+                    text_start = bytes.len();
                     break;
                 }
             }
@@ -2476,6 +2483,7 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
                 j += 1;
             }
             if j >= bytes.len() {
+                text_start = bytes.len();
                 break;
             }
             let raw_tag = &html[tag_start..=j];
@@ -3182,34 +3190,35 @@ fn html_unescape(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            match ent {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" | "#39" | "#x27" => out.push('\''),
-                "nbsp" => out.push(' '),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    if let Some(ch) = u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        out.push(ch);
+        let decoded = after
+            .find(';')
+            .filter(|&semi| semi > 0 && semi <= 12)
+            .and_then(|semi| {
+                let ent = &after[..semi];
+                if ent.contains('&') || ent.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                let ch = match ent {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" | "#x27" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
                     }
-                }
-                _ if ent.starts_with('#') => {
-                    if let Some(ch) = ent[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                        out.push(ch);
+                    _ if ent.starts_with('#') => {
+                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
                     }
-                }
-                _ => {
-                    out.push('&');
-                    out.push_str(ent);
-                    out.push(';');
-                }
-            }
+                    _ => None,
+                }?;
+                Some((ch, semi))
+            });
+        if let Some((ch, semi)) = decoded {
+            out.push(ch);
             rest = &after[semi + 1..];
         } else {
             out.push('&');
@@ -3223,46 +3232,78 @@ fn html_unescape(input: &str) -> String {
 fn extract_html_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let attr_bytes = attr_name.as_bytes();
-    if attr_bytes.is_empty() || attr_bytes.len() > bytes.len() {
+    if attr_bytes.is_empty() || bytes.is_empty() {
         return None;
     }
-    let first = attr_bytes[0].to_ascii_lowercase();
+    // Skip leading '<' and tag name
     let mut i = 0usize;
-    while i + attr_bytes.len() <= bytes.len() {
-        if bytes[i].to_ascii_lowercase() == first {
-            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if before_ok
-                && bytes[i..i + attr_bytes.len()].eq_ignore_ascii_case(attr_bytes)
-            {
-                let after = i + attr_bytes.len();
-                let mut eq = after;
-                while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                    eq += 1;
-                }
-                if eq < bytes.len() && bytes[eq] == b'=' {
-                    eq += 1;
-                    while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                        eq += 1;
-                    }
-                    if eq < bytes.len() && (bytes[eq] == b'"' || bytes[eq] == b'\'') {
-                        let quote = bytes[eq];
-                        let start = eq + 1;
-                        if let Some(end_rel) = tag[start..].find(quote as char) {
-                            return Some(&tag[start..start + end_rel]);
-                        }
-                    } else if eq < bytes.len() {
-                        let start = eq;
-                        let end_rel = tag[start..]
-                            .find(|c: char| c.is_whitespace() || c == '>')
-                            .unwrap_or(tag.len() - start);
-                        return Some(&tag[start..start + end_rel]);
-                    }
-                }
-                i = after;
-                continue;
-            }
-        }
+    if bytes[i] == b'<' {
         i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            if i == name_start {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let (val_start, val_end, next_i) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let vs = i + 1;
+            let mut j = vs;
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            (vs, j, (j + 1).min(bytes.len()))
+        } else {
+            let vs = i;
+            let mut j = vs;
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            (vs, j, j)
+        };
+        if bytes[name_start..name_end].eq_ignore_ascii_case(attr_bytes)
+            && val_start <= val_end
+            && tag.is_char_boundary(val_start)
+            && tag.is_char_boundary(val_end)
+        {
+            return Some(&tag[val_start..val_end]);
+        }
+        i = next_i.max(name_start + 1);
     }
     None
 }
@@ -4697,5 +4738,109 @@ mod tests {
                 assert_eq!(re_cow.as_ref(), expected);
             }
         }
+    }
+
+    #[test]
+    fn test_zone03_nicknames_html_parser_entities_and_trash_cycle_guard() {
+        // 1. Shared nickname: first bookmark has no %s, second has %s -> must resolve second
+        let mut store = BookmarksStore::new();
+        store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Docs Home".into(),
+                    url: Some("https://docs.rs/".into()),
+                    nickname: Some("rs".into()),
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                1000,
+            )
+            .unwrap();
+        store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Docs Search".into(),
+                    url: Some("https://docs.rs/releases/search?query=%s".into()),
+                    nickname: Some("rs".into()),
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                1001,
+            )
+            .unwrap();
+        assert_eq!(
+            store.resolve_nickname("rs serde").as_deref(),
+            Some("https://docs.rs/releases/search?query=serde")
+        );
+
+        // 2. restore_from_trash rejects cycle if trashed_from points to a descendant
+        let f_outer = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "Outer".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                1002,
+            )
+            .unwrap();
+        let f_inner = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: f_outer.clone(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "Inner".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                1003,
+            )
+            .unwrap();
+        store.soft_delete(&f_outer, 1004).unwrap();
+        // Simulate corrupted trashed_from pointing to its own child
+        store.nodes.get_mut(&f_outer).unwrap().trashed_from = Some(f_inner.clone());
+        let restored_parent = store.restore_from_trash(&f_outer, 1005).unwrap();
+        assert_eq!(restored_parent, ROOT_OTHER_BOOKMARKS);
+
+        // 3. html_unescape handles bare '&' before entity and preserves malformed numeric entities
+        assert_eq!(html_unescape("a=1&b=2&amp;c=3"), "a=1&b=2&c=3");
+        assert_eq!(html_unescape("keep &#invalid; &amp; ok"), "keep &#invalid; & ok");
+
+        // 4. extract_html_attr does not match attribute names inside quoted values
+        let tag = r#"<A HREF="https://example.com/?x=1 tags=fake" TAGS="rust,browser">"#;
+        assert_eq!(extract_html_attr(tag, "tags"), Some("rust,browser"));
+
+        // 5. tokenize_html_loose does not duplicate text before unterminated comment/tag
+        let toks = tokenize_html_loose("hello <!-- unclosed");
+        let text_parts: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match t {
+                HtmlToken::Text(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_parts, vec!["hello "]);
     }
 }

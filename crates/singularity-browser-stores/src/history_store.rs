@@ -547,7 +547,15 @@ impl HistoryStore {
             VisitTransitionType::Typed | VisitTransitionType::Keyword
         );
 
-        let url_id = if let Some(&existing_id) = self.url_to_id.get(trimmed_url) {
+        let existing_url_id = self.url_to_id.get(trimmed_url).copied();
+        let next_visit_id_after = self.next_visit_id.checked_add(1)?;
+        let next_url_id_after = if existing_url_id.is_none() {
+            Some(self.next_url_id.checked_add(1)?)
+        } else {
+            None
+        };
+
+        let url_id = if let Some(existing_id) = existing_url_id {
             if let Some(rec) = self.urls.get_mut(&existing_id) {
                 if rec.visit_count == u32::MAX {
                     self.all_visits_have_urls = false;
@@ -567,7 +575,7 @@ impl HistoryStore {
             existing_id
         } else {
             let id = self.next_url_id;
-            self.next_url_id += 1;
+            self.next_url_id = next_url_id_after?;
             let rec = HistoryUrlRecord {
                 id,
                 url: trimmed_url.to_string(),
@@ -585,7 +593,7 @@ impl HistoryStore {
         };
 
         let visit_id = self.next_visit_id;
-        self.next_visit_id += 1;
+        self.next_visit_id = next_visit_id_after;
         let inferred_search = search_query.or_else(|| infer_search_query_from_url(trimmed_url));
 
         if self.visits_sorted_by_time {
@@ -706,7 +714,7 @@ impl HistoryStore {
         let effective_site = params
             .domain
             .as_deref()
-            .map(|d| d.trim().to_ascii_lowercase())
+            .map(|d| d.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty())
             .or(parsed.site);
         let effective_since = match (params.since_unix, parsed.after_unix) {
@@ -829,10 +837,13 @@ impl HistoryStore {
         // Collect lightweight references first and only clone Strings for the paginated slice
         let mut matched: Vec<(&HistoryVisitRecord, &HistoryUrlRecord, i64)> =
             Vec::with_capacity(time_window.len().min(256));
-        let mut seen_urls: HashSet<u64> = if params.deduplicate_urls {
-            HashSet::with_capacity(self.urls.len().min(256))
+        // Maps `url_id -> index in matched` so deduplication always retains the best
+        // `(score, visit_time_unix, id)` visit even when `visits_sorted_by_time == false`
+        // or when per-visit `search_query` scores differ across visits of the same URL.
+        let mut best_idx_by_url: HashMap<u64, usize> = if params.deduplicate_urls {
+            HashMap::with_capacity(self.urls.len().min(256))
         } else {
-            HashSet::new()
+            HashMap::new()
         };
         // Cache `(title, url)` fuzzy scores per unique `url_id` when `visit.search_query.is_none()`.
         let mut url_score_cache: HashMap<u64, Option<i64>> = HashMap::new();
@@ -869,7 +880,13 @@ impl HistoryStore {
                 }
             }
 
-            if params.deduplicate_urls && seen_urls.contains(&url_rec.id) {
+            // Fast skip when already sorted by time and this visit has no custom search_query
+            // that could outscore an already-seen newer visit of the same URL.
+            if params.deduplicate_urls
+                && self.visits_sorted_by_time
+                && visit.search_query.is_none()
+                && best_idx_by_url.contains_key(&url_rec.id)
+            {
                 continue;
             }
 
@@ -918,10 +935,20 @@ impl HistoryStore {
             }
 
             if params.deduplicate_urls {
-                seen_urls.insert(url_rec.id);
+                if let Some(&existing_idx) = best_idx_by_url.get(&url_rec.id) {
+                    let (prev_v, _, prev_score) = matched[existing_idx];
+                    let is_better = (total_score, visit.visit_time_unix, visit.id)
+                        > (prev_score, prev_v.visit_time_unix, prev_v.id);
+                    if is_better {
+                        matched[existing_idx] = (visit, url_rec, total_score);
+                    }
+                } else {
+                    best_idx_by_url.insert(url_rec.id, matched.len());
+                    matched.push((visit, url_rec, total_score));
+                }
+            } else {
+                matched.push((visit, url_rec, total_score));
             }
-
-            matched.push((visit, url_rec, total_score));
         }
 
         let total_matches = matched.len();
@@ -1044,7 +1071,7 @@ impl HistoryStore {
                 if let Some(&ref_idx) = id_to_idx.get(&ref_id) {
                     let gap = v
                         .visit_time_unix
-                        .saturating_sub(sorted_visits[ref_idx].visit_time_unix);
+                        .abs_diff(sorted_visits[ref_idx].visit_time_unix);
                     if gap <= 4 * 3600 {
                         union(&mut parent, ref_idx, i);
                     }
@@ -1460,9 +1487,9 @@ impl HistoryStore {
         // without per-domain `HashSet<u64>` allocations since each `u.id` maps to a single domain.
         let mut domain_agg: HashMap<&str, (usize, usize, u64)> = HashMap::new();
 
-        let min_day = (since_unix as i64).div_euclid(86_400);
-        let max_day = (upper_unix as i64).div_euclid(86_400);
-        let flat_span = if upper_unix <= i64::MAX as u64 && since_unix <= upper_unix {
+        let min_day = (since_unix / 86_400) as i64;
+        let max_day = (upper_unix / 86_400) as i64;
+        let flat_span = if since_unix <= upper_unix {
             max_day
                 .checked_sub(min_day)
                 .and_then(|d| d.checked_add(1))
@@ -1489,11 +1516,10 @@ impl HistoryStore {
             let is_new_url = unique_urls.insert(u.id);
             total_dwell_ms = total_dwell_ms.saturating_add(v.dwell_time_ms);
 
-            let ts = v.visit_time_unix as i64;
-            let hour = (ts.rem_euclid(86_400) / 3600) as usize;
+            let hour = ((v.visit_time_unix % 86_400) / 3600) as usize;
             hourly_distribution[hour] += 1;
 
-            let epoch_day = ts.div_euclid(86_400);
+            let epoch_day = (v.visit_time_unix / 86_400) as i64;
             if !daily_flat.is_empty() {
                 let idx = (epoch_day - min_day) as usize;
                 let day_entry = &mut daily_flat[idx];
@@ -1616,7 +1642,7 @@ impl HistoryStore {
 
     pub fn export_csv(&self) -> String {
         let active = self.active_visits();
-        let mut out = String::with_capacity(active.len() * 160 + 128);
+        let mut out = String::with_capacity(active.len().saturating_mul(160).saturating_add(128));
         out.push_str(
             "visit_id,url_id,visit_time_unix,visit_time_iso,url,title,domain,transition_type,dwell_time_ms,search_query\n",
         );
@@ -1627,7 +1653,7 @@ impl HistoryStore {
             let Some(u) = self.urls.get(&v.url_id) else {
                 continue;
             };
-            let (y, m, d, hh, mm, ss) = unix_to_utc_parts(v.visit_time_unix as i64);
+            let (y, m, d, hh, mm, ss) = unix_u64_to_utc_parts(v.visit_time_unix);
             let _ = write!(
                 out,
                 "{},{},{},{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z,",
@@ -1688,7 +1714,11 @@ fn parse_history_query(raw: &str) -> ParsedHistoryQuery {
     for tok in raw.split_whitespace() {
         let lower = tok.to_ascii_lowercase();
         if let Some(site) = lower.strip_prefix("site:") {
-            let cleaned = site.trim().trim_start_matches('.').to_string();
+            let cleaned = site
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_string();
             if !cleaned.is_empty() {
                 parsed.site = Some(cleaned);
             }
@@ -1731,7 +1761,7 @@ fn parse_date_or_unix(raw: &str, end_of_day: bool) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(y, m, d);
-    if days < 0 {
+    if days < 0 || epoch_day_to_ymd(days) != (y, m, d) {
         return None;
     }
     let base = (days as u64).checked_mul(86_400)?;
@@ -1769,6 +1799,17 @@ fn epoch_day_to_ymd(days: i64) -> (i64, u32, u32) {
     (year, m, d)
 }
 
+fn unix_u64_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let sod = (secs % 86_400) as u32;
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+    let (year, m, d) = epoch_day_to_ymd(days);
+    (year, m, d, hour, minute, second)
+}
+
+#[cfg(test)]
 fn unix_to_utc_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400) as u32;
@@ -4085,6 +4126,119 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_zone03_history_id_overflow_unsorted_dedup_dates_and_u64_timestamps() {
+        // 1. next_visit_id / next_url_id exhaustion returns None cleanly instead of panicking
+        let mut store = HistoryStore::new(100);
+        store.next_visit_id = u64::MAX;
+        assert!(store
+            .record_visit(
+                "https://example.com/",
+                "Example",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                1_700_000_000,
+            )
+            .is_none());
+        assert_eq!(store.url_count(), 0);
+        assert_eq!(store.visit_count(), 0);
+
+        // 2. Unsorted visits with deduplicate_urls=true must keep the NEWEST timestamp, not last in Vec
+        let mut ustore = HistoryStore::new(100);
+        let newer = ustore
+            .record_visit(
+                "https://docs.rs/serde",
+                "Serde",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                2_000_000,
+            )
+            .unwrap();
+        let _older = ustore
+            .record_visit(
+                "https://docs.rs/serde",
+                "Serde",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                1_000_000,
+            )
+            .unwrap();
+        assert!(!ustore.visits_sorted_by_time);
+        let page = ustore.query(&HistoryQueryParams {
+            deduplicate_urls: true,
+            domain: Some(".docs.rs.".into()),
+            ..Default::default()
+        });
+        assert_eq!(page.total_matches, 1);
+        assert_eq!(page.items[0].visit_id, newer);
+        assert_eq!(page.items[0].visit_time_unix, 2_000_000);
+
+        // 3. site: trailing dot normalized
+        let fqdn_page = ustore.query(&HistoryQueryParams {
+            query: "site:docs.rs.".into(),
+            ..Default::default()
+        });
+        assert_eq!(fqdn_page.total_matches, 2);
+
+        // 4. Invalid calendar dates rejected (no silent rollover to March 3)
+        assert!(parse_date_or_unix("2026-02-31", false).is_none());
+        assert!(parse_date_or_unix("2026-02-29", false).is_none());
+        assert!(parse_date_or_unix("2024-02-29", false).is_some());
+
+        // 5. Referrer pointing far into future must NOT cluster with visit via saturating_sub(0)
+        let mut jstore = HistoryStore::new(100);
+        let future_id = jstore
+            .record_visit(
+                "https://alpha.example/one",
+                "Alpha One",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                1_700_000_000 + 86_400 * 30,
+            )
+            .unwrap();
+        jstore
+            .record_visit(
+                "https://beta.example/two",
+                "Beta Two",
+                VisitTransitionType::Link,
+                Some(future_id),
+                None,
+                None,
+                1_700_000_000,
+            )
+            .unwrap();
+        let journeys = jstore.build_history_journeys(10);
+        assert_eq!(journeys.len(), 2);
+
+        // 6. u64 timestamps > i64::MAX do not wrap to negative year 1969 in stats/CSV
+        let mut big_store = HistoryStore::new(100);
+        let big_ts = (i64::MAX as u64) + 10_000;
+        big_store
+            .record_visit(
+                "https://future.example/",
+                "Future",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                big_ts,
+            )
+            .unwrap();
+        let stats = big_store.compute_visit_stats_at(7, big_ts);
+        assert_eq!(stats.total_visits, 1);
+        assert!(!stats.daily_volume[0].date.starts_with("1969"));
+        let csv = big_store.export_csv();
+        assert!(!csv.contains("1969-"));
     }
 }
 
