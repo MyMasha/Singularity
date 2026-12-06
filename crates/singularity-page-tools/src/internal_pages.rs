@@ -1379,7 +1379,9 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   }}
 
   document.addEventListener("click", (ev) => {{
-    const internalLink = ev.target.closest("a[href^=\"browser://\"], a[href^=\"singularity://\"], a[href^=\"chrome://\"]");
+    const targetEl = ev.target && ev.target.closest ? ev.target : (ev.target && ev.target.parentElement ? ev.target.parentElement : null);
+    if (!targetEl) return;
+    const internalLink = targetEl.closest("a[href^=\"browser://\"], a[href^=\"singularity://\"], a[href^=\"chrome://\"]");
     if (internalLink && window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
       ev.preventDefault();
       const rawHref = internalLink.getAttribute("href") || "";
@@ -1389,12 +1391,12 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       }}
       return;
     }}
-    const backBtn = ev.target.closest("[data-action=\"history-back\"]");
+    const backBtn = targetEl.closest("[data-action=\"history-back\"]");
     if (backBtn) {{
       history.back();
       return;
     }}
-    const btn = ev.target.closest("[data-api-action]");
+    const btn = targetEl.closest("[data-api-action]");
     if (!btn) return;
     const path = btn.getAttribute("data-api-action");
     const method = btn.getAttribute("data-api-method") || "POST";
@@ -3036,7 +3038,7 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       dayHeaderCache.clear();
       cachedTodayStart = todayStart;
     }
-    const yestStart = todayStart - 86400000;
+    const yestStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
 
     const groupsMap = new Map();
     items.forEach((it, idx) => {
@@ -3299,13 +3301,19 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
   }
 
   rootEl.addEventListener("click", async (ev) => {
-    const moreBtn = ev.target.closest("[data-hist-load-more]");
+    const targetEl = ev.target && ev.target.closest ? ev.target : (ev.target && ev.target.parentElement ? ev.target.parentElement : null);
+    if (!targetEl) return;
+    const moreBtn = targetEl.closest("[data-hist-load-more]");
     if (moreBtn) {
       moreBtn.disabled = true;
-      await loadHistory(true);
+      try {
+        await loadHistory(true);
+      } finally {
+        if (moreBtn.isConnected) moreBtn.disabled = false;
+      }
       return;
     }
-    const delSiteBtn = ev.target.closest("[data-hist-del-site]");
+    const delSiteBtn = targetEl.closest("[data-hist-del-site]");
     if (delSiteBtn) {
       const dom = (delSiteBtn.getAttribute("data-hist-del-site") || "").trim();
       if (dom) {
@@ -3317,14 +3325,14 @@ fn render_history_body(is_fr: bool) -> (String, String, String) {
       }
       return;
     }
-    const delBtn = ev.target.closest("[data-hist-del-one]");
+    const delBtn = targetEl.closest("[data-hist-del-one]");
     if (delBtn) {
       const key = delBtn.getAttribute("data-hist-del-one") || "";
       const target = items.find((it) => itemKey(it) === key);
       if (target) await deleteBatchEntries([target]);
       return;
     }
-    const cb = ev.target.closest("[data-hist-check]");
+    const cb = targetEl.closest("[data-hist-check]");
     if (cb) {
       const key = cb.getAttribute("data-hist-check") || "";
       const idx = Number(cb.getAttribute("data-hist-idx"));
@@ -3763,6 +3771,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
   let searchDebounce = null;
   let pollTimer = null;
   let fetchInFlight = false;
+  let pendingReload = false;
   let lastLayoutSig = "";
   const speedCache = new Map();
   const cardRefs = new Map();
@@ -4307,7 +4316,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       dayGroupCache.clear();
       cachedTodayStart = todayStart;
     }}
-    const yestStart = todayStart - 86400000;
+    const yestStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
 
     const groupsMap = new Map();
     filtered.forEach((rec) => {{
@@ -4404,7 +4413,10 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
   }}
 
   async function loadDownloads(silent) {{
-    if (fetchInFlight) return;
+    if (fetchInFlight) {{
+      pendingReload = true;
+      return;
+    }}
     fetchInFlight = true;
     try {{
       const res = await sgInternalApi("GET", "/api/downloads/list", undefined, {{ quiet: Boolean(silent) }});
@@ -4422,7 +4434,12 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
       }}
     }} finally {{
       fetchInFlight = false;
-      schedulePoll();
+      if (pendingReload) {{
+        pendingReload = false;
+        loadDownloads(true);
+      }} else {{
+        schedulePoll();
+      }}
     }}
   }}
 
@@ -4452,7 +4469,9 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
   }}
 
   rootEl.addEventListener("click", async (ev) => {{
-    const btn = ev.target.closest("[data-dl-action]");
+    const targetEl = ev.target && ev.target.closest ? ev.target : (ev.target && ev.target.parentElement ? ev.target.parentElement : null);
+    if (!targetEl) return;
+    const btn = targetEl.closest("[data-dl-action]");
     if (!btn) return;
     const action = btn.getAttribute("data-dl-action");
     const id = Number(btn.getAttribute("data-dl-id"));
@@ -5258,6 +5277,46 @@ mod tests {
         assert!(
             html.contains("sg-open-internal"),
             "sandboxed internal pages must relay browser:// link clicks to parent modal"
+        );
+    }
+
+    #[test]
+    fn test_zone04_internal_pages_js_stability_fixes() {
+        let ctx = InternalPageContext {
+            language: "en".into(),
+            api_token: "tok_zone04".into(),
+            ..Default::default()
+        };
+        let hist_html = render_internal_page_html("browser://history", &ctx).unwrap();
+        assert!(
+            hist_html.contains("now.getDate() - 1"),
+            "browser://history must compute yesterday cleanly across DST transitions"
+        );
+        assert!(
+            !hist_html.contains("todayStart - 86400000"),
+            "browser://history must not subtract fixed 86400000ms for yesterday"
+        );
+        assert!(
+            hist_html.contains("if (moreBtn.isConnected) moreBtn.disabled = false;"),
+            "browser://history must re-enable Load More button if fetch fails"
+        );
+        assert!(
+            !hist_html.contains("ev.target.closest("),
+            "browser://history and shell must guard ev.target before calling closest()"
+        );
+
+        let dl_html = render_internal_page_html("browser://downloads", &ctx).unwrap();
+        assert!(
+            dl_html.contains("now.getDate() - 1"),
+            "browser://downloads must compute yesterday cleanly across DST transitions"
+        );
+        assert!(
+            dl_html.contains("pendingReload = true;"),
+            "browser://downloads must coalesce concurrent reloads instead of dropping them"
+        );
+        assert!(
+            !dl_html.contains("ev.target.closest("),
+            "browser://downloads must guard ev.target before calling closest()"
         );
     }
 }

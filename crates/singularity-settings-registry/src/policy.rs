@@ -448,16 +448,17 @@ impl PolicyEngine {
 
         // Structured snapshot format produced by `export_json()`.
         if obj.get("policies").is_some_and(JsonValue::is_array) {
-            let policies_val = obj.remove("policies").unwrap();
-            let entries: Vec<ManagedPolicyEntry> = serde_json::from_value(policies_val)
-                .map_err(|e| format!("Invalid 'policies' array in snapshot: {}", e))?;
-            for entry in entries {
-                let clamped = clamp_policy_entry_privileges(entry, source, default_enforcement);
-                if self.insert_policy(clamped) {
-                    loaded += 1;
+            if let Some(policies_val) = obj.remove("policies") {
+                let entries: Vec<ManagedPolicyEntry> = serde_json::from_value(policies_val)
+                    .map_err(|e| format!("Invalid 'policies' array in snapshot: {}", e))?;
+                for entry in entries {
+                    let clamped = clamp_policy_entry_privileges(entry, source, default_enforcement);
+                    if self.insert_policy(clamped) {
+                        loaded += 1;
+                    }
                 }
+                return Ok(loaded);
             }
-            return Ok(loaded);
         }
 
         for (key, val) in obj {
@@ -707,9 +708,10 @@ impl PolicyEngine {
             let current_idx = flag.current_index;
             let target_idx = if let Some(entry) = direct_mandatory {
                 match &entry.value {
-                    SettingValue::Int(i) if *i >= 0 && (*i as usize) < options.len() => {
-                        *i as usize
-                    }
+                    SettingValue::Int(i) => usize::try_from(*i)
+                        .ok()
+                        .filter(|&u| u < options.len())
+                        .unwrap_or(default_idx),
                     SettingValue::Bool(true) => options
                         .iter()
                         .position(|o| o.eq_ignore_ascii_case("enabled"))
@@ -718,6 +720,13 @@ impl PolicyEngine {
                         .iter()
                         .position(|o| o.eq_ignore_ascii_case("disabled"))
                         .unwrap_or(default_idx),
+                    SettingValue::Text(s) => {
+                        let trimmed = s.trim();
+                        options
+                            .iter()
+                            .position(|o| o.eq_ignore_ascii_case(trimmed))
+                            .unwrap_or(default_idx)
+                    }
                     _ => default_idx,
                 }
             } else {
@@ -1110,5 +1119,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zone04_enforce_on_flags_store_text_option_and_large_int() {
+        let mut engine = PolicyEngine::new();
+        engine
+            .load_json_str(
+                r#"{
+                    "flags.enable-vulkan": "Disabled",
+                    "flags.smooth-scrolling": 4294967296
+                }"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("load flag policies");
+
+        let mut flags = FlagsStore::new();
+        flags.set_flag("enable-vulkan", 1).unwrap(); // Enabled
+        flags.set_flag("smooth-scrolling", 1).unwrap(); // Enabled
+
+        let enforced = engine.enforce_on_flags_store(&mut flags);
+        assert_eq!(enforced, 2);
+        assert_eq!(
+            flags.get("enable-vulkan").unwrap().current_option(),
+            "Disabled"
+        );
+        // Out-of-range i64 (2^32) must not truncate to 0 accidentally on 32-bit; falls back to Default
+        assert_eq!(
+            flags.get("smooth-scrolling").unwrap().current_option(),
+            "Default"
+        );
     }
 }

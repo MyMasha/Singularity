@@ -353,6 +353,13 @@ impl FlagsStore {
     /// Imports flag overrides from a TOML snapshot, skipping unknown IDs or out-of-range indices
     /// and returning the number of valid flags applied.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, String> {
+        const MAX_FLAGS_TOML_BYTES: usize = 2 * 1024 * 1024;
+        if toml_str.len() > MAX_FLAGS_TOML_BYTES {
+            return Err(format!(
+                "Flags TOML exceeds maximum allowed size ({} bytes)",
+                MAX_FLAGS_TOML_BYTES
+            ));
+        }
         let snapshot: FlagsTomlSnapshot = toml::from_str(toml_str)
             .map_err(|e| format!("Failed to parse flags TOML: {}", e))?;
         let mut applied = 0usize;
@@ -1042,5 +1049,15 @@ mod tests {
         assert!(disable_feats.contains(&"Prerender2".to_string()));
         assert!(disable_feats.contains(&"ExtensionManifestV2Unsupported".to_string()));
         assert!(switches.contains(&"--singularity-wgpu-shaders-200hz=240hz-vrr".to_string()));
+    }
+
+    #[test]
+    fn test_zone04_flags_import_toml_rejects_oversized_input() {
+        let mut store = FlagsStore::new();
+        let oversized = " ".repeat(2 * 1024 * 1024 + 16);
+        let err = store
+            .import_toml(&oversized)
+            .expect_err("oversized flags TOML must be rejected");
+        assert!(err.contains("maximum allowed size"));
     }
 }
