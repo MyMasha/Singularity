@@ -12,18 +12,19 @@ pub(super) fn handle_web_proxy(
     let params = parse_query_params(&req.query);
     let raw_url = params
         .get("url")
-        .cloned()
-        .unwrap_or_else(|| "https://example.com".into());
+        .map(String::as_str)
+        .unwrap_or("https://example.com");
     let scrubbed_url =
-        strip_trailing_dot_from_url_host(&UBlockNetworkEngine::scrub_tracking_query_params(&raw_url));
+        strip_trailing_dot_from_url_host(&UBlockNetworkEngine::scrub_tracking_query_params(raw_url));
+    let error_resp = |title: &str, detail: &str| {
+        let html = render_proxy_error_page(&scrubbed_url, title, detail);
+        HttpResponse::new("200 OK", "text/html; charset=utf-8", html.into_bytes())
+            .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP)
+    };
 
     let (host, port) = match parse_http_url_authority(&scrubbed_url) {
         Ok(hp) => hp,
-        Err(reason) => {
-            let blocked_html = render_proxy_error_page(&scrubbed_url, "INVALID URL", reason);
-            return HttpResponse::new("200 OK", "text/html; charset=utf-8", blocked_html.into_bytes())
-                .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP);
-        }
+        Err(reason) => return error_resp("INVALID URL", reason),
     };
 
     // Clone the lock-free Arc<AtomicSocketKillSwitch> and DROP `shell_mutex` before running
@@ -35,17 +36,7 @@ pub(super) fn handle_web_proxy(
     let initial_ips = match kill_switch.authorize_outbound_host_and_dns(&host, port) {
         Ok(ips) => ips,
         Err(ks_err) => {
-            let blocked_html = render_proxy_error_page(
-                &scrubbed_url,
-                "SSRF / NETWORK KILL-SWITCH ACTIVE",
-                &ks_err.to_string(),
-            );
-            return HttpResponse::new(
-                "200 OK",
-                "text/html; charset=utf-8",
-                blocked_html.into_bytes(),
-            )
-            .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP);
+            return error_resp("SSRF / NETWORK KILL-SWITCH ACTIVE", &ks_err.to_string());
         }
     };
 
@@ -64,17 +55,10 @@ pub(super) fn handle_web_proxy(
         // NOTE: Never mutate persistent browsing history on a `GET /api/web_proxy` request.
     };
     if let Some(rule) = blocked_rule {
-        let blocked_html = render_proxy_error_page(
-            &scrubbed_url,
+        return error_resp(
             "SINGULARITY SHIELD — TRACKER BLOCKED",
             &format!("Filter rule: {}", rule),
         );
-        return HttpResponse::new(
-            "200 OK",
-            "text/html; charset=utf-8",
-            blocked_html.into_bytes(),
-        )
-        .with_header("Content-Security-Policy", PROXY_SANDBOX_CSP);
     }
 
     let (body_bytes, content_type, is_html) =
@@ -231,6 +215,13 @@ pub(super) fn fetch_and_rewrite_external_page(
     initial_ips: Vec<IpAddr>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> (Vec<u8>, &'static str, bool) {
+    let html_err = |u: &str, title: &str, detail: &str| {
+        (
+            render_proxy_error_page(u, title, detail).into_bytes(),
+            "text/html; charset=utf-8",
+            true,
+        )
+    };
     let mut current_url = rewrite_duckduckgo_proxy_url(url);
     current_url = strip_trailing_dot_from_url_host(&current_url);
 
@@ -247,10 +238,7 @@ pub(super) fn fetch_and_rewrite_external_page(
         }
         let (host, port) = match parse_http_url_authority(&current_url) {
             Ok(hp) => hp,
-            Err(reason) => {
-                let err_html = render_proxy_error_page(&current_url, "REDIRECT BLOCKED", reason);
-                return (err_html.into_bytes(), "text/html; charset=utf-8", true);
-            }
+            Err(reason) => return html_err(&current_url, "REDIRECT BLOCKED", reason),
         };
 
         let resolved_ips = match pinned_ips.take() {
@@ -264,12 +252,11 @@ pub(super) fn fetch_and_rewrite_external_page(
                 let ips = match ks.authorize_outbound_host_and_dns(&host, port) {
                     Ok(ips) => ips,
                     Err(e) => {
-                        let err_html = render_proxy_error_page(
+                        return html_err(
                             &current_url,
                             "SSRF / KILL-SWITCH REDIRECT BLOCKED",
                             &e.to_string(),
                         );
-                        return (err_html.into_bytes(), "text/html; charset=utf-8", true);
                     }
                 };
                 let decision = {
@@ -284,19 +271,18 @@ pub(super) fn fetch_and_rewrite_external_page(
                 if let FilterDecision::BlockedByDomainRule(rule)
                 | FilterDecision::BlockedByPatternRule(rule) = decision
                 {
-                    let err_html = render_proxy_error_page(
+                    return html_err(
                         &current_url,
                         "SINGULARITY SHIELD — TRACKER BLOCKED",
                         &format!("Filter rule: {}", rule),
                     );
-                    return (err_html.into_bytes(), "text/html; charset=utf-8", true);
                 }
                 ips
             }
         };
 
         #[cfg(target_os = "windows")]
-        let (status_code, location, raw_content_type, body_vec): (
+        let (status_code, location, raw_content_type, mut body_vec): (
             u16,
             Option<String>,
             Option<String>,
@@ -316,7 +302,7 @@ pub(super) fn fetch_and_rewrite_external_page(
         };
 
         #[cfg(not(target_os = "windows"))]
-        let (status_code, location, raw_content_type, body_vec): (
+        let (status_code, location, raw_content_type, mut body_vec): (
             u16,
             Option<String>,
             Option<String>,
@@ -363,13 +349,24 @@ pub(super) fn fetch_and_rewrite_external_page(
             }
             cmd.arg("--").arg(&current_url);
 
-            let Some(raw_stdout) = run_curl_bounded(cmd, MAX_PROXY_BODY_BYTES + 32 * 1024) else {
+            let Some(mut raw_stdout) = run_curl_bounded(cmd, MAX_PROXY_BODY_BYTES + 32 * 1024)
+            else {
                 break;
             };
-            let Some((code, loc, ct, body_slice)) = parse_curl_http_response(&raw_stdout) else {
+            let Some((code, loc, ct, body_offset)) =
+                parse_curl_http_response(&raw_stdout).map(|(c, l, ct, body_slice)| {
+                    (
+                        c,
+                        l,
+                        ct,
+                        body_slice.as_ptr() as usize - raw_stdout.as_ptr() as usize,
+                    )
+                })
+            else {
                 break;
             };
-            (code, loc, ct, body_slice.to_vec())
+            raw_stdout.drain(..body_offset);
+            (code, loc, ct, raw_stdout)
         };
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
@@ -377,12 +374,11 @@ pub(super) fn fetch_and_rewrite_external_page(
                 break;
             };
             let Some(next_url) = resolve_redirect_url(&current_url, &loc) else {
-                let err_html = render_proxy_error_page(
+                return html_err(
                     &current_url,
                     "INVALID REDIRECT",
                     "The redirect target uses a disallowed scheme or invalid syntax.",
                 );
-                return (err_html.into_bytes(), "text/html; charset=utf-8", true);
             };
             current_url = strip_trailing_dot_from_url_host(
                 &UBlockNetworkEngine::scrub_tracking_query_params(&next_url),
@@ -390,7 +386,6 @@ pub(super) fn fetch_and_rewrite_external_page(
             continue;
         }
 
-        let mut body_vec = body_vec;
         body_vec.truncate(MAX_PROXY_BODY_BYTES);
         let (safe_ct, is_html) =
             classify_safe_proxy_content_type(raw_content_type.as_deref(), &body_vec);
@@ -415,26 +410,19 @@ pub(super) fn fetch_and_rewrite_external_page(
         );
 
         // UTF-8-safe ASCII case-insensitive search (never slices using lowercased byte indices!)
-        if let Some(idx) = find_ascii_case_insensitive(&raw_html, "<head>") {
-            let insert_pos = idx + 6;
-            let mut rewritten = String::with_capacity(raw_html.len() + base_injection.len() + 16);
-            rewritten.push_str(&raw_html[..insert_pos]);
-            rewritten.push_str(&base_injection);
-            rewritten.push_str(&raw_html[insert_pos..]);
-            return (rewritten.into_bytes(), safe_ct, true);
-        }
-        let mut rewritten = String::with_capacity(base_injection.len() + raw_html.len());
+        let insert_pos = find_ascii_case_insensitive(&raw_html, "<head>").map_or(0, |idx| idx + 6);
+        let mut rewritten = String::with_capacity(raw_html.len() + base_injection.len());
+        rewritten.push_str(&raw_html[..insert_pos]);
         rewritten.push_str(&base_injection);
-        rewritten.push_str(&raw_html);
+        rewritten.push_str(&raw_html[insert_pos..]);
         return (rewritten.into_bytes(), safe_ct, true);
     }
 
-    let err_html = render_proxy_error_page(
+    html_err(
         &current_url,
         "ISOLATED CONNECTION REQUIRED",
         "The remote site restricts proxy access or exceeded the redirect limit.",
-    );
-    (err_html.into_bytes(), "text/html; charset=utf-8", true)
+    )
 }
 
 /// Validates and maps an upstream `Content-Type` (plus byte sniffing fallback) to a safe
@@ -465,36 +453,23 @@ pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]
         {
             return ("application/json; charset=utf-8", false);
         }
-        if m.eq_ignore_ascii_case("image/png") {
-            return match detect_image_magic_mime(body) {
-                Some("image/png") => ("image/png", false),
-                _ => ("application/octet-stream", false),
-            };
-        }
-        if m.eq_ignore_ascii_case("image/jpeg") || m.eq_ignore_ascii_case("image/jpg") {
-            return match detect_image_magic_mime(body) {
-                Some("image/jpeg") => ("image/jpeg", false),
-                _ => ("application/octet-stream", false),
-            };
-        }
-        if m.eq_ignore_ascii_case("image/gif") {
-            return match detect_image_magic_mime(body) {
-                Some("image/gif") => ("image/gif", false),
-                _ => ("application/octet-stream", false),
-            };
-        }
-        if m.eq_ignore_ascii_case("image/webp") {
-            return match detect_image_magic_mime(body) {
-                Some("image/webp") => ("image/webp", false),
-                _ => ("application/octet-stream", false),
-            };
-        }
-        if m.eq_ignore_ascii_case("image/x-icon")
-            || m.eq_ignore_ascii_case("image/vnd.microsoft.icon")
+        const IMAGE_MIME_MAP: &[(&str, &str)] = &[
+            ("image/png", "image/png"),
+            ("image/jpeg", "image/jpeg"),
+            ("image/jpg", "image/jpeg"),
+            ("image/gif", "image/gif"),
+            ("image/webp", "image/webp"),
+            ("image/x-icon", "image/x-icon"),
+            ("image/vnd.microsoft.icon", "image/x-icon"),
+        ];
+        if let Some(&(_, expected)) = IMAGE_MIME_MAP
+            .iter()
+            .find(|&&(declared, _)| m.eq_ignore_ascii_case(declared))
         {
-            return match detect_image_magic_mime(body) {
-                Some("image/x-icon") => ("image/x-icon", false),
-                _ => ("application/octet-stream", false),
+            return if detect_image_magic_mime(body) == Some(expected) {
+                (expected, false)
+            } else {
+                ("application/octet-stream", false)
             };
         }
         if m.eq_ignore_ascii_case("image/svg+xml") {
@@ -533,17 +508,14 @@ pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]
         {
             return ("application/json; charset=utf-8", false);
         }
-        let probe_len = trimmed.len().min(2048);
-        let mut probe_end = probe_len;
+        let mut probe_end = trimmed.len().min(2048);
         while probe_end > 0 && !trimmed.is_char_boundary(probe_end) {
             probe_end -= 1;
         }
         let probe = &trimmed[..probe_end];
-        if find_ascii_case_insensitive(probe, "<!doctype html").is_some()
-            || find_ascii_case_insensitive(probe, "<html").is_some()
-            || find_ascii_case_insensitive(probe, "<head").is_some()
-            || find_ascii_case_insensitive(probe, "<body").is_some()
-            || find_ascii_case_insensitive(probe, "<title").is_some()
+        if ["<!doctype html", "<html", "<head", "<body", "<title"]
+            .iter()
+            .any(|tag| find_ascii_case_insensitive(probe, tag).is_some())
         {
             return ("text/html; charset=utf-8", true);
         }
@@ -577,9 +549,7 @@ pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpRespo
         // Skip intermediate `100 Continue` or HTTP proxy `200 Connection established` tunnels
         if (100..200).contains(&code)
             || (code == 200
-                && status_line
-                    .to_ascii_lowercase()
-                    .contains("connection established"))
+                && find_ascii_case_insensitive(status_line, "connection established").is_some())
         {
             slice = body;
             continue;
@@ -625,7 +595,7 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
     };
 
     if let Some(rest) = loc.strip_prefix("//") {
-        return Some(format!("{}://{}", scheme, rest));
+        return Some(format!("{scheme}://{rest}"));
     }
 
     let after = &base_url[scheme_idx + 3..];
@@ -633,7 +603,7 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
     if auth_end == 0 {
         return None;
     }
-    let origin = format!("{}://{}", scheme, &after[..auth_end]);
+    let authority = &after[..auth_end];
     let rest_after_auth = &after[auth_end..];
     let path_end = rest_after_auth
         .find(&['?', '#'][..])
@@ -646,21 +616,20 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
     };
 
     if loc.starts_with('/') {
-        return Some(format!("{}{}", origin, loc));
+        return Some(format!("{scheme}://{authority}{loc}"));
     }
     if loc.starts_with('?') {
-        return Some(format!("{}{}{}", origin, base_path, loc));
+        return Some(format!("{scheme}://{authority}{base_path}{loc}"));
     }
     if loc.starts_with('#') {
         let before_frag = rest_after_auth.split('#').next().unwrap_or("");
-        let target = if before_frag.is_empty() {
-            "/".to_string()
+        return if before_frag.is_empty() {
+            Some(format!("{scheme}://{authority}/{loc}"))
         } else if before_frag.starts_with('/') {
-            before_frag.to_string()
+            Some(format!("{scheme}://{authority}{before_frag}{loc}"))
         } else {
-            format!("/{}", before_frag)
+            Some(format!("{scheme}://{authority}/{before_frag}{loc}"))
         };
-        return Some(format!("{}{}{}", origin, target, loc));
     }
     // Reject non-HTTP URI schemes (e.g. `javascript:`, `file:`, `data:`) in the first path segment
     let first_seg = loc.split(&['/', '?', '#'][..]).next().unwrap_or(loc);
@@ -671,7 +640,7 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
         Some(idx) => &base_path[..=idx],
         None => "/",
     };
-    Some(format!("{}{}{}", origin, dir, loc))
+    Some(format!("{scheme}://{authority}{dir}{loc}"))
 }
 
 /// ASCII case-insensitive byte search that always returns a valid UTF-8 char boundary in `haystack`
@@ -688,16 +657,26 @@ pub fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize
 
 /// Escapes all HTML-significant characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS.
 pub fn escape_html_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&input[last..i]);
         }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < input.len() {
+        out.push_str(&input[last..]);
     }
     out
 }

@@ -5360,12 +5360,15 @@ pub(crate) fn is_dangerous_download_name(name: &str) -> bool {
     ];
     let cleaned = name
         .trim()
-        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace())
-        .to_ascii_lowercase();
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
     if cleaned.is_empty() {
         return false;
     }
-    DANGEROUS_EXTS.iter().any(|ext| cleaned.ends_with(ext))
+    let bytes = cleaned.as_bytes();
+    DANGEROUS_EXTS.iter().any(|ext| {
+        bytes.len() >= ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    })
 }
 
 pub(crate) fn is_dangerous_download_url(url: &str) -> bool {
@@ -5378,36 +5381,32 @@ pub(crate) fn is_dangerous_download_url(url: &str) -> bool {
         return false;
     }
     is_dangerous_download_name(segment)
-        || is_dangerous_download_name(&percent_decode_ascii_lossy(segment))
+        || (segment.contains('%')
+            && is_dangerous_download_name(&percent_decode_ascii_lossy(segment)))
 }
 
 fn is_dangerous_download_mime(mime: &str) -> bool {
-    let m = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        m.as_str(),
-        "application/x-msdownload"
-            | "application/x-msdos-program"
-            | "application/x-dosexec"
-            | "application/x-msi"
-            | "application/x-sh"
-            | "application/x-shellscript"
-            | "application/x-bat"
-            | "application/x-csh"
-            | "application/java-archive"
-            | "application/hta"
-            | "application/x-powershell"
-            | "application/javascript"
-            | "application/x-javascript"
-            | "text/javascript"
-            | "application/x-vbscript"
-            | "text/vbscript"
-            | "application/x-ms-shortcut"
-    )
+    const DANGEROUS_MIMES: &[&str] = &[
+        "application/x-msdownload",
+        "application/x-msdos-program",
+        "application/x-dosexec",
+        "application/x-msi",
+        "application/x-sh",
+        "application/x-shellscript",
+        "application/x-bat",
+        "application/x-csh",
+        "application/java-archive",
+        "application/hta",
+        "application/x-powershell",
+        "application/javascript",
+        "application/x-javascript",
+        "text/javascript",
+        "application/x-vbscript",
+        "text/vbscript",
+        "application/x-ms-shortcut",
+    ];
+    let m = mime.split(';').next().unwrap_or("").trim();
+    DANGEROUS_MIMES.iter().any(|&d| m.eq_ignore_ascii_case(d))
 }
 
 thread_local! {
@@ -5421,20 +5420,18 @@ pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
     let Some(cb) = cb_opt else {
         return false;
     };
-    match action.trim().to_ascii_lowercase().as_str() {
-        "pause" => {
-            cb.pause();
-            true
-        }
-        "resume" => {
-            cb.resume();
-            true
-        }
-        "cancel" => {
-            cb.cancel();
-            true
-        }
-        _ => false,
+    let act = action.trim();
+    if act.eq_ignore_ascii_case("pause") {
+        cb.pause();
+        true
+    } else if act.eq_ignore_ascii_case("resume") {
+        cb.resume();
+        true
+    } else if act.eq_ignore_ascii_case("cancel") {
+        cb.cancel();
+        true
+    } else {
+        false
     }
 }
 
@@ -8485,11 +8482,11 @@ wrap_cookie_visitor! {
     }
 }
 
-struct ExactCookieDeleteFinalize {
+struct AtomicBoolDropGuard {
     done: Arc<AtomicBool>,
 }
 
-impl Drop for ExactCookieDeleteFinalize {
+impl Drop for AtomicBoolDropGuard {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
     }
@@ -8499,7 +8496,7 @@ wrap_cookie_visitor! {
     struct SingularityExactCookieDeleteVisitor {
         targets: Arc<HashSet<(String, String, String)>>,
         deleted: Arc<AtomicUsize>,
-        _fin: Arc<ExactCookieDeleteFinalize>,
+        _fin: Arc<AtomicBoolDropGuard>,
     }
 
     impl CookieVisitor {
@@ -8531,20 +8528,10 @@ wrap_cookie_visitor! {
     }
 }
 
-struct AccountsLoginPurgeFinalize {
-    done: Arc<AtomicBool>,
-}
-
-impl Drop for AccountsLoginPurgeFinalize {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-    }
-}
-
 wrap_cookie_visitor! {
     struct SingularityGoogleAccountsLoginPurgeVisitor {
         deleted: Arc<AtomicUsize>,
-        _fin: Arc<AccountsLoginPurgeFinalize>,
+        _fin: Arc<AtomicBoolDropGuard>,
     }
 
     impl CookieVisitor {
@@ -8678,7 +8665,7 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
         let pass2_done = Arc::new(AtomicBool::new(false));
         let pass2_deleted = Arc::new(AtomicUsize::new(0));
         {
-            let fin = Arc::new(ExactCookieDeleteFinalize {
+            let fin = Arc::new(AtomicBoolDropGuard {
                 done: Arc::clone(&pass2_done),
             });
             let mut visitor = SingularityExactCookieDeleteVisitor::new(
@@ -8698,18 +8685,7 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
     }
 
     if total_repaired > 0 {
-        if start.elapsed() < timeout {
-            let flushed = Arc::new(AtomicBool::new(false));
-            let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
-            if mgr.flush_store(Some(&mut flush_cb)) != 0 {
-                while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
-                    pump_cef_message_loop();
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            }
-        } else {
-            let _ = mgr.flush_store(None);
-        }
+        flush_cookie_manager_sync_until(&mgr, start, timeout, true);
         eprintln!(
             "[singularity-cef] Repaired {} corrupted/duplicate Google auth cookie(s) in Chromium CookieStore.",
             total_repaired
@@ -8742,7 +8718,7 @@ pub fn recover_google_cookie_mismatch_cef_sync(
     let purge_done = Arc::new(AtomicBool::new(false));
     let purge_deleted = Arc::new(AtomicUsize::new(0));
     {
-        let fin = Arc::new(AccountsLoginPurgeFinalize {
+        let fin = Arc::new(AtomicBoolDropGuard {
             done: Arc::clone(&purge_done),
         });
         let mut visitor =
@@ -8795,18 +8771,7 @@ pub fn recover_google_cookie_mismatch_cef_sync(
     }
     removed = removed.saturating_add(cb_deleted.load(Ordering::Acquire));
 
-    if start.elapsed() < timeout {
-        let flushed = Arc::new(AtomicBool::new(false));
-        let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
-        if mgr.flush_store(Some(&mut flush_cb)) != 0 {
-            while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
-                pump_cef_message_loop();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
-    } else {
-        let _ = mgr.flush_store(None);
-    }
+    flush_cookie_manager_sync_until(&mgr, start, timeout, true);
 
     removed
 }
@@ -8862,15 +8827,8 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
     }
 
     let restored = hydrated_count.load(Ordering::Acquire);
-    if restored > 0 && start.elapsed() < timeout {
-        let flushed = Arc::new(AtomicBool::new(false));
-        let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
-        if mgr.flush_store(Some(&mut flush_cb)) != 0 {
-            while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
-                pump_cef_message_loop();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
+    if restored > 0 {
+        flush_cookie_manager_sync_until(&mgr, start, timeout, false);
     }
     restored
 }
@@ -8881,15 +8839,26 @@ pub fn flush_cookie_store_cef_sync(timeout: std::time::Duration) {
     let Some(mgr) = cookie_manager_get_global_manager(None) else {
         return;
     };
-    let done = Arc::new(AtomicBool::new(false));
-    let mut cb = SingularityCompletionFlag::new(Arc::clone(&done));
-    if mgr.flush_store(Some(&mut cb)) == 0 {
-        return;
-    }
-    let start = std::time::Instant::now();
-    while !done.load(Ordering::Acquire) && start.elapsed() < timeout {
-        pump_cef_message_loop();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    flush_cookie_manager_sync_until(&mgr, std::time::Instant::now(), timeout, false);
+}
+
+fn flush_cookie_manager_sync_until(
+    mgr: &CookieManager,
+    start: std::time::Instant,
+    timeout: std::time::Duration,
+    fallback_async: bool,
+) {
+    if start.elapsed() < timeout {
+        let flushed = Arc::new(AtomicBool::new(false));
+        let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
+        if mgr.flush_store(Some(&mut flush_cb)) != 0 {
+            while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
+                pump_cef_message_loop();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    } else if fallback_async {
+        let _ = mgr.flush_store(None);
     }
 }
 
@@ -9219,34 +9188,31 @@ fn is_valid_cookie_domain_token(dom: &str) -> bool {
         })
 }
 
-/// Deletes all Chromium cookies for `domain` (and its subdomains) via `delete_cookies(url, None)`
-/// plus a subdomain visitor pass, returning the total number of deleted cookies.
-pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Duration) -> u32 {
-    let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if !is_valid_cookie_domain_token(&clean_dom) {
-        return 0;
-    }
-    let Some(mgr) = cookie_manager_get_global_manager(None) else {
-        return 0;
-    };
-
-    let start = std::time::Instant::now();
+fn delete_cookies_for_urls_sync(
+    mgr: &CookieManager,
+    urls: &[String],
+    cookie_name: Option<&str>,
+    start: std::time::Instant,
+    timeout: std::time::Duration,
+) -> usize {
     let cb_deleted = Arc::new(AtomicUsize::new(0));
     let remaining = Arc::new(AtomicUsize::new(1));
     let cb_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let name_cef = cookie_name.map(CefString::from);
 
-    let urls = [
-        format!("https://{}/", clean_dom),
-        format!("http://{}/", clean_dom),
-    ];
-    for u in &urls {
+    for u in urls {
         remaining.fetch_add(1, Ordering::AcqRel);
         let mut cb = SingularityDeleteCookiesNotify::new(
             Arc::clone(&remaining),
             Arc::clone(&cb_deleted),
             Arc::clone(&cb_done),
         );
-        if mgr.delete_cookies(Some(&CefString::from(u.as_str())), None, Some(&mut cb)) == 0 {
+        if mgr.delete_cookies(
+            Some(&CefString::from(u.as_str())),
+            name_cef.as_ref(),
+            Some(&mut cb),
+        ) == 0
+        {
             remaining.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -9260,6 +9226,26 @@ pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Dura
     if let Some(rem) = timeout.checked_sub(start.elapsed()) {
         wait_condvar_flag(&cb_done, rem);
     }
+    cb_deleted.load(Ordering::Acquire)
+}
+
+/// Deletes all Chromium cookies for `domain` (and its subdomains) via `delete_cookies(url, None)`
+/// plus a subdomain visitor pass, returning the total number of deleted cookies.
+pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Duration) -> u32 {
+    let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !is_valid_cookie_domain_token(&clean_dom) {
+        return 0;
+    }
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return 0;
+    };
+
+    let start = std::time::Instant::now();
+    let urls = [
+        format!("https://{}/", clean_dom),
+        format!("http://{}/", clean_dom),
+    ];
+    let cb_deleted = delete_cookies_for_urls_sync(&mgr, &urls, None, start, timeout);
 
     // Subdomain & path sweep for any cookies scoped to `.domain` or `sub.domain`.
     let vis_deleted = Arc::new(AtomicUsize::new(0));
@@ -9280,9 +9266,7 @@ pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Dura
     }
 
     let _ = mgr.flush_store(None);
-    let total = cb_deleted
-        .load(Ordering::Acquire)
-        .saturating_add(vis_deleted.load(Ordering::Acquire));
+    let total = cb_deleted.saturating_add(vis_deleted.load(Ordering::Acquire));
     total.min(u32::MAX as usize) as u32
 }
 
@@ -9314,43 +9298,11 @@ pub fn delete_single_cookie_cef_sync(
     };
 
     let start = std::time::Instant::now();
-    let cb_deleted = Arc::new(AtomicUsize::new(0));
-    let remaining = Arc::new(AtomicUsize::new(1));
-    let cb_done = Arc::new((Mutex::new(false), Condvar::new()));
-
     let urls = [
         format!("https://{}{}", clean_dom, eff_path),
         format!("http://{}{}", clean_dom, eff_path),
     ];
-    let name_cef = CefString::from(clean_name);
-    for u in &urls {
-        remaining.fetch_add(1, Ordering::AcqRel);
-        let mut cb = SingularityDeleteCookiesNotify::new(
-            Arc::clone(&remaining),
-            Arc::clone(&cb_deleted),
-            Arc::clone(&cb_done),
-        );
-        if mgr.delete_cookies(
-            Some(&CefString::from(u.as_str())),
-            Some(&name_cef),
-            Some(&mut cb),
-        ) == 0
-        {
-            remaining.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let (lock, cvar) = &*cb_done;
-        if let Ok(mut finished) = lock.lock() {
-            *finished = true;
-            cvar.notify_all();
-        }
-    }
-    if let Some(rem) = timeout.checked_sub(start.elapsed()) {
-        wait_condvar_flag(&cb_done, rem);
-    }
-
-    let mut total = cb_deleted.load(Ordering::Acquire);
+    let mut total = delete_cookies_for_urls_sync(&mgr, &urls, Some(clean_name), start, timeout);
     if total == 0 {
         if let Some(rem) = timeout.checked_sub(start.elapsed()) {
             let vis_deleted = Arc::new(AtomicUsize::new(0));

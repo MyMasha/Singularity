@@ -498,6 +498,47 @@ fn resolve_system_explorer_exe() -> Option<(std::path::PathBuf, std::path::PathB
     Some((explorer_exe, win_dir))
 }
 
+fn encode_wide_nul(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+fn has_verbatim_unc_prefix(s: &str) -> bool {
+    s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\")
+}
+
+fn shell_execute_open(
+    file: impl AsRef<std::ffi::OsStr>,
+    params: Option<&std::ffi::OsStr>,
+    dir: Option<&std::ffi::OsStr>,
+) -> isize {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    const OP_OPEN_W: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+    let file_w = encode_wide_nul(file);
+    let params_w = params.map(encode_wide_nul);
+    let dir_w = dir.filter(|d| !d.is_empty()).map(encode_wide_nul);
+    unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            OP_OPEN_W.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ref().map_or(core::ptr::null(), Vec::as_ptr),
+            dir_w.as_ref().map_or(core::ptr::null(), Vec::as_ptr),
+            1, // SW_SHOWNORMAL
+        )
+    }
+}
+
 fn verify_local_path_no_symlinks_or_reparse(
     raw_path: &str,
     expect_file: bool,
@@ -508,10 +549,6 @@ fn verify_local_path_no_symlinks_or_reparse(
         || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f || b == b'"')
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
     {
         return Err("Invalid or disallowed download path.".to_string());
     }
@@ -569,7 +606,7 @@ fn verify_local_path_no_symlinks_or_reparse(
     let canon = std::fs::canonicalize(target)
         .map_err(|_| "Unable to resolve canonical download path.".to_string())?;
     let canon_str = canon.to_string_lossy();
-    if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+    if has_verbatim_unc_prefix(&canon_str) {
         return Err("UNC network paths are not permitted.".to_string());
     }
     Ok(canon)
@@ -626,7 +663,7 @@ fn validate_allowed_download_path(
 
 fn strip_win32_verbatim_prefix(canon: &std::path::Path) -> Result<String, String> {
     let canon_str = canon.to_string_lossy();
-    if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+    if has_verbatim_unc_prefix(&canon_str) {
         return Err("UNC network paths are not permitted.".to_string());
     }
     let clean = canon_str.strip_prefix("\\\\?\\").unwrap_or(&canon_str);
@@ -662,47 +699,8 @@ pub fn open_download_file(
     }
     let parent_dir = std::path::Path::new(&clean_path)
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut core::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let file_w: Vec<u16> = std::ffi::OsStr::new(&clean_path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let dir_w: Vec<u16> = std::ffi::OsStr::new(&parent_dir)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let res = unsafe {
-        ShellExecuteW(
-            core::ptr::null_mut(),
-            op.as_ptr(),
-            file_w.as_ptr(),
-            core::ptr::null(),
-            if parent_dir.is_empty() {
-                core::ptr::null()
-            } else {
-                dir_w.as_ptr()
-            },
-            1,
-        )
-    };
+        .map(std::path::Path::as_os_str);
+    let res = shell_execute_open(&clean_path, None, parent_dir);
     if res > 32 {
         Ok(())
     } else {
@@ -721,44 +719,12 @@ pub fn reveal_download_in_explorer_with_allowed(
     let explorer_path = strip_win32_verbatim_prefix(&canon_target)?;
     let (explorer_exe, win_dir) = resolve_system_explorer_exe()
         .ok_or_else(|| "Unable to locate system explorer.exe.".to_string())?;
-
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut core::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let exe: Vec<u16> = explorer_exe
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let dir: Vec<u16> = win_dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let params_str = format!("/select,\"{}\"", explorer_path);
-    let params: Vec<u16> = std::ffi::OsStr::new(&params_str)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let res = unsafe {
-        ShellExecuteW(
-            core::ptr::null_mut(),
-            op.as_ptr(),
-            exe.as_ptr(),
-            params.as_ptr(),
-            dir.as_ptr(),
-            1,
-        )
-    };
+    let res = shell_execute_open(
+        &explorer_exe,
+        Some(std::ffi::OsStr::new(&params_str)),
+        Some(win_dir.as_os_str()),
+    );
     if res > 32 {
         Ok(())
     } else {
@@ -777,44 +743,12 @@ pub fn open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> {
     let clean_dir = strip_win32_verbatim_prefix(&canon)?;
     let (explorer_exe, win_dir) = resolve_system_explorer_exe()
         .ok_or_else(|| "Unable to locate system explorer.exe.".to_string())?;
-
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut core::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let exe: Vec<u16> = explorer_exe
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let dir: Vec<u16> = win_dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let params_str = format!("\"{}\"", clean_dir);
-    let params: Vec<u16> = std::ffi::OsStr::new(&params_str)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let res = unsafe {
-        ShellExecuteW(
-            core::ptr::null_mut(),
-            op.as_ptr(),
-            exe.as_ptr(),
-            params.as_ptr(),
-            dir.as_ptr(),
-            1,
-        )
-    };
+    let res = shell_execute_open(
+        &explorer_exe,
+        Some(std::ffi::OsStr::new(&params_str)),
+        Some(win_dir.as_os_str()),
+    );
     if res > 32 {
         Ok(())
     } else {
@@ -1078,37 +1012,7 @@ pub(super) fn launch_external_protocol_url_win32(url: &str) -> Result<(), String
         ));
     }
 
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut core::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let uri_w: Vec<u16> = std::ffi::OsStr::new(trimmed)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let res = unsafe {
-        ShellExecuteW(
-            core::ptr::null_mut(),
-            op.as_ptr(),
-            uri_w.as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
+    let res = shell_execute_open(trimmed, None, None);
     if res > 32 {
         Ok(())
     } else {
@@ -1120,48 +1024,31 @@ pub(super) fn launch_external_protocol_url_win32(url: &str) -> Result<(), String
 
 /// Read-only local detection of the desktop Mullvad VPN application on the host PC.
 pub fn detect_local_mullvad_vpn() -> (bool, Option<String>) {
-    #[cfg(target_os = "windows")]
-    {
-        let mut bases: Vec<std::path::PathBuf> = Vec::with_capacity(3);
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            if !pf.trim().is_empty() {
-                bases.push(std::path::PathBuf::from(pf));
-            }
+    let mut bases: Vec<std::path::PathBuf> = Vec::with_capacity(3);
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        if !pf.trim().is_empty() {
+            bases.push(std::path::PathBuf::from(pf));
         }
-        if bases.is_empty() {
-            bases.push(std::path::PathBuf::from(r"C:\Program Files"));
-        }
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            if !pf86.trim().is_empty() {
-                bases.push(std::path::PathBuf::from(pf86));
-            }
-        }
-        for base in bases {
-            let cli = base.join("Mullvad VPN").join("resources").join("mullvad.exe");
-            if cli.is_file() {
-                return (true, Some(cli.to_string_lossy().into_owned()));
-            }
-            let gui = base.join("Mullvad VPN").join("Mullvad VPN.exe");
-            if gui.is_file() {
-                return (true, Some(gui.to_string_lossy().into_owned()));
-            }
-        }
-        (false, None)
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for candidate in [
-            "/usr/bin/mullvad",
-            "/usr/local/bin/mullvad",
-            "/Applications/Mullvad VPN.app/Contents/Resources/mullvad",
-        ] {
-            let p = std::path::Path::new(candidate);
-            if p.is_file() {
-                return (true, Some(candidate.to_string()));
-            }
-        }
-        (false, None)
+    if bases.is_empty() {
+        bases.push(std::path::PathBuf::from(r"C:\Program Files"));
     }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        if !pf86.trim().is_empty() {
+            bases.push(std::path::PathBuf::from(pf86));
+        }
+    }
+    for base in bases {
+        let cli = base.join("Mullvad VPN").join("resources").join("mullvad.exe");
+        if cli.is_file() {
+            return (true, Some(cli.to_string_lossy().into_owned()));
+        }
+        let gui = base.join("Mullvad VPN").join("Mullvad VPN.exe");
+        if gui.is_file() {
+            return (true, Some(gui.to_string_lossy().into_owned()));
+        }
+    }
+    (false, None)
 }
 
 pub(super) fn get_win32_cursor_pos() -> (i32, i32) {
@@ -1239,35 +1126,41 @@ pub(super) fn is_win32_focus_inside_popup(popup_hwnd: *mut core::ffi::c_void) ->
     }
 }
 
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut core::ffi::c_void,
+    h_instance: *mut core::ffi::c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const core::ffi::c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut core::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+fn wide_buf_to_nonempty_string(buf: &[u16]) -> Option<String> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
 /// Opens the native Windows file chooser filtered for `manifest.json`, `.crx`, and `.zip`.
 /// Runs with a null owner HWND on a worker thread to avoid cross-thread modal input deadlocks.
 pub(super) fn pick_win32_extension_file() -> Option<String> {
-    #[repr(C)]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: *mut core::ffi::c_void,
-        h_instance: *mut core::ffi::c_void,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: *const core::ffi::c_void,
-        lp_template_name: *const u16,
-        pv_reserved: *mut core::ffi::c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
@@ -1313,15 +1206,10 @@ pub(super) fn pick_win32_extension_file() -> Option<String> {
         flags_ex: 0,
     };
 
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
         return None;
     }
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    if len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&file_buf[..len]))
+    wide_buf_to_nonempty_string(&file_buf)
 }
 
 /// Opens the native Windows Save As dialog (`GetSaveFileNameW`) with the specified default filename,
@@ -1333,32 +1221,6 @@ pub(super) fn pick_save_file_dialog(
     filter_pattern: &str,
     default_ext: &str,
 ) -> Option<String> {
-    #[repr(C)]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: *mut core::ffi::c_void,
-        h_instance: *mut core::ffi::c_void,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: *const core::ffi::c_void,
-        lp_template_name: *const u16,
-        pv_reserved: *mut core::ffi::c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
@@ -1370,8 +1232,9 @@ pub(super) fn pick_save_file_dialog(
 
     let clean_label: String = filter_label.chars().filter(|&c| c != '\0').collect();
     let clean_pattern: String = filter_pattern.chars().filter(|&c| c != '\0').collect();
-    let filter_str = format!("{}\0{}\0\0", clean_label, clean_pattern);
-    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let filter: Vec<u16> = format!("{}\0{}\0\0", clean_label, clean_pattern)
+        .encode_utf16()
+        .collect();
 
     let clean_ext: String = default_ext
         .trim()
@@ -1422,8 +1285,7 @@ pub(super) fn pick_save_file_dialog(
         n_max_file_title: 0,
         lpstr_initial_dir: initial_dir_w
             .as_ref()
-            .map(|v| v.as_ptr())
-            .unwrap_or(std::ptr::null()),
+            .map_or(std::ptr::null(), Vec::as_ptr),
         lpstr_title: title.as_ptr(),
         flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
         n_file_offset: 0,
@@ -1441,15 +1303,10 @@ pub(super) fn pick_save_file_dialog(
         flags_ex: 0,
     };
 
-    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
-    if ok == 0 {
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
         return None;
     }
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    if len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&file_buf[..len]))
+    wide_buf_to_nonempty_string(&file_buf)
 }
 
 #[repr(C)]
@@ -1464,8 +1321,7 @@ struct Win32BrowseInfoW {
     i_image: i32,
 }
 
-/// Opens the native Windows folder chooser for an unpacked Chrome extension directory.
-pub(super) fn pick_win32_extension_folder() -> Option<String> {
+fn run_win32_browse_for_folder(bi: &mut Win32BrowseInfoW) -> Option<String> {
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
@@ -1481,12 +1337,39 @@ pub(super) fn pick_win32_extension_folder() -> Option<String> {
         ) -> i32;
     }
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
-    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
-    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
-    const BIF_NONEWFOLDERBUTTON: u32 = 0x0200;
 
     let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
     let com_inited = hr == 0 || hr == 1;
+
+    let result = unsafe {
+        let pidl = SHBrowseForFolderW(bi);
+        if pidl.is_null() {
+            None
+        } else {
+            let mut path_buf = vec![0u16; 1024];
+            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+            CoTaskMemFree(pidl);
+            if ok != 0 {
+                wide_buf_to_nonempty_string(&path_buf)
+            } else {
+                None
+            }
+        }
+    };
+
+    if com_inited {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// Opens the native Windows folder chooser for an unpacked Chrome extension directory.
+pub(super) fn pick_win32_extension_folder() -> Option<String> {
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+    const BIF_NONEWFOLDERBUTTON: u32 = 0x0200;
 
     let title: Vec<u16> =
         "Select Unpacked Chrome Extension Folder (containing manifest.json)\0"
@@ -1503,37 +1386,7 @@ pub(super) fn pick_win32_extension_folder() -> Option<String> {
         lparam: 0,
         i_image: 0,
     };
-
-    let result = unsafe {
-        let pidl = SHBrowseForFolderW(&mut bi);
-        if pidl.is_null() {
-            None
-        } else {
-            let mut path_buf = vec![0u16; 1024];
-            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
-            CoTaskMemFree(pidl);
-            if ok != 0 {
-                let len = path_buf
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(path_buf.len());
-                if len > 0 {
-                    Some(String::from_utf16_lossy(&path_buf[..len]))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    };
-
-    if com_inited {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    result
+    run_win32_browse_for_folder(&mut bi)
 }
 
 /// Opens the full native Windows folder browser for selecting or creating a download directory
@@ -1544,20 +1397,6 @@ pub fn pick_win32_downloads_folder(
     _owner_hwnd: isize,
     initial_dir: Option<&str>,
 ) -> Option<String> {
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
-        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
-        fn CoUninitialize();
-    }
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHBrowseForFolderW(lpbi: *mut Win32BrowseInfoW) -> *mut core::ffi::c_void;
-        fn SHGetPathFromIDListW(
-            pidl: *const core::ffi::c_void,
-            psz_path: *mut u16,
-        ) -> i32;
-    }
     #[link(name = "user32")]
     extern "system" {
         fn SendMessageW(
@@ -1568,7 +1407,6 @@ pub fn pick_win32_downloads_folder(
         ) -> isize;
     }
 
-    const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
     const BIF_EDITBOX: u32 = 0x0010;
     const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
@@ -1587,9 +1425,6 @@ pub fn pick_win32_downloads_folder(
         0
     }
 
-    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
-    let com_inited = hr == 0 || hr == 1;
-
     let title: Vec<u16> = "Select Downloads Folder\0".encode_utf16().collect();
     let initial_wide: Option<Vec<u16>> = initial_dir
         .map(str::trim)
@@ -1606,48 +1441,11 @@ pub fn pick_win32_downloads_folder(
         psz_display_name: display_buf.as_mut_ptr(),
         lpsz_title: title.as_ptr(),
         ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
-        lpfn: if initial_wide.is_some() {
-            Some(browse_init_cb)
-        } else {
-            None
-        },
-        lparam: initial_wide
-            .as_ref()
-            .map(|v| v.as_ptr() as isize)
-            .unwrap_or(0),
+        lpfn: initial_wide.as_ref().map(|_| browse_init_cb as _),
+        lparam: initial_wide.as_ref().map_or(0, |v| v.as_ptr() as isize),
         i_image: 0,
     };
-
-    let result = unsafe {
-        let pidl = SHBrowseForFolderW(&mut bi);
-        if pidl.is_null() {
-            None
-        } else {
-            let mut path_buf = vec![0u16; 1024];
-            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
-            CoTaskMemFree(pidl);
-            if ok != 0 {
-                let len = path_buf
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(path_buf.len());
-                if len > 0 {
-                    Some(String::from_utf16_lossy(&path_buf[..len]))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    };
-
-    if com_inited {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    result
+    run_win32_browse_for_folder(&mut bi)
 }
 
 // ============================================================================
@@ -2549,7 +2347,10 @@ impl NativeToastOverlay {
                         core::slice::from_raw_parts_mut(txt_bits_ptr as *mut u32, pixel_count);
                     txt_pixels.fill(0);
 
-                    let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                    const FONT_FACE_W: [u16; 9] = [
+                        b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16,
+                        b' ' as u16, b'U' as u16, b'I' as u16, 0,
+                    ];
                     let font_height = -((13.5 * scale).round() as i32).max(12);
                     let hfont = CreateFontW(
                         font_height,
@@ -2565,7 +2366,7 @@ impl NativeToastOverlay {
                         CLIP_DEFAULT_PRECIS,
                         ANTIALIASED_QUALITY,
                         FF_SWISS,
-                        font_face.as_ptr(),
+                        FONT_FACE_W.as_ptr(),
                     );
                     let old_font = if !hfont.is_null() {
                         SelectObject(txt_dc, hfont)
@@ -2621,15 +2422,13 @@ impl NativeToastOverlay {
                     }
 
                     // Composite anti-aliased text coverage mask over card pixels
-                    for i in 0..pixel_count {
-                        let m = txt_pixels[i];
+                    for (dst, &m) in pixels.iter_mut().zip(txt_pixels.iter()) {
                         if m != 0 {
-                            let r = ((m >> 16) & 0xFF) as u8;
-                            let g = ((m >> 8) & 0xFF) as u8;
-                            let b = (m & 0xFF) as u8;
-                            let cov = r.max(g).max(b);
+                            let cov = (((m >> 16) & 0xFF) as u8)
+                                .max(((m >> 8) & 0xFF) as u8)
+                                .max((m & 0xFF) as u8);
                             if cov > 0 {
-                                pixels[i] = blend_src_over_pm(pixels[i], 246, 246, 249, cov);
+                                *dst = blend_src_over_pm(*dst, 246, 246, 249, cov);
                             }
                         }
                     }
@@ -2690,7 +2489,6 @@ impl NativeToastOverlay {
     }
 }
 
-#[cfg(target_os = "windows")]
 impl Drop for NativeToastOverlay {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
@@ -2708,36 +2506,6 @@ impl Drop for NativeToastOverlay {
             }
             self.hwnd = core::ptr::null_mut();
         }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub struct NativeToastOverlay;
-
-#[cfg(not(target_os = "windows"))]
-impl NativeToastOverlay {
-    pub fn new(_owner_hwnd: isize) -> Self {
-        Self
-    }
-    pub fn show(
-        &mut self,
-        _msg: &str,
-        _duration_ms: u64,
-        _surface_mode: &str,
-        _action: Option<(String, String)>,
-    ) {
-    }
-    pub fn reposition(&mut self, _owner_hwnd: isize) {}
-    pub fn set_owner_minimized(&mut self, _minimized: bool) {}
-    pub fn tick(&mut self, _owner_hwnd: isize) -> bool {
-        false
-    }
-    pub fn is_active(&self) -> bool {
-        false
-    }
-    pub fn dismiss(&mut self) {}
-    pub fn take_clicked_action(&mut self) -> Option<(String, String)> {
-        None
     }
 }
 

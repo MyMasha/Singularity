@@ -273,6 +273,67 @@ pub(super) fn perform_tab_go_back(
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     download_resolver: &CefDownloadResolver,
 ) {
+    perform_tab_history_step(
+        win_id,
+        st,
+        bind_port,
+        is_private,
+        enable_widevine_drm,
+        root_dir,
+        incognito_ctx,
+        drm_web_context,
+        proxy,
+        shared_shell,
+        download_resolver,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn perform_tab_go_forward(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    bind_port: u16,
+    is_private: bool,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+) {
+    perform_tab_history_step(
+        win_id,
+        st,
+        bind_port,
+        is_private,
+        enable_widevine_drm,
+        root_dir,
+        incognito_ctx,
+        drm_web_context,
+        proxy,
+        shared_shell,
+        download_resolver,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_tab_history_step(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    bind_port: u16,
+    is_private: bool,
+    enable_widevine_drm: bool,
+    root_dir: &Path,
+    incognito_ctx: &mut Option<cef::RequestContext>,
+    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
+    proxy: &EventLoopProxy<WinEvent>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+    forward: bool,
+) {
     let now = std::time::Instant::now();
     if st
         .last_nav_at
@@ -298,12 +359,29 @@ pub(super) fn perform_tab_go_back(
         );
         return;
     }
+    let advance_nav = |nav: &mut TabNavHistory| {
+        if forward {
+            if nav.index + 1 < nav.entries.len() {
+                nav.index += 1;
+                nav.pending_traversal_at = Some(now);
+            }
+        } else if nav.index > 0 {
+            nav.index -= 1;
+            nav.pending_traversal_at = Some(now);
+        }
+    };
+
     if st.web_visible {
         if let Some(b) = st.tab_browsers.get(&tid) {
-            if b.go_back() {
+            let stepped = if forward { b.go_forward() } else { b.go_back() };
+            if stepped {
                 if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
                     nav.pending_traversal_at = Some(now);
-                    if nav.index > 0 {
+                    if forward {
+                        if nav.index + 1 < nav.entries.len() {
+                            nav.index += 1;
+                        }
+                    } else if nav.index > 0 {
                         nav.index -= 1;
                     }
                 }
@@ -316,7 +394,9 @@ pub(super) fn perform_tab_go_back(
     // Fallback via per-tab URL history stack (handles returning to New Tab, RAM-unloaded
     // tabs whose Chromium NavigationController reset, and restored sessions).
     let peek_target = st.tab_nav_history.get(&tid).and_then(|nav| {
-        if nav.index > 0 {
+        if forward {
+            nav.entries.get(nav.index + 1).cloned()
+        } else if nav.index > 0 {
             nav.entries.get(nav.index - 1).cloned()
         } else {
             None
@@ -325,41 +405,40 @@ pub(super) fn perform_tab_go_back(
 
     if let Some(target_url) = peek_target {
         if target_url.is_empty() {
-            if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
-                if nav.index > 0 {
-                    nav.index -= 1;
-                    nav.pending_traversal_at = Some(now);
+            if !forward {
+                if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
+                    advance_nav(nav);
                 }
-            }
-            // Smoothly step back to the New Tab page while preserving forward history!
-            if let Some(old) = st.tab_browsers.remove(&tid) {
-                if old.is_drm() {
-                    old.close_force();
+                // Smoothly step back to the New Tab page while preserving forward history!
+                if let Some(old) = st.tab_browsers.remove(&tid) {
+                    if old.is_drm() {
+                        old.close_force();
+                    }
+                    drop(old);
                 }
-                drop(old);
+                st.layout_cache.invalidate_tab(Some(tid));
+                st.loading_tabs.remove(&tid);
+                st.tab_is_loading.remove(&tid);
+                st.web_visible = false;
+                st.sync_layout();
+                let (can_back, can_fwd) = st
+                    .tab_nav_history
+                    .get(&tid)
+                    .map(|h| (h.can_go_back(), h.can_go_forward()))
+                    .unwrap_or((false, true));
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &UiNavToHomeSync {
+                        tab_id: tid,
+                        nav_to_home: true,
+                        drm_engine: false,
+                        drm_service: None,
+                        can_go_back: can_back,
+                        can_go_forward: can_fwd,
+                        ram_active_count: st.tab_browsers.len(),
+                    },
+                );
             }
-            st.layout_cache.invalidate_tab(Some(tid));
-            st.loading_tabs.remove(&tid);
-            st.tab_is_loading.remove(&tid);
-            st.web_visible = false;
-            st.sync_layout();
-            let (can_back, can_fwd) = st
-                .tab_nav_history
-                .get(&tid)
-                .map(|h| (h.can_go_back(), h.can_go_forward()))
-                .unwrap_or((false, true));
-            emit_ui_sync(
-                &st.ui_browser,
-                &UiNavToHomeSync {
-                    tab_id: tid,
-                    nav_to_home: true,
-                    drm_engine: false,
-                    drm_service: None,
-                    can_go_back: can_back,
-                    can_go_forward: can_fwd,
-                    ram_active_count: st.tab_browsers.len(),
-                },
-            );
         } else {
             let scrubbed_target = match check_navigation_policy(&target_url, shared_shell) {
                 Ok(u) => u,
@@ -377,14 +456,10 @@ pub(super) fn perform_tab_go_back(
                 }
             };
             if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
-                if nav.index > 0 {
-                    nav.index -= 1;
-                    nav.pending_traversal_at = Some(now);
-                }
+                advance_nav(nav);
             }
             st.web_visible = true;
-            let want_drm =
-                should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
+            let want_drm = should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
             let needs_swap = st
                 .tab_browsers
                 .get(&tid)
@@ -458,172 +533,11 @@ pub(super) fn perform_tab_go_back(
     // Last-resort SPA safety net for client-side hash/pushState history
     if st.web_visible {
         if let Some(b) = st.tab_browsers.get(&tid) {
-            b.evaluate_script("if (window.history && window.history.length > 1) window.history.back();");
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn perform_tab_go_forward(
-    win_id: WindowId,
-    st: &mut BrowserWindowState,
-    bind_port: u16,
-    is_private: bool,
-    enable_widevine_drm: bool,
-    root_dir: &Path,
-    incognito_ctx: &mut Option<cef::RequestContext>,
-    drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
-    proxy: &EventLoopProxy<WinEvent>,
-    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
-    download_resolver: &CefDownloadResolver,
-) {
-    let now = std::time::Instant::now();
-    if st
-        .last_nav_at
-        .map(|t| now.duration_since(t) < Duration::from_millis(120))
-        .unwrap_or(false)
-    {
-        return;
-    }
-    st.last_nav_at = Some(now);
-    st.close_ext_popup();
-    st.hide_floating_popover();
-
-    let tid = st.active_tab_id;
-    if let Some(reason) = check_killswitch_global_block(shared_shell) {
-        emit_ui_sync(
-            &st.ui_browser,
-            &UiNavBlockedSync {
-                tab_id: Some(tid),
-                nav_blocked: true,
-                url: None,
-                reason: &reason,
-            },
-        );
-        return;
-    }
-    if st.web_visible {
-        if let Some(b) = st.tab_browsers.get(&tid) {
-            if b.go_forward() {
-                if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
-                    nav.pending_traversal_at = Some(now);
-                    if nav.index + 1 < nav.entries.len() {
-                        nav.index += 1;
-                    }
-                }
-                emit_tab_nav_state(st, tid);
-                return;
-            }
-        }
-    }
-
-    let peek_target = st.tab_nav_history.get(&tid).and_then(|nav| {
-        if nav.index + 1 < nav.entries.len() {
-            nav.entries.get(nav.index + 1).cloned()
-        } else {
-            None
-        }
-    });
-
-    if let Some(target_url) = peek_target {
-        if !target_url.is_empty() {
-            let scrubbed_target = match check_navigation_policy(&target_url, shared_shell) {
-                Ok(u) => u,
-                Err(reason) => {
-                    emit_ui_sync(
-                        &st.ui_browser,
-                        &UiNavBlockedSync {
-                            tab_id: Some(tid),
-                            nav_blocked: true,
-                            url: Some(&target_url),
-                            reason: &reason,
-                        },
-                    );
-                    return;
-                }
-            };
-            if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
-                if nav.index + 1 < nav.entries.len() {
-                    nav.index += 1;
-                    nav.pending_traversal_at = Some(now);
-                }
-            }
-            st.web_visible = true;
-            let want_drm =
-                should_tab_use_drm(st, tid, &scrubbed_target, enable_widevine_drm);
-            let needs_swap = st
-                .tab_browsers
-                .get(&tid)
-                .map(|existing| existing.is_drm() != want_drm)
-                .unwrap_or(false);
-            if needs_swap {
-                if let Some(old) = st.tab_browsers.remove(&tid) {
-                    if old.is_drm() {
-                        old.close_force();
-                    }
-                    drop(old);
-                }
-                st.layout_cache.invalidate_tab(Some(tid));
-            }
-            if let Some(existing) = st.tab_browsers.get(&tid) {
-                existing.load_url(&scrubbed_target);
-                emit_ui_sync(
-                    &st.ui_browser,
-                    &UiDrmEngineSync {
-                        tab_id: tid,
-                        drm_engine: existing.is_drm(),
-                        drm_service: Some(if existing.is_drm() {
-                            crate::drm_webview::drm_service_label(&scrubbed_target)
-                        } else {
-                            None
-                        }),
-                        drm_fallback: None,
-                    },
-                );
+            b.evaluate_script(if forward {
+                "if (window.history && window.history.length > 1) window.history.forward();"
             } else {
-                spawn_content_tab(
-                    win_id,
-                    st,
-                    tid,
-                    &scrubbed_target,
-                    bind_port,
-                    is_private,
-                    enable_widevine_drm,
-                    root_dir,
-                    incognito_ctx,
-                    drm_web_context,
-                    None,
-                    None,
-                    false,
-                    proxy,
-                    shared_shell,
-                    download_resolver,
-                );
-            }
-            st.sync_layout();
-            if !st.overlay_open {
-                if let Some(b) = st.tab_browsers.get(&tid) {
-                    b.focus();
-                }
-            }
-            emit_ui_sync(
-                &st.ui_browser,
-                &UiNavRestoreWebSync {
-                    tab_id: tid,
-                    url: &scrubbed_target,
-                    nav_restore_web: true,
-                    ram_active_count: st.tab_browsers.len(),
-                },
-            );
-            st.tab_last_urls.insert(tid, scrubbed_target);
-            emit_tab_nav_state(st, tid);
-        }
-        return;
-    }
-
-    if st.web_visible {
-        if let Some(b) = st.tab_browsers.get(&tid) {
-            b.evaluate_script("if (window.history && window.history.length > 1) window.history.forward();");
+                "if (window.history && window.history.length > 1) window.history.back();"
+            });
         }
     }
 }
@@ -677,16 +591,17 @@ pub(super) fn apply_site_zoom_for_url(
     let Ok((host, _)) = parse_http_url_authority(url) else {
         return;
     };
-    let prev_host = st.tab_last_zoom_hosts.get(&tab_id).cloned();
-    let host_changed = prev_host.as_deref() != Some(host.as_str());
+    let (had_prev, host_changed) = match st.tab_last_zoom_hosts.get(&tab_id) {
+        Some(prev) => (true, prev.as_str() != host.as_str()),
+        None => (false, true),
+    };
     let saved_pct = shared_shell
         .lock()
         .ok()
         .and_then(|s| s.customization.site_zoom(&host));
     if host_changed {
         st.tab_last_zoom_hosts.insert(tab_id, host);
-        let should_sync = saved_pct.is_some() || prev_host.is_some();
-        if should_sync {
+        if saved_pct.is_some() || had_prev {
             let target_pct = saved_pct.unwrap_or(100);
             if let Some(b) = st.tab_browsers.get(&tab_id) {
                 b.set_zoom_level(pct_to_cef_zoom(target_pct));

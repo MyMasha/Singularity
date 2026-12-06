@@ -877,114 +877,10 @@ impl TabBrowser {
         matches!(self, Self::Drm(_))
     }
 
-    pub(super) fn cache_hwnd(&self, hwnd: isize) {
-        if let Self::Cef(b) = self {
-            b.cache_hwnd(hwnd);
-        }
-    }
-
     pub(super) fn hwnd(&self) -> *mut core::ffi::c_void {
         match self {
             Self::Cef(b) => b.hwnd(),
             Self::Drm(_) => core::ptr::null_mut(),
-        }
-    }
-
-    pub(super) fn set_bounds(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
-        match self {
-            Self::Cef(b) => b.set_bounds(x, y, w, h),
-            Self::Drm(d) => d.set_bounds(x, y, w, h),
-        }
-    }
-
-    pub(super) fn set_visible(&self, vis: bool) -> bool {
-        match self {
-            Self::Cef(b) => b.set_visible(vis),
-            Self::Drm(d) => d.set_visible(vis),
-        }
-    }
-
-    pub(super) fn focus(&self) {
-        match self {
-            Self::Cef(b) => b.focus(),
-            Self::Drm(d) => d.focus(),
-        }
-    }
-
-    pub(super) fn load_url(&self, url: &str) {
-        match self {
-            Self::Cef(b) => b.load_url(url),
-            Self::Drm(d) => d.load_url(url),
-        }
-    }
-
-    pub(super) fn url(&self) -> Option<String> {
-        match self {
-            Self::Cef(b) => b.url(),
-            Self::Drm(d) => d.url(),
-        }
-    }
-
-    pub(super) fn evaluate_script(&self, js: &str) {
-        match self {
-            Self::Cef(b) => b.evaluate_script(js),
-            Self::Drm(d) => d.evaluate_script(js),
-        }
-    }
-
-    pub(super) fn reload(&self) {
-        match self {
-            Self::Cef(b) => b.reload(),
-            Self::Drm(d) => d.reload(),
-        }
-    }
-
-    pub(super) fn can_go_back(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.can_go_back(),
-            Self::Drm(d) => d.can_go_back(),
-        }
-    }
-
-    pub(super) fn can_go_forward(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.can_go_forward(),
-            Self::Drm(d) => d.can_go_forward(),
-        }
-    }
-
-    pub(super) fn go_back(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.go_back(),
-            Self::Drm(d) => d.go_back(),
-        }
-    }
-
-    pub(super) fn go_forward(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.go_forward(),
-            Self::Drm(d) => d.go_forward(),
-        }
-    }
-
-    pub(super) fn zoom_step(&self, delta: f64) -> i32 {
-        match self {
-            Self::Cef(b) => b.zoom_step(delta),
-            Self::Drm(d) => d.zoom_step(delta),
-        }
-    }
-
-    pub(super) fn zoom_reset(&self) -> i32 {
-        match self {
-            Self::Cef(b) => b.zoom_reset(),
-            Self::Drm(d) => d.zoom_reset(),
-        }
-    }
-
-    pub(super) fn set_zoom_level(&self, zoom_level: f64) {
-        match self {
-            Self::Cef(b) => b.set_zoom_level(zoom_level),
-            Self::Drm(d) => d.set_zoom_level(zoom_level),
         }
     }
 
@@ -997,14 +893,11 @@ impl TabBrowser {
         }
     }
 
-    pub(super) fn is_audio_muted(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.is_audio_muted(),
-            Self::Drm(d) => d.is_audio_muted(),
-        }
-    }
-
-    pub(super) fn open_devtools(&self, parent_hwnd: Option<isize>, rect: Option<(i32, i32, u32, u32)>) {
+    pub(super) fn open_devtools(
+        &self,
+        parent_hwnd: Option<isize>,
+        rect: Option<(i32, i32, u32, u32)>,
+    ) {
         match self {
             Self::Cef(b) => b.show_dev_tools(parent_hwnd, rect, None),
             Self::Drm(d) => d.open_devtools(),
@@ -1018,18 +911,6 @@ impl TabBrowser {
         }
     }
 
-    pub(super) fn exec_edit_command(&self, cmd: &str) {
-        if let Self::Cef(b) = self {
-            b.exec_edit_command(cmd);
-        }
-    }
-
-    pub(super) fn start_download(&self, url: &str) {
-        if let Self::Cef(b) = self {
-            b.start_download(url);
-        }
-    }
-
     pub(super) fn close_devtools(&self) {
         if let Self::Cef(b) = self {
             b.close_dev_tools();
@@ -1037,10 +918,7 @@ impl TabBrowser {
     }
 
     pub(super) fn has_devtools(&self) -> bool {
-        match self {
-            Self::Cef(b) => b.has_dev_tools(),
-            Self::Drm(_) => false,
-        }
+        matches!(self, Self::Cef(b) if b.has_dev_tools())
     }
 
     pub(super) fn autofill_credentials_main_frame(
@@ -1055,40 +933,10 @@ impl TabBrowser {
         }
     }
 
-    pub(super) fn find(&self, text: &str, forward: bool, match_case: bool, find_next: bool) {
-        if let Self::Cef(b) = self {
-            b.find(text, forward, match_case, find_next);
-        }
-    }
-
-    pub(super) fn stop_finding(&self, clear_selection: bool) {
-        if let Self::Cef(b) = self {
-            b.stop_finding(clear_selection);
-        }
-    }
-
     pub(super) fn print(&self) {
         match self {
             Self::Cef(b) => b.print(),
             Self::Drm(d) => d.evaluate_script("window.print()"),
-        }
-    }
-
-    pub(super) fn print_to_pdf(&self, path: &std::path::Path) {
-        if let Self::Cef(b) = self {
-            b.print_to_pdf(path);
-        }
-    }
-
-    pub(super) fn request_page_html_snapshot(&self, request_id: &str) {
-        if let Self::Cef(b) = self {
-            b.request_page_html_snapshot(request_id);
-        }
-    }
-
-    pub(super) fn view_source(&self) {
-        if let Self::Cef(b) = self {
-            b.view_source();
         }
     }
 
@@ -1098,18 +946,62 @@ impl TabBrowser {
             Self::Drm(d) => d.reload(),
         }
     }
+}
 
-    pub(super) fn stop_load(&self) {
-        if let Self::Cef(b) = self {
-            b.stop_load();
+macro_rules! impl_tab_browser_delegates {
+    (
+        both { $( $fn_both:ident ( $( $arg_b:ident : $ty_b:ty ),* ) $( -> $ret_b:ty )? ; )* }
+        cef_only { $( $fn_cef:ident ( $( $arg_c:ident : $ty_c:ty ),* ) ; )* }
+    ) => {
+        impl TabBrowser {
+            $(
+                pub(super) fn $fn_both(&self, $( $arg_b : $ty_b ),* ) $( -> $ret_b )? {
+                    match self {
+                        Self::Cef(b) => b.$fn_both($( $arg_b ),*),
+                        Self::Drm(d) => d.$fn_both($( $arg_b ),*),
+                    }
+                }
+            )*
+            $(
+                pub(super) fn $fn_cef(&self, $( $arg_c : $ty_c ),* ) {
+                    if let Self::Cef(b) = self {
+                        b.$fn_cef($( $arg_c ),*);
+                    }
+                }
+            )*
         }
+    };
+}
+
+impl_tab_browser_delegates! {
+    both {
+        set_bounds(x: i32, y: i32, w: u32, h: u32) -> bool;
+        set_visible(vis: bool) -> bool;
+        focus();
+        load_url(url: &str);
+        url() -> Option<String>;
+        evaluate_script(js: &str);
+        reload();
+        can_go_back() -> bool;
+        can_go_forward() -> bool;
+        go_back() -> bool;
+        go_forward() -> bool;
+        zoom_step(delta: f64) -> i32;
+        zoom_reset() -> i32;
+        set_zoom_level(zoom_level: f64);
+        is_audio_muted() -> bool;
+        close_force();
     }
-
-    pub(super) fn close_force(&self) {
-        match self {
-            Self::Cef(b) => b.close_force(),
-            Self::Drm(d) => d.close_force(),
-        }
+    cef_only {
+        cache_hwnd(hwnd: isize);
+        exec_edit_command(cmd: &str);
+        start_download(url: &str);
+        find(text: &str, forward: bool, match_case: bool, find_next: bool);
+        stop_finding(clear_selection: bool);
+        print_to_pdf(path: &std::path::Path);
+        request_page_html_snapshot(request_id: &str);
+        view_source();
+        stop_load();
     }
 }
 
@@ -1603,30 +1495,25 @@ impl BrowserWindowState {
         }
         self.last_captured_geometry.set(Some(snapshot));
 
+        let apply_geom = |g: &mut WindowGeometry| {
+            g.maximized = is_max;
+            if !is_max {
+                if let Some((px, py)) = snapshot.1 {
+                    g.pos_x = Some(px);
+                    g.pos_y = Some(py);
+                }
+                g.width = Some(snapshot.2);
+                g.height = Some(snapshot.3);
+            }
+        };
         if let Ok(mut map) = server_cfg.window_sessions.lock() {
             if let Some(sess) = map.get_mut(&self.session_id) {
-                sess.geometry.maximized = is_max;
-                if !is_max {
-                    if let Some((px, py)) = snapshot.1 {
-                        sess.geometry.pos_x = Some(px);
-                        sess.geometry.pos_y = Some(py);
-                    }
-                    sess.geometry.width = Some(snapshot.2);
-                    sess.geometry.height = Some(snapshot.3);
-                }
+                apply_geom(&mut sess.geometry);
             }
         }
         if let Ok(mut shell) = shared_shell.lock() {
             if shell.roaming.window_id() == self.session_id {
-                shell.roaming.window_geometry.maximized = is_max;
-                if !is_max {
-                    if let Some((px, py)) = snapshot.1 {
-                        shell.roaming.window_geometry.pos_x = Some(px);
-                        shell.roaming.window_geometry.pos_y = Some(py);
-                    }
-                    shell.roaming.window_geometry.width = Some(snapshot.2);
-                    shell.roaming.window_geometry.height = Some(snapshot.3);
-                }
+                apply_geom(&mut shell.roaming.window_geometry);
             }
         }
     }
@@ -1852,8 +1739,9 @@ if (video.paused) {
 })();"##;
 
 pub(super) fn build_media_control_script(action: &str, value: Option<f64>) -> Option<String> {
-    let body = match action {
-        "toggle" => r#"
+    use std::borrow::Cow;
+    let body: Cow<'static, str> = match action {
+        "toggle" => Cow::Borrowed(r#"
 if (typeof window.__singularityUnlockStartPaused === "function") { try { window.__singularityUnlockStartPaused(); } catch (_) {} }
 if (media.paused) {
   if (player && typeof player.playVideo === "function") { try { player.playVideo(); } catch (_) {} }
@@ -1862,17 +1750,17 @@ if (media.paused) {
   if (player && typeof player.pauseVideo === "function") { try { player.pauseVideo(); } catch (_) {} }
   else { try { media.pause(); } catch (_) {} }
 }
-"#.to_string(),
-        "play" => r#"
+"#),
+        "play" => Cow::Borrowed(r#"
 if (typeof window.__singularityUnlockStartPaused === "function") { try { window.__singularityUnlockStartPaused(); } catch (_) {} }
 if (player && typeof player.playVideo === "function") { try { player.playVideo(); } catch (_) {} }
 else { try { const p = media.play(); if (p && p.catch) p.catch(function(){}); } catch (_) {} }
-"#.to_string(),
-        "pause" => r#"
+"#),
+        "pause" => Cow::Borrowed(r#"
 if (player && typeof player.pauseVideo === "function") { try { player.pauseVideo(); } catch (_) {} }
 else { try { media.pause(); } catch (_) {} }
-"#.to_string(),
-        "replay" => r#"
+"#),
+        "replay" => Cow::Borrowed(r#"
 if (typeof window.__singularityUnlockStartPaused === "function") { try { window.__singularityUnlockStartPaused(); } catch (_) {} }
 if (player && typeof player.seekTo === "function") {
   try { player.seekTo(0, true); } catch (_) {}
@@ -1880,11 +1768,11 @@ if (player && typeof player.seekTo === "function") {
 } else {
   try { media.currentTime = 0; const p = media.play(); if (p && p.catch) p.catch(function(){}); } catch (_) {}
 }
-"#.to_string(),
+"#),
         "seek_rel" => {
             let delta = value.unwrap_or(0.0);
             let clamped = if delta.is_finite() { delta.clamp(-600.0, 600.0) } else { 0.0 };
-            format!(
+            Cow::Owned(format!(
                 r#"
 const delta = {clamped};
 if (player && typeof player.getCurrentTime === "function" && typeof player.seekTo === "function") {{
@@ -1902,13 +1790,13 @@ if (player && typeof player.getCurrentTime === "function" && typeof player.seekT
   }} catch (_) {{}}
 }}
 "#
-            )
+            ))
         }
         "volume" => {
             let vol = value.unwrap_or(1.0);
             let clamped = if vol.is_finite() { vol.clamp(0.0, 1.0) } else { 1.0 };
             let pct = (clamped * 100.0).round() as i32;
-            format!(
+            Cow::Owned(format!(
                 r#"
 const vol = {clamped};
 try {{ media.volume = vol; media.muted = (vol <= 0); }} catch (_) {{}}
@@ -1920,7 +1808,7 @@ if (player && typeof player.setVolume === "function") {{
   }} catch (_) {{}}
 }}
 "#
-            )
+            ))
         }
         _ => return None,
     };
@@ -1954,9 +1842,7 @@ pub(super) fn build_resume_init_script(
     }
     let expected_norm = normalize_url_without_media_time(target_url);
     let expected_json = serde_json::to_string(&expected_norm).ok()?;
-    let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
-    let nonce_key = format!("__singularity_resumed_{}", hex::encode(rnd));
+    let nonce_key = format!("__singularity_resumed_{}", random_hex::<8>());
     let nonce_json = serde_json::to_string(&nonce_key).ok()?;
     let start_paused_js = if start_paused { "true" } else { "false" };
     Some(format!(
