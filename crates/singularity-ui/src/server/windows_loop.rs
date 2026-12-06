@@ -2901,6 +2901,11 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         }
                         if let Some(st) = windows.get_mut(&wid) {
+                            if !st.tab_browsers.contains_key(&tab_id) {
+                                st.loading_tabs.remove(&tab_id);
+                                st.tab_is_loading.remove(&tab_id);
+                                return;
+                            }
                             let prev_loading =
                                 st.tab_is_loading.insert(tab_id, is_loading).unwrap_or(false);
                             if is_loading {
@@ -4002,7 +4007,19 @@ pub(super) fn run_windows_frameless_browser(
                         html,
                     } => {
                         const MAX_PAGE_HTML_BYTES: usize = 32 * 1024 * 1024;
-                        if !html.is_empty() && html.len() <= MAX_PAGE_HTML_BYTES {
+                        if html.is_empty() || html.len() > MAX_PAGE_HTML_BYTES {
+                            if let Some(st) = windows.get_mut(&wid) {
+                                let matches_pending = st
+                                    .pending_page_html_saves
+                                    .get(&tab_id)
+                                    .is_some_and(|(expected_id, _)| expected_id == &request_id);
+                                if matches_pending {
+                                    st.pending_page_html_saves.remove(&tab_id);
+                                }
+                            }
+                            return;
+                        }
+                        {
                             let (is_fr, surface_mode, is_private) = shared_shell
                                 .lock()
                                 .map(|s| {
@@ -5998,6 +6015,13 @@ pub(super) fn run_windows_frameless_browser(
                                             *control_flow = ControlFlow::Exit;
                                         }
                                     } else if let Some(st) = windows.get_mut(&wid) {
+                                        cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
+                                        if tab_id == st.active_tab_id && st.html_fullscreen {
+                                            st.html_fullscreen = false;
+                                            if !st.user_f11_fullscreen {
+                                                st.apply_fullscreen(true, false);
+                                            }
+                                        }
                                         if let Some(old) = st.tab_browsers.remove(&tab_id) {
                                             if old.is_drm() {
                                                 old.close_force();
@@ -6005,11 +6029,13 @@ pub(super) fn run_windows_frameless_browser(
                                             drop(old);
                                         }
                                         st.layout_cache.invalidate_tab(Some(tab_id));
+                                        st.remove_hot_tab(tab_id);
                                         st.tab_last_urls.remove(&tab_id);
                                         st.tab_last_titles.remove(&tab_id);
                                         st.tab_security_info.remove(&tab_id);
                                         st.tab_last_zoom_hosts.remove(&tab_id);
                                         st.blocked_ads_by_tab.remove(&tab_id);
+                                        st.tab_nav_history.remove(&tab_id);
                                         st.tab_media_times.remove(&tab_id);
                                         st.tab_scroll_ys.remove(&tab_id);
                                         st.tab_bg_intents.remove(&tab_id);
@@ -6018,7 +6044,12 @@ pub(super) fn run_windows_frameless_browser(
                                         st.tab_cookie_mismatch_repaired_at.remove(&tab_id);
                                         st.tab_drm_pinned.remove(&tab_id);
                                         st.tab_drm_opted_out.remove(&tab_id);
+                                        st.loading_tabs.remove(&tab_id);
+                                        st.tab_is_loading.remove(&tab_id);
                                         st.pending_page_html_saves.remove(&tab_id);
+                                        if let Ok(mut shell) = shared_shell.lock() {
+                                            shell.media_sessions.remove_tab(tab_id);
+                                        }
                                         if let Some(tree) = st.split_layout.take() {
                                             let remaining = tree.close_leaf(tab_id);
                                             st.split_layout =

@@ -769,18 +769,24 @@ pub(crate) fn resolve_downloads_dir() -> PathBuf {
                         core::ptr::null_mut(),
                         &mut ptr,
                     );
-                    if hr == 0 && !ptr.is_null() {
-                        let mut len = 0usize;
-                        while *ptr.add(len) != 0 && len < 4096 {
-                            len += 1;
-                        }
-                        let slice = core::slice::from_raw_parts(ptr, len);
-                        let s = String::from_utf16_lossy(slice);
+                    if !ptr.is_null() {
+                        let s = if hr == 0 {
+                            let mut len = 0usize;
+                            while *ptr.add(len) != 0 && len < 4096 {
+                                len += 1;
+                            }
+                            let slice = core::slice::from_raw_parts(ptr, len);
+                            Some(String::from_utf16_lossy(slice))
+                        } else {
+                            None
+                        };
                         CoTaskMemFree(ptr as *mut core::ffi::c_void);
-                        if !s.trim().is_empty() {
-                            let p = PathBuf::from(s.trim());
-                            let _ = std::fs::create_dir_all(&p);
-                            return p;
+                        if let Some(s) = s {
+                            if !s.trim().is_empty() {
+                                let p = PathBuf::from(s.trim());
+                                let _ = std::fs::create_dir_all(&p);
+                                return p;
+                            }
                         }
                     }
                 }
@@ -979,14 +985,21 @@ pub(super) fn validate_safe_local_path(
             }
             let canon_parent = std::fs::canonicalize(parent)
                 .map_err(|_| "Unable to resolve parent directory.")?;
-            if canon_parent
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-            {
+            let canon_str = canon_parent.to_string_lossy();
+            if canon_str.to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
                 return Err("UNC network paths are not permitted.");
             }
-            let final_path = canon_parent.join(file_name);
+            let normalized_parent = if let Some(rest) = canon_str.strip_prefix("\\\\?\\") {
+                let rb = rest.as_bytes();
+                if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+                    PathBuf::from(rest)
+                } else {
+                    return Err("Only local drive paths are permitted.");
+                }
+            } else {
+                canon_parent
+            };
+            let final_path = normalized_parent.join(file_name);
             if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
                 if is_symlink_or_reparse_point(&meta) || meta.is_dir() {
                     return Err("Target file is a symbolic link or directory.");

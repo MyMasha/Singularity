@@ -341,30 +341,52 @@ pub(super) fn read_http_request(
     let Some(hdr_end) = header_end else {
         return Err(HttpResponse::text("400 Bad Request", "Incomplete HTTP headers"));
     };
+    if hdr_end > MAX_HTTP_HEADER_BYTES {
+        return Err(HttpResponse::text(
+            "431 Request Header Fields Too Large",
+            "HTTP headers exceed maximum size",
+        ));
+    }
 
     let header_str = String::from_utf8_lossy(&raw[..hdr_end - 4]);
     let mut lines = header_str.split("\r\n");
     let first_line = lines.next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
+    let mut parts = first_line.split(' ');
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let full_target = parts.next().unwrap_or("");
     let http_version = parts.next().unwrap_or("");
     if method.is_empty()
         || !method.bytes().all(|b| b.is_ascii_alphabetic())
         || !full_target.starts_with('/')
+        || full_target.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || !matches!(http_version, "HTTP/1.1" | "HTTP/1.0")
         || parts.next().is_some()
     {
         return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP request line"));
     }
 
+    const MAX_HTTP_HEADERS: usize = 128;
     let mut headers = HashMap::with_capacity(12);
+    let mut header_count = 0usize;
     for line in lines {
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(HttpResponse::text(
+                "431 Request Header Fields Too Large",
+                "Too many HTTP headers",
+            ));
+        }
         let Some((k, v)) = line.split_once(':') else {
             return Err(HttpResponse::text("400 Bad Request", "Malformed HTTP header"));
         };
         if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP header name"));
+        }
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(HttpResponse::text(
+                "400 Bad Request",
+                "Invalid HTTP header value",
+            ));
         }
         let key = k.to_ascii_lowercase();
         let val = v.trim().to_string();
@@ -421,18 +443,23 @@ pub(super) fn read_http_request(
         MAX_HTTP_BODY_BYTES
     };
     let content_length: usize = match headers.get("content-length") {
-        Some(v) => match v.parse::<usize>() {
-            Ok(len) if len <= max_body_bytes => len,
-            Ok(_) => {
-                return Err(HttpResponse::text(
-                    "413 Payload Too Large",
-                    "Request body exceeds maximum allowed size",
-                ));
-            }
-            Err(_) => {
+        Some(v) => {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HttpResponse::text("400 Bad Request", "Invalid Content-Length"));
             }
-        },
+            match v.parse::<usize>() {
+                Ok(len) if len <= max_body_bytes => len,
+                Ok(_) => {
+                    return Err(HttpResponse::text(
+                        "413 Payload Too Large",
+                        "Request body exceeds maximum allowed size",
+                    ));
+                }
+                Err(_) => {
+                    return Err(HttpResponse::text("400 Bad Request", "Invalid Content-Length"));
+                }
+            }
+        }
         None => 0,
     };
 
@@ -618,7 +645,15 @@ pub(super) fn write_http_response(
     for (k, v) in &resp.extra_headers {
         header.push_str(k);
         header.push_str(": ");
-        header.push_str(v);
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            for ch in v.chars() {
+                if !matches!(ch, '\r' | '\n' | '\0') {
+                    header.push(ch);
+                }
+            }
+        } else {
+            header.push_str(v);
+        }
         header.push_str("\r\n");
     }
     header.push_str("\r\n");
@@ -745,10 +780,18 @@ pub fn is_nonempty_http_url_prefix(url: &str) -> bool {
 /// control characters, empty hosts, and invalid ports, while properly supporting IPv6 literals `[::1]`.
 pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str> {
     let trimmed = url.trim();
-    let (default_port, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        (443u16, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        (80u16, rest)
+    let (default_port, after_scheme) = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        (443u16, &trimmed[8..])
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        (80u16, &trimmed[7..])
     } else {
         return Err("Only HTTP and HTTPS protocols are allowed.");
     };
@@ -1483,11 +1526,10 @@ pub fn remember_external_protocol_for_origin(
     }
     std::fs::create_dir_all(root_dir)?;
     let target = root_dir.join(EXTERNAL_PROTOCOLS_ALLOWLIST_FILE);
-    let tmp = root_dir.join(format!("{EXTERNAL_PROTOCOLS_ALLOWLIST_FILE}.tmp"));
     let json = serde_json::to_vec_pretty(&map)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &target)?;
+    atomic_write_file_safe(&target, &json)
+        .map_err(|e| std::io::Error::other(e))?;
     Ok(())
 }
 

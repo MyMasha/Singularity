@@ -682,9 +682,19 @@ fn sanitize_startup_urls(arr: &[serde_json::Value]) -> Result<Vec<String>, &'sta
         {
             return Err("Invalid startup URL: must be <= 2048 chars with no whitespace or control characters.");
         }
-        let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        let rest = if trimmed.len() > 8
+            && trimmed
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        {
             &trimmed[8..]
-        } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        } else if trimmed.len() > 7
+            && trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        {
             &trimmed[7..]
         } else {
             return Err("Invalid startup URL: only http:// and https:// URLs are allowed.");

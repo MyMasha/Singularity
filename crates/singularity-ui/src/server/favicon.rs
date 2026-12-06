@@ -199,13 +199,15 @@ impl InFlightLeaderGuard {
             return;
         }
         self.completed = true;
-        if let Ok(mut map) = favicon_in_flight().lock() {
-            map.remove(&self.key);
-        }
+        let mut map = favicon_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+        drop(map);
         let (lock, cvar) = &*self.entry;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(result);
-        }
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(result);
+        drop(guard);
         cvar.notify_all();
     }
 }
@@ -437,25 +439,50 @@ pub(super) fn prune_favicon_cache_if_needed(favicons_dir: &std::path::Path) {
         return;
     };
     let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    let mut miss_entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("bin") {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            entries.push((mtime, p));
+        match p.extension().and_then(|e| e.to_str()) {
+            Some("bin") => {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((mtime, p));
+            }
+            Some("miss") => {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if mtime
+                    .elapsed()
+                    .map(|d| d.as_secs() >= FAVICON_MISS_TTL_SECS)
+                    .unwrap_or(true)
+                {
+                    let _ = std::fs::remove_file(&p);
+                } else {
+                    miss_entries.push((mtime, p));
+                }
+            }
+            _ => {}
         }
     }
-    if entries.len() < MAX_CACHED_FAVICONS {
-        return;
+    if entries.len() >= MAX_CACHED_FAVICONS {
+        entries.sort_by_key(|(t, _)| *t);
+        let to_remove = entries.len().saturating_sub(MAX_CACHED_FAVICONS - 40);
+        for (_, p) in entries.into_iter().take(to_remove) {
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(p.with_extension("mime"));
+            let _ = std::fs::remove_file(p.with_extension("miss"));
+        }
     }
-    entries.sort_by_key(|(t, _)| *t);
-    let to_remove = entries.len().saturating_sub(MAX_CACHED_FAVICONS - 40);
-    for (_, p) in entries.into_iter().take(to_remove) {
-        let _ = std::fs::remove_file(&p);
-        let _ = std::fs::remove_file(p.with_extension("mime"));
-        let _ = std::fs::remove_file(p.with_extension("miss"));
+    if miss_entries.len() >= MAX_CACHED_FAVICONS {
+        miss_entries.sort_by_key(|(t, _)| *t);
+        let to_remove = miss_entries.len().saturating_sub(MAX_CACHED_FAVICONS - 40);
+        for (_, p) in miss_entries.into_iter().take(to_remove) {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 
@@ -742,6 +769,7 @@ pub(super) fn handle_favicon_request_with_cfg(
                     if !now_private {
                         record_favicon_miss_in_ram(key);
                         let _ = std::fs::create_dir_all(&favicons_dir);
+                        maybe_prune_favicon_cache(&favicons_dir);
                         let miss_path = favicons_dir.join(format!("{}.miss", key));
                         let _ = std::fs::write(&miss_path, b"0");
                     }

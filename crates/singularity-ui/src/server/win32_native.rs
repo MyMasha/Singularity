@@ -2450,6 +2450,9 @@ impl NativeToastOverlay {
                 0,
             );
             if dib.is_null() || bits_ptr.is_null() {
+                if !dib.is_null() {
+                    let _ = DeleteObject(dib);
+                }
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
                 return;
@@ -2638,6 +2641,8 @@ impl NativeToastOverlay {
                         let _ = DeleteObject(hfont);
                     }
                     let _ = SelectObject(txt_dc, old_txt_bmp);
+                    let _ = DeleteObject(txt_dib);
+                } else if !txt_dib.is_null() {
                     let _ = DeleteObject(txt_dib);
                 }
                 let _ = DeleteDC(txt_dc);

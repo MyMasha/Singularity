@@ -1881,4 +1881,163 @@ fn test_bug_26_vault_list_sets_x_vault_locked_header() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn test_zone09_http_parser_limits_crlf_and_content_length() {
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+
+    fn parse_raw_http_err(raw: &[u8], msg: &str) -> HttpResponse {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let payload = raw.to_vec();
+        let writer = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).expect("connect loopback");
+            let _ = client.write_all(&payload);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut server_stream, _) = listener.accept().expect("accept loopback");
+        let cfg = ServerConfig::new(addr.port());
+        let mut residual = Zeroizing::new(Vec::new());
+        let res = read_http_request(&mut server_stream, Duration::from_secs(2), &cfg, &mut residual);
+        let _ = writer.join();
+        match res {
+            Err(resp) => resp,
+            Ok(_) => panic!("{msg}"),
+        }
+    }
+
+    // 1. Oversized header ending within the final 4 KiB read chunk must return 431
+    let mut oversized = String::from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ");
+    oversized.push_str(&"a".repeat(MAX_HTTP_HEADER_BYTES + 128));
+    oversized.push_str("\r\n\r\n");
+    let err = parse_raw_http_err(oversized.as_bytes(), "oversized header must fail");
+    assert_eq!(err.status, "431 Request Header Fields Too Large");
+
+    // 2. Excess header count (>128) must return 431
+    let mut too_many = String::from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    for i in 0..140 {
+        too_many.push_str(&format!("X-H{i}: v\r\n"));
+    }
+    too_many.push_str("\r\n");
+    let err = parse_raw_http_err(too_many.as_bytes(), "too many headers must fail");
+    assert_eq!(err.status, "431 Request Header Fields Too Large");
+
+    // 3. Bare LF inside header value must be rejected as 400
+    let bare_lf = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Evil: ok\nInjected: 1\r\n\r\n";
+    let err = parse_raw_http_err(bare_lf, "bare LF in header value must fail");
+    assert_eq!(err.status, "400 Bad Request");
+
+    // 4. Non-digit Content-Length like "+5" must be rejected as 400
+    let plus_cl = b"POST /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +5\r\n\r\nhello";
+    let err = parse_raw_http_err(plus_cl, "+5 Content-Length must fail");
+    assert_eq!(err.status, "400 Bad Request");
+
+    // 5. Tab in request line or CTL in target must be rejected as 400
+    let tab_req = b"GET\t/\tHTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    assert_eq!(
+        parse_raw_http_err(tab_req, "tab in request line must fail").status,
+        "400 Bad Request"
+    );
+    let ctl_target = b"GET /foo\x07bar HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    assert_eq!(
+        parse_raw_http_err(ctl_target, "CTL in target must fail").status,
+        "400 Bad Request"
+    );
+
+    // 6. write_http_response must strip CR/LF/NUL from extra_headers values
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let reader = std::thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).expect("connect loopback");
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let (mut server_stream, _) = listener.accept().expect("accept loopback");
+    let resp = HttpResponse::text("200 OK", "ok")
+        .with_header("X-Test", "safe\r\nSet-Cookie: evil=1\n\0tail");
+    http::write_http_response(&mut server_stream, &resp, false).expect("write_http_response");
+    drop(server_stream);
+    let wire = reader.join().expect("reader thread");
+    assert!(
+        !wire.contains("\r\nSet-Cookie:"),
+        "CRLF injection in extra_headers must be stripped: {wire:?}"
+    );
+    assert!(wire.contains("X-Test: safeSet-Cookie: evil=1tail\r\n"));
+}
+
+#[test]
+fn test_zone09_startup_urls_multibyte_utf8_no_panic() {
+    let (shell, _guard) = isolated_test_shell("zone09-startup-utf8");
+    let cfg = ServerConfig::new(54391);
+    let req = make_req(
+        "POST",
+        "/api/profile/update_prefs",
+        "",
+        "127.0.0.1:54391",
+        Some(&cfg.ipc_token),
+        None,
+        r#"{"startup_urls":["aéééé","aaééé","ééééé","🚀🔥✨🎉"]}"#,
+    );
+    let resp = dispatch_http_request(&req, &cfg, &shell);
+    assert_eq!(
+        resp.status, "400 Bad Request",
+        "multi-byte UTF-8 invalid startup_urls must return 400 without panicking"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_zone09_parse_curl_http_response_handles_obs_text_and_validates_status() {
+    // 1. ISO-8859-1 obs-text byte (0xE9) in an unrelated header must not discard a valid response
+    let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Latin1: caf".to_vec();
+    raw.push(0xE9);
+    raw.extend_from_slice(b"\r\n\r\n<html>ok</html>");
+    let parsed = proxy::parse_curl_http_response(&raw).expect("obs-text header must parse");
+    assert_eq!(parsed.0, 200);
+    assert_eq!(parsed.2.as_deref(), Some("text/html"));
+    assert_eq!(parsed.3, b"<html>ok</html>");
+
+    // 2. Non-HTTP/ status line must be rejected
+    assert!(proxy::parse_curl_http_response(b"GARBAGE 200 OK\r\n\r\nbody").is_none());
+
+    // 3. More than 8 intermediate 100 Continue blocks must be rejected cleanly
+    let mut many_100 = Vec::new();
+    for _ in 0..10 {
+        many_100.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    many_100.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\nhi");
+    assert!(proxy::parse_curl_http_response(&many_100).is_none());
+}
+
+#[test]
+fn test_zone09_favicon_prune_caps_miss_files() {
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let dir = std::env::temp_dir().join(format!(
+        "singularity-zone09-fav-miss-{}-{}",
+        std::process::id(),
+        hex::encode(rnd)
+    ));
+    let _guard = TempDirGuard(dir.clone());
+    std::fs::create_dir_all(&dir).expect("create favicon dir");
+
+    for i in 0..410 {
+        let p = dir.join(format!("k{i:04}.miss"));
+        std::fs::write(&p, b"").expect("write miss file");
+    }
+    favicon::prune_favicon_cache_if_needed(&dir);
+
+    let remaining = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("miss"))
+        .count();
+    assert!(
+        remaining <= 360,
+        "expected .miss cache to be pruned to <= 360 entries, got {remaining}"
+    );
+}
+
+
 
