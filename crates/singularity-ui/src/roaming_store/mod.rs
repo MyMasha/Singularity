@@ -2809,6 +2809,7 @@ impl InterProcessFileLock {
 
             #[cfg(target_os = "windows")]
             {
+                use std::io::Write;
                 use std::os::windows::fs::OpenOptionsExt;
                 // Grant FILE_SHARE_READ only (no FILE_SHARE_WRITE, no FILE_SHARE_DELETE):
                 // other processes may inspect the `pid:nonce` owner identity, while the Windows
