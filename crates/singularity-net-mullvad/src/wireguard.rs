@@ -318,19 +318,48 @@ impl UserspaceWireGuardTunnel {
 
     /// Encapsulates and encrypts an outbound IP/HTTP3 packet into a WireGuard Type-4 Transport Packet.
     pub fn encapsulate_packet(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        if counter >= REJECT_AFTER_MESSAGES {
-            return Err("WireGuard session counter exhausted; rekey required".into());
-        }
-
-        // Single-allocation WireGuard Type-4 buffer:
-        // [type=4, reserved(3), receiver_index(4), counter(8), ciphertext, poly1305_tag(16)]
         let body_cap = if self.daita_enabled {
-            self.daita_block_size.max(64)
+            if self.daita_block_size > crate::daita::DAITA_MAX_FRAME_SIZE {
+                return Err(crate::daita::DaitaError::FrameSizeExceedsU16 {
+                    requested_size: self.daita_block_size,
+                    max_size: crate::daita::DAITA_MAX_FRAME_SIZE,
+                }
+                .to_string());
+            }
+            let block_size = self.daita_block_size.max(64);
+            let max_capacity = block_size - 3;
+            if payload.len() > max_capacity {
+                return Err(crate::daita::DaitaError::PayloadExceedsBlockSize {
+                    payload_len: payload.len(),
+                    max_capacity,
+                }
+                .to_string());
+            }
+            block_size
         } else {
             payload.len()
         };
-        let mut wg_packet = Vec::with_capacity(16 + body_cap + 16);
+
+        // CAS update guarantees tx_counter can NEVER wrap past u64::MAX and reuse a ChaCha20 nonce
+        let mut current = self.tx_counter.load(Ordering::SeqCst);
+        let counter = loop {
+            if current >= REJECT_AFTER_MESSAGES {
+                return Err("WireGuard session counter exhausted; rekey required".into());
+            }
+            match self.tx_counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(prev) => break prev,
+                Err(actual) => current = actual,
+            }
+        };
+
+        // Single-allocation WireGuard Type-4 buffer:
+        // [type=4, reserved(3), receiver_index(4), counter(8), ciphertext, poly1305_tag(16)]
+        let mut wg_packet = Vec::with_capacity(body_cap.saturating_add(32));
         wg_packet.extend_from_slice(&[4u8, 0, 0, 0]);
         wg_packet.extend_from_slice(&self.remote_index.to_le_bytes());
         wg_packet.extend_from_slice(&counter.to_le_bytes());
@@ -567,5 +596,42 @@ mod tests {
             raw_resp.decapsulate_packet(&raw_msg).expect("dec raw msg"),
             Some(b"raw wireguard payload".to_vec())
         );
+    }
+
+    #[test]
+    fn regression_tx_counter_exhaustion_never_wraps_and_oversized_daita_no_overflow_panic() {
+        let k_init = LocalWireGuardKeypair::generate();
+        let k_resp = LocalWireGuardKeypair::generate();
+        let (init_tun, _resp_tun) =
+            UserspaceWireGuardTunnel::try_new_paired(&k_init, &k_resp, None, true, 1360)
+                .expect("valid paired tunnels");
+
+        // Force counter right up to REJECT_AFTER_MESSAGES and invoke 10_000 times (> 8192)
+        init_tun
+            .tx_counter
+            .store(REJECT_AFTER_MESSAGES, Ordering::SeqCst);
+        for _ in 0..10_000 {
+            assert!(
+                init_tun.encapsulate_packet(b"must reject").is_err(),
+                "Exhausted counter must stay permanently rejected without wrapping to 0"
+            );
+        }
+        assert_eq!(
+            init_tun.tx_counter.load(Ordering::SeqCst),
+            REJECT_AFTER_MESSAGES
+        );
+
+        // Oversized daita_block_size near usize::MAX must return Err cleanly without arithmetic overflow panic
+        let bad_daita = UserspaceWireGuardTunnel::try_new(
+            &k_init,
+            &k_resp.public_key_bytes(),
+            None,
+            true,
+            usize::MAX,
+        )
+        .expect("tunnel construction succeeds");
+        assert!(bad_daita.encapsulate_packet(b"hello").is_err());
+        // Counter must not have been consumed on rejected frame size
+        assert_eq!(bad_daita.packets_transmitted(), 0);
     }
 }

@@ -556,12 +556,23 @@ pub fn mullvad_lan_exception_for_device(device: &CastDevice) -> Option<MullvadLa
 /// Builds an RFC/UPnP SSDP `M-SEARCH` UDP request datagram for `search_target`.
 pub fn build_ssdp_msearch_request(search_target: &str, mx_secs: u8) -> Vec<u8> {
     let mx = mx_secs.clamp(1, 5);
+    let clean_target: std::borrow::Cow<'_, str> =
+        if search_target.chars().any(|c| c.is_control()) {
+            std::borrow::Cow::Owned(
+                search_target
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(search_target)
+        };
     format!(
         "M-SEARCH * HTTP/1.1\r\n\
          HOST: {SSDP_MULTICAST_ADDR}\r\n\
          MAN: \"ssdp:discover\"\r\n\
          MX: {mx}\r\n\
-         ST: {search_target}\r\n\
+         ST: {clean_target}\r\n\
          USER-AGENT: Singularity/2.0 UPnP/1.1\r\n\
          \r\n"
     )
@@ -633,6 +644,7 @@ pub fn parse_ssdp_response(
     let mut location: Option<&str> = None;
     let mut st_hdr: Option<&str> = None;
     let mut nt_hdr: Option<&str> = None;
+    let mut nts_hdr: Option<&str> = None;
     let mut usn: Option<&str> = None;
     let mut server: Option<&str> = None;
     let mut friendly_hdr: Option<&str> = None;
@@ -652,6 +664,8 @@ pub fn parse_ssdp_response(
                 st_hdr = Some(val);
             } else if key.eq_ignore_ascii_case("nt") {
                 nt_hdr = Some(val);
+            } else if key.eq_ignore_ascii_case("nts") {
+                nts_hdr = Some(val);
             } else if key.eq_ignore_ascii_case("usn") {
                 usn = Some(val);
             } else if key.eq_ignore_ascii_case("server") {
@@ -662,6 +676,12 @@ pub fn parse_ssdp_response(
                 model_hdr = Some(val);
             }
         }
+    }
+
+    if nts_hdr.is_some_and(|v| v.eq_ignore_ascii_case("ssdp:byebye")) {
+        return Err(CastError::MalformedSsdp(
+            "Ignoring SSDP ssdp:byebye departure notification".into(),
+        ));
     }
 
     let st = st_hdr.or(nt_hdr);
@@ -760,11 +780,18 @@ pub fn build_mdns_ptr_query(service_name: &str) -> Result<Vec<u8>, CastError> {
     pkt.extend_from_slice(&0u16.to_be_bytes());
     pkt.extend_from_slice(&0u16.to_be_bytes());
 
+    let mut total_octets = 0usize;
     for label in trimmed.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(CastError::MalformedMdns(format!(
                 "Invalid DNS label '{label}' in '{service_name}'"
             )));
+        }
+        total_octets = total_octets.saturating_add(label.len() + 1);
+        if total_octets >= MAX_DNS_NAME_OCTETS {
+            return Err(CastError::MalformedMdns(
+                "DNS name exceeds maximum 255 octets (RFC 1035)".into(),
+            ));
         }
         pkt.push(label.len() as u8);
         pkt.extend_from_slice(label.as_bytes());
@@ -797,7 +824,7 @@ pub fn parse_mdns_query(raw: &[u8]) -> Result<Vec<MdnsQuestion>, CastError> {
     for _ in 0..qdcount {
         let (qname, next_off) = read_dns_name(raw, offset)?;
         offset = next_off;
-        if offset + 4 > raw.len() {
+        if raw.len().saturating_sub(offset) < 4 {
             return Err(CastError::MalformedMdns("Truncated mDNS question".into()));
         }
         let qtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
@@ -879,7 +906,7 @@ pub fn parse_mdns_response(
         rr_name_buf.clear();
         let next_off = read_dns_name_into(raw, offset, &mut rr_name_buf)?;
         offset = next_off;
-        if offset + 10 > raw.len() {
+        if raw.len().saturating_sub(offset) < 10 {
             return Err(CastError::MalformedMdns("Truncated DNS resource record header".into()));
         }
         let rtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
@@ -895,8 +922,14 @@ pub fn parse_mdns_response(
 
         match rtype {
             DNS_TYPE_PTR => {
+                if rdlength == 0 {
+                    return Err(CastError::MalformedMdns("Empty PTR RDATA".into()));
+                }
                 rr_name_buf.make_ascii_lowercase();
-                let (target, _) = read_dns_name(raw, offset)?;
+                let (target, name_end) = read_dns_name(raw, offset)?;
+                if name_end > rdata_end {
+                    return Err(CastError::MalformedMdns("PTR name overflows RDATA".into()));
+                }
                 ptr_instances.push((rr_name_buf.clone(), target));
             }
             DNS_TYPE_SRV => {
@@ -905,7 +938,10 @@ pub fn parse_mdns_response(
                 }
                 rr_name_buf.make_ascii_lowercase();
                 let port = u16::from_be_bytes([raw[offset + 4], raw[offset + 5]]);
-                let (mut target_host, _) = read_dns_name(raw, offset + 6)?;
+                let (mut target_host, name_end) = read_dns_name(raw, offset + 6)?;
+                if name_end > rdata_end {
+                    return Err(CastError::MalformedMdns("SRV target overflows RDATA".into()));
+                }
                 target_host.make_ascii_lowercase();
                 srv_map.insert(rr_name_buf.clone(), (port, target_host));
             }
@@ -1239,7 +1275,10 @@ fn parse_dns_txt_rdata_into(rdata: &[u8], fields: &mut MdnsTxtFields) {
     while i < rdata.len() {
         let len = rdata[i] as usize;
         i += 1;
-        if len == 0 || i + len > rdata.len() {
+        if len == 0 {
+            continue;
+        }
+        if rdata.len().saturating_sub(i) < len {
             break;
         }
         if let Ok(entry) = std::str::from_utf8(&rdata[i..i + len]) {
@@ -1285,7 +1324,10 @@ fn extract_ip_and_port_from_http_url(url: &str) -> Option<(IpAddr, u16)> {
     }
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (ip_str, after) = bracketed.split_once(']')?;
-        let ip: IpAddr = ip_str.parse().ok()?;
+        if ip_str.contains('%') {
+            return None;
+        }
+        let ip = IpAddr::V6(ip_str.parse::<Ipv6Addr>().ok()?);
         let port = if after.is_empty() {
             default_port
         } else {
@@ -1297,14 +1339,14 @@ fn extract_ip_and_port_from_http_url(url: &str) -> Option<(IpAddr, u16)> {
         };
         Some((ip, port))
     } else if let Some((host, port_str)) = authority.rsplit_once(':') {
-        let ip: IpAddr = host.parse().ok()?;
+        let ip = IpAddr::V4(host.parse::<Ipv4Addr>().ok()?);
         let port: u16 = port_str.parse().ok()?;
         if port == 0 {
             return None;
         }
         Some((ip, port))
     } else {
-        let ip: IpAddr = authority.parse().ok()?;
+        let ip = IpAddr::V4(authority.parse::<Ipv4Addr>().ok()?);
         Some((ip, default_port))
     }
 }
@@ -2239,5 +2281,91 @@ mod tests {
                 "Expected legitimate media URL '{ok_media:?}' to be accepted"
             );
         }
+    }
+
+    #[test]
+    fn regression_mdns_rdata_bounds_txt_empty_ssdp_byebye_and_ipv6_location() {
+        // 1. build_mdns_ptr_query enforces RFC 1035 255-octet total name limit
+        let too_long_name = format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(60)
+        );
+        assert!(matches!(
+            build_mdns_ptr_query(&too_long_name),
+            Err(CastError::MalformedMdns(_))
+        ));
+
+        // 2. PTR RDATA with rdlength=0 or truncated name overflowing into next RR must be rejected
+        let mut bad_ptr = vec![0u8; 12];
+        bad_ptr[7] = 2; // ANCOUNT = 2
+        // RR1: PTR with rdlength = 0
+        bad_ptr.extend_from_slice(&encode_dns_labels(MDNS_SERVICE_CHROMECAST));
+        bad_ptr.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        bad_ptr.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        bad_ptr.extend_from_slice(&120u32.to_be_bytes());
+        bad_ptr.extend_from_slice(&0u16.to_be_bytes()); // rdlength = 0
+        // RR2: dummy record immediately following
+        push_rr(&mut bad_ptr, "dummy.local", DNS_TYPE_A, &[192, 168, 1, 10]);
+        assert!(matches!(
+            parse_mdns_response(&bad_ptr, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 1),
+            Err(CastError::MalformedMdns(_))
+        ));
+
+        // SRV whose target name overflows its declared RDLENGTH into the following RR
+        let mut bad_srv = vec![0u8; 12];
+        bad_srv[7] = 2; // ANCOUNT = 2
+        bad_srv.extend_from_slice(&encode_dns_labels("TV._googlecast._tcp.local"));
+        bad_srv.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+        bad_srv.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        bad_srv.extend_from_slice(&120u32.to_be_bytes());
+        bad_srv.extend_from_slice(&8u16.to_be_bytes()); // 6 bytes fixed + only 2 bytes of target
+        bad_srv.extend_from_slice(&[0, 0, 0, 0, 0x1F, 0x49]); // prio/weight/port=8009
+        bad_srv.extend_from_slice(&[0x05, b'a']); // claims 5-byte label, overflowing rdlength!
+        bad_srv.extend_from_slice(&[b'b', b'c', b'd', b'e', 0x00]); // trailing bytes outside RDATA
+        assert!(matches!(
+            parse_mdns_response(&bad_srv, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 1),
+            Err(CastError::MalformedMdns(_))
+        ));
+
+        // 3. TXT record with leading 0x00 empty string still parses subsequent id/fn/md entries
+        let mut fields = MdnsTxtFields::default();
+        let mut txt = vec![0x00u8];
+        for kv in ["id=dev-1", "fn=Studio TV"] {
+            txt.push(kv.len() as u8);
+            txt.extend_from_slice(kv.as_bytes());
+        }
+        parse_dns_txt_rdata_into(&txt, &mut fields);
+        assert_eq!(fields.id.as_deref(), Some("dev-1"));
+        assert_eq!(fields.fn_name.as_deref(), Some("Studio TV"));
+
+        // 4. SSDP NOTIFY with NTS: ssdp:byebye must not register a departing device
+        let byebye = b"NOTIFY * HTTP/1.1\r\nNT: urn:schemas-upnp-org:device:MediaRenderer:1\r\nNTS: ssdp:byebye\r\nUSN: uuid:leaving-dev::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+        assert!(matches!(
+            parse_ssdp_response(byebye, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 100),
+            Err(CastError::MalformedSsdp(_))
+        ));
+
+        // 5. build_ssdp_msearch_request strips CRLF control characters from search_target
+        let req = build_ssdp_msearch_request("urn:test\r\nX-Injected: 1", 2);
+        let req_str = std::str::from_utf8(&req).unwrap();
+        assert!(!req_str.contains("\r\nX-Injected:"));
+
+        // 6. extract_ip_and_port_from_http_url rejects unbracketed IPv6 and bracketed IPv4
+        assert_eq!(
+            extract_ip_and_port_from_http_url("http://fc00::1:1400/desc.xml"),
+            None
+        );
+        assert_eq!(
+            extract_ip_and_port_from_http_url("http://[192.168.1.50]:1400/desc.xml"),
+            None
+        );
+        assert_eq!(
+            extract_ip_and_port_from_http_url("http://[fc00::1]:1400/desc.xml"),
+            Some(("fc00::1".parse().unwrap(), 1400))
+        );
     }
 }

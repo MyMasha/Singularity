@@ -156,9 +156,10 @@ impl AtomicSocketKillSwitch {
             return Ok(vec![ip]);
         }
 
-        let addrs = (clean, port)
-            .to_socket_addrs()
-            .map_err(|_| KillSwitchBlockReason::LanAccessBlocked)?;
+        let addrs = (clean, port).to_socket_addrs().map_err(|_| {
+            self.dropped_packets_count.fetch_add(1, Ordering::Relaxed);
+            KillSwitchBlockReason::LanAccessBlocked
+        })?;
         let mut resolved = Vec::new();
         for sa in addrs {
             let ip = sa.ip();
@@ -336,11 +337,27 @@ pub fn parse_any_ip_representation(host: &str) -> Option<IpAddr> {
 }
 
 fn parse_posix_u32(s: &str) -> Option<u32> {
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         u32::from_str_radix(hex, 16).ok()
     } else if s.len() > 1 && s.starts_with('0') {
+        if !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
         u32::from_str_radix(&s[1..], 8).ok()
     } else {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         s.parse::<u32>().ok()
     }
 }
@@ -495,5 +512,42 @@ mod tests {
         assert!(!is_rfc1918_or_local("example.com:443"));
         assert!(!is_rfc1918_or_local("[2606:4700:4700::1111]:443"));
         assert!(ks.authorize_outbound_packet("example.com:443").is_ok());
+    }
+
+    #[test]
+    fn regression_plus_prefixed_octal_hex_and_bare_0x_blocked() {
+        let ks = AtomicSocketKillSwitch::new(true, true);
+        ks.set_tunnel_established(true);
+
+        for obfuscated in [
+            "+0177.0.0.1",
+            "+0x7f000001",
+            "+0X7f.0.0.1",
+            "127.0.0.0x",
+            "0x.0x.0x.0x",
+            "+0.0.0.0",
+        ] {
+            assert!(
+                is_rfc1918_or_local(obfuscated),
+                "Expected obfuscated IPv4 '{obfuscated}' to be classified as local/non-global"
+            );
+            assert_eq!(
+                ks.authorize_outbound_packet(obfuscated),
+                Err(KillSwitchBlockReason::LanAccessBlocked),
+                "KillSwitch must block '{obfuscated}'"
+            );
+        }
+        assert_eq!(
+            parse_any_ip_representation("+0177.0.0.1"),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            parse_any_ip_representation("+0x7f000001"),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            parse_any_ip_representation("127.0.0.0x"),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)))
+        );
     }
 }

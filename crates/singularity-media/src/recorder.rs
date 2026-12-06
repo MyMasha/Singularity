@@ -399,10 +399,10 @@ impl DirectStreamRecorder {
             .map_err(|e| RecorderError::IoError(format!("Failed to create output file: {}", e)))?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
 
-        let state = match container {
+        let init_res: Result<DiskFormatState, RecorderError> = match container {
             StreamContainerFormat::MatroskaMkvLossless
             | StreamContainerFormat::WebmOpusVp9
-            | StreamContainerFormat::WebmOpusAudioOnly => {
+            | StreamContainerFormat::WebmOpusAudioOnly => (|| {
                 let (doc_type, codec_id): (&[u8], &[u8]) = match (container, effective_audio_only) {
                     (StreamContainerFormat::MatroskaMkvLossless, false) => (b"matroska", b"V_AV1"),
                     (StreamContainerFormat::MatroskaMkvLossless, true) => (b"matroska", b"A_OPUS"),
@@ -430,15 +430,15 @@ impl DirectStreamRecorder {
                 );
                 writer.write_all(&info_and_tracks).map_err(io_err)?;
 
-                DiskFormatState::Ebml {
+                Ok(DiskFormatState::Ebml {
                     segment_size_offset,
                     segment_body_start,
                     cluster_base_ts_ms: 0,
                     cluster_opened: false,
                     current_cluster_body: Vec::with_capacity(DISK_EBML_CLUSTER_FLUSH_BYTES + 1024),
-                }
-            }
-            StreamContainerFormat::FragmentedMp4 => {
+                })
+            })(),
+            StreamContainerFormat::FragmentedMp4 => (|| {
                 let ftyp = build_mp4_ftyp_box();
                 writer.write_all(&ftyp).map_err(io_err)?;
                 let mdat_slot_offset = writer.stream_position().map_err(io_err)?;
@@ -451,13 +451,13 @@ impl DirectStreamRecorder {
                 mdat_placeholder[12..16].copy_from_slice(b"mdat");
                 writer.write_all(&mdat_placeholder).map_err(io_err)?;
 
-                DiskFormatState::Mp4 {
+                Ok(DiskFormatState::Mp4 {
                     mdat_slot_offset,
                     mdat_payload_offset: mdat_slot_offset + 16,
                     samples: Vec::with_capacity(1024),
-                }
-            }
-            StreamContainerFormat::WavPcmAudioOnly => {
+                })
+            })(),
+            StreamContainerFormat::WavPcmAudioOnly => (|| {
                 let header = build_wav_header(
                     0,
                     self.audio_sample_rate_hz,
@@ -465,7 +465,16 @@ impl DirectStreamRecorder {
                     self.audio_bits_per_sample,
                 );
                 writer.write_all(&header).map_err(io_err)?;
-                DiskFormatState::Wav
+                Ok(DiskFormatState::Wav)
+            })(),
+        };
+
+        let state = match init_res {
+            Ok(state) => state,
+            Err(err) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&path_buf);
+                return Err(err);
             }
         };
 
@@ -583,9 +592,7 @@ impl DirectStreamRecorder {
             self.total_bytes_captured =
                 self.total_bytes_captured.saturating_add(packet_bytes.len());
             self.packet_count = self.packet_count.saturating_add(1);
-            if self.first_pts_ms.is_none() {
-                self.first_pts_ms = Some(pts_ms);
-            }
+            self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
             self.last_pts_ms = self.last_pts_ms.max(pts_ms);
             return true;
         }
@@ -606,9 +613,7 @@ impl DirectStreamRecorder {
             .total_payload_bytes_u64
             .saturating_add(packet_bytes.len() as u64);
         self.packet_count = self.packet_count.saturating_add(1);
-        if self.first_pts_ms.is_none() {
-            self.first_pts_ms = Some(pts_ms);
-        }
+        self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
         self.last_pts_ms = self.last_pts_ms.max(pts_ms);
         self.captured_packets.push(RamPacket {
             data: packet_bytes.to_vec(),
@@ -1332,8 +1337,8 @@ fn build_mp4_moov_box(
                 out.extend_from_slice(&(if audio_only { 0x0100u16 } else { 0u16 }).to_be_bytes());
                 out.extend_from_slice(&0u16.to_be_bytes());
                 push_unity_matrix(out);
-                out.extend_from_slice(&(eff_w << 16).to_be_bytes()); // width 16.16
-                out.extend_from_slice(&(eff_h << 16).to_be_bytes()); // height 16.16
+                out.extend_from_slice(&(eff_w.min(u16::MAX as u32) << 16).to_be_bytes()); // width 16.16
+                out.extend_from_slice(&(eff_h.min(u16::MAX as u32) << 16).to_be_bytes()); // height 16.16
             });
 
             write_mp4_box(out, b"mdia", |out| {
@@ -2073,5 +2078,21 @@ mod tests {
             stco_slice[19],
         ]) as usize;
         assert_eq!(chunk_offset, mdat_payload_offset);
+    }
+
+    #[test]
+    fn regression_bframe_reordered_pts_tracks_min_pts_for_duration() {
+        let path = temp_test_file("bframe_duration.mp4");
+        let _ = std::fs::remove_file(&path);
+        let mut rec = DirectStreamRecorder::new();
+        rec.start_file_recording(&path, StreamContainerFormat::FragmentedMp4, 1280, 720, false)
+            .expect("start mp4");
+        // IDR arrives first with PTS=66, followed by B-frame with PTS=33, then P-frame with PTS=132
+        assert!(rec.ingest_timed_packet(b"IDR", 66, 0, true));
+        assert!(rec.ingest_timed_packet(b"BFRAME", 33, 33, false));
+        assert!(rec.ingest_timed_packet(b"PFRAME", 132, 66, false));
+        let summary = rec.stop_and_finalize_file().expect("finalize");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(summary.duration_ms, (132 - 33) + DEFAULT_FRAME_STEP_MS);
     }
 }

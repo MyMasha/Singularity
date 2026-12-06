@@ -67,7 +67,7 @@ impl MullvadAccountToken {
 }
 
 /// JSON payload sent to `POST https://api.mullvad.net/app/v1/devices` to register a local WireGuard key.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WireGuardDeviceRegistrationRequest {
     pub account_token: String,
     pub pubkey_base64: String,
