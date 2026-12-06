@@ -1123,24 +1123,15 @@ fn allocate_exclusive_update_file(
         hex::encode(rnd),
         suffix
     ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("Failed exclusively creating {}: {}", path.display(), e))?;
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("Failed exclusively creating {}: {}", path.display(), e))?;
-    }
+    opts.open(&path)
+        .map_err(|e| format!("Failed exclusively creating {}: {}", path.display(), e))?;
     Ok(path)
 }
 
@@ -1335,6 +1326,16 @@ fn cmp_semver_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+fn is_valid_semver_ident_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Strictly parses a SemVer 2.0 version string (`[v]major.minor.patch[-prerelease][+build]`).
 /// Returns `None` for any malformed, partial, or non-SemVer tag (e.g. `"latest"`, `"1.0.0.0"`, `"1.0-"`).
 pub fn parse_semver(s: &str) -> Option<((u64, u64, u64), Option<String>)> {
@@ -1345,14 +1346,7 @@ pub fn parse_semver(s: &str) -> Option<((u64, u64, u64), Option<String>)> {
     }
     let no_build = match stripped.split_once('+') {
         Some((before, build)) => {
-            if build.is_empty()
-                || build.split('.').any(|id| {
-                    id.is_empty()
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-            {
+            if !is_valid_semver_ident_list(build) {
                 return None;
             }
             before
@@ -1361,14 +1355,7 @@ pub fn parse_semver(s: &str) -> Option<((u64, u64, u64), Option<String>)> {
     };
     let (core, pre) = match no_build.split_once('-') {
         Some((c, p)) => {
-            if p.is_empty()
-                || p.split('.').any(|id| {
-                    id.is_empty()
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-            {
+            if !is_valid_semver_ident_list(p) {
                 return None;
             }
             (c, Some(p.to_string()))
@@ -2010,27 +1997,24 @@ pub fn start_self_update_async() -> UpdateProgressSnapshot {
                     });
                 }
                 Err(err) => {
-                    update_progress_state(|st| {
-                        st.active = false;
-                        st.phase = "error".into();
-                        st.speed_bps = 0;
-                        st.message = err.clone();
-                        st.error = Some(err);
-                    });
+                    set_update_progress_error(err);
                 }
             })
         {
-            let err = format!("Failed starting updater thread: {}", e);
-            return update_progress_state(|st| {
-                st.active = false;
-                st.phase = "error".into();
-                st.speed_bps = 0;
-                st.message = err.clone();
-                st.error = Some(err);
-            });
+            return set_update_progress_error(format!("Failed starting updater thread: {}", e));
         }
     }
     snap
+}
+
+fn set_update_progress_error(err: String) -> UpdateProgressSnapshot {
+    update_progress_state(|st| {
+        st.active = false;
+        st.phase = "error".into();
+        st.speed_bps = 0;
+        st.message = err.clone();
+        st.error = Some(err);
+    })
 }
 
 /// Downloads, verifies Ed25519 signature + SHA-256 integrity, and atomically updates the
@@ -2044,13 +2028,7 @@ pub fn execute_self_update() -> Result<String, String> {
 
     let res = execute_self_update_inner();
     if let Err(ref err) = res {
-        update_progress_state(|st| {
-            st.active = false;
-            st.phase = "error".into();
-            st.speed_bps = 0;
-            st.message = err.clone();
-            st.error = Some(err.clone());
-        });
+        set_update_progress_error(err.clone());
     }
     res
 }
@@ -2090,6 +2068,29 @@ fn execute_self_update_inner() -> Result<String, String> {
 
     #[cfg(not(target_os = "windows"))]
     {
+        struct TempPathGuard(Option<PathBuf>);
+        impl TempPathGuard {
+            fn new(p: PathBuf) -> Self {
+                Self(Some(p))
+            }
+            fn path(&self) -> &Path {
+                self.0.as_deref().unwrap_or(Path::new(""))
+            }
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+            fn remove_now(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        impl Drop for TempPathGuard {
+            fn drop(&mut self) {
+                self.remove_now();
+            }
+        }
+
         let allow_dev_unsigned =
             std::env::var("SINGULARITY_ALLOW_UNSIGNED_DEV_UPDATE").as_deref() == Ok("1");
         let signing_pubkey = resolve_mandatory_signing_pubkey(
@@ -2102,9 +2103,21 @@ fn execute_self_update_inner() -> Result<String, String> {
         }
 
         let updates_dir = prepare_private_updates_dir()?;
-        let new_exe = allocate_exclusive_update_file(&updates_dir, "singularity-update", ".bin")?;
-        let sums_file = allocate_exclusive_update_file(&updates_dir, "SHA256SUMS", ".txt")?;
-        let sig_file = allocate_exclusive_update_file(&updates_dir, "SHA256SUMS", ".txt.sig")?;
+        let mut new_exe = TempPathGuard::new(allocate_exclusive_update_file(
+            &updates_dir,
+            "singularity-update",
+            ".bin",
+        )?);
+        let mut sums_file = TempPathGuard::new(allocate_exclusive_update_file(
+            &updates_dir,
+            "SHA256SUMS",
+            ".txt",
+        )?);
+        let mut sig_file = TempPathGuard::new(allocate_exclusive_update_file(
+            &updates_dir,
+            "SHA256SUMS",
+            ".txt.sig",
+        )?);
 
         let opt_token = resolve_github_token();
         let ua = format!("Singularity-Updater/{}", CURRENT_VERSION);
@@ -2119,12 +2132,7 @@ fn execute_self_update_inner() -> Result<String, String> {
             Some(tok) => fetch_api(Some(tok)).or_else(|| fetch_api(None)),
             None => fetch_api(None),
         }
-        .ok_or_else(|| {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
-            "Unable to fetch GitHub Release metadata.".to_string()
-        })?;
+        .ok_or_else(|| "Unable to fetch GitHub Release metadata.".to_string())?;
 
         let latest_tag_raw = rel
             .get("tag_name")
@@ -2133,9 +2141,6 @@ fn execute_self_update_inner() -> Result<String, String> {
             .trim()
             .to_string();
         if !is_allowed_update_semver(&latest_tag_raw, CURRENT_VERSION, force) {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err(format!(
                 "Refused non-newer, malformed, or downgrade release version '{}' (current v{}).",
                 latest_tag_raw, CURRENT_VERSION
@@ -2161,27 +2166,18 @@ fn execute_self_update_inner() -> Result<String, String> {
         };
 
         let Some(bin_url) = find_asset_url("singularity-linux-x86_64") else {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err(
                 "Release asset 'singularity-linux-x86_64' is unavailable or failed host allowlist."
                     .into(),
             );
         };
         let Some(sums_url) = find_asset_url("SHA256SUMS.txt") else {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err(
                 "Release asset 'SHA256SUMS.txt' is unavailable or failed host allowlist.".into(),
             );
         };
         let sig_url = find_asset_url("SHA256SUMS.txt.sig");
         if signing_pubkey.is_some() && sig_url.is_none() {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
         }
 
@@ -2190,115 +2186,85 @@ fn execute_self_update_inner() -> Result<String, String> {
                 curl_download_allowed_https(url, out_path, timeout_secs, max_bytes).is_ok()
             };
 
-        if !curl_download(&bin_url, &new_exe, "180", 350 * 1024 * 1024)
-            || !curl_download(&sums_url, &sums_file, "30", 512 * 1024)
+        if !curl_download(&bin_url, new_exe.path(), "180", 350 * 1024 * 1024)
+            || !curl_download(&sums_url, sums_file.path(), "30", 512 * 1024)
         {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
             return Err(
                 "Failed downloading update binary or SHA256SUMS.txt from GitHub Releases.".into(),
             );
         }
 
-        let sums_bytes = std::fs::read(&sums_file).map_err(|e| {
-            let _ = std::fs::remove_file(&new_exe);
-            let _ = std::fs::remove_file(&sums_file);
-            let _ = std::fs::remove_file(&sig_file);
-            format!("Failed reading SHA256SUMS.txt: {}", e)
-        })?;
+        let sums_bytes = std::fs::read(sums_file.path())
+            .map_err(|e| format!("Failed reading SHA256SUMS.txt: {}", e))?;
         let sums_content = String::from_utf8_lossy(&sums_bytes).into_owned();
-        let _ = std::fs::remove_file(&sums_file);
+        sums_file.remove_now();
 
         if let Some(ref pk_hex) = signing_pubkey {
             let Some(s_url) = sig_url else {
-                let _ = std::fs::remove_file(&new_exe);
-                let _ = std::fs::remove_file(&sig_file);
                 return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
             };
-            if !curl_download(&s_url, &sig_file, "30", 64 * 1024) {
-                let _ = std::fs::remove_file(&new_exe);
-                let _ = std::fs::remove_file(&sig_file);
+            if !curl_download(&s_url, sig_file.path(), "30", 64 * 1024) {
                 return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());
             }
-            let sig_str = std::fs::read_to_string(&sig_file).unwrap_or_default();
-            let _ = std::fs::remove_file(&sig_file);
-            if let Err(err) = verify_sha256sums_ed25519(&sums_bytes, &sig_str, pk_hex) {
-                let _ = std::fs::remove_file(&new_exe);
-                return Err(err);
-            }
+            let sig_str = std::fs::read_to_string(sig_file.path()).unwrap_or_default();
+            sig_file.remove_now();
+            verify_sha256sums_ed25519(&sums_bytes, &sig_str, pk_hex)?;
         } else {
-            let _ = std::fs::remove_file(&sig_file);
+            sig_file.remove_now();
         }
 
         let require_signed_header = signing_pubkey.is_some()
             && is_newer_semver(&latest_tag_raw, SIGNED_RELEASE_HEADER_MIN_EXCLUSIVE_VERSION);
-        if let Err(err) = verify_sha256sums_release_binding(
+        verify_sha256sums_release_binding(
             &sums_content,
             &latest_tag_raw,
             CURRENT_VERSION,
             force,
             require_signed_header,
-        ) {
-            let _ = std::fs::remove_file(&new_exe);
-            return Err(err);
-        }
+        )?;
 
-        if let Err(err) =
-            verify_downloaded_binary_sha256(&new_exe, &sums_content, "singularity-linux-x86_64")
-        {
-            let _ = std::fs::remove_file(&new_exe);
-            return Err(err);
-        }
+        verify_downloaded_binary_sha256(new_exe.path(), &sums_content, "singularity-linux-x86_64")?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&new_exe)
+            let mut perms = std::fs::metadata(new_exe.path())
                 .map_err(|e| e.to_string())?
                 .permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&new_exe, perms)
+            std::fs::set_permissions(new_exe.path(), perms)
                 .map_err(|e| format!("Failed setting executable permissions: {}", e))?;
         }
 
         // Atomic replace (fall back to same-filesystem staged copy + re-verify + rename on EXDEV).
-        if std::fs::rename(&new_exe, &current_exe).is_err() {
-            let staged_target =
-                match allocate_exclusive_update_file(target_dir, ".singularity-new", ".tmp") {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&new_exe);
-                        return Err(e);
-                    }
-                };
-            if let Err(e) = std::fs::copy(&new_exe, &staged_target) {
-                let _ = std::fs::remove_file(&staged_target);
-                let _ = std::fs::remove_file(&new_exe);
-                return Err(format!("Failed staging verified binary: {}", e));
-            }
-            let _ = std::fs::remove_file(&new_exe);
-            if let Err(err) = verify_downloaded_binary_sha256(
-                &staged_target,
+        if std::fs::rename(new_exe.path(), &current_exe).is_ok() {
+            new_exe.disarm();
+        } else {
+            let mut staged_target = TempPathGuard::new(allocate_exclusive_update_file(
+                target_dir,
+                ".singularity-new",
+                ".tmp",
+            )?);
+            std::fs::copy(new_exe.path(), staged_target.path())
+                .map_err(|e| format!("Failed staging verified binary: {}", e))?;
+            new_exe.remove_now();
+            verify_downloaded_binary_sha256(
+                staged_target.path(),
                 &sums_content,
                 "singularity-linux-x86_64",
-            ) {
-                let _ = std::fs::remove_file(&staged_target);
-                return Err(err);
-            }
+            )?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&staged_target) {
+                if let Ok(meta) = std::fs::metadata(staged_target.path()) {
                     let mut perms = meta.permissions();
                     perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(&staged_target, perms);
+                    let _ = std::fs::set_permissions(staged_target.path(), perms);
                 }
             }
-            std::fs::rename(&staged_target, &current_exe).map_err(|e| {
-                let _ = std::fs::remove_file(&staged_target);
-                format!("Failed replacing binary: {}", e)
-            })?;
+            std::fs::rename(staged_target.path(), &current_exe)
+                .map_err(|e| format!("Failed replacing binary: {}", e))?;
+            staged_target.disarm();
         }
 
         crate::crash_guard::mark_planned_restart(

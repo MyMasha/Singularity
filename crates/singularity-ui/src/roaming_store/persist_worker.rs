@@ -1,5 +1,16 @@
-#[allow(unused_imports)]
-use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+use super::{
+    atomic_write, backup_path_for, compute_window_session_digest, encode_tokens_envelope,
+    file_bytes_equal, serialize_user_profile_prealloc, write_tokens_encoded_with_backup,
+    InterProcessFileLock, RoamingSingularityStore, RoamingTokensPlaintext, UserProfile,
+    WindowGeometry,
+};
 
 pub(super) enum PendingFileWrite {
     AtomicBytes { bytes: Vec<u8>, write_backup: bool },
@@ -49,6 +60,21 @@ impl PersistQueueState {
             && self.dirty_tokens.is_empty()
             && self.dirty_files.is_empty()
     }
+
+    #[inline]
+    fn bump_gen(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.generation
+    }
+
+    #[inline]
+    fn notify_if_idle(&mut self, done_cond: &Condvar) {
+        if self.is_queues_empty() && self.in_flight == 0 && self.generation > self.flushed_generation
+        {
+            self.flushed_generation = self.generation;
+            done_cond.notify_all();
+        }
+    }
 }
 
 pub(super) fn sort_and_filter_persist_batch(
@@ -56,17 +82,14 @@ pub(super) fn sort_and_filter_persist_batch(
     last_written_gen_by_key: &HashMap<(PathBuf, String), u64>,
 ) -> Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> {
     batch.sort_by_key(|entry| entry.4);
-    if last_written_gen_by_key.is_empty() {
-        return batch;
-    }
-    batch
-        .into_iter()
-        .filter(|(root_dir, window_id, _, _, gen_id)| {
+    if !last_written_gen_by_key.is_empty() {
+        batch.retain(|(root_dir, window_id, _, _, gen_id)| {
             last_written_gen_by_key
                 .get(&(root_dir.clone(), window_id.clone()))
                 .is_none_or(|&prev| *gen_id > prev)
-        })
-        .collect()
+        });
+    }
+    batch
 }
 
 pub(super) struct ProfilePersistWorker {
@@ -128,10 +151,7 @@ impl ProfilePersistWorker {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 while st.is_queues_empty() {
-                                    if st.in_flight == 0 && st.generation > st.flushed_generation {
-                                        st.flushed_generation = st.generation;
-                                        w.done_cond.notify_all();
-                                    }
+                                    st.notify_if_idle(&w.done_cond);
                                     if st.flush_requested {
                                         st.flush_requested = false;
                                         if st.generation > st.flushed_generation {
@@ -158,67 +178,42 @@ impl ProfilePersistWorker {
                                 }
                                 break;
                             }
-                            let batch: Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)> =
-                                st.dirty
-                                    .drain()
-                                    .map(|((root_dir, window_id), (profile, geometry, gen_id))| {
-                                        (root_dir, window_id, profile, geometry, gen_id)
-                                    })
-                                    .collect();
-                            for (root_dir, window_id, _, _, _) in &batch {
+
+                            let st = &mut *st;
+                            let mut batch_max_gen = st.flushed_generation;
+                            let mut batch = Vec::with_capacity(st.dirty.len());
+                            for ((root_dir, window_id), (profile, geometry, gen_id)) in
+                                st.dirty.drain()
+                            {
+                                batch_max_gen = batch_max_gen.max(gen_id);
                                 st.in_flight_profiles
                                     .insert((root_dir.clone(), window_id.clone()));
+                                batch.push((root_dir, window_id, profile, geometry, gen_id));
                             }
-                            let settings_batch: Vec<(PathBuf, String, u64)> = st
-                                .dirty_settings
-                                .drain()
-                                .map(|(root_dir, (toml, gen_id))| (root_dir, toml, gen_id))
-                                .collect();
-                            for (root_dir, _, _) in &settings_batch {
+                            let mut settings_batch = Vec::with_capacity(st.dirty_settings.len());
+                            for (root_dir, (toml, gen_id)) in st.dirty_settings.drain() {
+                                batch_max_gen = batch_max_gen.max(gen_id);
                                 st.in_flight_settings.insert(root_dir.clone());
+                                settings_batch.push((root_dir, toml, gen_id));
                             }
-                            let tokens_batch: Vec<(
-                                PathBuf,
-                                RoamingTokensPlaintext,
-                                Zeroizing<[u8; 32]>,
-                                u64,
-                            )> = st
-                                .dirty_tokens
-                                .drain()
-                                .map(|(root_dir, (tokens, key, gen_id))| {
-                                    (root_dir, tokens, key, gen_id)
-                                })
-                                .collect();
-                            for (root_dir, _, _, _) in &tokens_batch {
+                            let mut tokens_batch = Vec::with_capacity(st.dirty_tokens.len());
+                            for (root_dir, (tokens, key, gen_id)) in st.dirty_tokens.drain() {
+                                batch_max_gen = batch_max_gen.max(gen_id);
                                 st.in_flight_tokens.insert(root_dir.clone());
+                                tokens_batch.push((root_dir, tokens, key, gen_id));
                             }
-                            let files_batch: Vec<(PathBuf, PendingFileWrite, u64)> = st
-                                .dirty_files
-                                .drain()
-                                .map(|(path, (payload, gen_id))| (path, payload, gen_id))
-                                .collect();
-                            for (path, _, _) in &files_batch {
+                            let mut files_batch = Vec::with_capacity(st.dirty_files.len());
+                            for (path, (payload, gen_id)) in st.dirty_files.drain() {
+                                batch_max_gen = batch_max_gen.max(gen_id);
                                 st.in_flight_files.insert(path.clone());
+                                files_batch.push((path, payload, gen_id));
                             }
 
-                            let max_profile_gen = batch.iter().map(|e| e.4).max().unwrap_or(0);
-                            let max_settings_gen =
-                                settings_batch.iter().map(|e| e.2).max().unwrap_or(0);
-                            let max_tokens_gen =
-                                tokens_batch.iter().map(|e| e.3).max().unwrap_or(0);
-                            let max_files_gen =
-                                files_batch.iter().map(|e| e.2).max().unwrap_or(0);
-                            let batch_max_gen = max_profile_gen
-                                .max(max_settings_gen)
-                                .max(max_tokens_gen)
-                                .max(max_files_gen)
-                                .max(st.flushed_generation);
                             let force_bak = st.flush_requested;
-                            let total_items = batch.len()
+                            st.in_flight += batch.len()
                                 + settings_batch.len()
                                 + tokens_batch.len()
                                 + files_batch.len();
-                            st.in_flight += total_items;
                             (
                                 batch,
                                 settings_batch,
@@ -250,15 +245,13 @@ impl ProfilePersistWorker {
                                     .profile_invalidation_gen_by_root
                                     .get(&root_dir)
                                     .is_some_and(|&inv_gen| inv_gen >= gen_id);
-                                let cached = if superseded || root_invalidated {
-                                    None
+                                let (cached, cached_sess) = if superseded || root_invalidated {
+                                    (None, None)
                                 } else {
-                                    st.last_written_state_by_key.get(&key).copied()
-                                };
-                                let cached_sess = if superseded || root_invalidated {
-                                    None
-                                } else {
-                                    st.last_written_session_state_by_key.get(&key).copied()
+                                    (
+                                        st.last_written_state_by_key.get(&key).copied(),
+                                        st.last_written_session_state_by_key.get(&key).copied(),
+                                    )
                                 };
                                 (superseded, cached, cached_sess)
                             };
@@ -468,6 +461,34 @@ impl ProfilePersistWorker {
         })
     }
 
+    #[inline]
+    fn with_next_gen(&self, f: impl FnOnce(&mut PersistQueueState, u64)) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_id = st.bump_gen();
+        f(&mut st, gen_id);
+        self.wake_cond.notify_one();
+    }
+
+    fn wait_done_while<'a>(
+        &self,
+        mut st: MutexGuard<'a, PersistQueueState>,
+        mut cond: impl FnMut(&PersistQueueState) -> bool,
+    ) -> MutexGuard<'a, PersistQueueState> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cond(&st) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .done_cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        st
+    }
+
     pub(super) fn enqueue(
         &self,
         root_dir: PathBuf,
@@ -475,20 +496,16 @@ impl ProfilePersistWorker {
         profile: UserProfile,
         geometry: WindowGeometry,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let gen_id = st.generation;
-        st.dirty
-            .insert((root_dir, window_id), (profile, geometry, gen_id));
-        self.wake_cond.notify_one();
+        self.with_next_gen(|st, gen_id| {
+            st.dirty
+                .insert((root_dir, window_id), (profile, geometry, gen_id));
+        });
     }
 
     pub(super) fn enqueue_settings(&self, root_dir: PathBuf, toml_content: String) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let gen_id = st.generation;
-        st.dirty_settings.insert(root_dir, (toml_content, gen_id));
-        self.wake_cond.notify_one();
+        self.with_next_gen(|st, gen_id| {
+            st.dirty_settings.insert(root_dir, (toml_content, gen_id));
+        });
     }
 
     pub(super) fn enqueue_tokens(
@@ -497,47 +514,41 @@ impl ProfilePersistWorker {
         tokens: RoamingTokensPlaintext,
         master_key: Zeroizing<[u8; 32]>,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let gen_id = st.generation;
-        st.dirty_tokens
-            .insert(root_dir, (tokens, master_key, gen_id));
-        self.wake_cond.notify_one();
+        self.with_next_gen(|st, gen_id| {
+            st.dirty_tokens
+                .insert(root_dir, (tokens, master_key, gen_id));
+        });
     }
 
     pub(super) fn enqueue_atomic_file(&self, path: PathBuf, bytes: Vec<u8>, write_backup: bool) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let gen_id = st.generation;
-        let effective_backup = match st.dirty_files.get(&path) {
-            Some((
-                PendingFileWrite::AtomicBytes {
-                    write_backup: prev, ..
-                },
-                _,
-            )) => *prev || write_backup,
-            _ => write_backup,
-        };
-        st.dirty_files.insert(
-            path,
-            (
-                PendingFileWrite::AtomicBytes {
-                    bytes,
-                    write_backup: effective_backup,
-                },
-                gen_id,
-            ),
-        );
-        self.wake_cond.notify_one();
+        self.with_next_gen(|st, gen_id| {
+            let effective_backup = match st.dirty_files.get(&path) {
+                Some((
+                    PendingFileWrite::AtomicBytes {
+                        write_backup: prev, ..
+                    },
+                    _,
+                )) => *prev || write_backup,
+                _ => write_backup,
+            };
+            st.dirty_files.insert(
+                path,
+                (
+                    PendingFileWrite::AtomicBytes {
+                        bytes,
+                        write_backup: effective_backup,
+                    },
+                    gen_id,
+                ),
+            );
+        });
     }
 
     pub(super) fn enqueue_file_save_fn(&self, path: PathBuf, save_fn: Box<dyn FnOnce() + Send>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let gen_id = st.generation;
-        st.dirty_files
-            .insert(path, (PendingFileWrite::CustomSave(save_fn), gen_id));
-        self.wake_cond.notify_one();
+        self.with_next_gen(|st, gen_id| {
+            st.dirty_files
+                .insert(path, (PendingFileWrite::CustomSave(save_fn), gen_id));
+        });
     }
 
     pub(super) fn record_written_session_state(
@@ -564,8 +575,7 @@ impl ProfilePersistWorker {
     pub(super) fn invalidate_profile_key(&self, root_dir: &Path, window_id: &str) {
         let key = (root_dir.to_path_buf(), window_id.to_string());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let inv_gen = st.generation;
+        let inv_gen = st.bump_gen();
         st.dirty.remove(&key);
         st.profile_invalidation_gen_by_key
             .insert(key.clone(), inv_gen);
@@ -576,18 +586,9 @@ impl ProfilePersistWorker {
         st.last_written_session_state_by_key
             .retain(|(r, _), _| r != root_dir);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while st.in_flight_profiles.iter().any(|(r, _)| r == root_dir) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = self
-                .done_cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
+        let mut st = self.wait_done_while(st, |s| {
+            s.in_flight_profiles.iter().any(|(r, _)| r == root_dir)
+        });
 
         if st.dirty.get(&key).is_some_and(|e| e.2 <= inv_gen) {
             st.dirty.remove(&key);
@@ -596,33 +597,18 @@ impl ProfilePersistWorker {
             .retain(|(r, _), _| r != root_dir);
         st.last_written_session_state_by_key
             .retain(|(r, _), _| r != root_dir);
-        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
-            st.flushed_generation = st.generation;
-            self.done_cond.notify_all();
-        }
+        st.notify_if_idle(&self.done_cond);
     }
 
     /// Lightweight per-`root_dir` barrier invoked BEFORE any synchronous `settings.toml` write.
     pub(super) fn invalidate_settings_key(&self, root_dir: &Path) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let inv_gen = st.generation;
+        let inv_gen = st.bump_gen();
         st.dirty_settings.remove(root_dir);
         st.settings_invalidation_gen
             .insert(root_dir.to_path_buf(), inv_gen);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while st.in_flight_settings.contains(root_dir) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = self
-                .done_cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
+        let mut st = self.wait_done_while(st, |s| s.in_flight_settings.contains(root_dir));
 
         if st
             .dirty_settings
@@ -631,10 +617,7 @@ impl ProfilePersistWorker {
         {
             st.dirty_settings.remove(root_dir);
         }
-        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
-            st.flushed_generation = st.generation;
-            self.done_cond.notify_all();
-        }
+        st.notify_if_idle(&self.done_cond);
     }
 
     /// Lightweight per-`root_dir` barrier invoked BEFORE acquiring `.tokens.lock` for any
@@ -643,25 +626,13 @@ impl ProfilePersistWorker {
     /// latest in-memory tokens snapshot.
     pub(super) fn invalidate_tokens_key(&self, root_dir: &Path) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let inv_gen = st.generation;
+        let inv_gen = st.bump_gen();
         let mut had_pending = st.dirty_tokens.remove(root_dir).is_some()
             || st.in_flight_tokens.contains(root_dir);
         st.tokens_invalidation_gen
             .insert(root_dir.to_path_buf(), inv_gen);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while st.in_flight_tokens.contains(root_dir) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = self
-                .done_cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
+        let mut st = self.wait_done_while(st, |s| s.in_flight_tokens.contains(root_dir));
 
         if st
             .dirty_tokens
@@ -671,10 +642,7 @@ impl ProfilePersistWorker {
             st.dirty_tokens.remove(root_dir);
             had_pending = true;
         }
-        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
-            st.flushed_generation = st.generation;
-            self.done_cond.notify_all();
-        }
+        st.notify_if_idle(&self.done_cond);
         had_pending
     }
 
@@ -682,31 +650,16 @@ impl ProfilePersistWorker {
     /// persisted via `schedule_atomic_file_write` / `schedule_file_save_fn`.
     pub(super) fn invalidate_file_path(&self, path: &Path) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.saturating_add(1);
-        let inv_gen = st.generation;
+        let inv_gen = st.bump_gen();
         st.dirty_files.remove(path);
         st.file_invalidation_gen.insert(path.to_path_buf(), inv_gen);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while st.in_flight_files.contains(path) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = self
-                .done_cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
+        let mut st = self.wait_done_while(st, |s| s.in_flight_files.contains(path));
 
         if st.dirty_files.get(path).is_some_and(|e| e.1 <= inv_gen) {
             st.dirty_files.remove(path);
         }
-        if st.is_queues_empty() && st.in_flight == 0 && st.generation > st.flushed_generation {
-            st.flushed_generation = st.generation;
-            self.done_cond.notify_all();
-        }
+        st.notify_if_idle(&self.done_cond);
     }
 
     pub(super) fn flush_now(&self) {
@@ -720,18 +673,7 @@ impl ProfilePersistWorker {
         }
         st.flush_requested = true;
         self.wake_cond.notify_one();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while st.flushed_generation < target {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = self
-                .done_cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
+        drop(self.wait_done_while(st, |s| s.flushed_generation < target));
     }
 }
 

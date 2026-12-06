@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(not(target_os = "windows"))]
+use super::crypto::{read_unix_master_key, save_unix_sealed_master_key};
+use super::persist_worker::sort_and_filter_persist_batch;
 
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let mut rnd = [0u8; 6];

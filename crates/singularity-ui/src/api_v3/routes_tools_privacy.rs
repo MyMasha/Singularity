@@ -1,89 +1,124 @@
-#[allow(unused_imports)]
-use super::*;
+use super::{
+    err_json, get_cef_cookie_control_hook, host_matches_domain, jbool, jstr, jstr_opt, jstr_or,
+    lock_shell, normalize_history_domain, ok_json, ok_true, param_flag, param_str, parse_body,
+    post_body, require_post, CookieDomainSummary, CookieMetadataItem,
+};
+use crate::page_tools::{
+    build_text_fragment_url, compute_line_diff, evaluate_jsonpath, evaluate_xpath_simple,
+    extract_rss_feeds_from_html, format_smart_copy, parse_xml_tree, render_safe_markdown_html,
+    CollectionItemKind, ReaderModeExtractor, ReaderRenderOptions, ReaderTheme, SmartCopyFormat,
+};
+use crate::profiles::{PermissionDecision, PermissionKind, PermissionScope, SitePermissionsStore};
+use crate::roaming_store::unix_now;
+use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::shell::SingularityBrowserShell;
+use singularity_core::{
+    AdblockLevel, CookieBlockingLevel, DnsProviderPreset, DownloadState,
+    FingerprintProtectionLevel, SiteShieldsPolicy, UBlockNetworkEngine,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-#[allow(unused_variables)]
+#[cfg(test)]
+use super::{clear_cef_cookie_control_hook, register_cef_cookie_control_hook, CefCookieControlHook};
+#[cfg(test)]
+use crate::history_store::VisitTransitionType;
+#[cfg(test)]
+use rand_core::{OsRng, RngCore};
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::OnceLock;
+#[cfg(test)]
+use zeroize::Zeroizing;
+
+fn parse_custom_rules_list(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('!'))
+        .collect()
+}
+
+fn remove_roaming_tokens_where(
+    shell: &mut SingularityBrowserShell,
+    mut pred: impl FnMut(&crate::roaming_store::EncryptedAuthTokenRecord) -> bool,
+) -> usize {
+    let matching_ids: Vec<String> = shell
+        .roaming
+        .tokens
+        .sessions
+        .iter()
+        .filter(|t| pred(t))
+        .map(|t| t.id.clone())
+        .collect();
+    let mut removed = 0usize;
+    for id in matching_ids {
+        if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
+            removed += n;
+        }
+    }
+    removed
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 pub(super) fn handle(
     path: &str,
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    cfg: Option<&ServerConfig>,
+    _cfg: Option<&ServerConfig>,
 ) -> Option<HttpResponse> {
     let resp = match path {
         "/api/collections/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({ "collections": shell.collections.collections }))
         }
         "/api/collections/create" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let title = body
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Collection");
-            let desc = body
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let color = body.get("color").and_then(|v| v.as_str());
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let id = shell
-                .collections
-                .create_collection(title, desc, color, unix_now());
+            let body = post_body!(req);
+            let mut shell = lock_shell(shell_mutex);
+            let id = shell.collections.create_collection(
+                jstr_or(&body, "title", "Collection"),
+                jstr(&body, "description"),
+                jstr_opt(&body, "color"),
+                unix_now(),
+            );
             let _ = shell.save_collections();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/collections/add_item" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let col_id = body
-                .get("collection_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let kind = match body.get("kind").and_then(|v| v.as_str()).unwrap_or("page_link") {
+            let body = post_body!(req);
+            let kind = match jstr_or(&body, "kind", "page_link") {
                 "note" => CollectionItemKind::Note {
-                    markdown: body
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    markdown: jstr(&body, "content").to_string(),
                 },
                 "text_excerpt" => CollectionItemKind::TextExcerpt {
-                    text: body
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    source_url: body.get("url").and_then(|v| v.as_str()).map(String::from),
-                    source_title: body.get("title").and_then(|v| v.as_str()).map(String::from),
+                    text: jstr(&body, "content").to_string(),
+                    source_url: jstr_opt(&body, "url").map(String::from),
+                    source_title: jstr_opt(&body, "title").map(String::from),
                 },
                 _ => CollectionItemKind::PageLink {
-                    url: body
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    title: body
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    url: jstr(&body, "url").to_string(),
+                    title: jstr(&body, "title").to_string(),
                     favicon_url: None,
                 },
             };
-            let color_tag = body
-                .get("color_tag")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell
-                .collections
-                .add_item(col_id, kind, color_tag, unix_now())
-            {
+            let mut shell = lock_shell(shell_mutex);
+            match shell.collections.add_item(
+                jstr(&body, "collection_id"),
+                kind,
+                jstr_opt(&body, "color_tag").map(String::from),
+                unix_now(),
+            ) {
                 Ok(item_id) => {
                     let _ = shell.save_collections();
                     ok_json(&serde_json::json!({ "ok": true, "id": item_id }))
@@ -92,15 +127,12 @@ pub(super) fn handle(
             }
         }
         "/api/collections/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
             if id.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing collection id"));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             if shell.collections.delete_collection(id) {
                 let _ = shell.save_collections();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
@@ -109,27 +141,16 @@ pub(super) fn handle(
             }
         }
         "/api/collections/remove_item" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let col_id = body
-                .get("collection_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let item_id = body
-                .get("item_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let body = post_body!(req);
+            let col_id = jstr(&body, "collection_id").trim();
+            let item_id = jstr(&body, "item_id").trim();
             if col_id.is_empty() || item_id.is_empty() {
                 return Some(err_json(
                     "400 Bad Request",
                     "Missing collection_id or item_id",
                 ));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             match shell.collections.remove_item(col_id, item_id, unix_now()) {
                 Ok(true) => {
                     let _ = shell.save_collections();
@@ -145,7 +166,7 @@ pub(super) fn handle(
             }
         }
         "/api/notes/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             let notes: Vec<_> = shell
                 .notes
                 .notes
@@ -155,42 +176,33 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "notes": notes }))
         }
         "/api/notes/create" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let title = body
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Untitled Note");
-            let md = body.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
-            let source_url = body
-                .get("source_url")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let id = shell
-                .notes
-                .create_note(title, md, None, source_url, Vec::new(), unix_now());
+            let body = post_body!(req);
+            let mut shell = lock_shell(shell_mutex);
+            let id = shell.notes.create_note(
+                jstr_or(&body, "title", "Untitled Note"),
+                jstr(&body, "markdown"),
+                None,
+                jstr_opt(&body, "source_url").map(String::from),
+                Vec::new(),
+                unix_now(),
+            );
             let _ = shell.save_notes();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/notes/update" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
             if id.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing note id"));
             }
-            let title = body.get("title").and_then(|v| v.as_str());
-            let markdown = body.get("markdown").and_then(|v| v.as_str());
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match shell
-                .notes
-                .update_note(id, title, markdown, None, unix_now())
-            {
+            let mut shell = lock_shell(shell_mutex);
+            match shell.notes.update_note(
+                id,
+                jstr_opt(&body, "title"),
+                jstr_opt(&body, "markdown"),
+                None,
+                unix_now(),
+            ) {
                 Ok(()) => {
                     let _ = shell.save_notes();
                     ok_json(&serde_json::json!({ "ok": true, "id": id }))
@@ -199,15 +211,12 @@ pub(super) fn handle(
             }
         }
         "/api/notes/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
             if id.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing note id"));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             match shell.notes.trash_note(id, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_notes();
@@ -217,43 +226,35 @@ pub(super) fn handle(
             }
         }
         "/api/notes/render_markdown" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let md = body.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
-            ok_json(&serde_json::json!({ "html": render_safe_markdown_html(md) }))
+            let body = post_body!(req);
+            ok_json(&serde_json::json!({ "html": render_safe_markdown_html(jstr(&body, "markdown")) }))
         }
         "/api/reading_list/list" => {
-            let only_unread = params
-                .get("unread")
-                .is_some_and(|v| v == "1" || v == "true");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&serde_json::json!({ "items": shell.reading_list.list(only_unread) }))
+            let shell = lock_shell(shell_mutex);
+            ok_json(&serde_json::json!({
+                "items": shell.reading_list.list(param_flag(params, "unread"))
+            }))
         }
         "/api/reading_list/add" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or(url);
-            let html = body.get("html").and_then(|v| v.as_str());
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let id = shell.reading_list.add_or_update(url, title, html, unix_now());
+            let body = post_body!(req);
+            let url = jstr(&body, "url");
+            let mut shell = lock_shell(shell_mutex);
+            let id = shell.reading_list.add_or_update(
+                url,
+                jstr_or(&body, "title", url),
+                jstr_opt(&body, "html"),
+                unix_now(),
+            );
             let _ = shell.save_reading_list();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/reading_list/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
             if id.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing reading list item id"));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             if shell.reading_list.remove(id) {
                 let _ = shell.save_reading_list();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
@@ -262,16 +263,8 @@ pub(super) fn handle(
             }
         }
         "/api/reader/extract" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let url = body
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("https://example.com");
-            let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
-            let theme = match body.get("theme").and_then(|v| v.as_str()).unwrap_or("oled") {
+            let body = post_body!(req);
+            let theme = match jstr_or(&body, "theme", "oled") {
                 "sepia" => ReaderTheme::Sepia,
                 "slate" => ReaderTheme::Slate,
                 "light" => ReaderTheme::Light,
@@ -280,14 +273,9 @@ pub(super) fn handle(
             };
             let opts = ReaderRenderOptions {
                 theme,
-                use_open_dyslexic: body
-                    .get("dyslexic")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                use_open_dyslexic: jbool(&body, "dyslexic", false),
                 font_size_px: u8::try_from(
-                    body.get("font_size_px")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(18),
+                    body.get("font_size_px").and_then(|v| v.as_u64()).unwrap_or(18),
                 )
                 .unwrap_or(u8::MAX),
                 line_focus_lines: body
@@ -296,69 +284,54 @@ pub(super) fn handle(
                     .map(|n| u8::try_from(n).unwrap_or(u8::MAX)),
                 ..Default::default()
             };
-            let article = ReaderModeExtractor::extract_article(url, html);
+            let article = ReaderModeExtractor::extract_article(
+                jstr_or(&body, "url", "https://example.com"),
+                jstr(&body, "html"),
+            );
             let rendered = ReaderModeExtractor::render_reader_page_html(&article, &opts);
             ok_json(&serde_json::json!({ "article": article, "html": rendered }))
         }
         "/api/page_tools/text_fragment" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let page_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let page_text = body.get("page_text").and_then(|v| v.as_str()).unwrap_or("");
-            let selected = body.get("selected").and_then(|v| v.as_str()).unwrap_or("");
-            match build_text_fragment_url(page_url, page_text, selected) {
+            let body = post_body!(req);
+            match build_text_fragment_url(
+                jstr(&body, "url"),
+                jstr(&body, "page_text"),
+                jstr(&body, "selected"),
+            ) {
                 Some(frag_url) => ok_json(&serde_json::json!({ "ok": true, "url": frag_url })),
                 None => err_json("400 Bad Request", "Unable to build text fragment"),
             }
         }
         "/api/page_tools/smart_copy" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let fmt = match body
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("markdown")
-            {
+            let body = post_body!(req);
+            let fmt = match jstr_or(&body, "format", "markdown") {
                 "plain" => SmartCopyFormat::Plain,
                 "clean" => SmartCopyFormat::Clean,
                 "html" => SmartCopyFormat::HtmlRich,
                 _ => SmartCopyFormat::Markdown,
             };
-            ok_json(&serde_json::json!({ "output": format_smart_copy(title, url, fmt) }))
+            ok_json(&serde_json::json!({
+                "output": format_smart_copy(jstr(&body, "title"), jstr(&body, "url"), fmt)
+            }))
         }
         "/api/page_tools/diff" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let left = body.get("left").and_then(|v| v.as_str()).unwrap_or("");
-            let right = body.get("right").and_then(|v| v.as_str()).unwrap_or("");
-            ok_json(&serde_json::json!({ "lines": compute_line_diff(left, right) }))
+            let body = post_body!(req);
+            ok_json(&serde_json::json!({
+                "lines": compute_line_diff(jstr(&body, "left"), jstr(&body, "right"))
+            }))
         }
         "/api/page_tools/jsonpath" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let data = body.get("data").cloned().unwrap_or(serde_json::Value::Null);
-            let expr = body.get("expr").and_then(|v| v.as_str()).unwrap_or("$");
-            let matches = evaluate_jsonpath(&data, expr);
-            ok_json(&serde_json::json!({ "matches": matches }))
+            let body = post_body!(req);
+            let null = serde_json::Value::Null;
+            let data = body.get("data").unwrap_or(&null);
+            ok_json(&serde_json::json!({
+                "matches": evaluate_jsonpath(data, jstr_or(&body, "expr", "$"))
+            }))
         }
         "/api/page_tools/xml" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let xml = body.get("xml").and_then(|v| v.as_str()).unwrap_or("");
-            let xpath = body.get("xpath").and_then(|v| v.as_str()).unwrap_or("");
-            match parse_xml_tree(xml) {
+            let body = post_body!(req);
+            let xpath = jstr(&body, "xpath");
+            match parse_xml_tree(jstr(&body, "xml")) {
                 Ok(root) => {
                     let nodes = if xpath.is_empty() {
                         Vec::new()
@@ -371,12 +344,10 @@ pub(super) fn handle(
             }
         }
         "/api/page_tools/rss" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
-            ok_json(&serde_json::json!({ "feeds": extract_rss_feeds_from_html(html) }))
+            let body = post_body!(req);
+            ok_json(&serde_json::json!({
+                "feeds": extract_rss_feeds_from_html(jstr(&body, "html"))
+            }))
         }
 
         // ====================================================================
@@ -385,30 +356,30 @@ pub(super) fn handle(
         "/api/shields/site_policy" => {
             if req.method == "POST" {
                 let body = parse_body(req);
-                let site = body.get("site").and_then(|v| v.as_str()).unwrap_or("");
+                let site = jstr(&body, "site");
                 if site.is_empty() {
                     return Some(err_json("400 Bad Request", "Missing site"));
                 }
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 let mut pol = shell.core.adblocker.get_site_policy(site);
                 if let Some(v) = body.get("enabled").and_then(|x| x.as_bool()) {
                     pol.enabled = v;
                 }
-                if let Some(lvl) = body.get("adblock_level").and_then(|x| x.as_str()) {
+                if let Some(lvl) = jstr_opt(&body, "adblock_level") {
                     pol.adblock_level = match lvl {
                         "disabled" | "off" => AdblockLevel::Off,
                         "aggressive" => AdblockLevel::Aggressive,
                         _ => AdblockLevel::Standard,
                     };
                 }
-                if let Some(lvl) = body.get("fingerprint_level").and_then(|x| x.as_str()) {
+                if let Some(lvl) = jstr_opt(&body, "fingerprint_level") {
                     pol.fingerprint_level = match lvl {
                         "disabled" | "off" => FingerprintProtectionLevel::Off,
                         "strict" => FingerprintProtectionLevel::Strict,
                         _ => FingerprintProtectionLevel::Standard,
                     };
                 }
-                if let Some(lvl) = body.get("cookie_level").and_then(|x| x.as_str()) {
+                if let Some(lvl) = jstr_opt(&body, "cookie_level") {
                     pol.cookie_level = match lvl {
                         "allow_all" => CookieBlockingLevel::AllowAll,
                         "block_all" => CookieBlockingLevel::BlockAll,
@@ -425,8 +396,8 @@ pub(super) fn handle(
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
-                let site = params.get("site").map(String::as_str).unwrap_or("");
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let site = param_str(params, "site");
+                let shell = lock_shell(shell_mutex);
                 let pol: SiteShieldsPolicy = shell.core.adblocker.get_site_policy(site);
                 ok_json(&serde_json::json!({
                     "site": site,
@@ -436,7 +407,7 @@ pub(super) fn handle(
             }
         }
         "/api/shields/filter_lists" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             let lists = shell.core.adblocker.subscriptions();
             let enabled_count = lists.iter().filter(|l| l.enabled).count();
             let total_rules: usize = lists.iter().map(|l| l.rule_count).sum();
@@ -448,27 +419,24 @@ pub(super) fn handle(
             }))
         }
         "/api/shields/filter_lists/toggle" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
             if !is_safe_filter_list_id(id) {
                 return Some(err_json("400 Bad Request", "Invalid or missing filter list id"));
             }
             let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
                 return Some(err_json("400 Bad Request", "Missing boolean enabled field"));
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
                 return Some(err_json("404 Not Found", "Filter list subscription not found"));
             }
-            let state_map: HashMap<String, bool> = shell
+            let state_map: HashMap<&str, bool> = shell
                 .core
                 .adblocker
                 .subscriptions()
                 .iter()
-                .map(|s| (s.id.clone(), s.enabled))
+                .map(|s| (s.id.as_str(), s.enabled))
                 .collect();
             let lists_dir = shell.roaming.root_dir().join("filter_lists");
             if std::fs::create_dir_all(&lists_dir).is_ok() {
@@ -488,37 +456,32 @@ pub(super) fn handle(
             }))
         }
         "/api/shields/filter_lists/update" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let target_id = body
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            if let Some(ref tid) = target_id {
+            let body = post_body!(req);
+            let target_id = jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty());
+            if let Some(tid) = target_id {
                 if !is_safe_filter_list_id(tid) {
                     return Some(err_json("400 Bad Request", "Invalid filter list id"));
                 }
             }
 
             let (targets, roaming_root, kill_switch) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_shell(shell_mutex);
                 let subs: Vec<(String, String)> = shell
                     .core
                     .adblocker
                     .subscriptions()
                     .iter()
-                    .filter(|s| match &target_id {
-                        Some(tid) => s.id == *tid,
+                    .filter(|s| match target_id {
+                        Some(tid) => s.id == tid,
                         None => s.enabled,
                     })
                     .map(|s| (s.id.clone(), s.source_url.clone()))
                     .collect();
-                let ks = Arc::clone(shell.core.mullvad_vpn.kill_switch());
-                (subs, shell.roaming.root_dir().to_path_buf(), ks)
+                (
+                    subs,
+                    shell.roaming.root_dir().to_path_buf(),
+                    Arc::clone(shell.core.mullvad_vpn.kill_switch()),
+                )
             };
 
             if target_id.is_some() && targets.is_empty() {
@@ -548,8 +511,7 @@ pub(super) fn handle(
                             continue;
                         }
                         let stats = {
-                            let mut shell =
-                                shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut shell = lock_shell(shell_mutex);
                             let st = shell.core.adblocker.update_subscription_content(
                                 &id,
                                 &text,
@@ -560,26 +522,19 @@ pub(super) fn handle(
                             crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                             st
                         };
-                        let rules_added = stats.map(|s| s.total_added).unwrap_or(0);
                         updated.push(serde_json::json!({
                             "id": id,
-                            "rules_added": rules_added,
+                            "rules_added": stats.map(|s| s.total_added).unwrap_or(0),
                             "bytes": text.len(),
                         }));
                     }
                     Err(err_msg) => {
-                        errors.push(serde_json::json!({
-                            "id": id,
-                            "error": err_msg,
-                        }));
+                        errors.push(serde_json::json!({ "id": id, "error": err_msg }));
                     }
                 }
             }
 
-            let lists = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.core.adblocker.subscriptions().to_vec()
-            };
+            let lists = lock_shell(shell_mutex).core.adblocker.subscriptions().to_vec();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "updated": updated,
@@ -592,11 +547,11 @@ pub(super) fn handle(
             const MAX_CUSTOM_RULES_LINES: usize = 10_000;
             if req.method == "POST" {
                 let body = parse_body(req);
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
 
                 let (final_text, added_count) =
-                    if let Some(single_rule) = body.get("rule").and_then(|v| v.as_str()) {
+                    if let Some(single_rule) = jstr_opt(&body, "rule") {
                         let trimmed = single_rule.trim();
                         if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains('\0') {
                             return Some(err_json("400 Bad Request", "Invalid custom filter rule"));
@@ -627,10 +582,8 @@ pub(super) fn handle(
                         let stats = shell.core.adblocker.add_custom_rule(trimmed);
                         (existing, stats.total_added)
                     } else {
-                        let raw_text = if let Some(s) = body
-                            .get("rules")
-                            .or_else(|| body.get("rules_text"))
-                            .and_then(|v| v.as_str())
+                        let raw_text = if let Some(s) = jstr_opt(&body, "rules")
+                            .or_else(|| jstr_opt(&body, "rules_text"))
                         {
                             s.replace("\r\n", "\n")
                         } else if let Some(arr) = body.get("rules").and_then(|v| v.as_array()) {
@@ -668,12 +621,7 @@ pub(super) fn handle(
                     };
 
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
-                let rules_vec: Vec<String> = final_text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('!'))
-                    .map(String::from)
-                    .collect();
+                let rules_vec = parse_custom_rules_list(&final_text);
                 ok_json(&serde_json::json!({
                     "ok": true,
                     "rules_text": final_text,
@@ -682,15 +630,12 @@ pub(super) fn handle(
                     "added": added_count,
                 }))
             } else {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
+                let rules_path = lock_shell(shell_mutex)
+                    .roaming
+                    .root_dir()
+                    .join("custom_adblock_rules.txt");
                 let text = std::fs::read_to_string(&rules_path).unwrap_or_default();
-                let rules_vec: Vec<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('!'))
-                    .map(String::from)
-                    .collect();
+                let rules_vec = parse_custom_rules_list(&text);
                 ok_json(&serde_json::json!({
                     "ok": true,
                     "rules_text": text,
@@ -700,64 +645,53 @@ pub(super) fn handle(
             }
         }
         "/api/shields/cosmetic" => {
-            let host = params.get("host").map(String::as_str).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&shell.core.adblocker.cosmetic_resources_for_host(host))
+            let shell = lock_shell(shell_mutex);
+            ok_json(
+                &shell
+                    .core
+                    .adblocker
+                    .cosmetic_resources_for_host(param_str(params, "host")),
+            )
         }
         "/api/shields/logger" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({
                 "enabled": shell.core.adblocker.is_logger_enabled(),
                 "events": shell.core.adblocker.recent_log_events(),
             }))
         }
         "/api/shields/logger_toggle" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let enabled = body
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let body = post_body!(req);
+            let enabled = jbool(&body, "enabled", false);
+            let shell = lock_shell(shell_mutex);
             shell.core.adblocker.set_logger_enabled(enabled);
-            if body.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if jbool(&body, "clear", false) {
                 shell.core.adblocker.clear_log();
             }
             crate::adblock_cache::set_logger_active(enabled);
             ok_json(&serde_json::json!({ "ok": true, "enabled": enabled }))
         }
         "/api/shields/threat_check" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let verdict = shell.core.threat_guard.evaluate_url(url);
-            let debounced = UBlockNetworkEngine::debounce_tracking_redirect(url);
+            let body = post_body!(req);
+            let url = jstr(&body, "url");
+            let verdict = lock_shell(shell_mutex).core.threat_guard.evaluate_url(url);
             ok_json(&serde_json::json!({
                 "verdict": verdict,
                 "is_safe": verdict.is_safe(),
-                "debounced_url": debounced,
+                "debounced_url": UBlockNetworkEngine::debounce_tracking_redirect(url),
             }))
         }
         "/api/permissions/list" => {
-            let origin = params.get("origin").map(String::as_str).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let origin = param_str(params, "origin");
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({
                 "origin": origin,
                 "grants": shell.permissions.list_for_origin(origin),
             }))
         }
         "/api/permissions/set" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let raw_origin = body.get("origin").and_then(|v| v.as_str()).unwrap_or("");
-            let origin = normalize_permission_origin(raw_origin);
+            let body = post_body!(req);
+            let origin = normalize_permission_origin(jstr(&body, "origin"));
             if origin.is_empty() {
                 return Some(err_json("400 Bad Request", "Invalid or missing origin"));
             }
@@ -773,7 +707,7 @@ pub(super) fn handle(
             ) else {
                 return Some(err_json("400 Bad Request", "Invalid PermissionDecision"));
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             shell.permissions.set_permission(
                 &origin,
                 kind,
@@ -785,22 +719,18 @@ pub(super) fn handle(
             ok_true()
         }
         "/api/permissions/reset_site" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let origin = body.get("origin").and_then(|v| v.as_str()).unwrap_or("");
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = shell.permissions.reset_origin(origin);
+            let body = post_body!(req);
+            let mut shell = lock_shell(shell_mutex);
+            let removed = shell.permissions.reset_origin(jstr(&body, "origin"));
             let _ = shell.save_permissions();
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/permissions/all" => {
             let now = unix_now();
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             let mut sites = Vec::with_capacity(shell.permissions.grants.len());
             for (origin, grants_map) in &shell.permissions.grants {
-                let active_grants: std::collections::BTreeMap<PermissionKind, _> = grants_map
+                let active_grants: BTreeMap<PermissionKind, _> = grants_map
                     .iter()
                     .filter(|(_, g)| match g.scope {
                         PermissionScope::UntilUnix(deadline) => now < deadline,
@@ -824,19 +754,12 @@ pub(super) fn handle(
             }))
         }
         "/api/permissions/reset_all" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let reset_defaults = body
-                .get("reset_defaults")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let body = post_body!(req);
+            let mut shell = lock_shell(shell_mutex);
             let removed_sites = shell.permissions.grants.len();
             let removed_grants: usize = shell.permissions.grants.values().map(|m| m.len()).sum();
             shell.permissions.grants.clear();
-            if reset_defaults {
+            if jbool(&body, "reset_defaults", false) {
                 shell.permissions.default_policies =
                     SitePermissionsStore::new_hardened().default_policies;
             }
@@ -852,17 +775,17 @@ pub(super) fn handle(
             "presets": DnsProviderPreset::all_presets()
         })),
         "/api/dns/cache" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&serde_json::json!({
-                "entries": shell.core.dns_resolver.snapshot_cache_entries()
-            }))
+            let entries = lock_shell(shell_mutex)
+                .core
+                .dns_resolver
+                .snapshot_cache_entries();
+            ok_json(&serde_json::json!({ "entries": entries }))
         }
         "/api/dns/clear_cache" => {
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let cleared = shell.core.dns_resolver.clear_cache();
+            let cleared = lock_shell(shell_mutex).core.dns_resolver.clear_cache();
             ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
         }
         "/api/privacy/cookies" => {
@@ -878,7 +801,7 @@ pub(super) fn handle(
                 .unwrap_or_default();
 
             let roaming_meta: Vec<CookieMetadataItem> = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_shell(shell_mutex);
                 shell
                     .roaming
                     .tokens
@@ -908,12 +831,10 @@ pub(super) fn handle(
                     .collect()
             };
 
-            let mut grouped: std::collections::BTreeMap<String, Vec<CookieMetadataItem>> =
-                std::collections::BTreeMap::new();
-            let mut seen: std::collections::HashSet<(String, String, String)> =
-                std::collections::HashSet::new();
+            let mut grouped: BTreeMap<String, Vec<CookieMetadataItem>> = BTreeMap::new();
+            let mut seen: HashSet<(String, String, String)> = HashSet::new();
 
-            let mut push_cookie = |item: CookieMetadataItem| {
+            let mut push_cookie = |mut item: CookieMetadataItem| {
                 let group_dom = item
                     .domain
                     .trim()
@@ -922,28 +843,17 @@ pub(super) fn handle(
                 if group_dom.is_empty() || item.name.trim().is_empty() {
                     return;
                 }
-                let eff_path = if item.path.trim().is_empty() {
-                    "/".to_string()
-                } else {
-                    item.path.clone()
-                };
+                if item.path.trim().is_empty() {
+                    item.path = "/".to_string();
+                }
                 let dedup_key = (
                     item.domain.trim().to_ascii_lowercase(),
                     item.name.trim().to_ascii_lowercase(),
-                    eff_path.clone(),
+                    item.path.clone(),
                 );
-                if !seen.insert(dedup_key) {
-                    return;
+                if seen.insert(dedup_key) {
+                    grouped.entry(group_dom).or_default().push(item);
                 }
-                grouped.entry(group_dom).or_default().push(CookieMetadataItem {
-                    name: item.name,
-                    domain: item.domain,
-                    path: eff_path,
-                    secure: item.secure,
-                    http_only: item.http_only,
-                    same_site: item.same_site,
-                    expires_unix: item.expires_unix,
-                });
             };
 
             for grp in cef_groups {
@@ -962,7 +872,7 @@ pub(super) fn handle(
                         && !domain.contains(&filter_q)
                         && !cookies
                             .iter()
-                            .any(|c| c.name.to_ascii_lowercase().contains(&filter_q))
+                            .any(|c| contains_ascii_icase(&c.name, &filter_q))
                     {
                         return None;
                     }
@@ -986,15 +896,8 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/cookies/delete_domain" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let raw_domain = body
-                .get("domain")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let body = post_body!(req);
+            let raw_domain = jstr(&body, "domain").trim();
             if raw_domain.is_empty()
                 || raw_domain.len() > 255
                 || raw_domain.bytes().any(|b| b <= 0x1f || b == 0x7f)
@@ -1010,27 +913,10 @@ pub(super) fn handle(
                 .map(|hook| hook.delete_domain(&norm))
                 .unwrap_or(0);
 
-            let roaming_deleted = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let matching_ids: Vec<String> = shell
-                    .roaming
-                    .tokens
-                    .sessions
-                    .iter()
-                    .filter(|t| {
-                        let host = normalize_history_domain(&t.domain);
-                        !host.is_empty() && host_matches_domain(&host, &norm)
-                    })
-                    .map(|t| t.id.clone())
-                    .collect();
-                let mut removed = 0usize;
-                for id in matching_ids {
-                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
-                        removed += n;
-                    }
-                }
-                removed
-            };
+            let roaming_deleted = remove_roaming_tokens_where(&mut lock_shell(shell_mutex), |t| {
+                let host = normalize_history_domain(&t.domain);
+                !host.is_empty() && host_matches_domain(&host, &norm)
+            });
 
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -1041,25 +927,10 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/cookies/delete_one" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let raw_domain = body
-                .get("domain")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let name = body
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let raw_path = body
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("/")
-                .trim();
+            let body = post_body!(req);
+            let raw_domain = jstr(&body, "domain").trim();
+            let name = jstr(&body, "name").trim();
+            let raw_path = jstr_or(&body, "path", "/").trim();
             let cookie_path = if raw_path.is_empty() { "/" } else { raw_path };
             let norm_target_dom = raw_domain
                 .trim_start_matches('.')
@@ -1086,39 +957,18 @@ pub(super) fn handle(
                 .map(|hook| hook.delete_one(raw_domain, name, cookie_path))
                 .unwrap_or(false);
 
-            let roaming_deleted = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let matching_ids: Vec<String> = shell
-                    .roaming
-                    .tokens
-                    .sessions
-                    .iter()
-                    .filter(|t| {
-                        let tok_dom = t
-                            .domain
-                            .trim()
-                            .trim_start_matches('.')
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase();
-                        let tok_path = if t.path.trim().is_empty() {
-                            "/"
-                        } else {
-                            t.path.trim()
-                        };
-                        tok_dom == norm_target_dom
-                            && t.token_name.eq_ignore_ascii_case(name)
-                            && tok_path == cookie_path
-                    })
-                    .map(|t| t.id.clone())
-                    .collect();
-                let mut removed = 0usize;
-                for id in matching_ids {
-                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
-                        removed += n;
-                    }
-                }
-                removed
-            };
+            let roaming_deleted = remove_roaming_tokens_where(&mut lock_shell(shell_mutex), |t| {
+                let tok_dom = t
+                    .domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.');
+                let tok_path = t.path.trim();
+                let eff_path = if tok_path.is_empty() { "/" } else { tok_path };
+                tok_dom.eq_ignore_ascii_case(&norm_target_dom)
+                    && t.token_name.eq_ignore_ascii_case(name)
+                    && eff_path == cookie_path
+            });
 
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -1129,15 +979,8 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/clear_browsing_data" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let range_str = body
-                .get("range")
-                .and_then(|v| v.as_str())
-                .unwrap_or("all")
-                .trim();
+            let body = post_body!(req);
+            let range_str = jstr_or(&body, "range", "all").trim();
             let now = unix_now();
             let cutoff: Option<u64> = match range_str {
                 "1h" => Some(now.saturating_sub(3_600)),
@@ -1153,21 +996,12 @@ pub(super) fn handle(
                 }
             };
 
-            let clear_history = body.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
-            let clear_downloads = body
-                .get("downloads")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let clear_cookies = body.get("cookies").and_then(|v| v.as_bool()).unwrap_or(false);
-            let clear_cache = body.get("cache").and_then(|v| v.as_bool()).unwrap_or(false);
-            let clear_site_permissions = body
-                .get("site_permissions")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let clear_auth_tokens = body
-                .get("auth_tokens")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let clear_history = jbool(&body, "history", false);
+            let clear_downloads = jbool(&body, "downloads", false);
+            let clear_cookies = jbool(&body, "cookies", false);
+            let clear_cache = jbool(&body, "cache", false);
+            let clear_site_permissions = jbool(&body, "site_permissions", false);
+            let clear_auth_tokens = jbool(&body, "auth_tokens", false);
 
             let (
                 history_removed,
@@ -1176,7 +1010,7 @@ pub(super) fn handle(
                 auth_tokens_removed,
                 cache_entries_removed,
             ) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
 
                 let hist_removed = if clear_history {
                     let removed = if let Some(since_ts) = cutoff {
@@ -1187,8 +1021,7 @@ pub(super) fn handle(
                             .profile
                             .history
                             .retain(|h| h.visited_unix < since_ts);
-                        let prof_removed = prof_before.saturating_sub(shell.roaming.profile.history.len());
-                        r.max(prof_removed)
+                        r.max(prof_before.saturating_sub(shell.roaming.profile.history.len()))
                     } else {
                         let count = shell
                             .history_store
@@ -1214,29 +1047,20 @@ pub(super) fn handle(
                             .iter()
                             .filter(|r| {
                                 !matches!(r.state, DownloadState::InProgress | DownloadState::Queued)
-                                    && (r.updated_at_unix >= since_ts || r.created_at_unix >= since_ts)
+                                    && (r.updated_at_unix >= since_ts
+                                        || r.created_at_unix >= since_ts)
                             })
                             .map(|r| r.id)
                             .collect();
-                        let mut n = 0usize;
-                        for id in target_ids {
-                            if shell.core.download_manager.remove_record(id) {
-                                n += 1;
-                            }
-                        }
-                        n
+                        target_ids
+                            .into_iter()
+                            .filter(|&id| shell.core.download_manager.remove_record(id))
+                            .count()
                     } else {
                         shell.core.download_manager.clear_completed()
                     };
                     if !shell.private_browsing_active {
-                        let persistent: Vec<_> = shell
-                            .core
-                            .download_manager
-                            .records()
-                            .iter()
-                            .filter(|r| !r.ephemeral_private)
-                            .cloned()
-                            .collect();
+                        let persistent = shell.core.download_manager.persistent_records();
                         let _ = shell.roaming.save_downloads_history(&persistent);
                     }
                     removed
@@ -1255,12 +1079,7 @@ pub(super) fn handle(
                         shell.permissions.grants.retain(|_, m| !m.is_empty());
                         n
                     } else {
-                        let total: usize = shell
-                            .permissions
-                            .grants
-                            .values()
-                            .map(|m| m.len())
-                            .sum();
+                        let total: usize = shell.permissions.grants.values().map(|m| m.len()).sum();
                         shell.permissions.grants.clear();
                         total
                     };
@@ -1272,21 +1091,7 @@ pub(super) fn handle(
 
                 let tok_removed = if clear_auth_tokens {
                     if let Some(since_ts) = cutoff {
-                        let target_ids: Vec<String> = shell
-                            .roaming
-                            .tokens
-                            .sessions
-                            .iter()
-                            .filter(|t| t.updated_unix >= since_ts)
-                            .map(|t| t.id.clone())
-                            .collect();
-                        let mut n = 0usize;
-                        for id in target_ids {
-                            if let Ok(r) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
-                                n += r;
-                            }
-                        }
-                        n
+                        remove_roaming_tokens_where(&mut shell, |t| t.updated_unix >= since_ts)
                     } else {
                         let total = shell.roaming.tokens.sessions.len();
                         if shell.roaming.clear_all_tokens().is_ok() {
@@ -1332,21 +1137,13 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/shred_site" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let raw_domain = body
-                .get("domain")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let norm = normalize_history_domain(raw_domain);
+            let body = post_body!(req);
+            let norm = normalize_history_domain(jstr(&body, "domain").trim());
             if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
             let (hist_removed, perm_removed, tokens_removed) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 let hist_removed = shell.history_store.delete_domain(&norm);
                 let prof_before = shell.roaming.profile.history.len();
                 shell.roaming.profile.history.retain(|h| {
@@ -1367,23 +1164,10 @@ pub(super) fn handle(
                 for origin in matching_perm_origins {
                     perm_removed += shell.permissions.reset_origin(&origin);
                 }
-                let tok_ids: Vec<String> = shell
-                    .roaming
-                    .tokens
-                    .sessions
-                    .iter()
-                    .filter(|t| {
-                        let host = normalize_history_domain(&t.domain);
-                        !host.is_empty() && host_matches_domain(&host, &norm)
-                    })
-                    .map(|t| t.id.clone())
-                    .collect();
-                let mut tokens_removed = 0usize;
-                for id in tok_ids {
-                    if let Ok(n) = shell.roaming.remove_tokens_by_provider_or_id(&id) {
-                        tokens_removed += n;
-                    }
-                }
+                let tokens_removed = remove_roaming_tokens_where(&mut shell, |t| {
+                    let host = normalize_history_domain(&t.domain);
+                    !host.is_empty() && host_matches_domain(&host, &norm)
+                });
                 shell.core.hsts_store.purge_partition(&norm);
                 shell.core.asset_cache.purge_first_party_partition(&norm);
                 shell.core.adblocker.remove_site_policy(&norm);
@@ -1428,6 +1212,7 @@ fn is_safe_filter_list_id(id: &str) -> bool {
 pub(crate) fn validate_filter_list_https_url(
     raw_url: &str,
 ) -> Result<crate::winhttp_client::ParsedHttpUrl, String> {
+    const BLOCKED_SUFFIXES: &[&str] = &[".localhost", ".local", ".internal", ".home.arpa", ".lan"];
     let parsed = crate::winhttp_client::parse_http_url_parts(raw_url)?;
     if !parsed.is_https {
         return Err("Filter list URL must use https://".into());
@@ -1443,14 +1228,11 @@ pub(crate) fn validate_filter_list_https_url(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if host_lower.is_empty()
-        || host_lower == "localhost"
-        || host_lower == "ip6-localhost"
-        || host_lower == "ip6-loopback"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-        || host_lower.ends_with(".home.arpa")
-        || host_lower.ends_with(".lan")
+        || matches!(
+            host_lower.as_str(),
+            "localhost" | "ip6-localhost" | "ip6-loopback"
+        )
+        || BLOCKED_SUFFIXES.iter().any(|s| host_lower.ends_with(s))
         || !host_lower.contains('.')
     {
         return Err("Filter list host is not a public internet domain".into());
@@ -1488,11 +1270,9 @@ fn parse_curl_filter_list_response(raw: &[u8]) -> Option<(u16, Option<String>, &
         }
         let location = lines.find_map(|line| {
             let (name, val) = line.split_once(':')?;
-            if name.trim().eq_ignore_ascii_case("location") {
-                Some(val.trim().to_string())
-            } else {
-                None
-            }
+            name.trim()
+                .eq_ignore_ascii_case("location")
+                .then(|| val.trim().to_string())
         });
         return Some((code, location, body));
     }
@@ -1664,8 +1444,9 @@ fn fetch_filter_list_https_safe(
                 return Err("Redirect missing Location header".into());
             };
             let trimmed_loc = next_loc.trim();
-            if trimmed_loc.len() >= 8
-                && trimmed_loc.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+            if trimmed_loc
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
             {
                 current_url = trimmed_loc.to_string();
             } else if trimmed_loc.starts_with("//") {
@@ -1687,9 +1468,8 @@ fn fetch_filter_list_https_safe(
         if body_bytes.contains(&0) {
             return Err("Filter list contains binary NUL bytes".into());
         }
-        let text = String::from_utf8(body_bytes)
-            .map_err(|_| "Filter list is not valid UTF-8 text".to_string())?;
-        return Ok(text);
+        return String::from_utf8(body_bytes)
+            .map_err(|_| "Filter list is not valid UTF-8 text".to_string());
     }
     Err("Failed to download filter list".into())
 }
@@ -1719,55 +1499,45 @@ pub fn normalize_permission_origin(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+const PERMISSION_KIND_NAMES: [(PermissionKind, &str); 19] = [
+    (PermissionKind::Camera, "camera"),
+    (PermissionKind::Microphone, "microphone"),
+    (PermissionKind::Geolocation, "geolocation"),
+    (PermissionKind::ClipboardRead, "clipboard_read"),
+    (PermissionKind::ClipboardWrite, "clipboard_write"),
+    (PermissionKind::Notifications, "notifications"),
+    (PermissionKind::Popups, "popups"),
+    (PermissionKind::Autoplay, "autoplay"),
+    (PermissionKind::Sensors, "sensors"),
+    (PermissionKind::WebUsb, "web_usb"),
+    (PermissionKind::WebBluetooth, "web_bluetooth"),
+    (PermissionKind::WebHid, "web_hid"),
+    (PermissionKind::WebSerial, "web_serial"),
+    (PermissionKind::WebMidi, "web_midi"),
+    (PermissionKind::PersistentStorage, "persistent_storage"),
+    (PermissionKind::WindowManagement, "window_management"),
+    (PermissionKind::LocalNetworkAccess, "local_network_access"),
+    (PermissionKind::ScreenShare, "screen_share"),
+    (PermissionKind::LocalFonts, "local_fonts"),
+];
+
 /// Maps a `PermissionKind` to its canonical `snake_case` wire string.
 pub fn permission_kind_to_str(kind: PermissionKind) -> &'static str {
-    match kind {
-        PermissionKind::Camera => "camera",
-        PermissionKind::Microphone => "microphone",
-        PermissionKind::Geolocation => "geolocation",
-        PermissionKind::ClipboardRead => "clipboard_read",
-        PermissionKind::ClipboardWrite => "clipboard_write",
-        PermissionKind::Notifications => "notifications",
-        PermissionKind::Popups => "popups",
-        PermissionKind::Autoplay => "autoplay",
-        PermissionKind::Sensors => "sensors",
-        PermissionKind::WebUsb => "web_usb",
-        PermissionKind::WebBluetooth => "web_bluetooth",
-        PermissionKind::WebHid => "web_hid",
-        PermissionKind::WebSerial => "web_serial",
-        PermissionKind::WebMidi => "web_midi",
-        PermissionKind::PersistentStorage => "persistent_storage",
-        PermissionKind::WindowManagement => "window_management",
-        PermissionKind::LocalNetworkAccess => "local_network_access",
-        PermissionKind::ScreenShare => "screen_share",
-        PermissionKind::LocalFonts => "local_fonts",
-    }
+    PERMISSION_KIND_NAMES
+        .iter()
+        .find_map(|&(k, s)| (k == kind).then_some(s))
+        .unwrap_or("camera")
 }
 
 /// Parses a `snake_case` wire string into a `PermissionKind`.
 pub fn parse_permission_kind(raw: &str) -> Option<PermissionKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "camera" => Some(PermissionKind::Camera),
-        "microphone" => Some(PermissionKind::Microphone),
-        "geolocation" => Some(PermissionKind::Geolocation),
-        "clipboard_read" | "clipboard" => Some(PermissionKind::ClipboardRead),
-        "clipboard_write" => Some(PermissionKind::ClipboardWrite),
-        "notifications" => Some(PermissionKind::Notifications),
-        "popups" => Some(PermissionKind::Popups),
-        "autoplay" => Some(PermissionKind::Autoplay),
-        "sensors" => Some(PermissionKind::Sensors),
-        "web_usb" => Some(PermissionKind::WebUsb),
-        "web_bluetooth" => Some(PermissionKind::WebBluetooth),
-        "web_hid" => Some(PermissionKind::WebHid),
-        "web_serial" => Some(PermissionKind::WebSerial),
-        "web_midi" => Some(PermissionKind::WebMidi),
-        "persistent_storage" => Some(PermissionKind::PersistentStorage),
-        "window_management" => Some(PermissionKind::WindowManagement),
-        "local_network_access" => Some(PermissionKind::LocalNetworkAccess),
-        "screen_share" => Some(PermissionKind::ScreenShare),
-        "local_fonts" => Some(PermissionKind::LocalFonts),
-        _ => None,
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("clipboard") {
+        return Some(PermissionKind::ClipboardRead);
     }
+    PERMISSION_KIND_NAMES
+        .iter()
+        .find_map(|&(k, s)| trimmed.eq_ignore_ascii_case(s).then_some(k))
 }
 
 #[inline]
@@ -1782,17 +1552,15 @@ fn push_unique_kind(out: &mut Vec<PermissionKind>, kind: PermissionKind) {
 /// - `CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE` (`1`) / `DESKTOP_AUDIO_CAPTURE` (`4`) -> `Microphone`
 /// - `CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE` (`2`) / `DESKTOP_VIDEO_CAPTURE` (`8`) -> `Camera`
 pub fn map_cef_media_permissions_mask(mask: u32) -> Vec<PermissionKind> {
-    const DEVICE_AUDIO_CAPTURE: u32 = 1 << 0;
-    const DEVICE_VIDEO_CAPTURE: u32 = 1 << 1;
-    const DESKTOP_AUDIO_CAPTURE: u32 = 1 << 2;
-    const DESKTOP_VIDEO_CAPTURE: u32 = 1 << 3;
-
+    const MEDIA_MASK_MAP: [(u32, PermissionKind); 2] = [
+        ((1 << 1) | (1 << 3), PermissionKind::Camera),
+        ((1 << 0) | (1 << 2), PermissionKind::Microphone),
+    ];
     let mut out = Vec::with_capacity(2);
-    if (mask & (DEVICE_VIDEO_CAPTURE | DESKTOP_VIDEO_CAPTURE)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Camera);
-    }
-    if (mask & (DEVICE_AUDIO_CAPTURE | DESKTOP_AUDIO_CAPTURE)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Microphone);
+    for &(bits, kind) in &MEDIA_MASK_MAP {
+        if (mask & bits) != 0 {
+            out.push(kind);
+        }
     }
     out
 }
@@ -1800,64 +1568,29 @@ pub fn map_cef_media_permissions_mask(mask: u32) -> Vec<PermissionKind> {
 /// Maps a CEF `cef_permission_request_types_t` bitmask (CEF 150.2.1) into deduplicated
 /// Singularity `PermissionKind`s.
 pub fn map_cef_prompt_permissions_mask(mask: u32) -> Vec<PermissionKind> {
-    const AR_SESSION: u32 = 1 << 0;
-    const CAMERA_PAN_TILT_ZOOM: u32 = 1 << 1;
-    const CAMERA_STREAM: u32 = 1 << 2;
-    const CAPTURED_SURFACE_CONTROL: u32 = 1 << 3;
-    const CLIPBOARD: u32 = 1 << 4;
-    const TOP_LEVEL_STORAGE_ACCESS: u32 = 1 << 5;
-    const DISK_QUOTA: u32 = 1 << 6;
-    const LOCAL_FONTS: u32 = 1 << 7;
-    const GEOLOCATION: u32 = 1 << 8;
-    const HAND_TRACKING: u32 = 1 << 9;
-    const IDLE_DETECTION: u32 = 1 << 11;
-    const MIC_STREAM: u32 = 1 << 12;
-    const MIDI_SYSEX: u32 = 1 << 13;
-    const NOTIFICATIONS: u32 = 1 << 15;
-    const STORAGE_ACCESS: u32 = 1 << 20;
-    const VR_SESSION: u32 = 1 << 21;
-    const WINDOW_MANAGEMENT: u32 = 1 << 23;
-    const LOCAL_NETWORK_ACCESS_DEPRECATED: u32 = 1 << 25;
-    const LOCAL_NETWORK: u32 = 1 << 26;
-    const LOOPBACK_NETWORK: u32 = 1 << 27;
-    const SENSORS: u32 = 1 << 28;
+    const PROMPT_MASK_MAP: [(u32, PermissionKind); 12] = [
+        ((1 << 2) | (1 << 1), PermissionKind::Camera),
+        (1 << 12, PermissionKind::Microphone),
+        (1 << 8, PermissionKind::Geolocation),
+        (1 << 15, PermissionKind::Notifications),
+        (1 << 4, PermissionKind::ClipboardRead),
+        (1 << 3, PermissionKind::ScreenShare),
+        (1 << 13, PermissionKind::WebMidi),
+        (1 << 7, PermissionKind::LocalFonts),
+        ((1 << 5) | (1 << 6) | (1 << 20), PermissionKind::PersistentStorage),
+        (1 << 23, PermissionKind::WindowManagement),
+        ((1 << 25) | (1 << 26) | (1 << 27), PermissionKind::LocalNetworkAccess),
+        (
+            (1 << 28) | (1 << 0) | (1 << 21) | (1 << 9) | (1 << 11),
+            PermissionKind::Sensors,
+        ),
+    ];
 
     let mut out = Vec::new();
-    if (mask & (CAMERA_STREAM | CAMERA_PAN_TILT_ZOOM)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Camera);
-    }
-    if (mask & MIC_STREAM) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Microphone);
-    }
-    if (mask & GEOLOCATION) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Geolocation);
-    }
-    if (mask & NOTIFICATIONS) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Notifications);
-    }
-    if (mask & CLIPBOARD) != 0 {
-        push_unique_kind(&mut out, PermissionKind::ClipboardRead);
-    }
-    if (mask & CAPTURED_SURFACE_CONTROL) != 0 {
-        push_unique_kind(&mut out, PermissionKind::ScreenShare);
-    }
-    if (mask & MIDI_SYSEX) != 0 {
-        push_unique_kind(&mut out, PermissionKind::WebMidi);
-    }
-    if (mask & LOCAL_FONTS) != 0 {
-        push_unique_kind(&mut out, PermissionKind::LocalFonts);
-    }
-    if (mask & (TOP_LEVEL_STORAGE_ACCESS | DISK_QUOTA | STORAGE_ACCESS)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::PersistentStorage);
-    }
-    if (mask & WINDOW_MANAGEMENT) != 0 {
-        push_unique_kind(&mut out, PermissionKind::WindowManagement);
-    }
-    if (mask & (LOCAL_NETWORK_ACCESS_DEPRECATED | LOCAL_NETWORK | LOOPBACK_NETWORK)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::LocalNetworkAccess);
-    }
-    if (mask & (SENSORS | AR_SESSION | VR_SESSION | HAND_TRACKING | IDLE_DETECTION)) != 0 {
-        push_unique_kind(&mut out, PermissionKind::Sensors);
+    for &(bits, kind) in &PROMPT_MASK_MAP {
+        if (mask & bits) != 0 {
+            out.push(kind);
+        }
     }
     out
 }
@@ -1915,12 +1648,18 @@ pub fn apply_permission_prompt_decision(
     decision: &str,
     remember: bool,
 ) -> (bool, bool) {
-    let dec_norm = decision.trim().to_ascii_lowercase();
-    let (accepted, perm_decision, is_session_only) = match dec_norm.as_str() {
-        "allow" => (true, Some(PermissionDecision::Allow), false),
-        "session_only" | "allow_once" | "once" => (true, Some(PermissionDecision::Allow), true),
-        "deny" | "block" => (false, Some(PermissionDecision::Deny), false),
-        _ => (false, None, true),
+    let dec_trim = decision.trim();
+    let (accepted, perm_decision, is_session_only) = if dec_trim.eq_ignore_ascii_case("allow") {
+        (true, Some(PermissionDecision::Allow), false)
+    } else if dec_trim.eq_ignore_ascii_case("session_only")
+        || dec_trim.eq_ignore_ascii_case("allow_once")
+        || dec_trim.eq_ignore_ascii_case("once")
+    {
+        (true, Some(PermissionDecision::Allow), true)
+    } else if dec_trim.eq_ignore_ascii_case("deny") || dec_trim.eq_ignore_ascii_case("block") {
+        (false, Some(PermissionDecision::Deny), false)
+    } else {
+        (false, None, true)
     };
 
     let clean_origin = normalize_permission_origin(origin);
@@ -1948,8 +1687,7 @@ pub fn apply_permission_prompt_decision(
                     now,
                 );
             }
-            let persisted = shell.save_permissions().is_ok();
-            return (accepted, persisted);
+            return (accepted, shell.save_permissions().is_ok());
         }
     }
 

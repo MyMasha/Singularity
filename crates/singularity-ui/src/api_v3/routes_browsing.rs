@@ -1,20 +1,35 @@
-#[allow(unused_imports)]
-use super::*;
+use super::{
+    build_omnibox_response_and_recent_links, err_json, filter_safe_bookmark_tree_nodes,
+    host_matches_domain, jbool, jstr, jstr_opt, jstr_or, jstr_vec, lock_shell,
+    normalize_history_domain, ok_json, ok_true, param_str, post_body, require_post,
+    sync_roaming_bookmarks_from_store, RecentLinkDto,
+};
+use crate::bookmarks_store::{
+    parse_netscape_html_tree_with_stats, BookmarkNodeKind, BookmarkNodeUpdate, NewBookmarkNode,
+    ROOT_BOOKMARK_BAR, ROOT_OTHER_BOOKMARKS,
+};
+use crate::history_store::{HistoryQueryParams, VisitTransitionType};
+use crate::omnibox::{generate_qr_svg, SearchEngineEntry};
+use crate::roaming_store::unix_now;
+use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::shell::SingularityBrowserShell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-#[allow(unused_variables)]
 pub(super) fn handle(
     path: &str,
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    cfg: Option<&ServerConfig>,
+    _cfg: Option<&ServerConfig>,
 ) -> Option<HttpResponse> {
     let resp = match path {
         // ====================================================================
         // DOMAIN 2: OMNIBOX, SEARCH ENGINES, QR CODE & HISTORY
         // ====================================================================
         "/api/omnibox/suggest" => {
-            let q = params.get("q").map(String::as_str).unwrap_or("");
+            let q = param_str(params, "q");
             let max_results = params
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -49,10 +64,7 @@ pub(super) fn handle(
                 ok_json(&result)
             }
         }
-        "/api/omnibox/remote_suggest" => {
-            let q = params.get("q").map(String::as_str).unwrap_or("");
-            handle_remote_suggest(q, shell_mutex)
-        }
+        "/api/omnibox/remote_suggest" => handle_remote_suggest(param_str(params, "q"), shell_mutex),
         "/api/ntp/recent" => {
             let max_results = params
                 .get("limit")
@@ -74,15 +86,14 @@ pub(super) fn handle(
             })
         }
         "/api/omnibox/qr" => {
-            let data = params.get("data").map(String::as_str).unwrap_or("");
+            let data = param_str(params, "data");
             if data.is_empty() || data.len() > 2048 {
                 return Some(err_json("400 Bad Request", "QR data must be 1..=2048 bytes"));
             }
-            let svg = generate_qr_svg(data);
-            ok_json(&serde_json::json!({ "ok": true, "svg": svg }))
+            ok_json(&serde_json::json!({ "ok": true, "svg": generate_qr_svg(data) }))
         }
         "/api/search_engines/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({
                 "engines": shell.omnibox.search_engines.engines,
                 "default_normal": shell.omnibox.search_engines.default_engine(false),
@@ -90,10 +101,7 @@ pub(super) fn handle(
             }))
         }
         "/api/search_engines/upsert" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
+            let body = post_body!(req);
             let Ok(mut entry) = serde_json::from_value::<SearchEngineEntry>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid SearchEngineEntry JSON"));
             };
@@ -148,7 +156,7 @@ pub(super) fn handle(
                     entry.suggest_url_template = Some(st.to_string());
                 }
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             let res = if shell.omnibox.search_engines.get_engine(&entry.id).is_some() {
                 shell.omnibox.search_engines.update_engine(entry)
             } else {
@@ -168,12 +176,9 @@ pub(super) fn handle(
             }
         }
         "/api/search_engines/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let body = post_body!(req);
+            let id = jstr(&body, "id").trim();
+            let mut shell = lock_shell(shell_mutex);
             match shell.omnibox.search_engines.remove_engine(id) {
                 Ok(_) => {
                     let _ = shell.save_search_engines();
@@ -183,36 +188,29 @@ pub(super) fn handle(
             }
         }
         "/api/search_engines/set_default" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let raw_id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let is_private = body
-                .get("private")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_some() {
-                raw_id.to_string()
-            } else if raw_id.eq_ignore_ascii_case("ddg")
+            let body = post_body!(req);
+            let raw_id = jstr(&body, "id").trim();
+            let is_private = jbool(&body, "private", false);
+            let mut shell = lock_shell(shell_mutex);
+            let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_none()
+                && raw_id.eq_ignore_ascii_case("ddg")
                 && shell.omnibox.search_engines.get_engine("duckduckgo").is_some()
             {
-                "duckduckgo".to_string()
+                "duckduckgo"
             } else {
-                raw_id.to_string()
+                raw_id
             };
             match shell
                 .omnibox
                 .search_engines
-                .set_default_engine(&resolved_id, is_private)
+                .set_default_engine(resolved_id, is_private)
             {
                 Ok(()) => {
                     let _ = shell.save_search_engines();
                     let profile_eng = if resolved_id == "duckduckgo" {
                         "ddg".to_string()
                     } else {
-                        resolved_id
+                        resolved_id.to_string()
                     };
                     if is_private {
                         shell.roaming.profile.private_search_engine = profile_eng;
@@ -239,10 +237,7 @@ pub(super) fn handle(
                 domain: params.get("domain").cloned(),
                 ..Default::default()
             };
-            let page = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.history_store.query(&qp)
-            };
+            let page = lock_shell(shell_mutex).history_store.query(&qp);
             ok_json(&page)
         }
         "/api/history/journeys" => {
@@ -251,31 +246,26 @@ pub(super) fn handle(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(20)
                 .clamp(1, 200);
-            let journeys = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.history_store.build_history_journeys(max)
-            };
+            let journeys = lock_shell(shell_mutex)
+                .history_store
+                .build_history_journeys(max);
             ok_json(&serde_json::json!({ "journeys": journeys }))
         }
         "/api/history/stats" => {
             let days = params.get("days").and_then(|v| v.parse().ok()).unwrap_or(30);
-            let stats = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.history_store.compute_visit_stats(days)
-            };
+            let stats = lock_shell(shell_mutex)
+                .history_store
+                .compute_visit_stats(days);
             ok_json(&stats)
         }
         "/api/history/record" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or(url);
-            let typed = body.get("typed").and_then(|v| v.as_bool()).unwrap_or(false);
-            let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("link");
+            let body = post_body!(req);
+            let url = jstr(&body, "url");
+            let title = jstr_or(&body, "title", url);
+            let typed = jbool(&body, "typed", false);
+            let source = jstr_or(&body, "source", "link");
             let visit_opt = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 if shell.private_browsing_active {
                     return Some(ok_json(&serde_json::json!({
                         "ok": true,
@@ -320,13 +310,10 @@ pub(super) fn handle(
             }
         }
         "/api/history/delete" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let body = post_body!(req);
+            let mut shell = lock_shell(shell_mutex);
             let prof_before = shell.roaming.profile.history.len();
-            let removed = if let Some(dom) = body.get("domain").and_then(|v| v.as_str()) {
+            let removed = if let Some(dom) = jstr_opt(&body, "domain") {
                 let norm = normalize_history_domain(dom);
                 if norm.is_empty() {
                     0
@@ -342,8 +329,7 @@ pub(super) fn handle(
                 body.get("since_unix").and_then(|v| v.as_u64()),
                 body.get("until_unix").and_then(|v| v.as_u64()),
             ) {
-                let lo = s.min(u);
-                let hi = s.max(u);
+                let (lo, hi) = (s.min(u), s.max(u));
                 let n = shell.history_store.delete_time_range(lo, hi);
                 shell
                     .roaming
@@ -355,7 +341,7 @@ pub(super) fn handle(
                 let list: Vec<u64> = ids.iter().filter_map(|x| x.as_u64()).collect();
                 let n = shell.history_store.delete_visits(&list);
                 if n > 0 {
-                    let remaining_urls: std::collections::HashSet<String> = shell
+                    let remaining_urls: HashSet<String> = shell
                         .history_store
                         .all_url_records()
                         .into_iter()
@@ -378,10 +364,7 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/history/delete_range" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
+            let body = post_body!(req);
             let Some(minutes) = body.get("minutes").and_then(|v| v.as_u64()) else {
                 return Some(err_json(
                     "400 Bad Request",
@@ -394,10 +377,9 @@ pub(super) fn handle(
                     "Invalid 'minutes' value (must be between 1 and 525600).",
                 ));
             }
-            let now = unix_now();
-            let cutoff = now.saturating_sub(minutes.saturating_mul(60));
+            let cutoff = unix_now().saturating_sub(minutes.saturating_mul(60));
             let removed = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 let removed = shell.history_store.delete_since(cutoff);
                 let _ = shell.save_history_store();
                 let prof_before = shell.roaming.profile.history.len();
@@ -419,10 +401,7 @@ pub(super) fn handle(
             }))
         }
         "/api/history/delete_batch" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
+            let body = post_body!(req);
             let Some(arr) = body.get("urls").and_then(|v| v.as_array()) else {
                 return Some(err_json("400 Bad Request", "Missing 'urls' array."));
             };
@@ -435,12 +414,11 @@ pub(super) fn handle(
                 .collect();
             let requested = urls.len();
             let removed = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_shell(shell_mutex);
                 let removed = shell.history_store.delete_by_urls(&urls);
                 let _ = shell.save_history_store();
                 if !urls.is_empty() {
-                    let url_set: std::collections::HashSet<&str> =
-                        urls.iter().map(String::as_str).collect();
+                    let url_set: HashSet<&str> = urls.iter().map(String::as_str).collect();
                     let prof_before = shell.roaming.profile.history.len();
                     shell
                         .roaming
@@ -461,7 +439,7 @@ pub(super) fn handle(
         }
         "/api/history/export" => {
             let fmt = params.get("format").map(String::as_str).unwrap_or("json");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             if fmt.eq_ignore_ascii_case("csv") {
                 HttpResponse::new(
                     "200 OK",
@@ -488,7 +466,7 @@ pub(super) fn handle(
                 .get("parent_id")
                 .map(String::as_str)
                 .unwrap_or(ROOT_BOOKMARK_BAR);
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({
                 "parent_id": parent,
                 "node": shell.bookmarks_store.get_node(parent),
@@ -499,42 +477,23 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/create" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let is_folder = body
-                .get("is_folder")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let kind = if is_folder {
+            let body = post_body!(req);
+            let kind = if jbool(&body, "is_folder", false) {
                 BookmarkNodeKind::Folder
             } else {
-                match body.get("kind").and_then(|v| v.as_str()).unwrap_or("url") {
+                match jstr_or(&body, "kind", "url") {
                     "folder" => BookmarkNodeKind::Folder,
                     "separator" => BookmarkNodeKind::Separator,
                     _ => BookmarkNodeKind::Url,
                 }
             };
-            let parent_id = body
-                .get("parent_id")
-                .or_else(|| body.get("folder_id"))
-                .and_then(|v| v.as_str())
+            let parent_id = jstr_opt(&body, "parent_id")
+                .or_else(|| jstr_opt(&body, "folder_id"))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(ROOT_BOOKMARK_BAR)
                 .to_string();
-            let raw_title = body
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mut url = body
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let raw_title = jstr(&body, "title").trim();
+            let mut url = jstr(&body, "url").trim().to_string();
             if kind == BookmarkNodeKind::Url {
                 let has_http_scheme = (url.len() >= 7
                     && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
@@ -555,7 +514,7 @@ pub(super) fn handle(
             let display_title = if raw_title.is_empty() && !url.is_empty() {
                 url.clone()
             } else {
-                raw_title
+                raw_title.to_string()
             };
             let position: Option<usize> = match body.get("position") {
                 None | Some(serde_json::Value::Null) => None,
@@ -569,38 +528,14 @@ pub(super) fn handle(
                 position,
                 kind,
                 title: display_title,
-                url: if kind == BookmarkNodeKind::Url {
-                    Some(url)
-                } else {
-                    None
-                },
-                nickname: body
-                    .get("nickname")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                description: body
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                tags: body
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                icon_only: body
-                    .get("icon_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                custom_icon: body
-                    .get("custom_icon")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                url: (kind == BookmarkNodeKind::Url).then_some(url),
+                nickname: jstr_opt(&body, "nickname").map(String::from),
+                description: jstr_opt(&body, "description").map(String::from),
+                tags: jstr_vec(&body, "tags"),
+                icon_only: jbool(&body, "icon_only", false),
+                custom_icon: jstr_opt(&body, "custom_icon").map(String::from),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             match shell.bookmarks_store.add_node(input, unix_now()) {
                 Ok(node_id) => {
                     let _ = shell.save_bookmarks_store();
@@ -620,17 +555,13 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/search" => {
-            let q = params.get("q").map(String::as_str).unwrap_or("");
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            ok_json(&serde_json::json!({ "items": shell.bookmarks_store.search(q) }))
+            let shell = lock_shell(shell_mutex);
+            ok_json(&serde_json::json!({ "items": shell.bookmarks_store.search(param_str(params, "q")) }))
         }
         "/api/bookmarks/update" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let Ok(mut update) = serde_json::from_value::<BookmarkNodeUpdate>(body.clone()) else {
+            let body = post_body!(req);
+            let id = jstr(&body, "id").to_string();
+            let Ok(mut update) = serde_json::from_value::<BookmarkNodeUpdate>(body) else {
                 return Some(err_json("400 Bad Request", "Invalid bookmark update payload"));
             };
             if let Some(Some(ref raw_url)) = update.url {
@@ -643,20 +574,19 @@ pub(super) fn handle(
                 }
                 update.url = Some(Some(trimmed_url.to_string()));
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             let old_url = shell
                 .bookmarks_store
-                .get_node(id)
+                .get_node(&id)
                 .and_then(|n| n.url.clone());
-            match shell.bookmarks_store.update_node(id, update, unix_now()) {
+            match shell.bookmarks_store.update_node(&id, update, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_bookmarks_store();
-                    if let Some(updated) = shell.bookmarks_store.get_node(id).cloned() {
+                    if let Some(updated) = shell.bookmarks_store.get_node(&id).cloned() {
                         if updated.kind == BookmarkNodeKind::Url {
                             let mut profile_changed = false;
                             for entry in &mut shell.roaming.profile.bookmarks {
-                                if entry.id == id
-                                    || old_url.as_deref() == Some(entry.url.as_str())
+                                if entry.id == id || old_url.as_deref() == Some(entry.url.as_str())
                                 {
                                     entry.title = updated.title.clone();
                                     if let Some(ref new_url) = updated.url {
@@ -680,15 +610,9 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/move" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let new_parent = body
-                .get("parent_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(ROOT_BOOKMARK_BAR);
+            let body = post_body!(req);
+            let id = jstr(&body, "id");
+            let new_parent = jstr_or(&body, "parent_id", ROOT_BOOKMARK_BAR);
             let pos: usize = match body.get("position") {
                 None | Some(serde_json::Value::Null) => 0,
                 Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
@@ -696,7 +620,7 @@ pub(super) fn handle(
                     None => return Some(err_json("400 Bad Request", "Invalid bookmark position")),
                 },
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             match shell
                 .bookmarks_store
                 .move_node(id, new_parent, pos, unix_now())
@@ -713,29 +637,16 @@ pub(super) fn handle(
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
-        "/api/bookmarks/undo" => {
+        "/api/bookmarks/undo" | "/api/bookmarks/redo" => {
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = shell.bookmarks_store.undo();
-            if ok {
-                let _ = shell.save_bookmarks_store();
-                sync_roaming_bookmarks_from_store(&mut shell);
-            }
-            ok_json(&serde_json::json!({
-                "ok": ok,
-                "bookmarks": shell.roaming.profile.bookmarks,
-                "can_undo": shell.bookmarks_store.can_undo(),
-                "can_redo": shell.bookmarks_store.can_redo(),
-            }))
-        }
-        "/api/bookmarks/redo" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = shell.bookmarks_store.redo();
+            let mut shell = lock_shell(shell_mutex);
+            let ok = if path == "/api/bookmarks/undo" {
+                shell.bookmarks_store.undo()
+            } else {
+                shell.bookmarks_store.redo()
+            };
             if ok {
                 let _ = shell.save_bookmarks_store();
                 sync_roaming_bookmarks_from_store(&mut shell);
@@ -748,7 +659,7 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/duplicates" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             ok_json(&serde_json::json!({
                 "groups": shell.bookmarks_store.find_duplicate_groups()
             }))
@@ -757,7 +668,7 @@ pub(super) fn handle(
             if let Err(r) = require_post(req) {
                 return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             let merged = shell.bookmarks_store.merge_duplicates(unix_now());
             if merged > 0 {
                 let _ = shell.save_bookmarks_store();
@@ -772,27 +683,19 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/bookmark_all_tabs" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let folder_name = body
-                .get("folder_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Saved Session");
+            let body = post_body!(req);
+            let folder_name = jstr_or(&body, "folder_name", "Saved Session");
             let live_tabs: Vec<(String, String)> = body
                 .get("tabs")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|item| {
-                            let raw_url = item.get("url").and_then(|v| v.as_str())?.trim();
+                            let raw_url = jstr_opt(item, "url")?.trim();
                             if crate::server::parse_http_url_authority(raw_url).is_err() {
                                 return None;
                             }
-                            let title = item
-                                .get("title")
-                                .and_then(|v| v.as_str())
+                            let title = jstr_opt(item, "title")
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(raw_url);
@@ -801,7 +704,7 @@ pub(super) fn handle(
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             let tabs: Vec<(String, String)> = if !live_tabs.is_empty() {
                 live_tabs
             } else {
@@ -815,10 +718,11 @@ pub(super) fn handle(
                         if crate::server::parse_http_url_authority(raw_url).is_err() {
                             return None;
                         }
-                        let title = if t.title.trim().is_empty() {
+                        let trimmed_title = t.title.trim();
+                        let title = if trimmed_title.is_empty() {
                             raw_url
                         } else {
-                            t.title.trim()
+                            trimmed_title
                         };
                         Some((title.to_string(), raw_url.to_string()))
                     })
@@ -839,19 +743,28 @@ pub(super) fn handle(
                             Some((node.id.clone(), node.title.clone(), url))
                         })
                         .collect();
+                    let mut existing_urls: HashSet<String> = shell
+                        .roaming
+                        .profile
+                        .bookmarks
+                        .iter()
+                        .map(|b| b.url.clone())
+                        .collect();
                     let mut profile_changed = false;
                     for (node_id, title, url) in created_children {
                         if shell.roaming.profile.bookmarks.len() >= 2000 {
                             break;
                         }
-                        if !shell.roaming.profile.bookmarks.iter().any(|b| b.url == url) {
-                            shell.roaming.profile.bookmarks.push(
-                                crate::roaming_store::BookmarkEntry {
+                        if existing_urls.insert(url.clone()) {
+                            shell
+                                .roaming
+                                .profile
+                                .bookmarks
+                                .push(crate::roaming_store::BookmarkEntry {
                                     id: node_id,
                                     title,
                                     url,
-                                },
-                            );
+                                });
                             profile_changed = true;
                         }
                     }
@@ -868,7 +781,7 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/export_netscape" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = lock_shell(shell_mutex);
             HttpResponse::new(
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -883,19 +796,13 @@ pub(super) fn handle(
             )
         }
         "/api/bookmarks/import_netscape" => {
-            let body = match require_post(req) {
-                Ok(v) => v,
-                Err(r) => return Some(r),
-            };
-            let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
-            let explicit_parent = body
-                .get("parent_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            let (parsed_trees, parser_rejected) = match parse_netscape_html_tree_with_stats(html) {
-                Ok(res) => res,
-                Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
-            };
+            let body = post_body!(req);
+            let explicit_parent = jstr_opt(&body, "parent_id").filter(|s| !s.trim().is_empty());
+            let (parsed_trees, parser_rejected) =
+                match parse_netscape_html_tree_with_stats(jstr(&body, "html")) {
+                    Ok(res) => res,
+                    Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                };
             let mut valid_urls = 0usize;
             let mut rejected_urls = parser_rejected;
             let filtered =
@@ -918,7 +825,7 @@ pub(super) fn handle(
                 }
             }
             let now = unix_now();
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_shell(shell_mutex);
             let mut total_imported = 0usize;
             if has_toolbar_folder {
                 if !bar_nodes.is_empty() {
@@ -990,7 +897,7 @@ struct RemoteSuggestCacheEntry {
 
 #[derive(Default)]
 struct RemoteSuggestCache {
-    entries: std::collections::VecDeque<RemoteSuggestCacheEntry>,
+    entries: VecDeque<RemoteSuggestCacheEntry>,
 }
 
 impl RemoteSuggestCache {
@@ -1036,34 +943,32 @@ fn is_public_remote_suggest_ip(ip: std::net::IpAddr) -> bool {
 }
 
 fn is_remote_suggest_query_blocked(q: &str) -> bool {
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "localhost:",
+        "localhost/",
+        "browser:",
+        "singularity:",
+        "chrome:",
+        "about:",
+        "file:",
+        "data:",
+        "javascript:",
+        "mailto:",
+        "www.",
+    ];
     let trimmed = q.trim();
     let char_len = trimmed.chars().count();
-    if !(REMOTE_SUGGEST_MIN_QUERY_CHARS..=REMOTE_SUGGEST_MAX_QUERY_CHARS).contains(&char_len) {
-        return true;
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return true;
-    }
-    if trimmed.starts_with('!') || trimmed.starts_with('@') || trimmed.starts_with('>') {
-        return true;
-    }
-    if trimmed.contains("://") {
+    if !(REMOTE_SUGGEST_MIN_QUERY_CHARS..=REMOTE_SUGGEST_MAX_QUERY_CHARS).contains(&char_len)
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.starts_with(['!', '@', '>'])
+        || trimmed.contains("://")
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower == "localhost"
-        || lower.starts_with("localhost:")
-        || lower.starts_with("localhost/")
         || lower.contains(".localhost")
-        || lower.starts_with("browser:")
-        || lower.starts_with("singularity:")
-        || lower.starts_with("chrome:")
-        || lower.starts_with("about:")
-        || lower.starts_with("file:")
-        || lower.starts_with("data:")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("www.")
+        || BLOCKED_PREFIXES.iter().any(|p| lower.starts_with(p))
     {
         return true;
     }
@@ -1088,6 +993,7 @@ fn is_remote_suggest_query_blocked(q: &str) -> bool {
 pub(super) fn validate_remote_suggest_url(
     raw_url: &str,
 ) -> Result<crate::winhttp_client::ParsedHttpUrl, String> {
+    const BLOCKED_SUFFIXES: &[&str] = &[".localhost", ".local", ".internal", ".home.arpa", ".lan"];
     let parsed = crate::winhttp_client::parse_http_url_parts(raw_url)?;
     if !parsed.is_https {
         return Err("Remote suggest URL must use https://".into());
@@ -1097,14 +1003,10 @@ pub(super) fn validate_remote_suggest_url(
         return Err("Invalid remote suggest host".into());
     }
     let host_lower = host_clean.to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower == "ip6-localhost"
-        || host_lower == "ip6-loopback"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-        || host_lower.ends_with(".home.arpa")
-        || host_lower.ends_with(".lan")
+    if matches!(
+        host_lower.as_str(),
+        "localhost" | "ip6-localhost" | "ip6-loopback"
+    ) || BLOCKED_SUFFIXES.iter().any(|s| host_lower.ends_with(s))
     {
         return Err("Local or internal remote suggest host rejected".into());
     }
@@ -1122,11 +1024,13 @@ pub(super) fn validate_remote_suggest_url(
 
 fn sanitize_remote_suggestion(raw: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(raw.len().min(REMOTE_SUGGEST_MAX_ITEM_CHARS));
+    let mut char_count = 0usize;
     let mut prev_space = true;
     for ch in raw.chars() {
         if ch.is_control() {
             if matches!(ch, '\t' | '\n' | '\r') && !prev_space {
                 cleaned.push(' ');
+                char_count += 1;
                 prev_space = true;
             }
             continue;
@@ -1134,38 +1038,49 @@ fn sanitize_remote_suggestion(raw: &str) -> Option<String> {
         if ch.is_whitespace() {
             if !prev_space {
                 cleaned.push(' ');
+                char_count += 1;
                 prev_space = true;
             }
             continue;
         }
         cleaned.push(ch);
+        char_count += 1;
         prev_space = false;
-        if cleaned.chars().count() >= REMOTE_SUGGEST_MAX_ITEM_CHARS {
+        if char_count >= REMOTE_SUGGEST_MAX_ITEM_CHARS {
             break;
         }
     }
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    if cleaned.ends_with(' ') {
+        cleaned.pop();
     }
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn push_sanitized_suggestion(
-    out: &mut Vec<String>,
-    seen: &mut std::collections::HashSet<String>,
-    raw: &str,
-) {
+fn push_sanitized_suggestion(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
     if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
         return;
     }
     let Some(clean) = sanitize_remote_suggestion(raw) else {
         return;
     };
-    let key = clean.to_lowercase();
-    if seen.insert(key) {
+    if seen.insert(clean.to_lowercase()) {
         out.push(clean);
+    }
+}
+
+fn collect_suggestions_from_array(
+    items: &[serde_json::Value],
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    extract: impl Fn(&serde_json::Value) -> Option<&str>,
+) {
+    for item in items {
+        if let Some(s) = extract(item) {
+            push_sanitized_suggestion(out, seen, s);
+            if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
+                break;
+            }
+        }
     }
 }
 
@@ -1189,94 +1104,50 @@ pub(crate) fn parse_remote_search_suggestions(body: &[u8]) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(REMOTE_SUGGEST_MAX_SUGGESTIONS);
-    let mut seen = std::collections::HashSet::with_capacity(REMOTE_SUGGEST_MAX_SUGGESTIONS);
+    let mut seen = HashSet::with_capacity(REMOTE_SUGGEST_MAX_SUGGESTIONS);
+
+    fn extract_obj_or_str(item: &serde_json::Value) -> Option<&str> {
+        item.as_str().or_else(|| {
+            item.get("query")
+                .or_else(|| item.get("phrase"))
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_str())
+        })
+    }
 
     match val {
         serde_json::Value::Array(arr) => {
             // OpenSearch / Brave / Google / Bing / DDG type=list: ["query", ["s1", "s2", ...]]
             if arr.len() >= 2 && arr[0].is_string() {
                 if let Some(list) = arr[1].as_array() {
-                    for item in list {
-                        if let Some(s) = item.as_str() {
-                            push_sanitized_suggestion(&mut out, &mut seen, s);
-                        } else if let Some(s) = item
-                            .get("query")
-                            .or_else(|| item.get("phrase"))
-                            .or_else(|| item.get("value"))
-                            .and_then(|v| v.as_str())
-                        {
-                            push_sanitized_suggestion(&mut out, &mut seen, s);
-                        }
-                        if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
-                            break;
-                        }
-                    }
+                    collect_suggestions_from_array(list, &mut out, &mut seen, extract_obj_or_str);
                     return out;
                 }
             }
             // DuckDuckGo legacy format: [{"phrase": "..."}, ...] or flat ["s1", "s2"]
-            for item in arr {
-                if let Some(s) = item
-                    .get("phrase")
+            collect_suggestions_from_array(&arr, &mut out, &mut seen, |item| {
+                item.get("phrase")
                     .or_else(|| item.get("query"))
                     .or_else(|| item.get("value"))
                     .and_then(|v| v.as_str())
                     .or_else(|| item.as_str())
-                {
-                    push_sanitized_suggestion(&mut out, &mut seen, s);
-                }
-                if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
-                    break;
-                }
-            }
+            });
         }
         serde_json::Value::Object(obj) => {
-            // Brave object format: {"results": [{"query": "..."}, ...]}
             if let Some(results) = obj.get("results").and_then(|r| r.as_array()) {
-                for item in results {
-                    if let Some(s) = item
-                        .get("query")
-                        .or_else(|| item.get("phrase"))
-                        .or_else(|| item.get("value"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| item.as_str())
-                    {
-                        push_sanitized_suggestion(&mut out, &mut seen, s);
-                    }
-                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
-                        break;
-                    }
-                }
-            }
-            // Qwant format: {"data": {"items": [{"value": "..."}, ...]}}
-            else if let Some(items) = obj
+                collect_suggestions_from_array(results, &mut out, &mut seen, extract_obj_or_str);
+            } else if let Some(items) = obj
                 .get("data")
                 .and_then(|d| d.get("items"))
                 .and_then(|i| i.as_array())
             {
-                for item in items {
-                    if let Some(s) = item
-                        .get("value")
+                collect_suggestions_from_array(items, &mut out, &mut seen, |item| {
+                    item.get("value")
                         .or_else(|| item.get("query"))
                         .and_then(|v| v.as_str())
-                    {
-                        push_sanitized_suggestion(&mut out, &mut seen, s);
-                    }
-                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
-                        break;
-                    }
-                }
-            }
-            // Generic format: {"suggestions": ["...", ...]}
-            else if let Some(list) = obj.get("suggestions").and_then(|s| s.as_array()) {
-                for item in list {
-                    if let Some(s) = item.as_str() {
-                        push_sanitized_suggestion(&mut out, &mut seen, s);
-                    }
-                    if out.len() >= REMOTE_SUGGEST_MAX_SUGGESTIONS {
-                        break;
-                    }
-                }
+                });
+            } else if let Some(list) = obj.get("suggestions").and_then(|s| s.as_array()) {
+                collect_suggestions_from_array(list, &mut out, &mut seen, |item| item.as_str());
             }
         }
         _ => {}
@@ -1353,11 +1224,7 @@ fn run_curl_bounded_bytes(mut cmd: std::process::Command, max_total_bytes: usize
         let _ = child.wait();
         return None;
     }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    Some(out)
+    child.wait().ok()?.success().then_some(out)
 }
 
 fn fetch_remote_suggestions_https_bounded(
@@ -1476,7 +1343,7 @@ fn handle_remote_suggest(
     // Lock `shell_mutex` ONLY long enough to verify privacy guards and clone engine + kill-switch,
     // then immediately drop the lock before any cache lookup, DNS resolution, or HTTPS fetch.
     let (engine, kill_switch) = {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let shell = lock_shell(shell_mutex);
         if shell.private_browsing_active {
             return remote_suggest_disabled_response();
         }
@@ -1504,12 +1371,10 @@ fn handle_remote_suggest(
 
     let cache_key = (engine.id.clone(), trimmed_q.to_lowercase());
     let now = Instant::now();
-    let cached_hit = {
-        let mut cache = remote_suggest_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.get(&cache_key, now)
-    };
+    let cached_hit = remote_suggest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key, now);
 
     let (suggestions, cached) = if let Some(hit) = cached_hit {
         (hit, true)
@@ -1517,10 +1382,10 @@ fn handle_remote_suggest(
         match fetch_remote_suggestions_https_bounded(&suggest_url, &parsed_url, &kill_switch) {
             Some(body) => {
                 let parsed = parse_remote_search_suggestions(&body);
-                let mut cache = remote_suggest_cache()
+                remote_suggest_cache()
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cache.insert(cache_key, parsed.clone(), Instant::now());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, parsed.clone(), Instant::now());
                 (parsed, false)
             }
             None => (Vec::new(), false),
@@ -1528,20 +1393,20 @@ fn handle_remote_suggest(
     };
 
     #[derive(serde::Serialize)]
-    struct RemoteSuggestItemDto {
+    struct RemoteSuggestItemDto<'a> {
         kind: &'static str,
-        title: String,
-        subtitle: String,
+        title: &'a str,
+        subtitle: &'a str,
         url: String,
     }
 
     let subtitle = format!("Search with {}", engine.name);
-    let items: Vec<RemoteSuggestItemDto> = suggestions
+    let items: Vec<RemoteSuggestItemDto<'_>> = suggestions
         .iter()
         .map(|s| RemoteSuggestItemDto {
             kind: "search_suggestion",
-            title: s.clone(),
-            subtitle: subtitle.clone(),
+            title: s.as_str(),
+            subtitle: &subtitle,
             url: engine.build_search_url(s),
         })
         .collect();

@@ -328,42 +328,43 @@ pub fn resolve_http_redirect(base_url: &str, location: &str) -> Option<String> {
         return Some(format!("{}://{}", scheme, rest));
     }
     let default_port = if parsed.is_https { 443 } else { 80 };
-    let host_fmt = if parsed.host.contains(':') {
-        format!("[{}]", parsed.host)
-    } else {
-        parsed.host
-    };
-    let origin = if parsed.port == default_port {
-        format!("{}://{}", scheme, host_fmt)
-    } else {
-        format!("{}://{}:{}", scheme, host_fmt, parsed.port)
-    };
-    if loc.starts_with('/') {
-        Some(format!("{}{}", origin, loc))
+    let suffix: (&str, &str) = if loc.starts_with('/') {
+        ("", loc)
     } else if loc.starts_with('?') {
-        let base_path = parsed
-            .path_and_query
-            .split('?')
-            .next()
-            .unwrap_or("/");
-        Some(format!("{}{}{}", origin, base_path, loc))
+        let base_path = parsed.path_and_query.split('?').next().unwrap_or("/");
+        (base_path, loc)
     } else {
         // Reject non-HTTP URI schemes (e.g. `file:///...`, `javascript:...`, `data:...`)
         let first_seg = loc.split(['/', '?', '#']).next().unwrap_or(loc);
         if first_seg.contains(':') {
             return None;
         }
-        let base_path = parsed
-            .path_and_query
-            .split('?')
-            .next()
-            .unwrap_or("/");
+        let base_path = parsed.path_and_query.split('?').next().unwrap_or("/");
         let dir = match base_path.rfind('/') {
             Some(idx) => &base_path[..=idx],
             None => "/",
         };
-        Some(format!("{}{}{}", origin, dir, loc))
+        (dir, loc)
+    };
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(
+        scheme.len() + 3 + parsed.host.len() + 8 + suffix.0.len() + suffix.1.len(),
+    );
+    out.push_str(scheme);
+    out.push_str("://");
+    if parsed.host.contains(':') {
+        out.push('[');
+        out.push_str(&parsed.host);
+        out.push(']');
+    } else {
+        out.push_str(&parsed.host);
     }
+    if parsed.port != default_port {
+        let _ = write!(out, ":{}", parsed.port);
+    }
+    out.push_str(suffix.0);
+    out.push_str(suffix.1);
+    Some(out)
 }
 
 #[cfg(target_os = "windows")]

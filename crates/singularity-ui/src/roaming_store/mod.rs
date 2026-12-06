@@ -10,24 +10,17 @@
 //! - `profile.json`                : Bookmarks, search engine, onboarding state, history, preferences
 //! - `browser-engine/`             : Persistent isolated WebView2 runtime profile directory
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    Key, XChaCha20Poly1305, XNonce,
-};
 use rand_core::{OsRng, RngCore};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(unix))]
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
 
 mod cookies;
 mod crypto;
@@ -39,19 +32,43 @@ pub use cookies::{
     classify_auth_cookie, classify_tracker_or_malicious_cookie, is_google_accounts_domain,
     is_protected_session_or_functional_cookie, is_transient_google_login_cookie, CookieThreatKind,
 };
-#[allow(unused_imports)]
-use cookies::*;
+use cookies::to_ascii_lowercase_cow;
 pub use crypto::derive_hybrid_dynamic_master_key;
-#[allow(unused_imports)]
-use crypto::*;
-#[allow(unused_imports)]
-use persist_worker::*;
+#[cfg(target_os = "windows")]
+use crypto::dpapi_protect;
+#[cfg(not(target_os = "windows"))]
+use crypto::{
+    encode_unix_sealed_master_key, try_load_unix_keyring_key, try_store_unix_keyring_key,
+};
+use crypto::{
+    encode_aead_envelope, encode_sync_chain_envelope, load_aead_envelope_from_path,
+    load_encrypted_sync_chain_from_path, load_or_create_master_key, MASTER_KEY_INIT_LOCK,
+};
+use persist_worker::profile_persist_worker;
 
 pub const ENABLED_EXTENSIONS_SUBDIR: &str = "extensions";
 const TOKENS_ENVELOPE_MAGIC: &str = "SINGULARITY-ROAMING-TOKENS-V3-XCHACHA20-POLY1305";
 const SYNC_CHAIN_ENVELOPE_MAGIC: &str = "SINGULARITY-ROAMING-SYNC-CHAIN-V1-XCHACHA20-POLY1305";
 #[cfg(not(target_os = "windows"))]
 const UNIX_SEALED_KEY_MAGIC: &str = "SINGULARITY-UNIX-MASTER-V3";
+
+fn tighten_private_dirs(dirs: &[&Path]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in dirs {
+            if let Ok(meta) = std::fs::metadata(d) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o700);
+                let _ = std::fs::set_permissions(d, perms);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dirs;
+    }
+}
 
 /// Resolves `%APPDATA%\.singularity` on Windows (`C:\Users\<User>\AppData\Roaming\.singularity`)
 /// or `~/.singularity` on Linux/macOS.
@@ -97,18 +114,7 @@ pub fn ensure_roaming_dir_initialized() -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
     let engine_dir = dir.join("browser-engine");
     let _ = std::fs::create_dir_all(&engine_dir);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for d in [&dir, &engine_dir] {
-            if let Ok(meta) = std::fs::metadata(d) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o700);
-                let _ = std::fs::set_permissions(d, perms);
-            }
-        }
-    }
+    tighten_private_dirs(&[&dir, &engine_dir]);
 
     let mut key = load_or_create_master_key(&dir)?;
     key.zeroize();
@@ -487,13 +493,18 @@ fn default_tab_unload_custom_minutes() -> u64 {
     120
 }
 
+#[inline]
+fn is_media_time_param(key: &str) -> bool {
+    key.is_empty()
+        || key.eq_ignore_ascii_case("t")
+        || key.eq_ignore_ascii_case("time_continue")
+        || key.eq_ignore_ascii_case("start")
+}
+
 /// Strips volatile timestamp query parameters (`t=`, `time_continue=`, `start=`) so we can match
 /// the same video across reloads or update its resume second cleanly.
 pub fn normalize_url_without_media_time(url: &str) -> String {
-    let without_hash = match url.split_once('#') {
-        Some((b, _)) => b,
-        None => url,
-    };
+    let without_hash = url.split_once('#').map_or(url, |(b, _)| b);
     let Some((base, query)) = without_hash.split_once('?') else {
         return without_hash.to_string();
     };
@@ -501,12 +512,7 @@ pub fn normalize_url_without_media_time(url: &str) -> String {
     out.push_str(base);
     let mut first = true;
     for pair in query.split('&') {
-        let key = pair.split('=').next().unwrap_or("");
-        if key.is_empty()
-            || key.eq_ignore_ascii_case("t")
-            || key.eq_ignore_ascii_case("time_continue")
-            || key.eq_ignore_ascii_case("start")
-        {
+        if is_media_time_param(pair.split('=').next().unwrap_or("")) {
             continue;
         }
         out.push(if first { '?' } else { '&' });
@@ -553,12 +559,7 @@ pub fn apply_media_timestamp_to_url(url: &str, time_sec: u64) -> String {
     let mut has_param = false;
     if let Some(q) = existing_query {
         for pair in q.split('&') {
-            let key = pair.split('=').next().unwrap_or("");
-            if key.is_empty()
-                || key.eq_ignore_ascii_case("t")
-                || key.eq_ignore_ascii_case("time_continue")
-                || key.eq_ignore_ascii_case("start")
-            {
+            if is_media_time_param(pair.split('=').next().unwrap_or("")) {
                 continue;
             }
             if has_param {
@@ -889,34 +890,23 @@ fn generate_window_id() -> String {
     format!("win-{}-{}", std::process::id(), hex::encode(rnd))
 }
 
-fn load_window_session_file(path: &Path) -> Option<WindowSessionFile> {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<WindowSessionFile>(&raw) {
-            return Some(parsed);
-        }
-    }
-    let bak = path.with_extension("json.bak");
-    if let Ok(raw) = std::fs::read_to_string(&bak) {
-        if let Ok(parsed) = serde_json::from_str::<WindowSessionFile>(&raw) {
-            return Some(parsed);
+fn load_json_with_bak<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    for candidate in [path.to_path_buf(), path.with_extension("json.bak")] {
+        if let Ok(raw) = std::fs::read(&candidate) {
+            if let Ok(parsed) = serde_json::from_slice::<T>(&raw) {
+                return Some(parsed);
+            }
         }
     }
     None
 }
 
+fn load_window_session_file(path: &Path) -> Option<WindowSessionFile> {
+    load_json_with_bak(path)
+}
+
 fn load_window_session_header(path: &Path) -> Option<WindowSessionHeader> {
-    if let Ok(raw) = std::fs::read(path) {
-        if let Ok(parsed) = serde_json::from_slice::<WindowSessionHeader>(&raw) {
-            return Some(parsed);
-        }
-    }
-    let bak = path.with_extension("json.bak");
-    if let Ok(raw) = std::fs::read(&bak) {
-        if let Ok(parsed) = serde_json::from_slice::<WindowSessionHeader>(&raw) {
-            return Some(parsed);
-        }
-    }
-    None
+    load_json_with_bak(path)
 }
 
 /// Atomically writes an encrypted vault envelope directly to `path` so callers can persist
@@ -1010,30 +1000,23 @@ impl RoamingSingularityStore {
         let favicons_dir = root_dir.join("favicons");
         let windows_dir = root_dir.join("windows");
         let handoff_dir = root_dir.join("handoff");
-        let _ = std::fs::create_dir_all(&engine_dir);
-        let _ = std::fs::create_dir_all(&sessions_dir);
-        let _ = std::fs::create_dir_all(&favicons_dir);
-        let _ = std::fs::create_dir_all(&windows_dir);
-        let _ = std::fs::create_dir_all(&handoff_dir);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for d in [
-                &root_dir,
-                &engine_dir,
-                &sessions_dir,
-                &favicons_dir,
-                &windows_dir,
-                &handoff_dir,
-            ] {
-                if let Ok(meta) = std::fs::metadata(d) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o700);
-                    let _ = std::fs::set_permissions(d, perms);
-                }
-            }
+        for d in [
+            &engine_dir,
+            &sessions_dir,
+            &favicons_dir,
+            &windows_dir,
+            &handoff_dir,
+        ] {
+            let _ = std::fs::create_dir_all(d);
         }
+        tighten_private_dirs(&[
+            &root_dir,
+            &engine_dir,
+            &sessions_dir,
+            &favicons_dir,
+            &windows_dir,
+            &handoff_dir,
+        ]);
 
         let master_key = load_or_create_master_key(&root_dir)?;
         let mut profile = load_profile(&root_dir)?;
@@ -1185,18 +1168,15 @@ impl RoamingSingularityStore {
                     // window from the last checkpoint. On normal restart, restore every window
                     // still open at exit (`!closed_while_other_live`) OR closed within 20s of the
                     // last window (multi-window exit).
-                    let non_empty_dead: Vec<WindowSessionFile> = all_non_empty
-                        .into_iter()
-                        .filter(|s| {
-                            restore_all_checkpoint
-                                || !s.closed_while_other_live
-                                || latest_active_unix.saturating_sub(s.updated_unix) <= 20
-                        })
-                        .collect();
+                    let mut dead_iter = all_non_empty.into_iter().filter(|s| {
+                        restore_all_checkpoint
+                            || !s.closed_while_other_live
+                            || latest_active_unix.saturating_sub(s.updated_unix) <= 20
+                    });
 
-                    if let Some(first) = non_empty_dead.first() {
-                        profile.saved_tabs = first.tabs.clone();
-                        profile.saved_tab_groups = first.tab_groups.clone();
+                    if let Some(first) = dead_iter.next() {
+                        profile.saved_tabs = first.tabs;
+                        profile.saved_tab_groups = first.tab_groups;
                         profile.active_tab_index = first
                             .active_tab_index
                             .min(profile.saved_tabs.len().saturating_sub(1));
@@ -1206,7 +1186,7 @@ impl RoamingSingularityStore {
                         if profile.restore_session {
                             // Spawn each additional dead window as its own independent Singularity window
                             // (capped at 7 extra windows = 8 total for safety).
-                            for sibling in non_empty_dead.into_iter().skip(1).take(7) {
+                            for sibling in dead_iter.take(7) {
                                 let rp = WindowRestorePayload {
                                     active_tab_index: sibling.active_tab_index,
                                     tabs: sibling.tabs,
@@ -1377,36 +1357,11 @@ impl RoamingSingularityStore {
         live
     }
 
-    /// Writes a single-use tab detach handoff file and returns its random 32-hex-char ID.
-    pub fn write_detach_handoff(&self, payload: &TabHandoffPayload) -> Result<String, String> {
-        let dir = self.handoff_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let mut rnd = [0u8; 16];
-        OsRng.fill_bytes(&mut rnd);
-        let id = hex::encode(rnd);
-        let bytes = serde_json::to_vec(payload)
-            .map_err(|e| format!("Failed serializing tab handoff: {}", e))?;
-        atomic_write(&dir.join(format!("{}.json", id)), &bytes)?;
-        Ok(id)
-    }
-
-    /// Reads and immediately deletes a single-use tab detach handoff file.
-    pub fn consume_detach_handoff(root_dir: &Path, handoff_id: &str) -> Option<TabHandoffPayload> {
-        if !is_valid_handoff_id(handoff_id) {
-            return None;
-        }
-        let path = root_dir
-            .join("handoff")
-            .join(format!("{}.json", handoff_id));
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        serde_json::from_str::<TabHandoffPayload>(&raw).ok()
-    }
-
-    /// Writes a single-use sibling window restore handoff (`handoff/restore-<id>.json`).
-    pub fn write_window_restore_handoff_at(
+    fn write_handoff_json<T: Serialize>(
         root_dir: &Path,
-        payload: &WindowRestorePayload,
+        prefix: &str,
+        payload: &T,
+        label: &str,
     ) -> Result<String, String> {
         let dir = root_dir.join("handoff");
         let _ = std::fs::create_dir_all(&dir);
@@ -1414,9 +1369,43 @@ impl RoamingSingularityStore {
         OsRng.fill_bytes(&mut rnd);
         let id = hex::encode(rnd);
         let bytes = serde_json::to_vec(payload)
-            .map_err(|e| format!("Failed serializing window restore handoff: {}", e))?;
-        atomic_write(&dir.join(format!("restore-{}.json", id)), &bytes)?;
+            .map_err(|e| format!("Failed serializing {}: {}", label, e))?;
+        atomic_write(&dir.join(format!("{}{}.json", prefix, id)), &bytes)?;
         Ok(id)
+    }
+
+    fn consume_handoff_json<T: DeserializeOwned>(
+        root_dir: &Path,
+        prefix: &str,
+        handoff_id: &str,
+    ) -> Option<T> {
+        if !is_valid_handoff_id(handoff_id) {
+            return None;
+        }
+        let path = root_dir
+            .join("handoff")
+            .join(format!("{}{}.json", prefix, handoff_id));
+        let raw = std::fs::read(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        serde_json::from_slice::<T>(&raw).ok()
+    }
+
+    /// Writes a single-use tab detach handoff file and returns its random 32-hex-char ID.
+    pub fn write_detach_handoff(&self, payload: &TabHandoffPayload) -> Result<String, String> {
+        Self::write_handoff_json(&self.root_dir, "", payload, "tab handoff")
+    }
+
+    /// Reads and immediately deletes a single-use tab detach handoff file.
+    pub fn consume_detach_handoff(root_dir: &Path, handoff_id: &str) -> Option<TabHandoffPayload> {
+        Self::consume_handoff_json(root_dir, "", handoff_id)
+    }
+
+    /// Writes a single-use sibling window restore handoff (`handoff/restore-<id>.json`).
+    pub fn write_window_restore_handoff_at(
+        root_dir: &Path,
+        payload: &WindowRestorePayload,
+    ) -> Result<String, String> {
+        Self::write_handoff_json(root_dir, "restore-", payload, "window restore handoff")
     }
 
     /// Reads and immediately deletes a single-use sibling window restore handoff.
@@ -1424,15 +1413,7 @@ impl RoamingSingularityStore {
         root_dir: &Path,
         restore_id: &str,
     ) -> Option<WindowRestorePayload> {
-        if !is_valid_handoff_id(restore_id) {
-            return None;
-        }
-        let path = root_dir
-            .join("handoff")
-            .join(format!("restore-{}.json", restore_id));
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        serde_json::from_str::<WindowRestorePayload>(&raw).ok()
+        Self::consume_handoff_json(root_dir, "restore-", restore_id)
     }
 
     /// Pure Chromium (CEF) persistent profile & cache directory (`%APPDATA%\.singularity\cef-profile`).
@@ -1451,9 +1432,7 @@ impl RoamingSingularityStore {
 
     /// Generates a unique collision-free window session identifier for a new in-process CEF window.
     pub fn new_window_session_id() -> String {
-        let mut rnd = [0u8; 6];
-        OsRng.fill_bytes(&mut rnd);
-        format!("win-{}-{}", std::process::id(), hex::encode(rnd))
+        generate_window_id()
     }
 
     /// Persists a specific in-process window's tabs, groups, active tab, and geometry to
@@ -2210,26 +2189,28 @@ impl RoamingSingularityStore {
         Vec::new()
     }
 
+    fn serialize_downloads_history(
+        records: &[singularity_core::DownloadRecord],
+    ) -> Result<Vec<u8>, String> {
+        const MAX_PERSISTED_DOWNLOADS: usize = 500;
+        let filtered: Vec<&singularity_core::DownloadRecord> = records
+            .iter()
+            .filter(|r| !r.ephemeral_private)
+            .collect();
+        let start = filtered.len().saturating_sub(MAX_PERSISTED_DOWNLOADS);
+        serde_json::to_vec(&filtered[start..])
+            .map_err(|e| format!("Failed serializing downloads history: {}", e))
+    }
+
     /// Persists download history atomically to `downloads_history.json` (capped to the 500 most
     /// recent non-private entries to keep startup fast, storage lightweight, and private browsing zero-leak).
     pub fn save_downloads_history(
         &self,
         records: &[singularity_core::DownloadRecord],
     ) -> Result<(), String> {
-        const MAX_PERSISTED_DOWNLOADS: usize = 500;
         let path = self.downloads_history_file_path();
         self.invalidate_atomic_file_write(&path);
-        let filtered: Vec<&singularity_core::DownloadRecord> = records
-            .iter()
-            .filter(|r| !r.ephemeral_private)
-            .collect();
-        let slice = if filtered.len() > MAX_PERSISTED_DOWNLOADS {
-            &filtered[filtered.len() - MAX_PERSISTED_DOWNLOADS..]
-        } else {
-            &filtered[..]
-        };
-        let bytes = serde_json::to_vec(slice)
-            .map_err(|e| format!("Failed serializing downloads history: {}", e))?;
+        let bytes = Self::serialize_downloads_history(records)?;
         if file_bytes_equal(&path, &bytes) {
             return Ok(());
         }
@@ -2241,19 +2222,70 @@ impl RoamingSingularityStore {
     /// Zero-stall coalesced persistence for `downloads_history.json` + `.bak` on the background
     /// persistence worker (drained by [`flush_async_persistence`]).
     pub fn schedule_save_downloads_history(&self, records: &[singularity_core::DownloadRecord]) {
-        const MAX_PERSISTED_DOWNLOADS: usize = 500;
-        let filtered: Vec<&singularity_core::DownloadRecord> = records
-            .iter()
-            .filter(|r| !r.ephemeral_private)
-            .collect();
-        let slice = if filtered.len() > MAX_PERSISTED_DOWNLOADS {
-            &filtered[filtered.len() - MAX_PERSISTED_DOWNLOADS..]
-        } else {
-            &filtered[..]
-        };
-        if let Ok(bytes) = serde_json::to_vec(slice) {
+        if let Ok(bytes) = Self::serialize_downloads_history(records) {
             self.schedule_atomic_file_write(self.downloads_history_file_path(), bytes, true);
         }
+    }
+
+    #[inline]
+    fn is_expired_or_transient_cookie(rec: &EncryptedAuthTokenRecord, now_unix: i64) -> bool {
+        rec.kind == "cookie_session"
+            && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
+                || is_transient_google_login_cookie(&rec.domain, &rec.token_name))
+    }
+
+    #[inline]
+    fn token_record_differs(
+        existing: &EncryptedAuthTokenRecord,
+        incoming: &EncryptedAuthTokenRecord,
+    ) -> bool {
+        existing.secret_value != incoming.secret_value
+            || existing.expires_unix != incoming.expires_unix
+            || existing.same_site != incoming.same_site
+            || existing.host_only != incoming.host_only
+            || existing.http_only != incoming.http_only
+            || existing.secure != incoming.secure
+            || existing.path != incoming.path
+            || existing.provider != incoming.provider
+            || existing.domain != incoming.domain
+            || existing.token_name != incoming.token_name
+            || existing.kind != incoming.kind
+            || incoming.updated_unix > existing.updated_unix
+    }
+
+    fn apply_token_records_batch(&mut self, incoming: Vec<EncryptedAuthTokenRecord>) -> usize {
+        let mut id_to_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tokens.sessions.len() + incoming.len());
+        for (idx, r) in self.tokens.sessions.iter().enumerate() {
+            id_to_idx.insert(r.id.clone(), idx);
+        }
+
+        let mut changed = 0usize;
+        for rec in incoming {
+            if let Some(&idx) = id_to_idx.get(&rec.id) {
+                let existing = &mut self.tokens.sessions[idx];
+                if rec.updated_unix < existing.updated_unix {
+                    continue;
+                }
+                if Self::token_record_differs(existing, &rec) {
+                    self.deleted_token_ids.remove(&rec.id);
+                    *existing = rec;
+                    changed += 1;
+                }
+            } else if !self
+                .deleted_token_ids
+                .get(&rec.id)
+                .is_some_and(|&deleted_at| rec.updated_unix <= deleted_at)
+            {
+                self.deleted_token_ids.remove(&rec.id);
+                let idx = self.tokens.sessions.len();
+                let id = rec.id.clone();
+                self.tokens.sessions.push(rec);
+                id_to_idx.insert(id, idx);
+                changed += 1;
+            }
+        }
+        changed
     }
 
     fn merge_disk_tokens_unlocked(&mut self) -> bool {
@@ -2268,10 +2300,7 @@ impl RoamingSingularityStore {
                 id_to_idx.insert(rec.id.clone(), idx);
             }
             for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
-                if disk_rec.kind == "cookie_session"
-                    && (disk_rec.expires_unix.is_some_and(|exp| exp <= now_unix)
-                        || is_transient_google_login_cookie(&disk_rec.domain, &disk_rec.token_name))
-                {
+                if Self::is_expired_or_transient_cookie(&disk_rec, now_unix) {
                     disk_needs_rewrite = true;
                     continue;
                 }
@@ -2314,9 +2343,7 @@ impl RoamingSingularityStore {
         let before = self.tokens.sessions.len();
         let mut removed: Vec<(String, u64)> = Vec::new();
         self.tokens.sessions.retain(|rec| {
-            let stale = rec.kind == "cookie_session"
-                && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
-                    || is_transient_google_login_cookie(&rec.domain, &rec.token_name));
+            let stale = Self::is_expired_or_transient_cookie(rec, now_unix);
             if stale {
                 removed.push((rec.id.clone(), now_u64.max(rec.updated_unix)));
             }
@@ -2338,14 +2365,10 @@ impl RoamingSingularityStore {
         let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
-        if record.kind == "cookie_session"
-            && (record.expires_unix.is_some_and(|exp| exp <= now_unix)
-                || is_transient_google_login_cookie(&record.domain, &record.token_name))
-        {
-            let id = record.id.clone();
-            self.record_deleted_token_id(id.clone(), now_u64.max(record.updated_unix));
+        if Self::is_expired_or_transient_cookie(&record, now_unix) {
             let before = self.tokens.sessions.len();
-            self.tokens.sessions.retain(|r| r.id != id);
+            self.tokens.sessions.retain(|r| r.id != record.id);
+            self.record_deleted_token_id(record.id.clone(), now_u64.max(record.updated_unix));
             if self.tokens.sessions.len() != before || disk_needs_rewrite || had_pending {
                 self.write_tokens_unlocked()?;
             }
@@ -2354,21 +2377,9 @@ impl RoamingSingularityStore {
         let mut changed = false;
         if let Some(existing) = self.tokens.sessions.iter_mut().find(|r| r.id == record.id) {
             if record.updated_unix >= existing.updated_unix {
-                let differs = existing.secret_value != record.secret_value
-                    || existing.expires_unix != record.expires_unix
-                    || existing.same_site != record.same_site
-                    || existing.host_only != record.host_only
-                    || existing.http_only != record.http_only
-                    || existing.secure != record.secure
-                    || existing.path != record.path
-                    || existing.provider != record.provider
-                    || existing.domain != record.domain
-                    || existing.token_name != record.token_name
-                    || existing.kind != record.kind
-                    || record.updated_unix > existing.updated_unix;
-                let id = record.id.clone();
+                let differs = Self::token_record_differs(existing, &record);
+                self.deleted_token_ids.remove(&record.id);
                 *existing = record;
-                self.deleted_token_ids.remove(&id);
                 if differs {
                     changed = true;
                 }
@@ -2408,13 +2419,9 @@ impl RoamingSingularityStore {
         let mut drop_ids: HashSet<String> = HashSet::new();
         let mut valid_incoming: Vec<EncryptedAuthTokenRecord> = Vec::with_capacity(incoming.len());
         for rec in incoming {
-            if rec.kind == "cookie_session"
-                && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
-                    || is_transient_google_login_cookie(&rec.domain, &rec.token_name))
-            {
-                let id = rec.id.clone();
-                self.record_deleted_token_id(id.clone(), now_u64.max(rec.updated_unix));
-                drop_ids.insert(id);
+            if Self::is_expired_or_transient_cookie(&rec, now_unix) {
+                self.record_deleted_token_id(rec.id.clone(), now_u64.max(rec.updated_unix));
+                drop_ids.insert(rec.id.clone());
             } else {
                 valid_incoming.push(rec);
             }
@@ -2425,49 +2432,7 @@ impl RoamingSingularityStore {
             changed += before.saturating_sub(self.tokens.sessions.len());
         }
 
-        let mut id_to_idx: HashMap<String, usize> =
-            HashMap::with_capacity(self.tokens.sessions.len() + valid_incoming.len());
-        for (idx, r) in self.tokens.sessions.iter().enumerate() {
-            id_to_idx.insert(r.id.clone(), idx);
-        }
-
-        for rec in valid_incoming {
-            if let Some(&idx) = id_to_idx.get(&rec.id) {
-                let existing = &mut self.tokens.sessions[idx];
-                if rec.updated_unix < existing.updated_unix {
-                    continue;
-                }
-                if existing.secret_value != rec.secret_value
-                    || existing.expires_unix != rec.expires_unix
-                    || existing.same_site != rec.same_site
-                    || existing.host_only != rec.host_only
-                    || existing.http_only != rec.http_only
-                    || existing.secure != rec.secure
-                    || existing.path != rec.path
-                    || existing.provider != rec.provider
-                    || existing.domain != rec.domain
-                    || existing.token_name != rec.token_name
-                    || existing.kind != rec.kind
-                    || rec.updated_unix > existing.updated_unix
-                {
-                    let id = rec.id.clone();
-                    *existing = rec;
-                    self.deleted_token_ids.remove(&id);
-                    changed += 1;
-                }
-            } else if !self
-                .deleted_token_ids
-                .get(&rec.id)
-                .is_some_and(|&deleted_at| rec.updated_unix <= deleted_at)
-            {
-                self.deleted_token_ids.remove(&rec.id);
-                let idx = self.tokens.sessions.len();
-                let id = rec.id.clone();
-                self.tokens.sessions.push(rec);
-                id_to_idx.insert(id, idx);
-                changed += 1;
-            }
-        }
+        changed += self.apply_token_records_batch(valid_incoming);
         if changed > 0 || disk_needs_rewrite || had_pending {
             self.write_tokens_unlocked()?;
         }
@@ -2493,11 +2458,7 @@ impl RoamingSingularityStore {
 
         let filtered: Vec<EncryptedAuthTokenRecord> = live_cookies
             .into_iter()
-            .filter(|rec| {
-                !(rec.kind == "cookie_session"
-                    && (rec.expires_unix.is_some_and(|exp| exp <= now_unix)
-                        || is_transient_google_login_cookie(&rec.domain, &rec.token_name)))
-            })
+            .filter(|rec| !Self::is_expired_or_transient_cookie(rec, now_unix))
             .collect();
 
         if prune_missing {
@@ -2518,49 +2479,7 @@ impl RoamingSingularityStore {
             changed += before.saturating_sub(self.tokens.sessions.len());
         }
 
-        let mut id_to_idx: HashMap<String, usize> =
-            HashMap::with_capacity(self.tokens.sessions.len() + filtered.len());
-        for (idx, r) in self.tokens.sessions.iter().enumerate() {
-            id_to_idx.insert(r.id.clone(), idx);
-        }
-
-        for rec in filtered {
-            if let Some(&idx) = id_to_idx.get(&rec.id) {
-                let existing = &mut self.tokens.sessions[idx];
-                if rec.updated_unix < existing.updated_unix {
-                    continue;
-                }
-                if existing.secret_value != rec.secret_value
-                    || existing.expires_unix != rec.expires_unix
-                    || existing.same_site != rec.same_site
-                    || existing.host_only != rec.host_only
-                    || existing.http_only != rec.http_only
-                    || existing.secure != rec.secure
-                    || existing.path != rec.path
-                    || existing.provider != rec.provider
-                    || existing.domain != rec.domain
-                    || existing.token_name != rec.token_name
-                    || existing.kind != rec.kind
-                    || rec.updated_unix > existing.updated_unix
-                {
-                    let id = rec.id.clone();
-                    *existing = rec;
-                    self.deleted_token_ids.remove(&id);
-                    changed += 1;
-                }
-            } else if !self
-                .deleted_token_ids
-                .get(&rec.id)
-                .is_some_and(|&deleted_at| rec.updated_unix <= deleted_at)
-            {
-                self.deleted_token_ids.remove(&rec.id);
-                let idx = self.tokens.sessions.len();
-                let id = rec.id.clone();
-                self.tokens.sessions.push(rec);
-                id_to_idx.insert(id, idx);
-                changed += 1;
-            }
-        }
+        changed += self.apply_token_records_batch(filtered);
 
         if changed > 0 || disk_needs_rewrite || had_pending {
             self.write_tokens_unlocked()?;
@@ -3119,8 +3038,8 @@ impl Drop for InterProcessFileLock {
 fn load_profile_unlocked(root_dir: &Path) -> UserProfile {
     for candidate in ["profile.json", "profile.json.bak"] {
         let path = root_dir.join(candidate);
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<UserProfile>(&raw) {
+        if let Ok(raw) = std::fs::read(&path) {
+            if let Ok(parsed) = serde_json::from_slice::<UserProfile>(&raw) {
                 return parsed;
             }
         }
@@ -3148,35 +3067,13 @@ fn encode_tokens_envelope(
     tokens: &RoamingTokensPlaintext,
     master_key: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
-    let mut nonce_bytes = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let xnonce = XNonce::from_slice(&nonce_bytes);
-
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(64 + tokens.sessions.len() * 320));
-    serde_json::to_writer(&mut *plaintext, tokens)
-        .map_err(|e| format!("Token store serialization error: {}", e))?;
-
-    let payload = Payload {
-        msg: plaintext.as_slice(),
-        aad: TOKENS_ENVELOPE_MAGIC.as_bytes(),
-    };
-    let ciphertext = cipher
-        .encrypt(xnonce, payload)
-        .map_err(|_| "XChaCha20-Poly1305 token encryption failed".to_string())?;
-    drop(plaintext);
-
-    let env = EncryptedTokensEnvelope {
-        magic: TOKENS_ENVELOPE_MAGIC.to_string(),
-        xnonce_base64: BASE64.encode(nonce_bytes),
-        ciphertext_base64: BASE64.encode(&ciphertext),
-    };
-    let mut encoded = Vec::with_capacity(
-        176usize.saturating_add(ciphertext.len().saturating_mul(4) / 3),
-    );
-    serde_json::to_writer(&mut encoded, &env)
-        .map_err(|e| format!("Envelope serialization error: {}", e))?;
-    Ok(encoded)
+    encode_aead_envelope(
+        tokens,
+        TOKENS_ENVELOPE_MAGIC,
+        master_key,
+        64 + tokens.sessions.len() * 320,
+        "tokens.enc",
+    )
 }
 
 /// Returns `true` iff `path` is a regular non-symlink file whose on-disk bytes already match
@@ -3205,57 +3102,13 @@ fn load_encrypted_tokens_from_path(
     path: &Path,
     master_key: &[u8; 32],
 ) -> Result<RoamingTokensPlaintext, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "Refusing non-regular tokens file at {}",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_TOKENS_ENVELOPE_BYTES {
-        return Err("tokens.enc exceeds maximum allowed size".into());
-    }
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
-    let env: EncryptedTokensEnvelope =
-        serde_json::from_slice(&raw).map_err(|_| "Invalid tokens.enc envelope".to_string())?;
-    if env.magic != TOKENS_ENVELOPE_MAGIC {
-        return Err("Unsupported tokens.enc magic header".into());
-    }
-
-    let mut nonce_buf = [0u8; 36];
-    let nonce_len = if env.xnonce_base64.len() <= 44 {
-        BASE64
-            .decode_slice(&env.xnonce_base64, &mut nonce_buf)
-            .map_err(|_| "Invalid nonce base64".to_string())?
-    } else {
-        return Err("Invalid XNonce length".to_string());
-    };
-    if nonce_len != 24 {
-        return Err("Invalid XNonce length".to_string());
-    }
-    let nonce_arr: [u8; 24] = nonce_buf[..24]
-        .try_into()
-        .map_err(|_| "Invalid XNonce length".to_string())?;
-    let ciphertext = BASE64
-        .decode(&env.ciphertext_base64)
-        .map_err(|_| "Invalid ciphertext base64".to_string())?;
-
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                XNonce::from_slice(&nonce_arr),
-                Payload {
-                    msg: &ciphertext,
-                    aad: env.magic.as_bytes(),
-                },
-            )
-            .map_err(|_| "AEAD authentication failed for tokens.enc".to_string())?,
-    );
-
-    serde_json::from_slice::<RoamingTokensPlaintext>(&plaintext)
-        .map_err(|_| "Malformed decrypted token payload".to_string())
+    load_aead_envelope_from_path(
+        path,
+        master_key,
+        TOKENS_ENVELOPE_MAGIC,
+        MAX_TOKENS_ENVELOPE_BYTES,
+        "tokens.enc",
+    )
 }
 
 fn load_encrypted_tokens_unlocked(
@@ -3361,14 +3214,23 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Atomically writes `bytes` to `target` using an exclusive random temporary file created with
-/// `0o600` permissions on Unix (preventing TOCTOU permission windows and concurrent temp collisions).
-pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+fn open_create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn write_unique_temp(target: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
-        .ok_or_else(|| format!("Invalid atomic_write target path: {}", target.display()))?;
+        .ok_or_else(|| format!("Invalid atomic target path: {}", target.display()))?;
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -3376,38 +3238,25 @@ pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut rnd = [0u8; 8];
     OsRng.fill_bytes(&mut rnd);
     let tmp = parent.join(format!(
-        ".{}.{}.{}.tmp",
+        ".{}.{}.{}{}",
         file_name,
         std::process::id(),
-        hex::encode(rnd)
+        hex::encode(rnd),
+        suffix
     ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
+    let write_res = open_create_new_private(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed writing {}: {}", tmp.display(), e));
     }
+    Ok(tmp)
+}
 
+/// Atomically writes `bytes` to `target` using an exclusive random temporary file created with
+/// `0o600` permissions on Unix (preventing TOCTOU permission windows and concurrent temp collisions).
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = write_unique_temp(target, ".tmp", bytes)?;
     if let Err(e) = rename_with_windows_retry(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed committing {}: {}", target.display(), e));
@@ -3418,55 +3267,7 @@ pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Atomically creates `target` ONLY if it does not already exist.
 /// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another thread/process won the race.
 fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> {
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "Invalid atomic_write_create_new target path: {}",
-                target.display()
-            )
-        })?;
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.init.tmp",
-        file_name,
-        std::process::id(),
-        hex::encode(rnd)
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed writing {}: {}", tmp.display(), e));
-    }
-
+    let tmp = write_unique_temp(target, ".init.tmp", bytes)?;
     match std::fs::hard_link(&tmp, target) {
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp);
@@ -3479,25 +3280,7 @@ fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> 
         Err(_) => {
             // Fallback for filesystems without hard-link support (e.g., FAT32/exFAT)
             let _ = std::fs::remove_file(&tmp);
-            let open_res = {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(target)
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(target)
-                }
-            };
-            let mut f = match open_res {
+            let mut f = match open_create_new_private(target) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
                 Err(e) => return Err(format!("Failed creating {}: {}", target.display(), e)),

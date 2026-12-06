@@ -150,18 +150,12 @@ fn main() {
         );
     }
 
-    let detach_handoff_id = args
-        .windows(2)
-        .find(|w| w[0] == "--detach-handoff")
-        .map(|w| w[1].clone());
-    let restore_session_id = args
-        .windows(2)
-        .find(|w| w[0] == "--restore-session")
-        .map(|w| w[1].clone());
+    let detach_handoff_id = cli_flag_value(&args, "--detach-handoff");
+    let restore_session_id = cli_flag_value(&args, "--restore-session");
 
     let mut shell = match SingularityBrowserShell::launch_with_launch_args(
-        detach_handoff_id.as_deref(),
-        restore_session_id.as_deref(),
+        detach_handoff_id,
+        restore_session_id,
         force_new_window || launched_private,
     ) {
         Ok(s) => s,
@@ -192,10 +186,8 @@ fn main() {
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(singularity_ui::resolve_roaming_singularity_dir);
-        let raw_log_path = args
-            .windows(2)
-            .find(|w| w[0] == "--smoke-log")
-            .map(|w| std::path::PathBuf::from(&w[1]))
+        let raw_log_path = cli_flag_value(&args, "--smoke-log")
+            .map(std::path::PathBuf::from)
             .unwrap_or_else(|| base_dir.join("singularity-smoke.log"));
         let log_path = match validate_smoke_path(&raw_log_path, false) {
             Ok(p) => p,
@@ -204,10 +196,8 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let raw_cef_log_path = args
-            .windows(2)
-            .find(|w| w[0] == "--smoke-cef-log")
-            .map(|w| std::path::PathBuf::from(&w[1]))
+        let raw_cef_log_path = cli_flag_value(&args, "--smoke-cef-log")
+            .map(std::path::PathBuf::from)
             .unwrap_or_else(|| base_dir.join("singularity-smoke-cef.log"));
         let cef_log_path = match validate_smoke_path(&raw_cef_log_path, false) {
             Ok(p) => p,
@@ -216,10 +206,8 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let profile_dir = if let Some(explicit_profile) = args
-            .windows(2)
-            .find(|w| w[0] == "--smoke-profile")
-            .map(|w| std::path::PathBuf::from(&w[1]))
+        let profile_dir = if let Some(explicit_profile) =
+            cli_flag_value(&args, "--smoke-profile").map(std::path::PathBuf::from)
         {
             match validate_smoke_path(&explicit_profile, true) {
                 Ok(p) => p,
@@ -257,6 +245,12 @@ fn main() {
     }
 }
 
+fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
 /// Parses `--private` / `--incognito`, `--new-window`, and positional launch URLs from CLI args,
 /// stopping flag inspection at the `--` delimiter so URLs after `--` are never misread as flags.
 fn parse_cli_launch_options(args: &[String]) -> (bool, bool, Vec<String>) {
@@ -272,71 +266,8 @@ fn parse_cli_launch_options(args: &[String]) -> (bool, bool, Vec<String>) {
             force_new_window = true;
         }
     }
-    let urls = extract_positional_launch_urls(args);
+    let urls = singularity_ui::default_browser::extract_positional_launch_urls(args);
     (is_private, force_new_window, urls)
-}
-
-/// Parses positional URL arguments (`http://`, `https://`, or safe `singularity://settings*`)
-/// passed on the CLI (such as Linux `.desktop` `%U` invocations or OS default-browser links),
-/// skipping flags and flag values.
-fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--wait-pid",
-        "--detach-handoff",
-        "--restore-session",
-        "--smoke-log",
-        "--smoke-cef-log",
-        "--smoke-profile",
-        "--type",
-    ];
-    let mut urls = Vec::new();
-    let mut after_double_dash = false;
-    let mut i = 1usize;
-    while i < args.len() {
-        let arg = args[i].trim();
-        if !after_double_dash {
-            if arg == "--" {
-                after_double_dash = true;
-                i += 1;
-                continue;
-            }
-            if VALUE_FLAGS.contains(&arg) {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with('-') {
-                i += 1;
-                continue;
-            }
-        }
-        if !arg.is_empty() && arg.len() <= 8192 && !arg.chars().any(|c| c.is_control()) {
-            const SETTINGS_PREFIX: &str = "singularity://settings/";
-            let is_http = (arg.len() > 8
-                && arg
-                    .get(..8)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
-                || (arg.len() > 7
-                    && arg
-                        .get(..7)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("http://")));
-            let is_safe_settings = arg.eq_ignore_ascii_case("singularity://settings")
-                || (arg.len() <= 64
-                    && arg
-                        .get(..SETTINGS_PREFIX.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(SETTINGS_PREFIX))
-                    && arg.as_bytes()[SETTINGS_PREFIX.len()..]
-                        .iter()
-                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
-            if (is_http || is_safe_settings) && !urls.iter().any(|u| u == arg) {
-                urls.push(arg.to_string());
-                if urls.len() >= 32 {
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-    urls
 }
 
 /// Gates `--smoke-test-cef` in release builds behind explicit `SINGULARITY_ALLOW_SMOKE_TEST_CEF=1`
@@ -439,30 +370,18 @@ fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<st
 fn write_smoke_log_no_symlink(log_path: &std::path::Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
     let validated = validate_smoke_path(log_path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&validated)
-            .map_err(|e| format!("failed opening smoke log: {}", e))?;
-        f.write_all(contents.as_bytes())
-            .map_err(|e| format!("failed writing smoke log: {}", e))
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&validated)
-            .map_err(|e| format!("failed opening smoke log: {}", e))?;
-        f.write_all(contents.as_bytes())
-            .map_err(|e| format!("failed writing smoke log: {}", e))
-    }
+    let mut f = opts
+        .open(&validated)
+        .map_err(|e| format!("failed opening smoke log: {}", e))?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("failed writing smoke log: {}", e))
 }
 
 #[cfg(test)]

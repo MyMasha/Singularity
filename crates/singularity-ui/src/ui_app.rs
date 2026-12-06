@@ -69,6 +69,7 @@ mod dev_hot_reload {
     }
 
     pub(super) fn read_ui_html_from_dir(dir: &Path) -> std::io::Result<String> {
+        use std::io::Read;
         let mut total_bytes = 0usize;
         for name in UI_ASSET_FILES {
             if let Ok(meta) = std::fs::metadata(dir.join(name)) {
@@ -77,8 +78,7 @@ mod dev_hot_reload {
         }
         let mut assembled = String::with_capacity(total_bytes);
         for name in UI_ASSET_FILES {
-            let chunk = std::fs::read_to_string(dir.join(name))?;
-            assembled.push_str(&chunk);
+            std::fs::File::open(dir.join(name))?.read_to_string(&mut assembled)?;
         }
         Ok(assembled)
     }

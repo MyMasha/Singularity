@@ -1,5 +1,17 @@
-#[allow(unused_imports)]
-use super::*;
+use super::lock_shell;
+use crate::crash_guard::list_crash_reports;
+use crate::drm_webview::inspect_widevine_status;
+use crate::internal_pages::{
+    find_internal_page, render_internal_page_html, ComponentEntry, CrashReportEntry, FlagEntry,
+    InternalPageContext, PolicyEntry, ProcessEntry, PwaSummaryEntry, SettingDiffEntry,
+    UserscriptSummaryEntry,
+};
+use crate::server::HttpResponse;
+use crate::shell::SingularityBrowserShell;
+use rand_core::{OsRng, RngCore};
+use singularity_core::TabLifecycleState;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn is_renderable_internal_page_slug(canonical: &str) -> bool {
     matches!(
@@ -205,11 +217,11 @@ pub(crate) fn handle_browser_internal_page(
     let mut roaming_root_opt: Option<PathBuf> = None;
     let mut cef_profile_dir_opt: Option<PathBuf> = None;
     {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let shell = lock_shell(shell_mutex);
         ctx.language = shell.roaming.profile.language.clone();
         match canonical {
             "version" => {
-                ctx.profile_path = shell.roaming.root_dir().to_string_lossy().to_string();
+                ctx.profile_path = shell.roaming.root_dir().to_string_lossy().into_owned();
             }
             "flags" => populate_internal_flags(&shell, &mut ctx),
             "process-manager" => populate_internal_processes(&shell, &mut ctx),
@@ -217,19 +229,15 @@ pub(crate) fn handle_browser_internal_page(
             "diff" => populate_internal_diff_entries(&shell, &mut ctx),
             "apps" => populate_internal_pwa_apps(&shell, &mut ctx),
             "userscripts" => populate_internal_userscripts(&shell, &mut ctx),
-            "crashes" => {
-                roaming_root_opt = Some(shell.roaming.root_dir().to_path_buf());
-            }
-            "components" => {
-                cef_profile_dir_opt = Some(shell.roaming.chromium_profile_dir());
-            }
+            "crashes" => roaming_root_opt = Some(shell.roaming.root_dir().to_path_buf()),
+            "components" => cef_profile_dir_opt = Some(shell.roaming.chromium_profile_dir()),
             _ => {}
         }
     }
 
     if canonical == "version" {
         ctx.executable_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "singularity".to_string());
     }
     if let Some(ref roaming_root) = roaming_root_opt {
