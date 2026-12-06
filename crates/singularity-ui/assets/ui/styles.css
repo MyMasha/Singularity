@@ -36,6 +36,9 @@
     --nav-row-height: 42px;
     --bar-height: 80px;
     --ease-cinema: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-spring: cubic-bezier(0.22, 1.28, 0.36, 1);
+    --ease-snappy: cubic-bezier(0.2, 0.9, 0.25, 1);
+    --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
     --font-mono: "SF Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
   }
@@ -506,9 +509,6 @@
   :root[data-surface="soleil_light"] .sg-dl-card {
     background: rgba(15, 23, 42, 0.03);
   }
-  :root[data-surface="soleil_light"] .sg-dl-bar {
-    background: rgba(15, 23, 42, 0.12);
-  }
   :root[data-surface="soleil_light"] .sg-dl-act {
     background: rgba(15, 23, 42, 0.05);
   }
@@ -842,10 +842,10 @@
     justify-content: center;
     cursor: pointer;
     padding: 3px;
-    transition: background 0.15s ease, transform 0.15s ease;
+    transition: background 0.16s ease, transform 0.2s var(--ease-spring);
     flex-shrink: 0;
   }
-  .brand-home-btn:hover { background: var(--glass-hover); transform: scale(1.04); }
+  .brand-home-btn:hover { background: var(--glass-hover); transform: scale(1.06); }
   .brand-home-btn img { width: 21px; height: 21px; border-radius: 5px; display: block; pointer-events: none; }
 
   .icon-btn {
@@ -860,10 +860,10 @@
     justify-content: center;
     cursor: pointer;
     position: relative;
-    transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+    transition: background 0.16s var(--ease-snappy), color 0.16s ease, opacity 0.16s ease, transform 0.18s var(--ease-spring);
     flex-shrink: 0;
   }
-  .icon-btn svg { pointer-events: none; }
+  .icon-btn svg { pointer-events: none; transition: transform 0.2s var(--ease-spring); }
   .icon-btn:hover { background: var(--glass-hover); color: #ffffff; }
   .icon-btn.nav-dim { opacity: 0.38; }
   .icon-btn.nav-dim:hover { opacity: 0.72; }
@@ -962,10 +962,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
-    transition: filter 0.14s ease, transform 0.12s ease;
+    transition: filter 0.14s ease, transform 0.18s var(--ease-spring), box-shadow 0.18s ease;
   }
-  .tab-group-pill:hover { filter: brightness(1.1); }
-  .tab-group-pill:active { transform: scale(0.96); }
+  .tab-group-pill:hover { filter: brightness(1.1); transform: translateY(-1px); }
+  .tab-group-pill:active { transform: scale(0.94); }
   .tab-group-pill.collapsed { opacity: 0.9; }
   .tab-group-pill.dot-only {
     position: relative;
@@ -1099,9 +1099,10 @@
     object-fit: contain;
     display: block;
     opacity: 0;
-    transition: opacity 0.14s ease;
+    transform: scale(0.76);
+    transition: opacity 0.18s ease, transform 0.22s var(--ease-spring);
   }
-  .tab-favicon.loaded { opacity: 1; }
+  .tab-favicon.loaded { opacity: 1; transform: scale(1); }
   .tab-icon-fallback {
     width: 16px;
     height: 16px;
@@ -1144,14 +1145,14 @@
     width: 16px; height: 16px; border: none; border-radius: 4px; background: transparent;
     color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; opacity: 0.7; flex-shrink: 0;
-    transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+    transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease, transform 0.18s var(--ease-spring);
   }
   .tab-close-btn::after {
     content: "";
     position: absolute;
     inset: -4px;
   }
-  .tab-close-btn:hover { background: rgba(255, 255, 255, 0.16); color: #ffffff; opacity: 1; }
+  .tab-close-btn:hover { background: rgba(255, 255, 255, 0.16); color: #ffffff; opacity: 1; transform: scale(1.12); }
 
   /* Fluid full-width tab distribution in Row 1 (Chrome/Brave behavior: tabs always fill 100%
      of available width up to 220px each, shrinking evenly only when needed down to 56px) */
@@ -1220,17 +1221,9 @@
   }
 
   /* Pinned Tabs: fixed 38px favicon-only pills grouped at head of tab strip */
-  .tab-strip-row .tab-pill.pinned {
-    flex: 0 0 38px;
-    width: 38px;
-    max-width: 38px;
-    min-width: 38px;
-    justify-content: center;
-    padding: 0;
-    gap: 0;
-  }
   .tab-strip-row .tabs-strip .tab-pill.pinned,
-  .tab-strip-row .tabs-strip .tab-pill.pinned.active {
+  .tab-strip-row .tabs-strip .tab-pill.pinned.active,
+  .tab-strip-row .tab-pill.pinned {
     flex: 0 0 38px;
     width: 38px;
     max-width: 38px;
@@ -1583,11 +1576,12 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    transition: background 0.16s ease, border-color 0.16s ease;
+    transition: background 0.18s var(--ease-silk), border-color 0.18s var(--ease-silk), box-shadow 0.22s var(--ease-silk);
   }
   .safari-omnibar:focus-within {
     background: rgba(8, 10, 16, 0.96);
     border-color: var(--border-warm);
+    box-shadow: 0 0 0 1px var(--border-warm), 0 6px 20px rgba(0, 0, 0, 0.42);
   }
   .omnibar-lead-icon {
     height: 22px;
@@ -1679,11 +1673,11 @@
   .omnibar-input::placeholder { color: var(--text-muted); }
 
   .omnibar-act-btn {
-    width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent;
+    position: relative; width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent;
     color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center;
-    cursor: pointer; transition: color 0.14s ease, background 0.14s ease; flex-shrink: 0;
+    cursor: pointer; transition: color 0.15s ease, background 0.15s ease, transform 0.18s var(--ease-spring); flex-shrink: 0;
   }
-  .omnibar-act-btn:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.07); }
+  .omnibar-act-btn:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.07); transform: scale(1.08); }
   .omnibar-act-btn.starred { color: var(--gold-bright); }
   .omnibar-drm-pill {
     display: inline-flex;
@@ -1905,8 +1899,7 @@
     display: flex;
     align-items: center;
     gap: 3px;
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: hidden !important;
     scrollbar-width: none;
   }
   .ntp-bm-scroll::-webkit-scrollbar { display: none; }
@@ -1927,12 +1920,13 @@
     gap: 6px;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.18s var(--ease-spring);
   }
   .ntp-bm-item:hover {
     background: rgba(255, 255, 255, 0.09);
     border-color: rgba(255, 255, 255, 0.10);
     color: #ffffff;
+    transform: translateY(-1px);
   }
   .ntp-bm-item img, .ntp-bm-item svg {
     width: 13px;
@@ -1962,6 +1956,8 @@
     border-left: 1px solid rgba(255, 255, 255, 0.08);
   }
   .ntp-bm-action-btn {
+    position: relative;
+    overflow: hidden;
     height: 24px;
     padding: 0 8px;
     border-radius: 6px;
@@ -1976,12 +1972,13 @@
     gap: 4px;
     cursor: pointer;
     white-space: nowrap;
-    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.18s var(--ease-spring);
   }
   .ntp-bm-action-btn:hover {
     background: rgba(255, 255, 255, 0.12);
     border-color: var(--border-warm);
     color: #ffffff;
+    transform: translateY(-1px);
   }
 
   .ntp-stage-body {
@@ -2073,12 +2070,13 @@
     align-items: center;
     gap: 9px;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-    transition: border-color 0.16s ease, background 0.16s ease;
+    transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.18s ease;
     cursor: text;
   }
   .ntp-search-bar:focus-within {
     background: var(--ntp-search-bg, #141722);
     border-color: var(--border-warm);
+    box-shadow: 0 0 0 1px var(--border-warm), 0 14px 34px rgba(0, 0, 0, 0.58);
   }
 
   .ntp-search-input {
@@ -2208,7 +2206,7 @@
     justify-content: center;
     padding: 20px;
   }
-  #onboarding-overlay.open { display: flex; }
+  #onboarding-overlay.open { display: flex; animation: sgBackdropFade 0.2s var(--ease-silk) both; }
 
   .welcome-card {
     width: 100%;
@@ -2246,7 +2244,7 @@
   .tuto-dot.done { background: var(--status-ok); }
 
   .tuto-pane { display: none; flex-direction: column; gap: 13px; }
-  .tuto-pane.active { display: flex; }
+  .tuto-pane.active { display: flex; animation: sgPaneReveal 0.24s var(--ease-silk) both; }
 
   .tuto-hero-head {
     display: flex;
@@ -2388,13 +2386,13 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    transition: transform 0.14s ease, border-color 0.16s ease, background 0.16s ease;
+    transition: transform 0.22s var(--ease-spring), border-color 0.2s ease, background 0.2s ease, box-shadow 0.22s ease;
   }
-  .theme-card:hover { background: rgba(255, 255, 255, 0.06); transform: translateY(-1px); }
+  .theme-card:hover { background: rgba(255, 255, 255, 0.06); transform: translateY(-2px); }
   .theme-card.selected {
     background: var(--gold-soft-bg);
     border-color: var(--border-warm);
-    box-shadow: 0 0 0 1px var(--border-warm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   }
   .theme-preview-orb {
     width: 100%;
@@ -2596,6 +2594,8 @@
     flex-shrink: 0;
   }
   .sheet-tab-btn {
+    position: relative;
+    overflow: hidden;
     width: 100%;
     height: 36px;
     padding: 0 12px 0 14px;
@@ -2612,7 +2612,7 @@
     gap: 11px;
     text-align: left;
     flex-shrink: 0;
-    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: background 0.16s var(--ease-snappy), border-color 0.16s var(--ease-snappy), color 0.16s ease, transform 0.18s var(--ease-spring);
   }
   .sheet-tab-btn svg { width: 16px; height: 16px; opacity: 0.72; flex-shrink: 0; color: currentColor; }
   .sheet-tab-btn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2817,9 +2817,11 @@
   .setting-desc  { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; line-height: 1.4; }
 
   .toggle-pill {
+    position: relative; overflow: hidden;
     min-width: 48px; height: 26px; padding: 0 10px; border-radius: 6px;
     border: 1px solid var(--border-hairline); background: rgba(255, 255, 255, 0.05);
     color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; cursor: pointer;
+    transition: background 0.18s var(--ease-silk), border-color 0.18s var(--ease-silk), color 0.18s ease, transform 0.18s var(--ease-spring);
   }
   .toggle-pill.on {
     background: var(--gold-soft-bg);
@@ -3256,6 +3258,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    transition: border-color 0.2s ease, background 0.2s ease, transform 0.22s var(--ease-spring);
   }
 
   .card-label {
@@ -3273,8 +3276,9 @@
     border: 1px solid var(--border-hairline); background: rgba(255, 255, 255, 0.055);
     color: var(--text-primary); font-family: inherit; font-size: 11.5px; font-weight: 500;
     cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.18s var(--ease-spring);
   }
-  .btn-subtle:hover { background: rgba(255, 255, 255, 0.10); border-color: var(--border-strong); }
+  .btn-subtle:hover { background: rgba(255, 255, 255, 0.10); border-color: var(--border-strong); transform: translateY(-1px); }
   .btn-danger { border-color: rgba(248, 113, 113, 0.32); color: #fca5a5; }
   .btn-danger:hover { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.5); }
 
@@ -3324,7 +3328,7 @@
     transform: translateY(14px) scale(0.98);
     pointer-events: none;
     contain: layout style;
-    transition: opacity 0.22s ease, transform 0.24s var(--ease-cinema), border-color 0.16s ease;
+    transition: opacity 0.22s var(--ease-silk), transform 0.28s var(--ease-spring), border-color 0.18s ease;
   }
   :root[data-surface="soleil_dark"] #toast { background: rgba(43, 45, 49, 0.98); }
   :root[data-surface="soleil_light"] #toast { background: rgba(255, 255, 255, 0.98); color: #181a20; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18); }
@@ -3577,7 +3581,7 @@
   contain: layout style;
   backdrop-filter: blur(18px);
 }
-#omnibox-dropdown.open { display: flex; }
+#omnibox-dropdown.open { display: flex; animation: sgOmniDrop 0.19s var(--ease-spring) both; }
 .omni-item {
   display: flex;
   align-items: center;
@@ -4068,19 +4072,9 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 /* ============================================================================
  * SINGULARITY SATISFYING MOTION & TACTILE MICRO-INTERACTIONS (GPU 120-200Hz)
  * ============================================================================ */
-:root {
-  --ease-spring: cubic-bezier(0.22, 1.28, 0.36, 1);
-  --ease-snappy: cubic-bezier(0.2, 0.9, 0.25, 1);
-  --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
-}
-
 @keyframes sgTabEnter {
   0%   { opacity: 0; transform: translateY(5px) scale(0.93); }
   100% { opacity: 1; transform: translateY(0) scale(1); }
-}
-@keyframes sgTabAccentIn {
-  0%   { opacity: 0; transform: scaleX(0.25); }
-  100% { opacity: 1; transform: scaleX(1); }
 }
 @keyframes sgOmniDrop {
   0%   { opacity: 0; transform: translateX(-50%) translateY(-8px) scale(0.985); }
@@ -4161,9 +4155,6 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 }
 #v3-load-progress.loading { opacity: 0.95; will-change: transform, opacity; }
 
-/* Omnibox dropdown spring drop */
-#omnibox-dropdown.open { animation: sgOmniDrop 0.19s var(--ease-spring) both; }
-
 /* Satisfying zero-jitter tab entrance & luminous top crown accent on active tab */
 .tab-pill.tab-entering { animation: sgTabEnter 0.22s var(--ease-spring) both; will-change: transform, opacity; }
 .tab-pill::before {
@@ -4192,42 +4183,15 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   transform: scaleX(1);
 }
 .tab-pill:active:not(.dragging) { transform: scale(0.985); }
-.tab-favicon {
-  transform: scale(0.76);
-  transition: opacity 0.18s ease, transform 0.22s var(--ease-spring);
-}
-.tab-favicon.loaded { opacity: 1; transform: scale(1); }
-.tab-close-btn {
-  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease, transform 0.18s var(--ease-spring);
-}
-.tab-close-btn:hover { transform: scale(1.12); }
 .tab-close-btn:active { transform: scale(0.84); }
-.tab-group-pill {
-  transition: filter 0.14s ease, transform 0.18s var(--ease-spring), box-shadow 0.18s ease;
-}
-.tab-group-pill:hover { transform: translateY(-1px); }
-.tab-group-pill:active { transform: scale(0.94); }
 
 /* Tactile toolbar icons, directional chevrons, rotating + & reload, popping bookmark star */
-.icon-btn {
-  transition: background 0.16s var(--ease-snappy), color 0.16s ease, opacity 0.16s ease, transform 0.18s var(--ease-spring);
-}
 .icon-btn:active:not(.nav-dim) { transform: scale(0.89); }
-.icon-btn svg { transition: transform 0.2s var(--ease-spring); }
 #btn-nav-back:hover:not(.nav-dim) svg { transform: translateX(-2px); }
 #btn-nav-fwd:hover:not(.nav-dim) svg { transform: translateX(2px); }
 #btn-new-tab:hover svg { transform: rotate(90deg) scale(1.06); }
 #btn-new-tab:active svg { transform: rotate(90deg) scale(0.9); }
-.brand-home-btn {
-  transition: background 0.16s ease, transform 0.2s var(--ease-spring);
-}
-.brand-home-btn:hover { transform: scale(1.06); }
 .brand-home-btn:active { transform: scale(0.92); }
-.omnibar-act-btn {
-  position: relative;
-  transition: color 0.15s ease, background 0.15s ease, transform 0.18s var(--ease-spring);
-}
-.omnibar-act-btn:hover { transform: scale(1.08); }
 .omnibar-act-btn:active { transform: scale(0.88); }
 #btn-reload-page.spinning svg { animation: sgSpin360 0.56s var(--ease-silk); }
 #btn-bookmark-star.star-pop svg { animation: sgStarPop 0.44s var(--ease-spring); }
@@ -4241,41 +4205,13 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   animation: sgStarRing 0.48s var(--ease-silk) forwards;
 }
 
-/* Omnibar & NTP Search crisp focus elevation */
-.safari-omnibar {
-  transition: background 0.18s var(--ease-silk), border-color 0.18s var(--ease-silk), box-shadow 0.22s var(--ease-silk);
-}
-.safari-omnibar:focus-within {
-  box-shadow: 0 0 0 1px var(--border-warm), 0 6px 20px rgba(0, 0, 0, 0.42);
-}
-.ntp-search-bar {
-  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.18s ease;
-}
-.ntp-search-bar:focus-within {
-  box-shadow: 0 0 0 1px var(--border-warm), 0 14px 34px rgba(0, 0, 0, 0.58);
-}
 .ntp-cluster.ntp-animate .hero-kicker { animation: sgNtpRise 0.34s var(--ease-silk) both; }
 .ntp-cluster.ntp-animate .hero-title { animation: sgNtpRise 0.38s var(--ease-silk) 0.04s both; }
 .ntp-cluster.ntp-animate .ntp-recent-section { animation: sgNtpRise 0.46s var(--ease-silk) 0.12s both; }
-.ntp-bm-item {
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.18s var(--ease-spring);
-}
-.ntp-bm-item:hover { transform: translateY(-1px); }
 .ntp-bm-item:active { transform: scale(0.95); }
-.ntp-bm-action-btn {
-  position: relative;
-  overflow: hidden;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.18s var(--ease-spring);
-}
-.ntp-bm-action-btn:hover { transform: translateY(-1px); }
 .ntp-bm-action-btn:active { transform: scale(0.94); }
 
 /* Settings sidebar indicator, pane cross-fade, mechanical toggles, cards & theme gallery */
-.sheet-tab-btn {
-  position: relative;
-  overflow: hidden;
-  transition: background 0.16s var(--ease-snappy), border-color 0.16s var(--ease-snappy), color 0.16s ease, transform 0.18s var(--ease-spring);
-}
 .sheet-tab-btn::before {
   content: "";
   position: absolute;
@@ -4293,15 +4229,7 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
 .sheet-tab-btn:hover:not(.active) { transform: translateX(2px); }
 .sheet-tab-btn:active { transform: scale(0.97); }
 .panel-grid.pane-entering { animation: sgPaneReveal 0.24s var(--ease-silk) both; }
-.info-card {
-  transition: border-color 0.2s ease, background 0.2s ease, transform 0.22s var(--ease-spring);
-}
 .info-card:hover { border-color: rgba(255, 255, 255, 0.13); }
-.toggle-pill {
-  position: relative;
-  overflow: hidden;
-  transition: background 0.18s var(--ease-silk), border-color 0.18s var(--ease-silk), color 0.18s ease, transform 0.18s var(--ease-spring);
-}
 .toggle-pill:hover { border-color: var(--border-strong); }
 .toggle-pill:active { transform: scale(0.92); }
 .toggle-pill.toggling { animation: sgTogglePop 0.26s var(--ease-spring); }
@@ -4309,27 +4237,11 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   position: relative;
   overflow: hidden;
 }
-.btn-subtle {
-  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.18s var(--ease-spring);
-}
-.btn-subtle:hover { transform: translateY(-1px); }
 .btn-subtle:active { transform: scale(0.95); }
-.theme-card {
-  transition: transform 0.22s var(--ease-spring), border-color 0.2s ease, background 0.2s ease, box-shadow 0.22s ease;
-}
-.theme-card:hover { transform: translateY(-2px); }
 .theme-card:active { transform: scale(0.97); }
-.theme-card.selected { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
 
-/* Onboarding wizard spring entrance & step transitions */
-#onboarding-overlay.open { animation: sgBackdropFade 0.2s var(--ease-silk) both; }
+/* Onboarding wizard spring entrance & toast living orb */
 #onboarding-overlay.open .welcome-card { animation: sgModalPop 0.28s var(--ease-spring) both; }
-.tuto-pane.active { animation: sgPaneReveal 0.24s var(--ease-silk) both; }
-
-/* Toast spring entrance & living orb */
-#toast {
-  transition: opacity 0.22s var(--ease-silk), transform 0.28s var(--ease-spring), border-color 0.18s ease;
-}
 #toast.show::before { animation: sgToastOrb 1.8s ease-in-out infinite; }
 
 /* Tactile pointer-origin ink ripple (GPU-only, auto-removed) */
@@ -4640,15 +4552,8 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   color: #34d399;
   background: rgba(52, 211, 153, 0.16);
 }
-#btn-v3-media.has-audio {
-  color: var(--gold-bright);
-  background: var(--gold-soft-bg);
-}
 
 /* Bookmarks Bar Folder Pills & Overflow Button */
-.ntp-bm-scroll {
-  overflow: hidden !important;
-}
 .ntp-bm-folder {
   background: rgba(255, 255, 255, 0.045);
   border-color: rgba(255, 255, 255, 0.075);
@@ -4929,7 +4834,6 @@ body.popover-mode .sg-pop-shell {
 .sg-pop-item-left { display: inline-flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
 .sg-pop-item-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sg-pop-kbd { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); flex-shrink: 0; }
-.sg-pop-sep { height: 1px; background: var(--border-hairline); margin: 3px 6px; flex-shrink: 0; }
 .sg-pop-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
 .sg-pop-card {
   padding: 9px 11px;
@@ -5439,28 +5343,10 @@ body.popover-mode .sg-pop-shell {
   line-height: 1.4;
 }
 
-/* Downloads Popover Items (Legacy Shared + Brave-Style Dark OLED Cards) */
-.sg-dl-item {
-  padding: 9px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border-hairline);
-  background: var(--page-card);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.sg-dl-item.deleted {
-  opacity: 0.58;
-}
-.sg-dl-item.deleted .sg-dl-name {
-  text-decoration: line-through;
-  color: var(--text-muted);
-}
+/* Downloads Popover Shared Utility Classes */
 .sg-dl-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sg-dl-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .sg-dl-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
-.sg-dl-bar { width: 100%; height: 4px; border-radius: 99px; background: rgba(255, 255, 255, 0.10); overflow: hidden; }
-.sg-dl-bar-fill { height: 100%; background: var(--gold-core); transition: width 0.18s linear; }
 .sg-dl-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .sg-dl-act {
   height: 23px;
