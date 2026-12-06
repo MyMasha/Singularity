@@ -61,13 +61,10 @@ struct BrowserSpec {
 }
 
 fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(parts.len());
-    for p in &parts {
-        if p.is_empty() {
+    let mut vals = [0u32; 4];
+    let mut count = 0usize;
+    for p in host.split('.') {
+        if count >= 4 || p.is_empty() {
             return None;
         }
         let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
@@ -80,9 +77,10 @@ fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
         } else {
             p.parse::<u32>().ok()?
         };
-        vals.push(v);
+        vals[count] = v;
+        count += 1;
     }
-    let addr = match vals.as_slice() {
+    let addr = match &vals[..count] {
         [a] => *a,
         [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
         [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
@@ -95,10 +93,15 @@ fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
 }
 
 fn is_loopback_or_unspecified_host(raw_host: &str) -> bool {
-    let trimmed = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if trimmed.is_empty() {
+    let host_clean = raw_host.trim().trim_end_matches('.');
+    if host_clean.is_empty() {
         return true;
     }
+    let trimmed: Cow<'_, str> = if host_clean.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host_clean.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host_clean)
+    };
     let bare_with_zone = trimmed.trim_start_matches('[').trim_end_matches(']');
     let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
     if bare.is_empty()
@@ -161,11 +164,13 @@ fn is_importable_http_url(url: &str) -> bool {
     if trimmed.len() < 10 || trimmed.len() > 2048 {
         return false;
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.chars().any(char::is_control) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    let bytes = trimmed.as_bytes();
+    let is_http = bytes.get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+        || bytes.get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://"));
+    if !is_http {
         return false;
     }
     let Some(host) = extract_http_host_for_import(trimmed) else {
@@ -175,15 +180,17 @@ fn is_importable_http_url(url: &str) -> bool {
 }
 
 fn clean_title(raw: &str, url: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(140)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if !cleaned.is_empty() {
-        return cleaned;
+    let mut cleaned = String::with_capacity(raw.len().min(140));
+    for ch in raw.chars().filter(|c| !c.is_control()).take(140) {
+        cleaned.push(ch);
+    }
+    let trimmed_title = cleaned.trim();
+    if !trimmed_title.is_empty() {
+        return if trimmed_title.len() == cleaned.len() {
+            cleaned
+        } else {
+            trimmed_title.to_string()
+        };
     }
     let trimmed_url = url.trim();
     let without_scheme = if trimmed_url.len() >= 8
@@ -253,287 +260,120 @@ fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn build_browser_catalog() -> Vec<BrowserSpec> {
-    let mut specs = Vec::new();
+    let mut specs = Vec::with_capacity(14);
 
     #[cfg(target_os = "windows")]
     {
+        #[derive(Clone, Copy)]
+        enum WinRoot {
+            Local,
+            Roaming,
+            Pf,
+            Pf86,
+        }
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
         let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
-
-        let join_opt = |base: &Option<PathBuf>, rel: &str| -> Option<PathBuf> {
+        let resolve = |root: WinRoot, rel: &str| -> Option<PathBuf> {
+            let base = match root {
+                WinRoot::Local => &local,
+                WinRoot::Roaming => &roaming,
+                WinRoot::Pf => &pf,
+                WinRoot::Pf86 => &pf86,
+            };
             base.as_ref().map(|b| b.join(rel))
         };
 
-        let mut push_spec = |id: &'static str,
-                             name: &'static str,
-                             engine: BrowserEngineKind,
-                             accent: &'static str,
-                             data: Vec<Option<PathBuf>>,
-                             exes: Vec<Option<PathBuf>>| {
+        type WinSpecRow = (
+            &'static str,
+            &'static str,
+            BrowserEngineKind,
+            &'static str,
+            (WinRoot, &'static str),
+            &'static [(WinRoot, &'static str)],
+        );
+        const WIN_SPECS: &[WinSpecRow] = &[
+            ("chrome", "Google Chrome", BrowserEngineKind::Chromium, "#4285F4", (WinRoot::Local, r"Google\Chrome\User Data"), &[(WinRoot::Pf, r"Google\Chrome\Application\chrome.exe"), (WinRoot::Pf86, r"Google\Chrome\Application\chrome.exe"), (WinRoot::Local, r"Google\Chrome\Application\chrome.exe")]),
+            ("edge", "Microsoft Edge", BrowserEngineKind::Chromium, "#00A4EF", (WinRoot::Local, r"Microsoft\Edge\User Data"), &[(WinRoot::Pf86, r"Microsoft\Edge\Application\msedge.exe"), (WinRoot::Pf, r"Microsoft\Edge\Application\msedge.exe")]),
+            ("opera_gx", "Opera GX", BrowserEngineKind::ChromiumRootProfile, "#FA1E4E", (WinRoot::Roaming, r"Opera Software\Opera GX Stable"), &[(WinRoot::Local, r"Programs\Opera GX\opera.exe"), (WinRoot::Local, r"Programs\Opera GX\launcher.exe")]),
+            ("opera", "Opera", BrowserEngineKind::ChromiumRootProfile, "#FF1B2D", (WinRoot::Roaming, r"Opera Software\Opera Stable"), &[(WinRoot::Local, r"Programs\Opera\opera.exe"), (WinRoot::Local, r"Programs\Opera\launcher.exe"), (WinRoot::Pf, r"Opera\launcher.exe")]),
+            ("brave", "Brave", BrowserEngineKind::Chromium, "#FB542B", (WinRoot::Local, r"BraveSoftware\Brave-Browser\User Data"), &[(WinRoot::Pf, r"BraveSoftware\Brave-Browser\Application\brave.exe"), (WinRoot::Pf86, r"BraveSoftware\Brave-Browser\Application\brave.exe"), (WinRoot::Local, r"BraveSoftware\Brave-Browser\Application\brave.exe")]),
+            ("firefox", "Mozilla Firefox", BrowserEngineKind::Firefox, "#FF7139", (WinRoot::Roaming, r"Mozilla\Firefox\Profiles"), &[(WinRoot::Pf, r"Mozilla Firefox\firefox.exe"), (WinRoot::Pf86, r"Mozilla Firefox\firefox.exe")]),
+            ("vivaldi", "Vivaldi", BrowserEngineKind::Chromium, "#EF3939", (WinRoot::Local, r"Vivaldi\User Data"), &[(WinRoot::Local, r"Vivaldi\Application\vivaldi.exe"), (WinRoot::Pf, r"Vivaldi\Application\vivaldi.exe")]),
+            ("arc", "Arc", BrowserEngineKind::Chromium, "#6C7BFF", (WinRoot::Local, r"Arc\User Data"), &[(WinRoot::Local, r"Microsoft\WindowsApps\Arc.exe")]),
+            ("zen", "Zen Browser", BrowserEngineKind::Firefox, "#F0B254", (WinRoot::Roaming, r"zen\Profiles"), &[(WinRoot::Pf, r"Zen Browser\zen.exe"), (WinRoot::Local, r"Zen Browser\zen.exe")]),
+            ("librewolf", "LibreWolf", BrowserEngineKind::Firefox, "#00ACFF", (WinRoot::Roaming, r"librewolf\Profiles"), &[(WinRoot::Pf, r"LibreWolf\librewolf.exe")]),
+            ("floorp", "Floorp", BrowserEngineKind::Firefox, "#5B8DEF", (WinRoot::Roaming, r"Floorp\Profiles"), &[(WinRoot::Pf, r"Ablaze Floorp\floorp.exe")]),
+            ("waterfox", "Waterfox", BrowserEngineKind::Firefox, "#00AEF0", (WinRoot::Roaming, r"Waterfox\Profiles"), &[(WinRoot::Pf, r"Waterfox\waterfox.exe")]),
+            ("chromium", "Chromium", BrowserEngineKind::Chromium, "#5E97F6", (WinRoot::Local, r"Chromium\User Data"), &[(WinRoot::Local, r"Chromium\Application\chrome.exe")]),
+            ("thorium", "Thorium", BrowserEngineKind::Chromium, "#8AB4F8", (WinRoot::Local, r"Thorium\User Data"), &[(WinRoot::Local, r"Thorium\Application\thorium.exe")]),
+        ];
+
+        for &(id, name, engine, accent, (data_root, data_rel), exes) in WIN_SPECS {
+            let mut data_dirs: Vec<PathBuf> = resolve(data_root, data_rel).into_iter().collect();
+            // Arc on Windows (MSIX Package path + standard fallback)
+            if id == "arc" {
+                if let Some(ref loc) = local {
+                    if let Ok(entries) = std::fs::read_dir(loc.join("Packages")) {
+                        for ent in entries.flatten() {
+                            if ent
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("TheBrowserCompany.Arc_")
+                            {
+                                data_dirs.push(
+                                    ent.path()
+                                        .join("LocalCache")
+                                        .join("Local")
+                                        .join("Arc")
+                                        .join("User Data"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             specs.push(BrowserSpec {
                 id,
                 name,
                 engine,
                 accent,
-                data_dirs: data.into_iter().flatten().collect(),
-                exe_paths: exes.into_iter().flatten().collect(),
+                data_dirs,
+                exe_paths: exes
+                    .iter()
+                    .filter_map(|&(r, rel)| resolve(r, rel))
+                    .collect(),
             });
-        };
-
-        push_spec(
-            "chrome",
-            "Google Chrome",
-            BrowserEngineKind::Chromium,
-            "#4285F4",
-            vec![join_opt(&local, r"Google\Chrome\User Data")],
-            vec![
-                join_opt(&pf, r"Google\Chrome\Application\chrome.exe"),
-                join_opt(&pf86, r"Google\Chrome\Application\chrome.exe"),
-                join_opt(&local, r"Google\Chrome\Application\chrome.exe"),
-            ],
-        );
-        push_spec(
-            "edge",
-            "Microsoft Edge",
-            BrowserEngineKind::Chromium,
-            "#00A4EF",
-            vec![join_opt(&local, r"Microsoft\Edge\User Data")],
-            vec![
-                join_opt(&pf86, r"Microsoft\Edge\Application\msedge.exe"),
-                join_opt(&pf, r"Microsoft\Edge\Application\msedge.exe"),
-            ],
-        );
-        push_spec(
-            "opera_gx",
-            "Opera GX",
-            BrowserEngineKind::ChromiumRootProfile,
-            "#FA1E4E",
-            vec![join_opt(&roaming, r"Opera Software\Opera GX Stable")],
-            vec![
-                join_opt(&local, r"Programs\Opera GX\opera.exe"),
-                join_opt(&local, r"Programs\Opera GX\launcher.exe"),
-            ],
-        );
-        push_spec(
-            "opera",
-            "Opera",
-            BrowserEngineKind::ChromiumRootProfile,
-            "#FF1B2D",
-            vec![join_opt(&roaming, r"Opera Software\Opera Stable")],
-            vec![
-                join_opt(&local, r"Programs\Opera\opera.exe"),
-                join_opt(&local, r"Programs\Opera\launcher.exe"),
-                join_opt(&pf, r"Opera\launcher.exe"),
-            ],
-        );
-        push_spec(
-            "brave",
-            "Brave",
-            BrowserEngineKind::Chromium,
-            "#FB542B",
-            vec![join_opt(&local, r"BraveSoftware\Brave-Browser\User Data")],
-            vec![
-                join_opt(&pf, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-                join_opt(&pf86, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-                join_opt(&local, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-            ],
-        );
-        push_spec(
-            "firefox",
-            "Mozilla Firefox",
-            BrowserEngineKind::Firefox,
-            "#FF7139",
-            vec![join_opt(&roaming, r"Mozilla\Firefox\Profiles")],
-            vec![
-                join_opt(&pf, r"Mozilla Firefox\firefox.exe"),
-                join_opt(&pf86, r"Mozilla Firefox\firefox.exe"),
-            ],
-        );
-        push_spec(
-            "vivaldi",
-            "Vivaldi",
-            BrowserEngineKind::Chromium,
-            "#EF3939",
-            vec![join_opt(&local, r"Vivaldi\User Data")],
-            vec![
-                join_opt(&local, r"Vivaldi\Application\vivaldi.exe"),
-                join_opt(&pf, r"Vivaldi\Application\vivaldi.exe"),
-            ],
-        );
-
-        // Arc on Windows (MSIX Package path + standard fallback)
-        let mut arc_dirs: Vec<Option<PathBuf>> = vec![join_opt(&local, r"Arc\User Data")];
-        if let Some(ref loc) = local {
-            if let Ok(entries) = std::fs::read_dir(loc.join("Packages")) {
-                for ent in entries.flatten() {
-                    let fname = ent.file_name().to_string_lossy().to_string();
-                    if fname.starts_with("TheBrowserCompany.Arc_") {
-                        arc_dirs.push(Some(
-                            ent.path()
-                                .join("LocalCache")
-                                .join("Local")
-                                .join("Arc")
-                                .join("User Data"),
-                        ));
-                    }
-                }
-            }
         }
-        push_spec(
-            "arc",
-            "Arc",
-            BrowserEngineKind::Chromium,
-            "#6C7BFF",
-            arc_dirs,
-            vec![join_opt(&local, r"Microsoft\WindowsApps\Arc.exe")],
-        );
-
-        push_spec(
-            "zen",
-            "Zen Browser",
-            BrowserEngineKind::Firefox,
-            "#F0B254",
-            vec![join_opt(&roaming, r"zen\Profiles")],
-            vec![
-                join_opt(&pf, r"Zen Browser\zen.exe"),
-                join_opt(&local, r"Zen Browser\zen.exe"),
-            ],
-        );
-        push_spec(
-            "librewolf",
-            "LibreWolf",
-            BrowserEngineKind::Firefox,
-            "#00ACFF",
-            vec![join_opt(&roaming, r"librewolf\Profiles")],
-            vec![join_opt(&pf, r"LibreWolf\librewolf.exe")],
-        );
-        push_spec(
-            "floorp",
-            "Floorp",
-            BrowserEngineKind::Firefox,
-            "#5B8DEF",
-            vec![join_opt(&roaming, r"Floorp\Profiles")],
-            vec![join_opt(&pf, r"Ablaze Floorp\floorp.exe")],
-        );
-        push_spec(
-            "waterfox",
-            "Waterfox",
-            BrowserEngineKind::Firefox,
-            "#00AEF0",
-            vec![join_opt(&roaming, r"Waterfox\Profiles")],
-            vec![join_opt(&pf, r"Waterfox\waterfox.exe")],
-        );
-        push_spec(
-            "chromium",
-            "Chromium",
-            BrowserEngineKind::Chromium,
-            "#5E97F6",
-            vec![join_opt(&local, r"Chromium\User Data")],
-            vec![join_opt(&local, r"Chromium\Application\chrome.exe")],
-        );
-        push_spec(
-            "thorium",
-            "Thorium",
-            BrowserEngineKind::Chromium,
-            "#8AB4F8",
-            vec![join_opt(&local, r"Thorium\User Data")],
-            vec![join_opt(&local, r"Thorium\Application\thorium.exe")],
-        );
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let cfg = home.join(".config");
-            let mut push_spec = |id: &'static str,
-                                 name: &'static str,
-                                 engine: BrowserEngineKind,
-                                 accent: &'static str,
-                                 data: Vec<PathBuf>,
-                                 exes: Vec<PathBuf>| {
+            const UNIX_SPECS: &[(&str, &str, BrowserEngineKind, &str, bool, &str, &str)] = &[
+                ("chrome", "Google Chrome", BrowserEngineKind::Chromium, "#4285F4", true, "google-chrome", "/usr/bin/google-chrome"),
+                ("edge", "Microsoft Edge", BrowserEngineKind::Chromium, "#00A4EF", true, "microsoft-edge", "/usr/bin/microsoft-edge"),
+                ("brave", "Brave", BrowserEngineKind::Chromium, "#FB542B", true, "BraveSoftware/Brave-Browser", "/usr/bin/brave-browser"),
+                ("opera", "Opera", BrowserEngineKind::ChromiumRootProfile, "#FF1B2D", true, "opera", "/usr/bin/opera"),
+                ("vivaldi", "Vivaldi", BrowserEngineKind::Chromium, "#EF3939", true, "vivaldi", "/usr/bin/vivaldi"),
+                ("chromium", "Chromium", BrowserEngineKind::Chromium, "#5E97F6", true, "chromium", "/usr/bin/chromium"),
+                ("firefox", "Mozilla Firefox", BrowserEngineKind::Firefox, "#FF7139", false, ".mozilla/firefox", "/usr/bin/firefox"),
+                ("librewolf", "LibreWolf", BrowserEngineKind::Firefox, "#00ACFF", false, ".librewolf", "/usr/bin/librewolf"),
+                ("zen", "Zen Browser", BrowserEngineKind::Firefox, "#F0B254", false, ".zen", "/usr/bin/zen-browser"),
+            ];
+            for &(id, name, engine, accent, in_cfg, rel_dir, exe) in UNIX_SPECS {
+                let base = if in_cfg { &cfg } else { &home };
                 specs.push(BrowserSpec {
                     id,
                     name,
                     engine,
                     accent,
-                    data_dirs: data,
-                    exe_paths: exes,
+                    data_dirs: vec![base.join(rel_dir)],
+                    exe_paths: vec![PathBuf::from(exe)],
                 });
-            };
-            push_spec(
-                "chrome",
-                "Google Chrome",
-                BrowserEngineKind::Chromium,
-                "#4285F4",
-                vec![cfg.join("google-chrome")],
-                vec![PathBuf::from("/usr/bin/google-chrome")],
-            );
-            push_spec(
-                "edge",
-                "Microsoft Edge",
-                BrowserEngineKind::Chromium,
-                "#00A4EF",
-                vec![cfg.join("microsoft-edge")],
-                vec![PathBuf::from("/usr/bin/microsoft-edge")],
-            );
-            push_spec(
-                "brave",
-                "Brave",
-                BrowserEngineKind::Chromium,
-                "#FB542B",
-                vec![cfg.join("BraveSoftware/Brave-Browser")],
-                vec![PathBuf::from("/usr/bin/brave-browser")],
-            );
-            push_spec(
-                "opera",
-                "Opera",
-                BrowserEngineKind::ChromiumRootProfile,
-                "#FF1B2D",
-                vec![cfg.join("opera")],
-                vec![PathBuf::from("/usr/bin/opera")],
-            );
-            push_spec(
-                "vivaldi",
-                "Vivaldi",
-                BrowserEngineKind::Chromium,
-                "#EF3939",
-                vec![cfg.join("vivaldi")],
-                vec![PathBuf::from("/usr/bin/vivaldi")],
-            );
-            push_spec(
-                "chromium",
-                "Chromium",
-                BrowserEngineKind::Chromium,
-                "#5E97F6",
-                vec![cfg.join("chromium")],
-                vec![PathBuf::from("/usr/bin/chromium")],
-            );
-            push_spec(
-                "firefox",
-                "Mozilla Firefox",
-                BrowserEngineKind::Firefox,
-                "#FF7139",
-                vec![home.join(".mozilla/firefox")],
-                vec![PathBuf::from("/usr/bin/firefox")],
-            );
-            push_spec(
-                "librewolf",
-                "LibreWolf",
-                BrowserEngineKind::Firefox,
-                "#00ACFF",
-                vec![home.join(".librewolf")],
-                vec![PathBuf::from("/usr/bin/librewolf")],
-            );
-            push_spec(
-                "zen",
-                "Zen Browser",
-                BrowserEngineKind::Firefox,
-                "#F0B254",
-                vec![home.join(".zen")],
-                vec![PathBuf::from("/usr/bin/zen-browser")],
-            );
+            }
         }
     }
 

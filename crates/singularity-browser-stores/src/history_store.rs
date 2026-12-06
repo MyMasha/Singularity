@@ -79,7 +79,16 @@ impl VisitTransitionType {
     }
 
     pub fn from_filter_token(token: &str) -> Option<Self> {
-        match token.trim().to_ascii_lowercase().as_str() {
+        let t = token.trim();
+        let bytes = t.as_bytes();
+        if bytes.is_empty() || bytes.len() > 16 || !t.is_ascii() {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..bytes.len()]).ok()? {
             "link" | "click" => Some(Self::Link),
             "typed" | "omnibox" => Some(Self::Typed),
             "bookmark" | "bm" | "favori" => Some(Self::Bookmark),
@@ -955,34 +964,20 @@ impl HistoryStore {
         let start = params.offset.min(total_matches);
         let end = start.saturating_add(limit).min(total_matches);
 
-        // Partial top-K selection + sort for the paginated prefix `[..end]` while preserving exact order
+        // Partial top-K selection + sort for the paginated prefix `[..end]` while preserving exact order.
+        // Note: when `prepared_terms` is empty every entry has `total_score == 0`, so one comparator handles both cases.
         if start < end {
-            if !prepared_terms.is_empty() {
-                let cmp = |a: &(&HistoryVisitRecord, &HistoryUrlRecord, i64),
-                           b: &(&HistoryVisitRecord, &HistoryUrlRecord, i64)| {
-                    b.2.cmp(&a.2)
-                        .then_with(|| b.0.visit_time_unix.cmp(&a.0.visit_time_unix))
-                        .then_with(|| b.0.id.cmp(&a.0.id))
-                };
-                if end < total_matches {
-                    matched.select_nth_unstable_by(end - 1, cmp);
-                    matched[..end].sort_by(cmp);
-                } else {
-                    matched.sort_by(cmp);
-                }
+            let cmp = |a: &(&HistoryVisitRecord, &HistoryUrlRecord, i64),
+                       b: &(&HistoryVisitRecord, &HistoryUrlRecord, i64)| {
+                b.2.cmp(&a.2)
+                    .then_with(|| b.0.visit_time_unix.cmp(&a.0.visit_time_unix))
+                    .then_with(|| b.0.id.cmp(&a.0.id))
+            };
+            if end < total_matches {
+                matched.select_nth_unstable_by(end - 1, cmp);
+                matched[..end].sort_by(cmp);
             } else {
-                let cmp = |a: &(&HistoryVisitRecord, &HistoryUrlRecord, i64),
-                           b: &(&HistoryVisitRecord, &HistoryUrlRecord, i64)| {
-                    b.0.visit_time_unix
-                        .cmp(&a.0.visit_time_unix)
-                        .then_with(|| b.0.id.cmp(&a.0.id))
-                };
-                if end < total_matches {
-                    matched.select_nth_unstable_by(end - 1, cmp);
-                    matched[..end].sort_by(cmp);
-                } else {
-                    matched.sort_by(cmp);
-                }
+                matched.sort_by(cmp);
             }
         }
 
@@ -1014,9 +1009,11 @@ impl HistoryStore {
             return Vec::new();
         }
 
-        // Build chronologically sorted joined items
+        // Build chronologically sorted joined items (skip O(N log N) sort when already sorted)
         let mut sorted_visits: Vec<&HistoryVisitRecord> = active.iter().collect();
-        sorted_visits.sort_by_key(|v| (v.visit_time_unix, v.id));
+        if !self.visits_sorted_by_time {
+            sorted_visits.sort_by_key(|v| (v.visit_time_unix, v.id));
+        }
 
         let n = sorted_visits.len();
         let mut id_to_idx: HashMap<u64, usize> = HashMap::with_capacity(n);
@@ -1085,38 +1082,62 @@ impl HistoryStore {
         // within the 45-minute window is mathematically identical to scanning all prior visits in O(N*K).
         let mut last_by_domain: HashMap<&str, usize> = HashMap::new();
         let mut last_by_kw: HashMap<&str, usize> = HashMap::new();
+        fn link_recent<'a>(
+            map: &mut HashMap<&'a str, usize>,
+            parent: &mut [usize],
+            sorted_visits: &[&HistoryVisitRecord],
+            key: &'a str,
+            i: usize,
+            t_curr: u64,
+        ) {
+            if let Some(prev) = map.insert(key, i) {
+                if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
+                    <= JOURNEY_INACTIVITY_WINDOW_SECS
+                {
+                    let mut ra = prev;
+                    while parent[ra] != ra {
+                        parent[ra] = parent[parent[ra]];
+                        ra = parent[ra];
+                    }
+                    let mut rb = i;
+                    while parent[rb] != rb {
+                        parent[rb] = parent[parent[rb]];
+                        rb = parent[rb];
+                    }
+                    if ra != rb {
+                        parent[rb] = ra;
+                    }
+                }
+            }
+        }
         for i in 0..n {
             let t_curr = sorted_visits[i].visit_time_unix;
             let dom = domains[i];
             if !dom.is_empty() {
-                if let Some(prev) = last_by_domain.insert(dom, i) {
-                    if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
-                        <= JOURNEY_INACTIVITY_WINDOW_SECS
-                    {
-                        union(&mut parent, prev, i);
-                    }
-                }
+                link_recent(&mut last_by_domain, &mut parent, &sorted_visits, dom, i, t_curr);
             }
             if url_refs[i].is_some() {
                 if let Some(title_kws) = url_keywords.get(&sorted_visits[i].url_id) {
                     for kw in title_kws {
-                        if let Some(prev) = last_by_kw.insert(kw.as_str(), i) {
-                            if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
-                                <= JOURNEY_INACTIVITY_WINDOW_SECS
-                            {
-                                union(&mut parent, prev, i);
-                            }
-                        }
+                        link_recent(
+                            &mut last_by_kw,
+                            &mut parent,
+                            &sorted_visits,
+                            kw.as_str(),
+                            i,
+                            t_curr,
+                        );
                     }
                 }
                 for kw in &extra_kws[i] {
-                    if let Some(prev) = last_by_kw.insert(kw.as_str(), i) {
-                        if t_curr.saturating_sub(sorted_visits[prev].visit_time_unix)
-                            <= JOURNEY_INACTIVITY_WINDOW_SECS
-                        {
-                            union(&mut parent, prev, i);
-                        }
-                    }
+                    link_recent(
+                        &mut last_by_kw,
+                        &mut parent,
+                        &sorted_visits,
+                        kw.as_str(),
+                        i,
+                        t_curr,
+                    );
                 }
             }
         }
@@ -1192,22 +1213,7 @@ impl HistoryStore {
                     }
                 }
 
-                items.push(HistoryQueryItem {
-                    visit_id: v.id,
-                    url_id: u.id,
-                    url: u.url.clone(),
-                    title: u.title.clone(),
-                    domain: u.domain.clone(),
-                    visit_time_unix: v.visit_time_unix,
-                    transition_type: v.transition_type,
-                    referrer_visit_id: v.referrer_visit_id,
-                    dwell_time_ms: v.dwell_time_ms,
-                    search_query: v.search_query.clone(),
-                    visit_count: u.visit_count,
-                    typed_count: u.typed_count,
-                    favicon_url: u.favicon_url.clone(),
-                    match_score: 0,
-                });
+                items.push(build_query_item(v, u, 0));
             }
 
             if items.is_empty() {
@@ -1217,12 +1223,15 @@ impl HistoryStore {
             items.reverse();
 
             let mut top_kws: Vec<(&str, usize)> = kw_freq.into_iter().collect();
-            top_kws.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            let keywords: Vec<String> = top_kws
-                .into_iter()
-                .take(5)
-                .map(|(k, _)| k.to_string())
-                .collect();
+            let cmp_kw = |a: &(&str, usize), b: &(&str, usize)| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0))
+            };
+            if top_kws.len() > 5 {
+                top_kws.select_nth_unstable_by(4, cmp_kw);
+                top_kws.truncate(5);
+            }
+            top_kws.sort_unstable_by(cmp_kw);
+            let keywords: Vec<String> = top_kws.into_iter().map(|(k, _)| k.to_string()).collect();
 
             let primary_domain = dom_freq
                 .into_iter()
@@ -1880,78 +1889,76 @@ pub fn is_tracking_bounce_url(url: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
-    let path = raw_path.to_ascii_lowercase();
+    let host_clean = host_raw.trim().trim_end_matches('.');
+    let host_cow: std::borrow::Cow<'_, str> = if host_clean.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(host_clean.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(host_clean)
+    };
+    let host_no_www = host_cow.strip_prefix("www.").unwrap_or(host_cow.as_ref());
     let has_query = query.is_some();
 
+    let path_eq = |target: &str| raw_path.eq_ignore_ascii_case(target);
+    let path_starts = |prefix: &str| {
+        raw_path.len() >= prefix.len()
+            && raw_path.is_char_boundary(prefix.len())
+            && raw_path[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+
     // Brave Search intermediate bounce: search.brave.com/gen/...
-    if host_no_www == "search.brave.com" && (path == "/gen" || path.starts_with("/gen/")) {
+    if host_no_www == "search.brave.com" && (path_eq("/gen") || path_starts("/gen/")) {
         return true;
     }
 
     // Google outbound redirector & ad click tracker: google.<tld>/url?... or /aclk?...
     if is_google_search_host(host_no_www)
-        && (path == "/url" || path == "/url/" || path == "/aclk" || path == "/aclk/")
         && has_query
+        && (path_eq("/url") || path_eq("/url/") || path_eq("/aclk") || path_eq("/aclk/"))
     {
         return true;
     }
-    if host_no_www == "googleadservices.com" && path.starts_with("/pagead/aclk") {
+    if host_no_www == "googleadservices.com" && path_starts("/pagead/aclk") {
         return true;
     }
 
     // Bing click-tracking redirector: bing.com/ck/a?... or /aclk?...
     if (host_no_www == "bing.com" || host_no_www.ends_with(".bing.com"))
-        && ((path == "/ck/a" || path.starts_with("/ck/a/"))
-            || ((path == "/aclk" || path == "/aclk/") && has_query))
+        && ((path_eq("/ck/a") || path_starts("/ck/a/"))
+            || ((path_eq("/aclk") || path_eq("/aclk/")) && has_query))
     {
         return true;
     }
 
     // DuckDuckGo outbound redirector: duckduckgo.com/l/?... or /y.js?...
     if (host_no_www == "duckduckgo.com" || host_no_www.ends_with(".duckduckgo.com"))
-        && (path == "/l" || path == "/l/" || path == "/y.js")
         && has_query
+        && (path_eq("/l") || path_eq("/l/") || path_eq("/y.js"))
     {
         return true;
     }
 
     // YouTube outbound redirector: youtube.com/redirect?...
     if (host_no_www == "youtube.com" || host_no_www == "m.youtube.com")
-        && (path == "/redirect" || path == "/redirect/")
         && has_query
+        && (path_eq("/redirect") || path_eq("/redirect/"))
     {
         return true;
     }
 
-    // Reddit outbound bounce tracker: out.reddit.com/...
-    if host_no_www == "out.reddit.com" {
+    // Reddit outbound bounce tracker, Instagram link shim, Yahoo search redirector & Outlook SafeLinks
+    if matches!(
+        host_no_www,
+        "out.reddit.com" | "l.instagram.com" | "r.search.yahoo.com"
+    ) || host_no_www.ends_with(".safelinks.protection.outlook.com")
+    {
         return true;
     }
 
     // Facebook / Messenger link shim: l.facebook.com/l.php, lm.facebook.com/l.php, l.messenger.com/l.php
-    if matches!(
+    matches!(
         host_no_www,
         "l.facebook.com" | "lm.facebook.com" | "l.messenger.com"
-    ) && (path == "/l.php" || path.starts_with("/l.php/"))
-    {
-        return true;
-    }
-
-    // Instagram link shim: l.instagram.com/...
-    if host_no_www == "l.instagram.com" {
-        return true;
-    }
-
-    // Yahoo search redirector & Outlook SafeLinks
-    if host_no_www == "r.search.yahoo.com"
-        || host_no_www.ends_with(".safelinks.protection.outlook.com")
-    {
-        return true;
-    }
-
-    false
+    ) && (path_eq("/l.php") || path_starts("/l.php/"))
 }
 
 fn extract_domain(url: &str) -> String {
@@ -1972,12 +1979,11 @@ fn extract_domain(url: &str) -> String {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let mut s = lower.as_str();
-    while let Some(rest) = s.strip_prefix("www.") {
-        s = rest;
+    let mut s = host.trim().trim_end_matches('.');
+    while s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        s = &s[4..];
     }
-    s.to_string()
+    s.to_ascii_lowercase()
 }
 
 fn infer_search_query_from_url(url: &str) -> Option<String> {
@@ -2165,9 +2171,15 @@ fn extract_keywords(text: &str) -> Vec<String> {
         if word.len() < 3 {
             continue;
         }
-        let lower = word.to_lowercase();
-        if lower.chars().count() >= 3 && !STOP_WORDS.contains(&lower.as_str()) {
-            out.push(lower);
+        if word.is_ascii() {
+            if !STOP_WORDS.iter().any(|&sw| word.eq_ignore_ascii_case(sw)) {
+                out.push(word.to_ascii_lowercase());
+            }
+        } else {
+            let lower = word.to_lowercase();
+            if lower.chars().count() >= 3 && !STOP_WORDS.contains(&lower.as_str()) {
+                out.push(lower);
+            }
         }
     }
     out.sort_unstable();

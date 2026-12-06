@@ -974,6 +974,11 @@ fn neutralize_csp_marker_html<'a>(html: &'a str) -> Cow<'a, str> {
     }
 }
 
+#[inline]
+fn tr<'a>(is_fr: bool, fr: &'a str, en: &'a str) -> &'a str {
+    if is_fr { fr } else { en }
+}
+
 /// Renders a complete, self-contained, OLED Pure Black (`#000000`) interactive HTML document
 /// for any of the 27 supported diagnostic, management, and security-interstitial internal pages.
 ///
@@ -987,7 +992,8 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
         find_internal_page(slug_or_url)?.slug
     };
     let spec = find_internal_page(canonical)?;
-    let is_fr = ctx.language.trim().to_ascii_lowercase().starts_with("fr");
+    let lang_trim = ctx.language.trim();
+    let is_fr = lang_trim.len() >= 2 && lang_trim.as_bytes()[..2].eq_ignore_ascii_case(b"fr");
 
     let (body_html, export_json, page_script) = match canonical {
         "urls" => render_urls_body(is_fr),
@@ -1020,17 +1026,8 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
         _ => return None,
     };
 
-    let title = if is_fr { spec.title_fr } else { spec.title_en };
-    let desc = if is_fr {
-        spec.description_fr
-    } else {
-        spec.description_en
-    };
-
     Some(wrap_oled_shell(
-        canonical,
-        title,
-        desc,
+        spec,
         &body_html,
         &export_json,
         &page_script,
@@ -1039,30 +1036,22 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wrap_oled_shell(
-    slug: &str,
-    title: &str,
-    description: &str,
+    spec: &InternalPageSpec,
     body_html: &str,
     export_json: &str,
     page_script: &str,
     ctx: &InternalPageContext,
     is_fr: bool,
 ) -> String {
-    let lang = if is_fr { "fr" } else { "en" };
-    let filter_ph = if is_fr {
-        "Filtrer cette page..."
-    } else {
-        "Filter this page..."
-    };
-    let copy_lbl = if is_fr { "Copier JSON" } else { "Copy JSON" };
-    let export_lbl = if is_fr { "Exporter JSON" } else { "Export JSON" };
-    let all_urls_lbl = if is_fr {
-        "Toutes les URLs"
-    } else {
-        "All URLs"
-    };
+    let slug = spec.slug;
+    let title = tr(is_fr, spec.title_fr, spec.title_en);
+    let description = tr(is_fr, spec.description_fr, spec.description_en);
+    let lang = tr(is_fr, "fr", "en");
+    let filter_ph = tr(is_fr, "Filtrer cette page...", "Filter this page...");
+    let copy_lbl = tr(is_fr, "Copier JSON", "Copy JSON");
+    let export_lbl = tr(is_fr, "Exporter JSON", "Export JSON");
+    let all_urls_lbl = tr(is_fr, "Toutes les URLs", "All URLs");
     let token_to_embed = if ctx.sandboxed_iframe_relay {
         ""
     } else {
@@ -1434,17 +1423,18 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 
 // --- Per-page Body Builders ---
 
+fn json_str_kv(key: &str, val: &str) -> String {
+    let encoded_val = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".into());
+    format!("{{\"{}\":{}}}", key, encoded_val)
+}
+
 fn render_urls_body(is_fr: bool) -> (String, String, String) {
     let mut cards = String::with_capacity(INTERNAL_PAGE_REGISTRY.len() * 320 + 64);
     cards.push_str("<div class=\"sg-grid\">");
     let mut export_list = Vec::with_capacity(INTERNAL_PAGE_REGISTRY.len());
     for spec in INTERNAL_PAGE_REGISTRY {
-        let title = if is_fr { spec.title_fr } else { spec.title_en };
-        let desc = if is_fr {
-            spec.description_fr
-        } else {
-            spec.description_en
-        };
+        let title = tr(is_fr, spec.title_fr, spec.title_en);
+        let desc = tr(is_fr, spec.description_fr, spec.description_en);
         let cat = if is_fr {
             spec.category.label_fr()
         } else {
@@ -1487,11 +1477,11 @@ fn render_urls_body(is_fr: bool) -> (String, String, String) {
 fn render_version_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let rows = [
         ("Singularity", ctx.app_version.as_str()),
-        (if is_fr { "Moteur" } else { "Engine" }, ctx.engine_version.as_str()),
+        (tr(is_fr, "Moteur", "Engine"), ctx.engine_version.as_str()),
         ("OS", ctx.os_info.as_str()),
         ("Arch", ctx.arch.as_str()),
-        (if is_fr { "Profil actif" } else { "Profile Path" }, ctx.profile_path.as_str()),
-        (if is_fr { "Exécutable" } else { "Executable" }, ctx.executable_path.as_str()),
+        (tr(is_fr, "Profil actif", "Profile Path"), ctx.profile_path.as_str()),
+        (tr(is_fr, "Exécutable", "Executable"), ctx.executable_path.as_str()),
         ("License", "MPL-2.0 (100% Zero-Telemetry)"),
     ];
     let mut html = String::with_capacity(1024);
@@ -1518,11 +1508,7 @@ fn render_version_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
 }
 
 fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let reset_lbl = if is_fr {
-        "Tout réinitialiser par défaut"
-    } else {
-        "Reset All Flags to Default"
-    };
+    let reset_lbl = tr(is_fr, "Tout réinitialiser par défaut", "Reset All Flags to Default");
     let mut html = String::with_capacity(ctx.flags.len() * 448 + 256);
     let _ = write!(
         html,
@@ -1532,19 +1518,18 @@ fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String,
         HtmlEscaped(reset_lbl)
     );
     for flag in &ctx.flags {
-        let next_idx: u64 = if flag.enabled { 0 } else { 1 };
-        let payload = serde_json::json!({ "id": flag.id, "option_index": next_idx }).to_string();
+        let next_idx: u64 = u64::from(!flag.enabled);
+        let id_json = serde_json::to_string(&flag.id).unwrap_or_else(|_| "\"\"".into());
+        let payload = format!("{{\"id\":{},\"option_index\":{}}}", id_json, next_idx);
         let state_badge = if flag.enabled {
             "<span class=\"sg-badge ok\">ENABLED</span>"
         } else {
             "<span class=\"sg-badge warn\">DISABLED</span>"
         };
         let toggle_lbl = if flag.enabled {
-            if is_fr { "Désactiver" } else { "Disable" }
-        } else if is_fr {
-            "Activer"
+            tr(is_fr, "Désactiver", "Disable")
         } else {
-            "Enable"
+            tr(is_fr, "Activer", "Enable")
         };
         let _ = write!(
             html,
@@ -1611,11 +1596,9 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
          <th>PID</th><th>Type</th><th>Title</th><th>CPU %</th><th>RAM (MB)</th><th>GPU (MB)</th><th>Actions</th>\
          </tr></thead><tbody>",
     );
-    let sleep_lbl = if is_fr { "Veille" } else { "Hibernate" };
-    let kill_lbl = if is_fr { "Terminer" } else { "End Process" };
+    let sleep_lbl = tr(is_fr, "Veille", "Hibernate");
+    let kill_lbl = tr(is_fr, "Terminer", "End Process");
     for p in &ctx.processes {
-        let kill_payload = serde_json::json!({ "pid": p.pid, "action": "terminate" }).to_string();
-        let sleep_payload = serde_json::json!({ "pid": p.pid, "action": "hibernate" }).to_string();
         let _ = write!(
             html,
             "<tr data-filterable=\"{pid} {kind} {title}\">\
@@ -1626,8 +1609,8 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
              <td>{ram:.1}</td>\
              <td>{gpu:.1}</td>\
              <td>\
-               <button class=\"sg-btn\" data-api-action=\"/api/process/action\" data-api-payload=\"{sleep_payload}\">{sleep_lbl}</button> \
-               <button class=\"sg-btn danger\" data-api-action=\"/api/process/action\" data-api-payload=\"{kill_payload}\">{kill_lbl}</button>\
+               <button class=\"sg-btn\" data-api-action=\"/api/process/action\" data-api-payload=\"{{&quot;action&quot;:&quot;hibernate&quot;,&quot;pid&quot;:{pid}}}\">{sleep_lbl}</button> \
+               <button class=\"sg-btn danger\" data-api-action=\"/api/process/action\" data-api-payload=\"{{&quot;action&quot;:&quot;terminate&quot;,&quot;pid&quot;:{pid}}}\">{kill_lbl}</button>\
              </td></tr>",
             pid = p.pid,
             kind = HtmlEscaped(&p.kind),
@@ -1635,9 +1618,7 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
             cpu = p.cpu_percent,
             ram = p.memory_mb,
             gpu = p.gpu_mb,
-            sleep_payload = HtmlEscaped(&sleep_payload),
             sleep_lbl = HtmlEscaped(sleep_lbl),
-            kill_payload = HtmlEscaped(&kill_payload),
             kill_lbl = HtmlEscaped(kill_lbl),
         );
     }
@@ -1650,7 +1631,7 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
 }
 
 fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let flush_lbl = if is_fr { "Vider le cache DNS" } else { "Flush DNS Cache" };
+    let flush_lbl = tr(is_fr, "Vider le cache DNS", "Flush DNS Cache");
     let mut html = String::with_capacity(ctx.net_events.len() * 224 + 320);
     let _ = write!(
         html,
@@ -1830,8 +1811,8 @@ fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
 }
 
 fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let start_lbl = if is_fr { "Démarrer Trace" } else { "Start Trace" };
-    let stop_lbl = if is_fr { "Arrêter Trace" } else { "Stop Trace" };
+    let start_lbl = tr(is_fr, "Démarrer Trace", "Start Trace");
+    let stop_lbl = tr(is_fr, "Arrêter Trace", "Stop Trace");
     let mut html = String::with_capacity(ctx.trace_events.len() * 192 + 384);
     let _ = write!(
         html,
@@ -1889,7 +1870,7 @@ fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
 }
 
 fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let discard_lbl = if is_fr { "Mettre en veille" } else { "Discard Now" };
+    let discard_lbl = tr(is_fr, "Mettre en veille", "Discard Now");
     let mut html = String::with_capacity(ctx.tab_discards.len() * 320 + 256);
     html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
@@ -1897,7 +1878,7 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
          </tr></thead><tbody>",
     );
     for d in &ctx.tab_discards {
-        let payload = serde_json::json!({ "tab_id": d.tab_id }).to_string();
+        let payload = json_str_kv("tab_id", &d.tab_id);
         let badge = if d.discarded {
             "<span class=\"sg-badge ok\">HIBERNATED</span>"
         } else {
@@ -1971,11 +1952,11 @@ fn render_credits_body(_is_fr: bool) -> (String, String, String) {
 }
 
 fn render_omnibox_body(is_fr: bool) -> (String, String, String) {
-    let lbl = if is_fr {
-        "Tester une requête Omnibox (ex. !ddg rust, browser://gpu)"
-    } else {
-        "Probe an Omnibox input (e.g. !ddg rust, browser://gpu)"
-    };
+    let lbl = tr(
+        is_fr,
+        "Tester une requête Omnibox (ex. !ddg rust, browser://gpu)",
+        "Probe an Omnibox input (e.g. !ddg rust, browser://gpu)",
+    );
     let html = format!(
         "<div class=\"sg-card\">\
          <div style=\"display:flex;gap:10px;margin-bottom:14px\">\
@@ -1996,14 +1977,14 @@ if (probeBtn && probeIn && probeOut) {
   });
 }
 "#;
-    (html, serde_json::json!({"tool": "omnibox-debugger"}).to_string(), script.into())
+    (html, r#"{"tool":"omnibox-debugger"}"#.into(), script.into())
 }
 
 fn render_inspect_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
     let mut html = String::with_capacity(ctx.inspect_targets.len() * 320 + 64);
     html.push_str("<div class=\"sg-grid\">");
     for t in &ctx.inspect_targets {
-        let payload = serde_json::json!({ "target_id": t.id }).to_string();
+        let payload = json_str_kv("target_id", &t.id);
         let _ = write!(
             html,
             "<div class=\"sg-card\" data-filterable=\"{ty} {title} {url}\">\
@@ -2084,7 +2065,7 @@ fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
 }
 
 fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let reset_lbl = if is_fr { "Réinitialiser" } else { "Reset" };
+    let reset_lbl = tr(is_fr, "Réinitialiser", "Reset");
     let mut html = String::with_capacity(ctx.diff_entries.len() * 256 + 256);
     html.push_str(
         "<table class=\"sg-table\"><thead><tr>\
@@ -2092,7 +2073,7 @@ fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
          </tr></thead><tbody>",
     );
     for d in &ctx.diff_entries {
-        let payload = serde_json::json!({ "key": d.key }).to_string();
+        let payload = json_str_kv("key", &d.key);
         let _ = write!(
             html,
             "<tr data-filterable=\"{k} {def} {cur}\">\
@@ -2115,12 +2096,12 @@ fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
 }
 
 fn render_apps_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
-    let launch_lbl = if is_fr { "Lancer" } else { "Launch" };
-    let remove_lbl = if is_fr { "Désinstaller" } else { "Uninstall" };
+    let launch_lbl = tr(is_fr, "Lancer", "Launch");
+    let remove_lbl = tr(is_fr, "Désinstaller", "Uninstall");
     let mut html = String::with_capacity(ctx.pwa_apps.len() * 384 + 64);
     html.push_str("<div class=\"sg-grid\">");
     for a in &ctx.pwa_apps {
-        let id_payload = serde_json::json!({ "id": a.id }).to_string();
+        let id_payload = json_str_kv("id", &a.id);
         let kind_badge = if a.is_synthetic {
             "<span class=\"sg-badge cyan\">SITE APP</span>"
         } else {
@@ -2156,19 +2137,22 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
     let mut html = String::with_capacity(ctx.userscripts.len() * 448 + 64);
     html.push_str("<div class=\"sg-grid\">");
     for s in &ctx.userscripts {
-        let toggle_p = serde_json::json!({ "id": s.id, "enabled": !s.enabled }).to_string();
-        let del_p = serde_json::json!({ "id": s.id }).to_string();
+        let id_json = serde_json::to_string(&s.id).unwrap_or_else(|_| "\"\"".into());
+        let toggle_p = format!("{{\"enabled\":{},\"id\":{}}}", !s.enabled, id_json);
+        let del_p = format!("{{\"id\":{}}}", id_json);
         let toggle_lbl = if s.enabled {
-            if is_fr { "Désactiver" } else { "Disable" }
-        } else if is_fr {
-            "Activer"
+            tr(is_fr, "Désactiver", "Disable")
         } else {
-            "Enable"
+            tr(is_fr, "Activer", "Enable")
         };
-        let risk_cls = match s.risk_level.to_ascii_lowercase().as_str() {
-            "critical" | "high" => "danger",
-            "medium" => "warn",
-            _ => "ok",
+        let risk_cls = if s.risk_level.eq_ignore_ascii_case("critical")
+            || s.risk_level.eq_ignore_ascii_case("high")
+        {
+            "danger"
+        } else if s.risk_level.eq_ignore_ascii_case("medium") {
+            "warn"
+        } else {
+            "ok"
         };
         let matches_joined = s.matches.join(", ");
         let _ = write!(
@@ -2202,73 +2186,21 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
 }
 
 fn render_history_body(is_fr: bool) -> (String, String, String) {
-    let brand_lbl = if is_fr {
-        "Historique Singularity"
-    } else {
-        "Singularity History"
-    };
-    let all_hist_lbl = if is_fr {
-        "Tout l'historique"
-    } else {
-        "All history"
-    };
-    let del_5m_lbl = if is_fr {
-        "Supprimer les 5 dernières min"
-    } else {
-        "Delete last 5 min"
-    };
-    let del_15m_lbl = if is_fr {
-        "Supprimer les 15 dernières min"
-    } else {
-        "Delete last 15 min"
-    };
-    let del_60m_lbl = if is_fr {
-        "Dernière heure (60 min)"
-    } else {
-        "Last hour (60 min)"
-    };
-    let del_1440m_lbl = if is_fr {
-        "Dernières 24 heures (1440 min)"
-    } else {
-        "Last 24 hours (1440 min)"
-    };
-    let del_10080m_lbl = if is_fr {
-        "7 derniers jours (10080 min)"
-    } else {
-        "Last 7 days (10080 min)"
-    };
-    let clear_data_lbl = if is_fr {
-        "Supprimer les données de navigation"
-    } else {
-        "Clear browsing data"
-    };
-    let search_ph = if is_fr {
-        "Rechercher par mot-clé ou site..."
-    } else {
-        "Search by keyword or site..."
-    };
-    let del_filtered_lbl = if is_fr {
-        "Supprimer les résultats filtrés"
-    } else {
-        "Delete filtered results"
-    };
-    let loading_lbl = if is_fr {
-        "Chargement de l'historique..."
-    } else {
-        "Loading browsing history..."
-    };
-    let del_sel_lbl = if is_fr {
-        "Supprimer la sélection"
-    } else {
-        "Delete selected"
-    };
-    let sel_all_lbl = if is_fr {
-        "Tout sélectionner"
-    } else {
-        "Select all"
-    };
-    let cancel_lbl = if is_fr { "Annuler" } else { "Cancel" };
-    let confirm_lbl = if is_fr { "Confirmer" } else { "Confirm" };
+    let brand_lbl = tr(is_fr, "Historique Singularity", "Singularity History");
+    let all_hist_lbl = tr(is_fr, "Tout l'historique", "All history");
+    let del_5m_lbl = tr(is_fr, "Supprimer les 5 dernières min", "Delete last 5 min");
+    let del_15m_lbl = tr(is_fr, "Supprimer les 15 dernières min", "Delete last 15 min");
+    let del_60m_lbl = tr(is_fr, "Dernière heure (60 min)", "Last hour (60 min)");
+    let del_1440m_lbl = tr(is_fr, "Dernières 24 heures (1440 min)", "Last 24 hours (1440 min)");
+    let del_10080m_lbl = tr(is_fr, "7 derniers jours (10080 min)", "Last 7 days (10080 min)");
+    let clear_data_lbl = tr(is_fr, "Supprimer les données de navigation", "Clear browsing data");
+    let search_ph = tr(is_fr, "Rechercher par mot-clé ou site...", "Search by keyword or site...");
+    let del_filtered_lbl = tr(is_fr, "Supprimer les résultats filtrés", "Delete filtered results");
+    let loading_lbl = tr(is_fr, "Chargement de l'historique...", "Loading browsing history...");
+    let del_sel_lbl = tr(is_fr, "Supprimer la sélection", "Delete selected");
+    let sel_all_lbl = tr(is_fr, "Tout sélectionner", "Select all");
+    let cancel_lbl = tr(is_fr, "Annuler", "Cancel");
+    let confirm_lbl = tr(is_fr, "Confirmer", "Confirm");
 
     let mut html = String::from(
         r#"<style>

@@ -305,8 +305,8 @@ fn find_ascii_lower(haystack: &str, needle_lower: &str) -> Option<usize> {
     None
 }
 
-#[inline]
-fn subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
+#[inline(always)]
+fn subsequence_score_impl<const LOWERCASE: bool>(haystack: &str, needle: &str) -> Option<i64> {
     if haystack.is_ascii() && needle.is_ascii() {
         let hb = haystack.as_bytes();
         let nb = needle.as_bytes();
@@ -318,7 +318,10 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
         let mut prev_idx: Option<usize> = None;
 
         for &n_b in nb {
-            let rel = hb[h_idx..].iter().position(|&b| b == n_b)?;
+            let rel = hb[h_idx..].iter().position(|&b| {
+                let lhs = if LOWERCASE { b.to_ascii_lowercase() } else { b };
+                lhs == n_b
+            })?;
             let idx = h_idx + rel;
             if let Some(prev) = prev_idx {
                 if idx == prev + 1 {
@@ -341,7 +344,8 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
     for n_ch in needle.chars() {
         let mut found = false;
         for (idx, h_ch) in h_chars.by_ref() {
-            if h_ch == n_ch {
+            let lhs = if LOWERCASE { h_ch.to_ascii_lowercase() } else { h_ch };
+            if lhs == n_ch {
                 if let Some(prev) = prev_idx {
                     if idx == prev + 1 {
                         score += 15; // consecutive character bonus
@@ -360,72 +364,26 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
     }
 
     Some(score.max(1))
+}
+
+#[inline]
+fn subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
+    subsequence_score_impl::<false>(haystack, needle)
 }
 
 #[inline]
 fn subsequence_score_ascii_lower(haystack: &str, needle: &str) -> Option<i64> {
-    if haystack.is_ascii() && needle.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle.as_bytes();
-        if nb.len() > hb.len() {
-            return None;
-        }
-        let mut h_idx = 0usize;
-        let mut score: i64 = 50;
-        let mut prev_idx: Option<usize> = None;
-
-        for &n_b in nb {
-            let rel = hb[h_idx..]
-                .iter()
-                .position(|&b| b.to_ascii_lowercase() == n_b)?;
-            let idx = h_idx + rel;
-            if let Some(prev) = prev_idx {
-                if idx == prev + 1 {
-                    score += 15; // consecutive character bonus
-                } else {
-                    score -= (idx - prev) as i64;
-                }
-            }
-            prev_idx = Some(idx);
-            h_idx = idx + 1;
-        }
-
-        return Some(score.max(1));
-    }
-
-    let mut h_chars = haystack.chars().enumerate();
-    let mut score: i64 = 50;
-    let mut prev_idx: Option<usize> = None;
-
-    for n_ch in needle.chars() {
-        let mut found = false;
-        for (idx, h_ch) in h_chars.by_ref() {
-            if h_ch.to_ascii_lowercase() == n_ch {
-                if let Some(prev) = prev_idx {
-                    if idx == prev + 1 {
-                        score += 15; // consecutive character bonus
-                    } else {
-                        score -= (idx - prev) as i64;
-                    }
-                }
-                prev_idx = Some(idx);
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return None;
-        }
-    }
-
-    Some(score.max(1))
+    subsequence_score_impl::<true>(haystack, needle)
 }
 
 #[inline]
-fn score_tokens_ascii_lower(entry: &SettingEntry, tokens: &[&str]) -> Option<i64> {
+fn score_token_iter_ascii_lower<'a>(
+    entry: &SettingEntry,
+    tokens: impl Iterator<Item = &'a str>,
+) -> Option<i64> {
     let mut total_score: i64 = 0;
 
-    for &token in tokens {
+    for token in tokens {
         if eq_ascii_lower(&entry.key, token) {
             total_score += 2000;
         } else if starts_with_ascii_lower(&entry.key, token) {
@@ -437,8 +395,7 @@ fn score_tokens_ascii_lower(entry: &SettingEntry, tokens: &[&str]) -> Option<i64
         } else if let Some(pos) = find_ascii_lower(&entry.description, token) {
             total_score += 200 - (pos as i64).min(150);
         } else {
-            let subseq_score = subsequence_score_ascii_lower(&entry.key, token)?;
-            total_score += subseq_score;
+            total_score += subsequence_score_ascii_lower(&entry.key, token)?;
         }
     }
 
@@ -447,6 +404,11 @@ fn score_tokens_ascii_lower(entry: &SettingEntry, tokens: &[&str]) -> Option<i64
     }
 
     Some(total_score)
+}
+
+#[inline]
+fn score_tokens_ascii_lower(entry: &SettingEntry, tokens: &[&str]) -> Option<i64> {
+    score_token_iter_ascii_lower(entry, tokens.iter().copied())
 }
 
 #[inline]
@@ -475,8 +437,7 @@ fn score_tokens_precomputed(
             } else if let Some(pos) = desc_lower.find(token) {
                 total_score += 200 - (pos as i64).min(150);
             } else {
-                let subseq_score = subsequence_score(key_lower, token)?;
-                total_score += subseq_score;
+                total_score += subsequence_score(key_lower, token)?;
             }
         } else if let Some(pos) = title_lower.find(token) {
             total_score += 500 - (pos as i64 * 2);
@@ -499,62 +460,45 @@ pub fn score_fuzzy_query(entry: &SettingEntry, query_lower: &str) -> Option<i64>
     if query_lower.trim().is_empty() {
         return Some(100);
     }
-
-    let mut total_score: i64 = 0;
-
     // Multi-token support: every whitespace-separated token must match either key, title, or description
-    for token in query_lower.split_whitespace() {
-        if eq_ascii_lower(&entry.key, token) {
-            total_score += 2000;
-        } else if starts_with_ascii_lower(&entry.key, token) {
-            total_score += 1200;
-        } else if let Some(pos) = find_ascii_lower(&entry.key, token) {
-            total_score += 800 - (pos as i64 * 2);
-        } else if let Some(pos) = find_ascii_lower(&entry.title, token) {
-            total_score += 500 - (pos as i64 * 2);
-        } else if let Some(pos) = find_ascii_lower(&entry.description, token) {
-            total_score += 200 - (pos as i64).min(150);
-        } else {
-            let subseq_score = subsequence_score_ascii_lower(&entry.key, token)?;
-            total_score += subseq_score;
-        }
-    }
+    score_token_iter_ascii_lower(entry, query_lower.split_whitespace())
+}
 
-    if entry.is_modified() {
-        total_score += 25;
-    }
-
-    Some(total_score)
+#[derive(Clone, Copy)]
+struct ViewportParams {
+    scroll_offset_px: usize,
+    viewport_height_px: usize,
+    row_h: usize,
+    safe_overscan: usize,
 }
 
 #[inline]
 fn compute_viewport_bounds(
     total_matching: usize,
-    scroll_offset_px: usize,
-    viewport_height_px: usize,
-    row_h: usize,
-    safe_overscan: usize,
+    vp: ViewportParams,
 ) -> (usize, usize, usize, usize, usize) {
-    let total_height_px = total_matching.saturating_mul(row_h);
+    let total_height_px = total_matching.saturating_mul(vp.row_h);
     if total_matching == 0 {
         return (0, 0, 0, 0, 0);
     }
 
-    let effective_viewport_h = viewport_height_px.clamp(1, 100_000);
+    let effective_viewport_h = vp.viewport_height_px.clamp(1, 100_000);
     let max_scroll = total_height_px.saturating_sub(effective_viewport_h);
-    let clamped_scroll = scroll_offset_px.min(max_scroll);
-    let raw_first_idx = clamped_scroll / row_h;
+    let clamped_scroll = vp.scroll_offset_px.min(max_scroll);
+    let raw_first_idx = clamped_scroll / vp.row_h;
     let visible_end_px = clamped_scroll.saturating_add(effective_viewport_h);
-    let raw_end_idx = visible_end_px.div_ceil(row_h).min(total_matching);
+    let raw_end_idx = visible_end_px.div_ceil(vp.row_h).min(total_matching);
 
-    let first_idx = raw_first_idx.saturating_sub(safe_overscan).min(total_matching);
+    let first_idx = raw_first_idx
+        .saturating_sub(vp.safe_overscan)
+        .min(total_matching);
     let end_idx = raw_end_idx
-        .saturating_add(safe_overscan)
+        .saturating_add(vp.safe_overscan)
         .min(total_matching)
         .max(first_idx);
 
-    let top_spacer = first_idx.saturating_mul(row_h);
-    let bottom_spacer = total_height_px.saturating_sub(end_idx.saturating_mul(row_h));
+    let top_spacer = first_idx.saturating_mul(vp.row_h);
+    let bottom_spacer = total_height_px.saturating_sub(end_idx.saturating_mul(vp.row_h));
     (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer)
 }
 
@@ -569,69 +513,50 @@ fn empty_viewport<'a>() -> VirtualizedViewport<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn build_viewport<'a>(
+    total_matching: usize,
+    vp: ViewportParams,
+    fill: impl FnOnce(usize, usize, &mut Vec<&'a SettingEntry>),
+) -> VirtualizedViewport<'a> {
+    if total_matching == 0 {
+        return empty_viewport();
+    }
+    let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) =
+        compute_viewport_bounds(total_matching, vp);
+    let mut visible_slice = Vec::with_capacity(end_idx.saturating_sub(first_idx));
+    fill(first_idx, end_idx, &mut visible_slice);
+    VirtualizedViewport {
+        total_matching_items: total_matching,
+        total_content_height_px: total_height_px,
+        first_visible_index: first_idx,
+        top_spacer_height_px: top_spacer,
+        bottom_spacer_height_px: bottom_spacer,
+        visible_slice,
+    }
+}
+
 fn compute_empty_query_viewport<'a>(
     entries: &'a [SettingEntry],
     category_filter: Option<SettingCategory>,
     category_indices: Option<&[usize]>,
     modified_indices: Option<&BTreeSet<usize>>,
     modified_only: bool,
-    scroll_offset_px: usize,
-    viewport_height_px: usize,
-    row_h: usize,
-    safe_overscan: usize,
+    vp: ViewportParams,
 ) -> VirtualizedViewport<'a> {
     // Fast path 1: unfiltered catalog -> O(visible_rows), zero full-catalog scan.
     if category_filter.is_none() && !modified_only {
-        let total_matching = entries.len();
-        if total_matching == 0 {
-            return empty_viewport();
-        }
-        let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) =
-            compute_viewport_bounds(
-                total_matching,
-                scroll_offset_px,
-                viewport_height_px,
-                row_h,
-                safe_overscan,
-            );
-        let mut visible_slice = Vec::with_capacity(end_idx.saturating_sub(first_idx));
-        visible_slice.extend(entries[first_idx..end_idx].iter());
-        return VirtualizedViewport {
-            total_matching_items: total_matching,
-            total_content_height_px: total_height_px,
-            first_visible_index: first_idx,
-            top_spacer_height_px: top_spacer,
-            bottom_spacer_height_px: bottom_spacer,
-            visible_slice,
-        };
+        return build_viewport(entries.len(), vp, |first, end, out| {
+            out.extend(entries[first..end].iter());
+        });
     }
 
     // Fast path 2: category-filtered with pre-indexed category slice -> O(visible_rows).
     if !modified_only {
         if let Some(cat_idxs) = category_indices {
-            let total_matching = cat_idxs.len();
-            if total_matching == 0 {
-                return empty_viewport();
-            }
-            let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) =
-                compute_viewport_bounds(
-                    total_matching,
-                    scroll_offset_px,
-                    viewport_height_px,
-                    row_h,
-                    safe_overscan,
-                );
-            let mut visible_slice = Vec::with_capacity(end_idx.saturating_sub(first_idx));
-            visible_slice.extend(cat_idxs[first_idx..end_idx].iter().map(|&idx| &entries[idx]));
-            return VirtualizedViewport {
-                total_matching_items: total_matching,
-                total_content_height_px: total_height_px,
-                first_visible_index: first_idx,
-                top_spacer_height_px: top_spacer,
-                bottom_spacer_height_px: bottom_spacer,
-                visible_slice,
-            };
+            return build_viewport(cat_idxs.len(), vp, |first, end, out| {
+                out.extend(cat_idxs[first..end].iter().map(|&idx| &entries[idx]));
+            });
         }
     }
 
@@ -645,81 +570,36 @@ fn compute_empty_query_viewport<'a>(
                     .filter(|&&idx| entries[idx].category == cat)
                     .count(),
             };
-            if total_matching == 0 {
-                return empty_viewport();
-            }
-            let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) =
-                compute_viewport_bounds(
-                    total_matching,
-                    scroll_offset_px,
-                    viewport_height_px,
-                    row_h,
-                    safe_overscan,
+            return build_viewport(total_matching, vp, |first, end, out| {
+                out.extend(
+                    mod_idxs
+                        .iter()
+                        .filter(|&&idx| {
+                            category_filter.is_none_or(|cat| entries[idx].category == cat)
+                        })
+                        .skip(first)
+                        .take(end.saturating_sub(first))
+                        .map(|&idx| &entries[idx]),
                 );
-            let take_count = end_idx.saturating_sub(first_idx);
-            let mut visible_slice = Vec::with_capacity(take_count);
-            visible_slice.extend(
-                mod_idxs
-                    .iter()
-                    .filter(|&&idx| {
-                        category_filter.is_none_or(|cat| entries[idx].category == cat)
-                    })
-                    .skip(first_idx)
-                    .take(take_count)
-                    .map(|&idx| &entries[idx]),
-            );
-            return VirtualizedViewport {
-                total_matching_items: total_matching,
-                total_content_height_px: total_height_px,
-                first_visible_index: first_idx,
-                top_spacer_height_px: top_spacer,
-                bottom_spacer_height_px: bottom_spacer,
-                visible_slice,
-            };
+            });
         }
     }
 
     // Fallback: category-filtered (or modified-only) without pre-built index vectors.
-    let total_matching = entries
-        .iter()
-        .filter(|e| {
-            category_filter.is_none_or(|cat| e.category == cat)
-                && (!modified_only || e.is_modified())
-        })
-        .count();
-
-    if total_matching == 0 {
-        return empty_viewport();
-    }
-
-    let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) = compute_viewport_bounds(
-        total_matching,
-        scroll_offset_px,
-        viewport_height_px,
-        row_h,
-        safe_overscan,
-    );
-    let take_count = end_idx.saturating_sub(first_idx);
-    let mut visible_slice = Vec::with_capacity(take_count);
-    visible_slice.extend(
-        entries
-            .iter()
-            .filter(|e| {
-                category_filter.is_none_or(|cat| e.category == cat)
-                    && (!modified_only || e.is_modified())
-            })
-            .skip(first_idx)
-            .take(take_count),
-    );
-
-    VirtualizedViewport {
-        total_matching_items: total_matching,
-        total_content_height_px: total_height_px,
-        first_visible_index: first_idx,
-        top_spacer_height_px: top_spacer,
-        bottom_spacer_height_px: bottom_spacer,
-        visible_slice,
-    }
+    let matches_entry = |e: &&SettingEntry| {
+        category_filter.is_none_or(|cat| e.category == cat)
+            && (!modified_only || e.is_modified())
+    };
+    let total_matching = entries.iter().filter(matches_entry).count();
+    build_viewport(total_matching, vp, |first, end, out| {
+        out.extend(
+            entries
+                .iter()
+                .filter(matches_entry)
+                .skip(first)
+                .take(end.saturating_sub(first)),
+        );
+    })
 }
 
 struct ScoredEntry<'a> {
@@ -738,54 +618,22 @@ fn cmp_scored_entries(a: &ScoredEntry<'_>, b: &ScoredEntry<'_>) -> Ordering {
 
 fn finalize_scored_viewport<'a>(
     mut matched: Vec<ScoredEntry<'a>>,
-    scroll_offset_px: usize,
-    viewport_height_px: usize,
-    row_h: usize,
-    safe_overscan: usize,
+    vp: ViewportParams,
 ) -> VirtualizedViewport<'a> {
     let total_matching = matched.len();
-    if total_matching == 0 {
-        return empty_viewport();
-    }
-
-    let (total_height_px, first_idx, end_idx, top_spacer, bottom_spacer) = compute_viewport_bounds(
-        total_matching,
-        scroll_offset_px,
-        viewport_height_px,
-        row_h,
-        safe_overscan,
-    );
-
-    if end_idx == 0 {
-        return VirtualizedViewport {
-            total_matching_items: total_matching,
-            total_content_height_px: total_height_px,
-            first_visible_index: first_idx,
-            top_spacer_height_px: top_spacer,
-            bottom_spacer_height_px: bottom_spacer,
-            visible_slice: Vec::new(),
-        };
-    }
-
-    if end_idx < total_matching {
-        // Partition top `end_idx` elements in O(N) then sort only the prefix needed for the viewport.
-        matched.select_nth_unstable_by(end_idx - 1, cmp_scored_entries);
-        matched[..end_idx].sort_unstable_by(cmp_scored_entries);
-    } else {
-        matched.sort_unstable_by(cmp_scored_entries);
-    }
-
-    let mut visible_slice = Vec::with_capacity(end_idx.saturating_sub(first_idx));
-    visible_slice.extend(matched[first_idx..end_idx].iter().map(|m| m.entry));
-
-    VirtualizedViewport {
-        total_matching_items: total_matching,
-        total_content_height_px: total_height_px,
-        first_visible_index: first_idx,
-        top_spacer_height_px: top_spacer,
-        bottom_spacer_height_px: bottom_spacer,
-        visible_slice,
-    }
+    build_viewport(total_matching, vp, |first_idx, end_idx, visible_slice| {
+        if end_idx == 0 {
+            return;
+        }
+        if end_idx < total_matching {
+            // Partition top `end_idx` elements in O(N) then sort only the prefix needed for the viewport.
+            matched.select_nth_unstable_by(end_idx - 1, cmp_scored_entries);
+            matched[..end_idx].sort_unstable_by(cmp_scored_entries);
+        } else {
+            matched.sort_unstable_by(cmp_scored_entries);
+        }
+        visible_slice.extend(matched[first_idx..end_idx].iter().map(|m| m.entry));
+    })
 }
 
 /// Computes an O(1) virtualized slice of matching settings for a given scroll offset and viewport height.
@@ -822,8 +670,12 @@ pub fn compute_virtualized_viewport_filtered<'a>(
     row_height_px: usize,
     overscan_rows: usize,
 ) -> VirtualizedViewport<'a> {
-    let row_h = row_height_px.clamp(24, 256);
-    let safe_overscan = overscan_rows.min(64);
+    let vp = ViewportParams {
+        scroll_offset_px,
+        viewport_height_px,
+        row_h: row_height_px.clamp(24, 256),
+        safe_overscan: overscan_rows.min(64),
+    };
     let trimmed = query.trim();
 
     if trimmed.is_empty() {
@@ -833,10 +685,7 @@ pub fn compute_virtualized_viewport_filtered<'a>(
             None,
             None,
             modified_only,
-            scroll_offset_px,
-            viewport_height_px,
-            row_h,
-            safe_overscan,
+            vp,
         );
     }
 
@@ -846,12 +695,9 @@ pub fn compute_virtualized_viewport_filtered<'a>(
 
     let mut matched = Vec::with_capacity(64);
     for (orig_idx, entry) in entries.iter().enumerate() {
-        if let Some(cat) = category_filter {
-            if entry.category != cat {
-                continue;
-            }
-        }
-        if modified_only && !entry.is_modified() {
+        if category_filter.is_some_and(|cat| entry.category != cat)
+            || (modified_only && !entry.is_modified())
+        {
             continue;
         }
         if let Some(score) = score_tokens_ascii_lower(entry, tokens) {
@@ -863,13 +709,7 @@ pub fn compute_virtualized_viewport_filtered<'a>(
         }
     }
 
-    finalize_scored_viewport(
-        matched,
-        scroll_offset_px,
-        viewport_height_px,
-        row_h,
-        safe_overscan,
-    )
+    finalize_scored_viewport(matched, vp)
 }
 
 #[inline]
@@ -921,8 +761,12 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
     row_height_px: usize,
     overscan_rows: usize,
 ) -> VirtualizedViewport<'a> {
-    let row_h = row_height_px.clamp(24, 256);
-    let safe_overscan = overscan_rows.min(64);
+    let vp = ViewportParams {
+        scroll_offset_px,
+        viewport_height_px,
+        row_h: row_height_px.clamp(24, 256),
+        safe_overscan: overscan_rows.min(64),
+    };
     let trimmed = query.trim();
 
     if trimmed.is_empty() {
@@ -932,10 +776,7 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
             category_indices,
             modified_indices,
             modified_only,
-            scroll_offset_px,
-            viewport_height_px,
-            row_h,
-            safe_overscan,
+            vp,
         );
     }
 
@@ -947,74 +788,36 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
     let query_all_mask = query_tokens.all_mask();
 
     let mut matched = Vec::with_capacity(64);
+    let mut push_if_match = |orig_idx: usize| {
+        if let Some(scored) =
+            score_indexed_entry(entries, index, orig_idx, query_all_mask, tokens, token_masks)
+        {
+            matched.push(scored);
+        }
+    };
+
     if modified_only {
         if let Some(mod_idxs) = modified_indices {
             for &orig_idx in mod_idxs {
-                if let Some(cat) = category_filter {
-                    if entries[orig_idx].category != cat {
-                        continue;
-                    }
-                }
-                if let Some(scored) = score_indexed_entry(
-                    entries,
-                    index,
-                    orig_idx,
-                    query_all_mask,
-                    tokens,
-                    token_masks,
-                ) {
-                    matched.push(scored);
+                if category_filter.is_none_or(|cat| entries[orig_idx].category == cat) {
+                    push_if_match(orig_idx);
                 }
             }
         } else {
             for (orig_idx, entry) in entries.iter().enumerate() {
-                if let Some(cat) = category_filter {
-                    if entry.category != cat {
-                        continue;
-                    }
-                }
-                if !entry.is_modified() {
-                    continue;
-                }
-                if let Some(scored) = score_indexed_entry(
-                    entries,
-                    index,
-                    orig_idx,
-                    query_all_mask,
-                    tokens,
-                    token_masks,
-                ) {
-                    matched.push(scored);
+                if category_filter.is_none_or(|cat| entry.category == cat) && entry.is_modified() {
+                    push_if_match(orig_idx);
                 }
             }
         }
     } else if let Some(cat_idxs) = category_indices {
         for &orig_idx in cat_idxs {
-            if let Some(scored) = score_indexed_entry(
-                entries,
-                index,
-                orig_idx,
-                query_all_mask,
-                tokens,
-                token_masks,
-            ) {
-                matched.push(scored);
-            }
+            push_if_match(orig_idx);
         }
     } else if let Some(cat) = category_filter {
         for (orig_idx, entry) in entries.iter().enumerate() {
-            if entry.category != cat {
-                continue;
-            }
-            if let Some(scored) = score_indexed_entry(
-                entries,
-                index,
-                orig_idx,
-                query_all_mask,
-                tokens,
-                token_masks,
-            ) {
-                matched.push(scored);
+            if entry.category == cat {
+                push_if_match(orig_idx);
             }
         }
     } else if index.spans.len() == entries.len() {
@@ -1044,26 +847,11 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
         }
     } else {
         for orig_idx in 0..entries.len() {
-            if let Some(scored) = score_indexed_entry(
-                entries,
-                index,
-                orig_idx,
-                query_all_mask,
-                tokens,
-                token_masks,
-            ) {
-                matched.push(scored);
-            }
+            push_if_match(orig_idx);
         }
     }
 
-    finalize_scored_viewport(
-        matched,
-        scroll_offset_px,
-        viewport_height_px,
-        row_h,
-        safe_overscan,
-    )
+    finalize_scored_viewport(matched, vp)
 }
 
 #[cfg(test)]

@@ -319,13 +319,18 @@ fn unindex_nick_only(
 ) {
     if let Some(nick) = nickname {
         if !nick.is_empty() {
-            let key = nick.to_lowercase();
-            if let Some(vec) = nickname_index.get_mut(&key) {
+            let key: Cow<'_, str> = if nick.is_ascii() && !nick.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                Cow::Borrowed(nick)
+            } else {
+                Cow::Owned(nick.to_lowercase())
+            };
+            if let Some(vec) = nickname_index.get_mut(key.as_ref()) {
                 if let Some(pos) = vec.iter().position(|x| x == node_id) {
                     vec.swap_remove(pos);
                 }
                 if vec.is_empty() {
-                    nickname_index.remove(&key);
+                    nickname_index.remove(key.as_ref());
                 }
             }
         }
@@ -339,11 +344,14 @@ fn index_url_and_nick(
 ) {
     if node.kind == BookmarkNodeKind::Url {
         if let Some(ref url) = node.url {
-            let canon = canonicalize_bookmark_url(url);
+            let canon = canonicalize_bookmark_url_cow(url);
             if !canon.is_empty() {
-                let entry = canon_url_index.entry(canon).or_default();
-                if !entry.iter().any(|x| x == &node.id) {
-                    entry.push(node.id.clone());
+                if let Some(entry) = canon_url_index.get_mut(canon.as_ref()) {
+                    if !entry.iter().any(|x| x == &node.id) {
+                        entry.push(node.id.clone());
+                    }
+                } else {
+                    canon_url_index.insert(canon.into_owned(), vec![node.id.clone()]);
                 }
             }
         }
@@ -358,14 +366,14 @@ fn unindex_url_and_nick(
 ) {
     if node.kind == BookmarkNodeKind::Url {
         if let Some(ref url) = node.url {
-            let canon = canonicalize_bookmark_url(url);
+            let canon = canonicalize_bookmark_url_cow(url);
             if !canon.is_empty() {
-                if let Some(vec) = canon_url_index.get_mut(&canon) {
+                if let Some(vec) = canon_url_index.get_mut(canon.as_ref()) {
                     if let Some(pos) = vec.iter().position(|x| x == &node.id) {
                         vec.swap_remove(pos);
                     }
                     if vec.is_empty() {
-                        canon_url_index.remove(&canon);
+                        canon_url_index.remove(canon.as_ref());
                     }
                 }
             }
@@ -1693,18 +1701,6 @@ impl BookmarksStore {
 
     /// Evaluates a dynamic `SmartFolderRule` over non-trashed URL bookmarks.
     pub fn evaluate_smart_folder(&self, rule: &SmartFolderRule) -> Vec<&BookmarkNode> {
-        let base = if rule.query.trim().is_empty() {
-            self.nodes
-                .values()
-                .filter(|n| n.kind == BookmarkNodeKind::Url && !self.is_in_trash(&n.id))
-                .collect::<Vec<_>>()
-        } else {
-            self.search(&rule.query)
-                .into_iter()
-                .filter(|n| n.kind == BookmarkNodeKind::Url)
-                .collect()
-        };
-
         let dom_sub_lower = rule
             .domain_contains
             .as_deref()
@@ -1721,47 +1717,48 @@ impl BookmarksStore {
             })
             .collect();
 
-        let mut filtered: Vec<&BookmarkNode> = base
-            .into_iter()
-            .filter(|n| {
-                if rule.has_note
-                    && n.description
-                        .as_deref()
-                        .is_none_or(|d| d.trim().is_empty())
-                {
+        let matches_rule = |n: &BookmarkNode| -> bool {
+            if n.kind != BookmarkNodeKind::Url {
+                return false;
+            }
+            if rule.has_note
+                && n.description
+                    .as_deref()
+                    .is_none_or(|d| d.trim().is_empty())
+            {
+                return false;
+            }
+            if rule.min_visits.is_some_and(|min_v| n.visit_count < min_v) {
+                return false;
+            }
+            if rule
+                .created_after_unix
+                .is_some_and(|after| n.created_unix < after)
+            {
+                return false;
+            }
+            if let Some(ref dom_sub) = dom_sub_lower {
+                let dom = n.url.as_deref().map(extract_url_host_slice).unwrap_or("");
+                if !contains_case_insensitive(dom, dom_sub.as_str()) {
                     return false;
                 }
-                if let Some(min_v) = rule.min_visits {
-                    if n.visit_count < min_v {
-                        return false;
-                    }
-                }
-                if let Some(after) = rule.created_after_unix {
-                    if n.created_unix < after {
-                        return false;
-                    }
-                }
-                if let Some(ref dom_sub) = dom_sub_lower {
-                    let dom = n
-                        .url
-                        .as_deref()
-                        .map(extract_url_host_slice)
-                        .unwrap_or("");
-                    if !contains_case_insensitive(dom, dom_sub.as_str()) {
-                        return false;
-                    }
-                }
-                if !rule_tags_lower.is_empty() {
-                    let ok = rule_tags_lower
-                        .iter()
-                        .all(|rtl| n.tags.iter().any(|t| eq_case_insensitive(t, rtl)));
-                    if !ok {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
+            }
+            rule_tags_lower
+                .iter()
+                .all(|rtl| n.tags.iter().any(|t| eq_case_insensitive(t, rtl)))
+        };
+
+        let mut filtered: Vec<&BookmarkNode> = if rule.query.trim().is_empty() {
+            let trash_has_items = self.trash_has_items();
+            self.nodes
+                .values()
+                .filter(|n| matches_rule(n) && !(trash_has_items && self.is_in_trash(&n.id)))
+                .collect()
+        } else {
+            let mut results = self.search(&rule.query);
+            results.retain(|n| matches_rule(n));
+            results
+        };
 
         filtered.sort_by(|a, b| {
             b.visit_count
@@ -1860,36 +1857,40 @@ impl BookmarksStore {
         let mut removed_count = 0usize;
 
         for group in groups {
-            // Choose survivor: prefer bookmark_bar, then highest visit_count, then earliest created
-            let mut candidates: Vec<&BookmarkNode> = group
+            // Choose survivor: prefer bookmark_bar, then highest visit_count, then earliest created.
+            // Precompute `is_bar` once per candidate in O(K) rather than per comparison in O(K log K).
+            let mut candidates: Vec<(u8, &BookmarkNode)> = group
                 .node_ids
                 .iter()
-                .filter_map(|id| self.nodes.get(id))
+                .filter_map(|id| {
+                    let node = self.nodes.get(id)?;
+                    let in_bar = u8::from(self.is_descendant_or_self(ROOT_BOOKMARK_BAR, &node.id));
+                    Some((in_bar, node))
+                })
                 .collect();
             if candidates.len() < 2 {
                 continue;
             }
-            candidates.sort_by(|a, b| {
-                let a_bar = u8::from(self.is_descendant_or_self(ROOT_BOOKMARK_BAR, &a.id));
-                let b_bar = u8::from(self.is_descendant_or_self(ROOT_BOOKMARK_BAR, &b.id));
+            candidates.sort_by(|(a_bar, a), (b_bar, b)| {
                 b_bar
-                    .cmp(&a_bar)
+                    .cmp(a_bar)
                     .then_with(|| b.visit_count.cmp(&a.visit_count))
                     .then_with(|| a.created_unix.cmp(&b.created_unix))
                     .then_with(|| a.id.cmp(&b.id))
             });
 
-            let keeper_id = candidates[0].id.clone();
-            let dup_ids: Vec<String> = candidates[1..].iter().map(|n| n.id.clone()).collect();
+            let keeper_node = candidates[0].1;
+            let keeper_id = keeper_node.id.clone();
+            let dup_ids: Vec<String> = candidates[1..].iter().map(|(_, n)| n.id.clone()).collect();
 
-            let mut merged_tags: Vec<String> = candidates[0].tags.clone();
-            let mut merged_nick = candidates[0].nickname.clone();
-            let mut merged_desc = candidates[0].description.clone();
-            let mut merged_visits = candidates[0].visit_count;
-            let mut merged_last_visit = candidates[0].last_visited_unix;
+            let mut merged_tags: Vec<String> = keeper_node.tags.clone();
+            let mut merged_nick = keeper_node.nickname.clone();
+            let mut merged_desc = keeper_node.description.clone();
+            let mut merged_visits = keeper_node.visit_count;
+            let mut merged_last_visit = keeper_node.last_visited_unix;
 
-            for dup_id in &dup_ids {
-                if let Some(dup) = self.nodes.remove(dup_id) {
+            for dup_id in dup_ids {
+                if let Some(dup) = self.nodes.remove(&dup_id) {
                     unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &dup);
                     if let Some(ref pid) = dup.parent_id {
                         affected_parents.insert(pid.clone());
@@ -1906,7 +1907,7 @@ impl BookmarksStore {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     };
-                    tx.entries.push((dup_id.clone(), Some(dup), None));
+                    tx.entries.push((dup_id, Some(dup), None));
                     removed_count += 1;
                 }
             }
@@ -2411,25 +2412,11 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
 }
 
 fn is_tracking_param(key: &str) -> bool {
-    starts_with_ascii_ci(key, "utm_")
-        || key.eq_ignore_ascii_case("fbclid")
-        || key.eq_ignore_ascii_case("gclid")
-        || key.eq_ignore_ascii_case("dclid")
-        || key.eq_ignore_ascii_case("gbraid")
-        || key.eq_ignore_ascii_case("wbraid")
-        || key.eq_ignore_ascii_case("msclkid")
-        || key.eq_ignore_ascii_case("mc_cid")
-        || key.eq_ignore_ascii_case("mc_eid")
-        || key.eq_ignore_ascii_case("igshid")
-        || key.eq_ignore_ascii_case("igsh")
-        || key.eq_ignore_ascii_case("si")
-        || key.eq_ignore_ascii_case("yclid")
-        || key.eq_ignore_ascii_case("_hsenc")
-        || key.eq_ignore_ascii_case("_hsmi")
-        || key.eq_ignore_ascii_case("ref_src")
-        || key.eq_ignore_ascii_case("ref_url")
-        || key.eq_ignore_ascii_case("spm")
-        || key.eq_ignore_ascii_case("mkt_tok")
+    const PARAMS: &[&str] = &[
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid", "igshid",
+        "igsh", "si", "yclid", "_hsenc", "_hsmi", "ref_src", "ref_url", "spm", "mkt_tok",
+    ];
+    starts_with_ascii_ci(key, "utm_") || PARAMS.iter().any(|&p| key.eq_ignore_ascii_case(p))
 }
 
 // ============================================================================
@@ -2438,8 +2425,8 @@ fn is_tracking_param(key: &str) -> bool {
 
 #[derive(Debug)]
 enum HtmlToken<'a> {
-    OpenTag { name: String, raw: &'a str },
-    CloseTag { name: String },
+    OpenTag { name: &'a str, raw: &'a str },
+    CloseTag { name: &'a str },
     Text(&'a str),
 }
 
@@ -2492,8 +2479,7 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
                 let name = close_rest
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                    .unwrap_or("");
                 if !name.is_empty() {
                     tokens.push(HtmlToken::CloseTag { name });
                 }
@@ -2501,8 +2487,7 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
                 let name = inner
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                    .unwrap_or("");
                 if !name.is_empty() {
                     tokens.push(HtmlToken::OpenTag { name, raw: raw_tag });
                 }
@@ -2517,6 +2502,25 @@ fn tokenize_html_loose(html: &str) -> Vec<HtmlToken<'_>> {
         tokens.push(HtmlToken::Text(&html[text_start..]));
     }
     tokens
+}
+
+impl BookmarkTreeNode {
+    fn empty(kind: BookmarkNodeKind) -> Self {
+        Self {
+            kind,
+            title: String::new(),
+            url: None,
+            nickname: None,
+            description: None,
+            tags: Vec::new(),
+            icon_only: false,
+            custom_icon: None,
+            created_unix: None,
+            updated_unix: None,
+            is_bookmark_bar: false,
+            children: Vec::new(),
+        }
+    }
 }
 
 /// Parses a Netscape Bookmark File 1 HTML document into a full recursive `BookmarkTreeNode` forest.
@@ -2558,21 +2562,27 @@ pub fn parse_netscape_html_tree_with_stats(
             if !desc.is_empty() {
                 if let Some(ref mut pf) = pending_folder {
                     pf.description = Some(desc);
-                } else if let Some(top) = stack.last_mut() {
-                    if let Some(last_node) = top.last_mut() {
-                        last_node.description = Some(desc);
-                    }
+                } else if let Some(last_node) = stack.last_mut().and_then(|t| t.last_mut()) {
+                    last_node.description = Some(desc);
                 }
             }
             dd_buf.clear();
             *in_dd = false;
         }
     };
+    let flush_orphan = |pending_folder: &mut Option<BookmarkTreeNode>,
+                        stack: &mut [Vec<BookmarkTreeNode>]| {
+        if let Some(orphan) = pending_folder.take() {
+            if let Some(top) = stack.last_mut() {
+                top.push(orphan);
+            }
+        }
+    };
 
     for tok in tokens {
         match tok {
-            HtmlToken::OpenTag { name, raw } => match name.as_str() {
-                "dl" => {
+            HtmlToken::OpenTag { name, raw } => {
+                if name.eq_ignore_ascii_case("dl") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                     if let Some(folder) = pending_folder.take() {
                         if stack.len() >= MAX_BOOKMARK_TREE_DEPTH {
@@ -2585,66 +2595,29 @@ pub fn parse_netscape_html_tree_with_stats(
                         }
                         stack.push(Vec::new());
                     }
-                }
-                "dt" => {
+                } else if name.eq_ignore_ascii_case("dt") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                     // Flush orphan empty folder if another <DT> appeared before <DL>
-                    if let Some(orphan_folder) = pending_folder.take() {
-                        if let Some(top) = stack.last_mut() {
-                            top.push(orphan_folder);
-                        }
-                    }
-                }
-                "hr" => {
+                    flush_orphan(&mut pending_folder, &mut stack);
+                } else if name.eq_ignore_ascii_case("hr") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                    if let Some(orphan_folder) = pending_folder.take() {
-                        if let Some(top) = stack.last_mut() {
-                            top.push(orphan_folder);
-                        }
-                    }
+                    flush_orphan(&mut pending_folder, &mut stack);
                     if let Some(top) = stack.last_mut() {
-                        top.push(BookmarkTreeNode {
-                            kind: BookmarkNodeKind::Separator,
-                            title: String::new(),
-                            url: None,
-                            nickname: None,
-                            description: None,
-                            tags: Vec::new(),
-                            icon_only: false,
-                            custom_icon: None,
-                            created_unix: None,
-                            updated_unix: None,
-                            is_bookmark_bar: false,
-                            children: Vec::new(),
-                        });
+                        top.push(BookmarkTreeNode::empty(BookmarkNodeKind::Separator));
                     }
-                }
-                "h3" => {
+                } else if name.eq_ignore_ascii_case("h3") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                    let add_date = extract_html_attr(raw, "add_date")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let last_mod = extract_html_attr(raw, "last_modified")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let is_bar = extract_html_attr(raw, "personal_toolbar_folder")
+                    let mut folder = BookmarkTreeNode::empty(BookmarkNodeKind::Folder);
+                    folder.created_unix =
+                        extract_html_attr(raw, "add_date").and_then(|v| v.parse::<u64>().ok());
+                    folder.updated_unix =
+                        extract_html_attr(raw, "last_modified").and_then(|v| v.parse::<u64>().ok());
+                    folder.is_bookmark_bar = extract_html_attr(raw, "personal_toolbar_folder")
                         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    pending_folder = Some(BookmarkTreeNode {
-                        kind: BookmarkNodeKind::Folder,
-                        title: String::new(),
-                        url: None,
-                        nickname: None,
-                        description: None,
-                        tags: Vec::new(),
-                        icon_only: false,
-                        custom_icon: None,
-                        created_unix: add_date,
-                        updated_unix: last_mod,
-                        is_bookmark_bar: is_bar,
-                        children: Vec::new(),
-                    });
+                    pending_folder = Some(folder);
                     in_h3 = true;
                     h3_buf.clear();
-                }
-                "a" => {
+                } else if name.eq_ignore_ascii_case("a") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                     let raw_href = extract_html_attr(raw, "href").map(html_unescape);
                     let href = match raw_href {
@@ -2661,10 +2634,6 @@ pub fn parse_netscape_html_tree_with_stats(
                         a_buf.clear();
                         continue;
                     }
-                    let add_date = extract_html_attr(raw, "add_date")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let last_mod = extract_html_attr(raw, "last_modified")
-                        .and_then(|v| v.parse::<u64>().ok());
                     let tags: Vec<String> = extract_html_attr(raw, "tags")
                         .map(|t| {
                             html_unescape(t)
@@ -2674,44 +2643,34 @@ pub fn parse_netscape_html_tree_with_stats(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let nickname = extract_html_attr(raw, "shortcuturl")
+                    let mut node = BookmarkTreeNode::empty(BookmarkNodeKind::Url);
+                    node.url = href;
+                    node.nickname = extract_html_attr(raw, "shortcuturl")
                         .map(html_unescape)
                         .filter(|s| !s.trim().is_empty());
-                    let custom_icon = extract_html_attr(raw, "icon")
+                    node.tags = normalize_tags(&tags);
+                    node.custom_icon = extract_html_attr(raw, "icon")
                         .or_else(|| extract_html_attr(raw, "icon_uri"))
                         .map(html_unescape)
                         .filter(|s| is_safe_bookmark_icon(s));
-
-                    current_a_node = Some(BookmarkTreeNode {
-                        kind: BookmarkNodeKind::Url,
-                        title: String::new(),
-                        url: href,
-                        nickname,
-                        description: None,
-                        tags: normalize_tags(&tags),
-                        icon_only: false,
-                        custom_icon,
-                        created_unix: add_date,
-                        updated_unix: last_mod,
-                        is_bookmark_bar: false,
-                        children: Vec::new(),
-                    });
+                    node.created_unix =
+                        extract_html_attr(raw, "add_date").and_then(|v| v.parse::<u64>().ok());
+                    node.updated_unix =
+                        extract_html_attr(raw, "last_modified").and_then(|v| v.parse::<u64>().ok());
+                    current_a_node = Some(node);
                     in_a = true;
                     a_buf.clear();
-                }
-                "dd" => {
+                } else if name.eq_ignore_ascii_case("dd") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                     in_dd = true;
                     dd_buf.clear();
-                }
-                "p" => {
+                } else if name.eq_ignore_ascii_case("p") {
                     // <p> terminates any open <DD>
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
                 }
-                _ => {}
-            },
-            HtmlToken::CloseTag { name } => match name.as_str() {
-                "h3" => {
+            }
+            HtmlToken::CloseTag { name } => {
+                if name.eq_ignore_ascii_case("h3") {
                     if in_h3 {
                         if let Some(ref mut pf) = pending_folder {
                             pf.title = html_unescape(h3_buf.trim());
@@ -2719,8 +2678,7 @@ pub fn parse_netscape_html_tree_with_stats(
                         in_h3 = false;
                         h3_buf.clear();
                     }
-                }
-                "a" => {
+                } else if name.eq_ignore_ascii_case("a") {
                     if in_a {
                         if let Some(mut node) = current_a_node.take() {
                             node.title = html_unescape(a_buf.trim());
@@ -2734,17 +2692,11 @@ pub fn parse_netscape_html_tree_with_stats(
                         in_a = false;
                         a_buf.clear();
                     }
-                }
-                "dd" => {
+                } else if name.eq_ignore_ascii_case("dd") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                }
-                "dl" => {
+                } else if name.eq_ignore_ascii_case("dl") {
                     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-                    if let Some(orphan) = pending_folder.take() {
-                        if let Some(top) = stack.last_mut() {
-                            top.push(orphan);
-                        }
-                    }
+                    flush_orphan(&mut pending_folder, &mut stack);
                     if stack.len() > 1 {
                         let children = stack.pop().unwrap_or_default();
                         if let Some(parent_list) = stack.last_mut() {
@@ -2758,8 +2710,7 @@ pub fn parse_netscape_html_tree_with_stats(
                         }
                     }
                 }
-                _ => {}
-            },
+            }
             HtmlToken::Text(txt) => {
                 if in_h3 {
                     h3_buf.push_str(txt);
@@ -2773,11 +2724,7 @@ pub fn parse_netscape_html_tree_with_stats(
     }
 
     flush_dd(&mut in_dd, &mut dd_buf, &mut pending_folder, &mut stack);
-    if let Some(orphan) = pending_folder.take() {
-        if let Some(top) = stack.last_mut() {
-            top.push(orphan);
-        }
-    }
+    flush_orphan(&mut pending_folder, &mut stack);
     while stack.len() > 1 {
         let children = stack.pop().unwrap_or_default();
         if let Some(parent_list) = stack.last_mut() {
