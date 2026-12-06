@@ -64,11 +64,13 @@ pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
         .wrapping_add(1);
     let lock = ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
-        *guard = Some(AdblockMirror {
-            shell_key: 0,
-            generation: gen,
-            engine: Arc::new(engine.clone()),
-        });
+        if guard.as_ref().is_none_or(|m| m.generation <= gen) {
+            *guard = Some(AdblockMirror {
+                shell_key: 0,
+                generation: gen,
+                engine: Arc::new(engine.clone()),
+            });
+        }
     }
 }
 
@@ -93,12 +95,18 @@ pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) 
         Err(_) => return,
     };
 
+    if ADBLOCK_GENERATION.load(Ordering::Acquire) != gen {
+        return;
+    }
+
     if let Ok(mut guard) = lock.write() {
-        *guard = Some(AdblockMirror {
-            shell_key,
-            generation: gen,
-            engine: fresh_engine,
-        });
+        if guard.as_ref().is_none_or(|m| m.generation <= gen) {
+            *guard = Some(AdblockMirror {
+                shell_key,
+                generation: gen,
+                engine: fresh_engine,
+            });
+        }
     }
 }
 
@@ -140,7 +148,7 @@ fn normalize_domain_label(raw: &str) -> String {
 fn is_localhost_or_loopback(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
     h.eq_ignore_ascii_case("localhost")
-        || h.ends_with(".localhost")
+        || h.to_ascii_lowercase().ends_with(".localhost")
         || h == "127.0.0.1"
         || h == "::1"
 }
@@ -148,6 +156,9 @@ fn is_localhost_or_loopback(host: &str) -> bool {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     let h = host.trim().trim_start_matches('.').trim_end_matches('.');
+    if domain.is_empty() {
+        return false;
+    }
     if h.len() == domain.len() {
         h.eq_ignore_ascii_case(domain)
     } else if h.len() > domain.len() {
@@ -450,6 +461,7 @@ pub(crate) fn build_shields_injection_script(
       }};
     }}
     var perturbCanvasClone = function(canvas) {{
+      if (typeof origGetImageData !== "function") return null;
       if (!canvas || !canvas.width || !canvas.height || canvas.width > 2048 || canvas.height > 2048) return null;
       var clone = document.createElement("canvas");
       clone.width = canvas.width;
@@ -623,12 +635,16 @@ pub(crate) fn evaluate_request(
         MIRROR_BLOCKED_DELTA.fetch_add(1, Ordering::Relaxed);
     }
 
-    if let Ok(mut guard) = lock.write() {
-        *guard = Some(AdblockMirror {
-            shell_key,
-            generation: gen,
-            engine: fresh_engine,
-        });
+    if ADBLOCK_GENERATION.load(Ordering::Acquire) == gen {
+        if let Ok(mut guard) = lock.write() {
+            if guard.as_ref().is_none_or(|m| m.generation <= gen) {
+                *guard = Some(AdblockMirror {
+                    shell_key,
+                    generation: gen,
+                    engine: fresh_engine,
+                });
+            }
+        }
     }
     decision
 }

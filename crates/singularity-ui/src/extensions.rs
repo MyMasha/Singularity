@@ -636,7 +636,19 @@ fn write_extension_meta(roaming_root: &Path, dir_id: &str, meta: &ExtensionMeta)
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{}.json", dir_id));
     if let Ok(json) = serde_json::to_string_pretty(meta) {
-        let _ = std::fs::write(&path, json);
+        let tmp = dir.join(format!(
+            ".{}.{}.{}.tmp",
+            dir_id,
+            std::process::id(),
+            random_hex_nonce()
+        ));
+        if std::fs::write(&tmp, json).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -648,6 +660,7 @@ pub fn save_extension_source_path(roaming_root: &Path, dir_id: &str, source_path
     let mut meta = read_extension_meta(roaming_root, dir_id);
     meta.source_path = Some(trimmed.to_string());
     write_extension_meta(roaming_root, dir_id, &meta);
+    invalidate_extensions_cache();
 }
 
 pub fn save_extension_runtime_id(roaming_root: &Path, dir_id: &str, runtime_id: &str) {
@@ -875,7 +888,13 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
             .collect();
         if subdirs.len() == 1 && subdirs[0].join("manifest.json").is_file() {
             let inner = &subdirs[0];
-            let entries: Vec<PathBuf> = std::fs::read_dir(inner)
+            let unwrap_tmp = dest_dir.join(format!(".__unwrap_{}", random_hex_nonce()));
+            let move_src = if std::fs::rename(inner, &unwrap_tmp).is_ok() {
+                unwrap_tmp
+            } else {
+                inner.clone()
+            };
+            let entries: Vec<PathBuf> = std::fs::read_dir(&move_src)
                 .ok()
                 .into_iter()
                 .flatten()
@@ -884,10 +903,13 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
                 .collect();
             for item in entries {
                 if let Some(fname) = item.file_name() {
-                    let _ = std::fs::rename(&item, dest_dir.join(fname));
+                    let target = dest_dir.join(fname);
+                    if target != item {
+                        let _ = std::fs::rename(&item, &target);
+                    }
                 }
             }
-            let _ = std::fs::remove_dir_all(inner);
+            let _ = std::fs::remove_dir_all(&move_src);
         }
     }
 
@@ -1611,14 +1633,17 @@ fn extract_concrete_host_from_pattern(raw: &str) -> Option<String> {
     if s.is_empty() || s == "<all_urls>" {
         return None;
     }
-    let after_scheme = if let Some((_, rest)) = s.split_once("://") {
-        rest
-    } else {
+    let (scheme, after_scheme) = s.split_once("://")?;
+    if !matches!(scheme, "*" | "http" | "https") {
         return None;
-    };
+    }
     let host_port = after_scheme.split('/').next().unwrap_or("");
     let host = host_port.split(':').next().unwrap_or("").trim();
-    let host = host.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.');
+    let host = host
+        .strip_prefix("*.")
+        .unwrap_or(host)
+        .trim_start_matches('.')
+        .trim_end_matches('.');
     if host.is_empty()
         || host.contains('*')
         || !host.contains('.')
@@ -2250,7 +2275,7 @@ fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
                 }
             }
             2 => {
-                let len = read_pb_varint(buf, &mut pos)? as usize;
+                let len = usize::try_from(read_pb_varint(buf, &mut pos)?).ok()?;
                 let end = pos.checked_add(len)?;
                 if end > buf.len() {
                     return None;
@@ -2291,7 +2316,7 @@ fn extract_all_pb_bytes_fields(buf: &[u8], target_field: u64) -> Option<Vec<&[u8
                 }
             }
             2 => {
-                let len = read_pb_varint(buf, &mut pos)? as usize;
+                let len = usize::try_from(read_pb_varint(buf, &mut pos)?).ok()?;
                 let end = pos.checked_add(len)?;
                 if end > buf.len() {
                     return None;
@@ -3207,6 +3232,20 @@ fn has_installed_extension_claiming_id(
             {
                 return true;
             }
+            if let Ok(raw_m) = std::fs::read_to_string(p.join("manifest.json")) {
+                if let Ok(mval) =
+                    serde_json::from_str::<serde_json::Value>(raw_m.trim_start_matches('\u{feff}'))
+                {
+                    if mval
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .and_then(chromium_id_from_public_key_b64)
+                        .is_some_and(|mid| mid.eq_ignore_ascii_case(claimed_id))
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -3333,15 +3372,34 @@ fn install_bytes_under_id_with_verified(
     let _ = std::fs::remove_dir_all(disabled_root.join(ext_id));
 
     if std::fs::rename(&stage_dir, &final_dir).is_err() {
-        copy_dir_recursive(&stage_dir, &final_dir, &mut 0)?;
+        if let Err(err) = copy_dir_recursive(&stage_dir, &final_dir, &mut 0) {
+            let _ = std::fs::remove_dir_all(&final_dir);
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
         let _ = std::fs::remove_dir_all(&stage_dir);
     }
 
+    invalidate_extensions_cache();
     parse_extension_dir(roaming_root, &final_dir, ext_id, true, pinned_ids)
         .ok_or_else(|| "Extension installed, but manifest.json could not be parsed.".to_string())
 }
 
+const MAX_EXTENSION_COPY_DEPTH: usize = 64;
+
 fn copy_dir_recursive(src: &Path, dst: &Path, total_bytes: &mut u64) -> Result<(), String> {
+    copy_dir_recursive_inner(src, dst, total_bytes, 0)
+}
+
+fn copy_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    total_bytes: &mut u64,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_EXTENSION_COPY_DEPTH {
+        return Err("Local extension directory nesting exceeds maximum depth.".into());
+    }
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed creating directory {}: {}", dst.display(), e))?;
     let entries = std::fs::read_dir(src)
@@ -3364,7 +3422,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, total_bytes: &mut u64) -> Result<(
         }
         let target = dst.join(&fname);
         if meta.is_dir() {
-            copy_dir_recursive(&path, &target, total_bytes)?;
+            copy_dir_recursive_inner(&path, &target, total_bytes, depth + 1)?;
         } else if meta.is_file() {
             *total_bytes = total_bytes.saturating_add(meta.len());
             if *total_bytes > MAX_EXTRACTED_BYTES {
@@ -3847,45 +3905,73 @@ pub fn install_from_local_path(
         }
     }
     if !same_target {
-        let _ = std::fs::remove_dir_all(&final_dir);
-        let _ = std::fs::remove_dir_all(disabled_root.join(&id));
+        if let (Ok(canon_src), Ok(canon_enabled_root)) = (
+            std::fs::canonicalize(&manifest_dir),
+            std::fs::canonicalize(&enabled_root),
+        ) {
+            if canon_enabled_root.starts_with(&canon_src) {
+                return Err(
+                    "Refusing to install an ancestor of the extensions directory into itself."
+                        .into(),
+                );
+            }
+        }
+
+        let staging_root = roaming_root.join(".ext-staging");
+        let _ = std::fs::create_dir_all(&staging_root);
+        let stage_dir = staging_root.join(format!("stage-{}-{}", id, random_hex_nonce()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
 
         if shared_parent {
             if let Err(err) = copy_manifest_and_referenced_files(
                 &manifest_dir,
                 &manifest_file,
                 &manifest,
-                &final_dir,
+                &stage_dir,
             ) {
-                let _ = std::fs::remove_dir_all(&final_dir);
+                let _ = std::fs::remove_dir_all(&stage_dir);
                 return Err(err);
             }
         } else {
             let mut copied = 0u64;
-            if let Err(err) = copy_dir_recursive(&manifest_dir, &final_dir, &mut copied) {
-                let _ = std::fs::remove_dir_all(&final_dir);
+            if let Err(err) = copy_dir_recursive(&manifest_dir, &stage_dir, &mut copied) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
                 if from_manifest_file {
                     // Fallback if user selected manifest.json inside a huge folder > 64 MiB
                     if let Err(err2) = copy_manifest_and_referenced_files(
                         &manifest_dir,
                         &manifest_file,
                         &manifest,
-                        &final_dir,
+                        &stage_dir,
                     ) {
-                        let _ = std::fs::remove_dir_all(&final_dir);
+                        let _ = std::fs::remove_dir_all(&stage_dir);
                         return Err(err2);
                     }
                 } else {
                     return Err(err);
                 }
-            } else if !final_dir.join("manifest.json").is_file() {
-                std::fs::copy(&manifest_file, final_dir.join("manifest.json"))
-                    .map_err(|e| format!("Failed writing manifest.json: {}", e))?;
+            } else if !stage_dir.join("manifest.json").is_file() {
+                if let Err(e) = std::fs::copy(&manifest_file, stage_dir.join("manifest.json")) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(format!("Failed writing manifest.json: {}", e));
+                }
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&final_dir);
+        let _ = std::fs::remove_dir_all(disabled_root.join(&id));
+        if std::fs::rename(&stage_dir, &final_dir).is_err() {
+            if let Err(err) = copy_dir_recursive(&stage_dir, &final_dir, &mut 0) {
+                let _ = std::fs::remove_dir_all(&final_dir);
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(err);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
         }
         save_extension_source_path(roaming_root, &id, &trimmed);
     }
 
+    invalidate_extensions_cache();
     parse_extension_dir(roaming_root, &final_dir, &id, true, pinned_ids)
         .ok_or_else(|| "Extension copied, but manifest.json is invalid.".to_string())
 }
@@ -4021,6 +4107,7 @@ pub fn set_extension_enabled(roaming_root: &Path, id: &str, enabled: bool) -> Re
     let _ = std::fs::remove_dir_all(&dst);
     std::fs::rename(&src, &dst)
         .map_err(|e| format!("Failed updating extension state: {}", e))?;
+    invalidate_extensions_cache();
     Ok(())
 }
 
@@ -4031,6 +4118,7 @@ pub fn remove_extension(roaming_root: &Path, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(enabled_extensions_dir(roaming_root).join(id));
     let _ = std::fs::remove_dir_all(disabled_extensions_dir(roaming_root).join(id));
     remove_extension_meta(roaming_root, id);
+    invalidate_extensions_cache();
     Ok(())
 }
 
@@ -4192,7 +4280,8 @@ pub fn parse_edge_addons_id(input: &str) -> Option<String> {
     if is_chrome_store_id(trimmed) {
         return Some(trimmed.to_ascii_lowercase());
     }
-    if !trimmed.to_ascii_lowercase().contains("microsoftedge.microsoft.com") {
+    let (_, host, _, _) = parse_web_origin(trimmed)?;
+    if host != "microsoftedge.microsoft.com" {
         return None;
     }
     parse_chrome_web_store_id(trimmed)
@@ -4375,8 +4464,43 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
             .map_err(|e| format!("Cannot read archive: {}", e))?;
         let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| format!("Invalid extension archive (.crx/.zip/.xpi): {}", e))?;
+        if archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err("Too many files inside extension archive.".to_string());
+        }
+        let manifest_entry_name = if archive.by_name("manifest.json").is_ok() {
+            "manifest.json".to_string()
+        } else {
+            let mut top_dirs: HashSet<String> = HashSet::new();
+            let mut candidate: Option<String> = None;
+            for i in 0..archive.len() {
+                if let Ok(ent) = archive.by_index(i) {
+                    if let Some(rel) = ent.enclosed_name() {
+                        let mut comps = rel.components();
+                        if let Some(Component::Normal(first)) = comps.next() {
+                            let first_str = first.to_string_lossy();
+                            if first_str.eq_ignore_ascii_case("__MACOSX") {
+                                continue;
+                            }
+                            top_dirs.insert(first_str.into_owned());
+                            if let (Some(Component::Normal(second)), None) =
+                                (comps.next(), comps.next())
+                            {
+                                if second.to_string_lossy() == "manifest.json" {
+                                    candidate = Some(ent.name().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if top_dirs.len() == 1 {
+                candidate.ok_or_else(|| "Archive does not contain a root manifest.json".to_string())?
+            } else {
+                return Err("Archive does not contain a root manifest.json".to_string());
+            }
+        };
         let mf = archive
-            .by_name("manifest.json")
+            .by_name(&manifest_entry_name)
             .map_err(|_| "Archive does not contain a root manifest.json".to_string())?;
         read_reader_bounded_utf8(
             mf,
@@ -4686,13 +4810,13 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
                     if let (Some(version), Some(codebase_raw)) =
                         (extract_attr(uc_tag, "version"), extract_attr(uc_tag, "codebase"))
                     {
-                        let codebase = codebase_raw.trim();
+                        let codebase_decoded = decode_xml_char_entities(codebase_raw.trim());
+                        let codebase = codebase_decoded.trim();
                         let sha256 = extract_attr(uc_tag, "hash_sha256")
                             .or_else(|| extract_attr(uc_tag, "fp"));
-                        if !app_id.is_empty()
-                            && codebase.starts_with("https://")
-                            && codebase.len() > "https://".len()
-                        {
+                        let valid_https = crate::winhttp_client::parse_http_url_parts(codebase)
+                            .is_ok_and(|p| p.is_https);
+                        if !app_id.is_empty() && valid_https {
                             out.push(ExtensionUpdateAvailable {
                                 id: app_id.to_string(),
                                 version: version.to_string(),
