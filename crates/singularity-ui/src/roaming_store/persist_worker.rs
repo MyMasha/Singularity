@@ -37,6 +37,7 @@ pub(super) struct PersistQueueState {
     file_invalidation_gen: HashMap<PathBuf, u64>,
     in_flight: usize,
     flush_requested: bool,
+    worker_alive: bool,
     generation: u64,
     flushed_generation: u64,
 }
@@ -97,13 +98,14 @@ impl ProfilePersistWorker {
                     file_invalidation_gen: HashMap::new(),
                     in_flight: 0,
                     flush_requested: false,
+                    worker_alive: true,
                     generation: 0,
                     flushed_generation: 0,
                 }),
                 wake_cond: Condvar::new(),
                 done_cond: Condvar::new(),
             };
-            let _ = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name("singularity-io-persist".into())
                 .spawn(|| {
                     // Wait until OnceLock initialization completes, then loop forever draining
@@ -418,7 +420,9 @@ impl ProfilePersistWorker {
                                     write_backup,
                                 } => {
                                     if let Some(parent) = path.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
+                                        if !parent.as_os_str().is_empty() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
                                     }
                                     if !file_bytes_equal(&path, &bytes) {
                                         let _ = atomic_write(&path, &bytes);
@@ -431,7 +435,9 @@ impl ProfilePersistWorker {
                                     }
                                 }
                                 PendingFileWrite::CustomSave(save_fn) => {
-                                    save_fn();
+                                    let _ = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(save_fn),
+                                    );
                                 }
                             }
                         }
@@ -454,6 +460,10 @@ impl ProfilePersistWorker {
                         w.done_cond.notify_all();
                     }
                 });
+            if spawn_res.is_err() {
+                let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.worker_alive = false;
+            }
             worker
         })
     }
@@ -701,6 +711,9 @@ impl ProfilePersistWorker {
 
     pub(super) fn flush_now(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.worker_alive {
+            return;
+        }
         let target = st.generation;
         if st.is_queues_empty() && st.in_flight == 0 && st.flushed_generation >= target {
             return;

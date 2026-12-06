@@ -114,7 +114,11 @@ pub(super) fn handle(
         }
         "/api/palette/query" => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
-            let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, 200);
             let cmds: Vec<_> = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 shell
@@ -430,6 +434,7 @@ pub(super) fn handle(
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
+                        .take(2048)
                         .filter_map(|p| {
                             let x = p.get(0).and_then(|n| n.as_f64())?;
                             let y = p.get(1).and_then(|n| n.as_f64())?;

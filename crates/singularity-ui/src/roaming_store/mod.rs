@@ -2043,6 +2043,7 @@ impl RoamingSingularityStore {
         // Drain queued async writes first so no background task commits stale ciphertext encrypted
         // under the previous master key after rotation completes.
         self.flush_async_persistence();
+        let _ = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
 
         let _guard = MASTER_KEY_INIT_LOCK
             .lock()
@@ -2128,7 +2129,16 @@ impl RoamingSingularityStore {
         #[cfg(not(target_os = "windows"))]
         {
             let key_path = self.root_dir.join("master.key");
-            if key_path.exists() {
+            let key_meta = std::fs::symlink_metadata(&key_path).ok();
+            if let Some(ref meta) = key_meta {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!(
+                        "Refusing non-regular master.key during rotation at {}",
+                        key_path.display()
+                    ));
+                }
+            }
+            if key_meta.is_some() {
                 let encoded_key = encode_unix_sealed_master_key(&self.root_dir, &new_key)?;
                 let old_key_bytes = std::fs::read(&key_path).ok();
                 atomic_write(&key_path, &encoded_key)?;
@@ -2390,7 +2400,7 @@ impl RoamingSingularityStore {
         }
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let _ = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
@@ -2434,6 +2444,10 @@ impl RoamingSingularityStore {
                     || existing.http_only != rec.http_only
                     || existing.secure != rec.secure
                     || existing.path != rec.path
+                    || existing.provider != rec.provider
+                    || existing.domain != rec.domain
+                    || existing.token_name != rec.token_name
+                    || existing.kind != rec.kind
                     || rec.updated_unix > existing.updated_unix
                 {
                     let id = rec.id.clone();
@@ -2454,7 +2468,7 @@ impl RoamingSingularityStore {
                 changed += 1;
             }
         }
-        if changed > 0 || had_pending {
+        if changed > 0 || disk_needs_rewrite || had_pending {
             self.write_tokens_unlocked()?;
         }
         Ok(changed)
@@ -2472,7 +2486,7 @@ impl RoamingSingularityStore {
     ) -> Result<usize, String> {
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let _ = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
@@ -2523,6 +2537,10 @@ impl RoamingSingularityStore {
                     || existing.http_only != rec.http_only
                     || existing.secure != rec.secure
                     || existing.path != rec.path
+                    || existing.provider != rec.provider
+                    || existing.domain != rec.domain
+                    || existing.token_name != rec.token_name
+                    || existing.kind != rec.kind
                     || rec.updated_unix > existing.updated_unix
                 {
                     let id = rec.id.clone();
@@ -2544,7 +2562,7 @@ impl RoamingSingularityStore {
             }
         }
 
-        if changed > 0 || had_pending {
+        if changed > 0 || disk_needs_rewrite || had_pending {
             self.write_tokens_unlocked()?;
         }
         Ok(changed)
@@ -2555,7 +2573,7 @@ impl RoamingSingularityStore {
     pub fn remove_tokens_by_provider_or_id(&mut self, target: &str) -> Result<usize, String> {
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
         let before = self.tokens.sessions.len();
         let mut removed_entries: Vec<(String, u64)> = Vec::new();
         if target.eq_ignore_ascii_case("ALL") {
@@ -2579,7 +2597,7 @@ impl RoamingSingularityStore {
             self.record_deleted_token_id(id, ts);
         }
         let removed = before.saturating_sub(self.tokens.sessions.len());
-        if removed > 0 || had_pending {
+        if removed > 0 || disk_needs_rewrite || had_pending {
             self.write_tokens_unlocked()?;
         }
         // Always purge any pre-update backup snapshot when explicitly removing tokens so deleted
@@ -2591,7 +2609,7 @@ impl RoamingSingularityStore {
     pub fn clear_all_tokens(&mut self) -> Result<(), String> {
         profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        self.merge_disk_tokens_unlocked();
+        let _ = self.merge_disk_tokens_unlocked();
         let removed_entries: Vec<(String, u64)> = self
             .tokens
             .sessions
@@ -2696,7 +2714,9 @@ impl InterProcessFileLock {
         }
 
         if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -2891,9 +2911,11 @@ struct InterProcessFileLock {
 impl InterProcessFileLock {
     fn acquire(lock_path: &Path) -> Result<Self, String> {
         if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!("Failed creating lock directory {}: {}", parent.display(), e)
-            })?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed creating lock directory {}: {}", parent.display(), e)
+                })?;
+            }
         }
 
         let intra_guard = OwnedIntraProcessLock::lock(lock_path);
@@ -3149,7 +3171,9 @@ fn encode_tokens_envelope(
         xnonce_base64: BASE64.encode(nonce_bytes),
         ciphertext_base64: BASE64.encode(&ciphertext),
     };
-    let mut encoded = Vec::with_capacity(160 + (ciphertext.len() * 4 / 3) + 16);
+    let mut encoded = Vec::with_capacity(
+        176usize.saturating_add(ciphertext.len().saturating_mul(4) / 3),
+    );
     serde_json::to_writer(&mut encoded, &env)
         .map_err(|e| format!("Envelope serialization error: {}", e))?;
     Ok(encoded)
@@ -3175,10 +3199,23 @@ fn write_tokens_encoded_with_backup(root_dir: &Path, encoded: &[u8]) -> Result<(
     Ok(())
 }
 
+const MAX_TOKENS_ENVELOPE_BYTES: u64 = 32 * 1024 * 1024;
+
 fn load_encrypted_tokens_from_path(
     path: &Path,
     master_key: &[u8; 32],
 ) -> Result<RoamingTokensPlaintext, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular tokens file at {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_TOKENS_ENVELOPE_BYTES {
+        return Err("tokens.enc exceeds maximum allowed size".into());
+    }
     let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let env: EncryptedTokensEnvelope =
         serde_json::from_slice(&raw).map_err(|_| "Invalid tokens.enc envelope".to_string())?;
@@ -3233,7 +3270,7 @@ fn load_encrypted_tokens_unlocked(
     let mut saw_any = false;
     let mut first_err: Option<String> = None;
     for path in &candidates {
-        if !path.is_file() {
+        if std::fs::symlink_metadata(path).is_err() {
             continue;
         }
         saw_any = true;
@@ -3326,12 +3363,16 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file created with
 /// `0o600` permissions on Unix (preventing TOCTOU permission windows and concurrent temp collisions).
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("singularity");
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("Invalid atomic_write target path: {}", target.display()))?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let mut rnd = [0u8; 8];
     OsRng.fill_bytes(&mut rnd);
     let tmp = parent.join(format!(
@@ -3377,11 +3418,20 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Atomically creates `target` ONLY if it does not already exist.
 /// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another thread/process won the race.
 fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("singularity");
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Invalid atomic_write_create_new target path: {}",
+                target.display()
+            )
+        })?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let mut rnd = [0u8; 8];
     OsRng.fill_bytes(&mut rnd);
     let tmp = parent.join(format!(
@@ -3429,30 +3479,35 @@ fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> 
         Err(_) => {
             // Fallback for filesystems without hard-link support (e.g., FAT32/exFAT)
             let _ = std::fs::remove_file(&tmp);
-            let direct = (|| -> std::io::Result<()> {
+            let open_res = {
                 #[cfg(unix)]
-                let mut f = {
+                {
                     use std::os::unix::fs::OpenOptionsExt;
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .mode(0o600)
-                        .open(target)?
-                };
+                        .open(target)
+                }
                 #[cfg(not(unix))]
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(target)?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-                Ok(())
-            })();
-            match direct {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(format!("Failed creating {}: {}", target.display(), e)),
+                {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(target)
+                }
+            };
+            let mut f = match open_res {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => return Err(format!("Failed creating {}: {}", target.display(), e)),
+            };
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(target);
+                return Err(format!("Failed creating {}: {}", target.display(), e));
             }
+            Ok(true)
         }
     }
 }
