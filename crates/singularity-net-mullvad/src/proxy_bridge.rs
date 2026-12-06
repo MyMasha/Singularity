@@ -936,7 +936,7 @@ fn compile_pattern(pattern: &str) -> CompiledPattern {
         let Some(net_ip) = parse_host_ip(net_str.trim()) else {
             return CompiledPattern::Never;
         };
-        return match normalize_ip(net_ip) {
+        return match net_ip {
             IpAddr::V4(net_v4) if prefix_len <= 32 => {
                 let mask = if prefix_len == 0 {
                     0u32
@@ -949,6 +949,20 @@ fn compile_pattern(pattern: &str) -> CompiledPattern {
                 })
             }
             IpAddr::V6(net_v6) if prefix_len <= 128 => {
+                if let Some(mapped_v4) = net_v6.to_ipv4_mapped() {
+                    if prefix_len >= 96 {
+                        let v4_prefix = prefix_len - 96;
+                        let mask = if v4_prefix == 0 {
+                            0u32
+                        } else {
+                            !0u32 << (32 - v4_prefix)
+                        };
+                        return CompiledPattern::Linear(CompiledMatcher::CidrV4 {
+                            net: u32::from(mapped_v4) & mask,
+                            mask,
+                        });
+                    }
+                }
                 let mask = if prefix_len == 0 {
                     0u128
                 } else {
@@ -1383,9 +1397,17 @@ impl LoopbackProxyBridge {
         self.state.running.store(true, Ordering::SeqCst);
 
         let shared = Arc::clone(&self.state);
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name(format!("singularity-loopback-proxy-{}", port))
-            .spawn(move || accept_loop(listener, shared))?;
+            .spawn(move || accept_loop(listener, shared))
+        {
+            Ok(h) => h,
+            Err(e) => {
+                self.state.running.store(false, Ordering::SeqCst);
+                self.state.bound_port.store(0, Ordering::SeqCst);
+                return Err(ProxyBridgeError::BindFailed(e));
+            }
+        };
         self.accept_thread = Some(handle);
         Ok(port)
     }
@@ -2319,6 +2341,13 @@ fn dial_upstream(
             socks5h_port,
             stream_isolation_key,
         } => {
+            if !is_valid_proxy_host(socks5h_host) || *socks5h_port == 0 {
+                state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid Tor SOCKS5h proxy host or port (fail-closed)",
+                ));
+            }
             let auth = Some((stream_isolation_key.as_str(), stream_isolation_key.as_str()));
             dial_via_upstream_socks5h(socks5h_host, *socks5h_port, auth, dest_host, dest_port)
         }
@@ -2337,13 +2366,11 @@ fn dial_upstream(
                 })?;
 
             if profile.should_bypass(dest_host) {
-                return dial_direct_checked(&state.kill_switch, dest_host, dest_port);
+                return dial_direct_checked(state, dest_host, dest_port);
             }
 
             match &profile.config.mode {
-                ProxyMode::Direct => {
-                    dial_direct_checked(&state.kill_switch, dest_host, dest_port)
-                }
+                ProxyMode::Direct => dial_direct_checked(state, dest_host, dest_port),
                 ProxyMode::System => {
                     state.blocked_requests.fetch_add(1, Ordering::Relaxed);
                     Err(io::Error::new(
@@ -2412,21 +2439,23 @@ fn dial_upstream(
                 ))
             }
         }
-        RouteDecision::BypassDirect { .. } => {
-            dial_direct_checked(&state.kill_switch, dest_host, dest_port)
-        }
+        RouteDecision::BypassDirect { .. } => dial_direct_checked(state, dest_host, dest_port),
     }
 }
 
 fn dial_direct_checked(
-    kill_switch: &AtomicSocketKillSwitch,
+    state: &BridgeSharedState,
     dest_host: &str,
     dest_port: u16,
 ) -> io::Result<TcpStream> {
+    let kill_switch = &state.kill_switch;
     if kill_switch.is_block_lan_rfc1918() {
         let verified_ips = kill_switch
             .authorize_outbound_host_and_dns(dest_host, dest_port)
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+            .map_err(|e| {
+                state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())
+            })?;
         let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "No resolved addresses");
         for ip in verified_ips {
             let addr = SocketAddr::new(ip, dest_port);
@@ -2476,6 +2505,27 @@ fn is_relay_permitted(state: &BridgeSharedState) -> bool {
     true
 }
 
+fn connect_proxy_tcp(proxy_host: &str, proxy_port: u16) -> io::Result<TcpStream> {
+    let trimmed = proxy_host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, proxy_port);
+        return TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT);
+    }
+    let mut last_err =
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "Upstream proxy unresolvable");
+    for addr in (unbracketed, proxy_port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 /// Outbound SOCKS5h client handshake (RFC 1928 + optional RFC 1929) always transmitting hostnames
 /// as `ATYP = 0x03` so `.onion` and proxied DNS names NEVER resolve locally.
 fn dial_via_upstream_socks5h(
@@ -2491,11 +2541,8 @@ fn dial_via_upstream_socks5h(
             "Invalid destination host or port for upstream SOCKS5h",
         ));
     }
-    let addr = (proxy_host, proxy_port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "Upstream proxy unresolvable"))?;
-    dial_via_upstream_socks5h_addr(addr, credentials, dest_host, dest_port)
+    let stream = connect_proxy_tcp(proxy_host, proxy_port)?;
+    handshake_upstream_socks5h_stream(stream, credentials, dest_host, dest_port)
 }
 
 fn dial_via_upstream_socks5h_addr(
@@ -2510,7 +2557,16 @@ fn dial_via_upstream_socks5h_addr(
             "Invalid destination host or port for upstream SOCKS5h",
         ));
     }
-    let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
+    let stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
+    handshake_upstream_socks5h_stream(stream, credentials, dest_host, dest_port)
+}
+
+fn handshake_upstream_socks5h_stream(
+    mut stream: TcpStream,
+    credentials: Option<(&str, &str)>,
+    dest_host: &str,
+    dest_port: u16,
+) -> io::Result<TcpStream> {
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -2656,11 +2712,7 @@ fn dial_via_upstream_http_connect(
             "Invalid destination host or port for upstream HTTP CONNECT",
         ));
     }
-    let addr = (proxy_host, proxy_port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "Upstream HTTP proxy unresolvable"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
+    let mut stream = connect_proxy_tcp(proxy_host, proxy_port)?;
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -2730,11 +2782,7 @@ fn dial_via_upstream_socks4a(
             "Invalid control or NUL byte in upstream SOCKS4a user_id",
         ));
     }
-    let addr = (proxy_host, proxy_port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "Upstream SOCKS4 proxy unresolvable"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
+    let mut stream = connect_proxy_tcp(proxy_host, proxy_port)?;
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -3006,7 +3054,18 @@ fn relay_bidirectional(
                 }
                 continue;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if c2u_blocked_since.is_some() || u2c_blocked_since.is_some() {
+                    let now = Instant::now();
+                    if c2u_blocked_since
+                        .is_some_and(|t| now.saturating_duration_since(t) >= HANDSHAKE_TIMEOUT)
+                        || u2c_blocked_since
+                            .is_some_and(|t| now.saturating_duration_since(t) >= HANDSHAKE_TIMEOUT)
+                    {
+                        break;
+                    }
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -3468,28 +3527,47 @@ fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
         return false;
     };
 
-    match (normalize_ip(ip), normalize_ip(net_ip)) {
-        (IpAddr::V4(host_v4), IpAddr::V4(net_v4)) => {
-            if prefix_len > 32 {
-                return false;
+    let norm_host = normalize_ip(ip);
+    match net_ip {
+        IpAddr::V4(net_v4) if prefix_len <= 32 => match norm_host {
+            IpAddr::V4(host_v4) => {
+                let mask = if prefix_len == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                (u32::from(host_v4) & mask) == (u32::from(net_v4) & mask)
             }
-            let mask = if prefix_len == 0 {
-                0u32
-            } else {
-                !0u32 << (32 - prefix_len)
-            };
-            (u32::from(host_v4) & mask) == (u32::from(net_v4) & mask)
-        }
-        (IpAddr::V6(host_v6), IpAddr::V6(net_v6)) => {
-            if prefix_len > 128 {
-                return false;
+            _ => false,
+        },
+        IpAddr::V6(net_v6) if prefix_len <= 128 => {
+            if let Some(mapped_v4) = net_v6.to_ipv4_mapped() {
+                if prefix_len >= 96 {
+                    let v4_prefix = prefix_len - 96;
+                    return match norm_host {
+                        IpAddr::V4(host_v4) => {
+                            let mask = if v4_prefix == 0 {
+                                0u32
+                            } else {
+                                !0u32 << (32 - v4_prefix)
+                            };
+                            (u32::from(host_v4) & mask) == (u32::from(mapped_v4) & mask)
+                        }
+                        _ => false,
+                    };
+                }
             }
-            let mask = if prefix_len == 0 {
-                0u128
-            } else {
-                !0u128 << (128 - prefix_len)
-            };
-            (u128::from(host_v6) & mask) == (u128::from(net_v6) & mask)
+            match norm_host {
+                IpAddr::V6(host_v6) => {
+                    let mask = if prefix_len == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix_len)
+                    };
+                    (u128::from(host_v6) & mask) == (u128::from(net_v6) & mask)
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -3501,8 +3579,15 @@ fn split_host_and_port(input: &str) -> (&str, Option<u16>) {
         if let Some(end) = rest.find(']') {
             let host = &rest[..end];
             let tail = &rest[end + 1..];
-            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (host, port);
+            if tail.is_empty() {
+                return (host, None);
+            }
+            if let Some(port_str) = tail.strip_prefix(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return (host, Some(port));
+                }
+            }
+            return (s, None);
         }
     }
     let colon_count = s.bytes().filter(|&b| b == b':').count();
@@ -4856,5 +4941,67 @@ mod tests {
         assert_eq!(bridge.bytes_received(), TOTAL_BYTES as u64);
 
         bridge.stop();
+    }
+
+    #[test]
+    fn regression_bracketed_ipv6_tail_validation_mapped_cidr_parity_and_proxy_connect() {
+        // 1. Malformed bracketed IPv6 tails must be rejected by PAC URL & host parsing
+        for bad_pac in [
+            "https://[::1]evil/wpad.dat",
+            "https://[::1]:99999/wpad.dat",
+            "https://[::1]:abc/wpad.dat",
+            "https://[::1]:0/wpad.dat",
+        ] {
+            let pac = ProxyProfileConfig::pac(bad_pac, None);
+            assert!(
+                pac.validate().is_err(),
+                "Expected malformed bracketed IPv6 PAC URL '{bad_pac}' to be rejected"
+            );
+        }
+        assert!(ProxyProfileConfig::pac("https://[::1]:8443/wpad.dat", None)
+            .validate()
+            .is_ok());
+
+        // ParsedHost must not spoof ::1 when garbage follows ']'
+        let bad_host = ParsedHost::parse("[::1]evil");
+        assert!(bad_host.ip.is_none());
+        assert!(!host_matches_pattern("[::1]evil", "::1"));
+
+        // 2. IPv4-mapped IPv6 CIDR (::ffff:192.168.0.0/112) matches identically in compiled and uncompiled matchers
+        let cfg = ProxyProfileConfig::manual(
+            ProxyScheme::Socks5h,
+            "127.0.0.1",
+            1080,
+            true,
+            None,
+            None,
+            vec!["::ffff:192.168.0.0/112".into()],
+        );
+        assert!(cfg.validate().is_ok());
+        let compiled = CompiledProxyProfile::compile(cfg.clone());
+        for (h, expected) in [
+            ("192.168.42.1", true),
+            ("::ffff:192.168.42.1", true),
+            ("192.169.0.1", false),
+            ("10.0.0.1", false),
+        ] {
+            assert_eq!(cfg.should_bypass(h), expected, "uncompiled mismatch for {h}");
+            assert_eq!(compiled.should_bypass(h), expected, "compiled mismatch for {h}");
+        }
+
+        // 3. connect_proxy_tcp connects cleanly to bracketed IPv6 loopback `[::1]` when IPv6 is available
+        if let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let port = listener.local_addr().unwrap().port();
+            let accept_handle = thread::spawn(move || {
+                let _ = listener.accept();
+            });
+            let conn = connect_proxy_tcp("[::1]", port);
+            assert!(
+                conn.is_ok(),
+                "connect_proxy_tcp must support bracketed IPv6 '[::1]', got: {:?}",
+                conn.err()
+            );
+            let _ = accept_handle.join();
+        }
     }
 }

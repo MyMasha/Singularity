@@ -119,7 +119,23 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
         let seg = v6.segments();
         let is_ula = (seg[0] & 0xfe00) == 0xfc00;
         let is_ll = (seg[0] & 0xffc0) == 0xfe80;
-        if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_ll {
+        let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+        let is_siit = seg[0..6] == [0, 0, 0, 0, 0xffff, 0];
+        let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+            || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+        let is_6to4 = seg[0] == 0x2002;
+        let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || is_ula
+            || is_ll
+            || is_site_local
+            || is_siit
+            || is_nat64
+            || is_6to4
+            || is_teredo
+        {
             return None;
         }
         if seg[0..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0) {
@@ -171,6 +187,7 @@ fn sanitize_os_artwork_url(raw: &str) -> Option<String> {
         let is_ll = a == 169 && b == 254;
         let is_cgnat = a == 100 && (64..=127).contains(&b);
         if a == 0
+            || a >= 240
             || v4.is_loopback()
             || v4.is_unspecified()
             || v4.is_multicast()
@@ -248,6 +265,26 @@ impl TabMediaSession {
         scrub_private: bool,
         force_scrub_all: bool,
     ) -> OsTransportMetadata {
+        let duration_sec = if self.duration_sec.is_finite() {
+            self.duration_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let position_sec = if self.position_sec.is_finite() {
+            if duration_sec > 0.0 {
+                self.position_sec.clamp(0.0, duration_sec)
+            } else {
+                self.position_sec.max(0.0)
+            }
+        } else {
+            0.0
+        };
+        let playback_rate = if self.playback_rate.is_finite() {
+            self.playback_rate.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+
         let should_scrub = force_scrub_all || (scrub_private && self.is_private);
         if should_scrub {
             OsTransportMetadata {
@@ -262,9 +299,9 @@ impl TabMediaSession {
                 artwork_url: None,
                 origin: None,
                 is_playing: self.is_playing,
-                duration_sec: self.duration_sec,
-                position_sec: self.position_sec,
-                playback_rate: self.playback_rate,
+                duration_sec,
+                position_sec,
+                playback_rate,
                 metadata_scrubbed: true,
             }
         } else {
@@ -279,9 +316,9 @@ impl TabMediaSession {
                     .and_then(sanitize_os_artwork_url),
                 origin: Some(sanitize_metadata_text(&self.origin, MAX_METADATA_FIELD_LEN)),
                 is_playing: self.is_playing,
-                duration_sec: self.duration_sec,
-                position_sec: self.position_sec,
-                playback_rate: self.playback_rate,
+                duration_sec,
+                position_sec,
+                playback_rate,
                 metadata_scrubbed: false,
             }
         }
@@ -584,11 +621,21 @@ impl MediaSessionRegistry {
                 MediaControlAction::SeekDelta(delta) => {
                     if delta.is_finite() {
                         let next = session.position_sec + delta;
-                        session.position_sec = if session.duration_sec > 0.0 {
-                            next.clamp(0.0, session.duration_sec)
+                        if next.is_finite() {
+                            session.position_sec = if session.duration_sec > 0.0 {
+                                next.clamp(0.0, session.duration_sec)
+                            } else {
+                                next.max(0.0)
+                            };
+                        } else if next.is_sign_positive() {
+                            session.position_sec = if session.duration_sec > 0.0 {
+                                session.duration_sec
+                            } else {
+                                f64::MAX
+                            };
                         } else {
-                            next.max(0.0)
-                        };
+                            session.position_sec = 0.0;
+                        }
                     }
                 }
                 MediaControlAction::NextTrack | MediaControlAction::PrevTrack => {
@@ -812,5 +859,46 @@ mod tests {
                 utf8_input
             );
         }
+    }
+
+    #[test]
+    fn regression_artwork_ssrf_ipv6_transition_seek_overflow_and_direct_float_sanitization() {
+        for bad_url in [
+            "https://[::ffff:0:127.0.0.1]/cover.png",
+            "https://[fec0::1]/cover.png",
+            "https://[64:ff9b::127.0.0.1]/cover.png",
+            "https://[64:ff9b:1::10.0.0.1]/cover.png",
+            "https://[2002:7f00:0001::1]/cover.png",
+            "https://[2001:0::1]/cover.png",
+            "https://240.0.0.1/cover.png",
+        ] {
+            let mut s = TabMediaSession::new(7, "Track", "https://music.example");
+            s.artwork_url = Some(bad_url.to_string());
+            assert!(
+                s.to_os_transport_metadata(false, false).artwork_url.is_none(),
+                "Expected SSRF artwork URL to be stripped: {bad_url}"
+            );
+        }
+
+        // Direct to_os_transport_metadata must sanitize NaN/Inf numeric fields
+        let mut bad_floats = TabMediaSession::new(8, "Track", "https://music.example");
+        bad_floats.duration_sec = f64::NAN;
+        bad_floats.position_sec = f64::INFINITY;
+        bad_floats.playback_rate = f64::NAN;
+        let meta = bad_floats.to_os_transport_metadata(false, false);
+        assert_eq!(meta.duration_sec, 0.0);
+        assert_eq!(meta.position_sec, 0.0);
+        assert_eq!(meta.playback_rate, 1.0);
+
+        // SeekDelta overflow must stay finite
+        let mut reg = MediaSessionRegistry::new();
+        let mut live = TabMediaSession::new(9, "Live", "https://live.example");
+        live.position_sec = f64::MAX;
+        live.duration_sec = 0.0;
+        reg.register_or_update(live);
+        let updated = reg
+            .dispatch_action(Some(9), MediaControlAction::SeekDelta(f64::MAX))
+            .unwrap();
+        assert!(updated.position_sec.is_finite());
     }
 }

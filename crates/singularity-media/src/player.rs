@@ -417,7 +417,13 @@ impl OledMediaPlayer {
 
     /// Advances playback clock by `delta_sec * playback_speed` when playing, applying A-B loop wrap.
     pub fn advance_playback(&mut self, delta_sec: f64) -> f64 {
+        let cur = if self.current_time_sec.is_finite() {
+            self.current_time_sec.max(0.0)
+        } else {
+            0.0
+        };
         if !self.is_playing || !delta_sec.is_finite() || delta_sec <= 0.0 {
+            self.current_time_sec = cur;
             return self.current_time_sec;
         }
         let max_dur = if self.duration_sec.is_finite() {
@@ -425,8 +431,12 @@ impl OledMediaPlayer {
         } else {
             0.0
         };
-        self.current_time_sec =
-            (self.current_time_sec + delta_sec * self.playback_speed).clamp(0.0, max_dur);
+        let speed = if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        self.current_time_sec = (cur + delta_sec * speed).clamp(0.0, max_dur);
         self.check_ab_loop_wrap();
         self.current_time_sec
     }
@@ -1212,5 +1222,23 @@ Dialogue: 0,0:00:02.00,0:00:05.00,Sign,,0,0,0,,Intro\hCard
             clean_ass_dialogue_text(r"こんにちは{unclosed\N世界\h✨"),
             "こんにちは{unclosed\n世界 ✨"
         );
+    }
+
+    #[test]
+    fn regression_advance_playback_sanitizes_nan_and_negative_speed() {
+        let mut player = OledMediaPlayer {
+            is_playing: true,
+            duration_sec: 100.0,
+            current_time_sec: f64::NAN,
+            playback_speed: f64::NAN,
+            ..Default::default()
+        };
+        let t = player.advance_playback(5.0);
+        assert!(t.is_finite());
+        assert!((t - 5.0).abs() < 1e-9);
+
+        player.playback_speed = -2.0;
+        let t2 = player.advance_playback(10.0);
+        assert!(t2 > t, "Negative speed must clamp to 0.1x, not rewind: {t2}");
     }
 }

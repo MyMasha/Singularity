@@ -648,7 +648,12 @@ impl ReadAloudSession {
         let total_raw_words = *self.raw_word_prefix.last().unwrap_or(&0);
         let future_words = total_raw_words.saturating_sub(self.raw_word_prefix[cur_idx + 1]);
         let total_rem_words = (current_rem + future_words) as f64;
-        let words_per_sec = (160.0 / 60.0) * (self.config.rate.clamp(TTS_MIN_RATE, TTS_MAX_RATE) as f64);
+        let rate = if self.config.rate.is_finite() {
+            self.config.rate.clamp(TTS_MIN_RATE, TTS_MAX_RATE)
+        } else {
+            1.0
+        };
+        let words_per_sec = (160.0 / 60.0) * (rate as f64);
         total_rem_words / words_per_sec
     }
 
@@ -889,5 +894,13 @@ mod tests {
         assert_eq!(session.progress().progress_ratio, 1.0);
         assert_eq!(session.estimated_remaining_seconds(), 0.0);
         reference_check(&session);
+    }
+
+    #[test]
+    fn regression_estimated_remaining_seconds_guards_nan_rate() {
+        let mut session = ReadAloudSession::from_text("Hello world from Singularity.", TtsConfig::default());
+        session.config_mut().rate = f32::NAN;
+        let rem = session.estimated_remaining_seconds();
+        assert!(rem.is_finite() && rem > 0.0);
     }
 }
