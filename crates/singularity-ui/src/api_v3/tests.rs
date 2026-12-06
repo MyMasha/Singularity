@@ -3111,6 +3111,287 @@ mod bug21_sync_persistence_tests {
         assert!(script.contains("new Event(\"change\""));
         assert!(script.contains("\"https://github.com\""));
     }
+
+    #[test]
+    fn test_zone10_flags_policy_enforcement_and_option_index_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-zone10-flags-policy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        let policy_json = r#"{
+            "flags.strict-origin-isolation": {
+                "value": 1,
+                "enforcement": "Mandatory"
+            }
+        }"#;
+        let loaded = sh
+            .policy
+            .load_json_str(
+                policy_json,
+                singularity_settings_registry::PolicySource::LinuxManagedJson,
+                singularity_settings_registry::PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("load mandatory flag policy");
+        assert_eq!(loaded, 1);
+        sh.policy.enforce_on_flags_store(&mut sh.flags);
+        let enforced_idx = sh.flags.get("strict-origin-isolation").unwrap().current_index;
+        assert_eq!(enforced_idx, 1);
+
+        let shell = Arc::new(Mutex::new(sh));
+        let params = HashMap::new();
+
+        // 1. Attempting to override mandatory policy-locked flag via /api/flags/set MUST fail with 403
+        let req_locked = make_req(
+            "POST",
+            "/api/flags/set",
+            Some(serde_json::json!({
+                "id": "strict-origin-isolation",
+                "option_index": 2
+            })),
+        );
+        let resp_locked =
+            try_handle_v3_route(&req_locked, &params, &shell).expect("flags/set handled");
+        assert_eq!(resp_locked.status, "403 Forbidden");
+        assert_eq!(
+            shell
+                .lock()
+                .unwrap()
+                .flags
+                .get("strict-origin-isolation")
+                .unwrap()
+                .current_index,
+            1
+        );
+
+        // 2. Negative / non-integer option_index MUST be rejected with 400
+        let req_bad_idx = make_req(
+            "POST",
+            "/api/flags/set",
+            Some(serde_json::json!({
+                "id": "smooth-scrolling",
+                "option_index": -1
+            })),
+        );
+        let resp_bad_idx =
+            try_handle_v3_route(&req_bad_idx, &params, &shell).expect("flags/set bad idx");
+        assert_eq!(resp_bad_idx.status, "400 Bad Request");
+
+        // 3. /api/flags/reset_all MUST re-enforce mandatory policy on flags instead of resetting locked flags
+        let req_reset = make_req("POST", "/api/flags/reset_all", Some(serde_json::json!({})));
+        let resp_reset =
+            try_handle_v3_route(&req_reset, &params, &shell).expect("flags/reset_all handled");
+        assert_eq!(resp_reset.status, "200 OK");
+        assert_eq!(
+            shell
+                .lock()
+                .unwrap()
+                .flags
+                .get("strict-origin-isolation")
+                .unwrap()
+                .current_index,
+            1,
+            "mandatory policy flag must remain enforced after /api/flags/reset_all"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zone10_totp_live_digits_overflow_and_algorithm_support() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-zone10-totp-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        let shell = Arc::new(Mutex::new(sh));
+        let params = HashMap::new();
+
+        // 1. Overflowing digits (2^32 + 6 = 4294967302) must NOT truncate to 6; must return 400
+        let req_overflow = make_req(
+            "POST",
+            "/api/vault/totp_live",
+            Some(serde_json::json!({
+                "secret": "JBSWY3DPEHPK3PXP",
+                "digits": 4_294_967_302u64
+            })),
+        );
+        let resp_overflow =
+            try_handle_v3_route(&req_overflow, &params, &shell).expect("totp_live overflow");
+        assert_eq!(resp_overflow.status, "400 Bad Request");
+
+        // 2. Invalid algorithm must return 400
+        let req_bad_alg = make_req(
+            "POST",
+            "/api/vault/totp_live",
+            Some(serde_json::json!({
+                "secret": "JBSWY3DPEHPK3PXP",
+                "algorithm": "MD5"
+            })),
+        );
+        let resp_bad_alg =
+            try_handle_v3_route(&req_bad_alg, &params, &shell).expect("totp_live bad alg");
+        assert_eq!(resp_bad_alg.status, "400 Bad Request");
+
+        // 3. Valid SHA256 algorithm succeeds and produces 8-digit code
+        let req_sha256 = make_req(
+            "POST",
+            "/api/vault/totp_live",
+            Some(serde_json::json!({
+                "secret": "JBSWY3DPEHPK3PXP",
+                "digits": 8,
+                "period": 30,
+                "algorithm": "SHA256"
+            })),
+        );
+        let resp_sha256 =
+            try_handle_v3_route(&req_sha256, &params, &shell).expect("totp_live sha256");
+        assert_eq!(resp_sha256.status, "200 OK");
+        let j: serde_json::Value = serde_json::from_slice(&resp_sha256.body).unwrap();
+        assert_eq!(j["code"].as_str().unwrap().len(), 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zone10_utf8_search_engine_suggest_and_json_integer_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-zone10-validation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        let shell = Arc::new(Mutex::new(sh));
+        let params = HashMap::new();
+
+        // 1. Multi-byte UTF-8 in suggest_url_template must NOT panic (byte 7/8 non-char-boundary)
+        let req_utf8 = make_req(
+            "POST",
+            "/api/search_engines/upsert",
+            Some(serde_json::json!({
+                "id": "utf8_test",
+                "name": "UTF8 Test",
+                "keyword": "u8",
+                "search_url_template": "https://example.com/?q=%s",
+                "suggest_url_template": "éééééééééé"
+            })),
+        );
+        let resp_utf8 =
+            try_handle_v3_route(&req_utf8, &params, &shell).expect("search_engines/upsert");
+        assert_eq!(resp_utf8.status, "400 Bad Request");
+
+        // 2. /api/performance/power_policy percent=256 must NOT wrap to 0; must return 400
+        let req_pct = make_req(
+            "POST",
+            "/api/performance/power_policy",
+            Some(serde_json::json!({
+                "policy": "threshold",
+                "percent": 256
+            })),
+        );
+        let resp_pct =
+            try_handle_v3_route(&req_pct, &params, &shell).expect("power_policy overflow");
+        assert_eq!(resp_pct.status, "400 Bad Request");
+
+        // 3. /api/vault/send_create max_views=4294967296 (2^32) must NOT wrap to 0; must return 400
+        let req_send = make_req(
+            "POST",
+            "/api/vault/send_create",
+            Some(serde_json::json!({
+                "text": "hello",
+                "password": "secret",
+                "max_views": 4_294_967_296u64
+            })),
+        );
+        let resp_send =
+            try_handle_v3_route(&req_send, &params, &shell).expect("send_create overflow");
+        assert_eq!(resp_send.status, "400 Bad Request");
+
+        // 4. /api/permissions/set rejects empty or control-character origin
+        let req_perm = make_req(
+            "POST",
+            "/api/permissions/set",
+            Some(serde_json::json!({
+                "origin": "   ",
+                "kind": "camera",
+                "decision": "allow"
+            })),
+        );
+        let resp_perm =
+            try_handle_v3_route(&req_perm, &params, &shell).expect("permissions/set empty");
+        assert_eq!(resp_perm.status, "400 Bad Request");
+
+        // 5. /api/privacy/cookies/delete_one rejects dot-only domain
+        let req_dot = make_req(
+            "POST",
+            "/api/privacy/cookies/delete_one",
+            Some(serde_json::json!({
+                "domain": "..",
+                "name": "sid",
+                "path": "/"
+            })),
+        );
+        let resp_dot =
+            try_handle_v3_route(&req_dot, &params, &shell).expect("delete_one dot domain");
+        assert_eq!(resp_dot.status, "400 Bad Request");
+
+        // 6. /api/privacy/shred_site removes subdomain and custom-port permissions
+        {
+            let mut s = shell.lock().unwrap();
+            s.permissions.set_permission(
+                "https://sub.shredme.test",
+                PermissionKind::Camera,
+                PermissionDecision::Allow,
+                PermissionScope::Permanent,
+                unix_now(),
+            );
+            s.permissions.set_permission(
+                "https://shredme.test:8443",
+                PermissionKind::Microphone,
+                PermissionDecision::Allow,
+                PermissionScope::Permanent,
+                unix_now(),
+            );
+            s.permissions.set_permission(
+                "https://keepme.test",
+                PermissionKind::Camera,
+                PermissionDecision::Allow,
+                PermissionScope::Permanent,
+                unix_now(),
+            );
+        }
+        let req_shred = make_req(
+            "POST",
+            "/api/privacy/shred_site",
+            Some(serde_json::json!({
+                "domain": "shredme.test"
+            })),
+        );
+        let resp_shred =
+            try_handle_v3_route(&req_shred, &params, &shell).expect("shred_site handled");
+        assert_eq!(resp_shred.status, "200 OK");
+        let j_shred: serde_json::Value = serde_json::from_slice(&resp_shred.body).unwrap();
+        assert_eq!(j_shred["permissions_removed"], 2);
+        {
+            let s = shell.lock().unwrap();
+            assert!(!s.permissions.grants.contains_key("https://sub.shredme.test"));
+            assert!(!s.permissions.grants.contains_key("https://shredme.test:8443"));
+            assert!(s.permissions.grants.contains_key("https://keepme.test"));
+        }
+
+        // 7. normalize_vault_domain rejects out-of-range and zero ports
+        assert!(normalize_vault_domain("example.com:0").is_none());
+        assert!(normalize_vault_domain("example.com:99999").is_none());
+        assert_eq!(
+            normalize_vault_domain("https://example.com:8443/login").as_deref(),
+            Some("example.com")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

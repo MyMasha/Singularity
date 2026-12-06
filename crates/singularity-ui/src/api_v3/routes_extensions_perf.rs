@@ -486,9 +486,21 @@ pub(super) fn handle(
             {
                 "always" => EnergySaverActivationPolicy::AlwaysOn,
                 "never" | "off" => EnergySaverActivationPolicy::Off,
-                "threshold" => EnergySaverActivationPolicy::BelowBatteryPercent(
-                    body.get("percent").and_then(|v| v.as_u64()).unwrap_or(20) as u8,
-                ),
+                "threshold" => {
+                    let pct: u8 = match body.get("percent") {
+                        None | Some(serde_json::Value::Null) => 20,
+                        Some(v) => match v.as_u64() {
+                            Some(n) if n <= 100 => n as u8,
+                            _ => {
+                                return Some(err_json(
+                                    "400 Bad Request",
+                                    "Battery threshold percent must be an integer between 0 and 100",
+                                ));
+                            }
+                        },
+                    };
+                    EnergySaverActivationPolicy::BelowBatteryPercent(pct)
+                }
                 "follow_os" => EnergySaverActivationPolicy::FollowOsBatterySaver,
                 _ => EnergySaverActivationPolicy::OnBatteryOnly,
             };

@@ -65,7 +65,7 @@ fn populate_internal_processes(shell: &SingularityBrowserShell, ctx: &mut Intern
                 _ => 48.0,
             };
             ProcessEntry {
-                pid: t.tab_id as u32,
+                pid: u32::try_from(t.tab_id).unwrap_or(u32::MAX),
                 kind: "Tab".to_string(),
                 title: t.title.clone(),
                 cpu_percent: 0.0,

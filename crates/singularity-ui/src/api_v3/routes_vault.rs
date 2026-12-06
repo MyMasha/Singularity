@@ -35,13 +35,7 @@ fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
     let (host, is_ipv6, port_opt): (String, bool, Option<u16>) = if authority.starts_with('[') {
         let close_idx = authority.find(']')?;
         let ipv6_inner = &authority[1..close_idx];
-        if ipv6_inner.is_empty()
-            || !ipv6_inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
+        let ipv6_addr = ipv6_inner.parse::<std::net::Ipv6Addr>().ok()?;
         let after = &authority[close_idx + 1..];
         let port = if after.is_empty() {
             None
@@ -56,7 +50,7 @@ fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
             }
             Some(p)
         };
-        (ipv6_inner.to_ascii_lowercase(), true, port)
+        (ipv6_addr.to_string(), true, port)
     } else {
         let mut parts = authority.split(':');
         let host_raw = parts.next()?;
@@ -373,10 +367,15 @@ pub(super) fn handle(
                     "Pending password prompt expired or not found.",
                 ));
             };
-            ok_json(&serde_json::json!({
-                "ok": true,
-                "password": secret_pw.as_str()
-            }))
+            #[derive(serde::Serialize)]
+            struct PromptRevealResp<'a> {
+                ok: bool,
+                password: &'a str,
+            }
+            ok_json(&PromptRevealResp {
+                ok: true,
+                password: secret_pw.as_str(),
+            })
         }
         "/api/vault/save_prompt_decision" => {
             let body = match require_post(req) {
@@ -1040,8 +1039,15 @@ pub(super) fn handle(
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             enforce_v3_vault_auto_lock(&mut shell, cfg);
             if mode == "passphrase" {
+                let word_count: usize = match body.get("words") {
+                    None | Some(serde_json::Value::Null) => 5,
+                    Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                        Some(w) => w,
+                        None => return Some(err_json("400 Bad Request", "Invalid passphrase word count")),
+                    },
+                };
                 let pp_cfg = PassphraseConfig {
-                    word_count: body.get("words").and_then(|v| v.as_u64()).unwrap_or(5) as usize,
+                    word_count,
                     separator: body
                         .get("separator")
                         .and_then(|v| v.as_str())
@@ -1267,14 +1273,38 @@ pub(super) fn handle(
                     .unwrap_or("")
                     .to_string(),
             );
-            let digits = body.get("digits").and_then(|v| v.as_u64()).unwrap_or(6) as u32;
-            let period = body.get("period").and_then(|v| v.as_u64()).unwrap_or(30);
+            let digits: u32 = match body.get("digits") {
+                None | Some(serde_json::Value::Null) => 6,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(d) => d,
+                    None => return Some(err_json("400 Bad Request", "Invalid TOTP digits")),
+                },
+            };
+            let period: u64 = match body.get("period") {
+                None | Some(serde_json::Value::Null) => 30,
+                Some(v) => match v.as_u64() {
+                    Some(p) => p,
+                    None => return Some(err_json("400 Bad Request", "Invalid TOTP period")),
+                },
+            };
+            let algorithm = match body.get("algorithm") {
+                None | Some(serde_json::Value::Null) => singularity_vault::TotpAlgorithm::Sha1,
+                Some(v) => {
+                    let Some(alg_str) = v.as_str() else {
+                        return Some(err_json("400 Bad Request", "Invalid TOTP algorithm"));
+                    };
+                    match singularity_vault::TotpAlgorithm::from_otpauth_str(alg_str) {
+                        Ok(a) => a,
+                        Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
+                    }
+                }
+            };
             match singularity_vault::generate_totp_with_next(
                 secret.as_str(),
                 unix_now(),
                 period,
                 digits,
-                singularity_vault::TotpAlgorithm::Sha1,
+                algorithm,
             ) {
                 Ok((current, next, remaining)) => ok_json(&serde_json::json!({
                     "code": current,
@@ -1515,16 +1545,20 @@ pub(super) fn handle(
                     .unwrap_or("")
                     .to_string(),
             );
-            let ttl_secs = body
-                .get("ttl_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3600)
-                .max(60);
-            let max_views = body
-                .get("max_views")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .max(1) as u32;
+            let ttl_secs = match body.get("ttl_secs") {
+                None | Some(serde_json::Value::Null) => 3600,
+                Some(v) => match v.as_u64() {
+                    Some(t) => t.max(60),
+                    None => return Some(err_json("400 Bad Request", "Invalid ttl_secs")),
+                },
+            };
+            let max_views: u32 = match body.get("max_views") {
+                None | Some(serde_json::Value::Null) => 1,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(m) => m.max(1),
+                    None => return Some(err_json("400 Bad Request", "Invalid max_views")),
+                },
+            };
             let now = unix_now();
             match SingularitySendEnvelope::seal_with_password(
                 format!("send-{}", now),

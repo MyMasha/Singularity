@@ -794,7 +794,10 @@ pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
         return None;
     }
     let host_part = if let Some((h, port)) = authority.split_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
             return None;
         }
         h

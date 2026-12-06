@@ -133,8 +133,9 @@ pub(super) fn handle(
                 if st.is_empty() {
                     entry.suggest_url_template = None;
                 } else {
-                    let valid_scheme = (st.len() > 8 && st[..8].eq_ignore_ascii_case("https://"))
-                        || (st.len() > 7 && st[..7].eq_ignore_ascii_case("http://"));
+                    let valid_scheme = (st.len() > 8
+                        && st.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+                        || (st.len() > 7 && st.as_bytes()[..7].eq_ignore_ascii_case(b"http://"));
                     if !valid_scheme
                         || st.len() > 2048
                         || st.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
@@ -245,7 +246,11 @@ pub(super) fn handle(
             ok_json(&page)
         }
         "/api/history/journeys" => {
-            let max = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+            let max = params
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, 200);
             let journeys = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 shell.history_store.build_history_journeys(max)
@@ -552,12 +557,16 @@ pub(super) fn handle(
             } else {
                 raw_title
             };
+            let position: Option<usize> = match body.get("position") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(p) => Some(p),
+                    None => return Some(err_json("400 Bad Request", "Invalid bookmark position")),
+                },
+            };
             let input = NewBookmarkNode {
                 parent_id,
-                position: body
-                    .get("position")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize),
+                position,
                 kind,
                 title: display_title,
                 url: if kind == BookmarkNodeKind::Url {
@@ -680,7 +689,13 @@ pub(super) fn handle(
                 .get("parent_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or(ROOT_BOOKMARK_BAR);
-            let pos = body.get("position").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let pos: usize = match body.get("position") {
+                None | Some(serde_json::Value::Null) => 0,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(p) => p,
+                    None => return Some(err_json("400 Bad Request", "Invalid bookmark position")),
+                },
+            };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             match shell
                 .bookmarks_store

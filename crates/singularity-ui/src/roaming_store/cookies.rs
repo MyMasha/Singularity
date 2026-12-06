@@ -91,7 +91,12 @@ pub(super) fn is_google_accounts_domain_norm(d: &str) -> bool {
 /// Returns `true` for Google / YouTube authentication hostnames whose cookies belong strictly to
 /// Chromium's native SQLite cookie store and must never be scrubbed or overwritten externally.
 pub fn is_google_accounts_domain(domain: &str) -> bool {
-    let d = to_ascii_lowercase_cow(domain.trim().trim_start_matches('.'));
+    let d = to_ascii_lowercase_cow(
+        domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.'),
+    );
     is_google_accounts_domain_norm(&d)
 }
 
@@ -104,7 +109,7 @@ pub fn is_google_accounts_domain(domain: &str) -> bool {
 /// the exact host `"accounts.google.com"` (never `.accounts.google.com` or any other domain) so
 /// encrypted Google sessions survive browser updates cleanly.
 pub fn is_transient_google_login_cookie(domain: &str, cookie_name: &str) -> bool {
-    let raw_lower = to_ascii_lowercase_cow(domain.trim());
+    let raw_lower = to_ascii_lowercase_cow(domain.trim().trim_end_matches('.'));
     let d = raw_lower.trim_start_matches('.');
     let n = to_ascii_lowercase_cow(cookie_name.trim());
     if is_google_accounts_domain_norm(d) {
@@ -273,8 +278,13 @@ pub(super) fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str
 /// GitHub, Discord, Twitch, Apple, X, or OAuth/SSO session cookies) that should be encrypted in
 /// `%APPDATA%\.singularity\tokens.enc`.
 pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static str> {
-    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
-    let n = to_ascii_lowercase_cow(cookie_name);
+    let d = to_ascii_lowercase_cow(
+        domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.'),
+    );
+    let n = to_ascii_lowercase_cow(cookie_name.trim());
     classify_auth_cookie_norm(&d, &n)
 }
 
@@ -462,7 +472,12 @@ pub(super) fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -
 /// security cookies, Google/YouTube consent & anti-abuse cookies, TikTok first-party session &
 /// anti-bot cookies, Cloudflare/CSRF/session cookies) and must NEVER be deleted by selective cleanup.
 pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str) -> bool {
-    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
+    let d = to_ascii_lowercase_cow(
+        domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.'),
+    );
     let n = to_ascii_lowercase_cow(cookie_name.trim());
     is_protected_session_or_functional_cookie_norm(&d, &n)
 }
@@ -490,7 +505,12 @@ pub fn classify_tracker_or_malicious_cookie(
         return Some(CookieThreatKind::Malicious);
     }
 
-    let d = to_ascii_lowercase_cow(domain.trim_start_matches('.'));
+    let d = to_ascii_lowercase_cow(
+        domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.'),
+    );
     let n = to_ascii_lowercase_cow(cookie_name.trim());
 
     static MALICIOUS_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();

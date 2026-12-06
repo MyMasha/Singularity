@@ -284,14 +284,16 @@ pub(super) fn handle(
                     .get("dyslexic")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                font_size_px: body
-                    .get("font_size_px")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(18) as u8,
+                font_size_px: u8::try_from(
+                    body.get("font_size_px")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(18),
+                )
+                .unwrap_or(u8::MAX),
                 line_focus_lines: body
                     .get("line_focus")
                     .and_then(|v| v.as_u64())
-                    .map(|n| n as u8),
+                    .map(|n| u8::try_from(n).unwrap_or(u8::MAX)),
                 ..Default::default()
             };
             let article = ReaderModeExtractor::extract_article(url, html);
@@ -471,7 +473,10 @@ pub(super) fn handle(
             let lists_dir = shell.roaming.root_dir().join("filter_lists");
             if std::fs::create_dir_all(&lists_dir).is_ok() {
                 if let Ok(json_bytes) = serde_json::to_vec_pretty(&state_map) {
-                    let _ = std::fs::write(lists_dir.join("subscriptions_state.json"), json_bytes);
+                    let _ = crate::roaming_store::atomic_write(
+                        &lists_dir.join("subscriptions_state.json"),
+                        &json_bytes,
+                    );
                 }
             }
             crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
@@ -533,7 +538,9 @@ pub(super) fn handle(
                 match fetch_filter_list_https_safe(&source_url, &kill_switch) {
                     Ok(text) => {
                         let out_path = lists_dir.join(format!("{}.txt", id));
-                        if let Err(e) = std::fs::write(&out_path, text.as_bytes()) {
+                        if let Err(e) =
+                            crate::roaming_store::atomic_write(&out_path, text.as_bytes())
+                        {
                             errors.push(serde_json::json!({
                                 "id": id,
                                 "error": format!("Failed to persist filter list: {}", e),
@@ -609,7 +616,9 @@ pub(super) fn handle(
                                 "Custom rules exceed maximum size limit",
                             ));
                         }
-                        if let Err(e) = std::fs::write(&rules_path, existing.as_bytes()) {
+                        if let Err(e) =
+                            crate::roaming_store::atomic_write(&rules_path, existing.as_bytes())
+                        {
                             return Some(err_json(
                                 "500 Internal Server Error",
                                 format!("Failed to save custom rules: {}", e),
@@ -646,7 +655,9 @@ pub(super) fn handle(
                                 "Custom rules exceed maximum size or contain invalid bytes",
                             ));
                         }
-                        if let Err(e) = std::fs::write(&rules_path, raw_text.as_bytes()) {
+                        if let Err(e) =
+                            crate::roaming_store::atomic_write(&rules_path, raw_text.as_bytes())
+                        {
                             return Some(err_json(
                                 "500 Internal Server Error",
                                 format!("Failed to save custom rules: {}", e),
@@ -745,7 +756,11 @@ pub(super) fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(r),
             };
-            let origin = body.get("origin").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_origin = body.get("origin").and_then(|v| v.as_str()).unwrap_or("");
+            let origin = normalize_permission_origin(raw_origin);
+            if origin.is_empty() {
+                return Some(err_json("400 Bad Request", "Invalid or missing origin"));
+            }
             let Ok(kind) = serde_json::from_value::<PermissionKind>(
                 body.get("kind").cloned().unwrap_or(serde_json::Value::Null),
             ) else {
@@ -760,7 +775,7 @@ pub(super) fn handle(
             };
             let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shell.permissions.set_permission(
-                origin,
+                &origin,
                 kind,
                 decision,
                 PermissionScope::Permanent,
@@ -1046,8 +1061,13 @@ pub(super) fn handle(
                 .unwrap_or("/")
                 .trim();
             let cookie_path = if raw_path.is_empty() { "/" } else { raw_path };
+            let norm_target_dom = raw_domain
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
 
             if raw_domain.is_empty()
+                || norm_target_dom.is_empty()
                 || raw_domain.len() > 255
                 || name.is_empty()
                 || name.len() > 255
@@ -1066,7 +1086,6 @@ pub(super) fn handle(
                 .map(|hook| hook.delete_one(raw_domain, name, cookie_path))
                 .unwrap_or(false);
 
-            let norm_target_dom = raw_domain.trim_start_matches('.').to_ascii_lowercase();
             let roaming_deleted = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 let matching_ids: Vec<String> = shell
@@ -1075,7 +1094,12 @@ pub(super) fn handle(
                     .sessions
                     .iter()
                     .filter(|t| {
-                        let tok_dom = t.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                        let tok_dom = t
+                            .domain
+                            .trim()
+                            .trim_start_matches('.')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
                         let tok_path = if t.path.trim().is_empty() {
                             "/"
                         } else {
@@ -1265,8 +1289,11 @@ pub(super) fn handle(
                         n
                     } else {
                         let total = shell.roaming.tokens.sessions.len();
-                        let _ = shell.roaming.clear_all_tokens();
-                        total
+                        if shell.roaming.clear_all_tokens().is_ok() {
+                            total
+                        } else {
+                            0
+                        }
                     }
                 } else {
                     0
@@ -1326,19 +1353,19 @@ pub(super) fn handle(
                     let host = normalize_history_domain(&h.url);
                     !host_matches_domain(&host, &norm)
                 });
-                let mut perm_removed = shell
+                let matching_perm_origins: Vec<String> = shell
                     .permissions
-                    .reset_origin(&format!("https://{}", norm));
-                perm_removed += shell
-                    .permissions
-                    .reset_origin(&format!("http://{}", norm));
-                if !norm.starts_with("www.") {
-                    perm_removed += shell
-                        .permissions
-                        .reset_origin(&format!("https://www.{}", norm));
-                    perm_removed += shell
-                        .permissions
-                        .reset_origin(&format!("http://www.{}", norm));
+                    .grants
+                    .keys()
+                    .filter(|origin| {
+                        let host = normalize_history_domain(origin);
+                        !host.is_empty() && host_matches_domain(&host, &norm)
+                    })
+                    .cloned()
+                    .collect();
+                let mut perm_removed = 0usize;
+                for origin in matching_perm_origins {
+                    perm_removed += shell.permissions.reset_origin(&origin);
                 }
                 let tok_ids: Vec<String> = shell
                     .roaming
@@ -1417,16 +1444,21 @@ pub(crate) fn validate_filter_list_https_url(
         .to_ascii_lowercase();
     if host_lower.is_empty()
         || host_lower == "localhost"
+        || host_lower == "ip6-localhost"
+        || host_lower == "ip6-loopback"
         || host_lower.ends_with(".localhost")
         || host_lower.ends_with(".local")
         || host_lower.ends_with(".internal")
         || host_lower.ends_with(".home.arpa")
+        || host_lower.ends_with(".lan")
         || !host_lower.contains('.')
     {
         return Err("Filter list host is not a public internet domain".into());
     }
     if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
-        if !crate::winhttp_client::is_public_routable_ip(ip) {
+        if singularity_net_mullvad::killswitch::is_non_global_ip(ip)
+            || !crate::winhttp_client::is_public_routable_ip(ip)
+        {
             return Err("Filter list IP is non-public (SSRF blocked)".into());
         }
     }
@@ -1538,9 +1570,10 @@ fn fetch_filter_list_https_safe(
             .authorize_outbound_host_and_dns(&parsed.host, parsed.port)
             .map_err(|e| format!("Blocked by network policy/DNS: {}", e))?;
         if resolved_ips.is_empty()
-            || resolved_ips
-                .iter()
-                .any(|ip| !crate::winhttp_client::is_public_routable_ip(*ip))
+            || resolved_ips.iter().any(|ip| {
+                singularity_net_mullvad::killswitch::is_non_global_ip(*ip)
+                    || !crate::winhttp_client::is_public_routable_ip(*ip)
+            })
         {
             return Err("Resolved IP is non-public (SSRF blocked)".into());
         }
@@ -1554,7 +1587,10 @@ fn fetch_filter_list_https_safe(
                     FILTER_LIST_UA,
                     FILTER_LIST_TIMEOUT_MS,
                     resolved_ips.first().copied(),
-                    Some(crate::winhttp_client::is_public_routable_ip),
+                    Some(|ip| {
+                        !singularity_net_mullvad::killswitch::is_non_global_ip(ip)
+                            && crate::winhttp_client::is_public_routable_ip(ip)
+                    }),
                 )?;
                 (resp.status_code, resp.location, resp.body)
             }
@@ -1627,10 +1663,15 @@ fn fetch_filter_list_https_safe(
             let Some(next_loc) = location else {
                 return Err("Redirect missing Location header".into());
             };
-            if next_loc.starts_with("https://") {
-                current_url = next_loc;
-            } else if next_loc.starts_with('/') {
-                current_url = format!("https://{}{}", parsed.host, next_loc);
+            let trimmed_loc = next_loc.trim();
+            if trimmed_loc.len() >= 8
+                && trimmed_loc.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+            {
+                current_url = trimmed_loc.to_string();
+            } else if trimmed_loc.starts_with("//") {
+                current_url = format!("https:{}", trimmed_loc);
+            } else if trimmed_loc.starts_with('/') {
+                current_url = format!("https://{}{}", parsed.host, trimmed_loc);
             } else {
                 return Err("Unsafe non-HTTPS redirect rejected".into());
             }

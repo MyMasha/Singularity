@@ -1430,3 +1430,138 @@ use super::*;
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
+
+    #[test]
+    fn test_zone10_persist_worker_survives_panicking_custom_save() {
+        let test_dir = unique_test_dir("singularity_zone10_worker_panic");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        // Schedule a panicking custom save callback followed by a real atomic write
+        store.schedule_file_save_fn(
+            test_dir.join("panic_trigger.json"),
+            Box::new(|| {
+                panic!("simulated custom save panic");
+            }),
+        );
+        let target = test_dir.join("after_panic.txt");
+        store.schedule_atomic_file_write(target.clone(), b"still-alive".to_vec(), false);
+
+        let t0 = Instant::now();
+        store.flush_async_persistence();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "flush_async_persistence must not hang after a panicking CustomSave"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("worker must keep processing subsequent writes"),
+            b"still-alive"
+        );
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_zone10_atomic_write_and_symlink_hardening() {
+        // atomic_write must reject paths without a filename
+        assert!(atomic_write(Path::new("/"), b"nope").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let test_dir = unique_test_dir("singularity_zone10_symlinks");
+            let _ = std::fs::remove_dir_all(&test_dir);
+            std::fs::create_dir_all(&test_dir).unwrap();
+
+            // Broken symlink at master.key must fail closed instead of regenerating a key
+            symlink(test_dir.join("does_not_exist"), test_dir.join("master.key")).unwrap();
+            let err = load_or_create_master_key(&test_dir)
+                .expect_err("broken symlink master.key must fail closed");
+            assert!(err.contains("non-regular"), "unexpected error: {err}");
+
+            // Symlink at tokens.enc must be refused by load_encrypted_tokens_from_path
+            let dummy_target = test_dir.join("dummy.bin");
+            std::fs::write(&dummy_target, b"{}").unwrap();
+            let tok_link = test_dir.join("tokens.enc");
+            symlink(&dummy_target, &tok_link).unwrap();
+            let err2 = load_encrypted_tokens_from_path(&tok_link, &[7u8; 32])
+                .expect_err("symlink tokens.enc must fail closed");
+            assert!(err2.contains("non-regular"), "unexpected error: {err2}");
+
+            let _ = std::fs::remove_dir_all(&test_dir);
+        }
+    }
+
+    #[test]
+    fn test_zone10_tokens_batch_scrubs_disk_and_tombstone_prevents_resurrection() {
+        let test_dir = unique_test_dir("singularity_zone10_tokens_scrub");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let mut store = RoamingSingularityStore::open_at(test_dir.clone()).unwrap();
+
+        let now = unix_now();
+        let future = Some(now as i64 + 86_400);
+        let past = Some(now as i64 - 120);
+
+        let valid_rec = EncryptedAuthTokenRecord {
+            id: "Google::.google.com::SID".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "SID".into(),
+            secret_value: "sid-secret-v1".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: future,
+            updated_unix: now.saturating_sub(10),
+            kind: "cookie_session".into(),
+        };
+        let expired_rec = EncryptedAuthTokenRecord {
+            id: "Google::.google.com::EXPIRED".into(),
+            provider: "Google".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            token_name: "HSID".into(),
+            secret_value: "expired-secret".into(),
+            http_only: true,
+            secure: true,
+            same_site: Some("lax".into()),
+            host_only: false,
+            expires_unix: past,
+            updated_unix: now.saturating_sub(10),
+            kind: "cookie_session".into(),
+        };
+
+        // Write both valid + expired directly to disk tokens.enc
+        let disk_payload = RoamingTokensPlaintext {
+            sessions: vec![valid_rec.clone(), expired_rec],
+            saved_mullvad_account: None,
+        };
+        let encoded = encode_tokens_envelope(&disk_payload, &store.master_key).unwrap();
+        write_tokens_encoded_with_backup(&test_dir, &encoded).unwrap();
+
+        // Keep store in sync with valid_rec, then pass identical valid_rec in upsert_tokens_batch:
+        // changed == 0, yet disk_needs_rewrite == true must scrub the expired record from disk!
+        store.tokens.sessions = vec![valid_rec.clone()];
+        let changed = store.upsert_tokens_batch(vec![valid_rec.clone()]).unwrap();
+        assert_eq!(changed, 0);
+
+        let raw_disk = load_encrypted_tokens(&test_dir, &store.master_key).unwrap();
+        assert_eq!(
+            raw_disk.sessions.len(),
+            1,
+            "expired disk record must be scrubbed when disk_needs_rewrite is true"
+        );
+        assert_eq!(raw_disk.sessions[0].id, valid_rec.id);
+
+        // Metadata-only update (e.g. provider change at same updated_unix) must be detected and persisted
+        let mut updated_meta = valid_rec.clone();
+        updated_meta.provider = "Google Workspace".into();
+        let meta_changed = store.upsert_tokens_batch(vec![updated_meta]).unwrap();
+        assert_eq!(meta_changed, 1);
+        let reloaded = load_encrypted_tokens(&test_dir, &store.master_key).unwrap();
+        assert_eq!(reloaded.sessions[0].provider, "Google Workspace");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }

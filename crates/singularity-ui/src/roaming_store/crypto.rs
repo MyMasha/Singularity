@@ -59,6 +59,9 @@ pub(super) fn read_unix_kek_seed_file(seed_path: &Path) -> Result<Zeroizing<[u8;
                 .map_err(|e| format!("Failed tightening permissions on {}: {}", seed_path.display(), e))?;
         }
     }
+    if meta.len() != 32 {
+        return Err("Corrupted kek.seed length (expected 32 bytes)".to_string());
+    }
     let bytes = Zeroizing::new(
         std::fs::read(seed_path)
             .map_err(|e| format!("Failed reading {}: {}", seed_path.display(), e))?,
@@ -273,6 +276,19 @@ pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[
         .map_err(|e| format!("Failed inspecting {}: {}", key_path.display(), e))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!("Refusing non-regular master.key at {}", key_path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            std::fs::set_permissions(key_path, perms)
+                .map_err(|e| format!("Failed tightening permissions on {}: {}", key_path.display(), e))?;
+        }
+    }
+    if meta.len() > 64 * 1024 {
+        return Err("Corrupted master.key exceeds maximum allowed size".to_string());
     }
     let raw = Zeroizing::new(
         std::fs::read_to_string(key_path)
@@ -534,7 +550,9 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
     #[cfg(not(target_os = "windows"))]
     {
         let key_path = root_dir.join("master.key");
-        if !key_path.exists() {
+        let key_entry_present =
+            key_path.exists() || std::fs::symlink_metadata(&key_path).is_ok();
+        if !key_entry_present {
             if let Some(keyring_key) = try_load_unix_keyring_key(root_dir) {
                 return Ok(keyring_key);
             }
@@ -545,7 +563,7 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
                 );
             }
         }
-        if key_path.exists() {
+        if key_entry_present {
             return read_unix_master_key(&key_path, root_dir);
         }
 
@@ -651,10 +669,12 @@ extern "system" {
 #[cfg(target_os = "windows")]
 pub(super) fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let cb_data = u32::try_from(secret.len())
+        .map_err(|_| "Secret exceeds Windows DPAPI maximum length".to_string())?;
     // `CryptProtectData` treats `pDataIn` and `pOptionalEntropy` strictly as read-only inputs;
     // passing pointers directly avoids extra heap copies of secret key material.
     let data_in = CryptoApiBlob {
-        cb_data: secret.len() as u32,
+        cb_data,
         pb_data: secret.as_ptr() as *mut u8,
     };
     let entropy = CryptoApiBlob {
@@ -694,8 +714,10 @@ pub(super) fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "windows")]
 pub(super) fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let cb_data = u32::try_from(sealed.len())
+        .map_err(|_| "Sealed payload exceeds Windows DPAPI maximum length".to_string())?;
     let data_in = CryptoApiBlob {
-        cb_data: sealed.len() as u32,
+        cb_data,
         pb_data: sealed.as_ptr() as *mut u8,
     };
     let entropy = CryptoApiBlob {
@@ -763,7 +785,9 @@ pub(super) fn encode_sync_chain_envelope(
         xnonce_base64: BASE64.encode(nonce_bytes),
         ciphertext_base64: BASE64.encode(&ciphertext),
     };
-    let mut encoded = Vec::with_capacity(160 + (ciphertext.len() * 4 / 3) + 16);
+    let mut encoded = Vec::with_capacity(
+        176usize.saturating_add(ciphertext.len().saturating_mul(4) / 3),
+    );
     serde_json::to_writer(&mut encoded, &env)
         .map_err(|e| format!("Sync chain envelope serialization error: {}", e))?;
     Ok(encoded)

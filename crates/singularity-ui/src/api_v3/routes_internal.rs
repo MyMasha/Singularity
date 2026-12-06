@@ -77,21 +77,33 @@ pub(super) fn handle(
                 Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let idx = body
-                .get("option_index")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let res = {
+            let idx: usize = match body.get("option_index") {
+                None | Some(serde_json::Value::Null) => 0,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(i) => i,
+                    None => return Some(err_json("400 Bad Request", "Invalid option_index")),
+                },
+            };
+            let res: Result<(bool, usize), (&'static str, String)> = {
                 let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                match shell.flags.set_flag(id, idx) {
-                    Ok(()) => {
-                        let _ = shell.save_flags();
-                        Ok((
-                            shell.flags.has_pending_restart(),
-                            shell.flags.modified_count(),
-                        ))
+                if let Err(e) = shell.policy.can_modify_flag(id, idx, &shell.flags) {
+                    let status = if shell.policy.is_flag_locked(id) {
+                        "403 Forbidden"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    Err((status, e))
+                } else {
+                    match shell.flags.set_flag(id, idx) {
+                        Ok(()) => {
+                            let _ = shell.save_flags();
+                            Ok((
+                                shell.flags.has_pending_restart(),
+                                shell.flags.modified_count(),
+                            ))
+                        }
+                        Err(e) => Err(("400 Bad Request", e)),
                     }
-                    Err(e) => Err(e),
                 }
             };
             match res {
@@ -100,7 +112,7 @@ pub(super) fn handle(
                     "pending_restart": pending_restart,
                     "modified_count": modified_count
                 })),
-                Err(e) => err_json("400 Bad Request", e),
+                Err((status, e)) => err_json(status, e),
             }
         }
         "/api/flags/reset_all" => {
@@ -108,8 +120,10 @@ pub(super) fn handle(
                 return Some(r);
             }
             let count = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell_guard = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = &mut *shell_guard;
                 let count = shell.flags.reset_all();
+                shell.policy.enforce_on_flags_store(&mut shell.flags);
                 let _ = shell.save_flags();
                 count
             };
