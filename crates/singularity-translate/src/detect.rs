@@ -105,9 +105,16 @@ pub fn detect_language(text: &str) -> DetectionResult {
         };
     }
 
-    // Japanese: presence of Hiragana/Katakana alongside optional Kanji strongly identifies Japanese
-    if hiragana_katakana >= 2 || (hiragana_katakana >= 1 && hiragana_katakana + cjk >= latin) {
-        let ratio = (hiragana_katakana + cjk) as f32 / total_letters as f32;
+    let max_of = |vals: &[u32]| vals.iter().copied().max().unwrap_or(0);
+
+    // Japanese: presence of Hiragana/Katakana alongside optional Kanji strongly identifies Japanese,
+    // without letting 1-2 stray Kana characters hijack a page written in another dominant script.
+    let ja_count = hiragana_katakana + cjk;
+    let max_non_ja = max_of(&[latin, cyrillic, hangul, arabic, devanagari, greek]);
+    if hiragana_katakana >= 1
+        && (ja_count >= max_non_ja || (hiragana_katakana >= 2 && ja_count * 3 >= total_letters))
+    {
+        let ratio = ja_count as f32 / total_letters as f32;
         let conf = (0.72 + 0.27 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
             language: "ja".to_string(),
@@ -118,7 +125,8 @@ pub fn detect_language(text: &str) -> DetectionResult {
     }
 
     // Hangul -> Korean
-    if hangul > 0 && hangul >= cjk && hangul * 3 >= total_letters {
+    let max_non_ko = max_of(&[latin, cyrillic, cjk, arabic, devanagari, greek, hiragana_katakana]);
+    if hangul > 0 && hangul >= max_non_ko && hangul * 3 >= total_letters {
         let ratio = hangul as f32 / total_letters as f32;
         let conf = (0.75 + 0.24 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
@@ -129,8 +137,9 @@ pub fn detect_language(text: &str) -> DetectionResult {
         };
     }
 
-    // CJK without Kana/Hangul -> Chinese
-    if cjk > 0 && cjk >= latin && cjk >= cyrillic {
+    // CJK without dominant Kana/Hangul -> Chinese
+    let max_non_cjk = max_of(&[latin, cyrillic, arabic, devanagari, greek, hangul]);
+    if cjk > 0 && cjk >= max_non_cjk {
         let ratio = cjk as f32 / total_letters as f32;
         let conf = (0.70 + 0.28 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
@@ -142,7 +151,8 @@ pub fn detect_language(text: &str) -> DetectionResult {
     }
 
     // Arabic
-    if arabic > 0 && arabic >= latin && arabic >= cyrillic {
+    let max_non_ar = max_of(&[latin, cyrillic, cjk, devanagari, greek, hangul]);
+    if arabic > 0 && arabic >= max_non_ar {
         let ratio = arabic as f32 / total_letters as f32;
         let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
@@ -154,7 +164,8 @@ pub fn detect_language(text: &str) -> DetectionResult {
     }
 
     // Devanagari -> Hindi
-    if devanagari > 0 && devanagari >= latin && devanagari >= cyrillic {
+    let max_non_hi = max_of(&[latin, cyrillic, cjk, arabic, greek, hangul]);
+    if devanagari > 0 && devanagari >= max_non_hi {
         let ratio = devanagari as f32 / total_letters as f32;
         let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
@@ -166,7 +177,8 @@ pub fn detect_language(text: &str) -> DetectionResult {
     }
 
     // Greek
-    if greek > 0 && greek >= latin && greek >= cyrillic {
+    let max_non_el = max_of(&[latin, cyrillic, cjk, arabic, devanagari, hangul]);
+    if greek > 0 && greek >= max_non_el {
         let ratio = greek as f32 / total_letters as f32;
         let conf = (0.76 + 0.23 * ratio).clamp(0.0, 0.99);
         return DetectionResult {
@@ -735,5 +747,24 @@ mod tests {
         let digits = detect_language("123456 789.00 !!!");
         assert_eq!(digits.language, "und");
         assert_eq!(digits.confidence, 0.0);
+    }
+
+    #[test]
+    fn stray_foreign_script_chars_do_not_hijack_dominant_script() {
+        // Arabic page containing a single Chinese language-switcher char must still detect Arabic
+        let ar_with_cjk = "يحمي هذا المتصفح خصوصيتك ويعمل بالكامل دون اتصال بالإنترنت وبأمان تام. 中";
+        assert_eq!(detect_language(ar_with_cjk).language, "ar");
+
+        // Greek page containing a stray Arabic character must still detect Greek
+        let el_with_ar = "Αυτό το πρόγραμμα περιήγησης προστατεύει το απόρρητό σας και λειτουργεί εκτός σύνδεσης. م";
+        assert_eq!(detect_language(el_with_ar).language, "el");
+
+        // Russian page containing a stray Hiragana character must still detect Russian
+        let ru_with_kana = "Этот быстрый браузер защищает вашу приватность и работает полностью автономно. の";
+        assert_eq!(detect_language(ru_with_kana).language, "ru");
+
+        // Hindi page containing a stray CJK character must still detect Hindi
+        let hi_with_cjk = "यह ब्राउज़र आपकी गोपनीयता की रक्षा करता है और पूरी तरह से ऑफ़लाइन काम करता है। 中文";
+        assert_eq!(detect_language(hi_with_cjk).language, "hi");
     }
 }

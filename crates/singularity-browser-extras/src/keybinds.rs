@@ -245,7 +245,7 @@ impl CommandRegistry {
                 .enumerate()
                 .map(|(i, cmd)| CommandSearchResult {
                     command: cmd.clone(),
-                    score: 1000 - (i as i32),
+                    score: 1000i32.saturating_sub(i32::try_from(i).unwrap_or(i32::MAX)),
                 })
                 .collect();
         }
@@ -276,7 +276,7 @@ impl CommandRegistry {
                 }
 
                 if let Some(s) = best_token_score {
-                    total_score += s;
+                    total_score = total_score.saturating_add(s);
                 } else {
                     all_tokens_matched = false;
                     break;
@@ -289,11 +289,11 @@ impl CommandRegistry {
                     || idx.en_fold == normalized_query
                     || idx.fr_fold == normalized_query
                 {
-                    total_score += 500;
+                    total_score = total_score.saturating_add(500);
                 } else if idx.en_fold.starts_with(&normalized_query)
                     || idx.fr_fold.starts_with(&normalized_query)
                 {
-                    total_score += 200;
+                    total_score = total_score.saturating_add(200);
                 }
                 results.push(CommandSearchResult {
                     command: cmd.clone(),
@@ -510,7 +510,8 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
                 Some(b' ' | b'.' | b'_' | b'-' | b'/')
             );
         let bonus = if boundary { 25 } else { 0 };
-        return Some(weight * 2 + bonus - (pos as i32).min(40));
+        let pos_pen = i32::try_from(pos).unwrap_or(40).min(40);
+        return Some(weight.saturating_mul(2).saturating_add(bonus).saturating_sub(pos_pen));
     }
 
     // Subsequence fuzzy match with consecutive-character & word-boundary bonuses
@@ -528,13 +529,13 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
         for (fi, &fb) in f.iter().enumerate() {
             if qi < q.len() && fb == q[qi] {
                 if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
-                    streak += 1;
-                    subseq_bonus += 8 * streak;
+                    streak = streak.saturating_add(1);
+                    subseq_bonus = subseq_bonus.saturating_add(8i32.saturating_mul(streak));
                 } else {
                     streak = 0;
                 }
                 if fi == 0 || matches!(f[fi - 1], b' ' | b'.' | b'_' | b'-' | b'/') {
-                    subseq_bonus += 12;
+                    subseq_bonus = subseq_bonus.saturating_add(12);
                 }
                 last_match_idx = Some(fi);
                 qi += 1;
@@ -542,8 +543,10 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
         }
 
         return if qi == q.len() {
-            let penalty = (f.len().saturating_sub(q.len()) as i32).min(60);
-            Some((weight + subseq_bonus - penalty).max(1))
+            let penalty = i32::try_from(f.len().saturating_sub(q.len()))
+                .unwrap_or(60)
+                .min(60);
+            Some(weight.saturating_add(subseq_bonus).saturating_sub(penalty).max(1))
         } else {
             None
         };
@@ -559,13 +562,13 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
     for (fi, &fc) in f_chars.iter().enumerate() {
         if qi < q_chars.len() && fc == q_chars[qi] {
             if last_match_idx.is_some_and(|prev| prev + 1 == fi) {
-                streak += 1;
-                subseq_bonus += 8 * streak;
+                streak = streak.saturating_add(1);
+                subseq_bonus = subseq_bonus.saturating_add(8i32.saturating_mul(streak));
             } else {
                 streak = 0;
             }
             if fi == 0 || matches!(f_chars[fi - 1], ' ' | '.' | '_' | '-' | '/') {
-                subseq_bonus += 12;
+                subseq_bonus = subseq_bonus.saturating_add(12);
             }
             last_match_idx = Some(fi);
             qi += 1;
@@ -573,8 +576,10 @@ fn fuzzy_field_score(token: &str, field: &str, weight: i32) -> Option<i32> {
     }
 
     if qi == q_chars.len() {
-        let penalty = (f_chars.len().saturating_sub(q_chars.len()) as i32).min(60);
-        Some((weight + subseq_bonus - penalty).max(1))
+        let penalty = i32::try_from(f_chars.len().saturating_sub(q_chars.len()))
+            .unwrap_or(60)
+            .min(60);
+        Some(weight.saturating_add(subseq_bonus).saturating_sub(penalty).max(1))
     } else {
         None
     }
@@ -1537,17 +1542,27 @@ impl MouseGestureRecognizer {
         if points.len() < 2 {
             return Vec::new();
         }
-        let min_len = self.min_stroke_length_px.max(4.0);
+        let min_len = if self.min_stroke_length_px.is_finite() {
+            self.min_stroke_length_px.max(4.0)
+        } else {
+            4.0
+        };
         let min_len_sq = min_len * min_len;
 
         let mut dirs: Vec<GestureDirection> = Vec::new();
-        let mut anchor = points[0];
+        let mut iter = points
+            .iter()
+            .copied()
+            .filter(|&(x, y)| x.is_finite() && y.is_finite());
+        let Some(mut anchor) = iter.next() else {
+            return Vec::new();
+        };
 
-        for &(x, y) in &points[1..] {
+        for (x, y) in iter {
             let dx = x - anchor.0;
             let dy = y - anchor.1;
             let dist_sq = dx * dx + dy * dy;
-            if dist_sq < min_len_sq {
+            if !dist_sq.is_finite() || dist_sq < min_len_sq {
                 continue;
             }
             let dir = classify_direction(dx, dy, self.allow_diagonals);
@@ -1677,13 +1692,15 @@ fn classify_direction(dx: f64, dy: f64, allow_diagonals: bool) -> GestureDirecti
 
 /// Atomic file writer (temp sibling + flush + sync_all + rename).
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), KeybindError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| KeybindError::Io(e.to_string()))?;
         }
     }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{seq}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("keybinds"),
@@ -1692,11 +1709,17 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), KeybindError> {
     let tmp_path = path.with_file_name(tmp_name);
     {
         let mut f = fs::File::create(&tmp_path).map_err(|e| KeybindError::Io(e.to_string()))?;
-        f.write_all(bytes)
-            .map_err(|e| KeybindError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| KeybindError::Io(e.to_string()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KeybindError::Io(e.to_string()));
+        }
     }
-    fs::rename(&tmp_path, path).map_err(|e| KeybindError::Io(e.to_string()))
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KeybindError::Io(e.to_string()));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -2166,5 +2189,39 @@ mod tests {
             vec!["aaa.dup_new_tab".to_string(), "tab.new".to_string()]
         );
         assert!(!dup_conflict.is_prefix_shadow);
+    }
+
+    #[test]
+    fn test_nan_mouse_gesture_points_and_saturating_search_score() {
+        let rec = MouseGestureRecognizer::default();
+        // Leading/interior NaN or Infinity coordinates must not emit bogus directions or poison anchor
+        assert!(rec.directions_from_points(&[(f64::NAN, 0.0), (100.0, 100.0)]).is_empty());
+        assert_eq!(
+            rec.gesture_code_from_points(&[
+                (f64::NAN, f64::NAN),
+                (0.0, 0.0),
+                (f64::INFINITY, 50.0),
+                (0.0, 60.0),
+                (60.0, 60.0),
+            ]),
+            "DR"
+        );
+
+        // Saturating score arithmetic must not overflow on long/repeated fuzzy queries
+        let mut reg = CommandRegistry::new();
+        reg.register(BrowserCommand {
+            id: "ext.long".into(),
+            title_en: "a".repeat(30_000),
+            title_fr: "a".repeat(30_000),
+            category: CommandCategory::Flags,
+            keywords: vec![],
+            default_shortcut: None,
+            icon: "x".into(),
+        });
+        let long_subseq = format!("{}a", "a".repeat(25_000));
+        assert!(fuzzy_field_score(&long_subseq, &format!("{}x", "a".repeat(30_000)), 140).is_some());
+        let repeated_query = "tab ".repeat(10_000);
+        let hits = reg.search_commands(&repeated_query);
+        assert!(!hits.is_empty());
     }
 }

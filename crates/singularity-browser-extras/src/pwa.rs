@@ -232,18 +232,10 @@ impl ParsedOriginUrl {
                 .find(']')
                 .ok_or_else(|| PwaError::InvalidUrl(raw.into(), "unclosed IPv6 literal".into()))?;
             let inner = &authority[1..end];
-            if inner.is_empty()
-                || !inner.contains(':')
-                || !inner
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            {
-                return Err(PwaError::InvalidUrl(
-                    raw.into(),
-                    "invalid IPv6 literal".into(),
-                ));
-            }
-            let h = authority[..=end].to_ascii_lowercase();
+            let v6 = inner
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid IPv6 literal".into()))?;
+            let h = format!("[{v6}]");
             let after = &authority[end + 1..];
             let p = if after.is_empty() {
                 default_port
@@ -262,6 +254,9 @@ impl ParsedOriginUrl {
             };
             (h, p)
         } else if let Some((h, p_s)) = authority.rsplit_once(':') {
+            if p_s.is_empty() || !p_s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
+            }
             let p = p_s
                 .parse::<u16>()
                 .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid port".into()))?;
@@ -1122,22 +1117,30 @@ impl PwaRegistry {
     }
 
     fn save(&self) -> Result<(), PwaError> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let payload = RegistryFilePayload {
             apps: self.apps.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| PwaError::InvalidManifestJson(e.to_string()))?;
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = self.registry_path.with_file_name(format!(
-            ".registry.json.tmp.{}",
+            ".registry.json.tmp.{}.{seq}",
             std::process::id()
         ));
         {
             let mut f = fs::File::create(&tmp).map_err(|e| PwaError::Io(e.to_string()))?;
-            f.write_all(json.as_bytes())
-                .map_err(|e| PwaError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| PwaError::Io(e.to_string()))?;
+            if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(PwaError::Io(e.to_string()));
+            }
         }
-        fs::rename(&tmp, &self.registry_path).map_err(|e| PwaError::Io(e.to_string()))
+        if let Err(e) = fs::rename(&tmp, &self.registry_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(PwaError::Io(e.to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -1669,5 +1672,19 @@ mod tests {
             resolve_manifest_url("https://example.com/", "http://[::1]/app").unwrap(),
             "http://[::1]/app"
         );
+
+        // Invalid IPv6 syntax and signed ports must be rejected
+        assert!(resolve_manifest_url("https://example.com/", "https://[::::]/app").is_err());
+        assert!(resolve_manifest_url("https://example.com/", "https://example.com:+443/app").is_err());
+        // Expanded IPv6 loopback must canonicalize to [::1] for same-origin and secure-context checks
+        assert!(is_url_within_scope(
+            "http://[0:0:0:0:0:0:0:1]:8080/app/page",
+            "http://[::1]:8080/app/"
+        ));
+        let v6_handler = ManifestProtocolHandler {
+            protocol: "web+note".into(),
+            url: "http://[0:0:0:0:0:0:0:1]:8080/open?u=%s".into(),
+        };
+        assert!(validate_protocol_handler(&v6_handler, "http://[::1]:8080/app").is_ok());
     }
 }

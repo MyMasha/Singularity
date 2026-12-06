@@ -679,6 +679,7 @@ impl SealedSyncEnvelope {
         ) {
             return Err(TransportError::ChainIdMismatch);
         }
+        validate_identifier(&self.device_id)?;
 
         // 1. Check device authorization & revocation
         registry.verify_authorized_sender(&self.device_id, &self.sender_pubkey_hex)?;
@@ -922,7 +923,10 @@ impl EncryptedFolderBackend {
             }
         }
 
-        fs::rename(&tmp_path, &final_path)?;
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TransportError::Io(e));
+        }
         Ok(final_path)
     }
 
@@ -1126,11 +1130,16 @@ impl LanSyncTransport {
     ) -> Result<usize, TransportError> {
         Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
         let payload = Self::encode_beacon(beacon)?;
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
-        if target_addr.ip().is_unspecified()
-            || matches!(target_addr.ip(), std::net::IpAddr::V4(v4) if v4.is_broadcast())
-        {
-            socket.set_broadcast(true)?;
+        let bind_addr = if target_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
+        if let std::net::IpAddr::V4(v4) = target_addr.ip() {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.octets()[3] == 255 {
+                socket.set_broadcast(true)?;
+            }
         }
         let sent = socket.send_to(&payload, target_addr)?;
         Ok(sent)
@@ -1160,7 +1169,9 @@ impl LanSyncTransport {
         mullvad_killswitch_active: bool,
     ) -> Result<(), TransportError> {
         Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
-        let est_cap = 8 + 256 + envelope.ciphertext_base64.len();
+        let est_cap = 8usize
+            .saturating_add(256)
+            .saturating_add(envelope.ciphertext_base64.len());
         let mut frame = Vec::with_capacity(est_cap.min(MAX_ENVELOPE_WIRE_BYTES + 8));
         frame.extend_from_slice(&[0u8; 8]);
         serde_json::to_writer(&mut frame, envelope)
@@ -1198,8 +1209,21 @@ impl LanSyncTransport {
                 "LAN TCP frame read timeout must be > 0",
             )));
         }
+        if std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "LAN TCP frame read timeout overflows Instant",
+            )));
+        }
         let (mut stream, peer) = listener.accept()?;
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| {
+                TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "LAN TCP frame read timeout overflows Instant",
+                ))
+            })?;
 
         let mut header = [0u8; 8];
         let mut header_read = 0usize;
@@ -1219,7 +1243,11 @@ impl LanSyncTransport {
                 )));
             }
             stream.set_read_timeout(Some(remaining))?;
-            let n = stream.read(&mut header[header_read..])?;
+            let n = match stream.read(&mut header[header_read..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TransportError::Io(e)),
+            };
             if n == 0 {
                 return Err(TransportError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -1272,7 +1300,11 @@ impl LanSyncTransport {
                 last_timeout_update = Some(now);
             }
             let to_read = (body_len - body.len()).min(chunk.len());
-            let n = stream.read(&mut chunk[..to_read])?;
+            let n = match stream.read(&mut chunk[..to_read]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TransportError::Io(e)),
+            };
             if n == 0 {
                 return Err(TransportError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -1598,5 +1630,63 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unseal_rejects_invalid_device_id_and_tcp_rejects_overflowing_timeout() {
+        use crate::mnemonic::SyncMnemonic;
+
+        let mnemonic = SyncMnemonic::generate();
+        let master_keys = mnemonic.derive_master_keys();
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+
+        let bad_env = SealedSyncEnvelope {
+            version: SEALED_ENVELOPE_VERSION,
+            chain_id: master_keys.chain_id.clone(),
+            collection: SyncCollectionKind::Bookmarks,
+            payload_kind: EnvelopePayloadKind::CrdtDelta,
+            device_id: "../../evil".to_string(),
+            sender_pubkey_hex: hex::encode(sk.verifying_key().as_bytes()),
+            seq: 1,
+            xnonce_base64: BASE64.encode([0u8; 24]),
+            ciphertext_base64: BASE64.encode([0u8; 32]),
+            signature_base64: BASE64.encode([0u8; 64]),
+        };
+        let registry = DeviceRegistry::new();
+        let mut replay_guard = ReplayGuard::new();
+        assert!(matches!(
+            bad_env.unseal(&master_keys, &registry, &mut replay_guard),
+            Err(TransportError::InvalidIdentifier(_))
+        ));
+
+        // Duration::MAX must return InvalidInput error instead of panicking on Instant + Duration
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = LanSyncTransport::receive_envelope_tcp(&listener, Duration::MAX, true, false)
+            .expect_err("overflowing timeout must return error");
+        assert!(matches!(
+            err,
+            TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        // IPv6 UDP beacon send/receive roundtrip (when IPv6 loopback is available)
+        if let Ok(udp6) = UdpSocket::bind("[::1]:0") {
+            let addr6 = udp6.local_addr().unwrap();
+            let beacon = LanDiscoveryBeacon {
+                protocol_version: SEALED_ENVELOPE_VERSION,
+                chain_id: master_keys.chain_id.clone(),
+                device_id: "dev-v6".to_string(),
+                device_name: "IPv6Peer".to_string(),
+                tcp_port: 47821,
+                x25519_pubkey_hex: hex::encode(master_keys.p2p_x25519_public().as_bytes()),
+            };
+            LanSyncTransport::send_udp_beacon(addr6, &beacon, true, false)
+                .expect("IPv6 UDP beacon send must succeed");
+            let (decoded, _) =
+                LanSyncTransport::receive_udp_beacon(&udp6, Duration::from_secs(2), true, false)
+                    .expect("IPv6 UDP beacon receive must succeed");
+            assert_eq!(decoded, beacon);
+        }
     }
 }

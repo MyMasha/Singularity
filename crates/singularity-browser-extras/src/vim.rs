@@ -83,9 +83,12 @@ impl Default for VimModalEngine {
 impl VimModalEngine {
     /// Returns true if Vim modal shortcuts should pass through to the web app on `host`.
     pub fn is_domain_excluded(&self, host: &str) -> bool {
-        let lower = host.trim().to_ascii_lowercase();
+        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
         self.excluded_domains.iter().any(|rule| {
-            let r = rule.trim().to_ascii_lowercase();
+            let r = rule.trim().trim_end_matches('.').to_ascii_lowercase();
             !r.is_empty() && (lower == r || lower.ends_with(&format!(".{r}")))
         })
     }
@@ -313,5 +316,20 @@ impl VimModalEngine {
                 VimAction::NoOp
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_domain_excluded_handles_trailing_fqdn_dots() {
+        let engine = VimModalEngine::default();
+        assert!(engine.is_domain_excluded("mail.google.com"));
+        assert!(engine.is_domain_excluded("mail.google.com."));
+        assert!(engine.is_domain_excluded("sub.figma.com."));
+        assert!(!engine.is_domain_excluded("notfigma.com."));
+        assert!(!engine.is_domain_excluded("..."));
     }
 }

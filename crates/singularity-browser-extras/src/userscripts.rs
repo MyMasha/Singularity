@@ -375,11 +375,17 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
     // Strip userinfo@ and :port from host
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let host = if host_port.starts_with('[') {
-        // IPv6 literal [::1]:8080
-        host_port
-            .find(']')
-            .map(|end| &host_port[..=end])
-            .unwrap_or(host_port)
+        // IPv6 literal [::1]:8080 — reject unclosed bracket or non-port trailing garbage
+        let end = host_port.find(']')?;
+        let after = &host_port[end + 1..];
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        &host_port[..=end]
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
@@ -462,7 +468,22 @@ fn match_chromium_pattern_parts(pattern: &str, u: &ParsedUrlParts<'_>) -> bool {
         return false;
     };
     let p_host_raw = &rest[..slash_idx];
-    let p_host = p_host_raw.split(':').next().unwrap_or(p_host_raw);
+    let p_host = if p_host_raw.starts_with('[') {
+        let Some(end) = p_host_raw.find(']') else {
+            return false;
+        };
+        let after = &p_host_raw[end + 1..];
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| p == "*" || (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return false;
+        }
+        &p_host_raw[..=end]
+    } else {
+        p_host_raw.split(':').next().unwrap_or(p_host_raw)
+    };
     let p_path = &rest[slash_idx..];
 
     let host_ok = if p_host == "*" {
@@ -2060,17 +2081,26 @@ fn sanitize_filename_stem(name: &str, fallback_id: &str) -> String {
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{seq}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("us"),
         std::process::id()
     ));
     {
         let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -2896,5 +2926,23 @@ console.log("two");
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ipv6_match_and_exclude_match_patterns() {
+        let script = r#"// ==UserScript==
+// @name          IPv6 Matcher
+// @match         https://[2001:db8::1]/*
+// @exclude-match https://[2001:db8::1]/admin/*
+// ==/UserScript==
+console.log("ipv6");
+"#;
+        let meta = parse_userscript_metadata(script).unwrap();
+        assert!(matches_url(&meta, "https://[2001:db8::1]/home", true));
+        assert!(matches_url(&meta, "https://[2001:db8::1]:8443/home", true));
+        assert!(!matches_url(&meta, "https://[2001:db8::1]/admin/panel", true));
+        // Malformed IPv6 authorities with trailing garbage or unclosed brackets must not match
+        assert!(!matches_url(&meta, "https://[2001:db8::1]evil.example/home", true));
+        assert!(!matches_url(&meta, "https://[2001:db8::1/home", true));
     }
 }

@@ -889,13 +889,19 @@ impl<R: Seek> Seek for BoundedSectionReader<R> {
                 "Seek before start of verified SFX ZIP section",
             ));
         }
-        let clamped = (new_pos as u64).min(self.len);
+        let clamped = u64::try_from(new_pos).unwrap_or(u64::MAX).min(self.len);
         if clamped != self.pos {
             let delta = (clamped as i128) - (self.pos as i128);
             if let Ok(delta_i64) = i64::try_from(delta) {
                 self.inner.seek(SeekFrom::Current(delta_i64))?;
             } else {
-                self.inner.seek(SeekFrom::Start(self.start + clamped))?;
+                let target_abs = self.start.checked_add(clamped).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Seek offset overflowed verified SFX ZIP section",
+                    )
+                })?;
+                self.inner.seek(SeekFrom::Start(target_abs))?;
             }
             self.pos = clamped;
         }
@@ -1615,8 +1621,13 @@ fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
             let mut entry_written: u64 = 0;
             let mut buffered: usize = 0;
             loop {
-                let n = Read::read(&mut entry, &mut buf[buffered..])
-                    .map_err(|e| format!("Decompression error on '{display_name}': {e}"))?;
+                let n = match Read::read(&mut entry, &mut buf[buffered..]) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!("Decompression error on '{display_name}': {e}"));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
@@ -1923,6 +1934,29 @@ fn lexically_normalize_win_str(raw: &str) -> String {
             format!("{drive}\\")
         } else {
             format!("{drive}\\{}", segs.join("\\"))
+        }
+    } else if let Some(unc_rest) = s.strip_prefix(r"\\") {
+        let mut parts = unc_rest.split('\\').filter(|seg| !seg.is_empty());
+        let Some(server) = parts.next() else {
+            return s;
+        };
+        let Some(share) = parts.next() else {
+            return format!(r"\\{server}");
+        };
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in parts {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segs.pop();
+                }
+                other => segs.push(other),
+            }
+        }
+        if segs.is_empty() {
+            format!(r"\\{server}\{share}")
+        } else {
+            format!(r"\\{server}\{share}\{}", segs.join("\\"))
         }
     } else {
         s
@@ -5492,5 +5526,19 @@ mod tests {
             .err()
             .expect("open_verified_sfx_zip must reject forged Ed25519 signature");
         assert!(err.contains("Ed25519"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_unc_parent_traversal_and_bounded_section_reader_huge_seek() {
+        // UNC path traversing back to share root must be rejected
+        assert!(validate_windows_install_dir_str(r"\\server\share\Singularity\..", &[]).is_err());
+        assert!(validate_windows_install_dir_str(r"\\server\share\Singularity", &[]).is_ok());
+
+        // BoundedSectionReader::seek with SeekFrom::End(i64::MAX) clamps to len cleanly
+        let data = b"0123456789abcdef";
+        let mut reader = BoundedSectionReader::new(std::io::Cursor::new(&data[..]), 4, 8).unwrap();
+        assert_eq!(reader.seek(SeekFrom::End(i64::MAX)).unwrap(), 8);
+        assert_eq!(reader.seek(SeekFrom::Start(u64::MAX)).unwrap(), 8);
+        assert!(reader.seek(SeekFrom::Current(-100)).is_err());
     }
 }
