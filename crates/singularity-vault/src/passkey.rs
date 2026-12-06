@@ -1006,10 +1006,7 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         )
     })?;
 
-    let host_matches = validated_host == rp_lower
-        || (validated_host.len() > rp_lower.len()
-            && validated_host.ends_with(&rp_lower)
-            && validated_host.as_bytes()[validated_host.len() - rp_lower.len() - 1] == b'.');
+    let host_matches = crate::util::host_is_or_subdomain_lower(&validated_host, &rp_lower);
     if !host_matches {
         return Err(format!(
             "WebAuthn origin host '{}' is not coherent with rp_id '{}'",

@@ -1,11 +1,11 @@
 //! Zero-Copy In-Memory RAM Disk Cache & Partitioned B-Tree Indexed Asset Storage
 //! with Pure-Rust Lossless RLE/LZ-Compact Compression, Quota Configuration, and Age-Based Purging.
 
+use crate::net_util::now_unix_sec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Fixed per-entry metadata overhead (B-Tree node, sequence counter, SHA-256 digest, Arc header)
 /// so even 0-byte payload entries are strictly bounded and evicted under LRU pressure.
@@ -14,13 +14,6 @@ pub const ENTRY_METADATA_OVERHEAD_BYTES: usize = 64;
 const COMPRESSED_MAGIC: [u8; 4] = *b"SLZ1";
 const MIN_COMPRESS_PAYLOAD_BYTES: usize = 64;
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
-
-fn now_unix_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn accounted_entry_bytes(first_party_etld: &str, url: &str, stored_payload_len: usize) -> usize {
     first_party_etld

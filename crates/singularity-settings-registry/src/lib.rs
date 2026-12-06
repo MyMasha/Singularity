@@ -2,16 +2,6 @@
 //! powering `singularity://settings`, `browser://flags`, and `browser://policy`.
 
 pub mod catalog;
-mod catalog_media;
-mod catalog_mullvad;
-mod catalog_network;
-mod catalog_privacy;
-mod catalog_rendering;
-mod catalog_roadmap_core;
-mod catalog_roadmap_ui;
-mod catalog_security;
-mod catalog_ui;
-mod catalog_vault;
 pub mod flags;
 pub mod macros;
 pub mod policy;

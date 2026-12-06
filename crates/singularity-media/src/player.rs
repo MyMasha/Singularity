@@ -907,11 +907,7 @@ pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
 
 /// Writes millisecond duration as a WebVTT timestamp (`HH:MM:SS.mmm`) directly into `out`.
 fn write_webvtt_timestamp(out: &mut String, ms: u64) {
-    let hours = ms / 3_600_000;
-    let minutes = (ms % 3_600_000) / 60_000;
-    let seconds = (ms % 60_000) / 1_000;
-    let millis = ms % 1_000;
-    let _ = write!(out, "{:02}:{:02}:{:02}.{:03}", hours, minutes, seconds, millis);
+    crate::write_hms_ms_timestamp(out, ms, '.');
 }
 
 /// Converts normalized [`SubtitleCue`] entries into a spec-compliant WebVTT document,

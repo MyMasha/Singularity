@@ -3,8 +3,11 @@
 //! Provider Preset Catalogue, Captive Portal Fallback Policy, and Partitioned HSTS Store.
 
 use crate::blocker::{
-    normalize_host_cow, registrable_suffix, to_ascii_lowercase_cow, DomainHierarchy,
-    FilterDecision, NetworkResourceType, UBlockNetworkEngine,
+    registrable_suffix, DomainHierarchy, FilterDecision, NetworkResourceType, UBlockNetworkEngine,
+};
+use crate::net_util::{
+    host_ends_in_ipv4_number, is_non_global_ip as is_disallowed_doh_ip, normalize_host_cow,
+    now_unix_sec, parse_non_canonical_ipv4, to_ascii_lowercase_cow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,7 +16,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DNS_TYPE_A: u16 = 1;
 pub const DNS_TYPE_CNAME: u16 = 5;
@@ -324,13 +326,6 @@ struct CachedDnsEntry {
     record: EncryptedDnsRecord,
     expires_at_unix: u64,
     inserted_seq: u64,
-}
-
-fn now_unix_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Zero-logging DoH/DoT/DoQ/ODoH resolver with TTL-enforced cache, CNAME-cloaking defense,
@@ -825,146 +820,6 @@ impl EncryptedDnsResolver {
 fn push_unique_string(vec: &mut Vec<String>, item: String) {
     if !vec.contains(&item) {
         vec.push(item);
-    }
-}
-
-fn parse_ipv4_number(part: &str) -> Option<u64> {
-    if part.is_empty() {
-        return None;
-    }
-    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        if hex.is_empty() {
-            return Some(0);
-        }
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let trimmed = hex.trim_start_matches('0');
-        if trimmed.is_empty() {
-            return Some(0);
-        }
-        return u64::from_str_radix(trimmed, 16).ok();
-    }
-    if part.len() >= 2 && part.starts_with('0') {
-        let oct = &part[1..];
-        if !oct.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-            return None;
-        }
-        let trimmed = oct.trim_start_matches('0');
-        if trimmed.is_empty() {
-            return Some(0);
-        }
-        return u64::from_str_radix(trimmed, 8).ok();
-    }
-    if !part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    part.parse::<u64>().ok()
-}
-
-/// Parses an IPv4 address using WHATWG URL / BSD `inet_aton` rules:
-/// 1..=4 dot-separated components in base 10, base 8 (`0...`), or base 16 (`0x...`/`0X...`),
-/// validating bounds `<= 255` for the first `n - 1` components and `<= (1 << (8 * (5 - n))) - 1`
-/// for the last component.
-pub(crate) fn parse_non_canonical_ipv4(host: &str) -> Option<Ipv4Addr> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_trailing_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
-    if without_trailing_dot.is_empty() {
-        return None;
-    }
-
-    let mut values = [0u64; 4];
-    let mut count = 0usize;
-    for part in without_trailing_dot.split('.') {
-        if count >= 4 || part.is_empty() {
-            return None;
-        }
-        values[count] = parse_ipv4_number(part)?;
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-
-    for &v in &values[..count - 1] {
-        if v > 255 {
-            return None;
-        }
-    }
-
-    let last_bits = 8 * (5 - count);
-    let last_max = (1u64 << last_bits) - 1;
-    let last_val = values[count - 1];
-    if last_val > last_max {
-        return None;
-    }
-
-    let mut ip = last_val as u32;
-    for (idx, &v) in values[..count - 1].iter().enumerate() {
-        ip |= (v as u32) << (8 * (3 - idx));
-    }
-    Some(Ipv4Addr::from(ip))
-}
-
-/// Returns `true` if `host` ends in a numeric or `0x`-prefixed hex label per WHATWG URL §3.5.3,
-/// rejecting overflowing or malformed numeric IPv4 notations (e.g. `256.0.0.1`, `08.0.0.1`,
-/// `9999999999`, `0x100000000`, `127.0.0.0.1`) rather than treating them as DNS hostnames.
-pub(crate) fn host_ends_in_ipv4_number(host: &str) -> bool {
-    let trimmed = host.trim();
-    let without_trailing_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
-    if without_trailing_dot.is_empty() {
-        return false;
-    }
-    let last = without_trailing_dot.rsplit('.').next().unwrap_or("");
-    if last.is_empty() {
-        return false;
-    }
-    if last.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
-        return hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    false
-}
-
-fn is_disallowed_doh_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xFE00) == 0xFC00
-                || (segs[0] & 0xFFC0) == 0xFE80
-            {
-                return true;
-            }
-            if segs[0..6] == [0, 0, 0, 0, 0, 0xFFFF] || segs[0..6] == [0, 0, 0, 0, 0, 0] {
-                let mapped = Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xFF) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xFF) as u8,
-                );
-                return is_disallowed_doh_ip(IpAddr::V4(mapped));
-            }
-            false
-        }
     }
 }
 

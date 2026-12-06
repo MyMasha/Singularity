@@ -1,9 +1,8 @@
 //! Aggressive Tab Suspension & Freezing Engine in Rust with Sub-Millisecond State Restoration,
 //! Fine-Grained Tab Protection Bitflags, Per-Domain Sleep Policies, and Recursive Split Layout Tree.
 
-use crate::blocker::{
-    host_is_or_subdomain, normalize_host_cow, registrable_suffix, to_ascii_lowercase_cow,
-};
+use crate::blocker::registrable_suffix;
+use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use serde::{Deserialize, Serialize};
 use singularity_chromium_ffi::{CBrowserViewHandle, ChromiumEngineBridge};
 use std::collections::HashMap;

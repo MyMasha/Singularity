@@ -1,9 +1,8 @@
 //! Speculative DNS + TLS 1.3 / QUIC 0-RTT Pre-Connect Engine on Link Hover, Mouse Intent,
 //! and Omnibox High-Confidence Predictions, guarded by Speculation Policy Gate.
 
-use crate::blocker::{
-    to_ascii_lowercase_cow, FilterDecision, NetworkResourceType, UBlockNetworkEngine,
-};
+use crate::blocker::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
+use crate::net_util::to_ascii_lowercase_cow;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 

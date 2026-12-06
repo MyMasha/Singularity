@@ -394,17 +394,9 @@ pub fn verify_totp_code_with_skew(
     Ok(matched)
 }
 
+#[inline]
 fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let n = prefix.len();
-    if input
-        .as_bytes()
-        .get(..n)
-        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
-    {
-        Some(&input[n..])
-    } else {
-        None
-    }
+    crate::util::strip_prefix_ascii_ci(input, prefix)
 }
 
 fn percent_decode_raw(input: &str, plus_as_space: bool) -> Result<String, String> {

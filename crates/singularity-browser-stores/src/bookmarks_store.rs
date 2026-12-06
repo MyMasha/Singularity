@@ -19,14 +19,16 @@
 //!   - Safari XML Plist (`parse_safari_bookmarks_plist_xml`) supporting `WebBookmarkTypeList`
 //!     and `WebBookmarkTypeLeaf`.
 
+use crate::common::{
+    atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
+    domain_matches_ascii_ci, html_escape, html_unescape, is_tracking_param, starts_with_ascii_ci,
+    unix_now as now_unix_secs, AtomicJsonWriteError,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const BOOKMARKS_STORE_FILENAME: &str = "bookmarks_store.json";
@@ -37,27 +39,6 @@ pub const ROOT_TRASH: &str = "trash";
 pub const MAX_UNDO_HISTORY: usize = 100;
 const BOOKMARKS_SCHEMA_VERSION: u32 = 1;
 const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
-
-#[inline]
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-#[inline]
-fn domain_matches_ascii_ci(domain: &str, filter_lower: &str) -> bool {
-    if domain.eq_ignore_ascii_case(filter_lower) {
-        return true;
-    }
-    let prefix_len = match domain.len().checked_sub(filter_lower.len() + 1) {
-        Some(v) => v,
-        None => return false,
-    };
-    domain.as_bytes()[prefix_len] == b'.'
-        && domain.is_char_boundary(prefix_len + 1)
-        && domain[prefix_len + 1..].eq_ignore_ascii_case(filter_lower)
-}
 
 #[inline]
 fn eq_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
@@ -2411,14 +2392,6 @@ pub fn canonicalize_bookmark_url(raw: &str) -> String {
     canonicalize_bookmark_url_cow(raw).into_owned()
 }
 
-fn is_tracking_param(key: &str) -> bool {
-    const PARAMS: &[&str] = &[
-        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid", "igshid",
-        "igsh", "si", "yclid", "_hsenc", "_hsmi", "ref_src", "ref_url", "spm", "mkt_tok",
-    ];
-    starts_with_ascii_ci(key, "utm_") || PARAMS.iter().any(|&p| key.eq_ignore_ascii_case(p))
-}
-
 // ============================================================================
 // Netscape HTML Bookmarks State-Machine Parser
 // ============================================================================
@@ -3054,13 +3027,6 @@ impl<'a> PlistXmlParser<'a> {
 // Internal Helpers
 // ============================================================================
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn normalize_tags(tags: &[String]) -> Vec<String> {
     if tags.is_empty() {
         return Vec::new();
@@ -3113,66 +3079,6 @@ fn percent_encode_arg(input: &str) -> String {
             }
         }
     }
-    out
-}
-
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn html_unescape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        let decoded = after
-            .find(';')
-            .filter(|&semi| semi > 0 && semi <= 12)
-            .and_then(|semi| {
-                let ent = &after[..semi];
-                if ent.contains('&') || ent.chars().any(char::is_whitespace) {
-                    return None;
-                }
-                let ch = match ent {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" | "#x27" => Some('\''),
-                    "nbsp" => Some(' '),
-                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        u32::from_str_radix(&ent[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if ent.starts_with('#') => {
-                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                }?;
-                Some((ch, semi))
-            });
-        if let Some((ch, semi)) = decoded {
-            out.push(ch);
-            rest = &after[semi + 1..];
-        } else {
-            out.push('&');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
     out
 }
 
@@ -3255,92 +3161,14 @@ fn extract_html_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     None
 }
 
-fn backup_path_for(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
-    name.push(".bak");
-    path.with_file_name(name)
-}
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn unique_tmp_path_for(path: &Path, suffix: &str) -> PathBuf {
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = std::ffi::OsString::from(".");
-    match path.file_name() {
-        Some(f) if !f.is_empty() => name.push(f),
-        _ => name.push("store"),
-    }
-    name.push(format!(".{}.{}.{}", suffix, std::process::id(), seq));
-    path.with_file_name(name)
-}
-
-fn create_unique_tmp_file(path: &Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
-    for _ in 0..32 {
-        let tmp_path = unique_tmp_path_for(path, suffix);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary file",
-    ))
-}
-
 fn atomic_write_json_with_backup<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), BookmarkError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let (tmp_path, tmp_file) = create_unique_tmp_file(path, "tmp")?;
-    let bak_path = backup_path_for(path);
-
-    let write_res: Result<(), BookmarkError> = (|| {
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
-        serde_json::to_writer_pretty(&mut writer, value)?;
-        writer.flush()?;
-        writer
-            .into_inner()
-            .map_err(|e| e.into_error())?
-            .sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if path.exists() {
-        let bak_tmp_path = unique_tmp_path_for(path, "bak.tmp");
-        let link_res = std::fs::hard_link(path, &bak_tmp_path)
-            .or_else(|_| std::fs::copy(path, &bak_tmp_path).map(|_| ()));
-        if link_res.is_ok() {
-            let _ = std::fs::rename(&bak_tmp_path, &bak_path);
-        }
-        // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
-        // src and dst are hard links to the same inode (e.g. concurrent saves before primary swap).
-        let _ = std::fs::remove_file(&bak_tmp_path);
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
+    common_atomic_write_with_backup(path, value, true).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => BookmarkError::Io(err),
+        AtomicJsonWriteError::Json(err) => BookmarkError::Json(err),
+    })
 }
 
 // ============================================================================

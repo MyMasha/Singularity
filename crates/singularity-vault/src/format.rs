@@ -10,6 +10,7 @@ use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
 use crate::passkey::StoredPasskeyCredential;
 use crate::payment::{mask_card_number, CardBrand};
 use crate::totp::{OtpKind, TotpAlgorithm};
+use crate::util::{default_totp_digits, default_totp_period};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -116,11 +117,7 @@ fn build_authenticated_header_aad(
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(magic.len() + 12 + 32 + 24);
     aad.extend_from_slice(magic.as_bytes());
-    aad.extend_from_slice(&kdf_config.memory_kib.to_le_bytes());
-    aad.extend_from_slice(&kdf_config.iterations.to_le_bytes());
-    aad.extend_from_slice(&kdf_config.parallelism.to_le_bytes());
-    aad.extend_from_slice(salt);
-    aad.extend_from_slice(xnonce);
+    crate::util::append_kdf_salt_xnonce(&mut aad, kdf_config, salt, xnonce);
     aad
 }
 
@@ -256,14 +253,6 @@ pub struct LoginPayload {
     pub autofill_on_page_load: bool,
     #[serde(default)]
     pub notes: String,
-}
-
-fn default_totp_digits() -> u32 {
-    6
-}
-
-fn default_totp_period() -> u64 {
-    30
 }
 
 fn default_revision() -> u64 {

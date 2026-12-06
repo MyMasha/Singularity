@@ -16,6 +16,7 @@ use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
 use crate::passkey::StoredPasskeyCredential;
 use crate::payment::{detect_card_brand, CardBrand};
 use crate::totp::{decode_base32_secret, format_otpauth_uri, parse_otpauth_uri, OtpAuthConfig};
+use crate::util::{append_kdf_salt_xnonce, starts_with_ascii_ci, strip_utf8_bom};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -236,7 +237,7 @@ fn parse_next_csv_row(
 
 /// Parses only the first non-blank RFC 4180 CSV header row in O(header_len).
 fn parse_csv_header_row(input: &str) -> Result<Option<Vec<String>>, ImportError> {
-    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let cleaned = strip_utf8_bom(input);
     let mut pos = 0usize;
     let mut row = Vec::new();
     if parse_next_csv_row(cleaned, &mut pos, &mut row)? {
@@ -249,7 +250,7 @@ fn parse_csv_header_row(input: &str) -> Result<Option<Vec<String>>, ImportError>
 /// Parses an RFC 4180 CSV document (supporting UTF-8 BOM, CRLF/LF, quoted fields with
 /// embedded commas/newlines, and escaped `""` double quotes) directly on UTF-8 bytes.
 pub fn parse_csv_rfc4180(input: &str) -> Result<Vec<Vec<String>>, ImportError> {
-    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let cleaned = strip_utf8_bom(input);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut pos = 0usize;
@@ -530,7 +531,7 @@ fn detect_csv_format_from_headers(header_row: &[String]) -> Result<ImportFormat,
 
 /// Auto-detects the source password manager format from raw CSV or JSON content.
 pub fn detect_import_format(input: &str) -> Result<ImportFormat, ImportError> {
-    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    let trimmed = strip_utf8_bom(input).trim();
     if trimmed.is_empty() {
         return Err(ImportError::UnknownFormat("Input is empty".into()));
     }
@@ -587,7 +588,7 @@ fn apply_totp_str(login: &mut LoginPayload, raw_totp: &str, warnings: &mut Vec<S
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.len() >= 10 && trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"otpauth://") {
+    if starts_with_ascii_ci(trimmed, "otpauth://") {
         match parse_otpauth_uri(trimmed) {
             Ok(cfg) => {
                 login.totp_secret_base32 = Some(cfg.secret_base32.clone());
@@ -955,7 +956,7 @@ fn parse_csv_bundle(
 }
 
 fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
-    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    let cleaned = strip_utf8_bom(input).trim();
     let root: Value =
         serde_json::from_str(cleaned).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     if root.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
@@ -1185,7 +1186,7 @@ fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Impo
 }
 
 fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
-    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    let cleaned = strip_utf8_bom(input).trim();
     let root: Value =
         serde_json::from_str(cleaned).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     let vaults = root
@@ -1325,7 +1326,7 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
 }
 
 fn parse_singularity_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
-    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+    let trimmed = strip_utf8_bom(input).trim();
     let probe: ImportJsonProbe<'_> =
         serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     if probe.is_encrypted_singularity() {
@@ -1498,7 +1499,7 @@ pub fn preview_import(
     let (format, bundle) = match format_override {
         Some(f) => (f, parse_bundle(f, input, now_unix)?),
         None => {
-            let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
+            let trimmed = strip_utf8_bom(input).trim();
             if trimmed.is_empty() {
                 return Err(ImportError::UnknownFormat("Input is empty".into()));
             }
@@ -1818,11 +1819,7 @@ fn build_export_aad(
     let mut aad = Vec::with_capacity(magic.len() + 76);
     aad.extend_from_slice(magic.as_bytes());
     aad.extend_from_slice(&exported_at_unix.to_le_bytes());
-    aad.extend_from_slice(&kdf_config.memory_kib.to_le_bytes());
-    aad.extend_from_slice(&kdf_config.iterations.to_le_bytes());
-    aad.extend_from_slice(&kdf_config.parallelism.to_le_bytes());
-    aad.extend_from_slice(salt);
-    aad.extend_from_slice(xnonce);
+    append_kdf_salt_xnonce(&mut aad, kdf_config, salt, xnonce);
     aad
 }
 

@@ -21,6 +21,9 @@
 //!   - `compute_line_diff` (LCS/Myers) + `render_diff_viewer_html`
 //!   - `extract_rss_feeds_from_html` & `format_smart_copy` (`Plain`, `Clean`, `Markdown`, `HtmlRich`).
 
+use crate::{
+    html_escape, html_escape_into, starts_with_ascii_ci as starts_with_ignore_ascii_case,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -2689,29 +2692,6 @@ pub fn format_view_source_html(url: &str, raw_html: &str) -> String {
     out
 }
 
-fn html_escape_into(out: &mut String, input: &str) {
-    let bytes = input.as_bytes();
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            _ => continue,
-        };
-        if i > last {
-            out.push_str(&input[last..i]);
-        }
-        out.push_str(esc);
-        last = i + 1;
-    }
-    if last < bytes.len() {
-        out.push_str(&input[last..]);
-    }
-}
-
 fn highlight_html_source_line_into(line: &str, in_comment: &mut bool, out: &mut String) {
     let mut i = 0usize;
     let bytes = line.as_bytes();
@@ -4232,17 +4212,6 @@ fn slugify_heading(text: &str) -> String {
 
 fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
-}
-
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    html_escape_into(&mut out, input);
-    out
-}
-
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 fn html_unescape(input: &str) -> String {

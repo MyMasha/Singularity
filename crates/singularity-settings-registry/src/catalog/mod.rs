@@ -1,24 +1,28 @@
 //! Complete 2,500+-setting schema catalog for `singularity://settings` & `singularity://flags`.
 //!
-//! Partitioned into 10 per-category `.rodata` static tables (`catalog_*.rs`) so rustc/LLVM can
-//! compile and emit codegen units in parallel across CPU cores with minimal incremental blast
-//! radius, then hydrated into a single exact-capacity `Vec<SettingEntry>`.
+//! Organized into domain-grouped `.rodata` static tables under `catalog/` so related categories
+//! live together while rustc/LLVM still emits parallel codegen units, then hydrated into a single
+//! exact-capacity `Vec<SettingEntry>`.
+
+mod media_rendering;
+mod network_mullvad;
+mod privacy_security_vault;
+mod roadmap;
+mod ui;
 
 use crate::schema::{hydrate_static_catalog, SettingEntry};
 
 /// Builds the complete catalog of 2,500+ wired-up settings across all 9 categories.
 pub fn build_full_settings_catalog() -> Vec<SettingEntry> {
     hydrate_static_catalog(&[
-        crate::catalog_security::SECTIONS,
-        crate::catalog_privacy::SECTIONS,
-        crate::catalog_network::SECTIONS,
-        crate::catalog_mullvad::SECTIONS,
-        crate::catalog_rendering::SECTIONS,
-        crate::catalog_vault::SECTIONS,
-        crate::catalog_media::SECTIONS,
-        crate::catalog_ui::SECTIONS,
-        crate::catalog_roadmap_core::SECTIONS,
-        crate::catalog_roadmap_ui::SECTIONS,
+        privacy_security_vault::SECURITY_SECTIONS,
+        privacy_security_vault::PRIVACY_SECTIONS,
+        network_mullvad::SECTIONS,
+        media_rendering::RENDERING_SECTIONS,
+        privacy_security_vault::VAULT_SECTIONS,
+        media_rendering::MEDIA_SECTIONS,
+        ui::SECTIONS,
+        roadmap::SECTIONS,
     ])
 }
 
