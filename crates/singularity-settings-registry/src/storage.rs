@@ -41,22 +41,28 @@ struct TomlSettingsSnapshotRef<'a> {
     overrides: BTreeMap<&'a str, &'a SettingValue>,
 }
 
+fn serialize_toml_ref<'a>(
+    entries: impl Iterator<Item = &'a SettingEntry>,
+) -> Result<String, toml::ser::Error> {
+    let overrides: BTreeMap<&'a str, &'a SettingValue> = entries
+        .map(|entry| (entry.key.as_str(), &entry.current_value))
+        .collect();
+    toml::to_string_pretty(&TomlSettingsSnapshotRef {
+        version: "1.0.0",
+        overrides,
+    })
+}
+
 /// Zero-clone TOML export borrowing keys and values directly from registry entries.
 pub(crate) fn export_toml_borrowed(
     entries: &[SettingEntry],
     only_modified: bool,
 ) -> Result<String, toml::ser::Error> {
-    let mut overrides = BTreeMap::new();
-    for entry in entries {
-        if !only_modified || entry.is_modified() {
-            overrides.insert(entry.key.as_str(), &entry.current_value);
-        }
-    }
-    let snapshot = TomlSettingsSnapshotRef {
-        version: "1.0.0",
-        overrides,
-    };
-    toml::to_string_pretty(&snapshot)
+    serialize_toml_ref(
+        entries
+            .iter()
+            .filter(|entry| !only_modified || entry.is_modified()),
+    )
 }
 
 /// Zero-clone O(M) TOML export over a pre-indexed set of entry indices.
@@ -64,17 +70,7 @@ pub(crate) fn export_toml_by_indices(
     entries: &[SettingEntry],
     indices: impl IntoIterator<Item = usize>,
 ) -> Result<String, toml::ser::Error> {
-    let mut overrides = BTreeMap::new();
-    for idx in indices {
-        if let Some(entry) = entries.get(idx) {
-            overrides.insert(entry.key.as_str(), &entry.current_value);
-        }
-    }
-    let snapshot = TomlSettingsSnapshotRef {
-        version: "1.0.0",
-        overrides,
-    };
-    toml::to_string_pretty(&snapshot)
+    serialize_toml_ref(indices.into_iter().filter_map(|idx| entries.get(idx)))
 }
 
 #[inline]

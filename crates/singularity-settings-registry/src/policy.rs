@@ -168,7 +168,7 @@ pub(crate) fn coerce_value_for_target(
 /// into a strongly-typed [`SettingValue`].
 pub(crate) fn json_value_to_setting_value(v: &JsonValue) -> Result<SettingValue, String> {
     if v.is_object() {
-        if let Ok(tagged) = serde_json::from_value::<SettingValue>(v.clone()) {
+        if let Ok(tagged) = SettingValue::deserialize(v) {
             return Ok(tagged);
         }
         return Err(format!(
@@ -296,27 +296,20 @@ impl PolicyEngine {
     /// and refusing symlinked directories.
     pub fn load_default_linux_policies() -> Self {
         let mut engine = Self::new();
-        let managed = Path::new(Self::DEFAULT_LINUX_MANAGED_DIR);
-        if fs::symlink_metadata(managed)
-            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
-        {
-            let _ = engine.load_from_dir(
-                managed,
-                PolicySource::LinuxManagedJson,
-                PolicyEnforcement::Mandatory,
-                "machine",
-            );
-        }
-        let recommended = Path::new(Self::DEFAULT_LINUX_RECOMMENDED_DIR);
-        if fs::symlink_metadata(recommended)
-            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
-        {
-            let _ = engine.load_from_dir(
-                recommended,
-                PolicySource::LinuxManagedJson,
+        for (dir_str, enforcement) in [
+            (Self::DEFAULT_LINUX_MANAGED_DIR, PolicyEnforcement::Mandatory),
+            (
+                Self::DEFAULT_LINUX_RECOMMENDED_DIR,
                 PolicyEnforcement::Recommended,
-                "machine",
-            );
+            ),
+        ] {
+            let dir = Path::new(dir_str);
+            if fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            {
+                let _ =
+                    engine.load_from_dir(dir, PolicySource::LinuxManagedJson, enforcement, "machine");
+            }
         }
         engine
     }

@@ -389,9 +389,7 @@ impl SettingsRegistry {
         self.set(key, default_val)
     }
 
-    /// Resets all modified, non-policy-locked settings inside a single [`SettingCategory`]
-    /// back to their factory defaults in O(M) time and returns the count reset.
-    pub fn reset_category(&mut self, category: SettingCategory) -> usize {
+    fn reset_matching(&mut self, category_filter: Option<SettingCategory>) -> usize {
         let mut reset_count = 0usize;
         let has_hooks = !self.hot_reload_hooks.is_empty();
         let mut hot_reload_events = Vec::new();
@@ -402,7 +400,7 @@ impl SettingsRegistry {
 
         self.modified_indices.retain(|&idx| {
             let entry = &mut entries[idx];
-            if entry.category != category {
+            if category_filter.is_some_and(|cat| entry.category != cat) {
                 return true;
             }
             if !entry.is_modified() {
@@ -413,22 +411,23 @@ impl SettingsRegistry {
             }
             reset_count += 1;
             recommended_applied.remove(&entry.key);
-            let new_value = entry.default_value.clone();
-            let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
-            if entry.hot_reloadable {
-                if has_hooks {
-                    hot_reload_events.push(HotReloadEvent {
-                        key: entry.key.clone(),
-                        category: entry.category,
-                        subsystem: entry.subsystem,
-                        old_value,
-                        new_value,
-                        chromium_cli_arg: entry.to_chromium_cli_arg(),
-                        requires_restart: false,
-                    });
-                }
+            if entry.hot_reloadable && has_hooks {
+                let new_value = entry.default_value.clone();
+                let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
+                hot_reload_events.push(HotReloadEvent {
+                    key: entry.key.clone(),
+                    category: entry.category,
+                    subsystem: entry.subsystem,
+                    old_value,
+                    new_value,
+                    chromium_cli_arg: entry.to_chromium_cli_arg(),
+                    requires_restart: false,
+                });
             } else {
-                pending_restart.insert(entry.key.clone());
+                entry.current_value = entry.default_value.clone();
+                if !entry.hot_reloadable {
+                    pending_restart.insert(entry.key.clone());
+                }
             }
             false
         });
@@ -441,54 +440,17 @@ impl SettingsRegistry {
         reset_count
     }
 
+    /// Resets all modified, non-policy-locked settings inside a single [`SettingCategory`]
+    /// back to their factory defaults in O(M) time and returns the count reset.
+    pub fn reset_category(&mut self, category: SettingCategory) -> usize {
+        self.reset_matching(Some(category))
+    }
+
     /// Resets all modified, non-policy-locked settings back to their factory defaults in O(M) time,
     /// firing hot-reload hooks only for hot-reloadable settings (and recording restart requirements
     /// for the rest), and returns the total count reset.
     pub fn reset_all_to_defaults(&mut self) -> usize {
-        let mut reset_count = 0usize;
-        let has_hooks = !self.hot_reload_hooks.is_empty();
-        let mut hot_reload_events = Vec::new();
-        let entries = &mut self.entries;
-        let mandatory_locked = &self.mandatory_locked_keys;
-        let recommended_applied = &mut self.recommended_applied_values;
-        let pending_restart = &mut self.pending_restart_keys;
-
-        self.modified_indices.retain(|&idx| {
-            let entry = &mut entries[idx];
-            if !entry.is_modified() {
-                return false;
-            }
-            if mandatory_locked.contains(&entry.key) {
-                return true;
-            }
-            reset_count += 1;
-            recommended_applied.remove(&entry.key);
-            let new_value = entry.default_value.clone();
-            let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
-            if entry.hot_reloadable {
-                if has_hooks {
-                    hot_reload_events.push(HotReloadEvent {
-                        key: entry.key.clone(),
-                        category: entry.category,
-                        subsystem: entry.subsystem,
-                        old_value,
-                        new_value,
-                        chromium_cli_arg: entry.to_chromium_cli_arg(),
-                        requires_restart: false,
-                    });
-                }
-            } else {
-                pending_restart.insert(entry.key.clone());
-            }
-            false
-        });
-
-        for evt in &hot_reload_events {
-            for hook in &self.hot_reload_hooks {
-                hook(evt);
-            }
-        }
-        reset_count
+        self.reset_matching(None)
     }
 
     /// Collects all active Chromium command-line switches generated by the registry.
@@ -511,18 +473,13 @@ impl SettingsRegistry {
         viewport_height_px: usize,
         row_height_px: usize,
     ) -> VirtualizedViewport<'a> {
-        compute_virtualized_viewport_indexed(
-            &self.entries,
-            &self.search_index,
+        self.query_virtualized_filtered(
             category_filter,
-            category_filter.map(|cat| self.category_indices[cat.index()].as_slice()),
-            Some(&self.modified_indices),
             search_query,
             false,
             scroll_offset_px,
             viewport_height_px,
             row_height_px,
-            4,
         )
     }
 

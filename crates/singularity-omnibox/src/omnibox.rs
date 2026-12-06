@@ -121,6 +121,234 @@ fn is_ascii_boundary_prev(prev: u8, curr: u8) -> bool {
     ) || (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
 }
 
+trait FuzzyHaystack {
+    type Pat: Copy + Eq;
+    fn len(&self) -> usize;
+    fn matches(&self, j: usize, pat: Self::Pat) -> bool;
+    fn orig_idx(&self, j: usize) -> usize;
+}
+
+impl FuzzyHaystack for &[u8] {
+    type Pat = u8;
+    #[inline(always)]
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+    #[inline(always)]
+    fn matches(&self, j: usize, pat: u8) -> bool {
+        self[j].to_ascii_lowercase() == pat
+    }
+    #[inline(always)]
+    fn orig_idx(&self, j: usize) -> usize {
+        j
+    }
+}
+
+impl FuzzyHaystack for &[(char, usize)] {
+    type Pat = char;
+    #[inline(always)]
+    fn len(&self) -> usize {
+        <[(char, usize)]>::len(self)
+    }
+    #[inline(always)]
+    fn matches(&self, j: usize, pat: char) -> bool {
+        self[j].0 == pat
+    }
+    #[inline(always)]
+    fn orig_idx(&self, j: usize) -> usize {
+        self[j].1
+    }
+}
+
+struct FuzzyDpBufs<'a> {
+    is_boundary: &'a [bool],
+    prev_dp: &'a mut Vec<i64>,
+    curr_dp: &'a mut Vec<i64>,
+    parent: &'a mut Vec<u16>,
+}
+
+#[inline(always)]
+fn fuzzy_score_core<H: FuzzyHaystack>(
+    pat: &[H::Pat],
+    hay: H,
+    orig_len: usize,
+    need_indices: bool,
+    bufs: FuzzyDpBufs<'_>,
+) -> Option<(i64, Vec<usize>)> {
+    let m = pat.len();
+    let n = hay.len();
+    let is_boundary = bufs.is_boundary;
+
+    // Exact DP alignment for patterns up to 64 chars and texts up to 512 chars
+    if m <= 64 && n <= 512 {
+        const NEG_INF: i64 = i64::MIN / 4;
+        let prev_dp = bufs.prev_dp;
+        let curr_dp = bufs.curr_dp;
+        let parent = bufs.parent;
+        prev_dp.clear();
+        prev_dp.resize(n, NEG_INF);
+        if m > 1 {
+            curr_dp.clear();
+            curr_dp.resize(n, NEG_INF);
+        }
+        if need_indices {
+            parent.clear();
+            parent.resize(m * n, u16::MAX);
+        }
+
+        let p0 = pat[0];
+        for j in 0..n {
+            if hay.matches(j, p0) {
+                let mut sc: i64 = 16;
+                if j == 0 {
+                    sc += 32; // prefix match bonus
+                } else if is_boundary[j] {
+                    sc += 20;
+                } else {
+                    sc -= (j as i64).min(24);
+                }
+                prev_dp[j] = sc;
+            }
+        }
+
+        for (i, &pi) in pat.iter().enumerate().take(m).skip(1) {
+            curr_dp.fill(NEG_INF);
+            let row = i * n;
+            let mut best_non_adj_val = NEG_INF;
+            let mut best_non_adj_k = usize::MAX;
+
+            for j in i..n {
+                if j >= 2 {
+                    let k = j - 2;
+                    let prev_val = prev_dp[k];
+                    if prev_val > NEG_INF {
+                        let cand = prev_val + 2 * (k as i64);
+                        if cand > best_non_adj_val {
+                            best_non_adj_val = cand;
+                            best_non_adj_k = k;
+                        }
+                    }
+                }
+
+                if !hay.matches(j, pi) {
+                    continue;
+                }
+
+                let mut base_bonus: i64 = 16;
+                if is_boundary[j] {
+                    base_bonus += 18;
+                }
+
+                let mut best_here = NEG_INF;
+                let mut best_prev = usize::MAX;
+
+                let consec_prev = prev_dp[j - 1];
+                if consec_prev > NEG_INF {
+                    let consec = consec_prev + base_bonus + 22;
+                    if consec > best_here {
+                        best_here = consec;
+                        best_prev = j - 1;
+                    }
+                }
+
+                if best_non_adj_k != usize::MAX {
+                    let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
+                    if gapped > best_here {
+                        best_here = gapped;
+                        best_prev = best_non_adj_k;
+                    }
+                }
+
+                curr_dp[j] = best_here;
+                if need_indices {
+                    parent[row + j] = best_prev as u16;
+                }
+            }
+
+            std::mem::swap(prev_dp, curr_dp);
+        }
+
+        let mut best_end_score = NEG_INF;
+        let mut best_end_j = usize::MAX;
+        for (j, &val) in prev_dp.iter().enumerate().take(n).skip(m - 1) {
+            if val > best_end_score {
+                best_end_score = val;
+                best_end_j = j;
+            }
+        }
+        if best_end_j == usize::MAX || best_end_score <= NEG_INF / 2 {
+            return None;
+        }
+
+        let indices = if need_indices {
+            let mut idx_vec = Vec::with_capacity(m);
+            let mut cur_j = best_end_j;
+            for i in (0..m).rev() {
+                let orig_idx = hay.orig_idx(cur_j);
+                if idx_vec.last().copied() != Some(orig_idx) {
+                    idx_vec.push(orig_idx);
+                }
+                if i > 0 {
+                    cur_j = parent[i * n + cur_j] as usize;
+                }
+            }
+            idx_vec.reverse();
+            idx_vec
+        } else {
+            Vec::new()
+        };
+
+        let mut final_score = best_end_score - ((orig_len.saturating_sub(m)) as i64 / 3);
+        if m == n {
+            final_score += 50;
+        }
+        return Some((final_score, indices));
+    }
+
+    // Greedy fallback for very long inputs
+    let mut indices = if need_indices {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
+    let mut score: i64 = 0;
+    let mut pi = 0usize;
+    let mut last_j: Option<usize> = None;
+    for (j, &boundary) in is_boundary.iter().enumerate().take(n) {
+        if hay.matches(j, pat[pi]) {
+            score += 16;
+            if let Some(prev) = last_j {
+                if j == prev + 1 {
+                    score += 20;
+                } else {
+                    score -= ((j - prev - 1) as i64).min(20);
+                }
+            } else if j == 0 {
+                score += 30;
+            }
+            if boundary {
+                score += 15;
+            }
+            if need_indices {
+                let orig_idx = hay.orig_idx(j);
+                if indices.last().copied() != Some(orig_idx) {
+                    indices.push(orig_idx);
+                }
+            }
+            last_j = Some(j);
+            pi += 1;
+            if pi == m {
+                break;
+            }
+        }
+    }
+    if pi == m {
+        Some((score, indices))
+    } else {
+        None
+    }
+}
+
 fn fuzzy_score_prepared(
     pat: &mut PreparedPattern,
     text: &str,
@@ -170,167 +398,18 @@ fn fuzzy_score_prepared(
                 .push(is_ascii_boundary_prev(bytes[i - 1], bytes[i]));
         }
 
-        if m <= 64 && n <= 512 {
-            const NEG_INF: i64 = i64::MIN / 4;
-            scratch.prev_dp.clear();
-            scratch.prev_dp.resize(n, NEG_INF);
-            if m > 1 {
-                scratch.curr_dp.clear();
-                scratch.curr_dp.resize(n, NEG_INF);
-            }
-            if need_indices {
-                scratch.parent.clear();
-                scratch.parent.resize(m * n, u16::MAX);
-            }
-
-            let prev_dp = &mut scratch.prev_dp;
-            let curr_dp = &mut scratch.curr_dp;
-            let parent = &mut scratch.parent;
-            let is_boundary = &scratch.is_boundary;
-
-            let p0 = pat_bytes[0];
-            for j in 0..n {
-                if bytes[j].to_ascii_lowercase() == p0 {
-                    let mut sc: i64 = 16;
-                    if j == 0 {
-                        sc += 32; // prefix match bonus
-                    } else if is_boundary[j] {
-                        sc += 20;
-                    } else {
-                        sc -= (j as i64).min(24);
-                    }
-                    prev_dp[j] = sc;
-                }
-            }
-
-            for (i, &pi_byte) in pat_bytes.iter().enumerate().take(m).skip(1) {
-                curr_dp.fill(NEG_INF);
-                let row = i * n;
-                let mut best_non_adj_val = NEG_INF;
-                let mut best_non_adj_k = usize::MAX;
-
-                for j in i..n {
-                    if j >= 2 {
-                        let k = j - 2;
-                        let prev_val = prev_dp[k];
-                        if prev_val > NEG_INF {
-                            let cand = prev_val + 2 * (k as i64);
-                            if cand > best_non_adj_val {
-                                best_non_adj_val = cand;
-                                best_non_adj_k = k;
-                            }
-                        }
-                    }
-
-                    if bytes[j].to_ascii_lowercase() != pi_byte {
-                        continue;
-                    }
-
-                    let mut base_bonus: i64 = 16;
-                    if is_boundary[j] {
-                        base_bonus += 18;
-                    }
-
-                    let mut best_here = NEG_INF;
-                    let mut best_prev = usize::MAX;
-
-                    let consec_prev = prev_dp[j - 1];
-                    if consec_prev > NEG_INF {
-                        let consec = consec_prev + base_bonus + 22;
-                        if consec > best_here {
-                            best_here = consec;
-                            best_prev = j - 1;
-                        }
-                    }
-
-                    if best_non_adj_k != usize::MAX {
-                        let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
-                        if gapped > best_here {
-                            best_here = gapped;
-                            best_prev = best_non_adj_k;
-                        }
-                    }
-
-                    curr_dp[j] = best_here;
-                    if need_indices {
-                        parent[row + j] = best_prev as u16;
-                    }
-                }
-
-                std::mem::swap(prev_dp, curr_dp);
-            }
-
-            let mut best_end_score = NEG_INF;
-            let mut best_end_j = usize::MAX;
-            for (j, &val) in prev_dp.iter().enumerate().take(n).skip(m - 1) {
-                if val > best_end_score {
-                    best_end_score = val;
-                    best_end_j = j;
-                }
-            }
-            if best_end_j == usize::MAX || best_end_score <= NEG_INF / 2 {
-                return None;
-            }
-
-            let indices = if need_indices {
-                let mut idx_vec = Vec::with_capacity(m);
-                let mut cur_j = best_end_j;
-                for i in (0..m).rev() {
-                    if idx_vec.last().copied() != Some(cur_j) {
-                        idx_vec.push(cur_j);
-                    }
-                    if i > 0 {
-                        cur_j = parent[i * n + cur_j] as usize;
-                    }
-                }
-                idx_vec.reverse();
-                idx_vec
-            } else {
-                Vec::new()
-            };
-
-            let mut final_score = best_end_score - ((n.saturating_sub(m)) as i64 / 3);
-            if m == n {
-                final_score += 50;
-            }
-            return Some((final_score, indices));
-        }
-
-        // Greedy fallback for very long ASCII inputs
-        let mut indices = if need_indices {
-            Vec::with_capacity(m)
-        } else {
-            Vec::new()
-        };
-        let mut score: i64 = 0;
-        let mut pi = 0usize;
-        let mut last_j: Option<usize> = None;
-        for (j, &b) in bytes.iter().enumerate() {
-            if b.to_ascii_lowercase() == pat_bytes[pi] {
-                score += 16;
-                if let Some(prev) = last_j {
-                    if j == prev + 1 {
-                        score += 20;
-                    } else {
-                        score -= ((j - prev - 1) as i64).min(20);
-                    }
-                } else if j == 0 {
-                    score += 30;
-                }
-                if scratch.is_boundary[j] {
-                    score += 15;
-                }
-                if need_indices && indices.last().copied() != Some(j) {
-                    indices.push(j);
-                }
-                last_j = Some(j);
-                pi += 1;
-                if pi == m {
-                    break;
-                }
-            }
-        }
-        return if pi == m { Some((score, indices)) } else { None };
+        return fuzzy_score_core(
+            pat_bytes,
+            bytes,
+            n,
+            need_indices,
+            FuzzyDpBufs {
+                is_boundary: &scratch.is_boundary,
+                prev_dp: &mut scratch.prev_dp,
+                curr_dp: &mut scratch.curr_dp,
+                parent: &mut scratch.parent,
+            },
+        );
     }
 
     // Unicode path (zero-alloc subsequence pre-check before touching scratch buffers)
@@ -391,173 +470,18 @@ fn fuzzy_score_prepared(
         }
     }
 
-    // Exact DP alignment for patterns up to 64 chars and texts up to 512 chars
-    if m <= 64 && n <= 512 {
-        const NEG_INF: i64 = i64::MIN / 4;
-        scratch.prev_dp.clear();
-        scratch.prev_dp.resize(n, NEG_INF);
-        if m > 1 {
-            scratch.curr_dp.clear();
-            scratch.curr_dp.resize(n, NEG_INF);
-        }
-        if need_indices {
-            scratch.parent.clear();
-            scratch.parent.resize(m * n, u16::MAX);
-        }
-
-        let prev_dp = &mut scratch.prev_dp;
-        let curr_dp = &mut scratch.curr_dp;
-        let parent = &mut scratch.parent;
-        let lowered = &scratch.lowered;
-        let is_boundary = &scratch.is_boundary;
-
-        for j in 0..n {
-            if lowered[j].0 == pat_chars[0] {
-                let mut sc: i64 = 16;
-                if j == 0 {
-                    sc += 32; // prefix match bonus
-                } else if is_boundary[j] {
-                    sc += 20;
-                } else {
-                    sc -= (j as i64).min(24);
-                }
-                prev_dp[j] = sc;
-            }
-        }
-
-        for (i, &pat_ch) in pat_chars.iter().enumerate().take(m).skip(1) {
-            curr_dp.fill(NEG_INF);
-            let row = i * n;
-            let mut best_non_adj_val = NEG_INF;
-            let mut best_non_adj_k = usize::MAX;
-
-            for j in i..n {
-                if j >= 2 {
-                    let k = j - 2;
-                    let prev_val = prev_dp[k];
-                    if prev_val > NEG_INF {
-                        let cand = prev_val + 2 * (k as i64);
-                        if cand > best_non_adj_val {
-                            best_non_adj_val = cand;
-                            best_non_adj_k = k;
-                        }
-                    }
-                }
-
-                if lowered[j].0 != pat_ch {
-                    continue;
-                }
-
-                let mut base_bonus: i64 = 16;
-                if is_boundary[j] {
-                    base_bonus += 18;
-                }
-
-                let mut best_here = NEG_INF;
-                let mut best_prev = usize::MAX;
-
-                let consec_prev = prev_dp[j - 1];
-                if consec_prev > NEG_INF {
-                    let consec = consec_prev + base_bonus + 22;
-                    if consec > best_here {
-                        best_here = consec;
-                        best_prev = j - 1;
-                    }
-                }
-
-                if best_non_adj_k != usize::MAX {
-                    let gapped = best_non_adj_val - 2 * (j as i64) + 2 + base_bonus;
-                    if gapped > best_here {
-                        best_here = gapped;
-                        best_prev = best_non_adj_k;
-                    }
-                }
-
-                curr_dp[j] = best_here;
-                if need_indices {
-                    parent[row + j] = best_prev as u16;
-                }
-            }
-
-            std::mem::swap(prev_dp, curr_dp);
-        }
-
-        let mut best_end_score = NEG_INF;
-        let mut best_end_j = usize::MAX;
-        for (j, &val) in prev_dp.iter().enumerate().take(n).skip(m - 1) {
-            if val > best_end_score {
-                best_end_score = val;
-                best_end_j = j;
-            }
-        }
-        if best_end_j == usize::MAX || best_end_score <= NEG_INF / 2 {
-            return None;
-        }
-
-        let indices = if need_indices {
-            let mut idx_vec = Vec::with_capacity(m);
-            let mut cur_j = best_end_j;
-            for i in (0..m).rev() {
-                let orig_idx = lowered[cur_j].1;
-                if idx_vec.last().copied() != Some(orig_idx) {
-                    idx_vec.push(orig_idx);
-                }
-                if i > 0 {
-                    cur_j = parent[i * n + cur_j] as usize;
-                }
-            }
-            idx_vec.reverse();
-            idx_vec
-        } else {
-            Vec::new()
-        };
-
-        let mut final_score = best_end_score - ((scratch.orig_chars.len().saturating_sub(m)) as i64 / 3);
-        if m == n {
-            final_score += 50;
-        }
-        return Some((final_score, indices));
-    }
-
-    // Greedy fallback for very long inputs
-    let mut indices = if need_indices {
-        Vec::with_capacity(m)
-    } else {
-        Vec::new()
-    };
-    let mut score: i64 = 0;
-    let mut pi = 0usize;
-    let mut last_j: Option<usize> = None;
-    for (j, &(lc, orig_idx)) in scratch.lowered.iter().enumerate() {
-        if lc == pat_chars[pi] {
-            score += 16;
-            if let Some(prev) = last_j {
-                if j == prev + 1 {
-                    score += 20;
-                } else {
-                    score -= ((j - prev - 1) as i64).min(20);
-                }
-            } else if j == 0 {
-                score += 30;
-            }
-            if scratch.is_boundary[j] {
-                score += 15;
-            }
-            if need_indices && indices.last().copied() != Some(orig_idx) {
-                indices.push(orig_idx);
-            }
-            last_j = Some(j);
-            pi += 1;
-            if pi == m {
-                break;
-            }
-        }
-    }
-    if pi == m {
-        Some((score, indices))
-    } else {
-        None
-    }
+    fuzzy_score_core(
+        pat_chars,
+        scratch.lowered.as_slice(),
+        scratch.orig_chars.len(),
+        need_indices,
+        FuzzyDpBufs {
+            is_boundary: &scratch.is_boundary,
+            prev_dp: &mut scratch.prev_dp,
+            curr_dp: &mut scratch.curr_dp,
+            parent: &mut scratch.parent,
+        },
+    )
 }
 
 /// Scores how well `pattern` fuzzy-matches `text` (case-insensitive over Unicode scalar values).
@@ -1803,218 +1727,51 @@ impl Default for SearchEngineRegistry {
 impl SearchEngineRegistry {
     /// Creates a registry pre-populated with privacy-first and developer search engines.
     pub fn with_builtins() -> Self {
-        let engines = vec![
-            SearchEngineEntry {
-                id: "duckduckgo".into(),
-                name: "DuckDuckGo".into(),
-                keyword: "ddg".into(),
-                search_url_template: "https://duckduckgo.com/?q={searchTerms}".into(),
-                suggest_url_template: Some("https://duckduckgo.com/ac/?q={searchTerms}&type=list".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://duckduckgo.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("duckduckgo.com".into()),
-            },
-            SearchEngineEntry {
-                id: "startpage".into(),
-                name: "Startpage".into(),
-                keyword: "sp".into(),
-                search_url_template: "https://www.startpage.com/sp/search?query={searchTerms}".into(),
-                suggest_url_template: Some("https://www.startpage.com/osuggestions?q={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.startpage.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("startpage.com".into()),
-            },
-            SearchEngineEntry {
-                id: "brave".into(),
-                name: "Brave Search".into(),
-                keyword: "br".into(),
-                search_url_template: "https://search.brave.com/search?q={searchTerms}".into(),
-                suggest_url_template: Some("https://search.brave.com/api/suggest?q={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://search.brave.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("search.brave.com".into()),
-            },
-            SearchEngineEntry {
-                id: "qwant".into(),
-                name: "Qwant".into(),
-                keyword: "qw".into(),
-                search_url_template: "https://www.qwant.com/?q={searchTerms}".into(),
-                suggest_url_template: Some("https://api.qwant.com/v3/suggest?q={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.qwant.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("qwant.com".into()),
-            },
-            SearchEngineEntry {
-                id: "google".into(),
-                name: "Google".into(),
-                keyword: "g".into(),
-                search_url_template: "https://www.google.com/search?q={searchTerms}".into(),
-                suggest_url_template: Some("https://suggestqueries.google.com/complete/search?client=firefox&q={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.google.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("google.com".into()),
-            },
-            SearchEngineEntry {
-                id: "wikipedia".into(),
-                name: "Wikipedia".into(),
-                keyword: "w".into(),
-                search_url_template: "https://en.wikipedia.org/wiki/Special:Search?search={searchTerms}".into(),
-                suggest_url_template: Some("https://en.wikipedia.org/w/api.php?action=opensearch&search={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://en.wikipedia.org/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("wikipedia.org".into()),
-            },
-            SearchEngineEntry {
-                id: "youtube".into(),
-                name: "YouTube".into(),
-                keyword: "yt".into(),
-                search_url_template: "https://www.youtube.com/results?search_query={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.youtube.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("youtube.com".into()),
-            },
-            SearchEngineEntry {
-                id: "github".into(),
-                name: "GitHub".into(),
-                keyword: "gh".into(),
-                search_url_template: "https://github.com/search?q={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://github.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("github.com".into()),
-            },
-            SearchEngineEntry {
-                id: "crates".into(),
-                name: "crates.io".into(),
-                keyword: "crates".into(),
-                search_url_template: "https://crates.io/search?q={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://crates.io/favicon.ico".into()),
-                show_in_one_off_bar: false,
-                enabled: true,
-                is_builtin: true,
-                host: Some("crates.io".into()),
-            },
-            SearchEngineEntry {
-                id: "mdn".into(),
-                name: "MDN Web Docs".into(),
-                keyword: "mdn".into(),
-                search_url_template: "https://developer.mozilla.org/en-US/search?q={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://developer.mozilla.org/favicon.ico".into()),
-                show_in_one_off_bar: false,
-                enabled: true,
-                is_builtin: true,
-                host: Some("developer.mozilla.org".into()),
-            },
-            SearchEngineEntry {
-                id: "kagi".into(),
-                name: "Kagi".into(),
-                keyword: "kagi".into(),
-                search_url_template: "https://kagi.com/search?q={searchTerms}".into(),
-                suggest_url_template: Some("https://kagi.com/api/autosuggest?q={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://kagi.com/favicon.ico".into()),
-                show_in_one_off_bar: false,
-                enabled: true,
-                is_builtin: true,
-                host: Some("kagi.com".into()),
-            },
-            SearchEngineEntry {
-                id: "ecosia".into(),
-                name: "Ecosia".into(),
-                keyword: "eco".into(),
-                search_url_template: "https://www.ecosia.org/search?q={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.ecosia.org/favicon.ico".into()),
-                show_in_one_off_bar: false,
-                enabled: true,
-                is_builtin: true,
-                host: Some("ecosia.org".into()),
-            },
-            SearchEngineEntry {
-                id: "bing".into(),
-                name: "Bing".into(),
-                keyword: "bing".into(),
-                search_url_template: "https://www.bing.com/search?q={searchTerms}".into(),
-                suggest_url_template: Some("https://api.bing.com/osjson.aspx?query={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.bing.com/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("bing.com".into()),
-            },
-            SearchEngineEntry {
-                id: "yahoo".into(),
-                name: "Yahoo".into(),
-                keyword: "yahoo".into(),
-                search_url_template: "https://search.yahoo.com/search?p={searchTerms}".into(),
-                suggest_url_template: Some("https://search.yahoo.com/sugg/ff?output=fxjson&command={searchTerms}".into()),
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://search.yahoo.com/favicon.ico".into()),
-                show_in_one_off_bar: false,
-                enabled: true,
-                is_builtin: true,
-                host: Some("search.yahoo.com".into()),
-            },
-            SearchEngineEntry {
-                id: "perplexity".into(),
-                name: "Perplexity".into(),
-                keyword: "perplexity".into(),
-                search_url_template: "https://www.perplexity.ai/search?q={searchTerms}".into(),
-                suggest_url_template: None,
-                method: SearchHttpMethod::Get,
-                post_params: Vec::new(),
-                favicon_url: Some("https://www.perplexity.ai/favicon.ico".into()),
-                show_in_one_off_bar: true,
-                enabled: true,
-                is_builtin: true,
-                host: Some("perplexity.ai".into()),
-            },
+        struct BuiltinSpec {
+            id: &'static str,
+            name: &'static str,
+            keyword: &'static str,
+            search_url: &'static str,
+            suggest_url: Option<&'static str>,
+            favicon_url: &'static str,
+            show_in_one_off_bar: bool,
+            host: &'static str,
+        }
+        const BUILTINS: &[BuiltinSpec] = &[
+            BuiltinSpec { id: "duckduckgo", name: "DuckDuckGo", keyword: "ddg", search_url: "https://duckduckgo.com/?q={searchTerms}", suggest_url: Some("https://duckduckgo.com/ac/?q={searchTerms}&type=list"), favicon_url: "https://duckduckgo.com/favicon.ico", show_in_one_off_bar: true, host: "duckduckgo.com" },
+            BuiltinSpec { id: "startpage", name: "Startpage", keyword: "sp", search_url: "https://www.startpage.com/sp/search?query={searchTerms}", suggest_url: Some("https://www.startpage.com/osuggestions?q={searchTerms}"), favicon_url: "https://www.startpage.com/favicon.ico", show_in_one_off_bar: true, host: "startpage.com" },
+            BuiltinSpec { id: "brave", name: "Brave Search", keyword: "br", search_url: "https://search.brave.com/search?q={searchTerms}", suggest_url: Some("https://search.brave.com/api/suggest?q={searchTerms}"), favicon_url: "https://search.brave.com/favicon.ico", show_in_one_off_bar: true, host: "search.brave.com" },
+            BuiltinSpec { id: "qwant", name: "Qwant", keyword: "qw", search_url: "https://www.qwant.com/?q={searchTerms}", suggest_url: Some("https://api.qwant.com/v3/suggest?q={searchTerms}"), favicon_url: "https://www.qwant.com/favicon.ico", show_in_one_off_bar: true, host: "qwant.com" },
+            BuiltinSpec { id: "google", name: "Google", keyword: "g", search_url: "https://www.google.com/search?q={searchTerms}", suggest_url: Some("https://suggestqueries.google.com/complete/search?client=firefox&q={searchTerms}"), favicon_url: "https://www.google.com/favicon.ico", show_in_one_off_bar: true, host: "google.com" },
+            BuiltinSpec { id: "wikipedia", name: "Wikipedia", keyword: "w", search_url: "https://en.wikipedia.org/wiki/Special:Search?search={searchTerms}", suggest_url: Some("https://en.wikipedia.org/w/api.php?action=opensearch&search={searchTerms}"), favicon_url: "https://en.wikipedia.org/favicon.ico", show_in_one_off_bar: true, host: "wikipedia.org" },
+            BuiltinSpec { id: "youtube", name: "YouTube", keyword: "yt", search_url: "https://www.youtube.com/results?search_query={searchTerms}", suggest_url: None, favicon_url: "https://www.youtube.com/favicon.ico", show_in_one_off_bar: true, host: "youtube.com" },
+            BuiltinSpec { id: "github", name: "GitHub", keyword: "gh", search_url: "https://github.com/search?q={searchTerms}", suggest_url: None, favicon_url: "https://github.com/favicon.ico", show_in_one_off_bar: true, host: "github.com" },
+            BuiltinSpec { id: "crates", name: "crates.io", keyword: "crates", search_url: "https://crates.io/search?q={searchTerms}", suggest_url: None, favicon_url: "https://crates.io/favicon.ico", show_in_one_off_bar: false, host: "crates.io" },
+            BuiltinSpec { id: "mdn", name: "MDN Web Docs", keyword: "mdn", search_url: "https://developer.mozilla.org/en-US/search?q={searchTerms}", suggest_url: None, favicon_url: "https://developer.mozilla.org/favicon.ico", show_in_one_off_bar: false, host: "developer.mozilla.org" },
+            BuiltinSpec { id: "kagi", name: "Kagi", keyword: "kagi", search_url: "https://kagi.com/search?q={searchTerms}", suggest_url: Some("https://kagi.com/api/autosuggest?q={searchTerms}"), favicon_url: "https://kagi.com/favicon.ico", show_in_one_off_bar: false, host: "kagi.com" },
+            BuiltinSpec { id: "ecosia", name: "Ecosia", keyword: "eco", search_url: "https://www.ecosia.org/search?q={searchTerms}", suggest_url: None, favicon_url: "https://www.ecosia.org/favicon.ico", show_in_one_off_bar: false, host: "ecosia.org" },
+            BuiltinSpec { id: "bing", name: "Bing", keyword: "bing", search_url: "https://www.bing.com/search?q={searchTerms}", suggest_url: Some("https://api.bing.com/osjson.aspx?query={searchTerms}"), favicon_url: "https://www.bing.com/favicon.ico", show_in_one_off_bar: true, host: "bing.com" },
+            BuiltinSpec { id: "yahoo", name: "Yahoo", keyword: "yahoo", search_url: "https://search.yahoo.com/search?p={searchTerms}", suggest_url: Some("https://search.yahoo.com/sugg/ff?output=fxjson&command={searchTerms}"), favicon_url: "https://search.yahoo.com/favicon.ico", show_in_one_off_bar: false, host: "search.yahoo.com" },
+            BuiltinSpec { id: "perplexity", name: "Perplexity", keyword: "perplexity", search_url: "https://www.perplexity.ai/search?q={searchTerms}", suggest_url: None, favicon_url: "https://www.perplexity.ai/favicon.ico", show_in_one_off_bar: true, host: "perplexity.ai" },
         ];
+
+        let engines = BUILTINS
+            .iter()
+            .map(|b| SearchEngineEntry {
+                id: b.id.into(),
+                name: b.name.into(),
+                keyword: b.keyword.into(),
+                search_url_template: b.search_url.into(),
+                suggest_url_template: b.suggest_url.map(Into::into),
+                method: SearchHttpMethod::Get,
+                post_params: Vec::new(),
+                favicon_url: Some(b.favicon_url.into()),
+                show_in_one_off_bar: b.show_in_one_off_bar,
+                enabled: true,
+                is_builtin: true,
+                host: Some(b.host.into()),
+            })
+            .collect();
 
         Self {
             engines,
@@ -2169,8 +1926,7 @@ pub fn parse_opensearch_xml(xml: &str) -> Result<SearchEngineEntry, OmniboxError
             "OpenSearch document exceeds 256 KiB limit".into(),
         ));
     }
-    let upper = xml.to_ascii_uppercase();
-    if upper.contains("<!ENTITY") || upper.contains("<!DOCTYPE") {
+    if contains_ascii_ci(xml, "<!entity") || contains_ascii_ci(xml, "<!doctype") {
         return Err(OmniboxError::InvalidOpenSearchXml(
             "DOCTYPE/ENTITY declarations are rejected for security".into(),
         ));
@@ -2300,8 +2056,8 @@ pub fn parse_opensearch_xml(xml: &str) -> Result<SearchEngineEntry, OmniboxError
 }
 
 fn is_safe_http_template(url: &str) -> bool {
-    let l = url.trim().to_ascii_lowercase();
-    l.starts_with("https://") || l.starts_with("http://")
+    let t = url.trim();
+    starts_with_ascii_ci(t, "https://") || starts_with_ascii_ci(t, "http://")
 }
 
 fn find_xml_tag_end(s: &str) -> Option<usize> {
@@ -2871,8 +2627,7 @@ impl FxRatesCache {
         if xml.len() > 1024 * 1024 {
             return Err(OmniboxError::InvalidFxXml("ECB XML exceeds 1 MiB".into()));
         }
-        let upper = xml.to_ascii_uppercase();
-        if upper.contains("<!ENTITY") || upper.contains("<!DOCTYPE") {
+        if contains_ascii_ci(xml, "<!entity") || contains_ascii_ci(xml, "<!doctype") {
             return Err(OmniboxError::InvalidFxXml(
                 "DOCTYPE/ENTITY rejected".into(),
             ));
@@ -3238,6 +2993,19 @@ fn parse_color_alpha(tok: &str) -> Option<f64> {
     Some(val.clamp(0.0, 1.0))
 }
 
+fn split_color_parts(inner: &str) -> Option<([&str; 4], usize)> {
+    let mut parts = [""; 4];
+    let mut len = 0usize;
+    for tok in inner.split([',', '/', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+        if len == 4 {
+            return None;
+        }
+        parts[len] = tok;
+        len += 1;
+    }
+    (len == 3 || len == 4).then_some((parts, len))
+}
+
 fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>)> {
     let t = input.trim();
     if let Some(hex) = t.strip_prefix('#') {
@@ -3246,31 +3014,27 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
             return None;
         }
         return match bytes.len() {
-            3 => {
+            3 | 4 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
                 let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
                 let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some((r, g, b, None))
+                let a = if bytes.len() == 4 {
+                    Some((u8::from_str_radix(&hex[3..4], 16).ok()? * 17) as f64 / 255.0)
+                } else {
+                    None
+                };
+                Some((r, g, b, a))
             }
-            4 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                let a = (u8::from_str_radix(&hex[3..4], 16).ok()? * 17) as f64 / 255.0;
-                Some((r, g, b, Some(a)))
-            }
-            6 => {
+            6 | 8 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
                 let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
                 let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some((r, g, b, None))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()? as f64 / 255.0;
-                Some((r, g, b, Some(a)))
+                let a = if bytes.len() == 8 {
+                    Some(u8::from_str_radix(&hex[6..8], 16).ok()? as f64 / 255.0)
+                } else {
+                    None
+                };
+                Some((r, g, b, a))
             }
             _ => None,
         };
@@ -3281,16 +3045,11 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
         .or_else(|| lower.strip_prefix("rgba("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let parts: Vec<&str> = inner
-            .split([',', '/', ' '])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.len() == 3 || parts.len() == 4 {
+        if let Some((parts, len)) = split_color_parts(inner) {
             let r = parts[0].parse::<u8>().ok()?;
             let g = parts[1].parse::<u8>().ok()?;
             let b = parts[2].parse::<u8>().ok()?;
-            let a = if parts.len() == 4 {
+            let a = if len == 4 {
                 Some(parse_color_alpha(parts[3])?)
             } else {
                 None
@@ -3304,12 +3063,7 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
         .or_else(|| lower.strip_prefix("hsla("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let parts: Vec<&str> = inner
-            .split([',', '/', ' '])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.len() == 3 || parts.len() == 4 {
+        if let Some((parts, len)) = split_color_parts(inner) {
             let h = parts[0].trim_end_matches("deg").parse::<f64>().ok()?;
             let s = parts[1].trim_end_matches('%').parse::<f64>().ok()? / 100.0;
             let l = parts[2].trim_end_matches('%').parse::<f64>().ok()? / 100.0;
@@ -3317,7 +3071,7 @@ fn parse_color_rgba(input: &str, lower: &str) -> Option<(u8, u8, u8, Option<f64>
                 return None;
             }
             let (r, g, b) = hsl_to_rgb(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
-            let a = if parts.len() == 4 {
+            let a = if len == 4 {
                 Some(parse_color_alpha(parts[3])?)
             } else {
                 None
@@ -3572,7 +3326,7 @@ fn format_radix_answer(val: i128, src_base: u32, target_base: Option<u32>) -> In
 // --- 5. Currency Conversion ---
 
 fn parse_currency_code(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match raw.trim() {
         "eur" | "euro" | "euros" | "€" => Some("EUR"),
         "usd" | "dollar" | "dollars" | "$" | "us$" => Some("USD"),
         "gbp" | "pound" | "pounds" | "£" => Some("GBP"),
@@ -4643,7 +4397,7 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
 
     // 2. Split into blocks, compute Reed-Solomon EC codewords, and interleave
     let short_block_len = total_data_cw / total_blocks;
-    let mut data_blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
+    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(total_blocks);
     let mut ec_blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
     let mut offset = 0usize;
     for blk_idx in 0..total_blocks {
@@ -4655,7 +4409,7 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
         let slice = &data_codewords[offset..offset + blk_len];
         offset += blk_len;
         ec_blocks.push(rs_compute_remainder(slice, ec_per_blk));
-        data_blocks.push(slice.to_vec());
+        data_blocks.push(slice);
     }
 
     let mut interleaved: Vec<u8> = Vec::with_capacity(chosen.total_codewords);
@@ -4703,7 +4457,7 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
     }
 
     // Reserve format info cells (values filled per mask below)
-    draw_format_bits(&mut base_modules, &mut is_function, size, ec_level, 0);
+    draw_format_bits(&mut base_modules, Some(&mut is_function), size, ec_level, 0);
 
     // Version info for Versions >= 7
     if version >= 7 {
@@ -4738,25 +4492,26 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
         right -= 2;
     }
 
-    // 5. Evaluate all 8 standard masks and pick the lowest penalty
-    let mut best_modules = base_modules.clone();
+    // 5. Evaluate all 8 standard masks using two reusable buffers (zero per-mask Vec clones)
+    let mut best_modules = vec![false; size * size];
+    let mut candidate = vec![false; size * size];
     let mut best_penalty = u32::MAX;
 
     for mask in 0u8..8 {
-        let mut candidate = base_modules.clone();
+        candidate.copy_from_slice(&base_modules);
         for y in 0..size {
+            let row = y * size;
             for x in 0..size {
-                if !is_function[y * size + x] && qr_mask_bit(mask, x, y) {
-                    candidate[y * size + x] = !candidate[y * size + x];
+                if !is_function[row + x] && qr_mask_bit(mask, x, y) {
+                    candidate[row + x] = !candidate[row + x];
                 }
             }
         }
-        let mut dummy_fn = is_function.clone();
-        draw_format_bits(&mut candidate, &mut dummy_fn, size, ec_level, mask);
+        draw_format_bits(&mut candidate, None, size, ec_level, mask);
         let penalty = qr_penalty_score(&candidate, size);
         if penalty < best_penalty {
             best_penalty = penalty;
-            best_modules = candidate;
+            std::mem::swap(&mut best_modules, &mut candidate);
         }
     }
 
@@ -4818,7 +4573,7 @@ fn draw_alignment(modules: &mut [bool], is_fn: &mut [bool], size: usize, cx: usi
 
 fn draw_format_bits(
     modules: &mut [bool],
-    is_fn: &mut [bool],
+    mut is_fn: Option<&mut [bool]>,
     size: usize,
     ec_level: QrEcLevel,
     mask: u8,
@@ -4834,26 +4589,34 @@ fn draw_format_bits(
     }
     let bits = ((data << 10) | rem) ^ 0x5412;
 
+    let mut set = |x: usize, y: usize, dark: bool| {
+        let idx = y * size + x;
+        modules[idx] = dark;
+        if let Some(ref mut fn_map) = is_fn {
+            fn_map[idx] = true;
+        }
+    };
+
     // First copy around top-left finder
     for i in 0..=5 {
-        set_fn_module(modules, is_fn, size, 8, i, ((bits >> i) & 1) != 0);
+        set(8, i, ((bits >> i) & 1) != 0);
     }
-    set_fn_module(modules, is_fn, size, 8, 7, ((bits >> 6) & 1) != 0);
-    set_fn_module(modules, is_fn, size, 8, 8, ((bits >> 7) & 1) != 0);
-    set_fn_module(modules, is_fn, size, 7, 8, ((bits >> 8) & 1) != 0);
+    set(8, 7, ((bits >> 6) & 1) != 0);
+    set(8, 8, ((bits >> 7) & 1) != 0);
+    set(7, 8, ((bits >> 8) & 1) != 0);
     for i in 9..15 {
-        set_fn_module(modules, is_fn, size, 14 - i, 8, ((bits >> i) & 1) != 0);
+        set(14 - i, 8, ((bits >> i) & 1) != 0);
     }
 
     // Second copy around bottom-left and top-right finders
     for i in 0..8 {
-        set_fn_module(modules, is_fn, size, size - 1 - i, 8, ((bits >> i) & 1) != 0);
+        set(size - 1 - i, 8, ((bits >> i) & 1) != 0);
     }
     for i in 8..15 {
-        set_fn_module(modules, is_fn, size, 8, size - 15 + i, ((bits >> i) & 1) != 0);
+        set(8, size - 15 + i, ((bits >> i) & 1) != 0);
     }
     // Fixed dark module
-    set_fn_module(modules, is_fn, size, 8, size - 8, true);
+    set(8, size - 8, true);
 }
 
 fn draw_version_bits(modules: &mut [bool], is_fn: &mut [bool], size: usize, version: u8) {
@@ -4889,51 +4652,38 @@ fn qr_penalty_score(modules: &[bool], size: usize) -> u32 {
     let mut penalty = 0u32;
 
     // Rule 1: 5+ consecutive same-color modules in rows & columns
-    for y in 0..size {
-        let mut run_color = modules[y * size];
+    let run_penalty = |start: usize, step: usize| -> u32 {
+        let mut p = 0u32;
+        let mut run_color = modules[start];
         let mut run_len = 1u32;
-        for x in 1..size {
-            let c = modules[y * size + x];
+        for k in 1..size {
+            let c = modules[start + k * step];
             if c == run_color {
                 run_len += 1;
                 if run_len == 5 {
-                    penalty += 3;
+                    p += 3;
                 } else if run_len > 5 {
-                    penalty += 1;
+                    p += 1;
                 }
             } else {
                 run_color = c;
                 run_len = 1;
             }
         }
-    }
-    for x in 0..size {
-        let mut run_color = modules[x];
-        let mut run_len = 1u32;
-        for y in 1..size {
-            let c = modules[y * size + x];
-            if c == run_color {
-                run_len += 1;
-                if run_len == 5 {
-                    penalty += 3;
-                } else if run_len > 5 {
-                    penalty += 1;
-                }
-            } else {
-                run_color = c;
-                run_len = 1;
-            }
-        }
+        p
+    };
+    for i in 0..size {
+        penalty += run_penalty(i * size, 1);
+        penalty += run_penalty(i, size);
     }
 
     // Rule 2: 2x2 blocks of same color
     for y in 0..size - 1 {
+        let row = y * size;
+        let next = row + size;
         for x in 0..size - 1 {
-            let c = modules[y * size + x];
-            if c == modules[y * size + x + 1]
-                && c == modules[(y + 1) * size + x]
-                && c == modules[(y + 1) * size + x + 1]
-            {
+            let c = modules[row + x];
+            if c == modules[row + x + 1] && c == modules[next + x] && c == modules[next + x + 1] {
                 penalty += 3;
             }
         }
@@ -4942,25 +4692,26 @@ fn qr_penalty_score(modules: &[bool], size: usize) -> u32 {
     // Rule 3: Finder-like 1:1:3:1:1 patterns
     const PAT_A: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
     const PAT_B: [bool; 11] = [false, false, false, false, true, false, true, true, true, false, true];
+    let pat_limit = size.saturating_sub(11);
     for y in 0..size {
-        for x in 0..=size.saturating_sub(11) {
-            let slice = &modules[y * size + x..y * size + x + 11];
+        let row = y * size;
+        for x in 0..=pat_limit {
+            let slice = &modules[row + x..row + x + 11];
             if slice == PAT_A || slice == PAT_B {
                 penalty += 40;
             }
         }
     }
     for x in 0..size {
-        for y in 0..=size.saturating_sub(11) {
+        for y in 0..=pat_limit {
             let mut match_a = true;
             let mut match_b = true;
             for k in 0..11 {
                 let v = modules[(y + k) * size + x];
-                if v != PAT_A[k] {
-                    match_a = false;
-                }
-                if v != PAT_B[k] {
-                    match_b = false;
+                match_a &= v == PAT_A[k];
+                match_b &= v == PAT_B[k];
+                if !match_a && !match_b {
+                    break;
                 }
             }
             if match_a || match_b {
@@ -5120,6 +4871,29 @@ pub struct OmniboxItem {
     pub score: f64,
     pub match_indices: Vec<usize>,
     pub is_bookmark: bool,
+}
+
+impl OmniboxItem {
+    fn simple(
+        kind: OmniboxItemKind,
+        title: String,
+        subtitle: String,
+        url: Option<String>,
+        score: f64,
+    ) -> Self {
+        Self {
+            kind,
+            title,
+            subtitle,
+            url,
+            tab_id: None,
+            quick_action: None,
+            favicon_url: None,
+            score,
+            match_indices: Vec::new(),
+            is_bookmark: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5333,10 +5107,10 @@ impl OmniboxEngine {
             let mut m_pos = 0usize;
             for (idx, bm) in ctx.bookmarks.iter().enumerate() {
                 let is_matched = matched_bookmarks.get(m_pos).is_some_and(|m| m.idx == idx);
-                let needed = is_matched
+                if is_matched
                     || extract_url_host_path_key(&bm.url)
-                        .is_some_and(|hpk| needed_bm_keys.contains(&hpk));
-                if needed {
+                        .is_some_and(|hpk| needed_bm_keys.contains(&hpk))
+                {
                     let pool_idx = bm_canon_pool.len();
                     bm_canon_pool.push(canonical_dedup_key_cow(&bm.url));
                     if is_matched {
@@ -5366,10 +5140,10 @@ impl OmniboxEngine {
             let mut m_pos = 0usize;
             for (idx, h) in ctx.history.iter().enumerate() {
                 let is_matched = matched_history.get(m_pos).is_some_and(|m| m.idx == idx);
-                let needed = is_matched
+                if is_matched
                     || extract_url_host_path_key(&h.url)
-                        .is_some_and(|hpk| needed_hist_keys.contains(&hpk));
-                if needed {
+                        .is_some_and(|hpk| needed_hist_keys.contains(&hpk))
+                {
                     let pool_idx = hist_canon_pool.len();
                     hist_canon_pool.push((idx, canonical_dedup_key_cow(&h.url)));
                     if is_matched {
@@ -5437,52 +5211,74 @@ impl OmniboxEngine {
         let mut candidates: Vec<RankedCandidate<'_>> = Vec::with_capacity(candidate_cap);
         let mut seen_urls: HashSet<Cow<'_, str>> = HashSet::with_capacity(candidate_cap);
 
-        // 1. Instant answer top item
-        if let Some(ref ans) = instant_answer {
+        fn push_cand<'a>(
+            candidates: &mut Vec<RankedCandidate<'a>>,
+            score: f64,
+            payload: CandidatePayload<'a>,
+        ) {
             let order = candidates.len();
             candidates.push(RankedCandidate {
-                score: 10_000.0,
+                score,
                 order,
-                payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                    kind: OmniboxItemKind::InstantAnswer,
-                    title: ans.result.clone(),
-                    subtitle: ans.headline.clone(),
-                    url: None,
-                    tab_id: None,
-                    quick_action: None,
-                    favicon_url: None,
-                    score: 10_000.0,
-                    match_indices: Vec::new(),
-                    is_bookmark: false,
-                })),
+                payload,
             });
+        }
+        fn push_owned(candidates: &mut Vec<RankedCandidate<'_>>, item: OmniboxItem) {
+            let score = item.score;
+            let order = candidates.len();
+            candidates.push(RankedCandidate {
+                score,
+                order,
+                payload: CandidatePayload::Owned(Box::new(item)),
+            });
+        }
+
+        // 1. Instant answer top item
+        if let Some(ref ans) = instant_answer {
+            push_owned(
+                &mut candidates,
+                OmniboxItem::simple(
+                    OmniboxItemKind::InstantAnswer,
+                    ans.result.clone(),
+                    ans.headline.clone(),
+                    None,
+                    10_000.0,
+                ),
+            );
         }
 
         // 2. Primary action for classified non-scoped input
         if active_scope.is_none() && !trimmed.is_empty() {
+            let default_search_item = |title: String, q: &str| {
+                let engine_name = self
+                    .search_engines
+                    .default_engine(ctx.is_private)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or("Search");
+                let url = self.search_engines.build_search_url(q, ctx.is_private);
+                OmniboxItem::simple(
+                    OmniboxItemKind::Search,
+                    title,
+                    format!("Search with {}", engine_name),
+                    Some(url),
+                    2_000.0,
+                )
+            };
             match &input_kind {
                 OmniboxInputKind::DirectUrl { normalized_url }
                 | OmniboxInputKind::LocalHostOrIp { normalized_url } => {
                     let canon = canonical_dedup_key_cow(normalized_url);
                     let is_bm = bookmark_urls.contains(canon.as_ref());
                     seen_urls.insert(canon);
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 9_500.0,
-                        order,
-                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                            kind: OmniboxItemKind::NavigateUrl,
-                            title: trimmed.to_string(),
-                            subtitle: format!("Go to {}", normalized_url),
-                            url: Some(normalized_url.clone()),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
-                            score: 9_500.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: is_bm,
-                        })),
-                    });
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::NavigateUrl,
+                        trimmed.to_string(),
+                        format!("Go to {}", normalized_url),
+                        Some(normalized_url.clone()),
+                        9_500.0,
+                    );
+                    item.is_bookmark = is_bm;
+                    push_owned(&mut candidates, item);
                 }
                 OmniboxInputKind::InternalUrl { scheme, target } => {
                     let full = if scheme == "about" {
@@ -5491,118 +5287,54 @@ impl OmniboxEngine {
                         format!("{}://{}", scheme, target)
                     };
                     seen_urls.insert(Cow::Owned(canonical_dedup_key(&full)));
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 9_600.0,
-                        order,
-                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                            kind: OmniboxItemKind::NavigateUrl,
-                            title: full.clone(),
-                            subtitle: "Singularity internal page".into(),
-                            url: Some(full),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
-                            score: 9_600.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: false,
-                        })),
-                    });
+                    push_owned(
+                        &mut candidates,
+                        OmniboxItem::simple(
+                            OmniboxItemKind::NavigateUrl,
+                            full.clone(),
+                            "Singularity internal page".into(),
+                            Some(full),
+                            9_600.0,
+                        ),
+                    );
                 }
                 OmniboxInputKind::ViewSource { inner_url } => {
                     let full = format!("view-source:{}", inner_url);
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 9_600.0,
-                        order,
-                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                            kind: OmniboxItemKind::NavigateUrl,
-                            title: full.clone(),
-                            subtitle: "Inspect page source".into(),
-                            url: Some(full),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
-                            score: 9_600.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: false,
-                        })),
-                    });
+                    push_owned(
+                        &mut candidates,
+                        OmniboxItem::simple(
+                            OmniboxItemKind::NavigateUrl,
+                            full.clone(),
+                            "Inspect page source".into(),
+                            Some(full),
+                            9_600.0,
+                        ),
+                    );
                 }
                 OmniboxInputKind::BangQuery { bang, query } => {
                     if let Some((engine_name, url)) = self.search_engines.resolve_bang(bang, query)
                     {
-                        let order = candidates.len();
-                        candidates.push(RankedCandidate {
-                            score: 9_800.0,
-                            order,
-                            payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                                kind: OmniboxItemKind::BangSearch,
-                                title: if query.is_empty() {
-                                    format!("Search {}", engine_name)
-                                } else {
-                                    format!("Search {} for \"{}\"", engine_name, query)
-                                },
-                                subtitle: format!("!{} · {}", bang, engine_name),
-                                url: Some(url),
-                                tab_id: None,
-                                quick_action: None,
-                                favicon_url: None,
-                                score: 9_800.0,
-                                match_indices: Vec::new(),
-                                is_bookmark: false,
-                            })),
-                        });
+                        let title = if query.is_empty() {
+                            format!("Search {}", engine_name)
+                        } else {
+                            format!("Search {} for \"{}\"", engine_name, query)
+                        };
+                        push_owned(
+                            &mut candidates,
+                            OmniboxItem::simple(
+                                OmniboxItemKind::BangSearch,
+                                title,
+                                format!("!{} · {}", bang, engine_name),
+                                Some(url),
+                                9_800.0,
+                            ),
+                        );
                     } else {
-                        let engine_name = self
-                            .search_engines
-                            .default_engine(ctx.is_private)
-                            .map(|e| e.name.as_str())
-                            .unwrap_or("Search");
-                        let url = self.search_engines.build_search_url(trimmed, ctx.is_private);
-                        let order = candidates.len();
-                        candidates.push(RankedCandidate {
-                            score: 2_000.0,
-                            order,
-                            payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                                kind: OmniboxItemKind::Search,
-                                title: trimmed.to_string(),
-                                subtitle: format!("Search with {}", engine_name),
-                                url: Some(url),
-                                tab_id: None,
-                                quick_action: None,
-                                favicon_url: None,
-                                score: 2_000.0,
-                                match_indices: Vec::new(),
-                                is_bookmark: false,
-                            })),
-                        });
+                        push_owned(&mut candidates, default_search_item(trimmed.to_string(), trimmed));
                     }
                 }
                 OmniboxInputKind::SearchQuery { query } => {
-                    let engine_name = self
-                        .search_engines
-                        .default_engine(ctx.is_private)
-                        .map(|e| e.name.as_str())
-                        .unwrap_or("Search");
-                    let url = self.search_engines.build_search_url(query, ctx.is_private);
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 2_000.0,
-                        order,
-                        payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                            kind: OmniboxItemKind::Search,
-                            title: query.clone(),
-                            subtitle: format!("Search with {}", engine_name),
-                            url: Some(url),
-                            tab_id: None,
-                            quick_action: None,
-                            favicon_url: None,
-                            score: 2_000.0,
-                            match_indices: Vec::new(),
-                            is_bookmark: false,
-                        })),
-                    });
+                    push_owned(&mut candidates, default_search_item(query.clone(), query));
                 }
                 OmniboxInputKind::InstantAnswer { .. } | OmniboxInputKind::ScopedQuery { .. } => {}
             }
@@ -5611,26 +5343,22 @@ impl OmniboxEngine {
         // 3. Open Tabs (in Tabs scope or global search)
         for m in &matched_tabs {
             let tab = &ctx.open_tabs[m.idx];
-            let is_bm = if bookmark_urls.is_empty() {
-                false
-            } else {
-                bookmark_urls.contains(canonical_dedup_key_cow(&tab.url).as_ref())
-            };
-            let order = candidates.len();
-            candidates.push(RankedCandidate {
-                score: 4_500.0 + m.fscore as f64,
-                order,
-                payload: CandidatePayload::Tab {
+            let is_bm = !bookmark_urls.is_empty()
+                && bookmark_urls.contains(canonical_dedup_key_cow(&tab.url).as_ref());
+            push_cand(
+                &mut candidates,
+                4_500.0 + m.fscore as f64,
+                CandidatePayload::Tab {
                     tab_idx: m.idx,
                     is_bookmark: is_bm,
                     title_matched: m.title_matched,
                 },
-            });
+            );
         }
 
         // 4. Bookmarks (participates in both ranked suggestions AND inline_completion)
-        let mut best_inline: Option<(f64, String)> = None;
-        let mut exact_root_matched = false;
+        let allow_inline = active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2;
+        let mut inline_tracker = InlineCompletionTracker::new(trimmed, trimmed_has_slash);
 
         for m in &matched_bookmarks {
             let bm = &ctx.bookmarks[m.idx];
@@ -5640,15 +5368,10 @@ impl OmniboxEngine {
                 .visit_count
                 .max(hist_stats.map_or(0, |s| s.visit_count));
             let merged_typed = hist_stats.map_or(0, |s| s.typed_count);
-            let merged_last_visit = match (
-                bm.last_visited_unix.filter(|&ts| ts > 0),
-                hist_stats.map(|s| s.last_visit_unix).filter(|&ts| ts > 0),
-            ) {
-                (Some(a), Some(b)) => a.max(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => 0,
-            };
+            let merged_last_visit = bm
+                .last_visited_unix
+                .unwrap_or(0)
+                .max(hist_stats.map_or(0, |s| s.last_visit_unix));
             // Never penalize a freshly added / unvisited bookmark with a 56-year age when
             // the user is actively typing a query. On empty queries (NTP recent links /
             // blank omnibox), keep truly unvisited bookmarks as a lower-priority fallback
@@ -5674,30 +5397,20 @@ impl OmniboxEngine {
                     3_350.0 + frecency * 5.2 + m.fscore as f64 * 5.0 + rank_adj
                 };
 
-            if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
-                consider_inline_completion(
-                    &mut best_inline,
-                    &mut exact_root_matched,
-                    trimmed,
-                    trimmed_has_slash,
-                    &bm.url,
-                    total_score,
-                    true,
-                    path_depth,
-                );
+            if allow_inline {
+                inline_tracker.consider(&bm.url, total_score, true, path_depth);
             }
 
             if seen_urls.insert(Cow::Borrowed(canon)) {
-                let order = candidates.len();
-                candidates.push(RankedCandidate {
-                    score: total_score,
-                    order,
-                    payload: CandidatePayload::Bookmark {
+                push_cand(
+                    &mut candidates,
+                    total_score,
+                    CandidatePayload::Bookmark {
                         bm_idx: m.idx,
                         favicon_url: hist_stats.and_then(|s| s.favicon_url),
                         title_matched: m.title_matched,
                     },
-                });
+                );
             }
         }
 
@@ -5727,25 +5440,15 @@ impl OmniboxEngine {
             let total_score = 2_500.0 + frecency * 5.0 + m.fscore as f64 * 4.0 + rank_adj;
 
             // Compute inline URL autocompletion when user typed a clean host/path prefix
-            if active_scope.is_none() && !trimmed_has_ws && trimmed.len() >= 2 {
-                consider_inline_completion(
-                    &mut best_inline,
-                    &mut exact_root_matched,
-                    trimmed,
-                    trimmed_has_slash,
-                    &h.url,
-                    total_score,
-                    is_bm,
-                    path_depth,
-                );
+            if allow_inline {
+                inline_tracker.consider(&h.url, total_score, is_bm, path_depth);
             }
 
             if seen_urls.insert(Cow::Borrowed(canon)) {
-                let order = candidates.len();
-                candidates.push(RankedCandidate {
-                    score: total_score,
-                    order,
-                    payload: CandidatePayload::History {
+                push_cand(
+                    &mut candidates,
+                    total_score,
+                    CandidatePayload::History {
                         hist_idx: m.idx,
                         favicon_url: merged
                             .and_then(|s| s.favicon_url)
@@ -5753,13 +5456,11 @@ impl OmniboxEngine {
                         is_bookmark: is_bm,
                         title_matched: m.title_matched,
                     },
-                });
+                );
             }
         }
 
-        if exact_root_matched && !trimmed_has_slash {
-            best_inline = None;
-        }
+        let inline_completion = inline_tracker.finish();
 
         // 6. Settings scope
         if active_scope == Some(OmniboxScope::Settings) {
@@ -5775,15 +5476,14 @@ impl OmniboxEngine {
                     )
                 };
                 if let Some((fscore, title_matched)) = matched {
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 3_500.0 + fscore as f64 * 4.0,
-                        order,
-                        payload: CandidatePayload::Setting {
+                    push_cand(
+                        &mut candidates,
+                        3_500.0 + fscore as f64 * 4.0,
+                        CandidatePayload::Setting {
                             setting_idx: idx,
                             title_matched,
                         },
-                    });
+                    );
                 }
             }
         }
@@ -5802,15 +5502,14 @@ impl OmniboxEngine {
                     )
                 };
                 if let Some((fscore, title_matched)) = matched {
-                    let order = candidates.len();
-                    candidates.push(RankedCandidate {
-                        score: 3_500.0 + fscore as f64 * 4.0,
-                        order,
-                        payload: CandidatePayload::Extension {
+                    push_cand(
+                        &mut candidates,
+                        3_500.0 + fscore as f64 * 4.0,
+                        CandidatePayload::Extension {
                             ext_idx: idx,
                             title_matched,
                         },
-                    });
+                    );
                 }
             }
         }
@@ -5821,24 +5520,15 @@ impl OmniboxEngine {
                 .into_iter()
                 .take(2)
             {
-                let score = 3_800.0 + qa.score as f64 * 3.0;
-                let order = candidates.len();
-                candidates.push(RankedCandidate {
-                    score,
-                    order,
-                    payload: CandidatePayload::Owned(Box::new(OmniboxItem {
-                        kind: OmniboxItemKind::QuickAction,
-                        title: qa.title,
-                        subtitle: qa.subtitle,
-                        url: None,
-                        tab_id: None,
-                        quick_action: Some(qa.kind),
-                        favicon_url: None,
-                        score,
-                        match_indices: Vec::new(),
-                        is_bookmark: false,
-                    })),
-                });
+                let mut item = OmniboxItem::simple(
+                    OmniboxItemKind::QuickAction,
+                    qa.title,
+                    qa.subtitle,
+                    None,
+                    3_800.0 + qa.score as f64 * 3.0,
+                );
+                item.quick_action = Some(qa.kind);
+                push_owned(&mut candidates, item);
             }
         }
 
@@ -5848,12 +5538,11 @@ impl OmniboxEngine {
                 if sugg.eq_ignore_ascii_case(trimmed) {
                     continue;
                 }
-                let order = candidates.len();
-                candidates.push(RankedCandidate {
-                    score: 1_500.0 - (idx as f64 * 50.0),
-                    order,
-                    payload: CandidatePayload::RemoteSuggestion { sugg_idx: idx },
-                });
+                push_cand(
+                    &mut candidates,
+                    1_500.0 - (idx as f64 * 50.0),
+                    CandidatePayload::RemoteSuggestion { sugg_idx: idx },
+                );
             }
         }
 
@@ -5872,6 +5561,16 @@ impl OmniboxEngine {
         candidates.sort_unstable_by(cmp);
 
         // Phase 5: Materialize OmniboxItem and compute `match_indices` ONLY for the <= max_results winners.
+        let mut match_idx = |title_matched: bool, text: &str| -> Vec<usize> {
+            if title_matched {
+                fuzzy_score_prepared(&mut prepared_pat, text, true, &mut fuzzy_scratch)
+                    .map(|(_, idx)| idx)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
         let mut items: Vec<OmniboxItem> = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let item = match cand.payload {
@@ -5882,25 +5581,18 @@ impl OmniboxEngine {
                     title_matched,
                 } => {
                     let tab = &ctx.open_tabs[tab_idx];
-                    let match_indices = if title_matched {
-                        fuzzy_score_prepared(&mut prepared_pat, &tab.title, true, &mut fuzzy_scratch)
-                            .map(|(_, idx)| idx)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    OmniboxItem {
-                        kind: OmniboxItemKind::SwitchToTab,
-                        title: tab.title.clone(),
-                        subtitle: format!("Switch to tab · {}", tab.url),
-                        url: Some(tab.url.clone()),
-                        tab_id: Some(tab.tab_id.clone()),
-                        quick_action: None,
-                        favicon_url: tab.favicon_url.clone(),
-                        score: cand.score,
-                        match_indices,
-                        is_bookmark,
-                    }
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::SwitchToTab,
+                        tab.title.clone(),
+                        format!("Switch to tab · {}", tab.url),
+                        Some(tab.url.clone()),
+                        cand.score,
+                    );
+                    item.tab_id = Some(tab.tab_id.clone());
+                    item.favicon_url = tab.favicon_url.clone();
+                    item.match_indices = match_idx(title_matched, &tab.title);
+                    item.is_bookmark = is_bookmark;
+                    item
                 }
                 CandidatePayload::Bookmark {
                     bm_idx,
@@ -5908,25 +5600,17 @@ impl OmniboxEngine {
                     title_matched,
                 } => {
                     let bm = &ctx.bookmarks[bm_idx];
-                    let match_indices = if title_matched {
-                        fuzzy_score_prepared(&mut prepared_pat, &bm.title, true, &mut fuzzy_scratch)
-                            .map(|(_, idx)| idx)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    OmniboxItem {
-                        kind: OmniboxItemKind::Bookmark,
-                        title: bm.title.clone(),
-                        subtitle: bm.url.clone(),
-                        url: Some(bm.url.clone()),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: favicon_url.map(str::to_string),
-                        score: cand.score,
-                        match_indices,
-                        is_bookmark: true,
-                    }
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::Bookmark,
+                        bm.title.clone(),
+                        bm.url.clone(),
+                        Some(bm.url.clone()),
+                        cand.score,
+                    );
+                    item.favicon_url = favicon_url.map(str::to_string);
+                    item.match_indices = match_idx(title_matched, &bm.title);
+                    item.is_bookmark = true;
+                    item
                 }
                 CandidatePayload::History {
                     hist_idx,
@@ -5935,92 +5619,59 @@ impl OmniboxEngine {
                     title_matched,
                 } => {
                     let h = &ctx.history[hist_idx];
-                    let match_indices = if title_matched {
-                        fuzzy_score_prepared(&mut prepared_pat, &h.title, true, &mut fuzzy_scratch)
-                            .map(|(_, idx)| idx)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    OmniboxItem {
-                        kind: OmniboxItemKind::History,
-                        title: h.title.clone(),
-                        subtitle: h.url.clone(),
-                        url: Some(h.url.clone()),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: favicon_url.map(str::to_string),
-                        score: cand.score,
-                        match_indices,
-                        is_bookmark,
-                    }
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::History,
+                        h.title.clone(),
+                        h.url.clone(),
+                        Some(h.url.clone()),
+                        cand.score,
+                    );
+                    item.favicon_url = favicon_url.map(str::to_string);
+                    item.match_indices = match_idx(title_matched, &h.title);
+                    item.is_bookmark = is_bookmark;
+                    item
                 }
                 CandidatePayload::Setting {
                     setting_idx,
                     title_matched,
                 } => {
                     let s = &ctx.settings[setting_idx];
-                    let match_indices = if title_matched {
-                        fuzzy_score_prepared(&mut prepared_pat, &s.label, true, &mut fuzzy_scratch)
-                            .map(|(_, idx)| idx)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    OmniboxItem {
-                        kind: OmniboxItemKind::Setting,
-                        title: s.label.clone(),
-                        subtitle: format!("{} · {}", s.category, s.key),
-                        url: Some(format!("singularity://settings#{}", s.key)),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
-                        score: cand.score,
-                        match_indices,
-                        is_bookmark: false,
-                    }
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::Setting,
+                        s.label.clone(),
+                        format!("{} · {}", s.category, s.key),
+                        Some(format!("singularity://settings#{}", s.key)),
+                        cand.score,
+                    );
+                    item.match_indices = match_idx(title_matched, &s.label);
+                    item
                 }
                 CandidatePayload::Extension {
                     ext_idx,
                     title_matched,
                 } => {
                     let ext = &ctx.extensions[ext_idx];
-                    let match_indices = if title_matched {
-                        fuzzy_score_prepared(&mut prepared_pat, &ext.name, true, &mut fuzzy_scratch)
-                            .map(|(_, idx)| idx)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
                     let state = if ext.enabled { "Enabled" } else { "Disabled" };
-                    OmniboxItem {
-                        kind: OmniboxItemKind::Extension,
-                        title: ext.name.clone(),
-                        subtitle: format!("{} · {}", state, ext.description),
-                        url: Some(format!("singularity://extensions#{}", ext.id)),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
-                        score: cand.score,
-                        match_indices,
-                        is_bookmark: false,
-                    }
+                    let mut item = OmniboxItem::simple(
+                        OmniboxItemKind::Extension,
+                        ext.name.clone(),
+                        format!("{} · {}", state, ext.description),
+                        Some(format!("singularity://extensions#{}", ext.id)),
+                        cand.score,
+                    );
+                    item.match_indices = match_idx(title_matched, &ext.name);
+                    item
                 }
                 CandidatePayload::RemoteSuggestion { sugg_idx } => {
                     let sugg = &ctx.remote_suggestions[sugg_idx];
                     let url = self.search_engines.build_search_url(sugg, ctx.is_private);
-                    OmniboxItem {
-                        kind: OmniboxItemKind::SearchSuggestion,
-                        title: sugg.clone(),
-                        subtitle: "Search suggestion".into(),
-                        url: Some(url),
-                        tab_id: None,
-                        quick_action: None,
-                        favicon_url: None,
-                        score: cand.score,
-                        match_indices: Vec::new(),
-                        is_bookmark: false,
-                    }
+                    OmniboxItem::simple(
+                        OmniboxItemKind::SearchSuggestion,
+                        sugg.clone(),
+                        "Search suggestion".into(),
+                        Some(url),
+                        cand.score,
+                    )
                 }
             };
             items.push(item);
@@ -6028,7 +5679,7 @@ impl OmniboxEngine {
 
         OmniboxResponse {
             input_kind,
-            inline_completion: best_inline.map(|(_, c)| c),
+            inline_completion,
             items,
             tab_to_search_hint,
             active_scope,
@@ -6367,51 +6018,68 @@ fn url_rank_adjustment_fast(
     (adj, path_depth)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn consider_inline_completion(
-    best_inline: &mut Option<(f64, String)>,
-    exact_root_matched: &mut bool,
-    trimmed: &str,
+struct InlineCompletionTracker<'a> {
+    trimmed: &'a str,
     trimmed_has_slash: bool,
-    raw_url: &str,
-    base_score: f64,
-    is_bookmark: bool,
-    path_depth: usize,
-) {
-    let stripped = strip_scheme_and_www(raw_url);
-    let candidate = if path_depth == 0 && !trimmed.ends_with('/') {
-        stripped.trim_end_matches('/')
-    } else {
-        stripped
-    };
-    if path_depth == 0 && candidate.eq_ignore_ascii_case(trimmed) {
-        *exact_root_matched = true;
-        return;
+    best: Option<(f64, String)>,
+    exact_root_matched: bool,
+}
+
+impl<'a> InlineCompletionTracker<'a> {
+    fn new(trimmed: &'a str, trimmed_has_slash: bool) -> Self {
+        Self {
+            trimmed,
+            trimmed_has_slash,
+            best: None,
+            exact_root_matched: false,
+        }
     }
-    if !starts_with_ascii_ci(candidate, trimmed) {
-        return;
+
+    fn consider(&mut self, raw_url: &str, base_score: f64, is_bookmark: bool, path_depth: usize) {
+        let stripped = strip_scheme_and_www(raw_url);
+        let candidate = if path_depth == 0 && !self.trimmed.ends_with('/') {
+            stripped.trim_end_matches('/')
+        } else {
+            stripped
+        };
+        if path_depth == 0 && candidate.eq_ignore_ascii_case(self.trimmed) {
+            self.exact_root_matched = true;
+            return;
+        }
+        if !starts_with_ascii_ci(candidate, self.trimmed) {
+            return;
+        }
+        let suffix = &candidate[self.trimmed.len()..];
+        if suffix.is_empty() {
+            return;
+        }
+        let mut inline_score = base_score;
+        if is_bookmark {
+            inline_score += 1_500.0;
+        }
+        if path_depth == 0 {
+            inline_score += 1_200.0;
+        } else if path_depth >= 2 && !self.trimmed_has_slash {
+            inline_score -= 350.0 * (path_depth - 1).min(6) as f64;
+        }
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|(s, _)| inline_score > *s)
+        {
+            let mut completion = String::with_capacity(self.trimmed.len() + suffix.len());
+            completion.push_str(self.trimmed);
+            completion.push_str(suffix);
+            self.best = Some((inline_score, completion));
+        }
     }
-    let suffix = &candidate[trimmed.len()..];
-    if suffix.is_empty() {
-        return;
-    }
-    let mut inline_score = base_score;
-    if is_bookmark {
-        inline_score += 1_500.0;
-    }
-    if path_depth == 0 {
-        inline_score += 1_200.0;
-    } else if path_depth >= 2 && !trimmed_has_slash {
-        inline_score -= 350.0 * (path_depth - 1).min(6) as f64;
-    }
-    if best_inline
-        .as_ref()
-        .is_none_or(|(s, _)| inline_score > *s)
-    {
-        let mut completion = String::with_capacity(trimmed.len() + suffix.len());
-        completion.push_str(trimmed);
-        completion.push_str(suffix);
-        *best_inline = Some((inline_score, completion));
+
+    fn finish(self) -> Option<String> {
+        if self.exact_root_matched && !self.trimmed_has_slash {
+            None
+        } else {
+            self.best.map(|(_, c)| c)
+        }
     }
 }
 

@@ -152,9 +152,9 @@ fn sanitize_mode_slug(raw: &str) -> Option<String> {
     }
 }
 
-fn push_unique(target: &mut Vec<String>, value: String) {
-    if !target.contains(&value) {
-        target.push(value);
+fn push_unique_str(target: &mut Vec<String>, value: &str) {
+    if !target.iter().any(|existing| existing == value) {
+        target.push(value.to_string());
     }
 }
 
@@ -388,40 +388,36 @@ impl FlagsStore {
             let is_enabled = starts_with_ignore_ascii_case(opt_raw, "enabled");
             let is_disabled = !is_enabled && starts_with_ignore_ascii_case(opt_raw, "disabled");
 
-            if is_enabled {
+            if is_enabled || is_disabled {
+                let (primary_target, inverse_target) = if is_enabled {
+                    (&mut enable_features, &mut disable_features)
+                } else {
+                    (&mut disable_features, &mut enable_features)
+                };
                 if let Some(ref feat) = flag.chromium_enable_feature {
                     if is_safe_flag_token(feat) {
-                        push_unique(&mut enable_features, feat.clone());
+                        push_unique_str(primary_target, feat);
                     }
                 }
                 if let Some(ref dis_feat) = flag.chromium_disable_feature {
                     if flag.chromium_enable_feature.as_deref() != Some(dis_feat.as_str())
                         && is_safe_flag_token(dis_feat)
                     {
-                        push_unique(&mut disable_features, dis_feat.clone());
+                        push_unique_str(inverse_target, dis_feat);
                     }
                 }
-                if let Some(ref sw) = flag.chromium_switch {
-                    if is_safe_flag_token(sw) {
-                        let arg = if let Some(slug) = sanitize_mode_slug(opt_raw) {
-                            format!("--{}={}", sw, slug)
-                        } else {
-                            format!("--{}", sw)
-                        };
-                        push_unique(&mut extra_switches, arg);
-                    }
-                }
-            } else if is_disabled {
-                if let Some(ref feat) = flag.chromium_enable_feature {
-                    if is_safe_flag_token(feat) {
-                        push_unique(&mut disable_features, feat.clone());
-                    }
-                }
-                if let Some(ref dis_feat) = flag.chromium_disable_feature {
-                    if flag.chromium_enable_feature.as_deref() != Some(dis_feat.as_str())
-                        && is_safe_flag_token(dis_feat)
-                    {
-                        push_unique(&mut enable_features, dis_feat.clone());
+                if is_enabled {
+                    if let Some(ref sw) = flag.chromium_switch {
+                        if is_safe_flag_token(sw) {
+                            let arg = if let Some(slug) = sanitize_mode_slug(opt_raw) {
+                                format!("--{}={}", sw, slug)
+                            } else {
+                                format!("--{}", sw)
+                            };
+                            if !extra_switches.contains(&arg) {
+                                extra_switches.push(arg);
+                            }
+                        }
                     }
                 }
             }

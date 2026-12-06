@@ -661,15 +661,6 @@ fn render_safe_markdown_html_depth(markdown: &str, depth: usize) -> String {
                 .take(32)
                 .collect();
             i += 1;
-            let mut code = String::new();
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                code.push_str(lines[i]);
-                code.push('\n');
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1; // consume closing ```
-            }
             if safe_lang.is_empty() {
                 out.push_str("<pre><code>");
             } else {
@@ -677,7 +668,14 @@ fn render_safe_markdown_html_depth(markdown: &str, depth: usize) -> String {
                 out.push_str(&safe_lang);
                 out.push_str("\">");
             }
-            html_escape_into(&mut out, &code);
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                html_escape_into(&mut out, lines[i]);
+                out.push('\n');
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1; // consume closing ```
+            }
             out.push_str("</code></pre>\n");
             continue;
         }
@@ -732,35 +730,32 @@ fn render_safe_markdown_html_depth(markdown: &str, depth: usize) -> String {
 
         // GFM Table (header row + separator row `|---|---|`)
         if i + 1 < lines.len() && line.contains('|') && is_gfm_table_separator(lines[i + 1]) {
-            let headers = split_table_cells(line);
             let aligns = parse_table_alignments(lines[i + 1]);
-            i += 2;
+            let write_cell =
+                |out: &mut String, tag: &str, cell: &str, align: Option<&'static str>| {
+                    out.push('<');
+                    out.push_str(tag);
+                    if let Some(a) = align {
+                        out.push_str(" style=\"text-align:");
+                        out.push_str(a);
+                        out.push('"');
+                    }
+                    out.push('>');
+                    render_inline_md_into(cell, 0, out);
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                };
             out.push_str("<table><thead><tr>");
-            for (ci, h) in headers.iter().enumerate() {
-                if let Some(a) = aligns.get(ci).copied().flatten() {
-                    out.push_str("<th style=\"text-align:");
-                    out.push_str(a);
-                    out.push_str("\">");
-                } else {
-                    out.push_str("<th>");
-                }
-                render_inline_md_into(h, 0, &mut out);
-                out.push_str("</th>");
+            for (ci, h) in iter_table_cells(line).enumerate() {
+                write_cell(&mut out, "th", h, aligns.get(ci).copied().flatten());
             }
             out.push_str("</tr></thead><tbody>");
+            i += 2;
             while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
-                let cells = split_table_cells(lines[i]);
                 out.push_str("<tr>");
-                for (ci, cell) in cells.iter().enumerate() {
-                    if let Some(a) = aligns.get(ci).copied().flatten() {
-                        out.push_str("<td style=\"text-align:");
-                        out.push_str(a);
-                        out.push_str("\">");
-                    } else {
-                        out.push_str("<td>");
-                    }
-                    render_inline_md_into(cell, 0, &mut out);
-                    out.push_str("</td>");
+                for (ci, cell) in iter_table_cells(lines[i]).enumerate() {
+                    write_cell(&mut out, "td", cell, aligns.get(ci).copied().flatten());
                 }
                 out.push_str("</tr>");
                 i += 1;
@@ -894,31 +889,29 @@ fn parse_ol_item(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn is_gfm_table_separator(line: &str) -> bool {
-    let cells = split_table_cells(line);
-    !cells.is_empty()
-        && cells.iter().all(|c| {
-            let t = c.trim();
-            t.len() >= 2 && t.chars().all(|ch| matches!(ch, '-' | ':')) && t.contains('-')
-        })
+fn iter_table_cells(line: &str) -> impl Iterator<Item = &str> {
+    let t = line.trim().trim_start_matches('|').trim_end_matches('|');
+    t.split('|').map(str::trim)
 }
 
-fn split_table_cells(line: &str) -> Vec<&str> {
-    let t = line.trim().trim_start_matches('|').trim_end_matches('|');
-    t.split('|').map(str::trim).collect()
+fn is_gfm_table_separator(line: &str) -> bool {
+    let mut any = false;
+    for c in iter_table_cells(line) {
+        any = true;
+        if c.len() < 2 || !c.bytes().all(|b| b == b'-' || b == b':') || !c.contains('-') {
+            return false;
+        }
+    }
+    any
 }
 
 fn parse_table_alignments(sep_line: &str) -> Vec<Option<&'static str>> {
-    split_table_cells(sep_line)
-        .into_iter()
-        .map(|c| {
-            let t = c.trim();
-            match (t.starts_with(':'), t.ends_with(':')) {
-                (true, true) => Some("center"),
-                (false, true) => Some("right"),
-                (true, false) => Some("left"),
-                (false, false) => None,
-            }
+    iter_table_cells(sep_line)
+        .map(|t| match (t.starts_with(':'), t.ends_with(':')) {
+            (true, true) => Some("center"),
+            (false, true) => Some("right"),
+            (true, false) => Some("left"),
+            (false, false) => None,
         })
         .collect()
 }
@@ -1131,16 +1124,13 @@ fn is_safe_http_url(url: &str) -> bool {
 }
 
 fn parse_flexible_ipv4_pt(host: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(parts.len());
-    for p in &parts {
-        if p.is_empty() {
+    let mut vals = [0u32; 4];
+    let mut len = 0usize;
+    for p in host.split('.') {
+        if p.is_empty() || len == 4 {
             return None;
         }
-        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+        vals[len] = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
             u32::from_str_radix(hex, 16).ok()?
         } else if p.starts_with('0') && p.len() > 1 {
             if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
@@ -1150,9 +1140,9 @@ fn parse_flexible_ipv4_pt(host: &str) -> Option<std::net::Ipv4Addr> {
         } else {
             p.parse::<u32>().ok()?
         };
-        vals.push(v);
+        len += 1;
     }
-    let addr = match vals.as_slice() {
+    let addr = match &vals[..len] {
         [a] => *a,
         [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
         [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
@@ -1199,16 +1189,18 @@ fn is_loopback_or_local_url_host(url: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    let norm = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let norm = raw_host.trim().trim_end_matches('.');
     if norm.is_empty() {
         return true;
     }
     let bare_with_zone = norm.trim_start_matches('[').trim_end_matches(']');
     let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
     if bare.is_empty()
-        || bare == "localhost"
-        || bare.ends_with(".localhost")
-        || bare == "metadata.google.internal"
+        || bare.eq_ignore_ascii_case("localhost")
+        || (bare.len() >= ".localhost".len()
+            && bare.as_bytes()[bare.len() - ".localhost".len()..]
+                .eq_ignore_ascii_case(b".localhost"))
+        || bare.eq_ignore_ascii_case("metadata.google.internal")
         || bare == "::1"
         || bare == "::"
     {
@@ -4049,26 +4041,24 @@ pub fn extract_rss_feeds_from_html_with_base(
         let mut title_val = String::new();
 
         for (k, v) in attrs {
-            match k.to_ascii_lowercase().as_str() {
-                "rel" => rel_val = v.to_ascii_lowercase(),
-                "type" => type_val = v.to_ascii_lowercase(),
-                "href" => href_val = v,
-                "title" => title_val = v,
-                _ => {}
+            if k.eq_ignore_ascii_case("rel") {
+                rel_val = v;
+            } else if k.eq_ignore_ascii_case("type") {
+                type_val = v.to_ascii_lowercase();
+            } else if k.eq_ignore_ascii_case("href") {
+                href_val = v;
+            } else if k.eq_ignore_ascii_case("title") {
+                title_val = v;
             }
         }
 
-        let is_alt = rel_val.split_whitespace().any(|w| w == "alternate");
+        let is_alt = rel_val
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("alternate"));
         let is_feed = matches!(
             type_val.as_str(),
-            "application/rss+xml"
-                | "application/atom+xml"
-                | "application/feed+json"
-                | "application/json"
-                | "text/xml"
-        ) && (type_val.contains("rss")
-            || type_val.contains("atom")
-            || type_val.contains("feed"));
+            "application/rss+xml" | "application/atom+xml" | "application/feed+json"
+        );
 
         if is_alt && is_feed && !href_val.trim().is_empty() {
             let resolved = resolve_relative_url(base_url, href_val.trim());
@@ -4204,28 +4194,12 @@ fn strip_tracking_params(url: &str) -> String {
 }
 
 fn is_tracking_param(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.starts_with("utm_")
-        || matches!(
-            k.as_str(),
-            "fbclid"
-                | "gclid"
-                | "dclid"
-                | "gbraid"
-                | "wbraid"
-                | "msclkid"
-                | "mc_cid"
-                | "mc_eid"
-                | "igshid"
-                | "igsh"
-                | "si"
-                | "yclid"
-                | "_hsenc"
-                | "_hsmi"
-                | "ref_src"
-                | "ref_url"
-                | "mkt_tok"
-        )
+    const PARAMS: &[&str] = &[
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid", "igshid",
+        "igsh", "si", "yclid", "_hsenc", "_hsmi", "ref_src", "ref_url", "mkt_tok",
+    ];
+    starts_with_ignore_ascii_case(key, "utm_")
+        || PARAMS.iter().any(|p| key.eq_ignore_ascii_case(p))
 }
 
 // ============================================================================
@@ -4237,7 +4211,7 @@ fn escape_md_label(s: &str) -> String {
 }
 
 fn slugify_heading(text: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut prev_dash = false;
     for ch in text.chars() {
         if ch.is_alphanumeric() {
@@ -4250,7 +4224,10 @@ fn slugify_heading(text: &str) -> String {
             prev_dash = true;
         }
     }
-    out.trim_end_matches('-').to_string()
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 fn count_words(text: &str) -> usize {

@@ -583,6 +583,11 @@ impl ProfileRegistry {
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
         // Persist non-guest profiles only so ephemeral guest profiles never survive restarts
+        let has_guest = self.profiles.iter().any(|p| p.is_guest);
+        let active_valid = self.profiles.iter().any(|p| p.id == self.active_profile_id);
+        if !has_guest && active_valid {
+            return atomic_write_json(path, self);
+        }
         let mut to_save = self.clone();
         to_save.profiles.retain(|p| !p.is_guest);
         if !to_save
@@ -1377,31 +1382,28 @@ impl SitePermissionsStore {
             .unwrap_or_else(|| kind.hardened_default())
     }
 
-    /// Purges all expired `UntilUnix` permission entries strictly before/at `now_unix`.
-    pub fn purge_expired(&mut self, now_unix: u64) -> usize {
-        let mut purged = 0usize;
-        for per_origin in self.grants.values_mut() {
-            let before = per_origin.len();
-            per_origin.retain(|_, grant| match grant.scope {
-                PermissionScope::UntilUnix(deadline) => now_unix < deadline,
-                PermissionScope::Permanent | PermissionScope::Session => true,
-            });
-            purged += before - per_origin.len();
-        }
-        self.grants.retain(|_, m| !m.is_empty());
-        purged
-    }
-
-    /// Removes all session-scoped grants (called on browser shutdown).
-    pub fn clear_session_permissions(&mut self) -> usize {
+    fn retain_grants(&mut self, keep: impl Fn(&SitePermissionGrant) -> bool) -> usize {
         let mut removed = 0usize;
         for per_origin in self.grants.values_mut() {
             let before = per_origin.len();
-            per_origin.retain(|_, g| g.scope != PermissionScope::Session);
+            per_origin.retain(|_, g| keep(g));
             removed += before - per_origin.len();
         }
         self.grants.retain(|_, m| !m.is_empty());
         removed
+    }
+
+    /// Purges all expired `UntilUnix` permission entries strictly before/at `now_unix`.
+    pub fn purge_expired(&mut self, now_unix: u64) -> usize {
+        self.retain_grants(|grant| match grant.scope {
+            PermissionScope::UntilUnix(deadline) => now_unix < deadline,
+            PermissionScope::Permanent | PermissionScope::Session => true,
+        })
+    }
+
+    /// Removes all session-scoped grants (called on browser shutdown).
+    pub fn clear_session_permissions(&mut self) -> usize {
+        self.retain_grants(|g| g.scope != PermissionScope::Session)
     }
 
     /// Resets all customized permissions for a single origin back to global defaults.
@@ -1466,41 +1468,23 @@ impl RgbaToken {
         if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ProfileError::InvalidHexColor(raw.to_string()));
         }
+        let hex_u8 = |sub: &str| {
+            u8::from_str_radix(sub, 16)
+                .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))
+        };
         match s.len() {
-            3 => {
-                let r = u8::from_str_radix(&s[0..1], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let g = u8::from_str_radix(&s[1..2], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let b = u8::from_str_radix(&s[2..3], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                Ok(Self {
-                    r: r * 17,
-                    g: g * 17,
-                    b: b * 17,
-                    a: 255,
-                })
-            }
-            6 => {
-                let r = u8::from_str_radix(&s[0..2], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let g = u8::from_str_radix(&s[2..4], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let b = u8::from_str_radix(&s[4..6], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                Ok(Self { r, g, b, a: 255 })
-            }
-            8 => {
-                let r = u8::from_str_radix(&s[0..2], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let g = u8::from_str_radix(&s[2..4], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let b = u8::from_str_radix(&s[4..6], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                let a = u8::from_str_radix(&s[6..8], 16)
-                    .map_err(|_| ProfileError::InvalidHexColor(raw.to_string()))?;
-                Ok(Self { r, g, b, a })
-            }
+            3 => Ok(Self {
+                r: hex_u8(&s[0..1])? * 17,
+                g: hex_u8(&s[1..2])? * 17,
+                b: hex_u8(&s[2..3])? * 17,
+                a: 255,
+            }),
+            6 | 8 => Ok(Self {
+                r: hex_u8(&s[0..2])?,
+                g: hex_u8(&s[2..4])?,
+                b: hex_u8(&s[4..6])?,
+                a: if s.len() == 8 { hex_u8(&s[6..8])? } else { 255 },
+            }),
             _ => Err(ProfileError::InvalidHexColor(raw.to_string())),
         }
     }
@@ -1527,6 +1511,26 @@ impl RgbaToken {
     }
 }
 
+fn contrast_ratio_tokens(fg_c: RgbaToken, bg_c: RgbaToken) -> f64 {
+    // Alpha-composite fg over bg when fg has transparency
+    let eff_fg = if fg_c.a == 255 {
+        fg_c
+    } else {
+        let alpha = (fg_c.a as f64) / 255.0;
+        let inv = 1.0 - alpha;
+        RgbaToken {
+            r: ((fg_c.r as f64) * alpha + (bg_c.r as f64) * inv).round() as u8,
+            g: ((fg_c.g as f64) * alpha + (bg_c.g as f64) * inv).round() as u8,
+            b: ((fg_c.b as f64) * alpha + (bg_c.b as f64) * inv).round() as u8,
+            a: 255,
+        }
+    };
+    let l1 = eff_fg.relative_luminance();
+    let l2 = bg_c.relative_luminance();
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
 /// WCAG 2.1 contrast ratio between two hex colors (`#RGB`, `#RRGGBB`, `#RRGGBBAA`),
 /// returning a value in `1.0..=21.0` (or `0.0` if either color string is malformed).
 pub fn contrast_ratio_hex(fg: &str, bg: &str) -> f64 {
@@ -1535,20 +1539,10 @@ pub fn contrast_ratio_hex(fg: &str, bg: &str) -> f64 {
 
 /// Checked WCAG 2.1 contrast ratio helper returning an error on invalid hex syntax.
 pub fn try_contrast_ratio_hex(fg: &str, bg: &str) -> Result<f64, ProfileError> {
-    let fg_c = RgbaToken::from_hex(fg)?;
-    let bg_c = RgbaToken::from_hex(bg)?;
-    // Alpha-composite fg over bg when fg has transparency
-    let alpha = (fg_c.a as f64) / 255.0;
-    let eff_fg = RgbaToken {
-        r: ((fg_c.r as f64) * alpha + (bg_c.r as f64) * (1.0 - alpha)).round() as u8,
-        g: ((fg_c.g as f64) * alpha + (bg_c.g as f64) * (1.0 - alpha)).round() as u8,
-        b: ((fg_c.b as f64) * alpha + (bg_c.b as f64) * (1.0 - alpha)).round() as u8,
-        a: 255,
-    };
-    let l1 = eff_fg.relative_luminance();
-    let l2 = bg_c.relative_luminance();
-    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    Ok((lighter + 0.05) / (darker + 0.05))
+    Ok(contrast_ratio_tokens(
+        RgbaToken::from_hex(fg)?,
+        RgbaToken::from_hex(bg)?,
+    ))
 }
 
 /// WCAG 2.1 conformance tier for normal text.
@@ -1610,11 +1604,11 @@ impl Default for CustomThemeManifest {
 
 impl CustomThemeManifest {
     pub fn primary_text_contrast(&self) -> f64 {
-        contrast_ratio_hex(&self.text_primary.to_hex(), &self.background.to_hex())
+        contrast_ratio_tokens(self.text_primary, self.background)
     }
 
     pub fn accent_contrast(&self) -> f64 {
-        contrast_ratio_hex(&self.accent_primary.to_hex(), &self.background.to_hex())
+        contrast_ratio_tokens(self.accent_primary, self.background)
     }
 }
 
@@ -1723,6 +1717,17 @@ pub struct ThemeScheduleRule {
     pub trigger: ThemeScheduleTrigger,
 }
 
+#[inline]
+fn minute_in_day_window(minute: u16, start: u16, end: u16) -> bool {
+    if start == end {
+        false
+    } else if start < end {
+        minute >= start && minute < end
+    } else {
+        minute >= start || minute < end
+    }
+}
+
 impl ThemeScheduleRule {
     /// Resolves whether the day or night theme should be active at `(day_of_year, local_minute)`.
     pub fn active_theme_id(&self, day_of_year: u16, local_minute_of_day: u16) -> &str {
@@ -1730,26 +1735,11 @@ impl ThemeScheduleRule {
             return &self.night_theme_id;
         }
         let minute = local_minute_of_day % 1440;
-        match self.trigger {
+        let is_day = match self.trigger {
             ThemeScheduleTrigger::FixedHours {
                 light_start_minute,
                 dark_start_minute,
-            } => {
-                let start = light_start_minute % 1440;
-                let end = dark_start_minute % 1440;
-                let is_day = if start == end {
-                    false
-                } else if start < end {
-                    minute >= start && minute < end
-                } else {
-                    minute >= start || minute < end
-                };
-                if is_day {
-                    &self.day_theme_id
-                } else {
-                    &self.night_theme_id
-                }
-            }
+            } => minute_in_day_window(minute, light_start_minute % 1440, dark_start_minute % 1440),
             ThemeScheduleTrigger::SolarNoaa {
                 latitude_deg,
                 longitude_deg,
@@ -1760,26 +1750,18 @@ impl ThemeScheduleRule {
                 longitude_deg,
                 utc_offset_minutes,
             ) {
-                SolarDayPhase::PolarDay => &self.day_theme_id,
-                SolarDayPhase::PolarNight => &self.night_theme_id,
+                SolarDayPhase::PolarDay => true,
+                SolarDayPhase::PolarNight => false,
                 SolarDayPhase::Normal {
                     sunrise_minute,
                     sunset_minute,
-                } => {
-                    let is_day = if sunrise_minute == sunset_minute {
-                        false
-                    } else if sunrise_minute < sunset_minute {
-                        minute >= sunrise_minute && minute < sunset_minute
-                    } else {
-                        minute >= sunrise_minute || minute < sunset_minute
-                    };
-                    if is_day {
-                        &self.day_theme_id
-                    } else {
-                        &self.night_theme_id
-                    }
-                }
+                } => minute_in_day_window(minute, sunrise_minute, sunset_minute),
             },
+        };
+        if is_day {
+            &self.day_theme_id
+        } else {
+            &self.night_theme_id
         }
     }
 }
@@ -1805,12 +1787,17 @@ pub struct SiteBoostRule {
 impl SiteBoostRule {
     /// Compiles palette overrides, font override, zapped selectors, and custom CSS into one sheet.
     pub fn compile_css(&self) -> String {
+        use std::fmt::Write as _;
         if !self.enabled {
             return String::new();
         }
-        let mut css = String::new();
+        let est_cap = self.custom_css.len()
+            + self.palette_overrides.len() * 40
+            + self.zapped_selectors.len() * 40
+            + 64;
+        let mut css = String::with_capacity(est_cap);
         if !self.palette_overrides.is_empty() {
-            let mut valid_entries = Vec::new();
+            let mut opened = false;
             for (var, val) in &self.palette_overrides {
                 let clean_var = var.trim();
                 let valid_var = clean_var.len() > 2
@@ -1818,34 +1805,36 @@ impl SiteBoostRule {
                     && clean_var[2..]
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !valid_var {
+                    continue;
+                }
                 let clean_val = val.replace([';', '{', '}', '\r', '\n'], "");
-                if valid_var && !clean_val.trim().is_empty() {
-                    valid_entries.push((clean_var, clean_val));
+                if !clean_val.trim().is_empty() {
+                    if !opened {
+                        css.push_str(":root {\n");
+                        opened = true;
+                    }
+                    let _ = writeln!(css, "  {}: {} !important;", clean_var, clean_val);
                 }
             }
-            if !valid_entries.is_empty() {
-                css.push_str(":root {\n");
-                for (clean_var, clean_val) in valid_entries {
-                    css.push_str(&format!("  {}: {} !important;\n", clean_var, clean_val));
-                }
+            if opened {
                 css.push_str("}\n");
             }
         }
         if let Some(font) = &self.font_family_override {
             let clean_font = font.replace([';', '{', '}', '\r', '\n'], "");
             if !clean_font.trim().is_empty() {
-                css.push_str(&format!(
-                    "html, body, p, li, span, div {{ font-family: {} !important; }}\n",
+                let _ = writeln!(
+                    css,
+                    "html, body, p, li, span, div {{ font-family: {} !important; }}",
                     clean_font
-                ));
+                );
             }
         }
         for sel in &self.zapped_selectors {
             let trimmed = sel.trim();
-            if !trimmed.is_empty()
-                && !trimmed.contains(['{', '}', '\r', '\n'])
-            {
-                css.push_str(&format!("{} {{ display: none !important; }}\n", trimmed));
+            if !trimmed.is_empty() && !trimmed.contains(['{', '}', '\r', '\n']) {
+                let _ = writeln!(css, "{} {{ display: none !important; }}", trimmed);
             }
         }
         if !self.custom_css.trim().is_empty() {
