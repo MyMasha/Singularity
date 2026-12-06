@@ -952,7 +952,6 @@ mod win32_impl {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn single_hop_get_with_session<F>(
         h_session: HInternet,
         url: &str,

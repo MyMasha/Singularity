@@ -22,7 +22,7 @@ const MAX_POLICY_DIR_FILES: usize = 128;
 
 /// Linux `aarch64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000` per
 /// `arch/arm64/include/uapi/asm/fcntl.h`; `0x10000` is `O_DIRECT` on arm64).
-#[allow(dead_code)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const O_NOFOLLOW_LINUX_AARCH64: i32 = 0o100000;
 
 fn read_regular_policy_file_bounded(path: &Path) -> Result<String, String> {

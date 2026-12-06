@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Singularity OLED Pure Black (#000000) 200Hz+ UI Shell, Custom Cursor Engine, Black Hole WGSL Shader, Vim Navigation, and Virtualized 2,165+ Settings Inspector"
+description = "Singularity OLED Pure Black (#000000) Pure Chromium (CEF 150) & Hybrid DRM Shell, Loopback HTTP/IPC Server, Chrome Extensions Manager, Encrypted Roaming Store, and Ed25519 Self-Updater"
 
 [[bin]]
 name = "singularity"

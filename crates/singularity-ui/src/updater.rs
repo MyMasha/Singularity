@@ -283,7 +283,6 @@ fn winhttp_get_allowed_https_bytes(
 }
 
 #[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
 fn winhttp_download_allowed_https_to_file_with_progress<F>(
     start_url: &str,
     dest_path: &Path,
