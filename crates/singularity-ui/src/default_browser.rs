@@ -194,8 +194,7 @@ pub fn parse_command_line_launch_urls(cmdline: &str) -> (Vec<String>, bool) {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::*;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use crate::common::to_wide_null as to_wide;
     use std::path::{Path, PathBuf};
 
     type Hkey = *mut core::ffi::c_void;
@@ -265,10 +264,6 @@ mod win_impl {
             lp_directory: *const u16,
             n_show_cmd: i32,
         ) -> isize;
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
     fn set_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {

@@ -75,13 +75,10 @@ pub use http::{
     remember_external_protocol_for_origin, sanitize_suggested_filename, url_decode,
     validate_safe_save_output_path, ExternalProtocolVerdict,
 };
-pub(crate) use http::{HttpResponse, ParsedHttpRequest};
+pub(crate) use http::{parse_json_body, require_post_json, HttpResponse, ParsedHttpRequest};
 #[cfg(test)]
 use http::read_http_request;
-use http::{
-    extract_origin_base, generate_unique_cred_id, parse_json_body, parse_query_params,
-    HttpThreadPool,
-};
+use http::{extract_origin_base, generate_unique_cred_id, parse_query_params, HttpThreadPool};
 use local_media::*;
 pub use proxy::{escape_html_str, find_ascii_case_insensitive};
 use proxy::*;
@@ -985,72 +982,7 @@ pub(super) fn validate_safe_local_path(
 
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file (`0o600` on Unix)
 /// + `sync_all` + rename, allowing off-lock session & checkpoint persistence without holding `shell_mutex`.
-pub(super) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("singularity");
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name,
-        std::process::id(),
-        random_hex::<8>()
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed writing {}: {}", tmp.display(), e));
-    }
-
-    let mut last_err: Option<std::io::Error> = None;
-    for attempt in 0..8 {
-        match std::fs::rename(&tmp, target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                #[cfg(target_os = "windows")]
-                let retryable = matches!(e.raw_os_error(), Some(5 | 32 | 33 | 183));
-                #[cfg(not(target_os = "windows"))]
-                let retryable = false;
-                last_err = Some(e);
-                if retryable && attempt < 7 {
-                    std::thread::sleep(Duration::from_millis(12 * (attempt as u64 + 1)));
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    Err(format!(
-        "Failed committing {}: {}",
-        target.display(),
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "rename failed".to_string())
-    ))
-}
+pub(super) use crate::common::atomic_write_file_safe;
 
 /// Validates a PDF output path supplied by `UiIpcCmd::PrintPage`, delegating to the shared
 /// cross-platform `validate_safe_save_output_path` helper.
@@ -1254,25 +1186,7 @@ pub(crate) fn inject_csp_nonce(html: &str, csp_nonce: &str) -> String {
 fn clear_system_clipboard() -> bool {
     #[cfg(target_os = "windows")]
     {
-        #[link(name = "user32")]
-        extern "system" {
-            fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
-            fn EmptyClipboard() -> i32;
-            fn CloseClipboard() -> i32;
-        }
-        for attempt in 0..5 {
-            unsafe {
-                if OpenClipboard(core::ptr::null_mut()) != 0 {
-                    let emptied = EmptyClipboard() != 0;
-                    let _ = CloseClipboard();
-                    return emptied;
-                }
-            }
-            if attempt < 4 {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
-        false
+        crate::common::clear_windows_clipboard()
     }
 
     #[cfg(target_os = "macos")]
@@ -1528,7 +1442,9 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
         let target_arg: std::ffi::OsString = local_html_path
             .map(|p| p.as_os_str().to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from(app_target));
-        let _ = Command::new("open").arg("--").arg(target_arg).spawn();
+        if let Ok(opener) = crate::common::resolve_verified_os_opener() {
+            let _ = Command::new(opener).arg("--").arg(target_arg).spawn();
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1546,7 +1462,14 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
         let target_arg: std::ffi::OsString = local_html_path
             .map(|p| p.as_os_str().to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from(app_target));
-        let _ = Command::new("xdg-open").arg(target_arg).spawn();
+        #[cfg(target_os = "linux")]
+        if let Ok(opener) = crate::common::resolve_verified_os_opener() {
+            let _ = Command::new(opener).arg(target_arg).spawn();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = Command::new("xdg-open").arg(target_arg).spawn();
+        }
     }
 }
 

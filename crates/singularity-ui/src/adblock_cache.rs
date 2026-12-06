@@ -6,14 +6,14 @@
 //! network stack behind UI IPC, tab persistence, history writes, and downloads. This mirror serves
 //! rule evaluations under a shared `RwLock::read()` and refreshes only when adblock policies change.
 
+use crate::common::{is_same_platform_ecosystem_normalized, normalize_domain_label};
 use crate::shell::SingularityBrowserShell;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use singularity_core::{
-    extract_etld_plus_one, same_site_hosts, AdblockLevel, CookieBlockingLevel, FilterDecision,
+    extract_etld_plus_one, AdblockLevel, CookieBlockingLevel, FilterDecision,
     FingerprintProtectionLevel, NetworkResourceType, SiteShieldsPolicy, UBlockNetworkEngine,
 };
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -145,16 +145,6 @@ fn with_mirrored_engine<R>(f: impl FnOnce(&UBlockNetworkEngine) -> R) -> Option<
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
-    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(trimmed.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(trimmed)
-    }
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_localhost_or_loopback(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
     let hb = h.as_bytes();
@@ -162,136 +152,6 @@ fn is_localhost_or_loopback(host: &str) -> bool {
         || (hb.len() > 10 && hb[hb.len() - 10..].eq_ignore_ascii_case(b".localhost"))
         || h == "127.0.0.1"
         || h == "::1"
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
-    let h = host.trim().trim_start_matches('.').trim_end_matches('.');
-    if domain.is_empty() {
-        return false;
-    }
-    let hb = h.as_bytes();
-    let db = domain.as_bytes();
-    if hb.len() == db.len() {
-        hb.eq_ignore_ascii_case(db)
-    } else if hb.len() > db.len() {
-        let split = hb.len() - db.len();
-        hb[split - 1] == b'.' && hb[split..].eq_ignore_ascii_case(db)
-    } else {
-        false
-    }
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn host_in_list(host: &str, domains: &[&str]) -> bool {
-    let h = host.trim().trim_start_matches('.').trim_end_matches('.');
-    domains.iter().any(|d| host_matches_domain_ci(h, d))
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> bool {
-    if doc.is_empty() || req.is_empty() {
-        return false;
-    }
-    if same_site_hosts(doc, req) {
-        return true;
-    }
-    const ECOSYSTEMS: &[&[&str]] = &[
-        &[
-            "tiktok.com",
-            "tiktokv.com",
-            "tiktokv.eu",
-            "tiktokv.us",
-            "tiktokw.us",
-            "tiktokw.eu",
-            "tiktokcdn.com",
-            "tiktokcdn-us.com",
-            "tiktokcdn-eu.com",
-            "tiktokcdn-in.com",
-            "byteoversea.com",
-            "bytedance.com",
-            "byteimg.com",
-            "bytescm.com",
-            "ttwstatic.com",
-            "ttlivecdn.com",
-            "tiktokstaticb.com",
-            "ibytedtos.com",
-            "ibyteimg.com",
-            "muscdn.com",
-            "musical.ly",
-            "sgsnssdk.com",
-            "isnssdk.com",
-            "tiktokglobalshop.com",
-        ],
-        &[
-            "youtube.com",
-            "youtu.be",
-            "googlevideo.com",
-            "ytimg.com",
-            "ggpht.com",
-            "google.com",
-            "google.fr",
-            "google.de",
-            "google.co.uk",
-            "google.es",
-            "google.it",
-            "google.ca",
-            "google.co.jp",
-            "google.jp",
-            "google.be",
-            "google.ch",
-            "google.nl",
-            "google.com.au",
-            "google.co.in",
-            "google.com.br",
-            "google.pl",
-            "google.se",
-            "google.pt",
-            "google.at",
-            "google.ie",
-            "google.co.kr",
-            "google.com.mx",
-            "gstatic.com",
-            "googleusercontent.com",
-            "googleapis.com",
-            "withgoogle.com",
-            "gvt1.com",
-            "gvt2.com",
-            "pki.goog",
-        ],
-        &["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"],
-        &[
-            "facebook.com",
-            "fbcdn.net",
-            "instagram.com",
-            "cdninstagram.com",
-            "threads.net",
-            "messenger.com",
-        ],
-        &["x.com", "twitter.com", "twimg.com", "t.co"],
-        &["discord.com", "discordapp.com", "discordapp.net", "discord.gg"],
-        &[
-            "proton.me",
-            "protonmail.com",
-            "protonmail.ch",
-            "proton.ch",
-            "protonvpn.com",
-            "protonstatus.com",
-        ],
-    ];
-    ECOSYSTEMS
-        .iter()
-        .any(|group| host_in_list(doc, group) && host_in_list(req, group))
-}
-
-/// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
-/// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
-/// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
-    let doc = normalize_domain_label(doc_host);
-    let req = normalize_domain_label(req_host);
-    is_same_platform_ecosystem_normalized(&doc, &req)
 }
 
 /// Lock-free/RwLock check for whether JavaScript execution should be blocked on `doc_host`
@@ -309,7 +169,7 @@ pub(crate) fn should_block_scripts_for_host(doc_host: &str) -> bool {
 /// Lock-free/RwLock check for whether a cookie belonging to `cookie_domain` should be blocked
 /// when browsing `doc_host`.
 ///
-/// Applies `AllowAll` / `BlockThirdParty` (via eTLD+1 & [`is_same_platform_ecosystem`]) / `BlockAll`
+/// Applies `AllowAll` / `BlockThirdParty` (via eTLD+1 & [`crate::common::is_same_platform_ecosystem`]) / `BlockAll`
 /// according to the effective per-site or global [`SiteShieldsPolicy`].
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {

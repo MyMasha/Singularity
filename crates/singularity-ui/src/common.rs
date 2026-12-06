@@ -1,0 +1,511 @@
+//! Shared internal utilities consolidated across `singularity-ui` modules:
+//! process liveness checks, ASCII/domain/ecosystem matching, atomic file writes with
+//! Windows rename retry, verified OS openers, and Windows UTF-16 / clipboard FFI.
+
+use rand_core::{OsRng, RngCore};
+use singularity_core::same_site_hosts;
+use std::borrow::Cow;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+// ============================================================================
+// 1. PROCESS LIVENESS
+// ============================================================================
+
+/// Returns `true` if OS process `pid` is currently alive.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(handle: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        let _ = CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+/// Returns `true` if OS process `pid` is currently alive.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // POSIX `kill(pid, 0)` works portably across Linux and macOS without relying on `/proc`.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+// ============================================================================
+// 2. ASCII / DOMAIN / PLATFORM ECOSYSTEM MATCHING
+// ============================================================================
+
+/// Case-insensitive ASCII prefix test (UTF-8 panic-free).
+#[inline]
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Case-insensitive ASCII prefix strip (UTF-8 panic-free).
+#[inline]
+pub(crate) fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    if starts_with_ignore_ascii_case(haystack, prefix) && haystack.is_char_boundary(prefix.len()) {
+        Some(&haystack[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Strips ASCII/Unicode whitespace and control characters and lowercases ASCII characters
+/// for hardened SVG/CSS/URI token scanning.
+pub(crate) fn compact_ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if b > 0x20 && b != 0x7f {
+                out.push((b as char).to_ascii_lowercase());
+            }
+        } else if !ch.is_control() && !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `host` equals `domain` or is a dot-delimited subdomain of `domain`,
+/// ignoring ASCII case, surrounding whitespace, and leading/trailing FQDN dots.
+pub(crate) fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
+    let h = host.trim().trim_matches('.');
+    let d = domain.trim().trim_matches('.');
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    let hb = h.as_bytes();
+    let db = d.as_bytes();
+    if hb.len() == db.len() {
+        hb.eq_ignore_ascii_case(db)
+    } else if hb.len() > db.len() {
+        let split = hb.len() - db.len();
+        hb[split - 1] == b'.' && hb[split..].eq_ignore_ascii_case(db)
+    } else {
+        false
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn host_in_list(host: &str, domains: &[&str]) -> bool {
+    let h = host.trim().trim_start_matches('.').trim_end_matches('.');
+    domains.iter().any(|d| host_matches_domain_ci(h, d))
+}
+
+/// Platform ecosystem check on pre-normalized lowercase hostnames.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> bool {
+    if doc.is_empty() || req.is_empty() {
+        return false;
+    }
+    if same_site_hosts(doc, req) {
+        return true;
+    }
+    const ECOSYSTEMS: &[&[&str]] = &[
+        &[
+            "tiktok.com",
+            "tiktokv.com",
+            "tiktokv.eu",
+            "tiktokv.us",
+            "tiktokw.us",
+            "tiktokw.eu",
+            "tiktokcdn.com",
+            "tiktokcdn-us.com",
+            "tiktokcdn-eu.com",
+            "tiktokcdn-in.com",
+            "byteoversea.com",
+            "bytedance.com",
+            "byteimg.com",
+            "bytescm.com",
+            "ttwstatic.com",
+            "ttlivecdn.com",
+            "tiktokstaticb.com",
+            "ibytedtos.com",
+            "ibyteimg.com",
+            "muscdn.com",
+            "musical.ly",
+            "sgsnssdk.com",
+            "isnssdk.com",
+            "tiktokglobalshop.com",
+        ],
+        &[
+            "youtube.com",
+            "youtu.be",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "google.com",
+            "google.fr",
+            "google.de",
+            "google.co.uk",
+            "google.es",
+            "google.it",
+            "google.ca",
+            "google.co.jp",
+            "google.jp",
+            "google.be",
+            "google.ch",
+            "google.nl",
+            "google.com.au",
+            "google.co.in",
+            "google.com.br",
+            "google.pl",
+            "google.se",
+            "google.pt",
+            "google.at",
+            "google.ie",
+            "google.co.kr",
+            "google.com.mx",
+            "gstatic.com",
+            "googleusercontent.com",
+            "googleapis.com",
+            "withgoogle.com",
+            "gvt1.com",
+            "gvt2.com",
+            "pki.goog",
+        ],
+        &["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"],
+        &[
+            "facebook.com",
+            "fbcdn.net",
+            "instagram.com",
+            "cdninstagram.com",
+            "threads.net",
+            "messenger.com",
+        ],
+        &["x.com", "twitter.com", "twimg.com", "t.co"],
+        &["discord.com", "discordapp.com", "discordapp.net", "discord.gg"],
+        &[
+            "proton.me",
+            "protonmail.com",
+            "protonmail.ch",
+            "proton.ch",
+            "protonvpn.com",
+            "protonstatus.com",
+        ],
+    ];
+    ECOSYSTEMS
+        .iter()
+        .any(|group| host_in_list(doc, group) && host_in_list(req, group))
+}
+
+/// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
+/// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
+/// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
+    let doc = normalize_domain_label(doc_host);
+    let req = normalize_domain_label(req_host);
+    is_same_platform_ecosystem_normalized(&doc, &req)
+}
+
+// ============================================================================
+// 3. ATOMIC FILE WRITES, UNIQUE TEMP PATHS & WINDOWS RENAME RETRY
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5 | 32 | 33 | 183))
+}
+
+/// Renames `src` to `dst`, retrying transient Windows sharing/AV-scanner lock errors
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`, `ERROR_ALREADY_EXISTS`).
+pub(crate) fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: u64 = 12;
+        for attempt in 0..MAX_ATTEMPTS {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
+                    let delay_ms = (5 * (attempt + 1)).min(50);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+/// Opens a brand-new file exclusively (`create_new(true)`) with `0o600` permissions on Unix.
+pub(crate) fn open_create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Builds a collision-resistant hidden temporary path in `target`'s parent directory
+/// using the current PID and 64 bits of OS CSPRNG entropy.
+pub(crate) fn unique_tmp_path_for(target: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("Invalid atomic target path: {}", target.display()))?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    Ok(parent.join(format!(
+        ".{}.{}.{}{}",
+        file_name,
+        std::process::id(),
+        hex::encode(rnd),
+        suffix
+    )))
+}
+
+fn write_unique_temp(target: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let tmp = unique_tmp_path_for(target, suffix)?;
+    let write_res = open_create_new_private(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {}", tmp.display(), e));
+    }
+    Ok(tmp)
+}
+
+/// Atomically writes `bytes` to `target` using an exclusive random temporary file (`0o600` on Unix),
+/// `sync_all`, and Windows-retry atomic rename.
+pub(crate) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = write_unique_temp(target, ".tmp", bytes)?;
+    if let Err(e) = rename_with_windows_retry(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed committing {}: {}", target.display(), e));
+    }
+    Ok(())
+}
+
+/// Atomically creates `target` ONLY if it does not already exist.
+/// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another thread/process won the race.
+pub(crate) fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> {
+    let tmp = write_unique_temp(target, ".init.tmp", bytes)?;
+    match std::fs::hard_link(&tmp, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard-link support (e.g., FAT32/exFAT)
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = match open_create_new_private(target) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => return Err(format!("Failed creating {}: {}", target.display(), e)),
+            };
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(target);
+                return Err(format!("Failed creating {}: {}", target.display(), e));
+            }
+            Ok(true)
+        }
+    }
+}
+
+// ============================================================================
+// 4. VERIFIED OS OPENER, WINDOWS UTF-16 & NATIVE CLIPBOARD FFI
+// ============================================================================
+
+/// Resolves an absolute, verified OS URL/file opener binary on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_verified_os_opener() -> Result<&'static Path, String> {
+    let cand = Path::new("/usr/bin/open");
+    if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
+        Ok(cand)
+    } else {
+        Err("Verified macOS opener (/usr/bin/open) is not available.".to_string())
+    }
+}
+
+/// Resolves an absolute, verified OS URL/file opener binary on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_verified_os_opener() -> Result<&'static Path, String> {
+    for candidate in ["/usr/bin/xdg-open", "/usr/local/bin/xdg-open"] {
+        let cand = Path::new(candidate);
+        if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
+            return Ok(cand);
+        }
+    }
+    Err(
+        "Verified Linux opener (/usr/bin/xdg-open or /usr/local/bin/xdg-open) is not available."
+            .to_string(),
+    )
+}
+
+/// Encodes a Rust `&str` as a NUL-terminated UTF-16 `Vec<u16>` for Win32 `*W` APIs.
+#[cfg(target_os = "windows")]
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Copies UTF-8 text cleanly into the native Windows clipboard (`CF_UNICODETEXT`).
+#[cfg(target_os = "windows")]
+pub fn copy_text_to_windows_clipboard(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(
+            u_format: u32,
+            h_mem: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut core::ffi::c_void;
+        fn GlobalLock(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut core::ffi::c_void) -> i32;
+        fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    let wide = to_wide_null(text);
+    let byte_len = wide.len() * core::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(core::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let res = SetClipboardData(CF_UNICODETEXT, hmem);
+        let _ = CloseClipboard();
+        if res.is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
+}
+
+/// Non-Windows stub for [`copy_text_to_windows_clipboard`].
+#[cfg(not(target_os = "windows"))]
+pub fn copy_text_to_windows_clipboard(_text: &str) -> bool {
+    false
+}
+
+/// Clears the native Windows clipboard with short retries when another app briefly owns it.
+#[cfg(target_os = "windows")]
+pub(crate) fn clear_windows_clipboard() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+    }
+    for attempt in 0..5 {
+        unsafe {
+            if OpenClipboard(core::ptr::null_mut()) != 0 {
+                let emptied = EmptyClipboard() != 0;
+                let _ = CloseClipboard();
+                return emptied;
+            }
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_common_domain_and_prefix_helpers() {
+        assert!(starts_with_ignore_ascii_case("HTTPS://Example.com", "https://"));
+        assert_eq!(
+            strip_prefix_ignore_ascii_case("Http://example.com", "http://"),
+            Some("example.com")
+        );
+        assert_eq!(strip_prefix_ignore_ascii_case("ééééé", "http://"), None);
+
+        assert!(host_matches_domain_ci("sub.Example.COM.", "example.com"));
+        assert!(host_matches_domain_ci(".google.com.", "google.com"));
+        assert!(!host_matches_domain_ci("evilgoogle.com", "google.com"));
+        assert!(!host_matches_domain_ci("", "google.com"));
+
+        assert!(is_same_platform_ecosystem("www.youtube.com", "rr1.googlevideo.com"));
+        assert!(is_same_platform_ecosystem("proton.me", "account.protonmail.com"));
+        assert!(!is_same_platform_ecosystem("example.com", "google.com"));
+
+        assert_eq!(compact_ascii_lower("  JaVa\tScRiPt:\n1 "), "javascript:1");
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
+    }
+}

@@ -742,9 +742,7 @@ mod win32_impl {
         }
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
+    use crate::common::to_wide_null as to_wide;
 
     fn query_remote_connection_ip(h_req: HInternet) -> Result<IpAddr, String> {
         let mut info = Win32WinHttpConnectionInfo {

@@ -403,9 +403,7 @@ where
         }
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
+    use crate::common::to_wide_null as to_wide;
 
     fn query_location(h_req: HInternet) -> Option<String> {
         let mut byte_len: u32 = 0;
@@ -472,12 +470,6 @@ where
     if !is_allowed_update_https_url(start_url) {
         return Err("Update download URL failed strict GitHub HTTPS host allowlist.".into());
     }
-
-    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-    let base_name = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
 
     // Reuse a single WinHTTP session, wide GET verb, and 128 KiB streaming read buffer across
     // redirect hops (GitHub Releases always redirects to objects/release-assets CDN).
@@ -656,19 +648,9 @@ where
             return Err("Update download exceeded maximum allowed size.".into());
         }
 
-        let mut rnd = [0u8; 8];
-        OsRng.fill_bytes(&mut rnd);
-        let tmp_path = parent.join(format!(
-            ".{}.{}.{}.dl.tmp",
-            base_name,
-            std::process::id(),
-            hex::encode(rnd)
-        ));
+        let tmp_path = crate::common::unique_tmp_path_for(dest_path, ".dl.tmp")?;
         let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
-        let mut out_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
+        let mut out_file = crate::common::open_create_new_private(&tmp_path)
             .map_err(|e| format!("Failed creating temp download {}: {}", tmp_path.display(), e))?;
 
         let mut total_read: usize = 0;
@@ -715,7 +697,7 @@ where
             .map_err(|e| format!("Failed syncing update download: {}", e))?;
         drop(out_file);
 
-        std::fs::rename(&tmp_path, dest_path)
+        crate::common::rename_with_windows_retry(&tmp_path, dest_path)
             .map_err(|e| format!("Failed committing update download {}: {}", dest_path.display(), e))?;
         tmp_guard.0 = None;
         Ok(None)
@@ -2422,9 +2404,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             ) -> i32;
         }
 
-        fn wide(s: &str) -> Vec<u16> {
-            std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
-        }
+        use crate::common::to_wide_null as wide;
 
         let purge = if silent {
             false

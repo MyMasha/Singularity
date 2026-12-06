@@ -365,46 +365,7 @@ pub fn install_crash_handlers(roaming_root: &Path) {
     install_windows_seh_filter(roaming_root);
 }
 
-#[cfg(target_os = "windows")]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-        fn GetExitCodeProcess(handle: *mut core::ffi::c_void, code: *mut u32) -> i32;
-        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code);
-        let _ = CloseHandle(h);
-        ok != 0 && code == STILL_ACTIVE
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // POSIX `kill(pid, 0)` works portably across Linux and macOS without relying on `/proc`.
-    let rc = unsafe { kill(pid as i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
-}
+use crate::common::is_process_alive as is_pid_alive;
 
 /// Checks whether the previous Singularity run crashed (either an unacknowledged `last_crash.json`
 /// or a stale `running.lock` from a dead PID) and writes a fresh `running.lock` for this process.
@@ -523,62 +484,7 @@ pub fn has_unclean_crash_sentinel(roaming_root: &Path) -> bool {
 }
 
 /// Copies UTF-8 text cleanly into the native Windows clipboard (`CF_UNICODETEXT`).
-#[cfg(target_os = "windows")]
-pub fn copy_text_to_windows_clipboard(text: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    const CF_UNICODETEXT: u32 = 13;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(u_format: u32, h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        fn CloseClipboard() -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut core::ffi::c_void;
-        fn GlobalLock(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        fn GlobalUnlock(h_mem: *mut core::ffi::c_void) -> i32;
-        fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    }
-    let wide: Vec<u16> = std::ffi::OsStr::new(text)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let byte_len = wide.len() * core::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(core::ptr::null_mut()) == 0 {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-        if hmem.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if ptr.is_null() {
-            let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
-            return false;
-        }
-        core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-        let _ = GlobalUnlock(hmem);
-        let res = SetClipboardData(CF_UNICODETEXT, hmem);
-        let _ = CloseClipboard();
-        if res.is_null() {
-            let _ = GlobalFree(hmem);
-            return false;
-        }
-        true
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn copy_text_to_windows_clipboard(_text: &str) -> bool {
-    false
-}
+pub use crate::common::copy_text_to_windows_clipboard;
 
 #[cfg(target_os = "windows")]
 fn install_windows_seh_filter(roaming_root: &Path) {
@@ -850,12 +756,8 @@ fn install_windows_seh_filter(roaming_root: &Path) {
 /// and a 1-click "Copy Error / Copier l'erreur" button. Works even if Chromium/CEF itself crashed!
 #[cfg(target_os = "windows")]
 pub fn show_native_crash_dialog(title: &str, report_text: &str) {
+    use crate::common::to_wide_null as wide;
     use std::cell::RefCell;
-    use std::os::windows::ffi::OsStrExt;
-
-    fn wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
 
     thread_local! {
         static DIALOG_REPORT_TEXT: RefCell<String> = const { RefCell::new(String::new()) };

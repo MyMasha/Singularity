@@ -15,7 +15,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -843,46 +842,7 @@ pub fn default_bookmarks() -> Vec<BookmarkEntry> {
     ]
 }
 
-#[cfg(target_os = "windows")]
-fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-        fn GetExitCodeProcess(handle: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
-        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code);
-        CloseHandle(h);
-        ok != 0 && code == STILL_ACTIVE
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    const EPERM: i32 = 1;
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    let ret = unsafe { kill(pid as i32, 0) };
-    if ret == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
-}
+use crate::common::is_process_alive;
 
 fn generate_window_id() -> String {
     let mut rnd = [0u8; 6];
@@ -3186,114 +3146,10 @@ pub fn purge_stale_pre_update_tokens_backup() {
     purge_stale_pre_update_tokens_backup_at(&resolve_roaming_singularity_dir());
 }
 
-#[cfg(target_os = "windows")]
-fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(e.raw_os_error(), Some(5) | Some(32))
-}
-
-fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        const MAX_ATTEMPTS: u64 = 12;
-        for attempt in 0..MAX_ATTEMPTS {
-            match std::fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
-                    let delay_ms = (5 * (attempt + 1)).min(50);
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::rename(src, dst)
-    }
-}
-
-fn open_create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-fn write_unique_temp(target: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| format!("Invalid atomic target path: {}", target.display()))?;
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
-    let tmp = parent.join(format!(
-        ".{}.{}.{}{}",
-        file_name,
-        std::process::id(),
-        hex::encode(rnd),
-        suffix
-    ));
-    let write_res = open_create_new_private(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed writing {}: {}", tmp.display(), e));
-    }
-    Ok(tmp)
-}
-
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file created with
 /// `0o600` permissions on Unix (preventing TOCTOU permission windows and concurrent temp collisions).
-pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = write_unique_temp(target, ".tmp", bytes)?;
-    if let Err(e) = rename_with_windows_retry(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed committing {}: {}", target.display(), e));
-    }
-    Ok(())
-}
-
-/// Atomically creates `target` ONLY if it does not already exist.
-/// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another thread/process won the race.
-fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> {
-    let tmp = write_unique_temp(target, ".init.tmp", bytes)?;
-    match std::fs::hard_link(&tmp, target) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(false)
-        }
-        Err(_) => {
-            // Fallback for filesystems without hard-link support (e.g., FAT32/exFAT)
-            let _ = std::fs::remove_file(&tmp);
-            let mut f = match open_create_new_private(target) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(e) => return Err(format!("Failed creating {}: {}", target.display(), e)),
-            };
-            if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-                drop(f);
-                let _ = std::fs::remove_file(target);
-                return Err(format!("Failed creating {}: {}", target.display(), e));
-            }
-            Ok(true)
-        }
-    }
-}
+pub(crate) use crate::common::atomic_write_file_safe as atomic_write;
+use crate::common::atomic_write_create_new;
 
 #[cfg(not(target_os = "windows"))]
 #[derive(Serialize, Deserialize)]

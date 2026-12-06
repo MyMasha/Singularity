@@ -378,20 +378,7 @@ fn decode_html_entities_twice(input: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(super) fn compact_ascii_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii() {
-            let b = ch as u8;
-            if b > 0x20 && b != 0x7f {
-                out.push((b as char).to_ascii_lowercase());
-            }
-        } else if !ch.is_control() && !ch.is_whitespace() {
-            out.push(ch);
-        }
-    }
-    out
-}
+pub(super) use crate::common::compact_ascii_lower;
 
 pub(super) fn contains_forbidden_svg_uri(raw_val: &str, is_xmlns_attr: bool) -> bool {
     let bytes = raw_val.as_bytes();

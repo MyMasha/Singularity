@@ -44,21 +44,10 @@ const VMP_DRM_DOMAINS: &[(&str, &str)] = &[
     ("crunchyroll.com", "Crunchyroll"),
 ];
 
+use crate::common::{host_matches_domain_ci, strip_prefix_ignore_ascii_case};
+
 const MAX_PREFERENCES_BYTES: u64 = 32 * 1024 * 1024;
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    if haystack
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-        && haystack.is_char_boundary(prefix.len())
-    {
-        Some(&haystack[prefix.len()..])
-    } else {
-        None
-    }
-}
 
 /// Strictly parses an `http://` or `https://` URL (case-insensitive) and returns the validated
 /// host slice with userinfo, port, and trailing `.` removed (zero heap allocation). Returns `None`
@@ -135,23 +124,12 @@ fn extract_http_host_slice(url: &str) -> Option<&str> {
     Some(host)
 }
 
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-    if host.len() == domain.len() {
-        host.eq_ignore_ascii_case(domain)
-    } else if host.len() > domain.len() {
-        let split = host.len() - domain.len();
-        host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
-    } else {
-        false
-    }
-}
-
 /// Returns a human-readable streaming service label when `url` requires the signed VMP/PlayReady
 /// DRM engine (`Netflix`, `Disney+`, `Prime Video`, `Canal+`, `Apple TV+`, `Max`, etc.).
 pub fn drm_service_label(url: &str) -> Option<&'static str> {
     let host = extract_http_host_slice(url)?;
     for &(domain, label) in VMP_DRM_DOMAINS {
-        if host_matches_domain(host, domain) {
+        if host_matches_domain_ci(host, domain) {
             return Some(label);
         }
     }
@@ -174,7 +152,7 @@ pub fn should_use_drm_engine(url: &str, manually_pinned: bool) -> bool {
     manually_pinned
         || VMP_DRM_DOMAINS
             .iter()
-            .any(|&(domain, _)| host_matches_domain(host, domain))
+            .any(|&(domain, _)| host_matches_domain_ci(host, domain))
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
