@@ -13,6 +13,7 @@ use singularity_core::{
     extract_etld_plus_one, same_site_hosts, AdblockLevel, CookieBlockingLevel, FilterDecision,
     FingerprintProtectionLevel, NetworkResourceType, SiteShieldsPolicy, UBlockNetworkEngine,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -28,6 +29,33 @@ static LOGGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIRROR_BLOCKED_DELTA: AtomicU64 = AtomicU64::new(0);
 static ADBLOCK_MIRROR: OnceLock<RwLock<Option<AdblockMirror>>> = OnceLock::new();
 static FP_SESSION_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
+
+#[inline]
+fn mirror_lock() -> &'static RwLock<Option<AdblockMirror>> {
+    ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None))
+}
+
+fn publish_mirror(shell_key: usize, generation: u64, engine: Arc<UBlockNetworkEngine>) {
+    if let Ok(mut guard) = mirror_lock().write() {
+        if guard.as_ref().is_none_or(|m| m.generation <= generation) {
+            *guard = Some(AdblockMirror {
+                shell_key,
+                generation,
+                engine,
+            });
+        }
+    }
+}
+
+#[inline]
+fn record_decision_delta(decision: &FilterDecision) {
+    if !matches!(
+        decision,
+        FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
+    ) {
+        MIRROR_BLOCKED_DELTA.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const COOKIE_CONSENT_COSMETIC_SELECTORS: &[&str] = &[
@@ -62,16 +90,7 @@ pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
     let gen = ADBLOCK_GENERATION
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    let lock = ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None));
-    if let Ok(mut guard) = lock.write() {
-        if guard.as_ref().is_none_or(|m| m.generation <= gen) {
-            *guard = Some(AdblockMirror {
-                shell_key: 0,
-                generation: gen,
-                engine: Arc::new(engine.clone()),
-            });
-        }
-    }
+    publish_mirror(0, gen, Arc::new(engine.clone()));
 }
 
 /// Ensures the RwLock mirror reflects the latest generation for `shared_shell` using a fast
@@ -80,9 +99,8 @@ pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
 pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) {
     let shell_key = Arc::as_ptr(shared_shell) as usize;
     let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
-    let lock = ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None));
 
-    if let Ok(guard) = lock.read() {
+    if let Ok(guard) = mirror_lock().read() {
         if let Some(ref m) = *guard {
             if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
                 return;
@@ -95,18 +113,8 @@ pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) 
         Err(_) => return,
     };
 
-    if ADBLOCK_GENERATION.load(Ordering::Acquire) != gen {
-        return;
-    }
-
-    if let Ok(mut guard) = lock.write() {
-        if guard.as_ref().is_none_or(|m| m.generation <= gen) {
-            *guard = Some(AdblockMirror {
-                shell_key,
-                generation: gen,
-                engine: fresh_engine,
-            });
-        }
+    if ADBLOCK_GENERATION.load(Ordering::Acquire) == gen {
+        publish_mirror(shell_key, gen, fresh_engine);
     }
 }
 
@@ -129,26 +137,29 @@ pub(crate) fn record_blocked_delta() {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn current_mirrored_engine() -> Option<Arc<UBlockNetworkEngine>> {
-    let lock = ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None));
-    lock.read()
+fn with_mirrored_engine<R>(f: impl FnOnce(&UBlockNetworkEngine) -> R) -> Option<R> {
+    mirror_lock()
+        .read()
         .ok()
-        .and_then(|guard| guard.as_ref().map(|m| Arc::clone(&m.engine)))
+        .and_then(|guard| guard.as_ref().map(|m| f(&m.engine)))
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn normalize_domain_label(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_localhost_or_loopback(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let hb = h.as_bytes();
     h.eq_ignore_ascii_case("localhost")
-        || h.to_ascii_lowercase().ends_with(".localhost")
+        || (hb.len() > 10 && hb[hb.len() - 10..].eq_ignore_ascii_case(b".localhost"))
         || h == "127.0.0.1"
         || h == "::1"
 }
@@ -159,11 +170,13 @@ fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     if domain.is_empty() {
         return false;
     }
-    if h.len() == domain.len() {
-        h.eq_ignore_ascii_case(domain)
-    } else if h.len() > domain.len() {
-        let split = h.len() - domain.len();
-        h.as_bytes()[split - 1] == b'.' && h[split..].eq_ignore_ascii_case(domain)
+    let hb = h.as_bytes();
+    let db = domain.as_bytes();
+    if hb.len() == db.len() {
+        hb.eq_ignore_ascii_case(db)
+    } else if hb.len() > db.len() {
+        let split = hb.len() - db.len();
+        hb[split - 1] == b'.' && hb[split..].eq_ignore_ascii_case(db)
     } else {
         false
     }
@@ -175,17 +188,12 @@ fn host_in_list(host: &str, domains: &[&str]) -> bool {
     domains.iter().any(|d| host_matches_domain_ci(h, d))
 }
 
-/// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
-/// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
-/// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
-    let doc = normalize_domain_label(doc_host);
-    let req = normalize_domain_label(req_host);
+fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> bool {
     if doc.is_empty() || req.is_empty() {
         return false;
     }
-    if same_site_hosts(&doc, &req) {
+    if same_site_hosts(doc, req) {
         return true;
     }
     const ECOSYSTEMS: &[&[&str]] = &[
@@ -273,7 +281,17 @@ pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool
     ];
     ECOSYSTEMS
         .iter()
-        .any(|group| host_in_list(&doc, group) && host_in_list(&req, group))
+        .any(|group| host_in_list(doc, group) && host_in_list(req, group))
+}
+
+/// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
+/// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
+/// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
+    let doc = normalize_domain_label(doc_host);
+    let req = normalize_domain_label(req_host);
+    is_same_platform_ecosystem_normalized(&doc, &req)
 }
 
 /// Lock-free/RwLock check for whether JavaScript execution should be blocked on `doc_host`
@@ -284,9 +302,7 @@ pub(crate) fn should_block_scripts_for_host(doc_host: &str) -> bool {
     if host.is_empty() || is_localhost_or_loopback(&host) {
         return false;
     }
-    let policy = current_mirrored_engine()
-        .map(|eng| eng.get_site_policy(&host))
-        .unwrap_or_default();
+    let policy = with_mirrored_engine(|eng| eng.get_site_policy(&host)).unwrap_or_default();
     policy.enabled && policy.block_all_scripts
 }
 
@@ -302,16 +318,16 @@ pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
     if doc.is_empty() || cookie_dom.is_empty() || is_localhost_or_loopback(&doc) {
         return false;
     }
-    let policy = current_mirrored_engine()
-        .map(|eng| eng.get_site_policy(&doc))
-        .unwrap_or_default();
+    let policy = with_mirrored_engine(|eng| eng.get_site_policy(&doc)).unwrap_or_default();
     if !policy.enabled {
         return false;
     }
     match policy.cookie_level {
         CookieBlockingLevel::AllowAll => false,
         CookieBlockingLevel::BlockAll => true,
-        CookieBlockingLevel::BlockThirdParty => !is_same_platform_ecosystem(&doc, &cookie_dom),
+        CookieBlockingLevel::BlockThirdParty => {
+            !is_same_platform_ecosystem_normalized(&doc, &cookie_dom)
+        }
     }
 }
 
@@ -325,45 +341,60 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
     if host.is_empty() || is_localhost_or_loopback(&host) {
         return (String::new(), FingerprintProtectionLevel::Off, false);
     }
-    let engine = current_mirrored_engine();
-    let policy: SiteShieldsPolicy = engine
-        .as_ref()
-        .map(|eng| eng.get_site_policy(&host))
-        .unwrap_or_default();
+    let (policy, cosmetic_res) = with_mirrored_engine(|eng| {
+        let policy = eng.get_site_policy(&host);
+        let res = if policy.enabled && policy.adblock_level != AdblockLevel::Off {
+            Some(eng.cosmetic_resources_for_host(&host))
+        } else {
+            None
+        };
+        (policy, res)
+    })
+    .unwrap_or_else(|| (SiteShieldsPolicy::default(), None));
     if !policy.enabled {
         return (String::new(), FingerprintProtectionLevel::Off, false);
     }
 
-    let mut selectors: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    fn push_selector<'a>(
+        sel: &'a str,
+        seen: &mut HashSet<&'a str>,
+        css: &mut String,
+        in_chunk: &mut usize,
+    ) {
+        if !seen.insert(sel) {
+            return;
+        }
+        if *in_chunk > 0 {
+            css.push_str(", ");
+        }
+        css.push_str(sel);
+        *in_chunk += 1;
+        if *in_chunk == 64 {
+            css.push_str(" { display: none !important; visibility: hidden !important; }\n");
+            *in_chunk = 0;
+        }
+    }
 
-    if let Some(ref eng) = engine {
-        if policy.adblock_level != AdblockLevel::Off {
-            let res = eng.cosmetic_resources_for_host(&host);
-            for sel in res.css_selectors {
-                if UBlockNetworkEngine::validate_custom_cosmetic_selector(&sel).is_ok()
-                    && seen.insert(sel.clone())
-                {
-                    selectors.push(sel);
-                }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut css = String::new();
+    let mut in_chunk = 0usize;
+
+    if let Some(ref res) = cosmetic_res {
+        for sel in &res.css_selectors {
+            if UBlockNetworkEngine::validate_custom_cosmetic_selector(sel).is_ok() {
+                push_selector(sel.as_str(), &mut seen, &mut css, &mut in_chunk);
             }
         }
     }
 
     if policy.block_cookie_notices {
         for &sel in COOKIE_CONSENT_COSMETIC_SELECTORS {
-            if seen.insert(sel.to_string()) {
-                selectors.push(sel.to_string());
-            }
+            push_selector(sel, &mut seen, &mut css, &mut in_chunk);
         }
     }
 
-    let mut css = String::new();
-    for chunk in selectors.chunks(64) {
-        if !chunk.is_empty() {
-            css.push_str(&chunk.join(", "));
-            css.push_str(" { display: none !important; visibility: hidden !important; }\n");
-        }
+    if in_chunk > 0 {
+        css.push_str(" { display: none !important; visibility: hidden !important; }\n");
     }
 
     (css, policy.fingerprint_level, true)
@@ -398,11 +429,10 @@ pub(crate) fn build_shields_injection_script(
     }
 
     let css_json = serde_json::to_string(cosmetic_css).unwrap_or_else(|_| "\"\"".to_string());
-    let seed = deterministic_fp_seed_for_host(doc_host);
-    let fp_mode = match fp_level {
-        FingerprintProtectionLevel::Off => 0u8,
-        FingerprintProtectionLevel::Standard => 1u8,
-        FingerprintProtectionLevel::Strict => 2u8,
+    let (fp_mode, seed) = match fp_level {
+        FingerprintProtectionLevel::Off => (0u8, 0u32),
+        FingerprintProtectionLevel::Standard => (1u8, deterministic_fp_seed_for_host(doc_host)),
+        FingerprintProtectionLevel::Strict => (2u8, deterministic_fp_seed_for_host(doc_host)),
     };
 
     Some(format!(
@@ -583,9 +613,8 @@ pub(crate) fn evaluate_request(
 
     let shell_key = Arc::as_ptr(shared_shell) as usize;
     let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
-    let lock = ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None));
 
-    if let Ok(guard) = lock.read() {
+    if let Ok(guard) = mirror_lock().read() {
         if let Some(ref m) = *guard {
             if m.shell_key == shell_key && m.generation == gen {
                 let decision = m.engine.evaluate_request(
@@ -594,12 +623,7 @@ pub(crate) fn evaluate_request(
                     first_party_host,
                     resource_type,
                 );
-                if !matches!(
-                    decision,
-                    FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
-                ) {
-                    MIRROR_BLOCKED_DELTA.fetch_add(1, Ordering::Relaxed);
-                }
+                record_decision_delta(&decision);
                 return decision;
             }
         }
@@ -628,23 +652,10 @@ pub(crate) fn evaluate_request(
         first_party_host,
         resource_type,
     );
-    if !matches!(
-        decision,
-        FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
-    ) {
-        MIRROR_BLOCKED_DELTA.fetch_add(1, Ordering::Relaxed);
-    }
+    record_decision_delta(&decision);
 
     if ADBLOCK_GENERATION.load(Ordering::Acquire) == gen {
-        if let Ok(mut guard) = lock.write() {
-            if guard.as_ref().is_none_or(|m| m.generation <= gen) {
-                *guard = Some(AdblockMirror {
-                    shell_key,
-                    generation: gen,
-                    engine: fresh_engine,
-                });
-            }
-        }
+        publish_mirror(shell_key, gen, fresh_engine);
     }
     decision
 }

@@ -466,10 +466,14 @@ fn default_stdio_type() -> String {
 
 impl NativeMessagingHost {
     pub fn allows_extension(&self, extension_id: &str) -> bool {
-        let target = format!("chrome-extension://{}/", extension_id.to_ascii_lowercase());
-        self.allowed_origins
-            .iter()
-            .any(|o| o.eq_ignore_ascii_case(&target))
+        const PREFIX: &str = "chrome-extension://";
+        let expected_len = PREFIX.len() + extension_id.len() + 1;
+        self.allowed_origins.iter().any(|o| {
+            o.len() == expected_len
+                && o.as_bytes()[expected_len - 1] == b'/'
+                && o[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+                && o[PREFIX.len()..expected_len - 1].eq_ignore_ascii_case(extension_id)
+        })
     }
 }
 
@@ -617,14 +621,35 @@ pub fn extensions_meta_dir(roaming_root: &Path) -> PathBuf {
     roaming_root.join("extensions_meta")
 }
 
+fn read_manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn extract_string_array(
+    val: &serde_json::Value,
+    key: &str,
+    limit: usize,
+) -> Vec<String> {
+    val.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn read_extension_meta(roaming_root: &Path, dir_id: &str) -> ExtensionMeta {
     if !is_valid_extension_dir_id(dir_id) {
         return ExtensionMeta::default();
     }
     let path = extensions_meta_dir(roaming_root).join(format!("{}.json", dir_id));
-    std::fs::read_to_string(&path)
+    std::fs::read(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<ExtensionMeta>(&raw).ok())
+        .and_then(|raw| serde_json::from_slice::<ExtensionMeta>(&raw).ok())
         .unwrap_or_default()
 }
 
@@ -635,7 +660,7 @@ fn write_extension_meta(roaming_root: &Path, dir_id: &str, meta: &ExtensionMeta)
     let dir = extensions_meta_dir(roaming_root);
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{}.json", dir_id));
-    if let Ok(json) = serde_json::to_string_pretty(meta) {
+    if let Ok(json) = serde_json::to_vec_pretty(meta) {
         let tmp = dir.join(format!(
             ".{}.{}.{}.tmp",
             dir_id,
@@ -652,15 +677,29 @@ fn write_extension_meta(roaming_root: &Path, dir_id: &str, meta: &ExtensionMeta)
     }
 }
 
-pub fn save_extension_source_path(roaming_root: &Path, dir_id: &str, source_path: &str) {
-    let trimmed = source_path.trim();
-    if trimmed.is_empty() || !is_valid_extension_dir_id(dir_id) {
-        return;
+fn update_extension_meta(
+    roaming_root: &Path,
+    dir_id: &str,
+    mutate: impl FnOnce(&mut ExtensionMeta),
+) -> Result<(), String> {
+    if !is_valid_extension_dir_id(dir_id) {
+        return Err("Invalid extension ID".to_string());
     }
     let mut meta = read_extension_meta(roaming_root, dir_id);
-    meta.source_path = Some(trimmed.to_string());
+    mutate(&mut meta);
     write_extension_meta(roaming_root, dir_id, &meta);
     invalidate_extensions_cache();
+    Ok(())
+}
+
+pub fn save_extension_source_path(roaming_root: &Path, dir_id: &str, source_path: &str) {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = update_extension_meta(roaming_root, dir_id, |meta| {
+        meta.source_path = Some(trimmed.to_string());
+    });
 }
 
 pub fn save_extension_runtime_id(roaming_root: &Path, dir_id: &str, runtime_id: &str) {
@@ -1178,17 +1217,11 @@ fn parse_extension_dir_with_meta_and_lang(
     meta: ExtensionMeta,
     preferred_lang: Option<&str>,
 ) -> Option<ChromeExtensionInfo> {
-    let manifest_path = ext_dir.join("manifest.json");
-    let raw = std::fs::read_to_string(&manifest_path).ok()?;
-    let clean = raw.trim_start_matches('\u{feff}');
-    let manifest: serde_json::Value = serde_json::from_str(clean).ok()?;
+    let manifest = read_manifest_json(ext_dir)?;
 
     let default_locale = manifest.get("default_locale").and_then(|v| v.as_str());
     let mut i18n = ExtensionI18nResolver::new(ext_dir, preferred_lang, default_locale);
-    let raw_name = manifest
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(id);
+    let raw_name = manifest.get("name").and_then(|v| v.as_str()).unwrap_or(id);
     let raw_desc = manifest
         .get("description")
         .and_then(|v| v.as_str())
@@ -1205,13 +1238,14 @@ fn parse_extension_dir_with_meta_and_lang(
         .and_then(|v| v.as_u64())
         .unwrap_or(3);
 
-    let popup_path = manifest
+    let action_obj = manifest
         .get("action")
         .or_else(|| manifest.get("browser_action"))
-        .or_else(|| manifest.get("page_action"))
+        .or_else(|| manifest.get("page_action"));
+    let popup_path = action_obj
         .and_then(|a| a.get("default_popup"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(str::to_string);
 
     let options_path = manifest
         .get("options_page")
@@ -1222,29 +1256,10 @@ fn parse_extension_dir_with_meta_and_lang(
                 .and_then(|o| o.get("page"))
                 .and_then(|v| v.as_str())
         })
-        .map(|s| s.to_string());
+        .map(str::to_string);
 
-    let host_permissions: Vec<String> = manifest
-        .get("host_permissions")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .take(16)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut permissions: Vec<String> = manifest
-        .get("permissions")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .take(16)
-                .collect()
-        })
-        .unwrap_or_default();
+    let host_permissions = extract_string_array(&manifest, "host_permissions", 16);
+    let mut permissions = extract_string_array(&manifest, "permissions", 16);
     for hp in &host_permissions {
         if permissions.len() >= 24 {
             break;
@@ -1264,10 +1279,11 @@ fn parse_extension_dir_with_meta_and_lang(
                 .and_then(|s| s.get("default_panel"))
                 .and_then(|v| v.as_str())
         })
-        .map(|s| s.to_string());
+        .map(str::to_string);
 
     let mut commands = Vec::new();
     if let Some(cmd_obj) = manifest.get("commands").and_then(|v| v.as_object()) {
+        commands.reserve(cmd_obj.len());
         for (cmd_name, cmd_val) in cmd_obj {
             let desc = cmd_val
                 .get("description")
@@ -1279,7 +1295,7 @@ fn parse_extension_dir_with_meta_and_lang(
                     .or_else(|| sk.get("windows"))
                     .or_else(|| sk.get("linux"))
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(str::to_string)
             });
             let custom_key = meta.custom_shortcuts.get(cmd_name).cloned();
             let global = cmd_val
@@ -1311,7 +1327,7 @@ fn parse_extension_dir_with_meta_and_lang(
     let update_url = manifest
         .get("update_url")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(str::to_string)
         .or_else(|| meta.update_url.clone());
 
     let mut security_policy = ExtensionSecurityPolicy::default();
@@ -1322,11 +1338,11 @@ fn parse_extension_dir_with_meta_and_lang(
             security_policy.extension_pages_csp = obj
                 .get("extension_pages")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(str::to_string);
             security_policy.sandbox_csp = obj
                 .get("sandbox")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(str::to_string);
         }
     }
     if let Some(war) = manifest
@@ -1337,35 +1353,16 @@ fn parse_extension_dir_with_meta_and_lang(
         for item in war {
             if let Some(s) = item.as_str() {
                 mv2_resources.push(s.to_string());
-            } else if let Some(obj) = item.as_object() {
-                let resources = obj
-                    .get("resources")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let matches = obj
-                    .get("matches")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let use_dynamic_url = obj
-                    .get("use_dynamic_url")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+            } else if item.is_object() {
                 security_policy
                     .web_accessible_resources
                     .push(WebAccessibleResourceRule {
-                        resources,
-                        matches,
-                        use_dynamic_url,
+                        resources: extract_string_array(item, "resources", usize::MAX),
+                        matches: extract_string_array(item, "matches", usize::MAX),
+                        use_dynamic_url: item
+                            .get("use_dynamic_url")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                     });
             }
         }
@@ -1387,10 +1384,7 @@ fn parse_extension_dir_with_meta_and_lang(
     let error_count = meta.errors.len();
     let mut action_state = meta.action_state;
     if action_state.title.is_empty() {
-        action_state.title = manifest
-            .get("action")
-            .or_else(|| manifest.get("browser_action"))
-            .or_else(|| manifest.get("page_action"))
+        action_state.title = action_obj
             .and_then(|a| a.get("default_title"))
             .and_then(|v| v.as_str())
             .map(|s| i18n.resolve(s))
@@ -1411,7 +1405,7 @@ fn parse_extension_dir_with_meta_and_lang(
         side_panel_path,
         permissions,
         host_permissions,
-        install_path: ext_dir.to_string_lossy().to_string(),
+        install_path: ext_dir.to_string_lossy().into_owned(),
         source_path: meta.source_path,
         runtime_id: meta.runtime_id,
         site_access_mode: meta.site_access_mode,
@@ -1697,12 +1691,7 @@ pub fn collect_installed_extension_host_domains_shared(roaming_root: &Path) -> A
                 }
                 SiteAccessMode::OnAllSites => {}
             }
-            let Ok(raw) = std::fs::read_to_string(p.join("manifest.json")) else {
-                continue;
-            };
-            let Ok(manifest) =
-                serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
-            else {
+            let Some(manifest) = read_manifest_json(&p) else {
                 continue;
             };
 
@@ -1806,9 +1795,28 @@ pub fn invalidate_extensions_cache() {
     }
 }
 
-fn decode_xml_char_entities(input: &str) -> String {
+fn parse_xml_numeric_entity(raw: &str, radix: u32) -> Option<char> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| match radix {
+            16 => b.is_ascii_hexdigit(),
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let stripped = raw.trim_start_matches('0');
+    let digits = if stripped.is_empty() { "0" } else { stripped };
+    if digits.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, radix)
+        .ok()
+        .and_then(char::from_u32)
+}
+
+fn decode_xml_char_entities(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -1833,36 +1841,9 @@ fn decode_xml_char_entities(input: &str) -> String {
                         "tab" => Some('\t'),
                         "newline" => Some('\n'),
                         _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                            let raw_hex = &ent[2..];
-                            if !raw_hex.is_empty() && raw_hex.bytes().all(|b| b.is_ascii_hexdigit())
-                            {
-                                let stripped = raw_hex.trim_start_matches('0');
-                                let digits = if stripped.is_empty() { "0" } else { stripped };
-                                if digits.len() <= 8 {
-                                    u32::from_str_radix(digits, 16)
-                                        .ok()
-                                        .and_then(char::from_u32)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
+                            parse_xml_numeric_entity(&ent[2..], 16)
                         }
-                        _ if ent.starts_with('#') => {
-                            let raw_dec = &ent[1..];
-                            if !raw_dec.is_empty() && raw_dec.bytes().all(|b| b.is_ascii_digit()) {
-                                let stripped = raw_dec.trim_start_matches('0');
-                                let digits = if stripped.is_empty() { "0" } else { stripped };
-                                if digits.len() <= 8 {
-                                    digits.parse::<u32>().ok().and_then(char::from_u32)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
+                        _ if ent.starts_with('#') => parse_xml_numeric_entity(&ent[1..], 10),
                         _ => None,
                     };
                     if let Some(ch) = decoded {
@@ -1880,7 +1861,17 @@ fn decode_xml_char_entities(input: &str) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+fn compact_ascii_lower(s: &str) -> String {
+    let mut compact = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !c.is_ascii_whitespace() && !c.is_control() {
+            compact.push(c.to_ascii_lowercase());
+        }
+    }
+    compact
 }
 
 fn contains_dangerous_css_or_uri(raw: &str) -> bool {
@@ -1889,21 +1880,19 @@ fn contains_dangerous_css_or_uri(raw: &str) -> bool {
     if decoded.contains('\\') || decoded.contains("/*") || decoded.contains("*/") {
         return true;
     }
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if compact.contains("javascript:")
-        || compact.contains("vbscript:")
-        || compact.contains("data:")
-        || compact.contains("@import")
-        || compact.contains("expression(")
-        || compact.contains("behavior:")
-        || compact.contains("-moz-binding")
-        || compact.contains("image-set(")
-        || compact.contains("src(")
-    {
+    let compact = compact_ascii_lower(&decoded);
+    const DANGEROUS_CSS_TOKENS: &[&str] = &[
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "@import",
+        "expression(",
+        "behavior:",
+        "-moz-binding",
+        "image-set(",
+        "src(",
+    ];
+    if DANGEROUS_CSS_TOKENS.iter().any(|tok| compact.contains(tok)) {
         return true;
     }
     // Strict allowlist for every `url(...)`: permit ONLY local fragment references `url(#id)`
@@ -2136,12 +2125,12 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
                 ""
             };
 
+            if attr_val.is_empty() {
+                continue;
+            }
+
             let decoded_val = decode_xml_char_entities(attr_val);
-            let compact_val: String = decoded_val
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
+            let compact_val = compact_ascii_lower(&decoded_val);
 
             if compact_val.contains("javascript:")
                 || compact_val.contains("vbscript:")
@@ -2201,11 +2190,7 @@ pub fn read_extension_icon(roaming_root: &Path, id: &str) -> Option<(Vec<u8>, &'
         disabled_extensions_dir(roaming_root).join(id),
     ];
     for ext_dir in candidates {
-        let manifest_path = ext_dir.join("manifest.json");
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+        let Some(manifest) = read_manifest_json(&ext_dir) else {
             continue;
         };
         let Some(rel) = pick_manifest_icon_rel_path(&manifest) else {
@@ -2220,23 +2205,21 @@ pub fn read_extension_icon(roaming_root: &Path, id: &str) -> Option<(Vec<u8>, &'
         if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
             continue;
         }
-        let mime = match icon_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("svg") => {
-                // Strict allowlist SVG validation (blocks scripts, SMIL, foreignObject, on*, javascript:/data:)
-                if !is_safe_svg_icon(&bytes) {
-                    continue;
-                }
-                "image/svg+xml"
+        let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let mime = if ext.eq_ignore_ascii_case("svg") {
+            // Strict allowlist SVG validation (blocks scripts, SMIL, foreignObject, on*, javascript:/data:)
+            if !is_safe_svg_icon(&bytes) {
+                continue;
             }
-            Some("webp") => "image/webp",
-            Some("jpg") | Some("jpeg") => "image/jpeg",
-            Some("ico") => "image/x-icon",
-            _ => "image/png",
+            "image/svg+xml"
+        } else if ext.eq_ignore_ascii_case("webp") {
+            "image/webp"
+        } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            "image/jpeg"
+        } else if ext.eq_ignore_ascii_case("ico") {
+            "image/x-icon"
+        } else {
+            "image/png"
         };
         return Some((bytes, mime));
     }
@@ -2258,7 +2241,11 @@ fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
+fn visit_pb_bytes_fields<'a>(
+    buf: &'a [u8],
+    target_field: u64,
+    mut on_match: impl FnMut(&'a [u8]) -> bool,
+) -> Option<()> {
     let mut pos = 0usize;
     while pos < buf.len() {
         let tag = read_pb_varint(buf, &mut pos)?;
@@ -2282,8 +2269,8 @@ fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
                 }
                 let slice = &buf[pos..end];
                 pos = end;
-                if field_num == target_field {
-                    return Some(slice);
+                if field_num == target_field && !on_match(slice) {
+                    return Some(());
                 }
             }
             5 => {
@@ -2295,47 +2282,24 @@ fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
             _ => return None,
         }
     }
-    None
+    Some(())
+}
+
+fn extract_pb_bytes_field(buf: &[u8], target_field: u64) -> Option<&[u8]> {
+    let mut found = None;
+    visit_pb_bytes_fields(buf, target_field, |slice| {
+        found = Some(slice);
+        false
+    })?;
+    found
 }
 
 fn extract_all_pb_bytes_fields(buf: &[u8], target_field: u64) -> Option<Vec<&[u8]>> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let tag = read_pb_varint(buf, &mut pos)?;
-        let field_num = tag >> 3;
-        let wire_type = tag & 0x07;
-        match wire_type {
-            0 => {
-                let _ = read_pb_varint(buf, &mut pos)?;
-            }
-            1 => {
-                pos = pos.checked_add(8)?;
-                if pos > buf.len() {
-                    return None;
-                }
-            }
-            2 => {
-                let len = usize::try_from(read_pb_varint(buf, &mut pos)?).ok()?;
-                let end = pos.checked_add(len)?;
-                if end > buf.len() {
-                    return None;
-                }
-                let slice = &buf[pos..end];
-                pos = end;
-                if field_num == target_field {
-                    out.push(slice);
-                }
-            }
-            5 => {
-                pos = pos.checked_add(4)?;
-                if pos > buf.len() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
+    visit_pb_bytes_fields(buf, target_field, |slice| {
+        out.push(slice);
+        true
+    })?;
     Some(out)
 }
 
@@ -2536,6 +2500,22 @@ fn inv_mod_2_32(a: u32) -> u32 {
     x
 }
 
+#[inline]
+fn sub_limbs_in_place(a: &mut [u32], n: &[u32]) {
+    let mut borrow: u64 = 0;
+    for j in 0..n.len() {
+        let nj = (n[j] as u64) + borrow;
+        let aj = a[j] as u64;
+        if aj >= nj {
+            a[j] = (aj - nj) as u32;
+            borrow = 0;
+        } else {
+            a[j] = ((1u64 << 32) + aj - nj) as u32;
+            borrow = 1;
+        }
+    }
+}
+
 fn mont_mul_into(
     a: &[u32],
     b: &[u32],
@@ -2572,18 +2552,7 @@ fn mont_mul_into(
         t[m + 1] = 0;
     }
     if t[m] != 0 || cmp_limbs(&t[..m], n) != std::cmp::Ordering::Less {
-        let mut borrow: u64 = 0;
-        for j in 0..m {
-            let nj = (n[j] as u64) + borrow;
-            let tj = t[j] as u64;
-            if tj >= nj {
-                t[j] = (tj - nj) as u32;
-                borrow = 0;
-            } else {
-                t[j] = ((1u64 << 32) + tj - nj) as u32;
-                borrow = 1;
-            }
-        }
+        sub_limbs_in_place(&mut t[..m], n);
     }
     out[..m].copy_from_slice(&t[..m]);
 }
@@ -2600,18 +2569,7 @@ fn compute_r2_mod_n(n: &[u32]) -> Vec<u32> {
             carry = next_carry;
         }
         if carry != 0 || cmp_limbs(&r, n) != std::cmp::Ordering::Less {
-            let mut borrow: u64 = 0;
-            for j in 0..m {
-                let nj = (n[j] as u64) + borrow;
-                let rj = r[j] as u64;
-                if rj >= nj {
-                    r[j] = (rj - nj) as u32;
-                    borrow = 0;
-                } else {
-                    r[j] = ((1u64 << 32) + rj - nj) as u32;
-                    borrow = 1;
-                }
-            }
+            sub_limbs_in_place(&mut r, n);
         }
     }
     r
@@ -2974,10 +2932,10 @@ pub fn find_runtime_extension_id(
     for profile_dir in &profile_dirs {
         for fname in ["Preferences", "Secure Preferences"] {
             let p = profile_dir.join(fname);
-            let Ok(raw) = std::fs::read_to_string(&p) else {
+            let Ok(raw) = std::fs::read(&p) else {
                 continue;
             };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
                 continue;
             };
             let Some(settings) = val
@@ -3058,10 +3016,7 @@ pub fn resolve_extension_runtime_url(
         .filter(|id| is_chrome_store_id(id))
         .or_else(|| find_runtime_extension_id(roaming_root, &ext_dir, dir_id, &info.name))
         .or_else(|| {
-            let manifest_raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
-            let manifest: serde_json::Value =
-                serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}')).ok()?;
-            manifest
+            read_manifest_json(&ext_dir)?
                 .get("key")
                 .and_then(|v| v.as_str())
                 .and_then(chromium_id_from_public_key_b64)
@@ -3232,23 +3187,31 @@ fn has_installed_extension_claiming_id(
             {
                 return true;
             }
-            if let Ok(raw_m) = std::fs::read_to_string(p.join("manifest.json")) {
-                if let Ok(mval) =
-                    serde_json::from_str::<serde_json::Value>(raw_m.trim_start_matches('\u{feff}'))
+            if let Some(mval) = read_manifest_json(&p) {
+                if mval
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .and_then(chromium_id_from_public_key_b64)
+                    .is_some_and(|mid| mid.eq_ignore_ascii_case(claimed_id))
                 {
-                    if mval
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .and_then(chromium_id_from_public_key_b64)
-                        .is_some_and(|mid| mid.eq_ignore_ascii_case(claimed_id))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
         }
     }
     false
+}
+
+fn move_dir_with_fallback(stage_dir: &Path, final_dir: &Path) -> Result<(), String> {
+    if std::fs::rename(stage_dir, final_dir).is_err() {
+        if let Err(err) = copy_dir_recursive(stage_dir, final_dir, &mut 0) {
+            let _ = std::fs::remove_dir_all(final_dir);
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(err);
+        }
+        let _ = std::fs::remove_dir_all(stage_dir);
+    }
+    Ok(())
 }
 
 fn install_bytes_under_id_with_verified(
@@ -3334,7 +3297,7 @@ fn install_bytes_under_id_with_verified(
             }
         }
         obj.insert("key".to_string(), serde_json::Value::String(key_b64));
-        let updated = serde_json::to_string_pretty(&mval).map_err(|e| {
+        let updated = serde_json::to_vec_pretty(&mval).map_err(|e| {
             let _ = std::fs::remove_dir_all(&stage_dir);
             format!("Failed serializing verified manifest.json: {}", e)
         })?;
@@ -3342,27 +3305,20 @@ fn install_bytes_under_id_with_verified(
             let _ = std::fs::remove_dir_all(&stage_dir);
             format!("Failed writing verified manifest.json: {}", e)
         })?;
-    } else {
+    } else if let Some(mval) = read_manifest_json(&stage_dir) {
         // Unsigned ZIP archive: prevent unauthenticated manifest.json["key"] from impersonating
         // any already-installed extension's chrome-extension:// origin.
-        let mpath = stage_dir.join("manifest.json");
-        if let Ok(raw_m) = std::fs::read_to_string(&mpath) {
-            if let Ok(mval) =
-                serde_json::from_str::<serde_json::Value>(raw_m.trim_start_matches('\u{feff}'))
-            {
-                if let Some(claimed_id) = mval
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .and_then(chromium_id_from_public_key_b64)
-                {
-                    if has_installed_extension_claiming_id(roaming_root, &claimed_id, Some(ext_id)) {
-                        let _ = std::fs::remove_dir_all(&stage_dir);
-                        return Err(
-                            "Unsigned archive manifest 'key' collides with an existing installed extension."
-                                .into(),
-                        );
-                    }
-                }
+        if let Some(claimed_id) = mval
+            .get("key")
+            .and_then(|v| v.as_str())
+            .and_then(chromium_id_from_public_key_b64)
+        {
+            if has_installed_extension_claiming_id(roaming_root, &claimed_id, Some(ext_id)) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(
+                    "Unsigned archive manifest 'key' collides with an existing installed extension."
+                        .into(),
+                );
             }
         }
     }
@@ -3370,15 +3326,7 @@ fn install_bytes_under_id_with_verified(
     let final_dir = enabled_root.join(ext_id);
     let _ = std::fs::remove_dir_all(&final_dir);
     let _ = std::fs::remove_dir_all(disabled_root.join(ext_id));
-
-    if std::fs::rename(&stage_dir, &final_dir).is_err() {
-        if let Err(err) = copy_dir_recursive(&stage_dir, &final_dir, &mut 0) {
-            let _ = std::fs::remove_dir_all(&final_dir);
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(err);
-        }
-        let _ = std::fs::remove_dir_all(&stage_dir);
-    }
+    move_dir_with_fallback(&stage_dir, &final_dir)?;
 
     invalidate_extensions_cache();
     parse_extension_dir(roaming_root, &final_dir, ext_id, true, pinned_ids)
@@ -3491,19 +3439,21 @@ fn is_shared_user_or_root_dir(dir: &Path) -> bool {
             }
         }
     }
+    const SHARED_DIR_NAMES: &[&str] = &[
+        "downloads",
+        "téléchargements",
+        "telechargements",
+        "desktop",
+        "bureau",
+        "documents",
+        "temp",
+        "tmp",
+    ];
     if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "downloads"
-                | "téléchargements"
-                | "telechargements"
-                | "desktop"
-                | "bureau"
-                | "documents"
-                | "temp"
-                | "tmp"
-        ) {
+        if SHARED_DIR_NAMES
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s))
+        {
             return true;
         }
     }
@@ -3513,22 +3463,26 @@ fn is_shared_user_or_root_dir(dir: &Path) -> bool {
 fn collect_manifest_referenced_rel_paths(manifest: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_clean = |raw: &str| {
-        let mut clean = raw
+        let mut s = raw
             .trim()
             .split(&['?', '#'][..])
             .next()
             .unwrap_or("")
-            .trim()
-            .replace('\\', "/");
-        while let Some(stripped) = clean.strip_prefix("./").or_else(|| clean.strip_prefix('/')) {
-            clean = stripped.to_string();
+            .trim();
+        let owned;
+        if s.contains('\\') {
+            owned = s.replace('\\', "/");
+            s = &owned;
         }
-        if !clean.is_empty()
-            && !clean.contains("://")
-            && !clean.contains('*')
-            && is_safe_relative_extension_path(Path::new(&clean))
+        while let Some(stripped) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+            s = stripped;
+        }
+        if !s.is_empty()
+            && !s.contains("://")
+            && !s.contains('*')
+            && is_safe_relative_extension_path(Path::new(s))
         {
-            out.push(clean);
+            out.push(s.to_string());
         }
     };
 
@@ -3960,14 +3914,7 @@ pub fn install_from_local_path(
 
         let _ = std::fs::remove_dir_all(&final_dir);
         let _ = std::fs::remove_dir_all(disabled_root.join(&id));
-        if std::fs::rename(&stage_dir, &final_dir).is_err() {
-            if let Err(err) = copy_dir_recursive(&stage_dir, &final_dir, &mut 0) {
-                let _ = std::fs::remove_dir_all(&final_dir);
-                let _ = std::fs::remove_dir_all(&stage_dir);
-                return Err(err);
-            }
-            let _ = std::fs::remove_dir_all(&stage_dir);
-        }
+        move_dir_with_fallback(&stage_dir, &final_dir)?;
         save_extension_source_path(roaming_root, &id, &trimmed);
     }
 
@@ -4035,26 +3982,20 @@ fn derive_safe_id(raw: &str) -> String {
 
 /// Compares Chrome extension version directory names numerically (e.g. `1.10.0_0 > 1.9.0_0`).
 fn compare_extension_version_names(a: &str, b: &str) -> std::cmp::Ordering {
-    fn parse_parts(s: &str) -> Vec<Result<u64, &str>> {
-        s.split(['.', '_', '-'])
-            .filter(|seg| !seg.is_empty())
-            .map(|seg| seg.parse::<u64>().map_err(|_| seg))
-            .collect()
-    }
-    let pa = parse_parts(a);
-    let pb = parse_parts(b);
-    let max_len = pa.len().max(pb.len());
-    for i in 0..max_len {
-        let ord = match (pa.get(i), pb.get(i)) {
-            (Some(Ok(va)), Some(Ok(vb))) => va.cmp(vb),
+    let mut ia = a.split(['.', '_', '-']).filter(|s| !s.is_empty());
+    let mut ib = b.split(['.', '_', '-']).filter(|s| !s.is_empty());
+    loop {
+        let ord = match (
+            ia.next().map(|s| s.parse::<u64>().map_err(|_| s)),
+            ib.next().map(|s| s.parse::<u64>().map_err(|_| s)),
+        ) {
+            (Some(Ok(va)), Some(Ok(vb))) => va.cmp(&vb),
             (Some(Ok(va)), None) => va.cmp(&0),
-            (None, Some(Ok(vb))) => 0u64.cmp(vb),
+            (None, Some(Ok(vb))) => 0u64.cmp(&vb),
             (Some(Err(sa)), Some(Err(sb))) => sa.cmp(sb),
-            (Some(Ok(_)), Some(Err(_))) => std::cmp::Ordering::Greater,
-            (Some(Err(_)), Some(Ok(_))) => std::cmp::Ordering::Less,
-            (Some(Err(_)), None) => std::cmp::Ordering::Greater,
-            (None, Some(Err(_))) => std::cmp::Ordering::Less,
-            (None, None) => std::cmp::Ordering::Equal,
+            (Some(Ok(_)), Some(Err(_))) | (Some(Err(_)), None) => std::cmp::Ordering::Greater,
+            (Some(Err(_)), Some(Ok(_))) | (None, Some(Err(_))) => std::cmp::Ordering::Less,
+            (None, None) => break,
         };
         if ord != std::cmp::Ordering::Equal {
             return ord;
@@ -4211,7 +4152,7 @@ pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
                     name: info.name,
                     version: info.version,
                     description: info.description,
-                    source_dir: ver_dir.to_string_lossy().to_string(),
+                    source_dir: ver_dir.to_string_lossy().into_owned(),
                 });
             }
         }
@@ -4220,42 +4161,20 @@ pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
     found
 }
 
-fn wildcard_match_ext(pattern: &str, text: &str) -> bool {
-    if pattern.is_ascii() && text.is_ascii() {
-        let p = pattern.as_bytes();
-        let t = text.as_bytes();
-        let (mut pi, mut ti) = (0usize, 0usize);
-        let (mut star_p, mut star_t) = (None, 0usize);
-        while ti < t.len() {
-            if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
-                pi += 1;
-                ti += 1;
-            } else if pi < p.len() && p[pi] == b'*' {
-                star_p = Some(pi);
-                star_t = ti;
-                pi += 1;
-            } else if let Some(sp) = star_p {
-                pi = sp + 1;
-                star_t += 1;
-                ti = star_t;
-            } else {
-                return false;
-            }
-        }
-        while pi < p.len() && p[pi] == b'*' {
-            pi += 1;
-        }
-        return pi == p.len();
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match_slice<T: Copy>(
+    p: &[T],
+    t: &[T],
+    is_q: impl Fn(T) -> bool,
+    is_star: impl Fn(T) -> bool,
+    eq: impl Fn(T, T) -> bool,
+) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+        if pi < p.len() && (is_q(p[pi]) || eq(p[pi], t[ti])) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && is_star(p[pi]) {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -4267,10 +4186,31 @@ fn wildcard_match_ext(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && is_star(p[pi]) {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn wildcard_match_ext(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_slice(
+            pattern.as_bytes(),
+            text.as_bytes(),
+            |b| b == b'?',
+            |b| b == b'*',
+            |a, b| a.eq_ignore_ascii_case(&b),
+        );
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    wildcard_match_slice(
+        &p,
+        &t,
+        |c| c == '?',
+        |c| c == '*',
+        |a, b| a.eq_ignore_ascii_case(&b),
+    )
 }
 
 /// Extracts a 32-char Edge Add-ons store ID (`a`..=`p`) from either a raw ID or a
@@ -4293,11 +4233,10 @@ pub fn describe_extension_permissions(
     host_permissions: &[String],
 ) -> Vec<PermissionWarning> {
     let mut warnings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let all: Vec<&String> = permissions.iter().chain(host_permissions.iter()).collect();
-    for perm in all {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(permissions.len() + host_permissions.len());
+    for perm in permissions.iter().chain(host_permissions.iter()) {
         let p = perm.trim();
-        if !seen.insert(p.to_string()) {
+        if !seen.insert(p) {
             continue;
         }
         let (severity, en, fr) = match p {
@@ -4376,7 +4315,11 @@ pub fn describe_extension_permissions(
                 "Run scripts inside web pages you interact with",
                 "Executer des scripts dans les pages web visitees",
             ),
-            other if other.starts_with("http://") || other.starts_with("https://") || other.starts_with("*://") => {
+            other
+                if other.starts_with("http://")
+                    || other.starts_with("https://")
+                    || other.starts_with("*://") =>
+            {
                 warnings.push(PermissionWarning {
                     permission: other.to_string(),
                     severity: "medium".to_string(),
@@ -4528,16 +4471,8 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
         .get("manifest_version")
         .and_then(|v| v.as_u64())
         .unwrap_or(3);
-    let permissions: Vec<String> = manifest
-        .get("permissions")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    let host_permissions: Vec<String> = manifest
-        .get("host_permissions")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let permissions = extract_string_array(&manifest, "permissions", usize::MAX);
+    let host_permissions = extract_string_array(&manifest, "host_permissions", usize::MAX);
     let warnings = describe_extension_permissions(&permissions, &host_permissions);
     let id = source
         .file_stem()
@@ -4553,7 +4488,7 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
         permissions,
         host_permissions,
         warnings,
-        staged_path: source.to_string_lossy().to_string(),
+        staged_path: source.to_string_lossy().into_owned(),
     })
 }
 
@@ -4568,8 +4503,10 @@ pub fn is_valid_site_access_pattern(pattern: &str) -> bool {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
-    let scheme_lc = scheme.to_ascii_lowercase();
-    if !matches!(scheme_lc.as_str(), "*" | "http" | "https") {
+    if !scheme.eq_ignore_ascii_case("*")
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+    {
         return false;
     }
     let auth = rest.split('/').next().unwrap_or("");
@@ -4600,7 +4537,7 @@ pub fn extension_allows_url(meta: &ExtensionMeta, url: &str, is_incognito: bool)
         return false;
     }
     let trimmed = url.trim();
-    if trimmed.to_ascii_lowercase().starts_with("file://") {
+    if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
         return meta.allow_file_urls;
     }
     if parse_web_origin(trimmed).is_none() {
@@ -4625,7 +4562,7 @@ pub fn set_extension_site_access(
     if !is_valid_extension_dir_id(dir_id) {
         return Err("Invalid extension ID".to_string());
     }
-    let mut sanitized_sites = Vec::new();
+    let mut sanitized_sites = Vec::with_capacity(allowed_sites.len().min(128));
     for raw in allowed_sites.into_iter().take(128) {
         let s = raw.trim();
         if s.is_empty() {
@@ -4636,11 +4573,10 @@ pub fn set_extension_site_access(
         }
         sanitized_sites.push(s.to_string());
     }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    meta.site_access_mode = mode;
-    meta.allowed_sites = sanitized_sites;
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        meta.site_access_mode = mode;
+        meta.allowed_sites = sanitized_sites;
+    })?;
     if mode != SiteAccessMode::OnAllSites {
         eprintln!(
             "[singularity-extensions] Saved site_access_mode={:?} for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce per-extension site restrictions at runtime.",
@@ -4657,21 +4593,17 @@ pub fn set_extension_privacy_flags(
     allow_file_urls: Option<bool>,
     allow_user_scripts: Option<bool>,
 ) -> Result<(), String> {
-    if !is_valid_extension_dir_id(dir_id) {
-        return Err("Invalid extension ID".to_string());
-    }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    if let Some(v) = allow_in_incognito {
-        meta.allow_in_incognito = v;
-    }
-    if let Some(v) = allow_file_urls {
-        meta.allow_file_urls = v;
-    }
-    if let Some(v) = allow_user_scripts {
-        meta.allow_user_scripts = v;
-    }
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        if let Some(v) = allow_in_incognito {
+            meta.allow_in_incognito = v;
+        }
+        if let Some(v) = allow_file_urls {
+            meta.allow_file_urls = v;
+        }
+        if let Some(v) = allow_user_scripts {
+            meta.allow_user_scripts = v;
+        }
+    })?;
     eprintln!(
         "[singularity-extensions] Saved privacy flags for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce incognito/file-URL/user-script flags at runtime.",
         dir_id
@@ -4685,21 +4617,25 @@ pub fn set_extension_command_shortcut(
     command_name: &str,
     shortcut: Option<String>,
 ) -> Result<(), String> {
-    if !is_valid_extension_dir_id(dir_id) || command_name.trim().is_empty() {
+    let cmd = command_name.trim();
+    if !is_valid_extension_dir_id(dir_id) || cmd.is_empty() {
         return Err("Invalid extension ID or command name".to_string());
     }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    match shortcut.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        Some(key) => {
-            meta.custom_shortcuts.insert(command_name.trim().to_string(), key);
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        match shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(key) => {
+                meta.custom_shortcuts
+                    .insert(cmd.to_string(), key.to_string());
+            }
+            None => {
+                meta.custom_shortcuts.remove(cmd);
+            }
         }
-        None => {
-            meta.custom_shortcuts.remove(command_name.trim());
-        }
-    }
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
-    Ok(())
+    })
 }
 
 pub fn record_extension_error(
@@ -4707,18 +4643,13 @@ pub fn record_extension_error(
     dir_id: &str,
     entry: ExtensionErrorEntry,
 ) -> Result<(), String> {
-    if !is_valid_extension_dir_id(dir_id) {
-        return Err("Invalid extension ID".to_string());
-    }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    meta.errors.push(entry);
-    if meta.errors.len() > 200 {
-        let excess = meta.errors.len() - 200;
-        meta.errors.drain(0..excess);
-    }
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
-    Ok(())
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        meta.errors.push(entry);
+        if meta.errors.len() > 200 {
+            let excess = meta.errors.len() - 200;
+            meta.errors.drain(0..excess);
+        }
+    })
 }
 
 pub fn get_extension_errors(roaming_root: &Path, dir_id: &str) -> Vec<ExtensionErrorEntry> {
@@ -4726,14 +4657,9 @@ pub fn get_extension_errors(roaming_root: &Path, dir_id: &str) -> Vec<ExtensionE
 }
 
 pub fn clear_extension_errors(roaming_root: &Path, dir_id: &str) -> Result<(), String> {
-    if !is_valid_extension_dir_id(dir_id) {
-        return Err("Invalid extension ID".to_string());
-    }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    meta.errors.clear();
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
-    Ok(())
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        meta.errors.clear();
+    })
 }
 
 pub fn set_extension_action_badge(
@@ -4742,19 +4668,12 @@ pub fn set_extension_action_badge(
     badge_text: String,
     badge_bg_color: Option<String>,
 ) -> Result<(), String> {
-    if !is_valid_extension_dir_id(dir_id) {
-        return Err("Invalid extension ID".to_string());
-    }
-    let mut meta = read_extension_meta(roaming_root, dir_id);
-    meta.action_state.badge_text = badge_text.chars().take(8).collect();
-    if let Some(bg) = badge_bg_color {
-        if !bg.trim().is_empty() {
-            meta.action_state.badge_bg_color = bg.trim().to_string();
+    update_extension_meta(roaming_root, dir_id, |meta| {
+        meta.action_state.badge_text = badge_text.chars().take(8).collect();
+        if let Some(bg) = badge_bg_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta.action_state.badge_bg_color = bg.to_string();
         }
-    }
-    write_extension_meta(roaming_root, dir_id, &meta);
-    invalidate_extensions_cache();
-    Ok(())
+    })
 }
 
 /// Parses an Omaha v3 XML update manifest (`<app appid="..."><updatecheck codebase="..." version="..." hash_sha256="..."/>`)
@@ -4845,8 +4764,8 @@ pub fn discover_native_messaging_hosts(dirs: &[PathBuf]) -> Vec<NativeMessagingH
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(host) = serde_json::from_str::<NativeMessagingHost>(&raw) {
+            if let Ok(raw) = std::fs::read(&p) {
+                if let Ok(host) = serde_json::from_slice::<NativeMessagingHost>(&raw) {
                     if !host.name.trim().is_empty() && !host.path.trim().is_empty() {
                         hosts.push(host);
                     }

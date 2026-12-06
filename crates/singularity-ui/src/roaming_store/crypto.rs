@@ -1,5 +1,27 @@
-#[allow(unused_imports)]
-use super::*;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    Key, XChaCha20Poly1305, XNonce,
+};
+use rand_core::{OsRng, RngCore};
+use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "windows"))]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "windows")]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
+
+#[cfg(not(target_os = "windows"))]
+use super::{atomic_write, UnixSealedMasterKey, UNIX_SEALED_KEY_MAGIC};
+use super::{
+    atomic_write_create_new, EncryptedTokensEnvelope, InterProcessFileLock,
+    PersistedSyncChainRecord, SYNC_CHAIN_ENVELOPE_MAGIC,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
@@ -43,11 +65,11 @@ pub(super) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn read_unix_kek_seed_file(seed_path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
-    let meta = std::fs::symlink_metadata(seed_path)
-        .map_err(|e| format!("Failed inspecting {}: {}", seed_path.display(), e))?;
+fn inspect_and_tighten_secret_file(path: &Path, label: &str) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!("Refusing non-regular kek.seed at {}", seed_path.display()));
+        return Err(format!("Refusing non-regular {} at {}", label, path.display()));
     }
     #[cfg(unix)]
     {
@@ -55,10 +77,16 @@ pub(super) fn read_unix_kek_seed_file(seed_path: &Path) -> Result<Zeroizing<[u8;
         if (meta.permissions().mode() & 0o077) != 0 {
             let mut perms = meta.permissions();
             perms.set_mode(0o600);
-            std::fs::set_permissions(seed_path, perms)
-                .map_err(|e| format!("Failed tightening permissions on {}: {}", seed_path.display(), e))?;
+            std::fs::set_permissions(path, perms)
+                .map_err(|e| format!("Failed tightening permissions on {}: {}", path.display(), e))?;
         }
     }
+    Ok(meta)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn read_unix_kek_seed_file(seed_path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let meta = inspect_and_tighten_secret_file(seed_path, "kek.seed")?;
     if meta.len() != 32 {
         return Err("Corrupted kek.seed length (expected 32 bytes)".to_string());
     }
@@ -272,21 +300,7 @@ pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<[u8; 32], Strin
 #[cfg(not(target_os = "windows"))]
 pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[u8; 32], String> {
     // Fail closed on existing key file — NEVER silently regenerate and destroy tokens.enc
-    let meta = std::fs::symlink_metadata(key_path)
-        .map_err(|e| format!("Failed inspecting {}: {}", key_path.display(), e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!("Refusing non-regular master.key at {}", key_path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(key_path, perms)
-                .map_err(|e| format!("Failed tightening permissions on {}: {}", key_path.display(), e))?;
-        }
-    }
+    let meta = inspect_and_tighten_secret_file(key_path, "master.key")?;
     if meta.len() > 64 * 1024 {
         return Err("Corrupted master.key exceeds maximum allowed size".to_string());
     }
@@ -758,80 +772,94 @@ pub(super) fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
 
 const MAX_SYNC_CHAIN_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) fn encode_sync_chain_envelope(
-    record: &PersistedSyncChainRecord,
+#[derive(Serialize)]
+struct EncryptedTokensEnvelopeRef<'a> {
+    magic: &'a str,
+    xnonce_base64: &'a str,
+    ciphertext_base64: &'a str,
+}
+
+pub(super) fn encode_aead_envelope<T: Serialize>(
+    value: &T,
+    magic: &str,
     master_key: &[u8; 32],
+    plaintext_cap: usize,
+    label: &str,
 ) -> Result<Vec<u8>, String> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
     let mut nonce_bytes = [0u8; 24];
     OsRng.fill_bytes(&mut nonce_bytes);
     let xnonce = XNonce::from_slice(&nonce_bytes);
 
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(512));
-    serde_json::to_writer(&mut *plaintext, record)
-        .map_err(|e| format!("Sync chain serialization error: {}", e))?;
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(plaintext_cap));
+    serde_json::to_writer(&mut *plaintext, value)
+        .map_err(|e| format!("{} serialization error: {}", label, e))?;
 
-    let payload = Payload {
-        msg: plaintext.as_slice(),
-        aad: SYNC_CHAIN_ENVELOPE_MAGIC.as_bytes(),
-    };
     let ciphertext = cipher
-        .encrypt(xnonce, payload)
-        .map_err(|_| "XChaCha20-Poly1305 sync chain encryption failed".to_string())?;
+        .encrypt(
+            xnonce,
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: magic.as_bytes(),
+            },
+        )
+        .map_err(|_| format!("XChaCha20-Poly1305 {} encryption failed", label))?;
     drop(plaintext);
 
-    let env = EncryptedTokensEnvelope {
-        magic: SYNC_CHAIN_ENVELOPE_MAGIC.to_string(),
-        xnonce_base64: BASE64.encode(nonce_bytes),
-        ciphertext_base64: BASE64.encode(&ciphertext),
+    let xnonce_b64 = BASE64.encode(nonce_bytes);
+    let ciphertext_b64 = BASE64.encode(&ciphertext);
+    let env = EncryptedTokensEnvelopeRef {
+        magic,
+        xnonce_base64: &xnonce_b64,
+        ciphertext_base64: &ciphertext_b64,
     };
     let mut encoded = Vec::with_capacity(
         176usize.saturating_add(ciphertext.len().saturating_mul(4) / 3),
     );
     serde_json::to_writer(&mut encoded, &env)
-        .map_err(|e| format!("Sync chain envelope serialization error: {}", e))?;
+        .map_err(|e| format!("{} envelope serialization error: {}", label, e))?;
     Ok(encoded)
 }
 
-pub(super) fn load_encrypted_sync_chain_from_path(
+pub(super) fn load_aead_envelope_from_path<T: DeserializeOwned>(
     path: &Path,
     master_key: &[u8; 32],
-) -> Result<PersistedSyncChainRecord, String> {
+    expected_magic: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<T, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "Refusing non-regular sync_chain.enc at {}",
-            path.display()
-        ));
+        return Err(format!("Refusing non-regular {} at {}", label, path.display()));
     }
-    if meta.len() > MAX_SYNC_CHAIN_ENVELOPE_BYTES {
-        return Err("sync_chain.enc exceeds maximum allowed size".into());
+    if meta.len() > max_bytes {
+        return Err(format!("{} exceeds maximum allowed size", label));
     }
     let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let env: EncryptedTokensEnvelope =
-        serde_json::from_slice(&raw).map_err(|_| "Invalid sync_chain.enc envelope".to_string())?;
-    if env.magic != SYNC_CHAIN_ENVELOPE_MAGIC {
-        return Err("Unsupported sync_chain.enc magic header".into());
+        serde_json::from_slice(&raw).map_err(|_| format!("Invalid {} envelope", label))?;
+    if env.magic != expected_magic {
+        return Err(format!("Unsupported {} magic header", label));
     }
 
     let mut nonce_buf = [0u8; 36];
     let nonce_len = if env.xnonce_base64.len() <= 44 {
         BASE64
             .decode_slice(&env.xnonce_base64, &mut nonce_buf)
-            .map_err(|_| "Invalid sync_chain.enc nonce base64".to_string())?
+            .map_err(|_| format!("Invalid {} nonce base64", label))?
     } else {
-        return Err("Invalid sync_chain.enc XNonce length".to_string());
+        return Err(format!("Invalid {} XNonce length", label));
     };
     if nonce_len != 24 {
-        return Err("Invalid sync_chain.enc XNonce length".to_string());
+        return Err(format!("Invalid {} XNonce length", label));
     }
     let nonce_arr: [u8; 24] = nonce_buf[..24]
         .try_into()
-        .map_err(|_| "Invalid sync_chain.enc XNonce length".to_string())?;
+        .map_err(|_| format!("Invalid {} XNonce length", label))?;
     let ciphertext = BASE64
         .decode(&env.ciphertext_base64)
-        .map_err(|_| "Invalid sync_chain.enc ciphertext base64".to_string())?;
+        .map_err(|_| format!("Invalid {} ciphertext base64", label))?;
 
     let cipher = XChaCha20Poly1305::new(Key::from_slice(master_key));
     let plaintext = Zeroizing::new(
@@ -843,10 +871,30 @@ pub(super) fn load_encrypted_sync_chain_from_path(
                     aad: env.magic.as_bytes(),
                 },
             )
-            .map_err(|_| "AEAD authentication failed for sync_chain.enc".to_string())?,
+            .map_err(|_| format!("AEAD authentication failed for {}", label))?,
     );
 
-    serde_json::from_slice::<PersistedSyncChainRecord>(&plaintext)
-        .map_err(|_| "Malformed decrypted sync chain payload".to_string())
+    serde_json::from_slice::<T>(&plaintext)
+        .map_err(|_| format!("Malformed decrypted {} payload", label))
+}
+
+pub(super) fn encode_sync_chain_envelope(
+    record: &PersistedSyncChainRecord,
+    master_key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    encode_aead_envelope(record, SYNC_CHAIN_ENVELOPE_MAGIC, master_key, 512, "sync_chain.enc")
+}
+
+pub(super) fn load_encrypted_sync_chain_from_path(
+    path: &Path,
+    master_key: &[u8; 32],
+) -> Result<PersistedSyncChainRecord, String> {
+    load_aead_envelope_from_path(
+        path,
+        master_key,
+        SYNC_CHAIN_ENVELOPE_MAGIC,
+        MAX_SYNC_CHAIN_ENVELOPE_BYTES,
+        "sync_chain.enc",
+    )
 }
 

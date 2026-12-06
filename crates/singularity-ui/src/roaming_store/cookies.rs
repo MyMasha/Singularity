@@ -1,5 +1,6 @@
-#[allow(unused_imports)]
-use super::*;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 pub(super) fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
     if s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -7,6 +8,16 @@ pub(super) fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(s)
     }
+}
+
+#[inline]
+fn normalize_domain_cow(domain: &str) -> Cow<'_, str> {
+    to_ascii_lowercase_cow(
+        domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.'),
+    )
 }
 
 pub(super) fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -91,13 +102,7 @@ pub(super) fn is_google_accounts_domain_norm(d: &str) -> bool {
 /// Returns `true` for Google / YouTube authentication hostnames whose cookies belong strictly to
 /// Chromium's native SQLite cookie store and must never be scrubbed or overwritten externally.
 pub fn is_google_accounts_domain(domain: &str) -> bool {
-    let d = to_ascii_lowercase_cow(
-        domain
-            .trim()
-            .trim_start_matches('.')
-            .trim_end_matches('.'),
-    );
-    is_google_accounts_domain_norm(&d)
+    is_google_accounts_domain_norm(&normalize_domain_cow(domain))
 }
 
 /// Returns `true` for transient, rotating, or login-challenge Google/YouTube cookies that MUST
@@ -179,12 +184,14 @@ pub(super) fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str
         }
     }
 
-    let is_microsoft = matches_domain_or_sub(d, "live.com")
-        || matches_domain_or_sub(d, "microsoft.com")
-        || matches_domain_or_sub(d, "microsoftonline.com")
-        || matches_domain_or_sub(d, "office.com")
-        || matches_domain_or_sub(d, "outlook.com");
-    if is_microsoft {
+    const MS_DOMAINS: &[&str] = &[
+        "live.com",
+        "microsoft.com",
+        "microsoftonline.com",
+        "office.com",
+        "outlook.com",
+    ];
+    if MS_DOMAINS.iter().any(|s| matches_domain_or_sub(d, s)) {
         const MS_AUTH: &[&str] = &[
             "estsauth",
             "estsauthpersistent",
@@ -260,13 +267,15 @@ pub(super) fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str
     }
 
     // Generic OAuth / SSO / Session cookies on other sites
-    if n.contains("access_token")
-        || n.contains("refresh_token")
-        || n.contains("id_token")
-        || n.contains("auth_token")
-        || n.contains("session_token")
-        || n == "sessionid"
-        || n == "connect.sid"
+    const GENERIC_AUTH_SUBSTRS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "session_token",
+    ];
+    if matches!(n, "sessionid" | "connect.sid")
+        || GENERIC_AUTH_SUBSTRS.iter().any(|sub| n.contains(sub))
     {
         return Some("Session Web");
     }
@@ -278,12 +287,7 @@ pub(super) fn classify_auth_cookie_norm(d: &str, n: &str) -> Option<&'static str
 /// GitHub, Discord, Twitch, Apple, X, or OAuth/SSO session cookies) that should be encrypted in
 /// `%APPDATA%\.singularity\tokens.enc`.
 pub fn classify_auth_cookie(domain: &str, cookie_name: &str) -> Option<&'static str> {
-    let d = to_ascii_lowercase_cow(
-        domain
-            .trim()
-            .trim_start_matches('.')
-            .trim_end_matches('.'),
-    );
+    let d = normalize_domain_cow(domain);
     let n = to_ascii_lowercase_cow(cookie_name.trim());
     classify_auth_cookie_norm(&d, &n)
 }
@@ -332,20 +336,15 @@ pub enum CookieThreatKind {
 }
 
 pub(super) fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -> bool {
-    if classify_auth_cookie_norm(d, n).is_some() {
-        return true;
-    }
-    if n.starts_with("__host-") || n.starts_with("__secure-") {
-        return true;
-    }
-    // Preserve ALL first-party TikTok anti-bot, feed, device & pixel-compat cookies on TikTok's own
-    // domains (while still blocking 3rd-party `_ttp` ad pixel cookies on external websites).
-    if is_tiktok_domain(d) {
-        return true;
-    }
-    // Preserve ALL cookies on `accounts.google.com` and `accounts.youtube.com` unconditionally
-    // so Google login/OAuth flows never lose challenge or CSRF state.
-    if is_google_accounts_domain_norm(d) {
+    if classify_auth_cookie_norm(d, n).is_some()
+        || n.starts_with("__host-")
+        || n.starts_with("__secure-")
+        // Preserve ALL first-party TikTok anti-bot, feed, device & pixel-compat cookies on TikTok's own
+        // domains (while still blocking 3rd-party `_ttp` ad pixel cookies on external websites),
+        // and ALL cookies on `accounts.google.com` / `accounts.youtube.com` unconditionally.
+        || is_tiktok_domain(d)
+        || is_google_accounts_domain_norm(d)
+    {
         return true;
     }
     static ESSENTIAL_COOKIES: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -430,54 +429,25 @@ pub(super) fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -
         return true;
     }
     // Never protect unambiguous ad/analytics cookie prefixes even if they contain words like "session".
-    if n.starts_with("_hj")
-        || n.starts_with("_ga")
-        || n.starts_with("_gid")
-        || n.starts_with("_gcl_")
-        || n.starts_with("_gac_")
-        || n.starts_with("_fb")
-        || n.starts_with("cto_")
-        || n.starts_with("pbjs_")
-        || n.starts_with("_pbjs_")
-        || n.starts_with("__utm")
-        || n.starts_with("_vwo_")
-        || n.starts_with("_vis_opt_")
-        || n.starts_with("ajs_")
-        || n.starts_with("amcv")
-    {
+    const UNPROTECTED_AD_PREFIXES: &[&str] = &[
+        "_hj", "_ga", "_gid", "_gcl_", "_gac_", "_fb", "cto_", "pbjs_", "_pbjs_", "__utm",
+        "_vwo_", "_vis_opt_", "ajs_", "amcv",
+    ];
+    if UNPROTECTED_AD_PREFIXES.iter().any(|p| n.starts_with(p)) {
         return false;
     }
-    n.contains("csrf")
-        || n.contains("xsrf")
-        || n.contains("session")
-        || n.contains("sess")
-        || n.contains("auth")
-        || n.contains("token")
-        || n.contains("jwt")
-        || n.contains("login")
-        || n.contains("logged")
-        || n.contains("refresh")
-        || n.contains("remember")
-        || n.contains("identity")
-        || n.contains("oauth")
-        || n.contains("sso")
-        || n.contains("vault")
-        || n.contains("bearer")
-        || n.contains("account")
-        || n.contains("cred")
-        || n.contains("member")
+    const PROTECTED_SUBSTRS: &[&str] = &[
+        "csrf", "xsrf", "sess", "auth", "token", "jwt", "login", "logged", "refresh", "remember",
+        "identity", "oauth", "sso", "vault", "bearer", "account", "cred", "member",
+    ];
+    PROTECTED_SUBSTRS.iter().any(|sub| n.contains(sub))
 }
 
 /// Returns `true` for cookies that are strictly protected (auth tokens, `__Host-`/`__Secure-`
 /// security cookies, Google/YouTube consent & anti-abuse cookies, TikTok first-party session &
 /// anti-bot cookies, Cloudflare/CSRF/session cookies) and must NEVER be deleted by selective cleanup.
 pub fn is_protected_session_or_functional_cookie(domain: &str, cookie_name: &str) -> bool {
-    let d = to_ascii_lowercase_cow(
-        domain
-            .trim()
-            .trim_start_matches('.')
-            .trim_end_matches('.'),
-    );
+    let d = normalize_domain_cow(domain);
     let n = to_ascii_lowercase_cow(cookie_name.trim());
     is_protected_session_or_functional_cookie_norm(&d, &n)
 }
@@ -492,25 +462,25 @@ pub fn classify_tracker_or_malicious_cookie(
 ) -> Option<CookieThreatKind> {
     // 1. Malicious / XSS-injected / cookie-bombing payloads (checked even before name allowlist
     //    except for pure auth tokens — an oversized >8 KiB or `<script>` payload is never valid).
+    const INJECTION_NEEDLES: &[&[u8]] = &[
+        b"<script",
+        b"</script",
+        b"javascript:",
+        b"vbscript:",
+        b"onerror=",
+        b"onload=",
+        b"document.cookie",
+    ];
     let val_bytes = cookie_value.as_bytes();
-    let has_injection_payload = val_bytes.len() > 8192
-        || contains_ascii_ignore_case(val_bytes, b"<script")
-        || contains_ascii_ignore_case(val_bytes, b"</script")
-        || contains_ascii_ignore_case(val_bytes, b"javascript:")
-        || contains_ascii_ignore_case(val_bytes, b"vbscript:")
-        || contains_ascii_ignore_case(val_bytes, b"onerror=")
-        || contains_ascii_ignore_case(val_bytes, b"onload=")
-        || contains_ascii_ignore_case(val_bytes, b"document.cookie");
-    if has_injection_payload {
+    if val_bytes.len() > 8192
+        || INJECTION_NEEDLES
+            .iter()
+            .any(|needle| contains_ascii_ignore_case(val_bytes, needle))
+    {
         return Some(CookieThreatKind::Malicious);
     }
 
-    let d = to_ascii_lowercase_cow(
-        domain
-            .trim()
-            .trim_start_matches('.')
-            .trim_end_matches('.'),
-    );
+    let d = normalize_domain_cow(domain);
     let n = to_ascii_lowercase_cow(cookie_name.trim());
 
     static MALICIOUS_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -722,14 +692,8 @@ pub fn classify_tracker_or_malicious_cookie(
         .into_iter()
         .collect()
     });
-    if ad_names.contains(n.as_ref())
-        || n.starts_with("_gcl_")
-        || n.starts_with("_gac_")
-        || n.starts_with("pbjs_")
-        || n.starts_with("_pbjs_")
-        || n.starts_with("panoramaid")
-        || n.starts_with("cto_")
-    {
+    const AD_PREFIXES: &[&str] = &["_gcl_", "_gac_", "pbjs_", "_pbjs_", "panoramaid", "cto_"];
+    if ad_names.contains(n.as_ref()) || AD_PREFIXES.iter().any(|p| n.starts_with(p)) {
         return Some(CookieThreatKind::Advertising);
     }
 
@@ -781,18 +745,21 @@ pub fn classify_tracker_or_malicious_cookie(
         .into_iter()
         .collect()
     });
+    const TRK_PREFIXES: &[&str] = &[
+        "_ga_",
+        "_gat_",
+        "_hjsession",
+        "_vwo_uuid",
+        "_vis_opt_",
+        "amplitude_id_",
+        "_sp_id.",
+        "_sp_ses.",
+        "amcv_",
+        "amcvs_",
+    ];
     if trk_names.contains(n.as_ref())
-        || n.starts_with("_ga_")
-        || n.starts_with("_gat_")
-        || n.starts_with("_hjsession")
-        || n.starts_with("_vwo_uuid")
-        || n.starts_with("_vis_opt_")
+        || TRK_PREFIXES.iter().any(|p| n.starts_with(p))
         || (n.starts_with("mp_") && n.ends_with("_mixpanel"))
-        || n.starts_with("amplitude_id_")
-        || n.starts_with("_sp_id.")
-        || n.starts_with("_sp_ses.")
-        || n.starts_with("amcv_")
-        || n.starts_with("amcvs_")
     {
         return Some(CookieThreatKind::Tracker);
     }

@@ -1,4 +1,9 @@
 use super::*;
+use crate::profiles::{PermissionDecision, PermissionKind, PermissionScope};
+use crate::roaming_store::is_valid_theme_id;
+use singularity_browser_data::{SearchEngineEntry, VisitTransitionType};
+use singularity_sync::SyncCollectionKind;
+use singularity_vault::VaultItem;
 
 #[cfg(test)]
 mod u1_api_v3_security_tests {

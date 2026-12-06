@@ -434,33 +434,15 @@ impl SingularityBrowserShell {
 
         // Keep `core.settings` coherent with the effective startup kill-switch state (e.g. when
         // inherited from `roaming.profile` or a legacy alias) without failing if policy-locked.
-        if core
-            .settings
-            .get("mullvad.killswitch.strict_socket_drop")
-            .and_then(|e| e.current_value.as_bool())
-            != Some(effective_strict)
-            && !core
-                .settings
-                .is_policy_locked("mullvad.killswitch.strict_socket_drop")
-        {
-            let _ = core.settings.set(
-                "mullvad.killswitch.strict_socket_drop",
-                SettingValue::Bool(effective_strict),
-            );
-        }
-        if core
-            .settings
-            .get("mullvad.killswitch.block_lan_traffic")
-            .and_then(|e| e.current_value.as_bool())
-            != Some(effective_block_lan)
-            && !core
-                .settings
-                .is_policy_locked("mullvad.killswitch.block_lan_traffic")
-        {
-            let _ = core.settings.set(
-                "mullvad.killswitch.block_lan_traffic",
-                SettingValue::Bool(effective_block_lan),
-            );
+        for (key, val) in [
+            ("mullvad.killswitch.strict_socket_drop", effective_strict),
+            ("mullvad.killswitch.block_lan_traffic", effective_block_lan),
+        ] {
+            if core.settings.get(key).and_then(|e| e.current_value.as_bool()) != Some(val)
+                && !core.settings.is_policy_locked(key)
+            {
+                let _ = core.settings.set(key, SettingValue::Bool(val));
+            }
         }
 
         // Wire live hot-reload hook so kill-switch changes in the Settings Registry apply immediately
@@ -594,14 +576,19 @@ impl SingularityBrowserShell {
                 } else {
                     now_ts
                 };
-                match singularity_sync::SyncMnemonic::from_24_words(&record.permanent_phrase) {
-                    Ok(mnemonic) => {
-                        if let Some(ref persisted_state) = record.state {
-                            SingularitySyncEngine::restore_from_persisted_state(
-                                mnemonic,
-                                persisted_state,
-                            )
-                            .ok()
+                singularity_sync::SyncMnemonic::from_24_words(&record.permanent_phrase)
+                    .ok()
+                    .and_then(|mnemonic| {
+                        record
+                            .state
+                            .as_ref()
+                            .and_then(|persisted_state| {
+                                SingularitySyncEngine::restore_from_persisted_state(
+                                    mnemonic,
+                                    persisted_state,
+                                )
+                                .ok()
+                            })
                             .or_else(|| {
                                 SingularitySyncEngine::join_from_24_words(
                                     &record.permanent_phrase,
@@ -611,18 +598,7 @@ impl SingularityBrowserShell {
                                 )
                                 .ok()
                             })
-                        } else {
-                            SingularitySyncEngine::join_from_24_words(
-                                &record.permanent_phrase,
-                                restored_unix,
-                                device_name,
-                                platform,
-                            )
-                            .ok()
-                        }
-                    }
-                    Err(_) => None,
-                }
+                    })
             }
             Ok(None) | Err(_) => None,
         };
@@ -836,8 +812,9 @@ impl SingularityBrowserShell {
 
         // 1. Restore enabled/disabled flags for built-in subscriptions if persisted
         let state_path = lists_dir.join("subscriptions_state.json");
-        if let Ok(raw) = std::fs::read_to_string(&state_path) {
-            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, bool>>(&raw) {
+        if let Ok(raw) = std::fs::read(&state_path) {
+            if let Ok(map) = serde_json::from_slice::<std::collections::HashMap<String, bool>>(&raw)
+            {
                 for (id, enabled) in map {
                     let _ = self.core.adblocker.set_subscription_enabled(&id, enabled);
                 }
@@ -895,17 +872,27 @@ impl SingularityBrowserShell {
     /// and survive restarts coherently.
     pub fn sync_runtime_from_settings(&mut self) {
         self.sync_settings_to_profile();
-        if let Some(boost) = self
-            .core
-            .settings
+        let settings = &self.core.settings;
+        let get_bool = |key: &str, default: bool| {
+            settings
+                .get(key)
+                .and_then(|e| e.current_value.as_bool())
+                .unwrap_or(default)
+        };
+        let get_str = |key: &str, default: &'static str| -> &str {
+            settings
+                .get(key)
+                .and_then(|e| e.current_value.as_str())
+                .unwrap_or(default)
+        };
+
+        if let Some(boost) = settings
             .get("media.audio.volume_boost_percent")
             .and_then(|e| e.current_value.as_float())
         {
             self.equalizer.set_volume_boost_percent(boost);
         }
-        if let Some(timeout) = self
-            .core
-            .settings
+        if let Some(timeout) = settings
             .get("rendering.tabs.auto_freeze_idle_seconds")
             .and_then(|e| e.current_value.as_int())
         {
@@ -913,21 +900,15 @@ impl SingularityBrowserShell {
                 self.core.tab_manager.set_freeze_timeout_seconds(timeout as u64);
             }
         }
-        if let Some(mem) = self
-            .core
-            .settings
+        if let Some(mem) = settings
             .get("vault.kdf.argon2id_memory_kib")
             .and_then(|e| e.current_value.as_int())
         {
-            let iters = self
-                .core
-                .settings
+            let iters = settings
                 .get("vault.kdf.argon2id_iterations")
                 .and_then(|e| e.current_value.as_int())
                 .unwrap_or(DESKTOP_VAULT_KDF.iterations as i64);
-            let par = self
-                .core
-                .settings
+            let par = settings
                 .get("vault.kdf.argon2id_parallelism")
                 .and_then(|e| e.current_value.as_int())
                 .unwrap_or(DESKTOP_VAULT_KDF.parallelism as i64);
@@ -938,9 +919,7 @@ impl SingularityBrowserShell {
             };
             self.vault.set_kdf_config(cfg);
         }
-        if let Some(mins) = self
-            .core
-            .settings
+        if let Some(mins) = settings
             .get("vault.security.auto_lock_minutes")
             .and_then(|e| e.current_value.as_int())
         {
@@ -951,79 +930,40 @@ impl SingularityBrowserShell {
 
         // Synchronize the 7 Singularity Privacy Shields (`shields.*`) keys into `core.adblocker`
         // and publish a fresh lock-free snapshot into `adblock_cache`.
-        let shields_enabled = self
-            .core
-            .settings
-            .get("shields.global.enabled")
-            .and_then(|e| e.current_value.as_bool())
-            .unwrap_or(true);
-        let adblock_level = match self
-            .core
-            .settings
-            .get("shields.global.trackers_ads_blocking_level")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("standard")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
+        let shields_enabled = get_bool("shields.global.enabled", true);
+        let adblock_raw = get_str("shields.global.trackers_ads_blocking_level", "standard").trim();
+        let adblock_level = if adblock_raw.eq_ignore_ascii_case("disabled")
+            || adblock_raw.eq_ignore_ascii_case("off")
         {
-            "disabled" | "off" => AdblockLevel::Off,
-            "aggressive" => AdblockLevel::Aggressive,
-            _ => AdblockLevel::Standard,
+            AdblockLevel::Off
+        } else if adblock_raw.eq_ignore_ascii_case("aggressive") {
+            AdblockLevel::Aggressive
+        } else {
+            AdblockLevel::Standard
         };
-        let cookie_level = match self
-            .core
-            .settings
-            .get("shields.global.cookie_blocking_policy")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("block_third_party")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "allow_all" => CookieBlockingLevel::AllowAll,
-            "block_all" => CookieBlockingLevel::BlockAll,
-            _ => CookieBlockingLevel::BlockThirdParty,
+        let cookie_raw = get_str("shields.global.cookie_blocking_policy", "block_third_party").trim();
+        let cookie_level = if cookie_raw.eq_ignore_ascii_case("allow_all") {
+            CookieBlockingLevel::AllowAll
+        } else if cookie_raw.eq_ignore_ascii_case("block_all") {
+            CookieBlockingLevel::BlockAll
+        } else {
+            CookieBlockingLevel::BlockThirdParty
         };
-        let fingerprint_level = match self
-            .core
-            .settings
-            .get("shields.global.fingerprinting_protection_level")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("strict")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "disabled" | "off" => FingerprintProtectionLevel::Off,
-            "standard" => FingerprintProtectionLevel::Standard,
-            _ => FingerprintProtectionLevel::Strict,
-        };
-        let https_upgrade_mode = self
-            .core
-            .settings
-            .get("shields.global.upgrade_connections_to_https")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("strict")
-            .to_string();
-        let block_cookie_notices = self
-            .core
-            .settings
-            .get("shields.cosmetic.block_cookie_consent_banners")
-            .and_then(|e| e.current_value.as_bool())
-            .unwrap_or(true);
-        let bounce_auto_purge = self
-            .core
-            .settings
-            .get("shields.bounce_tracking.auto_purge_enabled")
-            .and_then(|e| e.current_value.as_bool())
-            .unwrap_or(true);
-        let block_scripts_default = self
-            .core
-            .settings
-            .get("shields.global.block_scripts_default")
-            .and_then(|e| e.current_value.as_bool())
-            .unwrap_or(false);
+        let fp_raw = get_str("shields.global.fingerprinting_protection_level", "strict").trim();
+        let fingerprint_level =
+            if fp_raw.eq_ignore_ascii_case("disabled") || fp_raw.eq_ignore_ascii_case("off") {
+                FingerprintProtectionLevel::Off
+            } else if fp_raw.eq_ignore_ascii_case("standard") {
+                FingerprintProtectionLevel::Standard
+            } else {
+                FingerprintProtectionLevel::Strict
+            };
+        let https_upgrade_mode =
+            get_str("shields.global.upgrade_connections_to_https", "strict").to_string();
+        let block_cookie_notices =
+            get_bool("shields.cosmetic.block_cookie_consent_banners", true);
+        let bounce_auto_purge = get_bool("shields.bounce_tracking.auto_purge_enabled", true);
+        let block_scripts_default = get_bool("shields.global.block_scripts_default", false);
 
         let global_policy = SiteShieldsPolicy {
             enabled: shields_enabled,
@@ -1223,9 +1163,9 @@ impl SingularityBrowserShell {
             self.omnibox.search_engines = SearchEngineRegistry::with_builtins();
             return Ok(());
         }
-        let raw = std::fs::read_to_string(&path)
+        let raw = std::fs::read(&path)
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        let parsed: SearchEngineRegistry = serde_json::from_str(&raw)
+        let parsed: SearchEngineRegistry = serde_json::from_slice(&raw)
             .map_err(|e| format!("Failed parsing {}: {e}", path.display()))?;
         if parsed.engines.is_empty() {
             return Err("search_engines.json contains no engines".to_string());
@@ -1286,8 +1226,8 @@ impl SingularityBrowserShell {
 }
 
 fn load_search_engines_or_default(path: &std::path::Path) -> SearchEngineRegistry {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<SearchEngineRegistry>(&raw) {
+    if let Ok(raw) = std::fs::read(path) {
+        if let Ok(parsed) = serde_json::from_slice::<SearchEngineRegistry>(&raw) {
             if !parsed.engines.is_empty() {
                 return parsed;
             }
@@ -1388,14 +1328,11 @@ impl CefKeybindSnapshot {
 
         // 2. Apply explicit user overrides (remaps & unbinds) on top.
         for (cmd_id, override_opt) in &table.user_overrides {
-            if let Some(def_seq) = preset_defaults.get(cmd_id) {
-                if def_seq.0.len() == 1 {
-                    suppressed_default_chords.insert(def_seq.0[0].clone());
-                }
-            }
-            if let Some(def_seq) = chrome_defaults.get(cmd_id) {
-                if def_seq.0.len() == 1 {
-                    suppressed_default_chords.insert(def_seq.0[0].clone());
+            for defaults in [preset_defaults, chrome_defaults] {
+                if let Some(def_seq) = defaults.get(cmd_id) {
+                    if def_seq.0.len() == 1 {
+                        suppressed_default_chords.insert(def_seq.0[0].clone());
+                    }
                 }
             }
             if let Some(seq) = override_opt {
@@ -1468,121 +1405,62 @@ pub fn resolve_global_cef_keybind(
 
 /// Maps a Singularity command ID (e.g. `"tab.new"`, `"page.print"`, `"vault.open"`) to a CEF dispatch target.
 pub fn map_keybind_command_to_cef_shortcut(cmd_id: &str) -> CefResolvedShortcut {
-    match cmd_id {
-        "nav.back" => CefResolvedShortcut::Native("web_back"),
-        "nav.forward" => CefResolvedShortcut::Native("web_forward"),
-        "zoom.in" => CefResolvedShortcut::Native("zoom_in"),
-        "zoom.out" => CefResolvedShortcut::Native("zoom_out"),
-        "zoom.reset" => CefResolvedShortcut::Native("zoom_reset"),
-        "devtools.toggle" => CefResolvedShortcut::Native("devtools_toggle"),
-        "devtools.elements" => CefResolvedShortcut::Native("devtools_inspect"),
-        "devtools.console" => CefResolvedShortcut::Native("devtools_console"),
-        "page.print" => CefResolvedShortcut::Native("print_page"),
-        "page.view_source" => CefResolvedShortcut::Native("view_source"),
-        "tab.mute_toggle" => CefResolvedShortcut::Native("toggle_mute_tab"),
-        "tab.new" => CefResolvedShortcut::UiShortcut {
-            action: "new_tab".into(),
-            index: None,
-        },
-        "tab.close" => CefResolvedShortcut::UiShortcut {
-            action: "close_active_tab".into(),
-            index: None,
-        },
-        "tab.reopen_closed" => CefResolvedShortcut::UiShortcut {
-            action: "reopen_closed_tab".into(),
-            index: None,
-        },
-        "tab.next" => CefResolvedShortcut::UiShortcut {
-            action: "next_tab".into(),
-            index: None,
-        },
-        "tab.prev" => CefResolvedShortcut::UiShortcut {
-            action: "prev_tab".into(),
-            index: None,
-        },
-        "tab.jump_last" => CefResolvedShortcut::UiShortcut {
+    let native = match cmd_id {
+        "nav.back" => Some("web_back"),
+        "nav.forward" => Some("web_forward"),
+        "zoom.in" => Some("zoom_in"),
+        "zoom.out" => Some("zoom_out"),
+        "zoom.reset" => Some("zoom_reset"),
+        "devtools.toggle" => Some("devtools_toggle"),
+        "devtools.elements" => Some("devtools_inspect"),
+        "devtools.console" => Some("devtools_console"),
+        "page.print" => Some("print_page"),
+        "page.view_source" => Some("view_source"),
+        "tab.mute_toggle" => Some("toggle_mute_tab"),
+        _ => None,
+    };
+    if let Some(target) = native {
+        return CefResolvedShortcut::Native(target);
+    }
+    if cmd_id == "tab.jump_last" {
+        return CefResolvedShortcut::UiShortcut {
             action: "jump_tab".into(),
             index: Some(9),
-        },
-        "nav.focus_omnibox" => CefResolvedShortcut::UiShortcut {
-            action: "focus_omnibar".into(),
-            index: None,
-        },
-        "nav.reload" => CefResolvedShortcut::UiShortcut {
-            action: "reload_tab".into(),
-            index: None,
-        },
-        "nav.hard_reload" => CefResolvedShortcut::UiShortcut {
-            action: "hard_reload_tab".into(),
-            index: None,
-        },
-        "page.find_in_page" => CefResolvedShortcut::UiShortcut {
-            action: "find_in_page".into(),
-            index: None,
-        },
-        "ui.command_palette" => CefResolvedShortcut::UiShortcut {
-            action: "open_command_palette".into(),
-            index: None,
-        },
-        "tab.search" => CefResolvedShortcut::UiShortcut {
-            action: "open_tab_search".into(),
-            index: None,
-        },
-        "sidebar.bookmarks" => CefResolvedShortcut::UiShortcut {
-            action: "open_bookmarks_manager".into(),
-            index: None,
-        },
-        "sidebar.history" => CefResolvedShortcut::UiShortcut {
-            action: "open_history".into(),
-            index: None,
-        },
-        "sidebar.downloads" => CefResolvedShortcut::UiShortcut {
-            action: "open_downloads".into(),
-            index: None,
-        },
-        "sidebar.toggle" => CefResolvedShortcut::UiShortcut {
-            action: "toggle_sidebar".into(),
-            index: None,
-        },
-        "window.new" => CefResolvedShortcut::UiShortcut {
-            action: "new_window".into(),
-            index: None,
-        },
-        "window.new_private" => CefResolvedShortcut::UiShortcut {
-            action: "new_private_window".into(),
-            index: None,
-        },
-        "window.fullscreen" | "window.zen_mode" => CefResolvedShortcut::UiShortcut {
-            action: "toggle_fullscreen".into(),
-            index: None,
-        },
-        "internal.settings" => CefResolvedShortcut::UiShortcut {
-            action: "open_settings".into(),
-            index: None,
-        },
-        "internal.process_manager" => CefResolvedShortcut::UiShortcut {
-            action: "open_task_manager".into(),
-            index: None,
-        },
-        "reader.toggle" => CefResolvedShortcut::UiShortcut {
-            action: "toggle_reader_mode".into(),
-            index: None,
-        },
-        "shield.clear_browsing_data" => CefResolvedShortcut::UiShortcut {
-            action: "open_clear_data".into(),
-            index: None,
-        },
-        "nav.save_page" => CefResolvedShortcut::UiShortcut {
-            action: "save_page".into(),
-            index: None,
-        },
-        other => CefResolvedShortcut::UiShortcut {
-            action: other.to_string(),
-            index: None,
-        },
+        };
+    }
+    let action = match cmd_id {
+        "tab.new" => "new_tab",
+        "tab.close" => "close_active_tab",
+        "tab.reopen_closed" => "reopen_closed_tab",
+        "tab.next" => "next_tab",
+        "tab.prev" => "prev_tab",
+        "nav.focus_omnibox" => "focus_omnibar",
+        "nav.reload" => "reload_tab",
+        "nav.hard_reload" => "hard_reload_tab",
+        "page.find_in_page" => "find_in_page",
+        "ui.command_palette" => "open_command_palette",
+        "tab.search" => "open_tab_search",
+        "sidebar.bookmarks" => "open_bookmarks_manager",
+        "sidebar.history" => "open_history",
+        "sidebar.downloads" => "open_downloads",
+        "sidebar.toggle" => "toggle_sidebar",
+        "window.new" => "new_window",
+        "window.new_private" => "new_private_window",
+        "window.fullscreen" | "window.zen_mode" => "toggle_fullscreen",
+        "internal.settings" => "open_settings",
+        "internal.process_manager" => "open_task_manager",
+        "reader.toggle" => "toggle_reader_mode",
+        "shield.clear_browsing_data" => "open_clear_data",
+        "nav.save_page" => "save_page",
+        other => other,
+    };
+    CefResolvedShortcut::UiShortcut {
+        action: action.to_string(),
+        index: None,
     }
 }
 
+#[cfg(test)]
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn normalize_auto_open_extensions(exts: &mut Vec<String>) -> bool {
@@ -1656,89 +1534,15 @@ fn resolve_policy_bool_override(
     lookup(primary_key).or_else(|| lookup(legacy_alias))
 }
 
-#[cfg(target_os = "windows")]
-fn is_transient_windows_rename_error(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(e.raw_os_error(), Some(5) | Some(32))
-}
-
-fn rename_with_windows_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        const MAX_ATTEMPTS: u64 = 8;
-        for attempt in 0..MAX_ATTEMPTS {
-            match std::fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
-                    let delay_ms = (2 * (attempt + 1)).min(25);
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::rename(src, dst)
-    }
-}
-
 fn atomic_write_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
-    if !parent.is_dir() {
+    if let Some(parent) = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
+    {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating parent dir {}: {}", parent.display(), e))?;
     }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("flags.toml");
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.{}.tmp",
-        file_name,
-        std::process::id(),
-        nanos,
-        seq
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed writing {}: {}", tmp.display(), e));
-    }
-
-    if let Err(e) = rename_with_windows_retry(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed committing {}: {}", target.display(), e));
-    }
-    Ok(())
+    crate::roaming_store::atomic_write(target, bytes)
 }
 
 fn quarantine_corrupt_store_file(path: &std::path::Path) {

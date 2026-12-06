@@ -143,6 +143,26 @@ fn save_crash_report_to_disk(roaming_root: &Path, report: &CrashReport) {
     }
 }
 
+fn is_safe_crash_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn resolve_cef_log_tail(roaming_root: &Path, prev_cef_log_tail: &str) -> String {
+    if !prev_cef_log_tail.trim().is_empty() {
+        prev_cef_log_tail.to_string()
+    } else {
+        read_cef_log_tail(roaming_root, 35)
+    }
+}
+
 /// Lists all persisted crash reports in `%APPDATA%\.singularity\crashes`, newest first.
 pub fn list_crash_reports(roaming_root: &Path) -> Vec<CrashReport> {
     let dir = crashes_dir(roaming_root);
@@ -158,19 +178,15 @@ pub fn list_crash_reports(roaming_root: &Path) -> Vec<CrashReport> {
         if !name.ends_with(".json") || name == "last_crash.json" {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(rep) = serde_json::from_slice::<CrashReport>(&bytes) {
-                reports.push(rep);
-            }
+        if let Some(rep) = read_json_file::<CrashReport>(&path) {
+            reports.push(rep);
         }
     }
-    if let Ok(bytes) = std::fs::read(dir.join("last_crash.json")) {
-        if let Ok(rep) = serde_json::from_slice::<CrashReport>(&bytes) {
-            if reports.is_empty()
-                || (!rep.acknowledged && !reports.iter().any(|existing| existing.id == rep.id))
-            {
-                reports.push(rep);
-            }
+    if let Some(rep) = read_json_file::<CrashReport>(&dir.join("last_crash.json")) {
+        if reports.is_empty()
+            || (!rep.acknowledged && !reports.iter().any(|existing| existing.id == rep.id))
+        {
+            reports.push(rep);
         }
     }
     reports.sort_by_key(|a| std::cmp::Reverse(a.timestamp_unix));
@@ -180,11 +196,7 @@ pub fn list_crash_reports(roaming_root: &Path) -> Vec<CrashReport> {
 /// Deletes a single crash report by ID (`crash-...`) safely without path traversal.
 pub fn delete_crash_report(roaming_root: &Path, id: &str) -> bool {
     let clean = id.trim();
-    if clean.is_empty()
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !is_safe_crash_id(clean) {
         return false;
     }
     let dir = crashes_dir(roaming_root);
@@ -192,13 +204,9 @@ pub fn delete_crash_report(roaming_root: &Path, id: &str) -> bool {
     let r2 = std::fs::remove_file(dir.join(format!("{clean}.txt"))).is_ok();
     let mut r3 = false;
     let last_json = dir.join("last_crash.json");
-    if let Ok(bytes) = std::fs::read(&last_json) {
-        if let Ok(rep) = serde_json::from_slice::<CrashReport>(&bytes) {
-            if rep.id == clean {
-                r3 = std::fs::remove_file(&last_json).is_ok();
-                let _ = std::fs::remove_file(dir.join("last_crash.txt"));
-            }
-        }
+    if read_json_file::<CrashReport>(&last_json).is_some_and(|rep| rep.id == clean) {
+        r3 = std::fs::remove_file(&last_json).is_ok();
+        let _ = std::fs::remove_file(dir.join("last_crash.txt"));
     }
     r1 || r2 || r3
 }
@@ -320,11 +328,11 @@ pub fn install_crash_handlers(roaming_root: &Path) {
         let thread = std::thread::current();
         let tname = thread.name().unwrap_or("<unnamed>");
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
+            *s
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
+            s.as_str()
         } else {
-            "Unknown panic payload".to_string()
+            "Unknown panic payload"
         };
         let loc = info
             .location()
@@ -414,69 +422,51 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
 
     let dir = crashes_dir(roaming_root);
     let last_json = dir.join("last_crash.json");
-    if let Ok(bytes) = std::fs::read(&last_json) {
-        if let Ok(mut rep) = serde_json::from_slice::<CrashReport>(&bytes) {
-            if !rep.acknowledged {
-                rep.acknowledged = true;
-                if rep.cef_log_tail.trim().is_empty() {
-                    let log_tail = if !prev_cef_log_tail.trim().is_empty() {
-                        prev_cef_log_tail.to_string()
-                    } else {
-                        read_cef_log_tail(roaming_root, 35)
-                    };
-                    rep.cef_log_tail = log_tail;
-                }
-                if let Ok(updated) = serde_json::to_vec_pretty(&rep) {
-                    let _ = std::fs::write(&last_json, &updated);
-                    // Archive SEH (or otherwise unarchived) crash reports under `crashes/<id>.json`
-                    // so subsequent crashes do not erase history and `is_crash_loop_detected` works.
-                    let id_is_safe = !rep.id.is_empty()
-                        && rep
-                            .id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-                    if id_is_safe {
-                        let archive_json = dir.join(format!("{}.json", rep.id));
-                        if !archive_json.exists() {
-                            let _ = std::fs::write(&archive_json, &updated);
-                        }
-                        let archive_txt = dir.join(format!("{}.txt", rep.id));
-                        if !archive_txt.exists() {
-                            let _ = std::fs::write(&archive_txt, rep.format_copyable_text());
-                        }
+    if let Some(mut rep) = read_json_file::<CrashReport>(&last_json) {
+        if !rep.acknowledged {
+            rep.acknowledged = true;
+            if rep.cef_log_tail.trim().is_empty() {
+                rep.cef_log_tail = resolve_cef_log_tail(roaming_root, prev_cef_log_tail);
+            }
+            if let Ok(updated) = serde_json::to_vec_pretty(&rep) {
+                let _ = std::fs::write(&last_json, &updated);
+                // Archive SEH (or otherwise unarchived) crash reports under `crashes/<id>.json`
+                // so subsequent crashes do not erase history and `is_crash_loop_detected` works.
+                if is_safe_crash_id(&rep.id) {
+                    let archive_json = dir.join(format!("{}.json", rep.id));
+                    if !archive_json.exists() {
+                        let _ = std::fs::write(&archive_json, &updated);
+                    }
+                    let archive_txt = dir.join(format!("{}.txt", rep.id));
+                    if !archive_txt.exists() {
+                        let _ = std::fs::write(&archive_txt, rep.format_copyable_text());
                     }
                 }
-                detected = Some(rep);
             }
+            detected = Some(rep);
         }
     }
 
     let lock_path = running_lock_path(roaming_root);
     let my_pid = std::process::id();
-    if let Ok(bytes) = std::fs::read(&lock_path) {
-        if let Ok(prev) = serde_json::from_slice::<RunningLockFile>(&bytes) {
-            if prev.pid != my_pid && !is_pid_alive(prev.pid) && detected.is_none() {
-                let summary = format!(
-                    "Previous session (v{}, PID {}) terminated unexpectedly without clean shutdown.",
-                    prev.version, prev.pid
-                );
-                let details = format!(
-                    "Previous PID: {}\nPrevious Version: v{}\nStarted At (unix): {}\nDetected At (unix): {}\n\nSingularity automatically restored your open windows, tabs, and video timestamps from the last live checkpoint.",
-                    prev.pid,
-                    prev.version,
-                    prev.started_unix,
-                    unix_now_secs()
-                );
-                let log_tail = if !prev_cef_log_tail.trim().is_empty() {
-                    prev_cef_log_tail.to_string()
-                } else {
-                    read_cef_log_tail(roaming_root, 35)
-                };
-                let mut rep = build_report_with_log("unclean_shutdown", &summary, &details, log_tail);
-                rep.acknowledged = true;
-                save_crash_report_to_disk(roaming_root, &rep);
-                detected = Some(rep);
-            }
+    if let Some(prev) = read_json_file::<RunningLockFile>(&lock_path) {
+        if prev.pid != my_pid && !is_pid_alive(prev.pid) && detected.is_none() {
+            let summary = format!(
+                "Previous session (v{}, PID {}) terminated unexpectedly without clean shutdown.",
+                prev.version, prev.pid
+            );
+            let details = format!(
+                "Previous PID: {}\nPrevious Version: v{}\nStarted At (unix): {}\nDetected At (unix): {}\n\nSingularity automatically restored your open windows, tabs, and video timestamps from the last live checkpoint.",
+                prev.pid,
+                prev.version,
+                prev.started_unix,
+                unix_now_secs()
+            );
+            let log_tail = resolve_cef_log_tail(roaming_root, prev_cef_log_tail);
+            let mut rep = build_report_with_log("unclean_shutdown", &summary, &details, log_tail);
+            rep.acknowledged = true;
+            save_crash_report_to_disk(roaming_root, &rep);
+            detected = Some(rep);
         }
     }
 
@@ -523,23 +513,13 @@ pub fn consume_planned_restart_flag(roaming_root: &Path) -> bool {
 /// Checks whether an unclean previous crash lock exists (read-only, used before session restoration).
 pub fn has_unclean_crash_sentinel(roaming_root: &Path) -> bool {
     let last_json = crashes_dir(roaming_root).join("last_crash.json");
-    if let Ok(bytes) = std::fs::read(&last_json) {
-        if let Ok(rep) = serde_json::from_slice::<CrashReport>(&bytes) {
-            if !rep.acknowledged {
-                return true;
-            }
-        }
+    if read_json_file::<CrashReport>(&last_json).is_some_and(|rep| !rep.acknowledged) {
+        return true;
     }
     let lock_path = running_lock_path(roaming_root);
     let my_pid = std::process::id();
-    if let Ok(bytes) = std::fs::read(&lock_path) {
-        if let Ok(prev) = serde_json::from_slice::<RunningLockFile>(&bytes) {
-            if prev.pid != my_pid && !is_pid_alive(prev.pid) {
-                return true;
-            }
-        }
-    }
-    false
+    read_json_file::<RunningLockFile>(&lock_path)
+        .is_some_and(|prev| prev.pid != my_pid && !is_pid_alive(prev.pid))
 }
 
 /// Copies UTF-8 text cleanly into the native Windows clipboard (`CF_UNICODETEXT`).

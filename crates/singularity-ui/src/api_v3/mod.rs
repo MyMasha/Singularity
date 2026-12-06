@@ -4,72 +4,24 @@
 //! constant-time `X-Singularity-Token`, `Host`, `Origin`, and `Sec-Fetch-Site` guards.
 
 use crate::bookmarks_store::{
-    parse_netscape_html_tree_with_stats, BookmarkNodeKind, BookmarkNodeUpdate, BookmarkTreeNode,
-    NewBookmarkNode, ROOT_BOOKMARK_BAR, ROOT_MOBILE_BOOKMARKS, ROOT_OTHER_BOOKMARKS,
+    BookmarkNodeKind, BookmarkTreeNode, ROOT_BOOKMARK_BAR, ROOT_MOBILE_BOOKMARKS,
+    ROOT_OTHER_BOOKMARKS,
 };
-use crate::crash_guard::{delete_crash_report, list_crash_reports, purge_all_crash_reports};
-use crate::drm_webview::inspect_widevine_status;
-use crate::extensions::{
-    clear_extension_errors, describe_extension_permissions, get_extension_errors,
-    parse_edge_addons_id, set_extension_action_badge, set_extension_command_shortcut,
-    set_extension_privacy_flags, set_extension_site_access, stage_extension_for_review,
-    SiteAccessMode,
-};
-use crate::history_store::{HistoryQueryParams, VisitTransitionType};
-use crate::internal_pages::{
-    find_internal_page, render_internal_page_html, ComponentEntry, CrashReportEntry, FlagEntry,
-    InternalPageContext, PolicyEntry, ProcessEntry, PwaSummaryEntry, SettingDiffEntry,
-    UserscriptSummaryEntry, INTERNAL_PAGE_REGISTRY,
-};
-use crate::keybinds::{CommandChain, KeymapPreset};
 use crate::omnibox::{
-    generate_qr_svg, OmniboxBookmarkCandidate, OmniboxExtensionCandidate, OmniboxHistoryCandidate,
-    OmniboxOpenTab, OmniboxQueryContext, OmniboxSettingCandidate, SearchEngineEntry,
+    OmniboxBookmarkCandidate, OmniboxExtensionCandidate, OmniboxHistoryCandidate, OmniboxOpenTab,
+    OmniboxQueryContext, OmniboxSettingCandidate,
 };
-use crate::page_tools::{
-    build_text_fragment_url, compute_line_diff, evaluate_jsonpath, evaluate_xpath_simple,
-    extract_rss_feeds_from_html, format_smart_copy, parse_xml_tree, render_safe_markdown_html,
-    CollectionItemKind, ReaderModeExtractor, ReaderRenderOptions, ReaderTheme, SmartCopyFormat,
-};
-use crate::profiles::{
-    ContainerTabProfile, CustomThemeManifest, PermissionDecision, PermissionKind, PermissionScope,
-    SiteBoostRule, SitePermissionsStore, WebPanelConfig, WorkspaceRecord,
-};
-use crate::roaming_store::{is_valid_theme_id, unix_now};
+use crate::history_store::HistoryQueryParams;
+use crate::roaming_store::unix_now;
 use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
 use crate::shell::SingularityBrowserShell;
-use singularity_cast::CastPlaybackCommand;
-use singularity_core::{
-    classify_download_danger, classify_download_danger_for_paths, is_blocked_open_download_path,
-    is_safe_auto_open_filename, verify_file_sha256, AdblockLevel, CookieBlockingLevel,
-    DnsProviderPreset, DownloadCategory, DownloadDangerLevel, DownloadRoutingRule,
-    DownloadSegmentPlan, DownloadState, EnergySaverActivationPolicy, FingerprintProtectionLevel,
-    PerformanceProfilePreset, ResourceLimiterConfig, SiteShieldsPolicy, SystemMemorySnapshot,
-    TabLifecycleState, UBlockNetworkEngine,
-};
-use singularity_media::{
-    format_as_webvtt, parse_ass, parse_srt, parse_vtt, probe_platform_capabilities,
-    EqualizerPreset, LiveCaptionsConfig, MediaControlAction, TabMediaSession, TtsConfig,
-};
-use singularity_net_mullvad::{
-    MullvadDnsContentBlocker, ObfuscationMode, ProxyProfileConfig, RelayFilterCriteria,
-    SplitTunnelRule,
-};
-use singularity_settings_registry::schema::SettingCategory;
-use singularity_sync::{SingularitySyncEngine, SyncCollectionKind};
-use singularity_translate::TranslationPrefs;
-use singularity_vault::{
-    serialize_cxf_json, ConflictResolution, PasskeyAlgorithm, PassphraseConfig,
-    PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, StoredPasskeyCredential,
-    VaultFolder, VaultItem, WordCapitalization, WordlistLanguage,
-};
+use singularity_core::{is_blocked_open_download_path, is_safe_auto_open_filename};
 use rand_core::{OsRng, RngCore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
-
 
 mod internal_pages;
 mod routes_browsing;
@@ -83,14 +35,14 @@ mod routes_workspace_sync;
 mod tests;
 
 pub(crate) use internal_pages::handle_browser_internal_page;
-pub use routes_vault::{
-    build_vault_autofill_script, classify_password_form_submission, is_safe_autofill_origin,
-    PasswordPromptCheck,
-};
 pub use routes_tools_privacy::{
     apply_permission_prompt_decision, evaluate_site_permissions, evaluate_site_permissions_at,
     map_cef_media_permissions_mask, map_cef_prompt_permissions_mask, normalize_permission_origin,
     parse_permission_kind, permission_kind_to_str, PermissionEvalOutcome,
+};
+pub use routes_vault::{
+    build_vault_autofill_script, classify_password_form_submission, is_safe_autofill_origin,
+    PasswordPromptCheck,
 };
 #[cfg(test)]
 use routes_browsing::{parse_remote_search_suggestions, validate_remote_suggest_url};
@@ -384,14 +336,17 @@ fn verify_safe_local_path(
     }
     let canon = std::fs::canonicalize(target)
         .map_err(|_| "Unable to resolve canonical path.".to_string())?;
-    if canon
-        .to_string_lossy()
-        .to_ascii_uppercase()
-        .starts_with("\\\\?\\UNC\\")
-    {
+    if is_unc_canonical_path(&canon) {
         return Err("UNC network paths are not permitted.".to_string());
     }
     Ok(canon)
+}
+
+#[inline]
+pub(super) fn is_unc_canonical_path(canon: &Path) -> bool {
+    let s = canon.to_string_lossy();
+    s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
 }
 
 fn validate_fallback_download_target(
@@ -448,38 +403,25 @@ fn resolve_verified_os_opener() -> Result<&'static Path, String> {
     Err("Verified Linux opener (/usr/bin/xdg-open or /usr/local/bin/xdg-open) is not available.".to_string())
 }
 
+const BLOCKED_OPEN_DOWNLOAD_ERR: &str =
+    "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead.";
+
 fn invoke_open_download_file(
     path: &str,
     allowed_dirs: &[String],
     tracked_paths: &[String],
 ) -> Result<(), String> {
     if is_blocked_open_download_path(path) {
-        return Err(
-            "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
-                .to_string(),
-        );
+        return Err(BLOCKED_OPEN_DOWNLOAD_ERR.to_string());
     }
     if let Some(hook) = DOWNLOAD_OPEN_HOOK.get() {
         return hook(path, allowed_dirs, tracked_paths);
     }
     let canon = validate_fallback_download_target(path, tracked_paths)?;
-    let canon_str = canon.to_string_lossy();
-    if is_blocked_open_download_path(&canon_str) {
-        return Err(
-            "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead."
-                .to_string(),
-        );
+    if is_blocked_open_download_path(&canon.to_string_lossy()) {
+        return Err(BLOCKED_OPEN_DOWNLOAD_ERR.to_string());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let opener = resolve_verified_os_opener()?;
-        std::process::Command::new(opener)
-            .arg(&canon)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let opener = resolve_verified_os_opener()?;
         std::process::Command::new(opener)
@@ -540,8 +482,7 @@ fn invoke_open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> 
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(crate::server::resolve_downloads_dir);
-    let dir_str = fallback_dir.to_string_lossy().into_owned();
-    let canon = verify_safe_local_path(&dir_str, false, None, None)?;
+    let canon = verify_safe_local_path(&fallback_dir.to_string_lossy(), false, None, None)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let opener = resolve_verified_os_opener()?;
@@ -558,6 +499,7 @@ fn invoke_open_downloads_folder(custom_dir: Option<&str>) -> Result<(), String> 
     }
 }
 
+#[inline]
 fn is_dangerous_auto_open_filename(filename: &str) -> bool {
     !is_safe_auto_open_filename(filename)
 }
@@ -568,10 +510,6 @@ fn is_unc_or_device_path(raw: &str) -> bool {
         || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\?\\")
-        || trimmed.starts_with("\\\\.\\")
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
 }
 
 fn has_parent_dir_component(raw: &str) -> bool {
@@ -670,7 +608,7 @@ pub(crate) fn is_unsafe_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata
     false
 }
 
-fn parse_body(req: &ParsedHttpRequest) -> serde_json::Value {
+pub(super) fn parse_body(req: &ParsedHttpRequest) -> serde_json::Value {
     if req.body.is_empty() {
         return serde_json::Value::Object(serde_json::Map::new());
     }
@@ -686,6 +624,69 @@ pub(super) fn require_post(req: &ParsedHttpRequest) -> Result<serde_json::Value,
         ));
     }
     Ok(parse_body(req))
+}
+
+macro_rules! post_body {
+    ($req:expr) => {
+        match crate::api_v3::require_post($req) {
+            Ok(v) => v,
+            Err(r) => return Some(r),
+        }
+    };
+}
+pub(super) use post_body;
+
+#[inline]
+pub(super) fn lock_shell(
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> MutexGuard<'_, SingularityBrowserShell> {
+    shell_mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+pub(super) fn jstr<'a>(body: &'a serde_json::Value, key: &str) -> &'a str {
+    body.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+#[inline]
+pub(super) fn jstr_or<'a>(body: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
+    body.get(key).and_then(|v| v.as_str()).unwrap_or(default)
+}
+
+#[inline]
+pub(super) fn jstr_opt<'a>(body: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(|v| v.as_str())
+}
+
+#[inline]
+pub(super) fn jbool(body: &serde_json::Value, key: &str, default: bool) -> bool {
+    body.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+#[inline]
+pub(super) fn ju64(body: &serde_json::Value, key: &str, default: u64) -> u64 {
+    body.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+pub(super) fn jstr_vec(body: &serde_json::Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[inline]
+pub(super) fn param_str<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
+    params.get(key).map(String::as_str).unwrap_or("")
+}
+
+#[inline]
+pub(super) fn param_flag(params: &HashMap<String, String>, key: &str) -> bool {
+    params.get(key).is_some_and(|v| v == "1" || v == "true")
 }
 
 #[inline]
@@ -737,12 +738,22 @@ fn extract_display_host(raw_url: &str) -> String {
     } else {
         host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port)
     };
-    let lower = host.to_ascii_lowercase();
-    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+    let stripped = if host.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
+        &host[4..]
+    } else {
+        host
+    };
+    stripped.to_ascii_lowercase()
 }
 
 fn normalize_history_domain(raw: &str) -> String {
-    extract_display_host(raw).trim_matches('.').to_string()
+    let host = extract_display_host(raw);
+    let trimmed = host.trim_matches('.');
+    if trimmed.len() == host.len() {
+        host
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn host_matches_domain(host: &str, target_domain: &str) -> bool {
@@ -776,8 +787,6 @@ pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
             return None;
         }
         rest
-    } else if trimmed.contains("://") {
-        return None;
     } else {
         trimmed
     };
@@ -804,37 +813,44 @@ pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
     } else {
         authority
     };
-    let mut host = host_part.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.contains("..") {
+    let trimmed_host = host_part.trim_end_matches('.');
+    if trimmed_host.is_empty()
+        || trimmed_host.len() > 253
+        || trimmed_host.starts_with('.')
+        || trimmed_host.contains("..")
+    {
         return None;
     }
-    if let Some(stripped) = host.strip_prefix("www.") {
-        if stripped.contains('.') {
-            host = stripped.to_string();
-        }
+    let effective_host = if let Some(stripped) = trimmed_host
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("www."))
+        .map(|_| &trimmed_host[4..])
+        .filter(|s| s.contains('.'))
+    {
+        stripped
+    } else {
+        trimmed_host
+    };
+    if effective_host.eq_ignore_ascii_case("localhost") {
+        return Some("localhost".to_string());
     }
-    if host == "localhost" {
-        return Some(host);
-    }
-    if !host.contains('.') {
+    if !effective_host.contains('.') {
         return None;
     }
-    for label in host.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return None;
-        }
+    for label in effective_host.split('.') {
         let bytes = label.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-            return None;
-        }
-        if !bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return None;
         }
     }
-    Some(host)
+    Some(effective_host.to_ascii_lowercase())
 }
 
 /// Checks whether `domain` (normalized via [`normalize_vault_domain`]) is opted out via
@@ -848,7 +864,7 @@ pub(crate) fn vault_domain_matches_never_save(domain: &str, never_list: &[String
         let Some(entry_norm) = normalize_vault_domain(entry) else {
             return entry.trim().eq_ignore_ascii_case(&norm_dom);
         };
-        norm_dom == entry_norm || norm_dom.ends_with(&format!(".{}", entry_norm))
+        host_matches_domain(&norm_dom, &entry_norm)
     })
 }
 
@@ -1553,15 +1569,10 @@ fn resolve_stage_review_allowed_roots_for(roaming_root: &Path) -> Vec<PathBuf> {
         }
     }
 
-    let mut allowed = Vec::new();
+    let mut allowed = Vec::with_capacity(candidates.len());
     for dir in candidates {
         if let Ok(canon) = std::fs::canonicalize(&dir) {
-            if !canon
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("\\\\?\\UNC\\")
-                && !allowed.contains(&canon)
-            {
+            if !is_unc_canonical_path(&canon) && !allowed.contains(&canon) {
                 allowed.push(canon);
             }
         }
@@ -1578,7 +1589,7 @@ pub(crate) fn sync_roaming_bookmarks_from_store(shell: &mut SingularityBrowserSh
         store: &crate::bookmarks_store::BookmarksStore,
         parent_id: &str,
         depth: usize,
-        seen_canons: &mut std::collections::HashSet<String>,
+        seen_canons: &mut HashSet<String>,
         out: &mut Vec<crate::roaming_store::BookmarkEntry>,
     ) {
         if depth > 64 || out.len() >= 2000 {
@@ -1618,8 +1629,9 @@ pub(crate) fn sync_roaming_bookmarks_from_store(shell: &mut SingularityBrowserSh
         }
     }
 
-    let mut seen = std::collections::HashSet::new();
-    let mut projected = Vec::new();
+    let cap = shell.roaming.profile.bookmarks.len().min(2000);
+    let mut seen = HashSet::with_capacity(cap);
+    let mut projected = Vec::with_capacity(cap);
     for root in [ROOT_BOOKMARK_BAR, ROOT_OTHER_BOOKMARKS, ROOT_MOBILE_BOOKMARKS] {
         collect_urls_recursive(&shell.bookmarks_store, root, 0, &mut seen, &mut projected);
     }
@@ -1660,9 +1672,6 @@ pub(crate) fn try_handle_v3_route(
 /// enforces auto-lock synchronization, activity touch, and `vault_op_lock` serialization
 /// matching `server.rs`'s strict lock hierarchy (`vault_op_lock -> shell_mutex -> vault_session_cache`).
 ///
-/// Dispatches all v3.0 API routes across all 10 domains with optional [`ServerConfig`] so
-/// vault-mutating routes can persist the encrypted vault off-lock and sync the unlocked hint.
-///
 /// Decomposed into 7 domain-specific sub-dispatchers so LLVM compiles & optimizes each domain
 /// in parallel across codegen units without super-linear monolithic CFG overhead.
 pub(crate) fn try_handle_v3_route_with_config(
@@ -1672,23 +1681,11 @@ pub(crate) fn try_handle_v3_route_with_config(
     cfg: Option<&ServerConfig>,
 ) -> Option<HttpResponse> {
     let path = req.path.as_str();
-    if let Some(resp) = routes_internal::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    if let Some(resp) = routes_browsing::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    if let Some(resp) = routes_tools_privacy::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    if let Some(resp) = routes_vault::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    if let Some(resp) = routes_downloads_media::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    if let Some(resp) = routes_extensions_perf::handle(path, req, params, shell_mutex, cfg) {
-        return Some(resp);
-    }
-    routes_workspace_sync::handle(path, req, params, shell_mutex, cfg)
+    routes_internal::handle(path, req, params, shell_mutex, cfg)
+        .or_else(|| routes_browsing::handle(path, req, params, shell_mutex, cfg))
+        .or_else(|| routes_tools_privacy::handle(path, req, params, shell_mutex, cfg))
+        .or_else(|| routes_vault::handle(path, req, params, shell_mutex, cfg))
+        .or_else(|| routes_downloads_media::handle(path, req, params, shell_mutex, cfg))
+        .or_else(|| routes_extensions_perf::handle(path, req, params, shell_mutex, cfg))
+        .or_else(|| routes_workspace_sync::handle(path, req, params, shell_mutex, cfg))
 }
