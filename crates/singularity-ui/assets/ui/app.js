@@ -5,20 +5,11 @@
    * AUTHENTICATED LOOPBACK IPC CLIENT (PER-SESSION 256-BIT TOKEN + POST JSON)
    * ============================================================================ */
   const SINGULARITY_IPC_TOKEN = "__SINGULARITY_IPC_TOKEN__";
-  const IS_POPOVER_MODE = (() => {
-    try {
-      return new URLSearchParams(window.location.search || "").get("popover") === "1";
-    } catch (_) {
-      return false;
-    }
+  const BOOT_PARAMS = (() => {
+    try { return new URLSearchParams(window.location.search || ""); } catch (_) { return null; }
   })();
-  const WINDOW_SESSION_ID = (() => {
-    try {
-      return new URLSearchParams(window.location.search || "").get("win") || "";
-    } catch (_) {
-      return "";
-    }
-  })();
+  const IS_POPOVER_MODE = !!(BOOT_PARAMS && BOOT_PARAMS.get("popover") === "1");
+  const WINDOW_SESSION_ID = (BOOT_PARAMS && BOOT_PARAMS.get("win")) || "";
   if (IS_POPOVER_MODE && document.body) {
     document.body.classList.add("popover-mode");
   }
@@ -49,6 +40,25 @@
     });
   }
 
+  const byId = (id) => document.getElementById(id);
+
+  function apiJsonGet(url, fallback) {
+    return apiFetch(url).then(r => r.json()).catch(() => fallback);
+  }
+
+  function apiPostJson(url, payload, fallback) {
+    return apiPost(url, payload).then(r => r.json()).catch(() => fallback);
+  }
+
+  function formatByteSize(bytes, kbDecimals) {
+    const b = Number(bytes || 0);
+    if (!Number.isFinite(b) || b <= 0) return "0 B";
+    if (b < 1024) return Math.round(b) + " B";
+    if (b < 1048576) return (b / 1024).toFixed(kbDecimals == null ? 1 : kbDecimals) + " KB";
+    if (b < 1073741824) return (b / 1048576).toFixed(1) + " MB";
+    return (b / 1073741824).toFixed(2) + " GB";
+  }
+
   /* ============================================================================
    * NATIVE IPC BRIDGE (TAO + PURE CHROMIUM CEF SINGLE-PROCESS SHELL)
    * ============================================================================ */
@@ -72,32 +82,16 @@
   function showToast(msg, onClickOrDur, durationOrOpts) {
     const text = String(msg == null ? "" : msg);
     if (!text) return;
-    let onClick = null;
+    let onClick = typeof onClickOrDur === "function" ? onClickOrDur : null;
     let durationMs = 3000;
     let opts = {};
-    if (typeof onClickOrDur === "function") {
-      onClick = onClickOrDur;
-      if (typeof durationOrOpts === "number" && durationOrOpts > 0) durationMs = durationOrOpts;
-      else if (durationOrOpts && typeof durationOrOpts === "object") {
-        opts = durationOrOpts;
-        if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
+    for (const arg of [onClickOrDur, durationOrOpts]) {
+      if (typeof arg === "number" && arg > 0) durationMs = arg;
+      else if (arg && typeof arg === "object") {
+        opts = arg;
+        if (typeof arg.durationMs === "number" && arg.durationMs > 0) durationMs = arg.durationMs;
+        if (!onClick && typeof arg.onClick === "function") onClick = arg.onClick;
       }
-    } else if (typeof onClickOrDur === "number" && onClickOrDur > 0) {
-      durationMs = onClickOrDur;
-      if (durationOrOpts && typeof durationOrOpts === "object") {
-        opts = durationOrOpts;
-        if (typeof opts.onClick === "function") onClick = opts.onClick;
-      }
-    } else if (onClickOrDur && typeof onClickOrDur === "object") {
-      opts = onClickOrDur;
-      if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
-      if (typeof opts.onClick === "function") onClick = opts.onClick;
-    } else if (typeof durationOrOpts === "number" && durationOrOpts > 0) {
-      durationMs = durationOrOpts;
-    } else if (durationOrOpts && typeof durationOrOpts === "object") {
-      opts = durationOrOpts;
-      if (typeof opts.durationMs === "number" && opts.durationMs > 0) durationMs = opts.durationMs;
-      if (typeof opts.onClick === "function") onClick = opts.onClick;
     }
 
     const isPopoverMode =
@@ -1235,20 +1229,15 @@
 
     document.getElementById("btn-imgv-zoom-out")?.addEventListener("click", () => stepImageViewerZoom(1 / 1.25));
     document.getElementById("btn-imgv-zoom-in")?.addEventListener("click", () => stepImageViewerZoom(1.25));
-    document.getElementById("btn-imgv-fit")?.addEventListener("click", () => {
-      imageViewerState.fitMode = true;
+    const resetImageViewerTransform = (fitMode) => {
+      imageViewerState.fitMode = fitMode;
       imageViewerState.scale = 1;
       imageViewerState.tx = 0;
       imageViewerState.ty = 0;
       applyImageViewerTransform(false);
-    });
-    document.getElementById("btn-imgv-actual")?.addEventListener("click", () => {
-      imageViewerState.fitMode = false;
-      imageViewerState.scale = 1;
-      imageViewerState.tx = 0;
-      imageViewerState.ty = 0;
-      applyImageViewerTransform(false);
-    });
+    };
+    document.getElementById("btn-imgv-fit")?.addEventListener("click", () => resetImageViewerTransform(true));
+    document.getElementById("btn-imgv-actual")?.addEventListener("click", () => resetImageViewerTransform(false));
     document.getElementById("btn-imgv-rotate")?.addEventListener("click", () => {
       imageViewerState.rotation = (imageViewerState.rotation + 90) % 360;
       applyImageViewerTransform(false);
@@ -1280,11 +1269,7 @@
 
     wrap.addEventListener("dblclick", () => {
       if (!stage.classList.contains("open")) return;
-      imageViewerState.fitMode = !imageViewerState.fitMode;
-      imageViewerState.scale = 1;
-      imageViewerState.tx = 0;
-      imageViewerState.ty = 0;
-      applyImageViewerTransform(false);
+      resetImageViewerTransform(!imageViewerState.fitMode);
     });
 
     let panning = false;
@@ -1342,11 +1327,7 @@
         stepImageViewerZoom(1 / 1.25);
       } else if (e.key === "0") {
         e.preventDefault();
-        imageViewerState.fitMode = true;
-        imageViewerState.scale = 1;
-        imageViewerState.tx = 0;
-        imageViewerState.ty = 0;
-        applyImageViewerTransform(false);
+        resetImageViewerTransform(true);
       } else if (e.key === "r" || e.key === "R") {
         if (!e.ctrlKey && !e.metaKey) {
           e.preventDefault();
@@ -1837,7 +1818,6 @@
     scheduleBookmarksBarOverflow();
     updateBookmarkStarState();
   }
-  const renderBookmarksBar = renderBookmarksStrip;
 
   let tabsScrollArrowsRafId = 0;
   function scheduleUpdateTabsScrollArrows() {
@@ -2005,14 +1985,18 @@
     };
     tabGroups.push(grp);
     tab.groupId = grp.id;
-    pruneEmptyGroups();
-    normalizeTabGroupContiguity();
-    renderTabs(false);
-    persistOpenTabsIfEnabled(false);
+    commitTabGroupsChange();
     if (openEditorNow !== false) {
       openGroupEditor(grp.id);
     }
     return grp;
+  }
+
+  function commitTabGroupsChange() {
+    pruneEmptyGroups();
+    normalizeTabGroupContiguity();
+    renderTabs(false);
+    persistOpenTabsIfEnabled(false);
   }
 
   function assignTabToGroup(tabId, groupId) {
@@ -2032,10 +2016,7 @@
       tabs.splice(Math.min(idx, tabs.length), 0, tab);
     }
     grp.collapsed = false;
-    pruneEmptyGroups();
-    normalizeTabGroupContiguity();
-    renderTabs(false);
-    persistOpenTabsIfEnabled(false);
+    commitTabGroupsChange();
   }
 
   function removeTabFromGroup(tabId) {
@@ -2053,10 +2034,7 @@
     } else {
       tabs.splice(Math.min(idx, tabs.length), 0, tab);
     }
-    pruneEmptyGroups();
-    normalizeTabGroupContiguity();
-    renderTabs(false);
-    persistOpenTabsIfEnabled(false);
+    commitTabGroupsChange();
   }
 
   function toggleTabGroupCollapsed(groupId) {
@@ -3570,6 +3548,21 @@
     if (grp && grp.collapsed) grp.collapsed = false;
     const tutorialOpen = anyModalOpen();
     const overlayOpen = anyOverlayActive();
+    const sendActiveWebIpc = (targetTab, overlayFlag) => {
+      const shouldStartPaused = !!targetTab.startPaused;
+      targetTab.unloaded = false;
+      targetTab.startPaused = false;
+      sendNativeIpc({
+        cmd: "activate_tab",
+        tab_id: targetTab.id,
+        url: targetTab.url,
+        web_visible: true,
+        overlay_open: overlayFlag,
+        resume_time_sec: targetTab.mediaTimeSec >= 3 ? Math.floor(targetTab.mediaTimeSec) : null,
+        resume_scroll_y: targetTab.scrollY >= 40 ? Math.floor(targetTab.scrollY) : null,
+        start_paused: shouldStartPaused
+      });
+    };
 
     // Zero-latency desktop fast-path: fire native `activate_tab` IPC BEFORE any UI DOM rebuild
     // (`renderTabs`, omnibar badges, session persistence) so Win32 raises the live hot-pool HWND
@@ -3582,19 +3575,7 @@
       !!tab.url &&
       !isInternalUiUrl(tab.url);
     if (isInstantNativeActivate) {
-      const shouldStartPaused = !!tab.startPaused;
-      tab.unloaded = false;
-      tab.startPaused = false;
-      sendNativeIpc({
-        cmd: "activate_tab",
-        tab_id: tab.id,
-        url: tab.url,
-        web_visible: true,
-        overlay_open: overlayOpen,
-        resume_time_sec: tab.mediaTimeSec >= 3 ? Math.floor(tab.mediaTimeSec) : null,
-        resume_scroll_y: tab.scrollY >= 40 ? Math.floor(tab.scrollY) : null,
-        start_paused: shouldStartPaused
-      });
+      sendActiveWebIpc(tab, overlayOpen);
     }
 
     const omni = document.getElementById("omnibar-input");
@@ -3609,64 +3590,43 @@
 
     const settingsPageEl = document.getElementById("settings-modal");
     const imgStageEl = document.getElementById("image-viewer-stage");
+    const ntpViewEl = document.getElementById("ntp-view");
+    const webViewEl = document.getElementById("web-view");
+    const webFrameEl = document.getElementById("web-frame");
+
+    const showNonWebSurface = (targetTab, { ntpDisplay, suspendBh, hideImg, closeSettings, clearSyncDom, syncInsets, overlayFlag }) => {
+      if (hideImg && imgStageEl) imgStageEl.classList.remove("open");
+      if (closeSettings) {
+        settingsPageEl.classList.remove("open");
+        if (clearSyncDom && window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
+        stopVaultTotpTicker();
+      }
+      document.body.classList.remove("bar-only");
+      ntpViewEl.style.display = ntpDisplay;
+      webViewEl.style.display = "none";
+      webFrameEl.src = "about:blank";
+      setBlackHoleSuspended(suspendBh);
+      if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+      if (syncInsets && window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
+      sendNativeIpc({
+        cmd: "activate_tab",
+        tab_id: targetTab.id,
+        url: "",
+        web_visible: false,
+        overlay_open: overlayFlag
+      });
+    };
 
     if (isInternalImageUrl(tab.url)) {
-      settingsPageEl.classList.remove("open");
-      if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
-      stopVaultTotpTicker();
-      document.body.classList.remove("bar-only");
-      document.getElementById("ntp-view").style.display = "none";
-      document.getElementById("web-view").style.display = "none";
-      document.getElementById("web-frame").src = "about:blank";
-      setBlackHoleSuspended(true);
-      if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-      if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
-      sendNativeIpc({
-        cmd: "activate_tab",
-        tab_id: tab.id,
-        url: "",
-        web_visible: false,
-        overlay_open: overlayOpen
-      });
+      showNonWebSurface(tab, { ntpDisplay: "none", suspendBh: true, hideImg: false, closeSettings: true, clearSyncDom: true, syncInsets: true, overlayFlag: overlayOpen });
       renderActiveImageViewer(tab);
     } else if (isInternalSettingsUrl(tab.url)) {
-      if (imgStageEl) imgStageEl.classList.remove("open");
-      document.body.classList.remove("bar-only");
-      document.getElementById("ntp-view").style.display = "none";
-      document.getElementById("web-view").style.display = "none";
-      document.getElementById("web-frame").src = "about:blank";
       settingsPageEl.classList.add("open");
-      setBlackHoleSuspended(!tutorialOpen);
-      if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-      if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
-      sendNativeIpc({
-        cmd: "activate_tab",
-        tab_id: tab.id,
-        url: "",
-        web_visible: false,
-        overlay_open: overlayOpen
-      });
+      showNonWebSurface(tab, { ntpDisplay: "none", suspendBh: !tutorialOpen, hideImg: true, closeSettings: false, clearSyncDom: false, syncInsets: true, overlayFlag: overlayOpen });
       switchSheetTab(sectionFromInternalUrl(tab.url), true);
     } else if (!tab.url) {
-      if (imgStageEl) imgStageEl.classList.remove("open");
-      settingsPageEl.classList.remove("open");
-      if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
-      stopVaultTotpTicker();
-      document.body.classList.remove("bar-only");
-      document.getElementById("ntp-view").style.display = "flex";
-      document.getElementById("web-view").style.display = "none";
-      document.getElementById("web-frame").src = "about:blank";
-      setBlackHoleSuspended(false);
-      if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-      if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
       if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(false);
-      sendNativeIpc({
-        cmd: "activate_tab",
-        tab_id: tab.id,
-        url: "",
-        web_visible: false,
-        overlay_open: overlayOpen
-      });
+      showNonWebSurface(tab, { ntpDisplay: "flex", suspendBh: false, hideImg: true, closeSettings: true, clearSyncDom: true, syncInsets: true, overlayFlag: overlayOpen });
     } else {
       const commitWebViewport = (targetTab, checkedUrl, skipActivateIpc) => {
         if (imgStageEl) imgStageEl.classList.remove("open");
@@ -3684,7 +3644,7 @@
         const overlayNow = anyOverlayActive();
         settingsPageEl.classList.remove("open");
         stopVaultTotpTicker();
-        document.getElementById("ntp-view").style.display = "none";
+        ntpViewEl.style.display = "none";
         if (hasNativeIpc()) {
           const wantBarOnly = !modalNow;
           const barOnlyChanged = document.body.classList.contains("bar-only") !== wantBarOnly;
@@ -3702,19 +3662,7 @@
               overlay_open: overlayNow
             });
           } else if (!skipActivateIpc) {
-            const shouldStartPaused = !!targetTab.startPaused;
-            targetTab.unloaded = false;
-            targetTab.startPaused = false;
-            sendNativeIpc({
-              cmd: "activate_tab",
-              tab_id: targetTab.id,
-              url: targetTab.url,
-              web_visible: true,
-              overlay_open: overlayNow,
-              resume_time_sec: targetTab.mediaTimeSec >= 3 ? Math.floor(targetTab.mediaTimeSec) : null,
-              resume_scroll_y: targetTab.scrollY >= 40 ? Math.floor(targetTab.scrollY) : null,
-              start_paused: shouldStartPaused
-            });
+            sendActiveWebIpc(targetTab, overlayNow);
           }
           if (barOnlyChanged) {
             if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
@@ -3729,9 +3677,9 @@
           document.body.classList.remove("bar-only");
           setBlackHoleSuspended(true);
           if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
-          document.getElementById("web-view").style.display = "block";
+          webViewEl.style.display = "block";
           if (actionMode === "navigate" || actionMode === "activate") {
-            document.getElementById("web-frame").src = "/api/web_proxy?url=" + encodeURIComponent(targetTab.url);
+            webFrameEl.src = "/api/web_proxy?url=" + encodeURIComponent(targetTab.url);
           }
         }
       };
@@ -3753,23 +3701,8 @@
         if (!curTab || curTab.url !== targetUrl) return;
         if (!verdict.allowed) {
           curTab.unloaded = true;
-          if (imgStageEl) imgStageEl.classList.remove("open");
-          settingsPageEl.classList.remove("open");
-          stopVaultTotpTicker();
-          document.body.classList.remove("bar-only");
-          document.getElementById("web-view").style.display = "none";
-          document.getElementById("web-frame").src = "about:blank";
-          document.getElementById("ntp-view").style.display = "flex";
-          setBlackHoleSuspended(false);
-          if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
+          showNonWebSurface(curTab, { ntpDisplay: "flex", suspendBh: false, hideImg: true, closeSettings: true, clearSyncDom: false, syncInsets: false, overlayFlag: anyOverlayActive() });
           renderTabs(false);
-          sendNativeIpc({
-            cmd: "activate_tab",
-            tab_id: curTab.id,
-            url: "",
-            web_visible: false,
-            overlay_open: anyOverlayActive()
-          });
           showBlockedNavigationState(targetUrl, verdict.reason);
           return;
         }
@@ -4993,10 +4926,6 @@
     restoreSessionEnabled = false;
     await persistStartupUrls();
     showToast(L(`Saved ${current.length} current page(s) for startup`, `${current.length} onglet(s) actuel(s) enregistré(s) pour le démarrage`));
-  }
-
-  async function setRestoreSessionEnabled(nextVal) {
-    await setStartupMode(nextVal ? "restore" : "ntp");
   }
 
   async function toggleRestoreSession() {
@@ -6946,21 +6875,49 @@
 
   async function loadExtensionsPanel() {
     try {
-      const res = await apiFetch("/api/extensions/list");
-      const d = await res.json();
+      const d = await apiJsonGet("/api/extensions/list", null);
+      if (!d) return;
       dynamicExtensionsSupported = !!d.dynamic_supported;
-      if (extensionRestartPending) {
-        showExtensionRestartBanner();
-      } else if (dynamicExtensionsSupported) {
-        hideExtensionRestartBanner();
-      }
-      const dirEl = document.getElementById("ext-dir-path");
+      if (extensionRestartPending) showExtensionRestartBanner();
+      else if (dynamicExtensionsSupported) hideExtensionRestartBanner();
+      const dirEl = byId("ext-dir-path");
       if (dirEl) dirEl.textContent = d.extensions_dir || "";
-      renderExtensionsToolbar(d.installed || []);
-
-      const instBox = document.getElementById("ext-installed-list");
-      instBox.replaceChildren();
       const installed = d.installed || [];
+      renderExtensionsToolbar(installed);
+
+      const mkExtBtn = (cls, text, onClick, style, title) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = cls;
+        if (style) b.style.cssText = style;
+        if (title) b.title = title;
+        b.textContent = text;
+        b.addEventListener("click", () => onClick(b));
+        return b;
+      };
+      const mkExtMeta = (nameText, badgeText, descText, wrapStyle, topGap, descStyle) => {
+        const info = document.createElement("div");
+        if (wrapStyle) info.style.cssText = wrapStyle;
+        const top = document.createElement("div");
+        top.style.cssText = `display:flex;align-items:center;gap:${topGap}px;flex-wrap:wrap;`;
+        const nm = document.createElement("span");
+        nm.style.fontWeight = "600";
+        nm.textContent = nameText;
+        const badge = document.createElement("span");
+        badge.className = "prov-badge";
+        badge.textContent = badgeText;
+        top.appendChild(nm);
+        top.appendChild(badge);
+        const desc = document.createElement("div");
+        desc.style.cssText = descStyle;
+        desc.textContent = descText;
+        info.appendChild(top);
+        info.appendChild(desc);
+        return info;
+      };
+
+      const instBox = byId("ext-installed-list");
+      instBox.replaceChildren();
       if (installed.length === 0) {
         const empty = document.createElement("div");
         empty.style.cssText = "font-size:12px;color:var(--text-muted);";
@@ -6973,7 +6930,6 @@
         for (const ext of installed) {
           const row = document.createElement("div");
           row.className = "token-row";
-
           const left = document.createElement("div");
           left.style.cssText = "display:flex;align-items:center;gap:10px;min-width:0;flex:1;";
 
@@ -6989,25 +6945,12 @@
           }
           left.appendChild(ico);
 
-          const meta = document.createElement("div");
-          meta.style.minWidth = "0";
-          const titleLine = document.createElement("div");
-          titleLine.style.cssText = "display:flex;align-items:center;gap:7px;flex-wrap:wrap;";
-          const nm = document.createElement("span");
-          nm.style.fontWeight = "600";
-          nm.textContent = ext.name || ext.id;
-          const ver = document.createElement("span");
-          ver.className = "prov-badge";
-          ver.textContent = `v${ext.version} · MV${ext.manifest_version || 3}`;
-          titleLine.appendChild(nm);
-          titleLine.appendChild(ver);
-
-          const desc = document.createElement("div");
-          desc.style.cssText = "font-size:11px;color:var(--text-muted);margin-top:2px;";
-          desc.textContent = ext.description || ext.id;
-          meta.appendChild(titleLine);
-          meta.appendChild(desc);
-
+          const meta = mkExtMeta(
+            ext.name || ext.id,
+            `v${ext.version} · MV${ext.manifest_version || 3}`,
+            ext.description || ext.id,
+            "min-width:0;", 7, "font-size:11px;color:var(--text-muted);margin-top:2px;"
+          );
           if (ext.source_path) {
             const srcLine = document.createElement("div");
             srcLine.style.cssText = "font-size:10.5px;color:var(--text-secondary);font-family:var(--font-mono);margin-top:2px;opacity:0.78;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:460px;";
@@ -7019,59 +6962,22 @@
 
           const acts = document.createElement("div");
           acts.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-
           if (ext.enabled && (ext.popup_path || ext.options_path)) {
-            const openBtn = document.createElement("button");
-            openBtn.type = "button";
-            openBtn.className = "btn-subtle";
-            openBtn.style.height = "26px";
-            openBtn.textContent = ext.popup_path ? "Menu" : "Options";
-            openBtn.addEventListener("click", () => openExtensionPopupUI(ext, openBtn, !ext.popup_path));
-            acts.appendChild(openBtn);
+            acts.appendChild(mkExtBtn("btn-subtle", ext.popup_path ? "Menu" : "Options", (b) => openExtensionPopupUI(ext, b, !ext.popup_path), "height:26px;"));
           }
           if (ext.enabled && ext.popup_path && ext.options_path) {
-            const optBtn = document.createElement("button");
-            optBtn.type = "button";
-            optBtn.className = "btn-subtle";
-            optBtn.style.height = "26px";
-            optBtn.textContent = "Options";
-            optBtn.addEventListener("click", () => openExtensionPopupUI(ext, optBtn, true));
-            acts.appendChild(optBtn);
+            acts.appendChild(mkExtBtn("btn-subtle", "Options", (b) => openExtensionPopupUI(ext, b, true), "height:26px;"));
           }
-
-          const reloadBtn = document.createElement("button");
-          reloadBtn.type = "button";
-          reloadBtn.className = "btn-subtle";
-          reloadBtn.style.height = "26px";
-          reloadBtn.title = L(
-            "Re-read updated files from source and reload this extension live",
-            "Recharger les fichiers modifiés depuis la source et actualiser l'extension à chaud"
-          );
-          reloadBtn.textContent = L("↻ Reload", "↻ Actualiser");
-          reloadBtn.addEventListener("click", () => reloadExtensionUI(ext.id, ext.name, reloadBtn));
-          acts.appendChild(reloadBtn);
-
-          const pinBtn = document.createElement("button");
-          pinBtn.type = "button";
-          pinBtn.className = "toggle-pill sg-pill-text" + (ext.pinned ? " on" : "");
-          pinBtn.textContent = ext.pinned ? L("Pinned", "Épinglée") : L("Pin", "Épingler");
-          pinBtn.addEventListener("click", () => toggleExtensionPinnedUI(ext.id, !ext.pinned));
-          acts.appendChild(pinBtn);
-
-          const togBtn = document.createElement("button");
-          togBtn.type = "button";
-          togBtn.className = "toggle-pill" + (ext.enabled ? " on" : "");
-          togBtn.textContent = ext.enabled ? "ON" : "OFF";
-          togBtn.addEventListener("click", () => toggleExtensionEnabledUI(ext.id, !ext.enabled));
-          acts.appendChild(togBtn);
-
-          const delBtn = document.createElement("button");
-          delBtn.type = "button";
-          delBtn.className = "btn-subtle btn-danger";
-          delBtn.style.height = "26px";
-          delBtn.textContent = L("Remove", "Supprimer");
-          delBtn.addEventListener("click", () => removeExtensionUI(ext.id));
-          acts.appendChild(delBtn);
+          acts.appendChild(mkExtBtn(
+            "btn-subtle",
+            L("↻ Reload", "↻ Actualiser"),
+            (b) => reloadExtensionUI(ext.id, ext.name, b),
+            "height:26px;",
+            L("Re-read updated files from source and reload this extension live", "Recharger les fichiers modifiés depuis la source et actualiser l'extension à chaud")
+          ));
+          acts.appendChild(mkExtBtn("toggle-pill sg-pill-text" + (ext.pinned ? " on" : ""), ext.pinned ? L("Pinned", "Épinglée") : L("Pin", "Épingler"), () => toggleExtensionPinnedUI(ext.id, !ext.pinned)));
+          acts.appendChild(mkExtBtn("toggle-pill" + (ext.enabled ? " on" : ""), ext.enabled ? "ON" : "OFF", () => toggleExtensionEnabledUI(ext.id, !ext.enabled)));
+          acts.appendChild(mkExtBtn("btn-subtle btn-danger", L("Remove", "Supprimer"), () => removeExtensionUI(ext.id), "height:26px;"));
 
           row.appendChild(left);
           row.appendChild(acts);
@@ -7080,42 +6986,23 @@
       }
 
       const installedIds = new Set(installed.map(e => e.id));
-      const catBox = document.getElementById("ext-catalog-list");
+      const catBox = byId("ext-catalog-list");
       catBox.replaceChildren();
       for (const c of (d.catalog || [])) {
         const row = document.createElement("div");
         row.className = "token-row";
-        const info = document.createElement("div");
-        info.style.cssText = "display:flex;flex-direction:column;gap:2px;flex:1;min-width:200px;";
-        const top = document.createElement("div");
-        top.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-        const nm = document.createElement("span");
-        nm.style.fontWeight = "600";
-        nm.textContent = c.name;
-        const badge = document.createElement("span");
-        badge.className = "prov-badge";
-        badge.textContent = c.category;
-        top.appendChild(nm);
-        top.appendChild(badge);
-        const desc = document.createElement("div");
-        desc.style.cssText = "font-size:11px;color:var(--text-muted);";
-        desc.textContent = c.description;
-        info.appendChild(top);
-        info.appendChild(desc);
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = installedIds.has(c.id) ? "btn-subtle" : "btn-gold";
-        btn.style.cssText = "height:28px;padding:0 12px;";
-        btn.textContent = installedIds.has(c.id) ? L("Reinstall", "Réinstaller") : L("Install", "Installer");
-        btn.addEventListener("click", () => installExtensionByIdUI(c.id, c.name, btn));
-        row.appendChild(info);
-        row.appendChild(btn);
+        row.appendChild(mkExtMeta(c.name, c.category, c.description, "display:flex;flex-direction:column;gap:2px;flex:1;min-width:200px;", 8, "font-size:11px;color:var(--text-muted);"));
+        row.appendChild(mkExtBtn(
+          installedIds.has(c.id) ? "btn-subtle" : "btn-gold",
+          installedIds.has(c.id) ? L("Reinstall", "Réinstaller") : L("Install", "Installer"),
+          (b) => installExtensionByIdUI(c.id, c.name, b),
+          "height:28px;padding:0 12px;"
+        ));
         catBox.appendChild(row);
       }
 
-      const detCard = document.getElementById("ext-detected-card");
-      const detList = document.getElementById("ext-detected-list");
+      const detCard = byId("ext-detected-card");
+      const detList = byId("ext-detected-list");
       const detected = (d.detected_browsers || []).filter(x => !installedIds.has(x.id));
       detList.replaceChildren();
       if (detected.length > 0) {
@@ -7123,58 +7010,27 @@
         for (const ext of detected) {
           const row = document.createElement("div");
           row.className = "token-row";
-          const info = document.createElement("div");
-          info.style.cssText = "display:flex;flex-direction:column;gap:2px;flex:1;";
-          const top = document.createElement("div");
-          top.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-          const nm = document.createElement("span");
-          nm.style.fontWeight = "600";
-          nm.textContent = ext.name;
-          const b = document.createElement("span");
-          b.className = "prov-badge";
-          b.textContent = `${ext.browser} · v${ext.version}`;
-          top.appendChild(nm);
-          top.appendChild(b);
-          const desc = document.createElement("div");
-          desc.style.cssText = "font-size:11px;color:var(--text-muted);";
-          desc.textContent = ext.description || ext.id;
-          info.appendChild(top);
-          info.appendChild(desc);
-
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn-subtle";
-          btn.style.height = "28px";
-          btn.textContent = L("Import", "Importer");
-          btn.addEventListener("click", async () => {
+          row.appendChild(mkExtMeta(ext.name, `${ext.browser} · v${ext.version}`, ext.description || ext.id, "display:flex;flex-direction:column;gap:2px;flex:1;", 8, "font-size:11px;color:var(--text-muted);"));
+          row.appendChild(mkExtBtn("btn-subtle", L("Import", "Importer"), async (btn) => {
             btn.disabled = true;
             btn.textContent = L("Importing...", "Import...");
-            try {
-              const r = await apiPost("/api/extensions/install_local", { path: ext.source_dir, id: ext.id });
-              const out = await r.json();
-              if (out && out.ok) {
-                sendNativeIpc({ cmd: "reload_extensions" });
-                if (out.dynamic) {
-                  if (!extensionRestartPending) hideExtensionRestartBanner();
-                  showToast(L(`Extension "${ext.name}" imported and active immediately!`, `Extension « ${ext.name} » importée et active immédiatement !`));
-                } else {
-                  showExtensionRestartBanner();
-                  showToast(L(`Extension "${ext.name}" imported — restart Singularity to activate`, `Extension « ${ext.name} » importée — redémarrez Singularity pour l'activer`));
-                }
-                await loadExtensionsPanel();
+            const out = await apiPostJson("/api/extensions/install_local", { path: ext.source_dir, id: ext.id }, null);
+            if (out && out.ok) {
+              sendNativeIpc({ cmd: "reload_extensions" });
+              if (out.dynamic) {
+                if (!extensionRestartPending) hideExtensionRestartBanner();
+                showToast(L(`Extension "${ext.name}" imported and active immediately!`, `Extension « ${ext.name} » importée et active immédiatement !`));
               } else {
-                btn.disabled = false;
-                btn.textContent = L("Import", "Importer");
-                showToast((out && out.error) || L("Import failed", "Erreur d'importation"));
+                showExtensionRestartBanner();
+                showToast(L(`Extension "${ext.name}" imported — restart Singularity to activate`, `Extension « ${ext.name} » importée — redémarrez Singularity pour l'activer`));
               }
-            } catch (_) {
+              await loadExtensionsPanel();
+            } else {
               btn.disabled = false;
               btn.textContent = L("Import", "Importer");
-              showToast(L("Import failed", "Erreur d'importation"));
+              showToast((out && out.error) || L("Import failed", "Erreur d'importation"));
             }
-          });
-          row.appendChild(info);
-          row.appendChild(btn);
+          }, "height:28px;"));
           detList.appendChild(row);
         }
       } else {
@@ -7981,20 +7837,12 @@
   }
 
   function formatUpdateBytes(bytes) {
-    const n = Number(bytes || 0);
-    if (!isFinite(n) || n <= 0) return "0 B";
-    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
-    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
-    if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
-    return Math.round(n) + " B";
+    return formatByteSize(bytes, 0);
   }
 
   function formatUpdateSpeed(bps) {
     const n = Number(bps || 0);
-    if (!isFinite(n) || n <= 0) return "";
-    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB/s";
-    if (n >= 1024) return (n / 1024).toFixed(0) + " KB/s";
-    return Math.round(n) + " B/s";
+    return (!isFinite(n) || n <= 0) ? "" : formatByteSize(n, 0) + "/s";
   }
 
   function localizedUpdatePhaseLabel(snap) {
@@ -8619,16 +8467,7 @@
         row.appendChild(actions);
       }
 
-      row.addEventListener("click", () => {
-        bmMgrActiveFolderId = folderId;
-        if (hasSubFolders) bmMgrExpandedFolders.add(folderId);
-        const filterEl = document.getElementById("bm-filter-input");
-        if (filterEl && filterEl.value.trim()) filterEl.value = "";
-        bmMgrCloseEditPanel();
-        bmMgrRenderFolderTree();
-        bmMgrRenderBreadcrumb("");
-        bmMgrRenderActiveItems();
-      });
+      row.addEventListener("click", () => bmMgrNavigateFolder(folderId, true, hasSubFolders));
 
       frag.appendChild(row);
       if (hasSubFolders && isExpanded) {
@@ -8641,6 +8480,19 @@
     renderFolderNode("bookmark_bar", 0);
     renderFolderNode("other_bookmarks", 0);
     treeBox.replaceChildren(frag);
+  }
+
+  function bmMgrNavigateFolder(folderId, clearFilter, expand) {
+    bmMgrActiveFolderId = folderId;
+    if (expand) bmMgrExpandedFolders.add(folderId);
+    if (clearFilter) {
+      const filterEl = document.getElementById("bm-filter-input");
+      if (filterEl && filterEl.value.trim()) filterEl.value = "";
+    }
+    bmMgrCloseEditPanel();
+    bmMgrRenderFolderTree();
+    bmMgrRenderBreadcrumb("");
+    bmMgrRenderActiveItems();
   }
 
   function bmMgrRenderBreadcrumb(searchQuery) {
@@ -8681,14 +8533,7 @@
       btn.type = "button";
       btn.className = "bm-crumb-btn" + (idx === chain.length - 1 ? " current" : "");
       btn.textContent = crumb.title || crumb.id;
-      btn.addEventListener("click", () => {
-        bmMgrActiveFolderId = crumb.id;
-        bmMgrExpandedFolders.add(crumb.id);
-        bmMgrCloseEditPanel();
-        bmMgrRenderFolderTree();
-        bmMgrRenderBreadcrumb("");
-        bmMgrRenderActiveItems();
-      });
+      btn.addEventListener("click", () => bmMgrNavigateFolder(crumb.id, false, true));
       frag.appendChild(btn);
     });
     bc.replaceChildren(frag);
@@ -8911,16 +8756,7 @@
         metaEl.className = "mono-val bm-item-url";
         metaEl.textContent = L(`${kidsCount} item(s)`, `${kidsCount} élément(s)`);
         main.appendChild(metaEl);
-        main.addEventListener("click", () => {
-          bmMgrActiveFolderId = item.id;
-          bmMgrExpandedFolders.add(item.id);
-          const filterEl = document.getElementById("bm-filter-input");
-          if (filterEl && filterEl.value.trim()) filterEl.value = "";
-          bmMgrCloseEditPanel();
-          bmMgrRenderFolderTree();
-          bmMgrRenderBreadcrumb("");
-          bmMgrRenderActiveItems();
-        });
+        main.addEventListener("click", () => bmMgrNavigateFolder(item.id, true, true));
       } else {
         main.appendChild(createBookmarkIconNode(item.url));
         const titleEl = document.createElement("span");
@@ -9543,21 +9379,17 @@
 
   function renderVaultEntriesList(sourceItems) {
     clearVaultRevealTimers();
-    const box = document.getElementById("vault-entries");
+    const box = byId("vault-entries");
     if (!box) return;
     box.replaceChildren();
     const allItems = Array.isArray(sourceItems) ? sourceItems : vaultEntriesCache;
-    const searchEl = document.getElementById("vault-search-input");
+    const searchEl = byId("vault-search-input");
     const q = searchEl ? String(searchEl.value || "").trim().toLowerCase() : "";
     const filtered = q
-      ? allItems.filter(it => {
-          const site = String(it.origin || "").toLowerCase();
-          const user = String(it.username || "").toLowerCase();
-          return site.includes(q) || user.includes(q);
-        })
+      ? allItems.filter(it => String(it.origin || "").toLowerCase().includes(q) || String(it.username || "").toLowerCase().includes(q))
       : allItems;
 
-    const cntEl = document.getElementById("vault-entries-count");
+    const cntEl = byId("vault-entries-count");
     if (cntEl) {
       cntEl.textContent = q
         ? `${filtered.length} / ${allItems.length}`
@@ -9573,6 +9405,26 @@
       box.appendChild(empty);
       return;
     }
+
+    const mkVBtn = (cls, text, onClick, title) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      if (text) b.textContent = text;
+      if (title) b.title = title;
+      if (onClick) b.addEventListener("click", () => onClick(b));
+      return b;
+    };
+    const mkVInput = (type, placeholder, style, val, sensitive) => {
+      const inp = document.createElement("input");
+      inp.type = type;
+      inp.className = "text-field";
+      if (style) inp.style.cssText = style;
+      if (val) inp.value = val;
+      inp.placeholder = placeholder;
+      if (sensitive) { inp.autocomplete = "off"; inp.spellcheck = false; }
+      return inp;
+    };
 
     for (const it of filtered) {
       const wrap = document.createElement("div");
@@ -9603,10 +9455,7 @@
       actions.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
 
       if (it.totp_code) {
-        const totpBtn = document.createElement("button");
-        totpBtn.type = "button";
-        totpBtn.className = "btn-subtle";
-        totpBtn.title = L("Copy 2FA code", "Copier le code 2FA");
+        const totpBtn = mkVBtn("btn-subtle", "", () => copySensitiveToClipboard(it.totp_code, L("2FA code copied", "Code 2FA copié")), L("Copy 2FA code", "Copier le code 2FA"));
         const codeSpan = document.createElement("span");
         codeSpan.className = "mono-val";
         codeSpan.textContent = it.totp_code;
@@ -9615,15 +9464,10 @@
         remSpan.textContent = ` (${it.totp_rem || 30}s)`;
         totpBtn.appendChild(codeSpan);
         totpBtn.appendChild(remSpan);
-        totpBtn.addEventListener("click", () => copySensitiveToClipboard(it.totp_code, L("2FA code copied", "Code 2FA copié")));
         actions.appendChild(totpBtn);
       }
 
-      const eyeBtn = document.createElement("button");
-      eyeBtn.type = "button";
-      eyeBtn.className = "btn-subtle";
-      eyeBtn.textContent = "👁";
-      eyeBtn.title = L("Show password (auto-hides after 20s)", "Afficher le mot de passe (masquage auto après 20 s)");
+      const eyeBtn = mkVBtn("btn-subtle", "👁", null, L("Show password (auto-hides after 20s)", "Afficher le mot de passe (masquage auto après 20 s)"));
       const maskRowPassword = () => {
         const existingTimer = vaultRevealTimers.get(it.id);
         if (existingTimer) {
@@ -9654,90 +9498,41 @@
           eyeBtn.textContent = "🙈";
           const prevT = vaultRevealTimers.get(it.id);
           if (prevT) clearTimeout(prevT);
-          const tid = setTimeout(() => {
-            maskRowPassword();
-          }, VAULT_REVEAL_TIMEOUT_MS);
+          const tid = setTimeout(() => { maskRowPassword(); }, VAULT_REVEAL_TIMEOUT_MS);
           vaultRevealTimers.set(it.id, tid);
         } catch (_) {}
       });
       actions.appendChild(eyeBtn);
+      actions.appendChild(mkVBtn("btn-subtle", L("Copy", "Copier"), () => copyVaultPassword(it.id)));
 
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "btn-subtle";
-      copyBtn.textContent = L("Copy", "Copier");
-      copyBtn.addEventListener("click", () => copyVaultPassword(it.id));
-      actions.appendChild(copyBtn);
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "btn-subtle";
-      editBtn.textContent = L("Edit", "Éditer");
-      editBtn.addEventListener("click", () => {
+      actions.appendChild(mkVBtn("btn-subtle", L("Edit", "Éditer"), () => {
         const existingEd = wrap.querySelector(".vault-inline-editor");
-        if (existingEd) {
-          existingEd.remove();
-          return;
-        }
+        if (existingEd) { existingEd.remove(); return; }
         const ed = document.createElement("div");
         ed.className = "vault-inline-editor sg-inline-form";
         ed.style.cssText = "padding:8px 10px;border:1px solid var(--border-hairline);border-radius:10px;background:rgba(255,255,255,0.025);";
 
-        const edOrigin = document.createElement("input");
-        edOrigin.type = "text";
-        edOrigin.className = "text-field";
-        edOrigin.style.width = "180px";
-        edOrigin.value = it.origin || "";
-        edOrigin.placeholder = L("Site URL", "Site URL");
+        const edOrigin = mkVInput("text", L("Site URL", "Site URL"), "width:180px;", it.origin || "");
+        const edUser = mkVInput("text", L("Username / Email", "Identifiant / E-mail"), "width:160px;", it.username || "");
+        const edPass = mkVInput("password", L("New password (blank = keep)", "Nouveau MDP (vide = conserver)"), "flex:1;min-width:150px;");
+        const edTotp = mkVInput("password", L("2FA Base32 (blank = keep)", "Clé 2FA (vide = conserver)"), "width:160px;", "", true);
 
-        const edUser = document.createElement("input");
-        edUser.type = "text";
-        edUser.className = "text-field";
-        edUser.style.width = "160px";
-        edUser.value = it.username || "";
-        edUser.placeholder = L("Username / Email", "Identifiant / E-mail");
-
-        const edPass = document.createElement("input");
-        edPass.type = "password";
-        edPass.className = "text-field";
-        edPass.style.cssText = "flex:1;min-width:150px;";
-        edPass.placeholder = L("New password (blank = keep)", "Nouveau MDP (vide = conserver)");
-
-        const edTotp = document.createElement("input");
-        edTotp.type = "password";
-        edTotp.className = "text-field";
-        edTotp.style.width = "160px";
-        edTotp.autocomplete = "off";
-        edTotp.spellcheck = false;
-        edTotp.placeholder = L("2FA Base32 (blank = keep)", "Clé 2FA (vide = conserver)");
-
-        const edSave = document.createElement("button");
-        edSave.type = "button";
-        edSave.className = "btn-gold";
-        edSave.textContent = L("Save", "Enregistrer");
-        edSave.addEventListener("click", async () => {
+        const edSave = mkVBtn("btn-gold", L("Save", "Enregistrer"), async (btn) => {
           const nextOrigin = edOrigin.value.trim();
           const nextUser = edUser.value.trim();
           const nextPass = edPass.value;
           const nextTotp = edTotp.value.trim();
-          if (!nextOrigin) {
-            showToast(L("Site is required", "Le site est requis"));
-            return;
-          }
-          edSave.disabled = true;
+          if (!nextOrigin) { showToast(L("Site is required", "Le site est requis")); return; }
+          btn.disabled = true;
           try {
-            const payload = {
-              id: it.id,
-              origin: nextOrigin,
-              username: nextUser
-            };
+            const payload = { id: it.id, origin: nextOrigin, username: nextUser };
             if (nextPass) payload.password = nextPass;
             if (nextTotp) payload.totp = nextTotp;
             const res = await apiPost("/api/vault/items/upsert", payload);
             const d = await res.json().catch(() => ({ ok: false }));
             if (!res.ok || d.error || d.ok === false) {
               showToast((d && d.error) || L("Failed to update credential", "Échec de la mise à jour"));
-              edSave.disabled = false;
+              btn.disabled = false;
               return;
             }
             edPass.value = "";
@@ -9746,16 +9541,11 @@
             if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
             showToast(L("Credential updated", "Identifiant mis à jour"));
           } catch (_) {
-            edSave.disabled = false;
+            btn.disabled = false;
             showToast(L("Failed to update credential", "Échec de la mise à jour"));
           }
         });
-
-        const edCancel = document.createElement("button");
-        edCancel.type = "button";
-        edCancel.className = "btn-subtle";
-        edCancel.textContent = L("Cancel", "Annuler");
-        edCancel.addEventListener("click", () => {
+        const edCancel = mkVBtn("btn-subtle", L("Cancel", "Annuler"), () => {
           edPass.value = "";
           edTotp.value = "";
           ed.remove();
@@ -9768,15 +9558,9 @@
         ed.appendChild(edSave);
         ed.appendChild(edCancel);
         wrap.appendChild(ed);
-      });
-      actions.appendChild(editBtn);
+      }));
 
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn-subtle btn-danger";
-      delBtn.textContent = L("Delete", "Supprimer");
-      delBtn.addEventListener("click", () => deleteVaultEntryUI(it.id));
-      actions.appendChild(delBtn);
+      actions.appendChild(mkVBtn("btn-subtle btn-danger", L("Delete", "Supprimer"), () => deleteVaultEntryUI(it.id)));
 
       row.appendChild(info);
       row.appendChild(actions);
@@ -11729,7 +11513,6 @@
     let splitActive = false;
     let findBarOpen = false;
     let findMatchCase = false;
-    let omniTimer = null;
     let omniIdx = -1;
     let omniItems = [];
     let paletteSeq = 0;
@@ -13724,35 +13507,42 @@
       const b = Number(bytes || 0);
       if (!Number.isFinite(b) || b <= 0) return "0 B";
       if (b < 1024) return Math.round(b) + " B";
-      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
-      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
-      return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+      if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+      if (b < 1073741824) return (b / 1048576).toFixed(1) + " MB";
+      return (b / 1073741824).toFixed(2) + " GB";
     }
 
     function formatSidebarDownloadEta(totalBytes, receivedBytes, speedBps) {
-      const total = Number(totalBytes || 0);
-      const recv = Number(receivedBytes || 0);
-      const speed = Number(speedBps || 0);
-      if (!Number.isFinite(total) || !Number.isFinite(recv) || !Number.isFinite(speed)) return "";
-      if (total <= recv || speed <= 0) return "";
+      const total = Number(totalBytes || 0), recv = Number(receivedBytes || 0), speed = Number(speedBps || 0);
+      if (!Number.isFinite(total) || !Number.isFinite(recv) || !Number.isFinite(speed) || total <= recv || speed <= 0) return "";
       const secs = Math.max(1, Math.ceil((total - recv) / speed));
       if (secs < 60) return "~" + secs + "s";
       const mins = Math.floor(secs / 60);
-      const remS = secs % 60;
-      if (mins < 60) return "~" + mins + "m " + String(remS).padStart(2, "0") + "s";
-      const hrs = Math.floor(mins / 60);
-      const remM = mins % 60;
-      return "~" + hrs + "h " + String(remM).padStart(2, "0") + "m";
+      if (mins < 60) return "~" + mins + "m " + String(secs % 60).padStart(2, "0") + "s";
+      return "~" + Math.floor(mins / 60) + "h " + String(mins % 60).padStart(2, "0") + "m";
     }
 
     function localizeSidebarDownloadState(stStr, missing) {
       if (missing) return L("Deleted", "Supprimé");
-      if (stStr === "completed") return L("Completed", "Terminé");
-      if (stStr === "paused") return L("Paused", "En pause");
-      if (stStr === "canceled" || stStr === "cancelled") return L("Canceled", "Annulé");
-      if (stStr === "failed") return L("Failed", "Échec");
-      if (stStr === "queued") return L("Queued", "En attente");
-      return L("Downloading", "Téléchargement");
+      const m = { completed: L("Completed", "Terminé"), paused: L("Paused", "En pause"), canceled: L("Canceled", "Annulé"), cancelled: L("Canceled", "Annulé"), failed: L("Failed", "Échec"), queued: L("Queued", "En attente") };
+      return m[stStr] || L("Downloading", "Téléchargement");
+    }
+
+    function formatSidebarDownloadSub(total, recv, speedBps, stStr, isComplete, isActive, missing) {
+      const parts = [];
+      if (total > 0) parts.push(isComplete ? formatSidebarBytes(total) : (formatSidebarBytes(recv) + " / " + formatSidebarBytes(total)));
+      else if (recv > 0) parts.push(formatSidebarBytes(recv));
+      if (isActive && speedBps > 0) parts.push(formatSidebarBytes(speedBps) + "/s");
+      const etaTxt = (isActive && total > recv && speedBps > 0) ? formatSidebarDownloadEta(total, recv, speedBps) : "";
+      if (etaTxt) parts.push(etaTxt);
+      parts.push(localizeSidebarDownloadState(stStr, missing));
+      return parts.join(" · ");
+    }
+
+    function computeSidebarDownloadPct(d, total, recv) {
+      return (typeof d.percent === "number" && d.percent >= 0)
+        ? Math.min(100, Math.max(0, Math.round(d.percent)))
+        : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
     }
 
     async function renderSidebarPanel(kind) {
@@ -13761,23 +13551,46 @@
       document.querySelectorAll(".v3-sb-tab[data-sb]").forEach((b) => b.classList.toggle("active", b.dataset.sb === sbTab));
       const body = byId("v3-sb-body");
       if (!body) return;
+      const mkSbBtn = (label, onClick, opts) => {
+        const b = mk("button", "v3-chip-btn", label);
+        b.type = "button";
+        if (opts) {
+          if (opts.title) {
+            b.title = opts.title;
+            if (opts.aria) b.setAttribute("aria-label", opts.title);
+          }
+          if (opts.style) b.style.cssText = opts.style;
+          if (opts.dataset) Object.assign(b.dataset, opts.dataset);
+        }
+        if (typeof onClick === "function") {
+          b.addEventListener("click", (ev) => {
+            if (opts && opts.stop) ev.stopPropagation();
+            return onClick(ev);
+          });
+        }
+        return b;
+      };
+      const showSbErr = (res) => {
+        if (res && res.ok === false && res.error) {
+          if (typeof showToast === "function") showToast(String(res.error));
+          return true;
+        }
+        return false;
+      };
       body.textContent = L("Loading...", "Chargement...");
       try {
         if (sbTab === "bookmarks") {
           const r = await apiJson("/api/bookmarks/tree");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
-          const addBtn = mk("button", "v3-chip-btn", L("+ Bookmark Active Tab", "+ Ajouter l'onglet actif"));
-          addBtn.type = "button";
-          addBtn.addEventListener("click", async () => {
+          body.appendChild(mkSbBtn(L("+ Bookmark Active Tab", "+ Ajouter l'onglet actif"), async () => {
             const t = getActiveTab();
             if (t && t.url) {
               await apiJson("/api/bookmarks/add", "POST", { title: t.title || t.url, url: t.url });
               if (mySeq !== sbRenderSeq) return;
               renderSidebarPanel("bookmarks");
             }
-          });
-          body.appendChild(addBtn);
+          }));
           const renderBookmarkNodes = (nodes, container, depth) => {
             (nodes || []).forEach((n) => {
               if (!n || n.kind === "separator") return;
@@ -13797,26 +13610,7 @@
                 const childBox = mk("div", "");
                 childBox.style.cssText = "display:flex;flex-direction:column;gap:4px;";
                 childBox.style.display = expanded ? "flex" : "none";
-                const loadChildren = async () => {
-                  loaded = true;
-                  if (Array.isArray(n.children)) {
-                    childBox.replaceChildren();
-                    if (!n.children.length) {
-                      const emptyEl = mk("div", "omni-item-sub", L("Empty folder", "Dossier vide"));
-                      emptyEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
-                      childBox.appendChild(emptyEl);
-                    } else {
-                      renderBookmarkNodes(n.children, childBox, depth + 1);
-                    }
-                    return;
-                  }
-                  if (!n.id) return;
-                  const loadingEl = mk("div", "omni-item-sub", L("Loading...", "Chargement..."));
-                  loadingEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
-                  childBox.replaceChildren(loadingEl);
-                  const sub = await apiJson("/api/bookmarks/tree?parent_id=" + encodeURIComponent(n.id));
-                  if (mySeq !== sbRenderSeq) return;
-                  const kids = Array.isArray(sub && sub.children) ? sub.children : [];
+                const renderFolderChildren = (kids) => {
                   childBox.replaceChildren();
                   if (!kids.length) {
                     const emptyEl = mk("div", "omni-item-sub", L("Empty folder", "Dossier vide"));
@@ -13825,6 +13619,17 @@
                   } else {
                     renderBookmarkNodes(kids, childBox, depth + 1);
                   }
+                };
+                const loadChildren = async () => {
+                  loaded = true;
+                  if (Array.isArray(n.children)) { renderFolderChildren(n.children); return; }
+                  if (!n.id) return;
+                  const loadingEl = mk("div", "omni-item-sub", L("Loading...", "Chargement..."));
+                  loadingEl.style.paddingLeft = (10 + (depth + 1) * 14) + "px";
+                  childBox.replaceChildren(loadingEl);
+                  const sub = await apiJson("/api/bookmarks/tree?parent_id=" + encodeURIComponent(n.id));
+                  if (mySeq !== sbRenderSeq) return;
+                  renderFolderChildren(Array.isArray(sub && sub.children) ? sub.children : []);
                 };
                 if (expanded) loadChildren();
                 row.addEventListener("click", async () => {
@@ -13836,9 +13641,7 @@
                   row.setAttribute("aria-expanded", expanded ? "true" : "false");
                   titleEl.textContent = (expanded ? "▾ 📁 " : "▸ 📁 ") + folderLabel;
                   childBox.style.display = expanded ? "flex" : "none";
-                  if (expanded && !loaded) {
-                    await loadChildren();
-                  }
+                  if (expanded && !loaded) await loadChildren();
                 });
                 wrap.appendChild(row);
                 wrap.appendChild(childBox);
@@ -13857,6 +13660,7 @@
           const r = await apiJson("/api/history/query?limit=40");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
+
           const searchInp = mk("input", "sheet-search");
           searchInp.type = "search";
           searchInp.placeholder = L("Search history...", "Rechercher dans l'historique...");
@@ -13873,11 +13677,8 @@
           let histQuerySeq = 0;
           let histSearchTimer = null;
 
-          const matchesHistQuery = (h, needle) => {
-            if (!needle) return true;
-            const hay = (String(h.title || "") + " " + String(h.domain || "") + " " + String(h.url || "")).toLowerCase();
-            return hay.includes(needle);
-          };
+          const matchesHistQuery = (h, needle) => !needle ||
+            (String(h.title || "") + " " + String(h.domain || "") + " " + String(h.url || "")).toLowerCase().includes(needle);
 
           const renderHistRows = (list) => {
             listBox.replaceChildren();
@@ -13893,15 +13694,8 @@
               row.appendChild(main);
               row.addEventListener("click", () => openSidebarUrl(h.url, h.title, true));
 
-              const delBtn = mk("button", "v3-chip-btn", "×");
-              delBtn.type = "button";
-              delBtn.title = L("Delete history entry", "Supprimer cette entrée");
-              delBtn.setAttribute("aria-label", delBtn.title);
               const rawId = h.visit_id != null ? h.visit_id : h.id;
-              if (rawId != null) delBtn.dataset.sbHistDel = String(rawId);
-              delBtn.style.cssText = "padding:2px 7px;min-width:24px;opacity:0.75;flex-shrink:0;";
-              delBtn.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
+              row.appendChild(mkSbBtn("×", async () => {
                 const numId = Number(rawId);
                 let res;
                 if (rawId != null && rawId !== "" && Number.isFinite(numId)) {
@@ -13911,17 +13705,18 @@
                 } else if (h.url) {
                   res = await apiJson("/api/history/delete_batch", "POST", { urls: [h.url] });
                 }
-                if (mySeq !== sbRenderSeq) return;
-                if (res && res.ok === false && res.error) {
-                  if (typeof showToast === "function") showToast(String(res.error));
-                  return;
-                }
+                if (mySeq !== sbRenderSeq || showSbErr(res)) return;
                 allItems = allItems.filter((it) => it !== h);
                 activeItems = activeItems.filter((it) => it !== h);
                 const q = String(searchInp.value || "").trim().toLowerCase();
                 renderHistRows(q ? activeItems.filter((it) => matchesHistQuery(it, q)) : allItems);
-              });
-              row.appendChild(delBtn);
+              }, {
+                title: L("Delete history entry", "Supprimer cette entrée"),
+                aria: true,
+                stop: true,
+                style: "padding:2px 7px;min-width:24px;opacity:0.75;flex-shrink:0;",
+                dataset: rawId != null ? { sbHistDel: String(rawId) } : null
+              }));
               listBox.appendChild(row);
             });
           };
@@ -13934,10 +13729,7 @@
             renderHistRows(q ? allItems.filter((it) => matchesHistQuery(it, q)) : allItems);
             if (histSearchTimer) clearTimeout(histSearchTimer);
             const qSeq = ++histQuerySeq;
-            if (!rawQ) {
-              activeItems = allItems.slice();
-              return;
-            }
+            if (!rawQ) { activeItems = allItems.slice(); return; }
             histSearchTimer = setTimeout(async () => {
               const sr = await apiJson("/api/history/query?q=" + encodeURIComponent(rawQ) + "&limit=40").catch(() => null);
               if (mySeq !== sbRenderSeq || qSeq !== histQuerySeq) return;
@@ -13951,8 +13743,7 @@
           const r = await apiJson("/api/downloads/list");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
-          const hdr = mk("div", "omni-item-sub", L(`Active: ${(r && r.active_count) || 0} · Queued: ${(r && r.queued_count) || 0}`, `Actifs : ${(r && r.active_count) || 0} · En attente : ${(r && r.queued_count) || 0}`));
-          body.appendChild(hdr);
+          body.appendChild(mk("div", "omni-item-sub", L(`Active: ${(r && r.active_count) || 0} · Queued: ${(r && r.queued_count) || 0}`, `Actifs : ${(r && r.active_count) || 0} · En attente : ${(r && r.queued_count) || 0}`)));
           const recs = (Array.isArray(r && r.records) ? r.records.slice() : []).sort((a, b) => {
             const at = Math.max(Number(a.updated_at_unix || 0), Number(a.created_at_unix || 0));
             const bt = Math.max(Number(b.updated_at_unix || 0), Number(b.created_at_unix || 0));
@@ -13971,9 +13762,7 @@
             const total = Number(d.total_bytes || 0);
             const recv = Number(d.received_bytes != null ? d.received_bytes : (d.bytes_downloaded || 0));
             const speedBps = Number(d.speed_bps || 0);
-            const pct = (typeof d.percent === "number" && d.percent >= 0)
-              ? Math.min(100, Math.max(0, Math.round(d.percent)))
-              : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
+            const pct = computeSidebarDownloadPct(d, total, recv);
 
             const row = mk("div", "omni-item");
             row.style.cssText = "flex-direction:column;align-items:stretch;gap:6px;";
@@ -13985,21 +13774,7 @@
             top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;";
             const main = mk("div", "omni-item-main");
             main.appendChild(mk("div", "omni-item-title", d.filename || "download"));
-            const subParts = [];
-            if (total > 0) {
-              subParts.push(isComplete ? formatSidebarBytes(total) : (formatSidebarBytes(recv) + " / " + formatSidebarBytes(total)));
-            } else if (recv > 0) {
-              subParts.push(formatSidebarBytes(recv));
-            }
-            if (isActive && speedBps > 0) {
-              subParts.push(formatSidebarBytes(speedBps) + "/s");
-            }
-            const etaTxt = (isActive && total > recv && speedBps > 0)
-              ? formatSidebarDownloadEta(total, recv, speedBps)
-              : "";
-            if (etaTxt) subParts.push(etaTxt);
-            subParts.push(localizeSidebarDownloadState(stStr, missing));
-            main.appendChild(mk("div", "omni-item-sub sb-dl-sub", subParts.join(" · ")));
+            main.appendChild(mk("div", "omni-item-sub sb-dl-sub", formatSidebarDownloadSub(total, recv, speedBps, stStr, isComplete, isActive, missing)));
             top.appendChild(main);
             if (isActive || isPaused) {
               const pctEl = mk("span", "omni-item-sub sb-dl-pct", pct + "%");
@@ -14022,96 +13797,41 @@
                 .catch(() => ({ ok: false }));
               if (action === "open" && res && res.blocked_executable) {
                 await apiPost("/api/downloads/action", { id: d.id, action: "reveal" }).catch(() => {});
-                if (typeof showToast === "function") {
-                  showToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
-                }
+                if (typeof showToast === "function") showToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
                 return;
               }
-              if (res && res.ok === false && res.error) {
-                if (typeof showToast === "function") showToast(String(res.error));
-                return;
-              }
-              if (action === "pause" || action === "resume" || action === "cancel") {
-                if (mySeq === sbRenderSeq) renderSidebarPanel("downloads");
+              if (showSbErr(res)) return;
+              if ((action === "pause" || action === "resume" || action === "cancel") && mySeq === sbRenderSeq) {
+                renderSidebarPanel("downloads");
               }
             };
 
             const acts = mk("div", "");
             acts.style.cssText = "display:inline-flex;flex-wrap:wrap;gap:4px;flex-shrink:0;";
-            if (isActive) {
-              const bPause = mk("button", "v3-chip-btn", L("Pause", "Pause"));
-              bPause.type = "button";
-              bPause.dataset.sbDlAction = "pause";
-              bPause.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
-                await runSbDlAction("pause");
-              });
-              acts.appendChild(bPause);
-            }
-            if (isPaused) {
-              const bResume = mk("button", "v3-chip-btn", L("Resume", "Reprendre"));
-              bResume.type = "button";
-              bResume.dataset.sbDlAction = "resume";
-              bResume.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
-                await runSbDlAction("resume");
-              });
-              acts.appendChild(bResume);
-            }
-            if (isActive || isPaused) {
-              const bCancel = mk("button", "v3-chip-btn", L("Cancel", "Annuler"));
-              bCancel.type = "button";
-              bCancel.dataset.sbDlAction = "cancel";
-              bCancel.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
-                await runSbDlAction("cancel");
-              });
-              acts.appendChild(bCancel);
-            }
-            if (isComplete && d.file_exists !== false) {
-              const bOpen = mk("button", "v3-chip-btn", L("Open", "Ouvrir"));
-              bOpen.type = "button";
-              bOpen.dataset.sbDlAction = "open";
-              bOpen.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
-                await runSbDlAction("open");
-              });
-              acts.appendChild(bOpen);
-            }
-            if (d.file_exists !== false && d.destination_path) {
-              const bRev = mk("button", "v3-chip-btn", L("Folder", "Dossier"));
-              bRev.type = "button";
-              bRev.dataset.sbDlAction = "reveal";
-              bRev.addEventListener("click", async (ev) => {
-                ev.stopPropagation();
-                await runSbDlAction("reveal");
-              });
-              acts.appendChild(bRev);
-            }
-            if (acts.children.length > 0) {
-              row.appendChild(acts);
-            }
+            const addDlChip = (action, label) => {
+              acts.appendChild(mkSbBtn(label, () => runSbDlAction(action), { stop: true, dataset: { sbDlAction: action } }));
+            };
+            if (isActive) addDlChip("pause", L("Pause", "Pause"));
+            if (isPaused) addDlChip("resume", L("Resume", "Reprendre"));
+            if (isActive || isPaused) addDlChip("cancel", L("Cancel", "Annuler"));
+            if (isComplete && d.file_exists !== false) addDlChip("open", L("Open", "Ouvrir"));
+            if (d.file_exists !== false && d.destination_path) addDlChip("reveal", L("Folder", "Dossier"));
+            if (acts.children.length > 0) row.appendChild(acts);
             body.appendChild(row);
           });
         } else if (sbTab === "reading") {
           const r = await apiJson("/api/reading_list/list");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
-          const addBtn = mk("button", "v3-chip-btn", L("+ Save Active Page Offline", "+ Sauvegarder la page"));
-          addBtn.type = "button";
-          addBtn.addEventListener("click", async () => {
+          body.appendChild(mkSbBtn(L("+ Save Active Page Offline", "+ Sauvegarder la page"), async () => {
             const t = getActiveTab();
             if (t && t.url) {
               await apiJson("/api/reading_list/add", "POST", { url: t.url, title: t.title || t.url });
-              if (mySeq !== sbRenderSeq) return;
-              renderSidebarPanel("reading");
+              if (mySeq === sbRenderSeq) renderSidebarPanel("reading");
             }
-          });
-          body.appendChild(addBtn);
+          }));
           const items = (r && r.items) || [];
-          if (!items.length) {
-            body.appendChild(mk("div", "omni-item-sub", L("Reading list is empty.", "La liste de lecture est vide.")));
-          }
+          if (!items.length) body.appendChild(mk("div", "omni-item-sub", L("Reading list is empty.", "La liste de lecture est vide.")));
           items.forEach((it) => {
             const row = mk("div", "omni-item");
             const main = mk("div", "omni-item-main");
@@ -14119,21 +13839,11 @@
             if (it.url) main.appendChild(mk("div", "omni-item-sub", it.url));
             row.appendChild(main);
             row.addEventListener("click", () => openSidebarUrl(it.url, it.title, true));
-            const delBtn = mk("button", "v3-chip-btn", "×");
-            delBtn.type = "button";
-            delBtn.title = L("Remove from Reading List", "Retirer de la liste de lecture");
-            delBtn.setAttribute("aria-label", delBtn.title);
-            delBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            row.appendChild(mkSbBtn("×", async () => {
               const res = await apiJson("/api/reading_list/delete", "POST", { id: it.id });
-              if (mySeq !== sbRenderSeq) return;
-              if (res && res.ok === false && res.error) {
-                if (typeof showToast === "function") showToast(String(res.error));
-                return;
-              }
+              if (mySeq !== sbRenderSeq || showSbErr(res)) return;
               renderSidebarPanel("reading");
-            });
-            row.appendChild(delBtn);
+            }, { title: L("Remove from Reading List", "Retirer de la liste de lecture"), aria: true, stop: true }));
             body.appendChild(row);
           });
         } else if (sbTab === "notes") {
@@ -14143,20 +13853,14 @@
           const ta = mk("textarea", "sheet-search");
           ta.rows = 3;
           ta.placeholder = L("Quick Markdown note...", "Note Markdown rapide...");
-          const btn = mk("button", "v3-chip-btn", L("Save Note", "Enregistrer la note"));
-          btn.type = "button";
-          btn.addEventListener("click", async () => {
+          body.appendChild(ta);
+          body.appendChild(mkSbBtn(L("Save Note", "Enregistrer la note"), async () => {
             if (!ta.value.trim()) return;
             await apiJson("/api/notes/create", "POST", { title: ta.value.trim().slice(0, 36), markdown: ta.value });
-            if (mySeq !== sbRenderSeq) return;
-            renderSidebarPanel("notes");
-          });
-          body.appendChild(ta);
-          body.appendChild(btn);
+            if (mySeq === sbRenderSeq) renderSidebarPanel("notes");
+          }));
           const notes = (r && r.notes) || [];
-          if (!notes.length) {
-            body.appendChild(mk("div", "omni-item-sub", L("No notes yet.", "Aucune note pour le moment.")));
-          }
+          if (!notes.length) body.appendChild(mk("div", "omni-item-sub", L("No notes yet.", "Aucune note pour le moment.")));
           notes.forEach((n) => {
             const wrap = mk("div", "");
             const row = mk("div", "omni-item");
@@ -14164,39 +13868,22 @@
             row.setAttribute("aria-expanded", "false");
             const main = mk("div", "omni-item-main");
             main.appendChild(mk("div", "omni-item-title", n.title || L("Untitled Note", "Note sans titre")));
-            if (n.markdown) {
-              main.appendChild(mk("div", "omni-item-sub", String(n.markdown).replace(/\s+/g, " ").slice(0, 80)));
-            }
+            if (n.markdown) main.appendChild(mk("div", "omni-item-sub", String(n.markdown).replace(/\s+/g, " ").slice(0, 80)));
             row.appendChild(main);
             const acts = mk("div", "");
             acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
-            const copyBtn = mk("button", "v3-chip-btn", L("Copy", "Copier"));
-            copyBtn.type = "button";
-            copyBtn.title = L("Copy note", "Copier la note");
-            copyBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            acts.appendChild(mkSbBtn(L("Copy", "Copier"), async () => {
               const text = n.markdown || n.title || "";
               if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
                 await navigator.clipboard.writeText(text).catch(() => {});
               }
               if (typeof showToast === "function") showToast(L("Note copied", "Note copiée"));
-            });
-            acts.appendChild(copyBtn);
-            const delBtn = mk("button", "v3-chip-btn", "×");
-            delBtn.type = "button";
-            delBtn.title = L("Delete note", "Supprimer la note");
-            delBtn.setAttribute("aria-label", delBtn.title);
-            delBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            }, { title: L("Copy note", "Copier la note"), stop: true }));
+            acts.appendChild(mkSbBtn("×", async () => {
               const res = await apiJson("/api/notes/delete", "POST", { id: n.id });
-              if (mySeq !== sbRenderSeq) return;
-              if (res && res.ok === false && res.error) {
-                if (typeof showToast === "function") showToast(String(res.error));
-                return;
-              }
+              if (mySeq !== sbRenderSeq || showSbErr(res)) return;
               renderSidebarPanel("notes");
-            });
-            acts.appendChild(delBtn);
+            }, { title: L("Delete note", "Supprimer la note"), aria: true, stop: true }));
             row.appendChild(acts);
 
             const detail = mk("div", "");
@@ -14204,23 +13891,15 @@
             const editTa = mk("textarea", "sheet-search");
             editTa.rows = 4;
             editTa.value = n.markdown || "";
-            const saveEditBtn = mk("button", "v3-chip-btn", L("Save Changes", "Enregistrer"));
-            saveEditBtn.type = "button";
-            saveEditBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            detail.appendChild(editTa);
+            detail.appendChild(mkSbBtn(L("Save Changes", "Enregistrer"), async () => {
               const nextMd = editTa.value;
               const firstLine = nextMd.trim().split("\n")[0];
               const nextTitle = (firstLine || n.title || L("Untitled Note", "Note sans titre")).slice(0, 36);
               const res = await apiJson("/api/notes/update", "POST", { id: n.id, title: nextTitle, markdown: nextMd });
-              if (mySeq !== sbRenderSeq) return;
-              if (res && res.ok === false && res.error) {
-                if (typeof showToast === "function") showToast(String(res.error));
-                return;
-              }
+              if (mySeq !== sbRenderSeq || showSbErr(res)) return;
               renderSidebarPanel("notes");
-            });
-            detail.appendChild(editTa);
-            detail.appendChild(saveEditBtn);
+            }, { stop: true }));
 
             let openNote = false;
             row.addEventListener("click", () => {
@@ -14236,18 +13915,12 @@
           const r = await apiJson("/api/collections/list");
           if (mySeq !== sbRenderSeq) return;
           body.replaceChildren();
-          const btn = mk("button", "v3-chip-btn", L("+ New Collection", "+ Nouvelle collection"));
-          btn.type = "button";
-          btn.addEventListener("click", async () => {
+          body.appendChild(mkSbBtn(L("+ New Collection", "+ Nouvelle collection"), async () => {
             await apiJson("/api/collections/create", "POST", { title: "Research " + new Date().toLocaleTimeString() });
-            if (mySeq !== sbRenderSeq) return;
-            renderSidebarPanel("collections");
-          });
-          body.appendChild(btn);
+            if (mySeq === sbRenderSeq) renderSidebarPanel("collections");
+          }));
           const cols = (r && r.collections) || [];
-          if (!cols.length) {
-            body.appendChild(mk("div", "omni-item-sub", L("No collections yet.", "Aucune collection pour le moment.")));
-          }
+          if (!cols.length) body.appendChild(mk("div", "omni-item-sub", L("No collections yet.", "Aucune collection pour le moment.")));
           cols.forEach((c) => {
             const wrap = mk("div", "");
             const items = Array.isArray(c.items) ? c.items : [];
@@ -14262,12 +13935,7 @@
             row.appendChild(main);
             const acts = mk("div", "");
             acts.style.cssText = "display:inline-flex;gap:4px;flex-shrink:0;";
-            const addPageBtn = mk("button", "v3-chip-btn", "+");
-            addPageBtn.type = "button";
-            addPageBtn.title = L("Add active tab to collection", "Ajouter l'onglet actif à la collection");
-            addPageBtn.setAttribute("aria-label", addPageBtn.title);
-            addPageBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            acts.appendChild(mkSbBtn("+", async () => {
               const t = typeof getActiveTab === "function" ? getActiveTab() : null;
               if (!t || !t.url) return;
               await apiJson("/api/collections/add_item", "POST", {
@@ -14279,24 +13947,13 @@
               if (mySeq !== sbRenderSeq) return;
               if (c.id) sbExpandedCollections.add(c.id);
               renderSidebarPanel("collections");
-            });
-            acts.appendChild(addPageBtn);
-            const delColBtn = mk("button", "v3-chip-btn", "×");
-            delColBtn.type = "button";
-            delColBtn.title = L("Delete collection", "Supprimer la collection");
-            delColBtn.setAttribute("aria-label", delColBtn.title);
-            delColBtn.addEventListener("click", async (ev) => {
-              ev.stopPropagation();
+            }, { title: L("Add active tab to collection", "Ajouter l'onglet actif à la collection"), aria: true, stop: true }));
+            acts.appendChild(mkSbBtn("×", async () => {
               const res = await apiJson("/api/collections/delete", "POST", { id: c.id });
-              if (mySeq !== sbRenderSeq) return;
-              if (res && res.ok === false && res.error) {
-                if (typeof showToast === "function") showToast(String(res.error));
-                return;
-              }
+              if (mySeq !== sbRenderSeq || showSbErr(res)) return;
               if (c.id) sbExpandedCollections.delete(c.id);
               renderSidebarPanel("collections");
-            });
-            acts.appendChild(delColBtn);
+            }, { title: L("Delete collection", "Supprimer la collection"), aria: true, stop: true }));
             row.appendChild(acts);
 
             const itemsBox = mk("div", "");
@@ -14314,27 +13971,12 @@
                 itemMain.appendChild(mk("div", "omni-item-title", itemTitle));
                 if (itemUrl) itemMain.appendChild(mk("div", "omni-item-sub", itemUrl));
                 itemRow.appendChild(itemMain);
-                if (itemUrl) {
-                  itemRow.addEventListener("click", () => openSidebarUrl(itemUrl, itemTitle, true));
-                }
-                const delItemBtn = mk("button", "v3-chip-btn", "×");
-                delItemBtn.type = "button";
-                delItemBtn.title = L("Remove item", "Retirer l'élément");
-                delItemBtn.setAttribute("aria-label", delItemBtn.title);
-                delItemBtn.addEventListener("click", async (ev) => {
-                  ev.stopPropagation();
-                  const res = await apiJson("/api/collections/remove_item", "POST", {
-                    collection_id: c.id,
-                    item_id: it.id
-                  });
-                  if (mySeq !== sbRenderSeq) return;
-                  if (res && res.ok === false && res.error) {
-                    if (typeof showToast === "function") showToast(String(res.error));
-                    return;
-                  }
+                if (itemUrl) itemRow.addEventListener("click", () => openSidebarUrl(itemUrl, itemTitle, true));
+                itemRow.appendChild(mkSbBtn("×", async () => {
+                  const res = await apiJson("/api/collections/remove_item", "POST", { collection_id: c.id, item_id: it.id });
+                  if (mySeq !== sbRenderSeq || showSbErr(res)) return;
                   renderSidebarPanel("collections");
-                });
-                itemRow.appendChild(delItemBtn);
+                }, { title: L("Remove item", "Retirer l'élément"), aria: true, stop: true }));
                 itemsBox.appendChild(itemRow);
               });
             }
@@ -14389,26 +14031,13 @@
       const total = Number(upd.total_bytes || 0);
       const recv = Number(upd.received_bytes != null ? upd.received_bytes : (upd.bytes_downloaded || 0));
       const speedBps = Number(upd.speed_bps || 0);
-      const pct = (typeof upd.percent === "number" && upd.percent >= 0)
-        ? Math.min(100, Math.max(0, Math.round(upd.percent)))
-        : (total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0);
+      const pct = computeSidebarDownloadPct(upd, total, recv);
       const pctEl = row.querySelector(".sb-dl-pct");
       if (pctEl) pctEl.textContent = pct + "%";
       const fillEl = row.querySelector(".sg-dl-progress-fill");
       if (fillEl) fillEl.style.width = pct + "%";
       const subEl = row.querySelector(".sb-dl-sub");
-      if (subEl) {
-        const parts = [];
-        if (total > 0) parts.push(formatSidebarBytes(recv) + " / " + formatSidebarBytes(total));
-        else if (recv > 0) parts.push(formatSidebarBytes(recv));
-        if (nextPhase === "active" && speedBps > 0) parts.push(formatSidebarBytes(speedBps) + "/s");
-        const etaTxt = (nextPhase === "active" && total > recv && speedBps > 0)
-          ? formatSidebarDownloadEta(total, recv, speedBps)
-          : "";
-        if (etaTxt) parts.push(etaTxt);
-        parts.push(localizeSidebarDownloadState(stStr, false));
-        subEl.textContent = parts.join(" · ");
-      }
+      if (subEl) subEl.textContent = formatSidebarDownloadSub(total, recv, speedBps, stStr, false, nextPhase === "active", false);
       return true;
     }
 
@@ -16898,6 +16527,46 @@
       currentPopoverKind = kind;
       currentPopoverPayload = p;
 
+      const closePopoverNow = () => {
+        if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
+        else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+      };
+      const mkBtn = (cls, text, onClick, opts) => {
+        const b = el("button", cls, text);
+        b.type = "button";
+        if (opts) {
+          if (opts.style) b.style.cssText = opts.style;
+          if (opts.title) {
+            b.title = opts.title;
+            if (opts.ariaLabel) b.setAttribute("aria-label", opts.title);
+          }
+          if (opts.disabled) b.disabled = true;
+          if (opts.id) b.id = opts.id;
+          if (opts.dataset) Object.assign(b.dataset, opts.dataset);
+        }
+        if (typeof onClick === "function") b.addEventListener("click", onClick);
+        return b;
+      };
+      const mkSvgPaths = (paths, strokeWidth, vb) => {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("viewBox", vb || "0 0 24 24");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", strokeWidth || "1.8");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        for (let i = 0; i < paths.length; i++) {
+          const pt = document.createElementNS(ns, "path");
+          pt.setAttribute("d", paths[i]);
+          svg.appendChild(pt);
+        }
+        return svg;
+      };
+      const resolveZoomPct = (obj) => (typeof obj.zoomPct === "number")
+        ? obj.zoomPct
+        : ((typeof obj.zoom_pct === "number") ? obj.zoom_pct : currentZoomPct);
+
       // --- POPOVER: AUTO-UPDATE PROMPT (BOTTOM-RIGHT, WHITE LOADING BAR + HOVER PAUSE) ---
       if (kind === "update_prompt") {
         const card = el("div", "sg-upd-popup");
@@ -16909,39 +16578,25 @@
         logo.style.cssText = "width:28px;height:28px;border-radius:7px;flex-shrink:0;";
         const meta = el("div", "");
         meta.style.cssText = "min-width:0;flex:1;";
-        meta.appendChild(el("div", "sg-pop-title", L(`Singularity v${p.latest_version || ""} available`, `Singularity v${p.latest_version || ""} disponible`)));
-        meta.appendChild(el("div", "sg-pop-sub", L(`Current: v${p.current_version || ""} · Ready to install`, `Actuelle : v${p.current_version || ""} · Prête à installer`)));
-        top.appendChild(logo);
-        top.appendChild(meta);
-        card.appendChild(top);
+        meta.append(
+          el("div", "sg-pop-title", L(`Singularity v${p.latest_version || ""} available`, `Singularity v${p.latest_version || ""} disponible`)),
+          el("div", "sg-pop-sub", L(`Current: v${p.current_version || ""} · Ready to install`, `Actuelle : v${p.current_version || ""} · Prête à installer`))
+        );
+        top.append(logo, meta);
 
         const acts = el("div", "");
         acts.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:nowrap;";
-        const bNow = el("button", "btn-gold", L("Update now", "Mettre à jour maintenant"));
-        bNow.type = "button";
-        bNow.style.cssText = "height:29px;padding:0 11px;font-size:11.5px;white-space:nowrap;";
-        bNow.addEventListener("click", () => sendPopoverAction("update_now", p, true));
-
-        const bLater = el("button", "btn-subtle", L("Later", "Rappeler plus tard"));
-        bLater.type = "button";
-        bLater.style.cssText = "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;";
-        bLater.addEventListener("click", () => sendPopoverAction("update_later", p, true));
-
-        const bIgnore = el("button", "btn-subtle", L("Ignore", "Ignorer"));
-        bIgnore.type = "button";
-        bIgnore.style.cssText = "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;";
-        bIgnore.addEventListener("click", () => sendPopoverAction("update_ignore", { version: p.latest_tag || p.latest_version || "" }, true));
-
-        acts.appendChild(bNow);
-        acts.appendChild(bLater);
-        acts.appendChild(bIgnore);
-        card.appendChild(acts);
+        acts.append(
+          mkBtn("btn-gold", L("Update now", "Mettre à jour maintenant"), () => sendPopoverAction("update_now", p, true), { style: "height:29px;padding:0 11px;font-size:11.5px;white-space:nowrap;" }),
+          mkBtn("btn-subtle", L("Later", "Rappeler plus tard"), () => sendPopoverAction("update_later", p, true), { style: "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;" }),
+          mkBtn("btn-subtle", L("Ignore", "Ignorer"), () => sendPopoverAction("update_ignore", { version: p.latest_tag || p.latest_version || "" }, true), { style: "height:29px;padding:0 9px;font-size:11.5px;white-space:nowrap;" })
+        );
 
         const barTrack = el("div", "sg-upd-bar-track");
         const barFill = el("div", "sg-upd-bar-fill");
         barFill.style.transform = "scaleX(0)";
         barTrack.appendChild(barFill);
-        card.appendChild(barTrack);
+        card.append(top, acts, barTrack);
         closeAllCustomSelectMenus();
         root.replaceChildren(card);
         notifyPopoverPainted(p.__reveal_seq, mySeq);
@@ -16963,8 +16618,7 @@
             card.classList.add("fading-out");
             setTimeout(() => {
               if (!card.isConnected || mySeq !== popoverRenderSeq) return;
-              if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
-              else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+              closePopoverNow();
             }, 260);
             return;
           }
@@ -16980,12 +16634,28 @@
       const footer = el("div", "sg-pop-footer");
       let hasFooter = false;
 
-      const closeBtn = el("button", "sg-dl-act", "✕");
-      closeBtn.type = "button";
-      closeBtn.addEventListener("click", () => {
-        if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
-        else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
-      });
+      const closeBtn = mkBtn("sg-dl-act", "✕", closePopoverNow);
+      const addCtxRow = (label, shortcut, onClick, opts) => {
+        const o = opts || {};
+        const btn = mkBtn(
+          "sg-pctx-row" + (o.disabled ? " disabled" : "") + (o.danger ? " danger" : ""),
+          "",
+          o.disabled ? null : onClick,
+          { disabled: !!o.disabled }
+        );
+        if (o.bare) {
+          btn.appendChild(el("span", "sg-pctx-label", label));
+        } else {
+          const left = el("span", "sg-pctx-left");
+          if (o.iconEl) left.appendChild(o.iconEl);
+          left.appendChild(el("span", "sg-pctx-label", label));
+          btn.appendChild(left);
+        }
+        if (shortcut) btn.appendChild(el("span", "sg-pctx-kbd", shortcut));
+        body.appendChild(btn);
+        return btn;
+      };
+      const addCtxSep = () => body.appendChild(el("div", "sg-pctx-sep"));
 
       // --- POPOVER 1: ADBLOCK SHIELD PER-SITE ---
       if (kind === "adblock") {
@@ -16998,23 +16668,20 @@
         const im = el("img");
         im.src = "/api/logo.png";
         im.style.cssText = "width:16px;height:16px;border-radius:4px;" + (enabled ? "" : "filter:grayscale(1);opacity:0.55;");
-        titleWrap.appendChild(im);
-        titleWrap.appendChild(el("span", "", L("Singularity Shield", "Bouclier Singularity")));
-        header.appendChild(titleWrap);
-        header.appendChild(closeBtn);
+        titleWrap.append(im, el("span", "", L("Singularity Shield", "Bouclier Singularity")));
+        header.append(titleWrap, closeBtn);
 
         const card = el("div", "sg-pop-card");
         const row = el("div", "");
         row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
         const left = el("div", "");
-        left.appendChild(el("div", "sg-dl-name", domain || L("Current site", "Site actuel")));
-        left.appendChild(el("div", "sg-pop-sub", enabled
-          ? L(`${count} ad/tracker(s) blocked on this tab`, `${count} pub(s)/traqueur(s) bloqué(s) sur cet onglet`)
-          : L("Shields are DOWN for this site", "Bouclier désactivé pour ce site")));
-        const tog = el("button", "toggle-pill" + (enabled ? " on" : ""), enabled ? "ON" : "OFF");
-        tog.type = "button";
-        tog.disabled = !domain;
-        tog.addEventListener("click", async () => {
+        left.append(
+          el("div", "sg-dl-name", domain || L("Current site", "Site actuel")),
+          el("div", "sg-pop-sub", enabled
+            ? L(`${count} ad/tracker(s) blocked on this tab`, `${count} pub(s)/traqueur(s) bloqué(s) sur cet onglet`)
+            : L("Shields are DOWN for this site", "Bouclier désactivé pour ce site"))
+        );
+        const tog = mkBtn("toggle-pill" + (enabled ? " on" : ""), enabled ? "ON" : "OFF", async () => {
           enabled = !enabled;
           tog.classList.toggle("on", enabled);
           tog.textContent = enabled ? "ON" : "OFF";
@@ -17022,9 +16689,8 @@
           im.style.opacity = enabled ? "1" : "0.55";
           const r = await apiPost("/api/adblock/site_toggle", { domain, enabled }).then(x => x.json()).catch(() => ({}));
           sendPopoverAction("adblock_toggled", { domain, enabled, disabled_domains: r.disabled_domains || null }, false);
-        });
-        row.appendChild(left);
-        row.appendChild(tog);
+        }, { disabled: !domain });
+        row.append(left, tog);
         card.appendChild(row);
         body.appendChild(card);
 
@@ -17032,10 +16698,10 @@
         if (domain) {
           const advWrap = el("div", "sg-pop-card");
           advWrap.style.cssText = "padding:8px 10px;display:flex;flex-direction:column;gap:8px;";
-          const advBtn = el("button", "btn-subtle", L("▸ Advanced controls for this site", "▸ Contrôles avancés pour ce site"));
-          advBtn.type = "button";
-          advBtn.id = "sg-adblock-adv-toggle";
-          advBtn.style.cssText = "width:100%;text-align:left;height:28px;padding:0 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;";
+          const advBtn = mkBtn("btn-subtle", L("▸ Advanced controls for this site", "▸ Contrôles avancés pour ce site"), null, {
+            id: "sg-adblock-adv-toggle",
+            style: "width:100%;text-align:left;height:28px;padding:0 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;"
+          });
 
           const advPanel = el("div", "");
           advPanel.id = "sg-adblock-adv-panel";
@@ -17063,9 +16729,7 @@
             const r = el("div", "");
             r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
             r.appendChild(el("span", "sg-dl-meta", labelText));
-            const btn = el("button", "toggle-pill", "OFF");
-            btn.type = "button";
-            btn.addEventListener("click", () => {
+            const btn = mkBtn("toggle-pill", "OFF", () => {
               const next = !btn.classList.contains("on");
               btn.classList.toggle("on", next);
               btn.textContent = next ? "ON" : "OFF";
@@ -17077,9 +16741,7 @@
 
           const saveSitePolicyPatch = async (patch) => {
             advStatus.textContent = L("Saving…", "Enregistrement…");
-            const res = await apiPost("/api/shields/site_policy", Object.assign({ site: domain }, patch))
-              .then(x => x.json())
-              .catch(() => ({ ok: false }));
+            const res = await apiPost("/api/shields/site_policy", Object.assign({ site: domain }, patch)).then(x => x.json()).catch(() => ({ ok: false }));
             advStatus.textContent = res && res.ok !== false
               ? L("Saved — reload tab to apply", "Enregistré — rechargez l'onglet pour appliquer")
               : L("Failed to save site policy", "Échec d'enregistrement");
@@ -17103,33 +16765,17 @@
             ["allow_all", L("Allow all", "Tout autoriser")]
           ], (v) => saveSitePolicyPatch({ cookie_level: v }));
 
-          const scriptsRow = makeToggleRow(L("Block scripts", "Bloquer scripts"), (v) =>
-            saveSitePolicyPatch({ block_all_scripts: v })
-          );
-          const forgetRow = makeToggleRow(L("Forgetful browsing", "Navigation oublieuse"), (v) =>
-            saveSitePolicyPatch({ forgetful_browsing: v })
-          );
+          const scriptsRow = makeToggleRow(L("Block scripts", "Bloquer scripts"), (v) => saveSitePolicyPatch({ block_all_scripts: v }));
+          const forgetRow = makeToggleRow(L("Forgetful browsing", "Navigation oublieuse"), (v) => saveSitePolicyPatch({ forgetful_browsing: v }));
 
-          advPanel.appendChild(adRow.row);
-          advPanel.appendChild(fpRow.row);
-          advPanel.appendChild(ckRow.row);
-          advPanel.appendChild(scriptsRow.row);
-          advPanel.appendChild(forgetRow.row);
-          advPanel.appendChild(advStatus);
+          advPanel.append(adRow.row, fpRow.row, ckRow.row, scriptsRow.row, forgetRow.row, advStatus);
 
           let advLoaded = false;
           let advLoading = false;
-          const normAd = (v) => {
-            const s = String(v || "standard").toLowerCase();
+          const normLvl = (v, hi, def) => {
+            const s = String(v || def).toLowerCase();
             if (s === "off" || s === "disabled") return "disabled";
-            if (s === "aggressive") return "aggressive";
-            return "standard";
-          };
-          const normFp = (v) => {
-            const s = String(v || "standard").toLowerCase();
-            if (s === "off" || s === "disabled") return "disabled";
-            if (s === "strict") return "strict";
-            return "standard";
+            return s === hi ? hi : def;
           };
           const normCk = (v) => {
             const s = String(v || "block_third_party").toLowerCase();
@@ -17142,15 +16788,13 @@
             if (advLoaded || advLoading) return;
             advLoading = true;
             try {
-              const res = await apiFetch(`/api/shields/site_policy?site=${encodeURIComponent(domain)}`)
-                .then(x => x.json())
-                .catch(() => null);
+              const res = await apiFetch(`/api/shields/site_policy?site=${encodeURIComponent(domain)}`).then(x => x.json()).catch(() => null);
               if (mySeq !== popoverRenderSeq) return;
               const pol = res && res.policy ? res.policy : null;
               if (!pol) return;
               advLoaded = true;
-              adRow.select.value = normAd(pol.adblock_level);
-              fpRow.select.value = normFp(pol.fingerprint_level);
+              adRow.select.value = normLvl(pol.adblock_level, "aggressive", "standard");
+              fpRow.select.value = normLvl(pol.fingerprint_level, "strict", "standard");
               ckRow.select.value = normCk(pol.cookie_level);
               if (typeof window.__sgRefreshSelect === "function") {
                 window.__sgRefreshSelect(adRow.select);
@@ -17178,8 +16822,7 @@
             if (advOpen) loadSitePolicy();
           });
 
-          advWrap.appendChild(advBtn);
-          advWrap.appendChild(advPanel);
+          advWrap.append(advBtn, advPanel);
           body.appendChild(advWrap);
         }
 
@@ -17196,29 +16839,19 @@
         }
 
         hasFooter = true;
-        const reloadBtn = el("button", "btn-gold", L("Reload page", "Recharger la page"));
-        reloadBtn.type = "button";
-        reloadBtn.style.cssText = "height:28px;padding:0 12px;font-size:11.5px;";
-        reloadBtn.addEventListener("click", () => sendPopoverAction("reload_active_tab", {}, true));
-        const settingsBtn = el("button", "btn-subtle", L("Shield settings", "Réglages"));
-        settingsBtn.type = "button";
-        settingsBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
-        settingsBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
-        footer.appendChild(settingsBtn);
-        footer.appendChild(reloadBtn);
+        footer.append(
+          mkBtn("btn-subtle", L("Shield settings", "Réglages"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true), { style: "height:28px;padding:0 10px;font-size:11.5px;" }),
+          mkBtn("btn-gold", L("Reload page", "Recharger la page"), () => sendPopoverAction("reload_active_tab", {}, true), { style: "height:28px;padding:0 12px;font-size:11.5px;" })
+        );
       }
 
       // --- POPOVER 2: PASSWORD SAVE PROMPT ("Oui" / "Non ▾ Jamais") ---
       else if (kind === "password_save") {
         const isUpdatePrompt = !!p.is_update;
-        header.appendChild(el(
-          "div",
-          "sg-pop-title",
-          isUpdatePrompt
-            ? L("Update password?", "Mettre à jour le mot de passe ?")
-            : L("Save this password?", "Voulez-vous enregistrer ce mot de passe ?")
-        ));
-        header.appendChild(closeBtn);
+        header.append(
+          el("div", "sg-pop-title", isUpdatePrompt ? L("Update password?", "Mettre à jour le mot de passe ?") : L("Save this password?", "Voulez-vous enregistrer ce mot de passe ?")),
+          closeBtn
+        );
 
         if (Number(p.dismiss_count || 0) >= 6 || p.suggest_never) {
           body.appendChild(el("div", "sg-pw-hint-banner", L(
@@ -17241,30 +16874,20 @@
         passInp.style.flex = "1";
         passInp.value = String(p.password || "");
         if (!passInp.value && p.prompt_id) {
-          const dotsLen = Math.min(Math.max(Number(p.password_len || 8), 4), 24);
-          passInp.placeholder = "•".repeat(dotsLen);
+          passInp.placeholder = "•".repeat(Math.min(Math.max(Number(p.password_len || 8), 4), 24));
         }
-        const eyeBtn = el("button", "btn-subtle", "👁");
-        eyeBtn.type = "button";
-        eyeBtn.style.cssText = "height:34px;padding:0 10px;";
-        eyeBtn.title = L("Show / hide password", "Afficher / masquer le mot de passe");
-        eyeBtn.addEventListener("click", async () => {
+        const eyeBtn = mkBtn("btn-subtle", "👁", async () => {
           if (passInp.type === "password") {
             if (!passInp.value && p.prompt_id) {
-              const rev = await apiPost("/api/vault/prompt_reveal", {
-                prompt_id: p.prompt_id
-              }).then(x => x.json()).catch(() => ({ ok: false }));
-              if (rev && rev.ok && typeof rev.password === "string") {
-                passInp.value = rev.password;
-              }
+              const rev = await apiPost("/api/vault/prompt_reveal", { prompt_id: p.prompt_id }).then(x => x.json()).catch(() => ({ ok: false }));
+              if (rev && rev.ok && typeof rev.password === "string") passInp.value = rev.password;
             }
             passInp.type = "text";
           } else {
             passInp.type = "password";
           }
-        });
-        passRow.appendChild(passInp);
-        passRow.appendChild(eyeBtn);
+        }, { style: "height:34px;padding:0 10px;", title: L("Show / hide password", "Afficher / masquer le mot de passe") });
+        passRow.append(passInp, eyeBtn);
         body.appendChild(passRow);
 
         const statusLine = el("div", "sg-pop-sub", "");
@@ -17290,9 +16913,7 @@
         });
 
         shell.addEventListener("pointerdown", (ev) => {
-          if (dropMenu.classList.contains("open") && !splitWrap.contains(ev.target)) {
-            closeDropMenu();
-          }
+          if (dropMenu.classList.contains("open") && !splitWrap.contains(ev.target)) closeDropMenu();
         });
 
         const onDropMenuEscape = (ev) => {
@@ -17305,24 +16926,20 @@
             if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
             ev.stopPropagation();
             closeDropMenu();
-            return;
           }
         };
         document.addEventListener("keydown", onDropMenuEscape, true);
         if (typeof registerPopoverCleanup === "function") {
-          registerPopoverCleanup(() => {
-            document.removeEventListener("keydown", onDropMenuEscape, true);
-          });
+          registerPopoverCleanup(() => document.removeEventListener("keydown", onDropMenuEscape, true));
         }
 
         let decisionInFlight = false;
+        const setDecisionDisabled = (v) => { noBtn.disabled = v; neverBtn.disabled = v; yesBtn.disabled = v; };
         const commitDecision = async (decision) => {
           if (decisionInFlight) return;
           closeDropMenu();
           decisionInFlight = true;
-          noBtn.disabled = true;
-          neverBtn.disabled = true;
-          yesBtn.disabled = true;
+          setDecisionDisabled(true);
           let r = { ok: false };
           try {
             r = await apiPost("/api/vault/save_prompt_decision", {
@@ -17339,24 +16956,16 @@
           }
           if (decision === "save" && r && r.locked) {
             decisionInFlight = false;
-            noBtn.disabled = false;
-            neverBtn.disabled = false;
-            yesBtn.disabled = false;
+            setDecisionDisabled(false);
             statusLine.style.color = "var(--gold-bright)";
             statusLine.textContent = L("Vault is locked — unlock it in Settings > Passwords.", "Coffre verrouillé — déverrouillez-le dans Paramètres > Coffre-fort.");
-            const unlockBtn = el("button", "btn-gold", L("Unlock Vault", "Déverrouiller le coffre"));
-            unlockBtn.type = "button";
-            unlockBtn.style.cssText = "height:26px;margin-top:4px;font-size:11px;";
-            unlockBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
             statusLine.appendChild(document.createElement("br"));
-            statusLine.appendChild(unlockBtn);
+            statusLine.appendChild(mkBtn("btn-gold", L("Unlock Vault", "Déverrouiller le coffre"), () => sendPopoverAction("open_settings", { section: "vault" }, true), { style: "height:26px;margin-top:4px;font-size:11px;" }));
             return;
           }
           if (decision === "save" && (!r || r.ok === false || r.error)) {
             decisionInFlight = false;
-            noBtn.disabled = false;
-            neverBtn.disabled = false;
-            yesBtn.disabled = false;
+            setDecisionDisabled(false);
             statusLine.style.color = "var(--danger, #f87171)";
             statusLine.textContent = (r && r.error)
               ? String(r.error)
@@ -17368,11 +16977,7 @@
 
         noBtn.addEventListener("click", () => commitDecision("dismiss"));
         neverBtn.addEventListener("click", () => commitDecision("never"));
-
-        const yesBtn = el("button", "btn-gold", isUpdatePrompt ? L("Update", "Mettre à jour") : L("Yes", "Oui"));
-        yesBtn.type = "button";
-        yesBtn.style.cssText = "height:31px;padding:0 18px;";
-        yesBtn.addEventListener("click", () => commitDecision("save"));
+        const yesBtn = mkBtn("btn-gold", isUpdatePrompt ? L("Update", "Mettre à jour") : L("Yes", "Oui"), () => commitDecision("save"), { style: "height:31px;padding:0 18px;" });
 
         splitWrap.appendChild(noBtn);
         splitWrap.appendChild(arrowBtn);
@@ -17395,16 +17000,14 @@
         body.appendChild(el("div", "sg-pop-sub", L("Folder / Group", "Dossier / Groupe")));
         const folderSel = el("select", "engine-pill-select");
         folderSel.style.width = "100%";
-        const optRoot = document.createElement("option");
-        optRoot.value = "bookmark_bar";
-        optRoot.textContent = L("Bookmarks bar", "Barre de favoris");
-        folderSel.appendChild(optRoot);
-        (p.folders || []).forEach(f => {
+        const appendOpt = (val, lbl) => {
           const o = document.createElement("option");
-          o.value = f.id;
-          o.textContent = f.title;
+          o.value = val;
+          o.textContent = lbl;
           folderSel.appendChild(o);
-        });
+        };
+        appendOpt("bookmark_bar", L("Bookmarks bar", "Barre de favoris"));
+        (p.folders || []).forEach(f => appendOpt(f.id, f.title));
         if (p.parent_id && Array.from(folderSel.options).some(o => o.value === p.parent_id)) {
           folderSel.value = p.parent_id;
         } else {
@@ -17417,58 +17020,47 @@
         const newFolderInp = el("input", "text-field");
         newFolderInp.style.flex = "1";
         newFolderInp.placeholder = L("New folder (e.g. YouTube, Spotify)...", "Nouveau dossier (ex. YouTube, Spotify)...");
-        const addFolderBtn = el("button", "btn-subtle", "+ " + L("Folder", "Dossier"));
-        addFolderBtn.type = "button";
-        addFolderBtn.addEventListener("click", async () => {
+        const addFolderBtn = mkBtn("btn-subtle", "+ " + L("Folder", "Dossier"), async () => {
           const fn = (newFolderInp.value || "").trim();
           if (!fn) return;
           const res = await apiPost("/api/bookmarks/add", { kind: "folder", parent_id: "bookmark_bar", title: fn }).then(x => x.json()).catch(() => null);
           const fid = (res && (res.id || (res.node && res.node.id))) || "";
           if (fid) {
-            const o = document.createElement("option");
-            o.value = fid;
-            o.textContent = fn;
-            folderSel.appendChild(o);
+            appendOpt(fid, fn);
             folderSel.value = fid;
             newFolderInp.value = "";
             if (window.__sgRefreshSelect) window.__sgRefreshSelect(folderSel);
           }
         });
-        newFolderRow.appendChild(newFolderInp);
-        newFolderRow.appendChild(addFolderBtn);
+        newFolderRow.append(newFolderInp, addFolderBtn);
         body.appendChild(newFolderRow);
 
         hasFooter = true;
-        const delBtn = el("button", "btn-subtle btn-danger", L("Remove", "Supprimer"));
-        delBtn.type = "button";
-        delBtn.addEventListener("click", async () => {
-          if (p.id) await apiPost("/api/bookmarks/delete", { id: p.id }).catch(() => {});
-          else await apiPost("/api/bookmarks/toggle", { url: p.url, title: p.title }).catch(() => {});
-          sendPopoverAction("bookmark_deleted", { id: p.id, url: p.url }, true);
-        });
-        const doneBtn = el("button", "btn-gold", L("Done", "Terminé"));
-        doneBtn.type = "button";
-        doneBtn.addEventListener("click", async () => {
-          const newTitle = (titleInp.value || "").trim() || p.url;
-          const targetFolder = folderSel.value || "bookmark_bar";
-          if (p.id) {
-            await apiPost("/api/bookmarks/update", { id: p.id, title: newTitle, url: p.url }).catch(() => {});
-            if (targetFolder && targetFolder !== (p.parent_id || "")) {
-              await apiPost("/api/bookmarks/move", { id: p.id, parent_id: targetFolder }).catch(() => {});
+        footer.append(
+          mkBtn("btn-subtle btn-danger", L("Remove", "Supprimer"), async () => {
+            if (p.id) await apiPost("/api/bookmarks/delete", { id: p.id }).catch(() => {});
+            else await apiPost("/api/bookmarks/toggle", { url: p.url, title: p.title }).catch(() => {});
+            sendPopoverAction("bookmark_deleted", { id: p.id, url: p.url }, true);
+          }),
+          mkBtn("btn-gold", L("Done", "Terminé"), async () => {
+            const newTitle = (titleInp.value || "").trim() || p.url;
+            const targetFolder = folderSel.value || "bookmark_bar";
+            if (p.id) {
+              await apiPost("/api/bookmarks/update", { id: p.id, title: newTitle, url: p.url }).catch(() => {});
+              if (targetFolder && targetFolder !== (p.parent_id || "")) {
+                await apiPost("/api/bookmarks/move", { id: p.id, parent_id: targetFolder }).catch(() => {});
+              }
+            } else {
+              await apiPost("/api/bookmarks/add", { title: newTitle, url: p.url, parent_id: targetFolder }).catch(() => {});
             }
-          } else {
-            await apiPost("/api/bookmarks/add", { title: newTitle, url: p.url, parent_id: targetFolder }).catch(() => {});
-          }
-          sendPopoverAction("bookmark_saved", { url: p.url, title: newTitle, folder: targetFolder }, true);
-        });
-        footer.appendChild(delBtn);
-        footer.appendChild(doneBtn);
+            sendPopoverAction("bookmark_saved", { url: p.url, title: newTitle, folder: targetFolder }, true);
+          })
+        );
       }
 
       // --- POPOVER 4: BOOKMARK FOLDER & OVERFLOW (`»`) ---
       else if (kind === "bookmark_folder" || kind === "bookmark_overflow") {
-        header.appendChild(el("div", "sg-pop-title", kind === "bookmark_folder" ? (p.title || L("Folder", "Dossier")) : L("More bookmarks", "Autres favoris")));
-        header.appendChild(closeBtn);
+        header.append(el("div", "sg-pop-title", kind === "bookmark_folder" ? (p.title || L("Folder", "Dossier")) : L("More bookmarks", "Autres favoris")), closeBtn);
         const items = Array.isArray(p.children) ? p.children : (Array.isArray(p.items) ? p.items : []);
         if (!items.length) {
           body.appendChild(el("div", "sg-pop-sub", L("Empty folder", "Dossier vide")));
@@ -17484,14 +17076,11 @@
                 return;
               }
               if (!n.url) return;
-              const btn = el("button", "sg-pop-item");
-              btn.type = "button";
+              const btn = mkBtn("sg-pop-item", "", () => sendPopoverAction("navigate", { url: n.url, title: n.title }, true));
               btn.style.paddingLeft = (10 + depth * 10) + "px";
               const left = el("span", "sg-pop-item-left");
-              left.appendChild(createBookmarkIconNode(n.url));
-              left.appendChild(el("span", "sg-pop-item-label", n.title || n.url));
+              left.append(createBookmarkIconNode(n.url), el("span", "sg-pop-item-label", n.title || n.url));
               btn.appendChild(left);
-              btn.addEventListener("click", () => sendPopoverAction("navigate", { url: n.url, title: n.title }, true));
               body.appendChild(btn);
             });
           };
@@ -17501,8 +17090,7 @@
 
       // --- POPOVER 5: EXTENSIONS MENU (PUZZLE 🧩 BRAVE/CHROME STYLE) ---
       else if (kind === "extensions") {
-        header.appendChild(el("div", "sg-pop-title", L("Extensions", "Extensions")));
-        header.appendChild(closeBtn);
+        header.append(el("div", "sg-pop-title", L("Extensions", "Extensions")), closeBtn);
         const seedList = Array.isArray(p.installed) ? p.installed : [];
         const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ installed: [] }));
         if (mySeq !== popoverRenderSeq) return;
@@ -17514,9 +17102,7 @@
           list.forEach(ext => {
             const row = el("div", "sg-pop-card");
             row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;";
-            const left = el("button", "sg-pop-item");
-            left.type = "button";
-            left.style.cssText = "padding:2px 4px;flex:1;";
+            const left = mkBtn("sg-pop-item", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true), { style: "padding:2px 4px;flex:1;" });
             const ic = el("span", "sg-pop-item-left");
             if (ext.has_icon) {
               const im = el("img");
@@ -17530,109 +17116,53 @@
             }
             ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
             left.appendChild(ic);
-            left.addEventListener("click", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true));
 
             const ctrls = el("div", "");
             ctrls.style.cssText = "display:inline-flex;align-items:center;gap:4px;flex-shrink:0;";
-
-            const pinBtn = el("button", "sg-dl-act" + (ext.pinned ? " active" : ""), "📌");
-            pinBtn.type = "button";
-            pinBtn.title = ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre");
-            pinBtn.addEventListener("click", async () => {
-              const nextPinned = !ext.pinned;
-              ext.pinned = nextPinned;
-              await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
-              sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
-              if (mySeq !== popoverRenderSeq) return;
-              renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
-            });
-
-            const moreBtn = el("button", "sg-dl-act", "⋮");
-            moreBtn.type = "button";
-            moreBtn.title = L("More actions", "Plus d'actions");
-
             const subMenu = el("div", "sg-pop-submenu");
             if (ext.options_path) {
-              const bOpt = el("button", "sg-pop-item", L("Options", "Options"));
-              bOpt.type = "button";
-              bOpt.addEventListener("click", () => sendPopoverAction("open_extension_options", { ext_id: ext.id }, true));
-              subMenu.appendChild(bOpt);
+              subMenu.appendChild(mkBtn("sg-pop-item", L("Options", "Options"), () => sendPopoverAction("open_extension_options", { ext_id: ext.id }, true)));
             }
-            const bManage = el("button", "sg-pop-item", L("Manage & Permissions", "Gérer & Autorisations"));
-            bManage.type = "button";
-            bManage.addEventListener("click", () => sendPopoverAction("open_settings", { section: "extensions" }, true));
-            subMenu.appendChild(bManage);
-
-            const bReload = el("button", "sg-pop-item", L("Reload extension", "Recharger l'extension"));
-            bReload.type = "button";
-            bReload.addEventListener("click", () => sendPopoverAction("reload_extension", { ext_id: ext.id, name: ext.name }, true));
-            subMenu.appendChild(bReload);
-
-            const bRem = el("button", "sg-pop-item danger", L("Remove from Singularity", "Supprimer de Singularity"));
-            bRem.type = "button";
-            bRem.addEventListener("click", () => sendPopoverAction("remove_extension", { ext_id: ext.id }, true));
-            subMenu.appendChild(bRem);
-
-            moreBtn.addEventListener("click", () => subMenu.classList.toggle("open"));
-
-            ctrls.appendChild(pinBtn);
-            ctrls.appendChild(moreBtn);
-            row.appendChild(left);
-            row.appendChild(ctrls);
-            body.appendChild(row);
-            body.appendChild(subMenu);
+            subMenu.append(
+              mkBtn("sg-pop-item", L("Manage & Permissions", "Gérer & Autorisations"), () => sendPopoverAction("open_settings", { section: "extensions" }, true)),
+              mkBtn("sg-pop-item", L("Reload extension", "Recharger l'extension"), () => sendPopoverAction("reload_extension", { ext_id: ext.id, name: ext.name }, true)),
+              mkBtn("sg-pop-item danger", L("Remove from Singularity", "Supprimer de Singularity"), () => sendPopoverAction("remove_extension", { ext_id: ext.id }, true))
+            );
+            ctrls.append(
+              mkBtn("sg-dl-act" + (ext.pinned ? " active" : ""), "📌", async () => {
+                const nextPinned = !ext.pinned;
+                ext.pinned = nextPinned;
+                await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
+                sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
+                if (mySeq === popoverRenderSeq) renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
+              }, { title: ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre") }),
+              mkBtn("sg-dl-act", "⋮", () => subMenu.classList.toggle("open"), { title: L("More actions", "Plus d'actions") })
+            );
+            row.append(left, ctrls);
+            body.append(row, subMenu);
           });
         }
         hasFooter = true;
-        const mng = el("button", "sg-pop-item", L("Manage extensions", "Gérer les extensions"));
-        mng.type = "button";
-        mng.addEventListener("click", () => sendPopoverAction("open_settings", { section: "extensions" }, true));
-        footer.appendChild(mng);
+        footer.appendChild(mkBtn("sg-pop-item", L("Manage extensions", "Gérer les extensions"), () => sendPopoverAction("open_settings", { section: "extensions" }, true)));
       }
 
       // --- POPOVER 6: DOWNLOADS (BRAVE-STYLE DARK OLED UI) ---
       else if (kind === "downloads") {
-        const SVG_NS = "http://www.w3.org/2000/svg";
-        const mkDlSvg = (paths, vb) => {
-          const svg = document.createElementNS(SVG_NS, "svg");
-          svg.setAttribute("viewBox", vb || "0 0 24 24");
-          svg.setAttribute("fill", "none");
-          svg.setAttribute("stroke", "currentColor");
-          svg.setAttribute("stroke-width", "1.8");
-          svg.setAttribute("stroke-linecap", "round");
-          svg.setAttribute("stroke-linejoin", "round");
-          for (let i = 0; i < paths.length; i++) {
-            const pt = document.createElementNS(SVG_NS, "path");
-            pt.setAttribute("d", paths[i]);
-            svg.appendChild(pt);
-          }
-          return svg;
-        };
-        const dlTypeMeta = (filename) => {
-          const ext = String(filename || "").toLowerCase().split(".").pop() || "";
-          if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "odt", "epub"].includes(ext)) {
-            return { cls: "ico-doc", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"] };
-          }
-          if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico"].includes(ext)) {
-            return { cls: "ico-img", paths: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "M21 15l-5-5L5 21"] };
-          }
-          if (["mp4", "mkv", "webm", "mov", "avi", "m4v"].includes(ext)) {
-            return { cls: "ico-vid", paths: ["M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M10 9l5 3-5 3V9z"] };
-          }
-          if (["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"].includes(ext)) {
-            return { cls: "ico-aud", paths: ["M9 18V5l12-2v13", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"] };
-          }
-          if (["zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst", "iso"].includes(ext)) {
-            return { cls: "ico-arc", paths: ["M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8", "M3 8l2-5h14l2 5", "M10 12h4"] };
-          }
-          if (["exe", "msi", "msix", "dmg", "pkg", "deb", "rpm", "appimage", "apk"].includes(ext)) {
-            return { cls: "ico-app", paths: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"] };
-          }
-          return { cls: "ico-bin", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6"] };
-        };
+        const mkDlSvg = (paths, vb) => mkSvgPaths(paths, "1.8", vb);
+        const DL_GROUPS = [
+          [["pdf","doc","docx","xls","xlsx","ppt","pptx","txt","md","csv","rtf","odt","epub"], { cls: "ico-doc", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"] }],
+          [["png","jpg","jpeg","gif","webp","svg","bmp","avif","ico"], { cls: "ico-img", paths: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "M21 15l-5-5L5 21"] }],
+          [["mp4","mkv","webm","mov","avi","m4v"], { cls: "ico-vid", paths: ["M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M10 9l5 3-5 3V9z"] }],
+          [["mp3","wav","flac","ogg","m4a","aac","opus"], { cls: "ico-aud", paths: ["M9 18V5l12-2v13", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"] }],
+          [["zip","rar","7z","tar","gz","xz","bz2","zst","iso"], { cls: "ico-arc", paths: ["M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8", "M3 8l2-5h14l2 5", "M10 12h4"] }],
+          [["exe","msi","msix","dmg","pkg","deb","rpm","appimage","apk"], { cls: "ico-app", paths: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"] }]
+        ];
+        const DL_EXT_MAP = new Map();
+        for (const [exts, meta] of DL_GROUPS) for (const ex of exts) DL_EXT_MAP.set(ex, meta);
+        const DL_BIN_META = { cls: "ico-bin", paths: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6"] };
+        const dlTypeMeta = (filename) => DL_EXT_MAP.get(String(filename || "").toLowerCase().split(".").pop() || "") || DL_BIN_META;
         const notifyDlToast = (message) => {
-          if (!message) return;
-          sendPopoverAction("show_toast", { message: String(message) }, false);
+          if (message) sendPopoverAction("show_toast", { message: String(message) }, false);
         };
         const postDlAction = async (payload) => {
           try {
@@ -17648,53 +17178,34 @@
           const empty = el("div", "sg-dl-empty");
           const ico = el("div", "sg-dl-empty-ico");
           ico.appendChild(mkDlSvg(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
-          empty.appendChild(ico);
-          empty.appendChild(el("div", "", L("No recent downloads", "Aucun téléchargement récent")));
+          empty.append(ico, el("div", "", L("No recent downloads", "Aucun téléchargement récent")));
           listHost.appendChild(empty);
         };
 
         header.appendChild(el("div", "sg-pop-title", L("Downloads", "Téléchargements")));
         const headRight = el("div", "sg-dl-head-actions");
-
-        const openDirBtn = el("button", "sg-dl-head-btn");
-        openDirBtn.type = "button";
-        openDirBtn.title = L("Open downloads folder", "Ouvrir le dossier des téléchargements");
-        openDirBtn.setAttribute("aria-label", openDirBtn.title);
-        openDirBtn.appendChild(mkDlSvg(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"]));
-        openDirBtn.addEventListener("click", async () => {
-          const { httpOk, data } = await postDlAction({ action: "open_folder" });
-          if (!httpOk || data.ok === false) {
-            notifyDlToast(data.error || L("Unable to open Downloads folder.", "Impossible d'ouvrir le dossier Téléchargements."));
-          }
-        });
-        headRight.appendChild(openDirBtn);
-
         const listEl = el("div", "sg-dl-list");
 
-        const clrBtn = el("button", "sg-dl-head-btn");
-        clrBtn.type = "button";
-        clrBtn.title = L("Clear completed downloads", "Effacer les téléchargements terminés");
-        clrBtn.setAttribute("aria-label", clrBtn.title);
-        clrBtn.appendChild(mkDlSvg(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"]));
-        clrBtn.addEventListener("click", async () => {
+        const openDirBtn = mkBtn("sg-dl-head-btn", "", async () => {
+          const { httpOk, data } = await postDlAction({ action: "open_folder" });
+          if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to open Downloads folder.", "Impossible d'ouvrir le dossier Téléchargements."));
+        }, { title: L("Open downloads folder", "Ouvrir le dossier des téléchargements"), ariaLabel: true });
+        openDirBtn.appendChild(mkDlSvg(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"]));
+
+        const clrBtn = mkBtn("sg-dl-head-btn", "", async () => {
           const { httpOk, data } = await postDlAction({ action: "clear_completed" });
           if (!httpOk || data.ok === false) {
             notifyDlToast(data.error || L("Unable to clear downloads.", "Impossible d'effacer les téléchargements."));
             return;
           }
-          // Surgically remove finished cards in-place without regenerating the popover.
-          const cards = listEl.querySelectorAll(".sg-dl-card");
-          cards.forEach((c) => {
-            if (c.dataset.dlPhase !== "active" && c.dataset.dlPhase !== "paused") {
-              c.remove();
-            }
+          listEl.querySelectorAll(".sg-dl-card").forEach((c) => {
+            if (c.dataset.dlPhase !== "active" && c.dataset.dlPhase !== "paused") c.remove();
           });
-          if (!listEl.querySelector(".sg-dl-card")) {
-            renderEmptyState(listEl);
-          }
-        });
-        headRight.appendChild(clrBtn);
-        headRight.appendChild(closeBtn);
+          if (!listEl.querySelector(".sg-dl-card")) renderEmptyState(listEl);
+        }, { title: L("Clear completed downloads", "Effacer les téléchargements terminés"), ariaLabel: true });
+        clrBtn.appendChild(mkDlSvg(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"]));
+
+        headRight.append(openDirBtn, clrBtn, closeBtn);
         header.appendChild(headRight);
 
         const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
@@ -17705,15 +17216,15 @@
           return (bt - at) || (Number(b.created_at_unix || 0) - Number(a.created_at_unix || 0)) || (Number(b.id || 0) - Number(a.id || 0));
         });
 
-        const localizeState = (stStr, missing) => {
-          if (missing) return L("Deleted", "Supprimé");
-          if (stStr === "completed") return L("Completed", "Terminé");
-          if (stStr === "paused") return L("Paused", "En pause");
-          if (stStr === "canceled" || stStr === "cancelled") return L("Canceled", "Annulé");
-          if (stStr === "failed") return L("Failed", "Échec");
-          if (stStr === "queued") return L("Queued", "En attente");
-          return L("Downloading", "Téléchargement");
+        const dlStateMap = {
+          completed: L("Completed", "Terminé"),
+          paused: L("Paused", "En pause"),
+          canceled: L("Canceled", "Annulé"),
+          cancelled: L("Canceled", "Annulé"),
+          failed: L("Failed", "Échec"),
+          queued: L("Queued", "En attente")
         };
+        const localizeState = (stStr, missing) => missing ? L("Deleted", "Supprimé") : (dlStateMap[stStr] || L("Downloading", "Téléchargement"));
 
         if (!records.length) {
           renderEmptyState(listEl);
@@ -17745,9 +17256,7 @@
             const pct = (typeof d.percent === "number" && d.percent >= 0)
               ? Math.min(100, Math.max(0, Math.round(d.percent)))
               : (d.total_bytes > 0 ? Math.min(100, Math.round((Number(d.received_bytes || 0) / Number(d.total_bytes)) * 100)) : 0);
-            if (isActive || isPaused) {
-              titleRow.appendChild(el("span", "sg-dl-pct", pct + "%"));
-            }
+            if (isActive || isPaused) titleRow.appendChild(el("span", "sg-dl-pct", pct + "%"));
             main.appendChild(titleRow);
 
             const totalBytes = Number(d.total_bytes || 0);
@@ -17775,48 +17284,31 @@
               const { httpOk, data } = await postDlAction({ id: d.id, action: "open" });
               if (data && data.blocked_executable) {
                 await postDlAction({ id: d.id, action: "reveal" });
-                notifyDlToast(L(
-                  "Executable opened in folder for safety",
-                  "Fichier exécutable ouvert dans le dossier par sécurité"
-                ));
+                notifyDlToast(L("Executable opened in folder for safety", "Fichier exécutable ouvert dans le dossier par sécurité"));
                 return;
               }
-              if (!httpOk || data.ok === false) {
-                notifyDlToast(data.error || L("Unable to open file.", "Impossible d'ouvrir le fichier."));
-              }
+              if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to open file.", "Impossible d'ouvrir le fichier."));
             };
             const runReveal = async () => {
               const { httpOk, data } = await postDlAction({ id: d.id, action: "reveal" });
-              if (!httpOk || data.ok === false) {
-                notifyDlToast(data.error || L("Unable to show file in folder.", "Impossible d'afficher le fichier dans le dossier."));
-              }
+              if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to show file in folder.", "Impossible d'afficher le fichier dans le dossier."));
             };
 
-            if (canOpen) {
-              main.addEventListener("click", runOpen);
-            }
+            if (canOpen) main.addEventListener("click", runOpen);
             card.appendChild(main);
 
             const acts = el("div", "sg-dl-card-acts");
             const mkIconBtn = (paths, title, onClick, extraCls) => {
-              const b = el("button", "sg-dl-icon-btn" + (extraCls ? " " + extraCls : ""));
-              b.type = "button";
-              b.title = title;
-              b.setAttribute("aria-label", title);
-              b.appendChild(mkDlSvg(paths));
-              b.addEventListener("click", (ev) => {
+              const b = mkBtn("sg-dl-icon-btn" + (extraCls ? " " + extraCls : ""), "", (ev) => {
                 ev.stopPropagation();
                 onClick(ev, b);
-              });
+              }, { title, ariaLabel: true });
+              b.appendChild(mkDlSvg(paths));
               return b;
             };
 
             if (canOpen) {
-              acts.appendChild(mkIconBtn(
-                ["M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", "M15 3h6v6", "M10 14L21 3"],
-                L("Open file", "Ouvrir le fichier"),
-                runOpen
-              ));
+              acts.appendChild(mkIconBtn(["M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", "M15 3h6v6", "M10 14L21 3"], L("Open file", "Ouvrir le fichier"), runOpen));
             }
             if (isActive || isPaused) {
               acts.appendChild(mkIconBtn(
@@ -17824,11 +17316,8 @@
                 isPaused ? L("Resume", "Reprendre") : L("Pause", "Pause"),
                 async () => {
                   const { httpOk, data } = await postDlAction({ id: d.id, action: isPaused ? "resume" : "pause" });
-                  if (!httpOk || data.ok === false) {
-                    notifyDlToast(data.error || L("Unable to update download.", "Impossible de mettre à jour le téléchargement."));
-                  } else if (mySeq === popoverRenderSeq) {
-                    renderPopoverContent(root, "downloads", p);
-                  }
+                  if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to update download.", "Impossible de mettre à jour le téléchargement."));
+                  else if (mySeq === popoverRenderSeq) renderPopoverContent(root, "downloads", p);
                 }
               ));
               acts.appendChild(mkIconBtn(
@@ -17836,21 +17325,14 @@
                 L("Cancel download", "Annuler le téléchargement"),
                 async () => {
                   const { httpOk, data } = await postDlAction({ id: d.id, action: "cancel" });
-                  if (!httpOk || data.ok === false) {
-                    notifyDlToast(data.error || L("Unable to cancel download.", "Impossible d'annuler le téléchargement."));
-                  } else if (mySeq === popoverRenderSeq) {
-                    renderPopoverContent(root, "downloads", p);
-                  }
+                  if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to cancel download.", "Impossible d'annuler le téléchargement."));
+                  else if (mySeq === popoverRenderSeq) renderPopoverContent(root, "downloads", p);
                 },
                 "danger"
               ));
             }
             if (!missing && d.destination_path) {
-              acts.appendChild(mkIconBtn(
-                ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"],
-                L("Show in folder", "Afficher dans le dossier"),
-                runReveal
-              ));
+              acts.appendChild(mkIconBtn(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"], L("Show in folder", "Afficher dans le dossier"), runReveal));
             }
             if (d.url && !isActive && !isPaused) {
               acts.appendChild(mkIconBtn(
@@ -17874,14 +17356,11 @@
                     return;
                   }
                   card.remove();
-                  if (!listEl.querySelector(".sg-dl-card")) {
-                    renderEmptyState(listEl);
-                  }
+                  if (!listEl.querySelector(".sg-dl-card")) renderEmptyState(listEl);
                 },
                 "danger"
               ));
             }
-
             card.appendChild(acts);
             listEl.appendChild(card);
           });
@@ -17889,27 +17368,19 @@
         body.appendChild(listEl);
 
         hasFooter = true;
-        const allBtn = el("button", "sg-dl-footer-btn");
-        allBtn.type = "button";
-        allBtn.appendChild(el("span", "", L("Show all downloads", "Afficher tous les téléchargements")));
-        allBtn.appendChild(el("span", "sg-pctx-kbd", "Ctrl+J"));
-        allBtn.addEventListener("click", () => sendPopoverAction("open_downloads_page", {}, true));
+        const allBtn = mkBtn("sg-dl-footer-btn", "", () => sendPopoverAction("open_downloads_page", {}, true));
+        allBtn.append(el("span", "", L("Show all downloads", "Afficher tous les téléchargements")), el("span", "sg-pctx-kbd", "Ctrl+J"));
         footer.appendChild(allBtn);
       }
 
       // --- POPOVER 7: MEDIA HUB (ONLY TABS WITH AUDIO/VIDEO) ---
       else if (kind === "media") {
-        header.appendChild(el("div", "sg-pop-title", L("Media Hub", "Hub Média")));
-        header.appendChild(closeBtn);
-
-        const [ms] = await Promise.all([
-          apiFetch("/api/media/sessions").then(r => r.json()).catch(() => ({ sessions: [] }))
-        ]);
+        header.append(el("div", "sg-pop-title", L("Media Hub", "Hub Média")), closeBtn);
+        const ms = await apiFetch("/api/media/sessions").then(r => r.json()).catch(() => ({ sessions: [] }));
         if (mySeq !== popoverRenderSeq) return;
         const mediaTabs = [];
         const seenTabIds = new Set();
-        const rawSessions = Array.isArray(ms.sessions) ? ms.sessions : [];
-        rawSessions.forEach(s => {
+        (Array.isArray(ms.sessions) ? ms.sessions : []).forEach(s => {
           const tid = Number(s.tab_id || 0);
           if (tid > 0 && !seenTabIds.has(tid)) {
             seenTabIds.add(tid);
@@ -17943,22 +17414,14 @@
         } else {
           mediaTabs.forEach(m => {
             const card = el("div", "sg-pop-card");
-            const titleBtn = el("button", "sg-pop-item");
-            titleBtn.type = "button";
-            titleBtn.style.padding = "2px 0";
-            titleBtn.appendChild(el("span", "sg-dl-name", m.title));
-            titleBtn.appendChild(el("span", "sg-pop-kbd", L("Go →", "Aller →")));
-            titleBtn.addEventListener("click", () => {
-              sendPopoverAction("activate_tab", { tab_id: m.tab_id }, true);
-            });
+            const titleBtn = mkBtn("sg-pop-item", "", () => sendPopoverAction("activate_tab", { tab_id: m.tab_id }, true), { style: "padding:2px 0;" });
+            titleBtn.append(el("span", "sg-dl-name", m.title), el("span", "sg-pop-kbd", L("Go →", "Aller →")));
             card.appendChild(titleBtn);
             if (m.artist) card.appendChild(el("div", "sg-pop-sub", m.artist));
 
             const ctrls = el("div", "sg-dl-actions");
             const ctl = (label, action, value) => {
-              const b = el("button", "sg-dl-act", label);
-              b.type = "button";
-              b.addEventListener("click", () => {
+              const b = mkBtn("sg-dl-act", label, () => {
                 if (action === "toggle_mute") {
                   m.muted = !m.muted;
                   b.textContent = m.muted ? "🔊" : "🔇";
@@ -17967,14 +17430,9 @@
               });
               return b;
             };
-            ctrls.appendChild(ctl("⏯", "toggle"));
-            ctrls.appendChild(ctl("-10s", "seek_rel", -10));
-            ctrls.appendChild(ctl("↺", "replay"));
-            ctrls.appendChild(ctl("+10s", "seek_rel", 10));
-            ctrls.appendChild(ctl(m.muted ? "🔊" : "🔇", "toggle_mute"));
             const closeTabBtn = ctl("✕ " + L("Close", "Fermer"), "close");
             closeTabBtn.style.marginLeft = "auto";
-            ctrls.appendChild(closeTabBtn);
+            ctrls.append(ctl("⏯", "toggle"), ctl("-10s", "seek_rel", -10), ctl("↺", "replay"), ctl("+10s", "seek_rel", 10), ctl(m.muted ? "🔊" : "🔇", "toggle_mute"), closeTabBtn);
             card.appendChild(ctrls);
 
             const volRow = el("div", "");
@@ -17990,9 +17448,7 @@
               volLbl.textContent = slider.value + "%";
               sendPopoverAction("media_control", { tab_id: m.tab_id, action: "volume", value: Number(slider.value) / 100 }, false);
             });
-            volRow.appendChild(el("span", "sg-dl-meta", L("Vol", "Vol")));
-            volRow.appendChild(slider);
-            volRow.appendChild(volLbl);
+            volRow.append(el("span", "sg-dl-meta", L("Vol", "Vol")), slider, volLbl);
             card.appendChild(volRow);
             body.appendChild(card);
           });
@@ -18001,9 +17457,7 @@
 
       // --- POPOVER 8: MULLVAD VPN & SPLIT-TUNNEL EXCEPTIONS ---
       else if (kind === "mullvad") {
-        header.appendChild(el("div", "sg-pop-title", L("Mullvad VPN & Split-Tunnel", "Mullvad VPN & Exceptions")));
-        header.appendChild(closeBtn);
-
+        header.append(el("div", "sg-pop-title", L("Mullvad VPN & Split-Tunnel", "Mullvad VPN & Exceptions")), closeBtn);
         const [det, st] = await Promise.all([
           apiFetch("/api/mullvad/detect_local").then(r => r.json()).catch(() => ({})),
           apiFetch("/api/state").then(r => r.json()).catch(() => ({}))
@@ -18012,40 +17466,32 @@
         const linked = !!(det.mullvad_linked || st.mullvad_linked);
         const bypassList = Array.isArray(st.mullvad_bypass_domains) ? st.mullvad_bypass_domains : [];
         const curDomain = String(p.domain || "");
+        const mutateMullvad = async (url, reqBody) => {
+          await apiPost(url, reqBody).catch(() => {});
+          sendPopoverAction("mullvad_updated", {}, false);
+          if (mySeq === popoverRenderSeq) renderPopoverContent(root, "mullvad", p);
+        };
 
         const pcCard = el("div", "sg-pop-card");
         const pcRow = el("div", "");
         pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
         const pcTxt = el("div", "");
-        pcTxt.appendChild(el("div", "sg-dl-name", det.detected ? L("Mullvad VPN PC detected", "Mullvad VPN PC détecté") : L("Link Local Mullvad VPN", "Lier Mullvad VPN local")));
-        pcTxt.appendChild(el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC"))));
-        const linkBtn = el("button", "toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF");
-        linkBtn.type = "button";
-        linkBtn.addEventListener("click", async () => {
-          await apiPost("/api/mullvad/link_local", { linked: !linked }).catch(() => {});
-          sendPopoverAction("mullvad_updated", {}, false);
-          if (mySeq !== popoverRenderSeq) return;
-          renderPopoverContent(root, "mullvad", p);
-        });
-        pcRow.appendChild(pcTxt);
-        pcRow.appendChild(linkBtn);
+        pcTxt.append(
+          el("div", "sg-dl-name", det.detected ? L("Mullvad VPN PC detected", "Mullvad VPN PC détecté") : L("Link Local Mullvad VPN", "Lier Mullvad VPN local")),
+          el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC")))
+        );
+        pcRow.append(pcTxt, mkBtn("toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF", () => mutateMullvad("/api/mullvad/link_local", { linked: !linked })));
         pcCard.appendChild(pcRow);
         body.appendChild(pcCard);
 
         if (curDomain) {
           const alreadyBypassed = isDomainInList(curDomain, bypassList);
-          const quickBtn = el("button", alreadyBypassed ? "btn-subtle" : "btn-gold", alreadyBypassed
-            ? L(`Re-enable VPN on ${curDomain}`, `Réactiver le VPN sur ${curDomain}`)
-            : L(`Exclude ${curDomain} from VPN`, `Exclure ${curDomain} du VPN`));
-          quickBtn.type = "button";
-          quickBtn.style.cssText = "width:100%;height:31px;";
-          quickBtn.addEventListener("click", async () => {
-            await apiPost("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }).catch(() => {});
-            sendPopoverAction("mullvad_updated", {}, false);
-            if (mySeq !== popoverRenderSeq) return;
-            renderPopoverContent(root, "mullvad", p);
-          });
-          body.appendChild(quickBtn);
+          body.appendChild(mkBtn(
+            alreadyBypassed ? "btn-subtle" : "btn-gold",
+            alreadyBypassed ? L(`Re-enable VPN on ${curDomain}`, `Réactiver le VPN sur ${curDomain}`) : L(`Exclude ${curDomain} from VPN`, `Exclure ${curDomain} du VPN`),
+            () => mutateMullvad("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }),
+            { style: "width:100%;height:31px;" }
+          ));
         }
 
         const excCard = el("div", "sg-pop-card");
@@ -18055,21 +17501,14 @@
         const domInp = el("input", "text-field");
         domInp.style.flex = "1";
         domInp.placeholder = "netflix.com";
-        const addBtn = el("button", "btn-subtle", "+");
-        addBtn.type = "button";
         const doAdd = async () => {
           const d = (domInp.value || "").trim();
           if (!d) return;
-          await apiPost("/api/mullvad/bypass", { action: "add", domain: d }).catch(() => {});
           domInp.value = "";
-          sendPopoverAction("mullvad_updated", {}, false);
-          if (mySeq !== popoverRenderSeq) return;
-          renderPopoverContent(root, "mullvad", p);
+          await mutateMullvad("/api/mullvad/bypass", { action: "add", domain: d });
         };
-        addBtn.addEventListener("click", doAdd);
         domInp.addEventListener("keydown", (e) => { if (e.key === "Enter") doAdd(); });
-        addRow.appendChild(domInp);
-        addRow.appendChild(addBtn);
+        addRow.append(domInp, mkBtn("btn-subtle", "+", doAdd));
         excCard.appendChild(addRow);
 
         const chips = el("div", "sg-chip-list");
@@ -18078,15 +17517,7 @@
         } else {
           bypassList.forEach(dom => {
             const c = el("span", "sg-domain-chip", dom);
-            const rm = el("button", "", "×");
-            rm.type = "button";
-            rm.addEventListener("click", async () => {
-              await apiPost("/api/mullvad/bypass", { action: "remove", domain: dom }).catch(() => {});
-              sendPopoverAction("mullvad_updated", {}, false);
-              if (mySeq !== popoverRenderSeq) return;
-              renderPopoverContent(root, "mullvad", p);
-            });
-            c.appendChild(rm);
+            c.appendChild(mkBtn("", "×", () => mutateMullvad("/api/mullvad/bypass", { action: "remove", domain: dom })));
             chips.appendChild(c);
           });
         }
@@ -18094,10 +17525,7 @@
         body.appendChild(excCard);
 
         hasFooter = true;
-        const mCfg = el("button", "sg-pop-item", L("Full VPN & WireGuard settings", "Paramètres complets VPN & WireGuard"));
-        mCfg.type = "button";
-        mCfg.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
-        footer.appendChild(mCfg);
+        footer.appendChild(mkBtn("sg-pop-item", L("Full VPN & WireGuard settings", "Paramètres complets VPN & WireGuard"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true)));
       }
 
       // --- POPOVER 9: MAIN MENU `≡` (BRAVE STYLE — FULL SECTIONS, ICONS & SUBPANELS) ---
@@ -18106,20 +17534,7 @@
 
         const mkIcon = (paths) => {
           const wrap = el("span", "sg-bm-ico");
-          const ns = "http://www.w3.org/2000/svg";
-          const svg = document.createElementNS(ns, "svg");
-          svg.setAttribute("viewBox", "0 0 24 24");
-          svg.setAttribute("fill", "none");
-          svg.setAttribute("stroke", "currentColor");
-          svg.setAttribute("stroke-width", "1.8");
-          svg.setAttribute("stroke-linecap", "round");
-          svg.setAttribute("stroke-linejoin", "round");
-          paths.forEach((d) => {
-            const path = document.createElementNS(ns, "path");
-            path.setAttribute("d", d);
-            svg.appendChild(path);
-          });
-          wrap.appendChild(svg);
+          wrap.appendChild(mkSvgPaths(paths, "1.8"));
           return wrap;
         };
 
@@ -18152,29 +17567,20 @@
         const addSep = () => body.appendChild(el("div", "sg-bm-sep"));
 
         const addRow = (iconKey, label, kbd, action, actPayload, opts) => {
-          const b = el("button", "sg-bm-row" + (opts && opts.danger ? " danger" : ""));
-          b.type = "button";
+          const b = mkBtn("sg-bm-row" + (opts && opts.danger ? " danger" : ""), "", () => sendPopoverAction(action, actPayload || {}, opts ? opts.close !== false : true));
           const left = el("span", "sg-bm-left");
           if (iconKey && ICONS[iconKey]) left.appendChild(mkIcon(ICONS[iconKey]));
           left.appendChild(el("span", "sg-bm-label", label));
           b.appendChild(left);
           if (kbd) b.appendChild(el("span", "sg-bm-kbd", kbd));
-          b.addEventListener("click", () => sendPopoverAction(action, actPayload || {}, opts ? opts.close !== false : true));
           body.appendChild(b);
           return b;
         };
 
         const addExpandRow = (iconKey, label, buildSub) => {
-          const b = el("button", "sg-bm-row");
-          b.type = "button";
-          const left = el("span", "sg-bm-left");
-          if (iconKey && ICONS[iconKey]) left.appendChild(mkIcon(ICONS[iconKey]));
-          left.appendChild(el("span", "sg-bm-label", label));
-          b.appendChild(left);
-          b.appendChild(el("span", "sg-bm-chev", "›"));
           const sub = el("div", "sg-bm-subpanel");
           let built = false;
-          b.addEventListener("click", () => {
+          const b = mkBtn("sg-bm-row", "", () => {
             const willOpen = !sub.classList.contains("open");
             openSubPanels.forEach(([ob, os]) => {
               if (os !== sub) {
@@ -18189,15 +17595,17 @@
             sub.classList.toggle("open", willOpen);
             b.classList.toggle("active-sub", willOpen);
           });
+          const left = el("span", "sg-bm-left");
+          if (iconKey && ICONS[iconKey]) left.appendChild(mkIcon(ICONS[iconKey]));
+          left.appendChild(el("span", "sg-bm-label", label));
+          b.append(left, el("span", "sg-bm-chev", "›"));
           openSubPanels.push([b, sub]);
-          body.appendChild(b);
-          body.appendChild(sub);
+          body.append(b, sub);
           return b;
         };
 
         const addSubRow = (sub, label, kbd, onClick, opts) => {
-          const b = el("button", "sg-bm-row" + (opts && opts.danger ? " danger" : ""));
-          b.type = "button";
+          const b = mkBtn("sg-bm-row" + (opts && opts.danger ? " danger" : ""), "", onClick);
           const left = el("span", "sg-bm-left");
           if (opts && opts.faviconUrl) {
             const im = el("img", "sg-bm-fav-ico");
@@ -18210,7 +17618,6 @@
           left.appendChild(el("span", "sg-bm-label", label));
           b.appendChild(left);
           if (kbd) b.appendChild(el("span", "sg-bm-kbd", kbd));
-          b.addEventListener("click", onClick);
           sub.appendChild(b);
         };
 
@@ -18275,9 +17682,7 @@
           try { host = new URL(pageUrl).hostname.toLowerCase(); } catch (_) {}
           if (!host) return "";
           let src = "/api/favicon?host=" + encodeURIComponent(host);
-          if (iconUrl && /^https?:\/\//i.test(iconUrl)) {
-            src += "&icon=" + encodeURIComponent(iconUrl);
-          }
+          if (iconUrl && /^https?:\/\//i.test(iconUrl)) src += "&icon=" + encodeURIComponent(iconUrl);
           return src;
         };
 
@@ -18289,8 +17694,7 @@
           if (closedList.length > 0) {
             sub.appendChild(el("div", "sg-bm-subhdr", L("Recently closed", "Onglets récents")));
             closedList.slice(0, 8).forEach((ct, idx) => {
-              const fav = faviconApiUrl(ct.url, ct.faviconUrl);
-              addSubRow(sub, ct.title || ct.url, idx === 0 ? L("Ctrl+Shift+T", "Ctrl+Maj+T") : "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true), { faviconUrl: fav });
+              addSubRow(sub, ct.title || ct.url, idx === 0 ? L("Ctrl+Shift+T", "Ctrl+Maj+T") : "", () => sendPopoverAction("reopen_closed_tab", { index: idx }, true), { faviconUrl: faviconApiUrl(ct.url, ct.faviconUrl) });
             });
           }
         });
@@ -18305,8 +17709,7 @@
             sub.appendChild(el("div", "sg-bm-subhdr", L("Bookmarks", "Favoris")));
             bmList.slice(0, 18).forEach((bm) => {
               if (!bm || !bm.url) return;
-              const fav = faviconApiUrl(bm.url);
-              addSubRow(sub, bm.title || bm.url, "", () => sendPopoverAction("navigate", { url: bm.url, title: bm.title || "" }, true), { faviconUrl: fav });
+              addSubRow(sub, bm.title || bm.url, "", () => sendPopoverAction("navigate", { url: bm.url, title: bm.title || "" }, true), { faviconUrl: faviconApiUrl(bm.url) });
             });
           }
         });
@@ -18321,63 +17724,34 @@
         const zLeft = el("span", "sg-bm-left");
         zLeft.appendChild(mkIcon(ICONS.zoom));
         zLeft.appendChild(el("span", "sg-bm-label", L("Zoom", "Zoom")));
-        zRow.appendChild(zLeft);
         const zCtrls = el("div", "sg-bm-zoom-ctrls");
-        const initialZoomPct = (typeof p.zoomPct === "number")
-          ? p.zoomPct
-          : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+        const initialZoomPct = resolveZoomPct(p);
         currentZoomPct = initialZoomPct;
         p.zoom_pct = initialZoomPct;
         p.zoomPct = initialZoomPct;
         const zVal = el("span", "sg-bm-zoom-val", initialZoomPct + " %");
         zVal.id = "sg-menu-zoom-val";
-        const zOut = el("button", "sg-bm-zoom-btn", "−");
-        zOut.type = "button";
-        zOut.title = L("Zoom out", "Zoom arrière");
-        zOut.addEventListener("click", () => {
-          if (!hasNativeIpc()) {
-            const base = (typeof p.zoomPct === "number")
-              ? p.zoomPct
-              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
-            const nextZoom = Math.max(25, base - 10);
-            const activeTab = getActiveTab();
-            if (activeTab) activeTab.zoomPct = nextZoom;
-            currentZoomPct = nextZoom;
-            p.zoom_pct = nextZoom;
-            p.zoomPct = nextZoom;
-            zVal.textContent = nextZoom + " %";
-            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
-          }
+        const applyMenuZoom = (nextZoom) => {
+          const activeTab = getActiveTab();
+          if (activeTab) activeTab.zoomPct = nextZoom;
+          currentZoomPct = nextZoom;
+          p.zoom_pct = nextZoom;
+          p.zoomPct = nextZoom;
+          zVal.textContent = nextZoom + " %";
+          if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
+        };
+        zCtrls.appendChild(mkBtn("sg-bm-zoom-btn", "−", () => {
+          if (!hasNativeIpc()) { applyMenuZoom(Math.max(25, resolveZoomPct(p) - 10)); }
           sendPopoverAction("zoom_out", {}, false);
-        });
-        const zIn = el("button", "sg-bm-zoom-btn", "+");
-        zIn.type = "button";
-        zIn.title = L("Zoom in", "Zoom avant");
-        zIn.addEventListener("click", () => {
-          if (!hasNativeIpc()) {
-            const base = (typeof p.zoomPct === "number")
-              ? p.zoomPct
-              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
-            const nextZoom = Math.min(300, base + 10);
-            const activeTab = getActiveTab();
-            if (activeTab) activeTab.zoomPct = nextZoom;
-            currentZoomPct = nextZoom;
-            p.zoom_pct = nextZoom;
-            p.zoomPct = nextZoom;
-            zVal.textContent = nextZoom + " %";
-            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
-          }
-          sendPopoverAction("zoom_in", {}, false);
-        });
-        const zFs = el("button", "sg-bm-zoom-btn", "⛶");
-        zFs.type = "button";
-        zFs.title = L("Fullscreen (F11)", "Plein écran (F11)");
-        zFs.addEventListener("click", () => sendPopoverAction("toggle_fullscreen", {}, true));
-        zCtrls.appendChild(zOut);
+        }, { title: L("Zoom out", "Zoom arrière") }));
         zCtrls.appendChild(zVal);
-        zCtrls.appendChild(zIn);
+        zCtrls.appendChild(mkBtn("sg-bm-zoom-btn", "+", () => {
+          if (!hasNativeIpc()) { applyMenuZoom(Math.min(300, resolveZoomPct(p) + 10)); }
+          sendPopoverAction("zoom_in", {}, false);
+        }, { title: L("Zoom in", "Zoom avant") }));
         zCtrls.appendChild(el("span", "sg-bm-zoom-div"));
-        zCtrls.appendChild(zFs);
+        zCtrls.appendChild(mkBtn("sg-bm-zoom-btn", "⛶", () => sendPopoverAction("toggle_fullscreen", {}, true), { title: L("Fullscreen (F11)", "Plein écran (F11)") }));
+        zRow.appendChild(zLeft);
         zRow.appendChild(zCtrls);
         body.appendChild(zRow);
         addSep();
@@ -18403,8 +17777,7 @@
 
       // --- POPOVER 10: QR SHARE ---
       else if (kind === "qr") {
-        header.appendChild(el("div", "sg-pop-title", L("Create QR code for this page", "Créer un QR code pour cette page")));
-        header.appendChild(closeBtn);
+        header.append(el("div", "sg-pop-title", L("Create QR code for this page", "Créer un QR code pour cette page")), closeBtn);
         const url = String(p.url || "https://singularity.browser");
         const r = await apiFetch("/api/omnibox/qr?data=" + encodeURIComponent(url)).then(x => x.json()).catch(() => ({}));
         if (mySeq !== popoverRenderSeq) return;
@@ -18418,10 +17791,7 @@
           body.appendChild(im);
         }
         hasFooter = true;
-        const copyUrlBtn = el("button", "sg-pop-item", L("Copy link", "Copier le lien"));
-        copyUrlBtn.type = "button";
-        copyUrlBtn.addEventListener("click", () => sendPopoverAction("copy_text_value", { text: url }, true));
-        footer.appendChild(copyUrlBtn);
+        footer.appendChild(mkBtn("sg-pop-item", L("Copy link", "Copier le lien"), () => sendPopoverAction("copy_text_value", { text: url }, true)));
       }
 
       // --- POPOVER 11: BRAVE/CHROME-STYLE DARK WEB PAGE RIGHT-CLICK CONTEXT MENU ---
@@ -18431,56 +17801,31 @@
         const mkCtxIcon = (kindKey) => {
           const wrap = el("span", "sg-pctx-ico");
           if (!kindKey) return wrap;
-          const svg = document.createElementNS(SVG_NS, "svg");
-          svg.setAttribute("viewBox", "0 0 24 24");
-          svg.setAttribute("fill", "none");
-          svg.setAttribute("stroke", "currentColor");
-          svg.setAttribute("stroke-width", "1.75");
-          svg.setAttribute("stroke-linecap", "round");
-          svg.setAttribute("stroke-linejoin", "round");
-          const addP = (d) => {
-            const pt = document.createElementNS(SVG_NS, "path");
-            pt.setAttribute("d", d);
-            svg.appendChild(pt);
-          };
-          const addR = (x, y, w, h, rx) => {
-            const rc = document.createElementNS(SVG_NS, "rect");
-            rc.setAttribute("x", String(x));
-            rc.setAttribute("y", String(y));
-            rc.setAttribute("width", String(w));
-            rc.setAttribute("height", String(h));
-            if (rx) rc.setAttribute("rx", String(rx));
-            svg.appendChild(rc);
-          };
+          const svg = mkSvgPaths(
+            kindKey === "translate"
+              ? ["M4 5h9M8.5 3v2M6 5c0 4 2.5 7.5 6 9.5M11 5c-.7 3.2-3.2 6.8-7 9.5M13.5 20l3.8-9.5L21 20M14.8 17h4.9"]
+              : ["M21 14h-1v4h-3M21 21h-4"],
+            "1.75"
+          );
           if (kindKey === "qr") {
-            addR(3, 3, 7, 7, 1.2);
-            addR(14, 3, 7, 7, 1.2);
-            addR(3, 14, 7, 7, 1.2);
-            addR(14, 14, 3, 3, 0.5);
-            addP("M21 14h-1v4h-3M21 21h-4");
-          } else if (kindKey === "translate") {
-            addP("M4 5h9M8.5 3v2M6 5c0 4 2.5 7.5 6 9.5M11 5c-.7 3.2-3.2 6.8-7 9.5M13.5 20l3.8-9.5L21 20M14.8 17h4.9");
+            [[3, 3, 7, 7, 1.2], [14, 3, 7, 7, 1.2], [3, 14, 7, 7, 1.2], [14, 14, 3, 3, 0.5]].forEach(([x, y, w, h, rx]) => {
+              const rc = document.createElementNS(SVG_NS, "rect");
+              rc.setAttribute("x", String(x));
+              rc.setAttribute("y", String(y));
+              rc.setAttribute("width", String(w));
+              rc.setAttribute("height", String(h));
+              rc.setAttribute("rx", String(rx));
+              svg.appendChild(rc);
+            });
           }
           wrap.appendChild(svg);
           return wrap;
         };
 
-        const addCtxRow = (label, shortcut, onClick, opts) => {
+        const addPageRow = (label, shortcut, onClick, opts) => {
           const o = opts || {};
-          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : ""));
-          btn.type = "button";
-          if (o.disabled) btn.disabled = true;
-          const left = el("span", "sg-pctx-left");
-          left.appendChild(mkCtxIcon(o.icon || ""));
-          left.appendChild(el("span", "sg-pctx-label", label));
-          btn.appendChild(left);
-          if (shortcut) btn.appendChild(el("span", "sg-pctx-kbd", shortcut));
-          if (!o.disabled && typeof onClick === "function") {
-            btn.addEventListener("click", onClick);
-          }
-          body.appendChild(btn);
+          return addCtxRow(label, shortcut, onClick, Object.assign({}, o, { iconEl: mkCtxIcon(o.icon || "") }));
         };
-        const addCtxSep = () => body.appendChild(el("div", "sg-pctx-sep"));
 
         const linkUrl = String(p.link_url || "").trim();
         const srcUrl = String(p.src_url || "").trim();
@@ -18490,58 +17835,58 @@
         let hasContextualTop = false;
 
         if (linkUrl) {
-          addCtxRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, active: false }, true));
-          addCtxRow(L("Open link in new window", "Ouvrir le lien dans une nouvelle fenêtre"), "", () => sendPopoverAction("open_url_new_window", { url: linkUrl }, true));
-          addCtxRow(L("Open link in private window", "Ouvrir le lien dans une fenêtre privée"), "", () => sendPopoverAction("open_url_private_window", { url: linkUrl }, true));
-          addCtxRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
+          addPageRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, active: false }, true));
+          addPageRow(L("Open link in new window", "Ouvrir le lien dans une nouvelle fenêtre"), "", () => sendPopoverAction("open_url_new_window", { url: linkUrl }, true));
+          addPageRow(L("Open link in private window", "Ouvrir le lien dans une fenêtre privée"), "", () => sendPopoverAction("open_url_private_window", { url: linkUrl }, true));
+          addPageRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
           hasContextualTop = true;
         }
         if (srcUrl && srcUrl !== linkUrl) {
-          addCtxRow(L("Open image in new tab", "Ouvrir l'image dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: srcUrl, active: true }, true));
-          addCtxRow(L("Save image as...", "Enregistrer l'image sous..."), "", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: srcUrl }, true));
-          addCtxRow(L("Copy image", "Copier l'image"), "", () => sendPopoverAction("page_ctx_action", { action: "copy_image", url: srcUrl }, true));
-          addCtxRow(L("Copy image address", "Copier l'adresse de l'image"), "", () => sendPopoverAction("copy_text_value", { text: srcUrl }, true));
+          addPageRow(L("Open image in new tab", "Ouvrir l'image dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: srcUrl, active: true }, true));
+          addPageRow(L("Save image as...", "Enregistrer l'image sous..."), "", () => sendPopoverAction("page_ctx_action", { action: "save_as", url: srcUrl }, true));
+          addPageRow(L("Copy image", "Copier l'image"), "", () => sendPopoverAction("page_ctx_action", { action: "copy_image", url: srcUrl }, true));
+          addPageRow(L("Copy image address", "Copier l'adresse de l'image"), "", () => sendPopoverAction("copy_text_value", { text: srcUrl }, true));
           hasContextualTop = true;
         }
         if (isEditable) {
-          addCtxRow(L("Cut", "Couper"), "Ctrl+X", () => sendPopoverAction("page_ctx_action", { action: "cut" }, true));
-          addCtxRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("page_ctx_action", { action: "copy" }, true));
-          addCtxRow(L("Paste", "Coller"), "Ctrl+V", () => sendPopoverAction("page_ctx_action", { action: "paste" }, true));
-          addCtxRow(L("Select all", "Tout sélectionner"), "Ctrl+A", () => sendPopoverAction("page_ctx_action", { action: "select_all" }, true));
+          addPageRow(L("Cut", "Couper"), "Ctrl+X", () => sendPopoverAction("page_ctx_action", { action: "cut" }, true));
+          addPageRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("page_ctx_action", { action: "copy" }, true));
+          addPageRow(L("Paste", "Coller"), "Ctrl+V", () => sendPopoverAction("page_ctx_action", { action: "paste" }, true));
+          addPageRow(L("Select all", "Tout sélectionner"), "Ctrl+A", () => sendPopoverAction("page_ctx_action", { action: "select_all" }, true));
           hasContextualTop = true;
         } else if (selText) {
           const shortSel = selText.length > 26 ? selText.slice(0, 25) + "…" : selText;
-          addCtxRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("copy_text_value", { text: selText }, true));
-          addCtxRow(L(`Search for "${shortSel}"`, `Rechercher « ${shortSel} »`), "", () => sendPopoverAction("search_text_new_tab", { text: selText }, true));
+          addPageRow(L("Copy", "Copier"), "Ctrl+C", () => sendPopoverAction("copy_text_value", { text: selText }, true));
+          addPageRow(L(`Search for "${shortSel}"`, `Rechercher « ${shortSel} »`), "", () => sendPopoverAction("search_text_new_tab", { text: selText }, true));
           hasContextualTop = true;
         }
         if (hasContextualTop) addCtxSep();
 
         // Section 1 — Retour / Avancer / Actualiser
-        addCtxRow(L("Back", "Retour"), L("Alt+Left", "Alt+Gauche"), () => sendPopoverAction("page_ctx_action", { action: "back" }, true), { disabled: !p.can_go_back });
-        addCtxRow(L("Forward", "Avancer"), L("Alt+Right", "Alt+Droite"), () => sendPopoverAction("page_ctx_action", { action: "forward" }, true), { disabled: !p.can_go_forward });
-        addCtxRow(L("Reload", "Actualiser"), "Ctrl+R", () => sendPopoverAction("page_ctx_action", { action: "reload" }, true));
+        addPageRow(L("Back", "Retour"), L("Alt+Left", "Alt+Gauche"), () => sendPopoverAction("page_ctx_action", { action: "back" }, true), { disabled: !p.can_go_back });
+        addPageRow(L("Forward", "Avancer"), L("Alt+Right", "Alt+Droite"), () => sendPopoverAction("page_ctx_action", { action: "forward" }, true), { disabled: !p.can_go_forward });
+        addPageRow(L("Reload", "Actualiser"), "Ctrl+R", () => sendPopoverAction("page_ctx_action", { action: "reload" }, true));
         addCtxSep();
 
         // Section 2 — Enregistrer sous... / Imprimer... / Exporter en PDF... / Caster...
-        addCtxRow(L("Save as...", "Enregistrer sous..."), "Ctrl+S", () => sendPopoverAction("save_page", {}, true));
-        addCtxRow(L("Print...", "Imprimer..."), "Ctrl+P", () => sendPopoverAction("page_ctx_action", { action: "print" }, true));
-        addCtxRow(L("Export as PDF...", "Exporter en PDF..."), "", () => sendPopoverAction("export_pdf", {}, true));
-        addCtxRow(L("Cast...", "Caster..."), "", () => sendPopoverAction("open_cast_popover", { url: pageUrl }, true));
+        addPageRow(L("Save as...", "Enregistrer sous..."), "Ctrl+S", () => sendPopoverAction("save_page", {}, true));
+        addPageRow(L("Print...", "Imprimer..."), "Ctrl+P", () => sendPopoverAction("page_ctx_action", { action: "print" }, true));
+        addPageRow(L("Export as PDF...", "Exporter en PDF..."), "", () => sendPopoverAction("export_pdf", {}, true));
+        addPageRow(L("Cast...", "Caster..."), "", () => sendPopoverAction("open_cast_popover", { url: pageUrl }, true));
         addCtxSep();
 
         // Section 3 — Créer un QR code pour cette page
-        addCtxRow(L("Create QR code for this page", "Créer un QR code pour cette page"), "", () => sendPopoverAction("open_qr_popover", { url: pageUrl }, true), { icon: "qr" });
+        addPageRow(L("Create QR code for this page", "Créer un QR code pour cette page"), "", () => sendPopoverAction("open_qr_popover", { url: pageUrl }, true), { icon: "qr" });
         addCtxSep();
 
         // Section 4 — Traduire en français / Translate to English
-        addCtxRow(L("Translate to English", "Traduire en français"), "", () => sendPopoverAction("open_translate_popover", { url: pageUrl, text: selText }, true), { icon: "translate" });
+        addPageRow(L("Translate to English", "Traduire en français"), "", () => sendPopoverAction("open_translate_popover", { url: pageUrl, text: selText }, true), { icon: "translate" });
         addCtxSep();
 
         // Section 5 — Afficher le code source / Éléments bloqués / Inspecter
-        addCtxRow(L("View page source", "Afficher le code source de la page"), "Ctrl+U", () => sendPopoverAction("page_ctx_action", { action: "view_source" }, true));
-        addCtxRow(L("Blocked elements", "Éléments bloqués"), "", () => sendPopoverAction("open_adblock_popover", {}, true));
-        addCtxRow(L("Inspect", "Inspecter"), "", () => sendPopoverAction("page_ctx_action", { action: "inspect", x: p.inspect_x, y: p.inspect_y }, true));
+        addPageRow(L("View page source", "Afficher le code source de la page"), "Ctrl+U", () => sendPopoverAction("page_ctx_action", { action: "view_source" }, true));
+        addPageRow(L("Blocked elements", "Éléments bloqués"), "", () => sendPopoverAction("open_adblock_popover", {}, true));
+        addPageRow(L("Inspect", "Inspecter"), "", () => sendPopoverAction("page_ctx_action", { action: "inspect", x: p.inspect_x, y: p.inspect_y }, true));
       }
 
       // --- POPOVER 11B: BRAVE/CHROME-STYLE DARK TAB / GROUP / STRIP CONTEXT MENU ---
@@ -18557,109 +17902,66 @@
           Object.assign({ action, tab_id: tabId, group_id: groupId }, extra || {}),
           true
         );
-        const addMenuRow = (label, shortcut, onClick, opts) => {
-          const o = opts || {};
-          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : "") + (o.danger ? " danger" : ""));
-          btn.type = "button";
-          if (o.disabled) btn.disabled = true;
-          const left = el("span", "sg-pctx-left");
-          left.appendChild(el("span", "sg-pctx-label", label));
-          btn.appendChild(left);
-          if (shortcut) btn.appendChild(el("span", "sg-pctx-kbd", shortcut));
-          if (!o.disabled && typeof onClick === "function") btn.addEventListener("click", onClick);
-          body.appendChild(btn);
-          return btn;
-        };
-        const addMenuSep = () => body.appendChild(el("div", "sg-pctx-sep"));
 
         if (menuKind === "tab") {
-          addMenuRow(L("New tab to the right", "Nouvel onglet à droite"), "", () => sendTabAct("new_tab_right"));
-          addMenuRow(L("Duplicate tab", "Dupliquer l'onglet"), "", () => sendTabAct("duplicate_tab"));
-          addMenuRow(
-            p.is_pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"),
-            "",
-            () => sendTabAct("toggle_pin_tab")
-          );
-          addMenuRow(
-            p.is_muted ? L("Unmute tab", "Rétablir le son de l'onglet") : L("Mute tab", "Couper le son de l'onglet"),
-            "",
-            () => sendTabAct("toggle_mute_tab")
-          );
-          addMenuRow(L("Reload", "Recharger"), "Ctrl+R", () => sendTabAct("reload_tab"));
-          addMenuRow(
-            p.is_unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)"),
-            "",
-            () => sendTabAct("unload_tab")
-          );
-          addMenuSep();
-          addMenuRow(L("Move tab to new window", "Déplacer dans une nouvelle fenêtre"), "", () => sendTabAct("move_tab_new_window"));
+          addCtxRow(L("New tab to the right", "Nouvel onglet à droite"), "", () => sendTabAct("new_tab_right"));
+          addCtxRow(L("Duplicate tab", "Dupliquer l'onglet"), "", () => sendTabAct("duplicate_tab"));
+          addCtxRow(p.is_pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"), "", () => sendTabAct("toggle_pin_tab"));
+          addCtxRow(p.is_muted ? L("Unmute tab", "Rétablir le son de l'onglet") : L("Mute tab", "Couper le son de l'onglet"), "", () => sendTabAct("toggle_mute_tab"));
+          addCtxRow(L("Reload", "Recharger"), "Ctrl+R", () => sendTabAct("reload_tab"));
+          addCtxRow(p.is_unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (free RAM)", "Mettre en veille (libérer RAM)"), "", () => sendTabAct("unload_tab"));
+          addCtxSep();
+          addCtxRow(L("Move tab to new window", "Déplacer dans une nouvelle fenêtre"), "", () => sendTabAct("move_tab_new_window"));
+          const addSubItem = (sub, lbl, onClick, danger) => {
+            const b = mkBtn("sg-pctx-row" + (danger ? " danger" : ""), "", onClick);
+            b.appendChild(el("span", "sg-pctx-label", lbl));
+            sub.appendChild(b);
+          };
           if (otherWindows.length > 0) {
             const wSub = el("div", "sg-pctx-sub");
             wSub.style.display = "none";
-            const wToggle = addMenuRow(L("Move tab to another window", "Déplacer vers une autre fenêtre"), "▸", () => {
+            const wToggle = addCtxRow(L("Move tab to another window", "Déplacer vers une autre fenêtre"), "▸", () => {
               wSub.style.display = wSub.style.display === "none" ? "flex" : "none";
             });
             otherWindows.slice(0, 12).forEach((widStr, idx) => {
-              const wb = el("button", "sg-pctx-row");
-              wb.type = "button";
-              wb.appendChild(el("span", "sg-pctx-label", L(`Singularity Window #${idx + 1}`, `Fenêtre Singularity #${idx + 1}`)));
-              wb.addEventListener("click", () => sendTabAct("move_tab_to_window", { target_window_id: String(widStr) }));
-              wSub.appendChild(wb);
+              addSubItem(wSub, L(`Singularity Window #${idx + 1}`, `Fenêtre Singularity #${idx + 1}`), () => sendTabAct("move_tab_to_window", { target_window_id: String(widStr) }));
             });
             wToggle.insertAdjacentElement("afterend", wSub);
           }
           const gSub = el("div", "sg-pctx-sub");
           gSub.style.display = "none";
-          const gToggle = addMenuRow(L("Add tab to group", "Ajouter à un groupe"), "▸", () => {
+          const gToggle = addCtxRow(L("Add tab to group", "Ajouter à un groupe"), "▸", () => {
             gSub.style.display = gSub.style.display === "none" ? "flex" : "none";
           });
-          const gNew = el("button", "sg-pctx-row");
-          gNew.type = "button";
-          gNew.appendChild(el("span", "sg-pctx-label", L("+ New group...", "+ Nouveau groupe...")));
-          gNew.addEventListener("click", () => sendTabAct("add_to_new_group"));
-          gSub.appendChild(gNew);
+          addSubItem(gSub, L("+ New group...", "+ Nouveau groupe..."), () => sendTabAct("add_to_new_group"));
           groups.slice(0, 24).forEach((g) => {
-            const gb = el("button", "sg-pctx-row");
-            gb.type = "button";
-            gb.appendChild(el("span", "sg-pctx-label", String(g.title || L("Unnamed group", "Groupe sans nom"))));
-            gb.addEventListener("click", () => sendTabAct("add_to_group", { target_group_id: String(g.id) }));
-            gSub.appendChild(gb);
+            addSubItem(gSub, String(g.title || L("Unnamed group", "Groupe sans nom")), () => sendTabAct("add_to_group", { target_group_id: String(g.id) }));
           });
-          if (p.tab_in_group) {
-            const gRem = el("button", "sg-pctx-row danger");
-            gRem.type = "button";
-            gRem.appendChild(el("span", "sg-pctx-label", L("Remove from group", "Retirer du groupe")));
-            gRem.addEventListener("click", () => sendTabAct("remove_from_group"));
-            gSub.appendChild(gRem);
-          }
+          if (p.tab_in_group) addSubItem(gSub, L("Remove from group", "Retirer du groupe"), () => sendTabAct("remove_from_group"), true);
           gToggle.insertAdjacentElement("afterend", gSub);
 
-          addMenuSep();
-          addMenuRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
-          addMenuSep();
-          addMenuRow(L("Close tab", "Fermer l'onglet"), "Ctrl+W", () => sendTabAct("close_tab"), { danger: true });
-          addMenuRow(L("Close other tabs", "Fermer les autres onglets"), "", () => sendTabAct("close_other_tabs"));
-          addMenuRow(L("Close tabs to the right", "Fermer les onglets à droite"), "", () => sendTabAct("close_tabs_right"));
+          addCtxSep();
+          addCtxRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
+          addCtxSep();
+          addCtxRow(L("Close tab", "Fermer l'onglet"), "Ctrl+W", () => sendTabAct("close_tab"), { danger: true });
+          addCtxRow(L("Close other tabs", "Fermer les autres onglets"), "", () => sendTabAct("close_other_tabs"));
+          addCtxRow(L("Close tabs to the right", "Fermer les onglets à droite"), "", () => sendTabAct("close_tabs_right"));
         } else if (menuKind === "group") {
-          addMenuRow(L("Rename / Group color...", "Renommer / Couleur du groupe..."), "", () => sendTabAct("edit_group"));
-          addMenuRow(L("New tab in group", "Nouvel onglet dans ce groupe"), "", () => sendTabAct("new_tab_in_group"));
-          addMenuRow(
-            p.group_collapsed ? L("Expand group", "Déplier le groupe") : L("Collapse group", "Réduire le groupe"),
-            "",
-            () => sendTabAct("toggle_group_collapse")
-          );
-          addMenuSep();
-          addMenuRow(L("Ungroup", "Dissocier le groupe"), "", () => sendTabAct("ungroup"));
-          addMenuRow(L("Close group", "Fermer le groupe"), "", () => sendTabAct("close_group"), { danger: true });
+          addCtxRow(L("Rename / Group color...", "Renommer / Couleur du groupe..."), "", () => sendTabAct("edit_group"));
+          addCtxRow(L("New tab in group", "Nouvel onglet dans ce groupe"), "", () => sendTabAct("new_tab_in_group"));
+          addCtxRow(p.group_collapsed ? L("Expand group", "Déplier le groupe") : L("Collapse group", "Réduire le groupe"), "", () => sendTabAct("toggle_group_collapse"));
+          addCtxSep();
+          addCtxRow(L("Ungroup", "Dissocier le groupe"), "", () => sendTabAct("ungroup"));
+          addCtxRow(L("Close group", "Fermer le groupe"), "", () => sendTabAct("close_group"), { danger: true });
         } else {
-          addMenuRow(L("New tab", "Nouvel onglet"), "Ctrl+T", () => sendTabAct("new_tab"));
-          addMenuRow(L("New window", "Nouvelle fenêtre"), "Ctrl+N", () => sendTabAct("new_window"));
-          addMenuRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
-          addMenuSep();
-          addMenuRow(L("Create new group", "Créer un nouveau groupe"), "", () => sendTabAct("new_group_empty"));
-          addMenuRow(L("Sleep inactive tabs", "Mettre en veille les onglets inactifs"), "", () => sendTabAct("unload_inactive"));
-          addMenuSep();
-          addMenuRow(L("Singularity Settings", "Paramètres Singularity"), "Ctrl+,", () => sendTabAct("open_settings"));
+          addCtxRow(L("New tab", "Nouvel onglet"), "Ctrl+T", () => sendTabAct("new_tab"));
+          addCtxRow(L("New window", "Nouvelle fenêtre"), "Ctrl+N", () => sendTabAct("new_window"));
+          addCtxRow(L("Reopen closed tab", "Rouvrir l'onglet fermé"), "Ctrl+Shift+T", () => sendTabAct("reopen_closed_tab"), { disabled: !p.can_reopen });
+          addCtxSep();
+          addCtxRow(L("Create new group", "Créer un nouveau groupe"), "", () => sendTabAct("new_group_empty"));
+          addCtxRow(L("Sleep inactive tabs", "Mettre en veille les onglets inactifs"), "", () => sendTabAct("unload_inactive"));
+          addCtxSep();
+          addCtxRow(L("Singularity Settings", "Paramètres Singularity"), "Ctrl+,", () => sendTabAct("open_settings"));
         }
       }
 
@@ -18668,55 +17970,38 @@
         body.classList.add("sg-page-ctx");
         const extId = String(p.ext_id || "");
         const sendExtAct = (action) => sendPopoverAction("ext_ctx_action", { action, ext_id: extId }, true);
-        const addExtRow = (label, onClick, opts) => {
-          const o = opts || {};
-          const btn = el("button", "sg-pctx-row" + (o.disabled ? " disabled" : "") + (o.danger ? " danger" : ""));
-          btn.type = "button";
-          if (o.disabled) btn.disabled = true;
-          btn.appendChild(el("span", "sg-pctx-label", label));
-          if (!o.disabled && typeof onClick === "function") btn.addEventListener("click", onClick);
-          body.appendChild(btn);
-        };
-        addExtRow(L("Open extension popup", "Ouvrir le menu de l'extension"), () => sendExtAct("open_popup"), { disabled: !p.has_popup && !p.has_options });
-        if (p.has_options) {
-          addExtRow(L("Extension options", "Options de l'extension"), () => sendExtAct("open_options"));
-        }
-        addExtRow(L("Reload extension", "Actualiser l'extension"), () => sendExtAct("reload_ext"));
-        body.appendChild(el("div", "sg-pctx-sep"));
-        addExtRow(L("Unpin from toolbar", "Détacher de la barre d'outils"), () => sendExtAct("unpin_ext"));
-        addExtRow(L("Disable extension", "Désactiver l'extension"), () => sendExtAct("disable_ext"), { danger: true });
-        body.appendChild(el("div", "sg-pctx-sep"));
-        addExtRow(L("Manage extensions...", "Gérer les extensions..."), () => sendExtAct("manage_ext"));
+        addCtxRow(L("Open extension popup", "Ouvrir le menu de l'extension"), "", () => sendExtAct("open_popup"), { disabled: !p.has_popup && !p.has_options, bare: true });
+        if (p.has_options) addCtxRow(L("Extension options", "Options de l'extension"), "", () => sendExtAct("open_options"), { bare: true });
+        addCtxRow(L("Reload extension", "Actualiser l'extension"), "", () => sendExtAct("reload_ext"), { bare: true });
+        addCtxSep();
+        addCtxRow(L("Unpin from toolbar", "Détacher de la barre d'outils"), "", () => sendExtAct("unpin_ext"), { bare: true });
+        addCtxRow(L("Disable extension", "Désactiver l'extension"), "", () => sendExtAct("disable_ext"), { danger: true, bare: true });
+        addCtxSep();
+        addCtxRow(L("Manage extensions...", "Gérer les extensions..."), "", () => sendExtAct("manage_ext"), { bare: true });
       }
 
       // --- POPOVER 12: CAST ---
       else if (kind === "cast_page") {
-        header.appendChild(el("div", "sg-pop-title", L("Cast", "Caster")));
-        header.appendChild(closeBtn);
+        header.append(el("div", "sg-pop-title", L("Cast", "Caster")), closeBtn);
         const st = await apiFetch("/api/cast/status").then(x => x.json()).catch(() => ({ active_sockets: 0 }));
         if (mySeq !== popoverRenderSeq) return;
         const statusLine = el("div", "sg-pop-sub", L(`Active discovery sockets: ${st.active_sockets || 0}`, `Sockets de découverte actifs : ${st.active_sockets || 0}`));
-        body.appendChild(statusLine);
-        const startBtn = el("button", "sg-pop-item", L("Search for Cast devices", "Rechercher des appareils Cast"));
-        startBtn.type = "button";
-        startBtn.addEventListener("click", async () => {
-          await apiPost("/api/cast/discover_start", {}).catch(() => {});
-          statusLine.textContent = L("Scanning local network for Cast devices...", "Recherche d'appareils Cast sur le réseau local...");
-        });
-        const stopBtn = el("button", "sg-pop-item", L("Stop Cast discovery", "Arrêter la découverte Cast"));
-        stopBtn.type = "button";
-        stopBtn.addEventListener("click", async () => {
-          await apiPost("/api/cast/discover_stop", {}).catch(() => {});
-          statusLine.textContent = L("Cast discovery stopped (0 active sockets).", "Découverte Cast arrêtée (0 socket actif).");
-        });
-        body.appendChild(startBtn);
-        body.appendChild(stopBtn);
+        body.append(
+          statusLine,
+          mkBtn("sg-pop-item", L("Search for Cast devices", "Rechercher des appareils Cast"), async () => {
+            await apiPost("/api/cast/discover_start", {}).catch(() => {});
+            statusLine.textContent = L("Scanning local network for Cast devices...", "Recherche d'appareils Cast sur le réseau local...");
+          }),
+          mkBtn("sg-pop-item", L("Stop Cast discovery", "Arrêter la découverte Cast"), async () => {
+            await apiPost("/api/cast/discover_stop", {}).catch(() => {});
+            statusLine.textContent = L("Cast discovery stopped (0 active sockets).", "Découverte Cast arrêtée (0 socket actif).");
+          })
+        );
       }
 
       // --- POPOVER 13: TRANSLATE ---
       else if (kind === "translate_page") {
-        header.appendChild(el("div", "sg-pop-title", L("Translate", "Traduire")));
-        header.appendChild(closeBtn);
+        header.append(el("div", "sg-pop-title", L("Translate", "Traduire")), closeBtn);
         const targetLang = currentLang === "fr" ? "fr" : "en";
         const ta = el("textarea");
         ta.rows = 3;
@@ -18740,12 +18025,7 @@
           if (reqSeq !== trSeq || mySeq !== popoverRenderSeq) return;
           out.textContent = (tr && Array.isArray(tr.segments) && tr.segments[0]) || L("Translation unavailable.", "Traduction indisponible.");
         };
-        const goBtn = el("button", "sg-pop-item", L("Translate now", "Traduire maintenant"));
-        goBtn.type = "button";
-        goBtn.addEventListener("click", runTr);
-        body.appendChild(ta);
-        body.appendChild(goBtn);
-        body.appendChild(out);
+        body.append(ta, mkBtn("sg-pop-item", L("Translate now", "Traduire maintenant"), runTr), out);
         if (ta.value.trim()) runTr();
       }
 
@@ -18760,6 +18040,13 @@
           ? sec.status
           : classifyUrlSecurityClient(urlStr, certBits);
         const cssState = status === "cert_error" ? "is-cert-error" : ("is-" + status);
+        const mkSiteBtn = (cls, text, onClick, style) => {
+          const b = el("button", cls, text);
+          b.type = "button";
+          if (style) b.style.cssText = style;
+          if (onClick) b.addEventListener("click", onClick);
+          return b;
+        };
 
         const titleWrap = el("div", "sg-pop-title");
         titleWrap.appendChild(buildSiteSecuritySvg(status, 14));
@@ -18772,29 +18059,29 @@
         icoBox.appendChild(buildSiteSecuritySvg(status, 15));
         const metaBox = el("div", "sg-site-sec-meta");
         const headingRow = el("div", "sg-site-sec-heading");
-        const headingText = status === "secure"
-          ? L("Connection is secure", "La connexion est sécurisée")
-          : status === "insecure"
-            ? L("Connection is not secure", "La connexion n'est pas sécurisée")
-            : status === "cert_error"
-              ? L("Certificate warning", "Avertissement de certificat")
-              : L("Singularity internal page", "Page interne Singularity");
+        const statusCopy = {
+          secure: [
+            L("Connection is secure", "La connexion est sécurisée"),
+            L("Your data (passwords, cookies, payment details) is encrypted in transit.", "Vos informations (mots de passe, cookies) sont chiffrées lors du transfert.")
+          ],
+          insecure: [
+            L("Connection is not secure", "La connexion n'est pas sécurisée"),
+            L("Avoid entering sensitive data on unencrypted HTTP pages.", "Évitez de saisir des données sensibles sur une page HTTP non chiffrée.")
+          ],
+          cert_error: [
+            L("Certificate warning", "Avertissement de certificat"),
+            L("The server certificate could not be verified safely.", "Le certificat du serveur n'a pas pu être vérifié de manière sûre.")
+          ]
+        };
+        const [headingText, descText] = statusCopy[status] || [
+          L("Singularity internal page", "Page interne Singularity"),
+          L("Built-in local page served safely inside Singularity.", "Page locale intégrée servie de façon sécurisée par Singularity.")
+        ];
         headingRow.appendChild(el("span", "", headingText));
-        if (sec.tls_version) {
-          headingRow.appendChild(el("span", "sg-site-tls-pill", String(sec.tls_version)));
-        }
+        if (sec.tls_version) headingRow.appendChild(el("span", "sg-site-tls-pill", String(sec.tls_version)));
         metaBox.appendChild(headingRow);
-        const descText = status === "secure"
-          ? L("Your data (passwords, cookies, payment details) is encrypted in transit.", "Vos informations (mots de passe, cookies) sont chiffrées lors du transfert.")
-          : status === "insecure"
-            ? L("Avoid entering sensitive data on unencrypted HTTP pages.", "Évitez de saisir des données sensibles sur une page HTTP non chiffrée.")
-            : status === "cert_error"
-              ? L("The server certificate could not be verified safely.", "Le certificat du serveur n'a pas pu être vérifié de manière sûre.")
-              : L("Built-in local page served safely inside Singularity.", "Page locale intégrée servie de façon sécurisée par Singularity.");
         metaBox.appendChild(el("div", "sg-pop-sub", descText));
-        if (origin || urlStr) {
-          metaBox.appendChild(el("div", "sg-site-origin", origin || urlStr));
-        }
+        if (origin || urlStr) metaBox.appendChild(el("div", "sg-site-origin", origin || urlStr));
         banner.appendChild(icoBox);
         banner.appendChild(metaBox);
         body.appendChild(banner);
@@ -18803,30 +18090,21 @@
           const n = Number(ts || 0);
           if (!Number.isFinite(n) || n <= 0) return "—";
           try {
-            return new Date(n * 1000).toLocaleDateString(currentLang === "fr" ? "fr-FR" : "en-US", {
-              year: "numeric",
-              month: "short",
-              day: "numeric"
-            });
+            return new Date(n * 1000).toLocaleDateString(currentLang === "fr" ? "fr-FR" : "en-US", { year: "numeric", month: "short", day: "numeric" });
           } catch (_) {
             return new Date(n * 1000).toISOString().slice(0, 10);
           }
         };
 
-        const hasCertBlock = status === "secure" || status === "cert_error"
-          || !!(sec.issuer || sec.subject || sec.tls_version || sec.valid_start_unix || sec.valid_expiry_unix);
-        if (hasCertBlock) {
+        if (status === "secure" || status === "cert_error" || !!(sec.issuer || sec.subject || sec.tls_version || sec.valid_start_unix || sec.valid_expiry_unix)) {
           const details = el("details", "sg-site-cert-details");
           if (status === "cert_error") details.open = true;
           const summary = el("summary");
-          const sumLeft = el("span", "", L("Certificate", "Certificat"));
-          const sumRight = el("span", "sg-pop-sub", sec.issuer || sec.tls_version || L("Details", "Détails"));
-          const chev = el("span", "sg-site-cert-chevron", "▸");
           const sumTail = el("span", "");
           sumTail.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0;";
-          sumTail.appendChild(sumRight);
-          sumTail.appendChild(chev);
-          summary.appendChild(sumLeft);
+          sumTail.appendChild(el("span", "sg-pop-sub", sec.issuer || sec.tls_version || L("Details", "Détails")));
+          sumTail.appendChild(el("span", "sg-site-cert-chevron", "▸"));
+          summary.appendChild(el("span", "", L("Certificate", "Certificat")));
           summary.appendChild(sumTail);
           details.appendChild(summary);
 
@@ -18840,9 +18118,7 @@
           addCertRow(L("Valid from", "Valide du"), formatCertUnixDate(sec.valid_start_unix));
           addCertRow(L("Valid until", "Valide jusqu'au"), formatCertUnixDate(sec.valid_expiry_unix));
           addCertRow(L("Protocol", "Protocole"), sec.tls_version || (status === "secure" ? "HTTPS / TLS" : "—"));
-          if (certBits !== 0) {
-            addCertRow(L("Status flags", "Codes d'erreur"), "0x" + (certBits >>> 0).toString(16).toUpperCase());
-          }
+          if (certBits !== 0) addCertRow(L("Status flags", "Codes d'erreur"), "0x" + (certBits >>> 0).toString(16).toUpperCase());
           details.appendChild(grid);
           body.appendChild(details);
         }
@@ -18858,78 +18134,14 @@
           ];
           let grantsMap = {};
           try {
-            const resp = await apiFetch("/api/permissions/list?origin=" + encodeURIComponent(origin))
-              .then((x) => x.json())
-              .catch(() => ({}));
+            const resp = await apiFetch("/api/permissions/list?origin=" + encodeURIComponent(origin)).then((x) => x.json()).catch(() => ({}));
             if (mySeq !== popoverRenderSeq) return;
-            if (resp && resp.grants && typeof resp.grants === "object") {
-              grantsMap = resp.grants;
-            }
+            if (resp && resp.grants && typeof resp.grants === "object") grantsMap = resp.grants;
           } catch (_) {}
 
           const permHead = el("div", "sg-site-perm-header");
-          permHead.appendChild(el("span", "sg-site-perm-title", L("Site permissions", "Permissions du site")));
-          const resetBtn = el("button", "sg-site-perm-reset", L("Reset site", "Réinitialiser"));
-          resetBtn.type = "button";
-          permHead.appendChild(resetBtn);
-          body.appendChild(permHead);
-
-          const permList = el("div", "sg-site-perm-list");
           const rowControllers = [];
-          const decisions = [
-            { id: "ask", label: L("Ask", "Demander") },
-            { id: "allow", label: L("Allow", "Autoriser") },
-            { id: "deny", label: L("Block", "Bloquer") }
-          ];
-
-          permSpec.forEach((spec) => {
-            const row = el("div", "sg-site-perm-row");
-            row.dataset.permissionKind = spec.kind;
-            row.appendChild(el("span", "sg-site-perm-label", spec.label));
-            const seg = el("div", "sg-pop-seg");
-            const grantEntry = grantsMap[spec.kind];
-            let activeDec = (grantEntry && typeof grantEntry.decision === "string")
-              ? grantEntry.decision
-              : spec.def;
-            const btns = [];
-            const paintSeg = () => {
-              btns.forEach(({ id, btn }) => {
-                btn.classList.toggle("active", id === activeDec);
-                btn.setAttribute("aria-pressed", id === activeDec ? "true" : "false");
-              });
-            };
-            decisions.forEach((dec) => {
-              const b = el("button", "", dec.label);
-              b.type = "button";
-              b.dataset.decision = dec.id;
-              b.addEventListener("click", async () => {
-                const prevDec = activeDec;
-                activeDec = dec.id;
-                paintSeg();
-                const res = await apiPost("/api/permissions/set", {
-                  origin,
-                  kind: spec.kind,
-                  decision: dec.id
-                }).then((x) => x.json()).catch(() => ({ ok: false }));
-                if (!res || res.ok === false) {
-                  activeDec = prevDec;
-                  paintSeg();
-                  sendPopoverAction("show_toast", {
-                    message: (res && res.error) || L("Failed to update permission", "Échec de mise à jour de la permission"),
-                    duration_ms: 2600
-                  }, false);
-                }
-              });
-              btns.push({ id: dec.id, btn: b });
-              seg.appendChild(b);
-            });
-            paintSeg();
-            rowControllers.push({ reset: () => { activeDec = spec.def; paintSeg(); } });
-            row.appendChild(seg);
-            permList.appendChild(row);
-          });
-
-          resetBtn.addEventListener("click", async () => {
+          const resetBtn = mkSiteBtn("sg-site-perm-reset", L("Reset site", "Réinitialiser"), async () => {
             const res = await apiPost("/api/permissions/reset_site", { origin }).then((x) => x.json()).catch(() => ({ ok: false }));
             if (res && res.ok !== false) {
               rowControllers.forEach((ctrl) => ctrl.reset());
@@ -18944,29 +18156,70 @@
               }, false);
             }
           });
+          permHead.appendChild(el("span", "sg-site-perm-title", L("Site permissions", "Permissions du site")));
+          permHead.appendChild(resetBtn);
+          body.appendChild(permHead);
+
+          const permList = el("div", "sg-site-perm-list");
+          const decisions = [
+            { id: "ask", label: L("Ask", "Demander") },
+            { id: "allow", label: L("Allow", "Autoriser") },
+            { id: "deny", label: L("Block", "Bloquer") }
+          ];
+
+          permSpec.forEach((spec) => {
+            const row = el("div", "sg-site-perm-row");
+            row.dataset.permissionKind = spec.kind;
+            row.appendChild(el("span", "sg-site-perm-label", spec.label));
+            const seg = el("div", "sg-pop-seg");
+            const grantEntry = grantsMap[spec.kind];
+            let activeDec = (grantEntry && typeof grantEntry.decision === "string") ? grantEntry.decision : spec.def;
+            const btns = [];
+            const paintSeg = () => {
+              btns.forEach(({ id, btn }) => {
+                btn.classList.toggle("active", id === activeDec);
+                btn.setAttribute("aria-pressed", id === activeDec ? "true" : "false");
+              });
+            };
+            decisions.forEach((dec) => {
+              const b = mkSiteBtn("", dec.label, async () => {
+                const prevDec = activeDec;
+                activeDec = dec.id;
+                paintSeg();
+                const res = await apiPost("/api/permissions/set", { origin, kind: spec.kind, decision: dec.id }).then((x) => x.json()).catch(() => ({ ok: false }));
+                if (!res || res.ok === false) {
+                  activeDec = prevDec;
+                  paintSeg();
+                  sendPopoverAction("show_toast", {
+                    message: (res && res.error) || L("Failed to update permission", "Échec de mise à jour de la permission"),
+                    duration_ms: 2600
+                  }, false);
+                }
+              });
+              b.dataset.decision = dec.id;
+              btns.push({ id: dec.id, btn: b });
+              seg.appendChild(b);
+            });
+            paintSeg();
+            rowControllers.push({ reset: () => { activeDec = spec.def; paintSeg(); } });
+            row.appendChild(seg);
+            permList.appendChild(row);
+          });
           body.appendChild(permList);
         }
 
         hasFooter = true;
-        const shieldsBtn = el("button", "btn-subtle", L("Shields settings", "Paramètres Boucliers"));
-        shieldsBtn.type = "button";
-        shieldsBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
-        shieldsBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "mullvad" }, true));
-
-        const cookiesBtn = el("button", "btn-subtle", L("Cookies & Site Data", "Cookies & Données"));
-        cookiesBtn.type = "button";
-        cookiesBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;";
-        cookiesBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "tokens" }, true));
-
-        footer.appendChild(shieldsBtn);
-        footer.appendChild(cookiesBtn);
+        const siteFootStyle = "height:28px;padding:0 10px;font-size:11.5px;";
+        footer.appendChild(mkSiteBtn("btn-subtle", L("Shields settings", "Paramètres Boucliers"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true), siteFootStyle));
+        footer.appendChild(mkSiteBtn("btn-subtle", L("Cookies & Site Data", "Cookies & Données"), () => sendPopoverAction("open_settings", { section: "tokens" }, true), siteFootStyle));
       }
       // --- POPOVER: OMNIBAR ZOOM CONTROL (FEAT-11) ---
       else if (kind === "zoom_control") {
         shell.classList.add("sg-zoom-pop");
-        const initialZoomPct = (typeof p.zoomPct === "number")
-          ? Math.round(p.zoomPct)
-          : ((typeof p.zoom_pct === "number") ? Math.round(p.zoom_pct) : Math.round(currentZoomPct || 100));
+        const readZoom = () => (typeof p.zoomPct === "number")
+          ? p.zoomPct
+          : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
+        const initialZoomPct = Math.round(readZoom() || 100);
         currentZoomPct = initialZoomPct;
         p.zoom_pct = initialZoomPct;
         p.zoomPct = initialZoomPct;
@@ -18983,14 +18236,8 @@
         header.appendChild(closeBtn);
 
         const row = el("div", "sg-zoom-pop-row");
-        const zOut = el("button", "sg-bm-zoom-btn", "−");
-        zOut.type = "button";
-        zOut.title = L("Zoom out", "Zoom arrière");
         const zVal = el("span", "sg-bm-zoom-val sg-zoom-pop-val", `${initialZoomPct}%`);
         zVal.id = "sg-zoom-pop-val";
-        const zIn = el("button", "sg-bm-zoom-btn", "+");
-        zIn.type = "button";
-        zIn.title = L("Zoom in", "Zoom avant");
 
         const applyFallbackZoom = (nextZoom) => {
           const activeTab = getActiveTab();
@@ -19000,44 +18247,30 @@
           p.zoomPct = nextZoom;
           zVal.textContent = `${nextZoom}%`;
           zoomSub.textContent = hostLabel ? `${nextZoom}% · ${hostLabel}` : `${nextZoom}%`;
-          if (typeof window.__sgSyncOmnibarZoomPill === "function") {
-            window.__sgSyncOmnibarZoomPill(nextZoom);
-          }
+          if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
+        };
+        const mkZoomBtn = (cls, text, title, onClick) => {
+          const b = el("button", cls, text);
+          b.type = "button";
+          if (title) b.title = title;
+          b.addEventListener("click", onClick);
+          return b;
         };
 
-        zOut.addEventListener("click", () => {
-          if (!hasNativeIpc()) {
-            const base = (typeof p.zoomPct === "number")
-              ? p.zoomPct
-              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
-            applyFallbackZoom(Math.max(25, Math.round(base - 10)));
-          }
+        row.appendChild(mkZoomBtn("sg-bm-zoom-btn", "−", L("Zoom out", "Zoom arrière"), () => {
+          if (!hasNativeIpc()) applyFallbackZoom(Math.max(25, Math.round(readZoom() - 10)));
           sendPopoverAction("zoom_out", { source: "zoom_control" }, false);
-        });
-        zIn.addEventListener("click", () => {
-          if (!hasNativeIpc()) {
-            const base = (typeof p.zoomPct === "number")
-              ? p.zoomPct
-              : ((typeof p.zoom_pct === "number") ? p.zoom_pct : currentZoomPct);
-            applyFallbackZoom(Math.min(500, Math.round(base + 10)));
-          }
-          sendPopoverAction("zoom_in", { source: "zoom_control" }, false);
-        });
-
-        row.appendChild(zOut);
+        }));
         row.appendChild(zVal);
-        row.appendChild(zIn);
+        row.appendChild(mkZoomBtn("sg-bm-zoom-btn", "+", L("Zoom in", "Zoom avant"), () => {
+          if (!hasNativeIpc()) applyFallbackZoom(Math.min(500, Math.round(readZoom() + 10)));
+          sendPopoverAction("zoom_in", { source: "zoom_control" }, false);
+        }));
         body.appendChild(row);
-
-        const resetBtn = el("button", "sg-pop-btn sg-zoom-reset-btn", L("Reset 100%", "Réinitialiser 100 %"));
-        resetBtn.type = "button";
-        resetBtn.addEventListener("click", () => {
-          if (!hasNativeIpc()) {
-            applyFallbackZoom(100);
-          }
+        body.appendChild(mkZoomBtn("sg-pop-btn sg-zoom-reset-btn", L("Reset 100%", "Réinitialiser 100 %"), "", () => {
+          if (!hasNativeIpc()) applyFallbackZoom(100);
           sendPopoverAction("zoom_reset", { source: "zoom_control" }, true);
-        });
-        body.appendChild(resetBtn);
+        }));
       }
       // --- POPOVER: SITE PERMISSION PROMPT (FEAT-13) ---
       else if (kind === "permission_prompt") {
@@ -19059,13 +18292,7 @@
             document.removeEventListener("keydown", onInlineEsc, true);
             onInlineEsc = null;
           }
-          const outPayload = {
-            prompt_id: promptId,
-            origin: originStr,
-            kinds: kindsArr,
-            decision,
-            remember: !!remember
-          };
+          const outPayload = { prompt_id: promptId, origin: originStr, kinds: kindsArr, decision, remember: !!remember };
           if (IS_POPOVER_MODE && hasNativeIpc()) {
             sendNativeIpc(Object.assign({ cmd: "permission_prompt_decision" }, outPayload));
             sendNativeIpc({ cmd: "close_floating_popover" });
@@ -19074,15 +18301,19 @@
           }
         };
 
-        const cancelPermissionPrompt = () => {
-          dispatchDecision("dismiss", false);
-        };
+        const cancelPermissionPrompt = () => dispatchDecision("dismiss", false);
         window.__sgCancelActivePermissionPrompt = cancelPermissionPrompt;
 
-        const permCloseBtn = el("button", "sg-dl-act", "✕");
-        permCloseBtn.type = "button";
+        const mkPermBtn = (cls, text, action, onClick, style) => {
+          const b = el("button", cls, text);
+          b.type = "button";
+          if (action) b.dataset.permAction = action;
+          if (style) b.style.cssText = style;
+          b.addEventListener("click", onClick);
+          return b;
+        };
+        const permCloseBtn = mkPermBtn("sg-dl-act", "✕", "", cancelPermissionPrompt);
         permCloseBtn.title = L("Dismiss", "Fermer");
-        permCloseBtn.addEventListener("click", () => cancelPermissionPrompt());
 
         const titleWrap = el("div", "sg-pop-title");
         titleWrap.appendChild(el("span", "", L("Permission request", "Demande d'autorisation")));
@@ -19091,14 +18322,7 @@
 
         const card = el("div", "sg-pop-card");
         card.style.cssText = "display:flex;flex-direction:column;gap:10px;";
-        const promptMsg = el(
-          "div",
-          "sg-pop-sub",
-          L(
-            `${originStr} wants to use: ${kindsSummary}`,
-            `${originStr} souhaite utiliser : ${kindsSummary}`
-          )
-        );
+        const promptMsg = el("div", "sg-pop-sub", L(`${originStr} wants to use: ${kindsSummary}`, `${originStr} souhaite utiliser : ${kindsSummary}`));
         promptMsg.style.cssText = "font-size:12.5px;color:var(--text-primary);line-height:1.45;word-break:break-word;";
         card.appendChild(promptMsg);
 
@@ -19115,28 +18339,10 @@
 
         const btnCol = el("div", "");
         btnCol.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-top:4px;";
-
-        const btnAllow = el("button", "btn-gold", L("Allow", "Autoriser"));
-        btnAllow.type = "button";
-        btnAllow.dataset.permAction = "allow";
-        btnAllow.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
-        btnAllow.addEventListener("click", () => dispatchDecision("allow", true));
-
-        const btnOnce = el("button", "btn-subtle", L("Allow this time", "Autoriser cette fois"));
-        btnOnce.type = "button";
-        btnOnce.dataset.permAction = "allow_once";
-        btnOnce.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
-        btnOnce.addEventListener("click", () => dispatchDecision("allow", false));
-
-        const btnBlock = el("button", "btn-subtle btn-danger", L("Block", "Bloquer"));
-        btnBlock.type = "button";
-        btnBlock.dataset.permAction = "deny";
-        btnBlock.style.cssText = "width:100%;justify-content:center;height:31px;font-size:12px;";
-        btnBlock.addEventListener("click", () => dispatchDecision("deny", true));
-
-        btnCol.appendChild(btnAllow);
-        btnCol.appendChild(btnOnce);
-        btnCol.appendChild(btnBlock);
+        const permBtnStyle = "width:100%;justify-content:center;height:31px;font-size:12px;";
+        btnCol.appendChild(mkPermBtn("btn-gold", L("Allow", "Autoriser"), "allow", () => dispatchDecision("allow", true), permBtnStyle));
+        btnCol.appendChild(mkPermBtn("btn-subtle", L("Allow this time", "Autoriser cette fois"), "allow_once", () => dispatchDecision("allow", false), permBtnStyle));
+        btnCol.appendChild(mkPermBtn("btn-subtle btn-danger", L("Block", "Bloquer"), "deny", () => dispatchDecision("deny", true), permBtnStyle));
         card.appendChild(btnCol);
         body.appendChild(card);
 
@@ -19185,11 +18391,7 @@
             document.removeEventListener("keydown", onInlineEsc, true);
             onInlineEsc = null;
           }
-          const outPayload = {
-            prompt_id: promptId,
-            allow: !!allow,
-            remember: !!(allow && rememberChecked && originStr)
-          };
+          const outPayload = { prompt_id: promptId, allow: !!allow, remember: !!(allow && rememberChecked && originStr) };
           if (IS_POPOVER_MODE && hasNativeIpc()) {
             sendNativeIpc(Object.assign({ cmd: "external_protocol_decision" }, outPayload));
             sendNativeIpc({ cmd: "close_floating_popover" });
@@ -19201,10 +18403,16 @@
         const cancelExternalPrompt = () => dispatchDecision(false);
         window.__sgCancelActiveExternalProtocolPrompt = cancelExternalPrompt;
 
-        const extCloseBtn = el("button", "sg-dl-act", "✕");
-        extCloseBtn.type = "button";
+        const mkProtoBtn = (cls, text, action, onClick, style) => {
+          const b = el("button", cls, text);
+          b.type = "button";
+          if (action) b.dataset.extProtoAction = action;
+          if (style) b.style.cssText = style;
+          b.addEventListener("click", onClick);
+          return b;
+        };
+        const extCloseBtn = mkProtoBtn("sg-dl-act", "✕", "", cancelExternalPrompt);
         extCloseBtn.title = L("Cancel", "Annuler");
-        extCloseBtn.addEventListener("click", () => cancelExternalPrompt());
 
         const titleWrap = el("div", "sg-pop-title");
         titleWrap.appendChild(el("span", "", L(`Open ${appName}?`, `Ouvrir ${appName} ?`)));
@@ -19215,14 +18423,8 @@
         card.style.cssText = "display:flex;flex-direction:column;gap:10px;";
 
         const msgText = originStr
-          ? L(
-              `${originStr} wants to open this application.`,
-              `${originStr} souhaite ouvrir cette application.`
-            )
-          : L(
-              `Open external application registered for ${schemeStr}:?`,
-              `Ouvrir l'application externe associée à ${schemeStr}: ?`
-            );
+          ? L(`${originStr} wants to open this application.`, `${originStr} souhaite ouvrir cette application.`)
+          : L(`Open external application registered for ${schemeStr}:?`, `Ouvrir l'application externe associée à ${schemeStr}: ?`);
         const promptMsg = el("div", "sg-pop-sub", msgText);
         promptMsg.style.cssText = "font-size:12.5px;color:var(--text-primary);line-height:1.45;word-break:break-word;";
         card.appendChild(promptMsg);
@@ -19253,21 +18455,8 @@
 
         const btnRow = el("div", "");
         btnRow.style.cssText = "display:flex;align-items:center;gap:8px;margin-top:4px;";
-
-        const btnOpen = el("button", "btn-gold", L(`Open ${appName}`, `Ouvrir ${appName}`));
-        btnOpen.type = "button";
-        btnOpen.dataset.extProtoAction = "allow";
-        btnOpen.style.cssText = "flex:1;justify-content:center;height:31px;font-size:12px;";
-        btnOpen.addEventListener("click", () => dispatchDecision(true));
-
-        const btnCancel = el("button", "btn-subtle", L("Cancel", "Annuler"));
-        btnCancel.type = "button";
-        btnCancel.dataset.extProtoAction = "cancel";
-        btnCancel.style.cssText = "justify-content:center;height:31px;padding:0 14px;font-size:12px;";
-        btnCancel.addEventListener("click", () => dispatchDecision(false));
-
-        btnRow.appendChild(btnOpen);
-        btnRow.appendChild(btnCancel);
+        btnRow.appendChild(mkProtoBtn("btn-gold", L(`Open ${appName}`, `Ouvrir ${appName}`), "allow", () => dispatchDecision(true), "flex:1;justify-content:center;height:31px;font-size:12px;"));
+        btnRow.appendChild(mkProtoBtn("btn-subtle", L("Cancel", "Annuler"), "cancel", () => dispatchDecision(false), "justify-content:center;height:31px;padding:0 14px;font-size:12px;"));
         card.appendChild(btnRow);
         body.appendChild(card);
 
@@ -19302,10 +18491,7 @@
       else if (kind === "vault_autofill") {
         header.appendChild(el("div", "sg-pop-title", L("Autofill credentials", "Remplissage automatique")));
         header.appendChild(closeBtn);
-
-        if (p.domain) {
-          body.appendChild(el("div", "sg-pop-sub", String(p.domain)));
-        }
+        if (p.domain) body.appendChild(el("div", "sg-pop-sub", String(p.domain)));
 
         const listBox = el("div", "");
         listBox.style.cssText = "display:flex;flex-direction:column;gap:6px;";
@@ -19325,11 +18511,9 @@
               "Vault is locked. Unlock it to autofill your saved credentials.",
               "Le coffre-fort est verrouillé. Déverrouillez-le pour remplir vos identifiants."
             )));
-            const unlockBtn = el("button", "btn-gold", L("Unlock Vault", "Déverrouiller le coffre"));
-            unlockBtn.type = "button";
-            unlockBtn.style.cssText = "height:30px;margin-top:4px;";
-            unlockBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
-            listBox.appendChild(unlockBtn);
+            listBox.appendChild(mkBtn("btn-gold", L("Unlock Vault", "Déverrouiller le coffre"), () => sendPopoverAction("open_settings", { section: "vault" }, true), {
+              style: "height:30px;margin-top:4px;"
+            }));
             return;
           }
           const matches = Array.isArray(state.matches) ? state.matches : [];
@@ -19341,21 +18525,16 @@
             return;
           }
           for (const m of matches) {
-            const itemBtn = el("button", "sg-pop-item");
-            itemBtn.type = "button";
-            itemBtn.style.cssText = "display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;width:100%;";
+            const itemBtn = mkBtn("sg-pop-item", "", () => sendPopoverAction("vault_autofill_fill", {
+              tab_id: Number(p.tab_id || 0),
+              entry_id: String(m.id || "")
+            }, true), { style: "display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;width:100%;" });
             const uLine = el("div", "", String(m.username || L("(no username)", "(sans identifiant)")));
             uLine.style.cssText = "font-weight:500;font-size:12.5px;color:var(--text-primary);";
             const sLine = el("div", "", String(m.site || p.domain || ""));
             sLine.style.cssText = "font-size:11px;color:var(--text-secondary);";
             itemBtn.appendChild(uLine);
             itemBtn.appendChild(sLine);
-            itemBtn.addEventListener("click", () => {
-              sendPopoverAction("vault_autofill_fill", {
-                tab_id: Number(p.tab_id || 0),
-                entry_id: String(m.id || "")
-              }, true);
-            });
             listBox.appendChild(itemBtn);
           }
         };
@@ -19377,11 +18556,9 @@
         }
 
         hasFooter = true;
-        const mgrBtn = el("button", "btn-subtle", L("Manage passwords", "Gérer les mots de passe"));
-        mgrBtn.type = "button";
-        mgrBtn.style.cssText = "width:100%;justify-content:center;";
-        mgrBtn.addEventListener("click", () => sendPopoverAction("open_settings", { section: "vault" }, true));
-        footer.appendChild(mgrBtn);
+        footer.appendChild(mkBtn("btn-subtle", L("Manage passwords", "Gérer les mots de passe"), () => sendPopoverAction("open_settings", { section: "vault" }, true), {
+          style: "width:100%;justify-content:center;"
+        }));
       }
 
       if (mySeq !== popoverRenderSeq) return;
@@ -19564,34 +18741,32 @@
             if (tabId > 0) activateTab(tabId);
           } else if (mediaAct === "close" || mediaAct === "close_tab") {
             if (tabId > 0) closeTab(tabId);
-          } else if (mediaAct === "toggle" || mediaAct === "play_pause") {
-            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "toggle" });
-            apiPost("/api/media/control", { tab_id: tabId, action: "TogglePlayPause" }).catch(() => {});
-          } else if (mediaAct === "play") {
-            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "play" });
-            apiPost("/api/media/control", { tab_id: tabId, action: "Play" }).catch(() => {});
-          } else if (mediaAct === "pause") {
-            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "pause" });
-            apiPost("/api/media/control", { tab_id: tabId, action: "Pause" }).catch(() => {});
-          } else if (mediaAct === "replay") {
-            sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "replay" });
-            apiPost("/api/media/control", { tab_id: tabId, action: { SeekTo: 0 } }).catch(() => {});
           } else if (mediaAct === "seek_rel") {
             const delta = Number(p.value) || 0;
             sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "seek_rel", value: delta });
             apiPost("/api/media/control", { tab_id: tabId, action: { SeekDelta: delta } }).catch(() => {});
           } else if (mediaAct === "volume") {
-            const vol = (typeof p.value === "number" && isFinite(p.value))
-              ? Math.max(0, Math.min(1, p.value))
-              : 1.0;
+            const vol = (typeof p.value === "number" && isFinite(p.value)) ? Math.max(0, Math.min(1, p.value)) : 1.0;
             sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: "volume", value: vol });
             apiPost("/api/media/control", { tab_id: tabId, action: { SetVolume: vol } }).catch(() => {});
-          } else if (mediaAct === "next" || mediaAct === "next_track") {
-            apiPost("/api/media/control", { tab_id: tabId, action: "NextTrack" }).catch(() => {});
-          } else if (mediaAct === "prev" || mediaAct === "prev_track") {
-            apiPost("/api/media/control", { tab_id: tabId, action: "PrevTrack" }).catch(() => {});
-          } else if (mediaAct === "toggle_pip") {
-            apiPost("/api/media/control", { tab_id: tabId, action: "TogglePip" }).catch(() => {});
+          } else {
+            const mediaDispatch = {
+              toggle: ["toggle", "TogglePlayPause"],
+              play_pause: ["toggle", "TogglePlayPause"],
+              play: ["play", "Play"],
+              pause: ["pause", "Pause"],
+              replay: ["replay", { SeekTo: 0 }],
+              next: [null, "NextTrack"],
+              next_track: [null, "NextTrack"],
+              prev: [null, "PrevTrack"],
+              prev_track: [null, "PrevTrack"],
+              toggle_pip: [null, "TogglePip"]
+            };
+            const pair = mediaDispatch[mediaAct];
+            if (pair) {
+              if (pair[0]) sendNativeIpc({ cmd: "media_tab_control", tab_id: tabId, action: pair[0] });
+              apiPost("/api/media/control", { tab_id: tabId, action: pair[1] }).catch(() => {});
+            }
           }
           break;
         }
@@ -19609,10 +18784,10 @@
           openSheet(p.section || "general");
           break;
         case "open_downloads_page":
-          if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
-          break;
         case "open_history_page":
-          if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("history");
+          if (window.__v3 && window.__v3.openInternalPage) {
+            window.__v3.openInternalPage(action === "open_downloads_page" ? "downloads" : "history");
+          }
           break;
         case "set_sidebar_mode": {
           const nextMode = normalizeSidebarModeValue(p.mode);
@@ -19621,9 +18796,7 @@
             sidebarMode = window.__v3.setSidebarMode(nextMode, { persist: true, syncRegistry: true, applyVisibility: true });
           } else {
             try { localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, nextMode); } catch (_) {}
-            if (document.body && document.body.dataset) {
-              document.body.dataset.sidebarMode = nextMode;
-            }
+            if (document.body && document.body.dataset) document.body.dataset.sidebarMode = nextMode;
             if (window.__v3 && window.__v3.toggleSidebar) {
               const isOpen = document.body.classList.contains("v3-sb-open");
               if (nextMode === "on" && !isOpen) window.__v3.toggleSidebar();
@@ -19642,7 +18815,7 @@
         }
         case "history_delete_range": {
           const mins = Number(p.minutes || 5);
-          const r = await apiPost("/api/history/delete_range", { minutes: mins }).then(x => x.json()).catch(() => ({}));
+          const r = await apiPostJson("/api/history/delete_range", { minutes: mins }, {});
           if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks("clear");
           showToast(L(`Deleted last ${mins} min of history (${r.removed || 0} entries)`, `Historique des ${mins} dernières minutes supprimé (${r.removed || 0})`));
           break;
@@ -19654,20 +18827,12 @@
           openClearDataModal();
           break;
         case "zoom_in":
-          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
-          else mainMenuZoomSyncPendingAt = Date.now();
-          sendNativeIpc({ cmd: "web_zoom", action: "zoom_in" });
-          break;
         case "zoom_out":
-          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
-          else mainMenuZoomSyncPendingAt = Date.now();
-          sendNativeIpc({ cmd: "web_zoom", action: "zoom_out" });
-          break;
         case "zoom_reset":
           if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
           else mainMenuZoomSyncPendingAt = Date.now();
-          sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
-          if (!hasNativeIpc()) {
+          sendNativeIpc({ cmd: "web_zoom", action });
+          if (action === "zoom_reset" && !hasNativeIpc()) {
             const activeTab = getActiveTab();
             if (activeTab) activeTab.zoomPct = 100;
             currentZoomPct = 100;
@@ -19679,10 +18844,8 @@
           toggleNativeFullscreen();
           break;
         case "print_page":
-          sendNativeIpc({ cmd: "print_page" });
-          break;
         case "save_page":
-          sendNativeIpc({ cmd: "save_page" });
+          sendNativeIpc({ cmd: action });
           break;
         case "export_pdf":
           sendNativeIpc({ cmd: "export_page_pdf" });
@@ -19755,23 +18918,15 @@
           }
           break;
         case "open_url_new_window":
-          if (p.url) {
-            const targetUrl = String(p.url).trim();
-            if (targetUrl) {
-              if (hasNativeIpc()) sendNativeIpc({ cmd: "open_new_window_with_url", url: targetUrl });
-              else createNewTab(targetUrl, "");
-            }
+        case "open_url_private_window": {
+          const targetUrl = p.url ? String(p.url).trim() : "";
+          if (targetUrl) {
+            const cmd = action === "open_url_private_window" ? "open_private_window_with_url" : "open_new_window_with_url";
+            if (hasNativeIpc()) sendNativeIpc({ cmd, url: targetUrl });
+            else createNewTab(targetUrl, "");
           }
           break;
-        case "open_url_private_window":
-          if (p.url) {
-            const targetUrl = String(p.url).trim();
-            if (targetUrl) {
-              if (hasNativeIpc()) sendNativeIpc({ cmd: "open_private_window_with_url", url: targetUrl });
-              else createNewTab(targetUrl, "");
-            }
-          }
-          break;
+        }
         case "search_text_new_tab":
           if (p.text) {
             const q = String(p.text).trim();
@@ -19789,19 +18944,12 @@
             showToast(L("Copied to clipboard", "Copié dans le presse-papiers"));
           }
           break;
-        case "open_adblock_popover": {
-          const btn = byId("btn-addr-adblock") || byId("btn-main-menu");
-          if (btn) btn.click();
-          break;
-        }
-        case "open_mullvad_popover": {
-          const btn = byId("btn-v3-vpn-shield") || byId("btn-main-menu");
-          if (btn) btn.click();
-          break;
-        }
+        case "open_adblock_popover":
+        case "open_mullvad_popover":
         case "add_current_bookmark": {
-          const star = byId("btn-bookmark-star");
-          if (star) star.click();
+          const targetId = action === "open_adblock_popover" ? "btn-addr-adblock" : (action === "open_mullvad_popover" ? "btn-v3-vpn-shield" : "btn-bookmark-star");
+          const btn = byId(targetId) || (action !== "add_current_bookmark" ? byId("btn-main-menu") : null);
+          if (btn) btn.click();
           break;
         }
         case "toggle_bookmarks_bar": {
@@ -19848,14 +18996,10 @@
         case "quit_app":
           winAction("close");
           break;
-        case "open_extension_popup": {
-          const ext = installedExtensions.find(x => x.id === p.ext_id);
-          if (ext) openExtensionPopupUI(ext, byId("btn-v3-extensions-menu"), false);
-          break;
-        }
+        case "open_extension_popup":
         case "open_extension_options": {
           const ext = installedExtensions.find(x => x.id === p.ext_id);
-          if (ext) openExtensionPopupUI(ext, byId("btn-v3-extensions-menu"), true);
+          if (ext) openExtensionPopupUI(ext, byId("btn-v3-extensions-menu"), action === "open_extension_options");
           break;
         }
         case "reload_extension":
@@ -21138,39 +20282,18 @@
     }
 
     function flushExtendedSettingsIfDirty(sectionHint) {
-      if (sectionHint === "onboarding") {
-        if (dirtyExtMullvad) {
-          renderMullvadExtendedSettings();
-          dirtyExtMullvad = false;
-        }
-        return;
-      }
-      if (sectionHint === "general") {
-        refreshDefaultBrowserUI();
-      }
-      if (sectionHint === "general" && dirtyExtDownloads) {
-        renderDownloadsSettings();
-        dirtyExtDownloads = false;
-      } else if (sectionHint === "mullvad") {
-        if (dirtyExtMullvad) {
-          renderMullvadExtendedSettings();
-          dirtyExtMullvad = false;
-        }
+      const flushMullvad = () => { if (dirtyExtMullvad) { renderMullvadExtendedSettings(); dirtyExtMullvad = false; } };
+      const flushDownloads = () => { if (dirtyExtDownloads) { renderDownloadsSettings(); dirtyExtDownloads = false; } };
+      const flushVault = () => { if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; } };
+      const loadMullvadPanels = () => {
         loadShieldsFilterListsAndCustomRules();
         loadPrivacyCookiesPanel();
         loadSitePermissionsSettings();
-      } else if (sectionHint === "vault" && dirtyExtVault) {
-        renderVaultNeverSaveSettings();
-        dirtyExtVault = false;
-      } else if (!sectionHint) {
-        refreshDefaultBrowserUI();
-        if (dirtyExtDownloads) { renderDownloadsSettings(); dirtyExtDownloads = false; }
-        if (dirtyExtMullvad) { renderMullvadExtendedSettings(); dirtyExtMullvad = false; }
-        if (dirtyExtVault) { renderVaultNeverSaveSettings(); dirtyExtVault = false; }
-        loadShieldsFilterListsAndCustomRules();
-        loadPrivacyCookiesPanel();
-        loadSitePermissionsSettings();
-      }
+      };
+      if (sectionHint === "onboarding") { flushMullvad(); return; }
+      if (!sectionHint || sectionHint === "general") { refreshDefaultBrowserUI(); flushDownloads(); }
+      if (!sectionHint || sectionHint === "mullvad") { flushMullvad(); loadMullvadPanels(); }
+      if (!sectionHint || sectionHint === "vault") flushVault();
     }
     window.__sgFlushExtendedSettings = flushExtendedSettingsIfDirty;
 
@@ -21201,11 +20324,8 @@
       if (!IS_POPOVER_MODE) {
         const settingsOpen = !!byId("settings-modal")?.classList.contains("open");
         const tutoOpen = !!byId("onboarding-overlay")?.classList.contains("open");
-        if (settingsOpen) {
-          flushExtendedSettingsIfDirty(currentSettingsSection);
-        } else if (tutoOpen) {
-          flushExtendedSettingsIfDirty("onboarding");
-        }
+        if (settingsOpen) flushExtendedSettingsIfDirty(currentSettingsSection);
+        else if (tutoOpen) flushExtendedSettingsIfDirty("onboarding");
         syncOmnibarRightIndicators();
       }
     };
@@ -21216,25 +20336,21 @@
       startupUpdateChecked = true;
       setTimeout(async () => {
         if (anyModalOpen()) return;
-        try {
-          const d = await apiFetch("/api/updater/check").then(r => r.json());
-          if (!d || !d.update_available) return;
-          const tag = String(d.latest_tag || d.latest_version || "");
-          if (tag && ignoredUpdateVersion && (tag === ignoredUpdateVersion || d.latest_version === ignoredUpdateVersion)) {
-            return;
-          }
-          openFloatingPopover(null, "update_prompt", 360, 126, {
-            current_version: d.current_version || "",
-            latest_version: d.latest_version || tag,
-            latest_tag: tag
-          }, {
-            anchorCorner: "bottom_right",
-            anchorX: Math.max(12, window.innerWidth - 376),
-            anchorY: Math.max(88, window.innerHeight - 142),
-            autoDismiss: false,
-            forceReopen: true
-          });
-        } catch (_) {}
+        const d = await apiJsonGet("/api/updater/check", null);
+        if (!d || !d.update_available) return;
+        const tag = String(d.latest_tag || d.latest_version || "");
+        if (tag && ignoredUpdateVersion && (tag === ignoredUpdateVersion || d.latest_version === ignoredUpdateVersion)) return;
+        openFloatingPopover(null, "update_prompt", 360, 126, {
+          current_version: d.current_version || "",
+          latest_version: d.latest_version || tag,
+          latest_tag: tag
+        }, {
+          anchorCorner: "bottom_right",
+          anchorX: Math.max(12, window.innerWidth - 376),
+          anchorY: Math.max(88, window.innerHeight - 142),
+          autoDismiss: false,
+          forceReopen: true
+        });
       }, 2500);
     };
 
@@ -21385,9 +20501,8 @@
       byId("btn-dl-auto-open-save")?.addEventListener("click", async () => {
         const raw = byId("gen-dl-auto-open-input")?.value || "";
         const exts = raw.split(",").map(s => s.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
-        const r = await apiPost("/api/profile/update_prefs", { auto_open_safe_extensions: exts }).then(x => x.json()).catch(() => ({}));
-        if (Array.isArray(r.auto_open_safe_extensions)) autoOpenSafeExtensions = r.auto_open_safe_extensions;
-        else autoOpenSafeExtensions = exts;
+        const r = await apiPostJson("/api/profile/update_prefs", { auto_open_safe_extensions: exts }, {});
+        autoOpenSafeExtensions = Array.isArray(r.auto_open_safe_extensions) ? r.auto_open_safe_extensions : exts;
         renderDownloadsSettings();
         showToast(L("Auto-open extensions updated", "Extensions à ouverture auto mises à jour"));
       });
@@ -21395,7 +20510,7 @@
       // Mullvad PC Link + Split-Tunnel Settings controls
       const toggleMullvadLink = async () => {
         const next = !mullvadLinked;
-        const r = await apiPost("/api/mullvad/link_local", { linked: next }).then(x => x.json()).catch(() => ({}));
+        const r = await apiPostJson("/api/mullvad/link_local", { linked: next }, {});
         if (r && r.ok !== false) {
           mullvadLinked = next;
           renderMullvadExtendedSettings();
@@ -21410,7 +20525,7 @@
         const inp = byId("mv-bypass-input");
         const dom = (inp?.value || "").trim();
         if (!dom) return;
-        const r = await apiPost("/api/mullvad/bypass", { action: "add", domain: dom }).then(x => x.json()).catch(() => ({}));
+        const r = await apiPostJson("/api/mullvad/bypass", { action: "add", domain: dom }, {});
         if (r && r.ok !== false) {
           if (Array.isArray(r.domains)) mullvadBypassDomains = r.domains;
           if (inp) inp.value = "";
@@ -21426,27 +20541,19 @@
       // Shields Filter Lists & Custom Rules controls
       byId("btn-sh-update-lists")?.addEventListener("click", async () => {
         const btn = byId("btn-sh-update-lists");
-        if (btn) {
-          btn.disabled = true;
-          btn.textContent = L("Updating…", "Mise à jour…");
-        }
+        if (btn) { btn.disabled = true; btn.textContent = L("Updating…", "Mise à jour…"); }
         try {
           const r = await apiPost("/api/shields/filter_lists/update", {}).then(x => x.json()).catch(() => ({ ok: false }));
           if (r && Array.isArray(r.lists)) renderShieldsFilterLists(r.lists);
           const updCount = Array.isArray(r && r.updated) ? r.updated.length : 0;
           const errCount = Array.isArray(r && r.errors) ? r.errors.length : 0;
-          if (updCount > 0) {
-            showToast(L(`Updated ${updCount} filter list(s)`, `${updCount} liste(s) de filtres mise(s) à jour`));
-          } else if (errCount > 0) {
-            showToast(L(`Filter list update failed (${errCount} error(s))`, `Échec de mise à jour (${errCount} erreur(s))`));
-          } else {
-            showToast(L("No enabled filter lists to update", "Aucune liste active à mettre à jour"));
-          }
+          showToast(updCount > 0
+            ? L(`Updated ${updCount} filter list(s)`, `${updCount} liste(s) de filtres mise(s) à jour`)
+            : (errCount > 0
+              ? L(`Filter list update failed (${errCount} error(s))`, `Échec de mise à jour (${errCount} erreur(s))`)
+              : L("No enabled filter lists to update", "Aucune liste active à mettre à jour")));
         } finally {
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = L("Update lists", "Mettre à jour les listes");
-          }
+          if (btn) { btn.disabled = false; btn.textContent = L("Update lists", "Mettre à jour les listes"); }
         }
       });
       byId("btn-sh-save-custom-rules")?.addEventListener("click", async () => {
@@ -21464,15 +20571,9 @@
       });
 
       // Site Cookies Manager & Clear Browsing Data controls (#pane-mullvad)
-      byId("priv-cookies-search")?.addEventListener("input", () => {
-        renderPrivacyCookiesPanel(privacyCookiesCache);
-      });
-      byId("btn-priv-cookies-refresh")?.addEventListener("click", () => {
-        loadPrivacyCookiesPanel();
-      });
-      byId("btn-priv-open-clear-data")?.addEventListener("click", () => {
-        openClearDataModal();
-      });
+      byId("priv-cookies-search")?.addEventListener("input", () => renderPrivacyCookiesPanel(privacyCookiesCache));
+      byId("btn-priv-cookies-refresh")?.addEventListener("click", loadPrivacyCookiesPanel);
+      byId("btn-priv-open-clear-data")?.addEventListener("click", openClearDataModal);
 
       // Site Permissions Settings controls (FEAT-13)
       byId("sh-perms-filter-bar")?.querySelectorAll("button[data-perm-filter]").forEach((btn) => {
@@ -21482,7 +20583,7 @@
         });
       });
       byId("btn-sh-perms-reset-all")?.addEventListener("click", async () => {
-        const res = await apiPost("/api/permissions/reset_all", {}).then((x) => x.json()).catch(() => ({ ok: false }));
+        const res = await apiPostJson("/api/permissions/reset_all", {}, { ok: false });
         if (res && res.ok !== false) {
           sitePermissionsAllCache.sites = [];
           renderSitePermissionsSettings();
@@ -21501,12 +20602,12 @@
       });
 
       // Load user keybinds at boot for live custom shortcut dispatch
-      apiFetch("/api/keybinds/list").then(r => r.json()).then(kb => {
+      apiJsonGet("/api/keybinds/list", null).then(kb => {
         if (kb) {
           window.__sgKeybindData = kb;
           rebuildUserKeybindMap(kb);
         }
-      }).catch(() => {});
+      });
 
       window.addEventListener("keydown", (e) => {
         if (e.defaultPrevented || activeKeybindCapture || (tutorialMandatoryLock && anyModalOpen())) return;
