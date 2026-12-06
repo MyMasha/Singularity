@@ -244,7 +244,9 @@ fn winhttp_get_allowed_https_bytes(
         let filtered_headers: Vec<(&str, &str)> = extra_headers
             .iter()
             .copied()
-            .filter(|(k, _)| same_origin || !k.eq_ignore_ascii_case("authorization"))
+            .filter(|(k, _)| {
+                same_origin || !crate::winhttp_client::is_sensitive_cross_origin_header(k)
+            })
             .collect();
 
         let resp = crate::winhttp_client::winhttp_get_no_redirect(
@@ -494,7 +496,8 @@ where
     }
     let _session_guard = HandleGuard(h_session);
 
-    unsafe {
+    let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    let tls_ok = unsafe {
         let _ = WinHttpSetTimeouts(
             h_session,
             connect_timeout_ms,
@@ -502,22 +505,26 @@ where
             receive_timeout_ms,
             receive_timeout_ms,
         );
-        let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        if WinHttpSetOption(
+        WinHttpSetOption(
             h_session,
             WINHTTP_OPTION_SECURE_PROTOCOLS,
             &tls_12_13 as *const u32 as *const c_void,
             4,
-        ) == 0
-        {
-            let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-            let _ = WinHttpSetOption(
-                h_session,
-                WINHTTP_OPTION_SECURE_PROTOCOLS,
-                &tls_12 as *const u32 as *const c_void,
-                4,
-            );
-        }
+        ) != 0
+            || {
+                let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                WinHttpSetOption(
+                    h_session,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    &tls_12 as *const u32 as *const c_void,
+                    4,
+                ) != 0
+            }
+    };
+    if !tls_ok {
+        return Err("WinHttpSetOption(SECURE_PROTOCOLS) failed".into());
+    }
+    unsafe {
         let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
         let _ = WinHttpSetOption(
             h_session,
@@ -587,6 +594,16 @@ where
             ) == 0
             {
                 return Err("WinHttpSetOption(REDIRECT_POLICY_NEVER) failed".into());
+            }
+            let rev_flag = crate::winhttp_client::WINHTTP_ENABLE_SSL_REVOCATION;
+            if WinHttpSetOption(
+                h_request,
+                crate::winhttp_client::WINHTTP_OPTION_ENABLE_FEATURE,
+                &rev_flag as *const u32 as *const c_void,
+                4,
+            ) == 0
+            {
+                return Err("WinHttpSetOption(ENABLE_FEATURE/SSL_REVOCATION) failed".into());
             }
         }
 
@@ -887,7 +904,10 @@ fn curl_download_allowed_https(
             let _ = std::fs::remove_file(out_path);
             return Err("curl download failed.".into());
         }
-        let (_, status_code, redirect_url) = parse_curl_status_and_redirect(&out.stdout)?;
+        let (_, status_code, redirect_url) =
+            parse_curl_status_and_redirect(&out.stdout).inspect_err(|_| {
+                let _ = std::fs::remove_file(out_path);
+            })?;
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
             let _ = std::fs::remove_file(out_path);
             if hop >= MAX_UPDATE_REDIRECTS {
@@ -1937,7 +1957,10 @@ fn download_and_run_verified_setup_installer(
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("Failed launching verified installer: {}", e))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&setup_tmp);
+            format!("Failed launching verified installer: {}", e)
+        })?;
     std::process::exit(0);
 }
 
@@ -1973,7 +1996,7 @@ pub fn start_self_update_async() -> UpdateProgressSnapshot {
         }
     });
     if should_spawn {
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("singularity-self-updater".into())
             .spawn(|| match execute_self_update() {
                 Ok(msg) => {
@@ -1995,7 +2018,17 @@ pub fn start_self_update_async() -> UpdateProgressSnapshot {
                         st.error = Some(err);
                     });
                 }
+            })
+        {
+            let err = format!("Failed starting updater thread: {}", e);
+            return update_progress_state(|st| {
+                st.active = false;
+                st.phase = "error".into();
+                st.speed_bps = 0;
+                st.message = err.clone();
+                st.error = Some(err);
             });
+        }
     }
     snap
 }
@@ -2009,6 +2042,20 @@ pub fn execute_self_update() -> Result<String, String> {
         st.error = None;
     });
 
+    let res = execute_self_update_inner();
+    if let Err(ref err) = res {
+        update_progress_state(|st| {
+            st.active = false;
+            st.phase = "error".into();
+            st.speed_bps = 0;
+            st.message = err.clone();
+            st.error = Some(err.clone());
+        });
+    }
+    res
+}
+
+fn execute_self_update_inner() -> Result<String, String> {
     let force = std::env::var("SINGULARITY_FORCE_UPDATE").as_deref() == Ok("1");
     if !force {
         // Propagate check_for_updates() errors instead of masking them!
@@ -2217,7 +2264,14 @@ pub fn execute_self_update() -> Result<String, String> {
 
         // Atomic replace (fall back to same-filesystem staged copy + re-verify + rename on EXDEV).
         if std::fs::rename(&new_exe, &current_exe).is_err() {
-            let staged_target = allocate_exclusive_update_file(target_dir, ".singularity-new", ".tmp")?;
+            let staged_target =
+                match allocate_exclusive_update_file(target_dir, ".singularity-new", ".tmp") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&new_exe);
+                        return Err(e);
+                    }
+                };
             if let Err(e) = std::fs::copy(&new_exe, &staged_target) {
                 let _ = std::fs::remove_file(&staged_target);
                 let _ = std::fs::remove_file(&new_exe);

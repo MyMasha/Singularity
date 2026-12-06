@@ -67,17 +67,29 @@ pub fn tokenize_command_line(cmdline: &str) -> Vec<String> {
 
     while let Some(c) = chars.next() {
         match c {
-            '"' => {
-                in_quotes = !in_quotes;
+            '\\' => {
+                let mut slashes = 1usize;
+                while let Some(&'\\') = chars.peek() {
+                    chars.next();
+                    slashes += 1;
+                }
+                if let Some(&'"') = chars.peek() {
+                    for _ in 0..(slashes / 2) {
+                        cur.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        chars.next();
+                        cur.push('"');
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        cur.push('\\');
+                    }
+                }
                 has_token = true;
             }
-            '\\' if in_quotes => {
-                if let Some(&'"') = chars.peek() {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    cur.push('\\');
-                }
+            '"' => {
+                in_quotes = !in_quotes;
                 has_token = true;
             }
             c if c.is_whitespace() && !in_quotes => {
@@ -407,9 +419,11 @@ mod win_impl {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        if q2 != 0 {
+        if q2 != 0 || (reg_type != REG_SZ && reg_type != 2) {
             return None;
         }
+        let actual_u16 = (actual as usize / 2).min(buf.len());
+        buf.truncate(actual_u16);
         while buf.last() == Some(&0) {
             buf.pop();
         }

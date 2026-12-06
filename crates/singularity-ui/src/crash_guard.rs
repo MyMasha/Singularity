@@ -190,7 +190,17 @@ pub fn delete_crash_report(roaming_root: &Path, id: &str) -> bool {
     let dir = crashes_dir(roaming_root);
     let r1 = std::fs::remove_file(dir.join(format!("{clean}.json"))).is_ok();
     let r2 = std::fs::remove_file(dir.join(format!("{clean}.txt"))).is_ok();
-    r1 || r2
+    let mut r3 = false;
+    let last_json = dir.join("last_crash.json");
+    if let Ok(bytes) = std::fs::read(&last_json) {
+        if let Ok(rep) = serde_json::from_slice::<CrashReport>(&bytes) {
+            if rep.id == clean {
+                r3 = std::fs::remove_file(&last_json).is_ok();
+                let _ = std::fs::remove_file(dir.join("last_crash.txt"));
+            }
+        }
+    }
+    r1 || r2 || r3
 }
 
 /// Purges all stored crash reports and clears `last_crash.*`.
@@ -248,9 +258,17 @@ fn build_report_with_log(
     details: &str,
     cef_log_tail: String,
 ) -> CrashReport {
+    static CRASH_REPORT_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     let ts = unix_now_secs();
+    let seq = CRASH_REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = if seq == 0 {
+        format!("crash-{}-{}", ts, std::process::id())
+    } else {
+        format!("crash-{}-{}-{}", ts, std::process::id(), seq)
+    };
     CrashReport {
-        id: format!("crash-{}-{}", ts, std::process::id()),
+        id,
         timestamp_unix: ts,
         version: env!("CARGO_PKG_VERSION").to_string(),
         os_arch: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),

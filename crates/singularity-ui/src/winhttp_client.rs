@@ -1327,7 +1327,11 @@ mod win32_impl {
             None,
             |chunk, _, total| {
                 if body.is_empty() && total > 0 {
-                    body.reserve((total as usize).min(max_bytes));
+                    let cap = usize::try_from(total)
+                        .unwrap_or(usize::MAX)
+                        .min(max_bytes)
+                        .min(4 * 1024 * 1024);
+                    body.reserve(cap);
                 }
                 body.extend_from_slice(chunk);
                 Ok(())
@@ -1365,7 +1369,11 @@ mod win32_impl {
             allowed_ip_check,
             |chunk, _, total| {
                 if body.is_empty() && total > 0 {
-                    body.reserve((total as usize).min(max_bytes));
+                    let cap = usize::try_from(total)
+                        .unwrap_or(usize::MAX)
+                        .min(max_bytes)
+                        .min(4 * 1024 * 1024);
+                    body.reserve(cap);
                 }
                 body.extend_from_slice(chunk);
                 Ok(())
@@ -1421,7 +1429,11 @@ mod win32_impl {
                 None,
                 |chunk, _, total| {
                     if body.is_empty() && total > 0 {
-                        body.reserve((total as usize).min(max_bytes));
+                        let cap = usize::try_from(total)
+                            .unwrap_or(usize::MAX)
+                            .min(max_bytes)
+                            .min(4 * 1024 * 1024);
+                        body.reserve(cap);
                     }
                     body.extend_from_slice(chunk);
                     Ok(())

@@ -1311,9 +1311,17 @@ pub fn validate_search_engine_url_template(raw: &str) -> Result<String, &'static
     {
         return Err("Search URL template must not contain whitespace or control characters.");
     }
-    let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let rest = if trimmed.len() > 8
+        && trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &trimmed[8..]
-    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed.len() > 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
     } else {
         return Err("Search URL template must start with https:// or http://.");
