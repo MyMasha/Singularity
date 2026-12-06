@@ -2337,12 +2337,9 @@ fn find_xml_open_tag(haystack: &str, tag_name: &str) -> Option<usize> {
         if bytes[i] == b'<' {
             // Skip XML comments <!-- ... -->
             if haystack[i..].starts_with("<!--") {
-                if let Some(end_rel) = haystack[i + 4..].find("-->") {
-                    i += 4 + end_rel + 3;
-                    continue;
-                } else {
-                    return None;
-                }
+                let end_rel = haystack[i + 4..].find("-->")?;
+                i += 4 + end_rel + 3;
+                continue;
             }
             let after = &bytes[i + 1..];
             // Support optional valid XML namespace prefix like os:Url (never closing tags `</os:Url>`)

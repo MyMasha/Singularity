@@ -1528,8 +1528,7 @@ pub fn remember_external_protocol_for_origin(
     let target = root_dir.join(EXTERNAL_PROTOCOLS_ALLOWLIST_FILE);
     let json = serde_json::to_vec_pretty(&map)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    atomic_write_file_safe(&target, &json)
-        .map_err(|e| std::io::Error::other(e))?;
+    atomic_write_file_safe(&target, &json).map_err(std::io::Error::other)?;
     Ok(())
 }
 

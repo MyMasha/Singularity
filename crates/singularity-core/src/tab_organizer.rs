@@ -167,7 +167,7 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
     out.push_str(&scheme);
     out.push_str("://");
     out.push_str(&authority);
-    out.push_str(&normalized_path);
+    out.push_str(normalized_path);
     if let Some(q) = query_opt {
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
         pairs.sort_unstable();
