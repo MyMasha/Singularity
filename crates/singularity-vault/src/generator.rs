@@ -238,29 +238,29 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
         });
     }
 
-    let mut output_chars: zeroize::Zeroizing<Vec<u32>> =
-        zeroize::Zeroizing::new(Vec::with_capacity(effective_length));
+    let mut output_chars = zeroize::Zeroizing::new([0u32; MAX_PASSWORD_LENGTH]);
+    let mut out_len = 0usize;
 
-    for _ in 0..req_upper {
-        output_chars.push(upper_pool[random_index_unbiased(upper_pool.len())] as u32);
-    }
-    for _ in 0..req_lower {
-        output_chars.push(lower_pool[random_index_unbiased(lower_pool.len())] as u32);
-    }
-    for _ in 0..req_digits {
-        output_chars.push(digit_pool[random_index_unbiased(digit_pool.len())] as u32);
-    }
-    for _ in 0..req_symbols {
-        output_chars.push(symbol_pool[random_index_unbiased(symbol_pool.len())] as u32);
-    }
-
-    while output_chars.len() < effective_length {
-        output_chars.push(combined_pool[random_index_unbiased(combined_pool.len())] as u32);
+    for (pool, req) in [
+        (&upper_pool, req_upper),
+        (&lower_pool, req_lower),
+        (&digit_pool, req_digits),
+        (&symbol_pool, req_symbols),
+    ] {
+        for _ in 0..req {
+            output_chars[out_len] = pool[random_index_unbiased(pool.len())] as u32;
+            out_len += 1;
+        }
     }
 
-    fisher_yates_shuffle(&mut output_chars);
+    while out_len < effective_length {
+        output_chars[out_len] = combined_pool[random_index_unbiased(combined_pool.len())] as u32;
+        out_len += 1;
+    }
 
-    let value: String = output_chars
+    fisher_yates_shuffle(&mut output_chars[..out_len]);
+
+    let value: String = output_chars[..out_len]
         .iter()
         .filter_map(|&cp| char::from_u32(cp))
         .collect();
@@ -348,18 +348,29 @@ pub fn calculate_passphrase_entropy_bits(cfg: &PassphraseConfig) -> f64 {
     bits
 }
 
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => {
-            let mut out = String::with_capacity(word.len());
-            for up in first.to_uppercase() {
-                out.push(up);
+fn push_word_cased(out: &mut String, word: &str, mode: WordCapitalization, is_random_upper: bool) {
+    match mode {
+        WordCapitalization::Lowercase => out.push_str(word),
+        WordCapitalization::TitleCase => {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                for up in first.to_uppercase() {
+                    out.push(up);
+                }
+                out.push_str(chars.as_str());
             }
-            out.push_str(chars.as_str());
-            out
         }
-        None => String::new(),
+        WordCapitalization::Uppercase => {
+            for b in word.bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        }
+        WordCapitalization::RandomWordUppercase if is_random_upper => {
+            for b in word.bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        }
+        WordCapitalization::RandomWordUppercase => out.push_str(word),
     }
 }
 
@@ -371,46 +382,28 @@ pub fn generate_passphrase(cfg: &PassphraseConfig) -> Result<GeneratedSecret, Ge
     }
 
     let dict = embedded_wordlist(cfg.language);
-    let random_upper_idx = if cfg.capitalization == WordCapitalization::RandomWordUppercase {
-        Some(random_index_unbiased(cfg.word_count))
-    } else {
-        None
-    };
-    let number_word_idx = if cfg.include_number {
-        Some(random_index_unbiased(cfg.word_count))
-    } else {
-        None
-    };
+    let random_upper_idx = (cfg.capitalization == WordCapitalization::RandomWordUppercase)
+        .then(|| random_index_unbiased(cfg.word_count));
+    let number_word_idx = cfg
+        .include_number
+        .then(|| random_index_unbiased(cfg.word_count));
     let random_digit = if cfg.include_number {
-        random_index_unbiased(10)
+        (b'0' + random_index_unbiased(10) as u8) as char
     } else {
-        0
+        '0'
     };
 
-    let mut words = Vec::with_capacity(cfg.word_count);
+    let mut value =
+        String::with_capacity(cfg.word_count * (10 + cfg.separator.len()) + 2);
     for i in 0..cfg.word_count {
-        let raw = dict[random_index_unbiased(dict.len())];
-        let mut word = match cfg.capitalization {
-            WordCapitalization::Lowercase => raw.to_string(),
-            WordCapitalization::TitleCase => title_case(raw),
-            WordCapitalization::Uppercase => raw.to_ascii_uppercase(),
-            WordCapitalization::RandomWordUppercase => {
-                if random_upper_idx == Some(i) {
-                    raw.to_ascii_uppercase()
-                } else {
-                    raw.to_string()
-                }
-            }
-        };
-        if number_word_idx == Some(i) {
-            word.push_str(&random_digit.to_string());
+        if i > 0 {
+            value.push_str(&cfg.separator);
         }
-        words.push(word);
-    }
-
-    let value = words.join(&cfg.separator);
-    for w in &mut words {
-        w.zeroize();
+        let raw = dict[random_index_unbiased(dict.len())];
+        push_word_cased(&mut value, raw, cfg.capitalization, random_upper_idx == Some(i));
+        if number_word_idx == Some(i) {
+            value.push(random_digit);
+        }
     }
 
     let entropy_bits = calculate_passphrase_entropy_bits(cfg);

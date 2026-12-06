@@ -116,7 +116,9 @@ pub struct DuplicateTabCluster {
 
 /// Evaluates a glob pattern supporting `*` and `?` wildcards (case-insensitive).
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
-    wildcard_match(&pattern.to_ascii_lowercase(), &text.to_ascii_lowercase())
+    let pat = to_ascii_lowercase_cow(pattern);
+    let txt = to_ascii_lowercase_cow(text);
+    wildcard_match(&pat, &txt)
 }
 
 /// Produces a canonical URL representation for duplicate-tab detection:
@@ -133,22 +135,23 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
         return String::new();
     }
 
-    let (scheme, rest) = match without_frag.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
+    let (scheme_raw, rest) = match without_frag.split_once("://") {
+        Some(parts) => parts,
         None => return without_frag.to_ascii_lowercase(),
     };
+    let scheme = to_ascii_lowercase_cow(scheme_raw);
 
     let (authority_raw, path_and_query) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
 
-    let authority_lower = authority_raw.to_ascii_lowercase();
-    let authority = match (scheme.as_str(), authority_lower.rsplit_once(':')) {
+    let authority_lower = to_ascii_lowercase_cow(authority_raw);
+    let authority = match (scheme.as_ref(), authority_lower.rsplit_once(':')) {
         ("http", Some((host, "80"))) | ("https", Some((host, "443"))) => {
-            host.trim_end_matches('.').to_string()
+            host.trim_end_matches('.')
         }
-        _ => authority_lower.trim_end_matches('.').to_string(),
+        _ => authority_lower.trim_end_matches('.'),
     };
 
     let (path_raw, query_opt) = match path_and_query.split_once('?') {
@@ -166,7 +169,7 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
     let mut out = String::with_capacity(without_frag.len());
     out.push_str(&scheme);
     out.push_str("://");
-    out.push_str(&authority);
+    out.push_str(authority);
     out.push_str(normalized_path);
     if let Some(q) = query_opt {
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();

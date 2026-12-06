@@ -64,14 +64,18 @@ pub fn normalize_card_digits(number: &str) -> String {
 
 /// Validates a payment card number using the ISO/IEC 7812 Luhn (Mod-10) algorithm.
 pub fn validate_luhn(number: &str) -> bool {
-    let cleaned = normalize_card_digits(number);
-    if !(12..=19).contains(&cleaned.len()) || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-
     let mut sum: u32 = 0;
     let mut double = false;
-    for byte in cleaned.bytes().rev() {
+    let mut digit_count: usize = 0;
+
+    for byte in number.bytes().rev() {
+        if byte.is_ascii_whitespace() || byte == b'-' {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        digit_count += 1;
         let mut digit = u32::from(byte - b'0');
         if double {
             digit *= 2;
@@ -82,21 +86,34 @@ pub fn validate_luhn(number: &str) -> bool {
         sum += digit;
         double = !double;
     }
-    sum.is_multiple_of(10)
+    (12..=19).contains(&digit_count) && sum.is_multiple_of(10)
 }
 
 /// Detects the payment network / brand from the card BIN/IIN prefix.
 pub fn detect_card_brand(number: &str) -> CardBrand {
-    let cleaned = normalize_card_digits(number);
-    if cleaned.len() < 4 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+    let mut prefix = [0u8; 6];
+    let mut count = 0usize;
+    for byte in number.bytes() {
+        if byte.is_ascii_whitespace() || byte == b'-' {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return CardBrand::Unknown;
+        }
+        if count < 6 {
+            prefix[count] = byte - b'0';
+        }
+        count += 1;
+    }
+    if count < 4 {
         return CardBrand::Unknown;
     }
 
-    let p2: u32 = cleaned[..2].parse().unwrap_or(0);
-    let p3: u32 = cleaned[..3].parse().unwrap_or(0);
-    let p4: u32 = cleaned[..4].parse().unwrap_or(0);
-    let p6: u32 = if cleaned.len() >= 6 {
-        cleaned[..6].parse().unwrap_or(0)
+    let p2 = u32::from(prefix[0]) * 10 + u32::from(prefix[1]);
+    let p3 = p2 * 10 + u32::from(prefix[2]);
+    let p4 = p3 * 10 + u32::from(prefix[3]);
+    let p6 = if count >= 6 {
+        p4 * 100 + u32::from(prefix[4]) * 10 + u32::from(prefix[5])
     } else {
         0
     };
@@ -136,7 +153,7 @@ pub fn detect_card_brand(number: &str) -> CardBrand {
     }
 
     // Visa: starts with 4
-    if cleaned.starts_with('4') {
+    if prefix[0] == 4 {
         return CardBrand::Visa;
     }
 
@@ -145,12 +162,22 @@ pub fn detect_card_brand(number: &str) -> CardBrand {
 
 /// Masks a payment card number displaying only the last 4 digits (`•••• •••• •••• 4242`).
 pub fn mask_card_number(number: &str) -> String {
-    let digits: String = number.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 4 {
+    let mut last4 = [0u8; 4];
+    let mut found = 0usize;
+    for byte in number.bytes().rev() {
+        if byte.is_ascii_digit() {
+            last4[3 - found] = byte;
+            found += 1;
+            if found == 4 {
+                break;
+            }
+        }
+    }
+    if found < 4 {
         return "••••".to_string();
     }
-    let last4 = &digits[digits.len() - 4..];
-    format!("•••• •••• •••• {}", last4)
+    let last4_str = std::str::from_utf8(&last4).expect("ASCII digits are valid UTF-8");
+    format!("•••• •••• •••• {}", last4_str)
 }
 
 /// Checks whether a card with `(exp_month, exp_year)` is expired at `(current_year, current_month)`.
@@ -236,11 +263,8 @@ impl ReauthTokenGuard {
         if self.is_expired(now_unix) {
             return false;
         }
-        let Ok(decoded) = hex::decode(presented_token_hex.trim()) else {
-            return false;
-        };
-        let decoded = zeroize::Zeroizing::new(decoded);
-        if decoded.len() != 32 {
+        let mut decoded = zeroize::Zeroizing::new([0u8; 32]);
+        if hex::decode_to_slice(presented_token_hex.trim(), decoded.as_mut()).is_err() {
             return false;
         }
         bool::from(decoded.as_slice().ct_eq(&self.token_bytes))

@@ -1,7 +1,9 @@
 //! Speculative DNS + TLS 1.3 / QUIC 0-RTT Pre-Connect Engine on Link Hover, Mouse Intent,
 //! and Omnibox High-Confidence Predictions, guarded by Speculation Policy Gate.
 
-use crate::blocker::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
+use crate::blocker::{
+    to_ascii_lowercase_cow, FilterDecision, NetworkResourceType, UBlockNetworkEngine,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -42,7 +44,7 @@ impl SpeculationPurpose {
     }
 
     pub fn parse_sec_purpose_header(header_value: &str) -> Option<Self> {
-        let lower = header_value.trim().to_ascii_lowercase();
+        let lower = to_ascii_lowercase_cow(header_value.trim());
         if lower.contains("prerender") {
             Some(SpeculationPurpose::Prerender)
         } else if lower.contains("prefetch") {
@@ -216,20 +218,6 @@ impl SpeculativePreConnectPool {
         target_origin_host: &str,
         signal: HoverIntentSignal,
     ) -> Option<PreConnectedSession> {
-        if self.preload_level == PreloadLevel::Disabled {
-            return None;
-        }
-        let host_trimmed = target_origin_host.trim();
-        if host_trimmed.is_empty()
-            || host_trimmed.len() > 253
-            || host_trimmed
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return None;
-        }
-        let host = host_trimmed.to_ascii_lowercase();
-
         let effective_dwell = match self.preload_level {
             PreloadLevel::Disabled => return None,
             PreloadLevel::Standard => self.hover_dwell_threshold_ms,
@@ -255,10 +243,20 @@ impl SpeculativePreConnectPool {
                 match_score.is_finite() && match_score >= omnibox_threshold
             }
         };
-
         if !should_preconnect {
             return None;
         }
+
+        let host_trimmed = target_origin_host.trim();
+        if host_trimmed.is_empty()
+            || host_trimmed.len() > 253
+            || host_trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let host = host_trimmed.to_ascii_lowercase();
 
         if !self.warm_sessions.contains_key(&host) {
             while self.warm_sessions.len() >= MAX_WARM_SESSIONS {

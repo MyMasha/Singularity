@@ -243,17 +243,7 @@ impl DerivedVaultKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| VaultCryptoError::EncryptionFailed)
+        aead_encrypt(&self.bytes, plaintext, nonce_24, aad)
     }
 
     /// Decrypts and verifies `ciphertext` with 192-bit nonce XChaCha20-Poly1305 and `aad`.
@@ -263,17 +253,7 @@ impl DerivedVaultKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| VaultCryptoError::DecryptionFailed)
+        aead_decrypt(&self.bytes, ciphertext, nonce_24, aad)
     }
 
     /// Encrypts `buffer` in place (appending the 16-byte Poly1305 tag) to avoid duplicating buffers.
@@ -283,11 +263,7 @@ impl DerivedVaultKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<(), VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .encrypt_in_place(nonce, aad, buffer)
-            .map_err(|_| VaultCryptoError::EncryptionFailed)
+        aead_encrypt_in_place(&self.bytes, buffer, nonce_24, aad)
     }
 
     /// Decrypts and authenticates `buffer` in place (truncating the 16-byte tag) to avoid copies.
@@ -297,12 +273,68 @@ impl DerivedVaultKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<(), VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .decrypt_in_place(nonce, aad, buffer)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)
+        aead_decrypt_in_place(&self.bytes, buffer, nonce_24, aad)
     }
+}
+
+fn aead_encrypt(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    nonce_24: &[u8; 24],
+    aad: &[u8],
+) -> Result<Vec<u8>, VaultCryptoError> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce_24),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| VaultCryptoError::EncryptionFailed)
+}
+
+fn aead_decrypt(
+    key: &[u8; 32],
+    ciphertext: &[u8],
+    nonce_24: &[u8; 24],
+    aad: &[u8],
+) -> Result<Vec<u8>, VaultCryptoError> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce_24),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| VaultCryptoError::DecryptionFailed)
+}
+
+fn aead_encrypt_in_place(
+    key: &[u8; 32],
+    buffer: &mut Vec<u8>,
+    nonce_24: &[u8; 24],
+    aad: &[u8],
+) -> Result<(), VaultCryptoError> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .encrypt_in_place(XNonce::from_slice(nonce_24), aad, buffer)
+        .map_err(|_| VaultCryptoError::EncryptionFailed)
+}
+
+fn aead_decrypt_in_place(
+    key: &[u8; 32],
+    buffer: &mut Vec<u8>,
+    nonce_24: &[u8; 24],
+    aad: &[u8],
+) -> Result<(), VaultCryptoError> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt_in_place(XNonce::from_slice(nonce_24), aad, buffer)
+        .map_err(|_| VaultCryptoError::DecryptionFailed)
 }
 
 /// Generates a cryptographically strong 256-bit hybrid entropy seed by mixing 256 bits from the
@@ -332,13 +364,13 @@ pub fn generate_hybrid_entropy_seed() -> Zeroizing<[u8; 32]> {
     let stack_probe: u8 = 0;
     let stack_addr: u64 = (&stack_probe as *const u8 as usize) as u64;
 
-    let mut dynamic_salt = Zeroizing::new(Vec::with_capacity(68));
-    dynamic_salt.extend_from_slice(os_salt_nonce.as_ref());
-    dynamic_salt.extend_from_slice(&wall_nanos.to_le_bytes());
-    dynamic_salt.extend_from_slice(&mono_nanos.to_le_bytes());
-    dynamic_salt.extend_from_slice(&pid.to_le_bytes());
-    dynamic_salt.extend_from_slice(&seq.to_le_bytes());
-    dynamic_salt.extend_from_slice(&stack_addr.to_le_bytes());
+    let mut dynamic_salt = Zeroizing::new([0u8; 68]);
+    dynamic_salt[0..16].copy_from_slice(os_salt_nonce.as_ref());
+    dynamic_salt[16..32].copy_from_slice(&wall_nanos.to_le_bytes());
+    dynamic_salt[32..48].copy_from_slice(&mono_nanos.to_le_bytes());
+    dynamic_salt[48..52].copy_from_slice(&pid.to_le_bytes());
+    dynamic_salt[52..60].copy_from_slice(&seq.to_le_bytes());
+    dynamic_salt[60..68].copy_from_slice(&stack_addr.to_le_bytes());
 
     let mut out = Zeroizing::new([0u8; 32]);
     hkdf_sha256(
@@ -408,17 +440,7 @@ impl DataEncryptionKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| VaultCryptoError::EncryptionFailed)
+        aead_encrypt(&self.bytes, plaintext, nonce_24, aad)
     }
 
     /// Decrypts `ciphertext` directly with this DEK using XChaCha20-Poly1305.
@@ -428,17 +450,7 @@ impl DataEncryptionKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| VaultCryptoError::DecryptionFailed)
+        aead_decrypt(&self.bytes, ciphertext, nonce_24, aad)
     }
 
     /// Encrypts `buffer` in place using this DEK (eliminating a duplicate ciphertext buffer).
@@ -448,11 +460,7 @@ impl DataEncryptionKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<(), VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .encrypt_in_place(nonce, aad, buffer)
-            .map_err(|_| VaultCryptoError::EncryptionFailed)
+        aead_encrypt_in_place(&self.bytes, buffer, nonce_24, aad)
     }
 
     /// Decrypts `buffer` in place using this DEK (eliminating a duplicate plaintext buffer).
@@ -462,11 +470,7 @@ impl DataEncryptionKey {
         nonce_24: &[u8; 24],
         aad: &[u8],
     ) -> Result<(), VaultCryptoError> {
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&self.bytes));
-        let nonce = XNonce::from_slice(nonce_24);
-        cipher
-            .decrypt_in_place(nonce, aad, buffer)
-            .map_err(|_| VaultCryptoError::DecryptionFailed)
+        aead_decrypt_in_place(&self.bytes, buffer, nonce_24, aad)
     }
 }
 
@@ -657,52 +661,34 @@ fn build_slot_aad(
     aad
 }
 
-pub(crate) fn decode_32_b64(s: &str) -> Result<[u8; 32], VaultCryptoError> {
-    if s.len() > 48 {
+fn decode_fixed_b64<const N: usize, const MAX_B64: usize>(
+    s: &str,
+) -> Result<[u8; N], VaultCryptoError> {
+    if s.len() > MAX_B64 {
         return Err(VaultCryptoError::DecryptionFailed);
     }
-    let mut tmp = [0u8; 48];
+    let mut tmp = Zeroizing::new([0u8; MAX_B64]);
     let n = BASE64
-        .decode_slice(s, &mut tmp)
+        .decode_slice(s, tmp.as_mut())
         .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    if n != 32 {
+    if n != N {
         return Err(VaultCryptoError::DecryptionFailed);
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&tmp[..32]);
+    let mut out = [0u8; N];
+    out.copy_from_slice(&tmp[..N]);
     Ok(out)
+}
+
+pub(crate) fn decode_32_b64(s: &str) -> Result<[u8; 32], VaultCryptoError> {
+    decode_fixed_b64::<32, 48>(s)
 }
 
 pub(crate) fn decode_24_b64(s: &str) -> Result<[u8; 24], VaultCryptoError> {
-    if s.len() > 36 {
-        return Err(VaultCryptoError::DecryptionFailed);
-    }
-    let mut tmp = [0u8; 36];
-    let n = BASE64
-        .decode_slice(s, &mut tmp)
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    if n != 24 {
-        return Err(VaultCryptoError::DecryptionFailed);
-    }
-    let mut out = [0u8; 24];
-    out.copy_from_slice(&tmp[..24]);
-    Ok(out)
+    decode_fixed_b64::<24, 36>(s)
 }
 
 fn decode_15_b64(s: &str) -> Result<[u8; 15], VaultCryptoError> {
-    if s.len() > 24 {
-        return Err(VaultCryptoError::DecryptionFailed);
-    }
-    let mut tmp = [0u8; 24];
-    let n = BASE64
-        .decode_slice(s, &mut tmp)
-        .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-    if n != 15 {
-        return Err(VaultCryptoError::DecryptionFailed);
-    }
-    let mut out = [0u8; 15];
-    out.copy_from_slice(&tmp[..15]);
-    Ok(out)
+    decode_fixed_b64::<15, 24>(s)
 }
 
 pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
@@ -711,6 +697,29 @@ pub(crate) fn decode_b64_zeroizing(s: &str) -> Result<Zeroizing<Vec<u8>>, VaultC
         .decode_vec(s, &mut buf)
         .map_err(|_| VaultCryptoError::DecryptionFailed)?;
     Ok(buf)
+}
+
+fn kdf_config_aad_extra(kdf_config: Argon2idConfig) -> [u8; 12] {
+    let mut extra = [0u8; 12];
+    extra[0..4].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
+    extra[4..8].copy_from_slice(&kdf_config.iterations.to_le_bytes());
+    extra[8..12].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+    extra
+}
+
+fn unwrap_dek_in_place(
+    kek: &DerivedVaultKey,
+    buf: &mut Zeroizing<Vec<u8>>,
+    xnonce: &[u8; 24],
+    aad: &[u8],
+) -> Result<DataEncryptionKey, VaultCryptoError> {
+    kek.decrypt_in_place(buf, xnonce, aad)?;
+    if buf.len() != 32 {
+        return Err(VaultCryptoError::DecryptionFailed);
+    }
+    let mut dek_arr = Zeroizing::new([0u8; 32]);
+    dek_arr.copy_from_slice(buf);
+    Ok(DataEncryptionKey::from_bytes(*dek_arr))
 }
 
 fn derive_pin_kek_with_device_pepper(
@@ -769,10 +778,7 @@ impl WrappedDekSlot {
         let slot_id = slot_id.into();
         let (salt, xnonce) = generate_salt_and_xnonce();
         let kek = DerivedVaultKey::derive_argon2id(master_password, &salt, kdf_config)?;
-        let mut extra = [0u8; 12];
-        extra[0..4].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra[4..8].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra[8..12].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+        let extra = kdf_config_aad_extra(kdf_config);
         let aad = build_slot_aad(&slot_id, "master_password", &salt, &xnonce, &extra);
         let wrapped = kek.encrypt_xchacha20_poly1305(dek.as_bytes(), &xnonce, &aad)?;
 
@@ -805,15 +811,14 @@ impl WrappedDekSlot {
         let slot_id = slot_id.into();
         let key_label = key_label.into();
         let (salt, xnonce) = generate_salt_and_xnonce();
-        let mut kek_bytes = [0u8; 32];
+        let mut kek_bytes = Zeroizing::new([0u8; 32]);
         hkdf_sha256(
             &salt,
             biometric_os_secret,
             b"singularity-vault-v2-biometric-kek",
-            &mut kek_bytes,
+            kek_bytes.as_mut(),
         )?;
-        let kek = DerivedVaultKey::from_bytes(kek_bytes);
-        kek_bytes.zeroize();
+        let kek = DerivedVaultKey::from_bytes(*kek_bytes);
 
         let aad = build_slot_aad(
             &slot_id,
@@ -863,9 +868,7 @@ impl WrappedDekSlot {
         let (salt, xnonce) = generate_salt_and_xnonce();
         let kek = derive_pin_kek_with_device_pepper(pin, device_pepper, &salt, kdf_config)?;
         let mut extra = [0u8; 13];
-        extra[0..4].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra[4..8].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra[8..12].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+        extra[0..12].copy_from_slice(&kdf_config_aad_extra(kdf_config));
         extra[12] = effective_max;
         let aad = build_slot_aad(&slot_id, "pin_code", &salt, &xnonce, &extra);
         let wrapped = kek.encrypt_xchacha20_poly1305(dek.as_bytes(), &xnonce, &aad)?;
@@ -914,15 +917,14 @@ impl WrappedDekSlot {
     ) -> Result<Self, VaultCryptoError> {
         let slot_id = slot_id.into();
         let (salt, xnonce) = generate_salt_and_xnonce();
-        let mut kek_bytes = [0u8; 32];
+        let mut kek_bytes = Zeroizing::new([0u8; 32]);
         hkdf_sha256(
             &salt,
             recovery_key.as_bytes(),
             b"singularity-vault-v2-recovery-kek",
-            &mut kek_bytes,
+            kek_bytes.as_mut(),
         )?;
-        let kek = DerivedVaultKey::from_bytes(kek_bytes);
-        kek_bytes.zeroize();
+        let kek = DerivedVaultKey::from_bytes(*kek_bytes);
 
         let aad = build_slot_aad(&slot_id, "recovery_key_256", &salt, &xnonce, &[]);
         let wrapped = kek.encrypt_xchacha20_poly1305(dek.as_bytes(), &xnonce, &aad)?;
@@ -960,19 +962,10 @@ impl WrappedDekSlot {
         let mut buf = decode_b64_zeroizing(&self.wrapped_dek_base64)?;
 
         let kek = DerivedVaultKey::derive_argon2id(master_password, &salt, kdf_config)?;
-        let mut extra = [0u8; 12];
-        extra[0..4].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra[4..8].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra[8..12].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+        let extra = kdf_config_aad_extra(kdf_config);
         let aad = build_slot_aad(&self.slot_id, "master_password", &salt, &xnonce, &extra);
 
-        kek.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        if buf.len() != 32 {
-            return Err(VaultCryptoError::DecryptionFailed);
-        }
-        let mut dek_arr = Zeroizing::new([0u8; 32]);
-        dek_arr.copy_from_slice(&buf);
-        Ok(DataEncryptionKey::from_bytes(*dek_arr))
+        unwrap_dek_in_place(&kek, &mut buf, &xnonce, &aad)
     }
 
     /// Unwraps the DEK from an OS Biometric slot.
@@ -1010,13 +1003,7 @@ impl WrappedDekSlot {
             &xnonce,
             key_label.as_bytes(),
         );
-        kek.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        if buf.len() != 32 {
-            return Err(VaultCryptoError::DecryptionFailed);
-        }
-        let mut dek_arr = Zeroizing::new([0u8; 32]);
-        dek_arr.copy_from_slice(&buf);
-        Ok(DataEncryptionKey::from_bytes(*dek_arr))
+        unwrap_dek_in_place(&kek, &mut buf, &xnonce, &aad)
     }
 
     /// Unwraps the DEK from a hardened `PinCode` slot bound to a 32-byte OS keychain `device_pepper`.
@@ -1055,9 +1042,7 @@ impl WrappedDekSlot {
 
         let kek = derive_pin_kek_with_device_pepper(pin, device_pepper, &salt, kdf_config)?;
         let mut extra = [0u8; 13];
-        extra[0..4].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        extra[4..8].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        extra[8..12].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
+        extra[0..12].copy_from_slice(&kdf_config_aad_extra(kdf_config));
         extra[12] = effective_max;
         let aad = build_slot_aad(&self.slot_id, "pin_code", &salt, &xnonce, &extra);
 
@@ -1135,13 +1120,7 @@ impl WrappedDekSlot {
         let kek = DerivedVaultKey::from_bytes(*kek_bytes);
 
         let aad = build_slot_aad(&self.slot_id, "recovery_key_256", &salt, &xnonce, &[]);
-        kek.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        if buf.len() != 32 {
-            return Err(VaultCryptoError::DecryptionFailed);
-        }
-        let mut dek_arr = Zeroizing::new([0u8; 32]);
-        dek_arr.copy_from_slice(&buf);
-        Ok(DataEncryptionKey::from_bytes(*dek_arr))
+        unwrap_dek_in_place(&kek, &mut buf, &xnonce, &aad)
     }
 }
 
@@ -1457,6 +1436,36 @@ fn build_send_aad(
     aad
 }
 
+fn send_password_prot_bytes(kdf_config: Argon2idConfig, salt: &[u8; 32]) -> [u8; 47] {
+    let mut prot_bytes = [0u8; 47];
+    prot_bytes[0..3].copy_from_slice(b"pwd");
+    prot_bytes[3..15].copy_from_slice(&kdf_config_aad_extra(kdf_config));
+    prot_bytes[15..47].copy_from_slice(salt);
+    prot_bytes
+}
+
+fn derive_send_x25519_key_and_prot(
+    salt: &[u8; 32],
+    shared_bytes: &[u8; 32],
+    eph_pub: &[u8; 32],
+    recipient_pub: &[u8; 32],
+) -> Result<(DerivedVaultKey, [u8; 70]), VaultCryptoError> {
+    let mut info = [0u8; 91];
+    info[0..27].copy_from_slice(b"singularity-send-v1-x25519:");
+    info[27..59].copy_from_slice(eph_pub);
+    info[59..91].copy_from_slice(recipient_pub);
+
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(salt, shared_bytes, &info, key_bytes.as_mut())?;
+    let key = DerivedVaultKey::from_bytes(*key_bytes);
+
+    let mut prot_bytes = [0u8; 70];
+    prot_bytes[0..6].copy_from_slice(b"x25519");
+    prot_bytes[6..38].copy_from_slice(eph_pub);
+    prot_bytes[38..70].copy_from_slice(salt);
+    Ok((key, prot_bytes))
+}
+
 impl SingularitySendEnvelope {
     /// Returns `true` if the Send has expired at `now_unix` or exhausted its view budget.
     pub fn is_expired_or_exhausted(&self, now_unix: u64) -> bool {
@@ -1468,6 +1477,30 @@ impl SingularitySendEnvelope {
     /// Returns the number of remaining views before automatic self-destruction.
     pub fn remaining_views(&self) -> u32 {
         self.max_views.saturating_sub(self.current_views)
+    }
+
+    fn check_openable(&mut self, now_unix: u64) -> Result<(), VaultCryptoError> {
+        if now_unix > self.expires_at_unix {
+            self.ciphertext_base64.zeroize();
+            self.ciphertext_base64.clear();
+            return Err(VaultCryptoError::SendExpiredOrExhausted(
+                "Send TTL has expired".into(),
+            ));
+        }
+        if self.current_views >= self.max_views || self.ciphertext_base64.is_empty() {
+            return Err(VaultCryptoError::SendExpiredOrExhausted(
+                "Send view limit reached".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn consume_view(&mut self) {
+        self.current_views = self.current_views.saturating_add(1);
+        if self.current_views >= self.max_views {
+            self.ciphertext_base64.zeroize();
+            self.ciphertext_base64.clear();
+        }
     }
 
     /// Creates a password-protected ephemeral `Singularity Send`.
@@ -1492,13 +1525,7 @@ impl SingularitySendEnvelope {
         let expires_at_unix = created_at_unix.saturating_add(ttl_secs);
         let (salt, xnonce) = generate_salt_and_xnonce();
         let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
-
-        let mut prot_bytes = [0u8; 47];
-        prot_bytes[0..3].copy_from_slice(b"pwd");
-        prot_bytes[3..7].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        prot_bytes[7..11].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        prot_bytes[11..15].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
-        prot_bytes[15..47].copy_from_slice(&salt);
+        let prot_bytes = send_password_prot_bytes(kdf_config, &salt);
 
         let aad = build_send_aad(
             &send_id,
@@ -1556,19 +1583,12 @@ impl SingularitySendEnvelope {
             ));
         }
 
-        let mut info = [0u8; 91];
-        info[0..27].copy_from_slice(b"singularity-send-v1-x25519:");
-        info[27..59].copy_from_slice(eph_public.as_bytes());
-        info[59..91].copy_from_slice(recipient_pub.as_bytes());
-
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
-        let key = DerivedVaultKey::from_bytes(*key_bytes);
-
-        let mut prot_bytes = [0u8; 70];
-        prot_bytes[0..6].copy_from_slice(b"x25519");
-        prot_bytes[6..38].copy_from_slice(eph_public.as_bytes());
-        prot_bytes[38..70].copy_from_slice(&salt);
+        let (key, prot_bytes) = derive_send_x25519_key_and_prot(
+            &salt,
+            shared.as_bytes(),
+            eph_public.as_bytes(),
+            recipient_pub.as_bytes(),
+        )?;
 
         let aad = build_send_aad(
             &send_id,
@@ -1604,18 +1624,7 @@ impl SingularitySendEnvelope {
         password: &[u8],
         now_unix: u64,
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        if now_unix > self.expires_at_unix {
-            self.ciphertext_base64.zeroize();
-            self.ciphertext_base64.clear();
-            return Err(VaultCryptoError::SendExpiredOrExhausted(
-                "Send TTL has expired".into(),
-            ));
-        }
-        if self.current_views >= self.max_views || self.ciphertext_base64.is_empty() {
-            return Err(VaultCryptoError::SendExpiredOrExhausted(
-                "Send view limit reached".into(),
-            ));
-        }
+        self.check_openable(now_unix)?;
 
         let SendProtection::Password {
             kdf_config,
@@ -1630,12 +1639,7 @@ impl SingularitySendEnvelope {
         let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let key = DerivedVaultKey::derive_argon2id(password, &salt, kdf_config)?;
-        let mut prot_bytes = [0u8; 47];
-        prot_bytes[0..3].copy_from_slice(b"pwd");
-        prot_bytes[3..7].copy_from_slice(&kdf_config.memory_kib.to_le_bytes());
-        prot_bytes[7..11].copy_from_slice(&kdf_config.iterations.to_le_bytes());
-        prot_bytes[11..15].copy_from_slice(&kdf_config.parallelism.to_le_bytes());
-        prot_bytes[15..47].copy_from_slice(&salt);
+        let prot_bytes = send_password_prot_bytes(kdf_config, &salt);
 
         let aad = build_send_aad(
             &self.send_id,
@@ -1647,12 +1651,7 @@ impl SingularitySendEnvelope {
             &xnonce,
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-
-        self.current_views = self.current_views.saturating_add(1);
-        if self.current_views >= self.max_views {
-            self.ciphertext_base64.zeroize();
-            self.ciphertext_base64.clear();
-        }
+        self.consume_view();
         Ok(std::mem::take(&mut *buf))
     }
 
@@ -1662,18 +1661,7 @@ impl SingularitySendEnvelope {
         recipient_secret_bytes: &[u8; 32],
         now_unix: u64,
     ) -> Result<Vec<u8>, VaultCryptoError> {
-        if now_unix > self.expires_at_unix {
-            self.ciphertext_base64.zeroize();
-            self.ciphertext_base64.clear();
-            return Err(VaultCryptoError::SendExpiredOrExhausted(
-                "Send TTL has expired".into(),
-            ));
-        }
-        if self.current_views >= self.max_views || self.ciphertext_base64.is_empty() {
-            return Err(VaultCryptoError::SendExpiredOrExhausted(
-                "Send view limit reached".into(),
-            ));
-        }
+        self.check_openable(now_unix)?;
 
         let SendProtection::X25519 {
             ref ephemeral_public_key_base64,
@@ -1695,19 +1683,12 @@ impl SingularitySendEnvelope {
             return Err(VaultCryptoError::DecryptionFailed);
         }
 
-        let mut info = [0u8; 91];
-        info[0..27].copy_from_slice(b"singularity-send-v1-x25519:");
-        info[27..59].copy_from_slice(eph_pub.as_bytes());
-        info[59..91].copy_from_slice(recipient_pub.as_bytes());
-
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
-        let key = DerivedVaultKey::from_bytes(*key_bytes);
-
-        let mut prot_bytes = [0u8; 70];
-        prot_bytes[0..6].copy_from_slice(b"x25519");
-        prot_bytes[6..38].copy_from_slice(eph_pub.as_bytes());
-        prot_bytes[38..70].copy_from_slice(&salt);
+        let (key, prot_bytes) = derive_send_x25519_key_and_prot(
+            &salt,
+            shared.as_bytes(),
+            eph_pub.as_bytes(),
+            recipient_pub.as_bytes(),
+        )?;
 
         let aad = build_send_aad(
             &self.send_id,
@@ -1719,12 +1700,7 @@ impl SingularitySendEnvelope {
             &xnonce,
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-
-        self.current_views = self.current_views.saturating_add(1);
-        if self.current_views >= self.max_views {
-            self.ciphertext_base64.zeroize();
-            self.ciphertext_base64.clear();
-        }
+        self.consume_view();
         Ok(std::mem::take(&mut *buf))
     }
 }

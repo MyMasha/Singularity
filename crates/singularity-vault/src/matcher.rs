@@ -391,28 +391,77 @@ pub fn extract_etld_plus_one(input: &str) -> Option<String> {
 
 /// Linear-time DP glob matcher (`*` matches 0+ chars, `?` matches 1 char, all else literal).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+    fn dp_run<T: Copy>(
+        pat: impl Iterator<Item = T>,
+        text: &[T],
+        is_star: fn(T) -> bool,
+        is_q: fn(T) -> bool,
+        eq_ci: fn(T, T) -> bool,
+        dp: &mut [bool],
+        next: &mut [bool],
+    ) -> bool {
+        let n = text.len();
+        dp[0] = true;
+        for pat_ch in pat {
+            if is_star(pat_ch) {
+                for j in 1..=n {
+                    dp[j] = dp[j] || dp[j - 1];
+                }
+            } else {
+                next.fill(false);
+                for j in 1..=n {
+                    if is_q(pat_ch) || eq_ci(pat_ch, text[j - 1]) {
+                        next[j] = dp[j - 1];
+                    }
+                }
+                dp.copy_from_slice(next);
+            }
+        }
+        dp[n]
+    }
+
+    if pattern.is_ascii() && text.is_ascii() {
+        let tb = text.as_bytes();
+        let n = tb.len();
+        if n <= 128 {
+            let mut dp = [false; 129];
+            let mut next = [false; 129];
+            return dp_run(
+                pattern.bytes(),
+                tb,
+                |b| b == b'*',
+                |b| b == b'?',
+                |a, b| a.eq_ignore_ascii_case(&b),
+                &mut dp[..=n],
+                &mut next[..=n],
+            );
+        }
+        let mut dp = vec![false; n + 1];
+        let mut next = vec![false; n + 1];
+        return dp_run(
+            pattern.bytes(),
+            tb,
+            |b| b == b'*',
+            |b| b == b'?',
+            |a, b| a.eq_ignore_ascii_case(&b),
+            &mut dp,
+            &mut next,
+        );
+    }
+
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
     let mut dp = vec![false; n + 1];
     let mut next = vec![false; n + 1];
-    dp[0] = true;
-    for &pat_ch in &p {
-        if pat_ch == '*' {
-            for j in 1..=n {
-                dp[j] = dp[j] || dp[j - 1];
-            }
-        } else {
-            next.fill(false);
-            for j in 1..=n {
-                if pat_ch == '?' || pat_ch.eq_ignore_ascii_case(&t[j - 1]) {
-                    next[j] = dp[j - 1];
-                }
-            }
-            std::mem::swap(&mut dp, &mut next);
-        }
-    }
-    dp[n]
+    dp_run(
+        pattern.chars(),
+        &t,
+        |c| c == '*',
+        |c| c == '?',
+        |a, b| a.eq_ignore_ascii_case(&b),
+        &mut dp,
+        &mut next,
+    )
 }
 
 const MAX_REGEX_STEPS: usize = 10_000;
@@ -928,37 +977,16 @@ pub fn match_items_for_uri<'a>(
 
 // --- Levenshtein Distance, RFC 3492 Punycode Decoder & Anti-Phishing Engine ---
 
-fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+fn levenshtein_dp<'a, T: PartialEq>(
+    a: &[T],
+    b: &[T],
+    mut prev: &'a mut [usize],
+    mut curr: &'a mut [usize],
+) -> usize {
     let (m, n) = (a.len(), b.len());
-    if m == 0 {
-        return n;
+    for (j, slot) in prev[..=n].iter_mut().enumerate() {
+        *slot = j;
     }
-    if n == 0 {
-        return m;
-    }
-    if n <= 64 {
-        let mut prev = [0usize; 65];
-        let mut curr = [0usize; 65];
-        for (j, slot) in prev[..=n].iter_mut().enumerate() {
-            *slot = j;
-        }
-        for i in 1..=m {
-            curr[0] = i;
-            let ai = &a[i - 1];
-            for j in 1..=n {
-                let cost = usize::from(ai != &b[j - 1]);
-                curr[j] = (prev[j] + 1)
-                    .min(curr[j - 1] + 1)
-                    .min(prev[j - 1] + cost);
-            }
-            prev[..=n].copy_from_slice(&curr[..=n]);
-        }
-        return prev[n];
-    }
-
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-
     for i in 1..=m {
         curr[0] = i;
         let ai = &a[i - 1];
@@ -971,6 +999,25 @@ fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
+}
+
+fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    if n <= 64 {
+        let mut prev = [0usize; 65];
+        let mut curr = [0usize; 65];
+        return levenshtein_dp(a, b, &mut prev[..=n], &mut curr[..=n]);
+    }
+
+    let mut prev = vec![0usize; n + 1];
+    let mut curr = vec![0usize; n + 1];
+    levenshtein_dp(a, b, &mut prev, &mut curr)
 }
 
 /// Computes exact Unicode character-level Levenshtein edit distance between `a` and `b`.
@@ -1067,8 +1114,11 @@ pub(crate) fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<u
 
 /// Pure-Rust RFC 3492 Punycode decoder for a single DNS label (e.g. `"xn--pple-43d"` -> `"аpple"`).
 pub fn decode_punycode_label(label: &str) -> Option<String> {
-    let lower = label.to_ascii_lowercase();
-    let encoded = lower.strip_prefix("xn--")?;
+    let raw = label.as_bytes();
+    if raw.len() < 4 || !raw[..4].eq_ignore_ascii_case(b"xn--") {
+        return None;
+    }
+    let encoded = &label[4..];
     if encoded.is_empty() || encoded.len() > 255 {
         return None;
     }
@@ -1104,7 +1154,7 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
         if !ch.is_ascii() {
             return None;
         }
-        output.push(ch);
+        output.push(ch.to_ascii_lowercase());
     }
 
     let mut n: u32 = 128;
@@ -1121,7 +1171,7 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
             if idx >= bytes.len() {
                 return None;
             }
-            let b = bytes[idx];
+            let b = bytes[idx].to_ascii_lowercase();
             idx += 1;
             let digit: u32 = match b {
                 b'a'..=b'z' => u32::from(b - b'a'),
