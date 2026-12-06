@@ -23,7 +23,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-mod internal_pages;
 mod routes_browsing;
 mod routes_downloads_media;
 mod routes_extensions_perf;
@@ -34,7 +33,7 @@ mod routes_workspace_sync;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use internal_pages::handle_browser_internal_page;
+pub(crate) use routes_internal::handle_browser_internal_page;
 pub use routes_tools_privacy::{
     apply_permission_prompt_decision, evaluate_site_permissions, evaluate_site_permissions_at,
     map_cef_media_permissions_mask, map_cef_prompt_permissions_mask, normalize_permission_origin,
@@ -382,26 +381,8 @@ fn validate_fallback_download_target(
     Err("Only tracked downloaded files may be opened or revealed.".to_string())
 }
 
-#[cfg(target_os = "macos")]
-fn resolve_verified_os_opener() -> Result<&'static Path, String> {
-    let cand = Path::new("/usr/bin/open");
-    if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
-        Ok(cand)
-    } else {
-        Err("Verified macOS opener (/usr/bin/open) is not available.".to_string())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_verified_os_opener() -> Result<&'static Path, String> {
-    for candidate in ["/usr/bin/xdg-open", "/usr/local/bin/xdg-open"] {
-        let cand = Path::new(candidate);
-        if std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false) {
-            return Ok(cand);
-        }
-    }
-    Err("Verified Linux opener (/usr/bin/xdg-open or /usr/local/bin/xdg-open) is not available.".to_string())
-}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::common::resolve_verified_os_opener;
 
 const BLOCKED_OPEN_DOWNLOAD_ERR: &str =
     "Opening executable or potentially dangerous file types directly is blocked; use Show in Folder instead.";
@@ -608,23 +589,7 @@ pub(crate) fn is_unsafe_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata
     false
 }
 
-pub(super) fn parse_body(req: &ParsedHttpRequest) -> serde_json::Value {
-    if req.body.is_empty() {
-        return serde_json::Value::Object(serde_json::Map::new());
-    }
-    serde_json::from_slice(&req.body)
-        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
-}
-
-pub(super) fn require_post(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
-    if req.method != "POST" {
-        return Err(HttpResponse::json_bytes(
-            "405 Method Not Allowed",
-            b"{\"error\":\"POST method required.\"}",
-        ));
-    }
-    Ok(parse_body(req))
-}
+pub(super) use crate::server::{parse_json_body as parse_body, require_post_json as require_post};
 
 macro_rules! post_body {
     ($req:expr) => {
@@ -756,101 +721,10 @@ fn normalize_history_domain(raw: &str) -> String {
     }
 }
 
-fn host_matches_domain(host: &str, target_domain: &str) -> bool {
-    let h = host.trim().trim_matches('.');
-    let t = target_domain.trim().trim_matches('.');
-    if h.is_empty() || t.is_empty() {
-        return false;
-    }
-    if h.eq_ignore_ascii_case(t) {
-        return true;
-    }
-    let Some(prefix_len) = h.len().checked_sub(t.len() + 1) else {
-        return false;
-    };
-    h.as_bytes()[prefix_len] == b'.'
-        && h.is_char_boundary(prefix_len + 1)
-        && h[prefix_len + 1..].eq_ignore_ascii_case(t)
-}
+pub(super) use crate::common::host_matches_domain_ci as host_matches_domain;
 
 pub(crate) fn normalize_vault_domain(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || trimmed.contains('*')
-    {
-        return None;
-    }
-    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        rest
-    } else {
-        trimmed
-    };
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(without_scheme)
-        .trim();
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('[')
-        || authority.contains(']')
-    {
-        return None;
-    }
-    let host_part = if let Some((h, port)) = authority.split_once(':') {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
-        {
-            return None;
-        }
-        h
-    } else {
-        authority
-    };
-    let trimmed_host = host_part.trim_end_matches('.');
-    if trimmed_host.is_empty()
-        || trimmed_host.len() > 253
-        || trimmed_host.starts_with('.')
-        || trimmed_host.contains("..")
-    {
-        return None;
-    }
-    let effective_host = if let Some(stripped) = trimmed_host
-        .get(..4)
-        .filter(|p| p.eq_ignore_ascii_case("www."))
-        .map(|_| &trimmed_host[4..])
-        .filter(|s| s.contains('.'))
-    {
-        stripped
-    } else {
-        trimmed_host
-    };
-    if effective_host.eq_ignore_ascii_case("localhost") {
-        return Some("localhost".to_string());
-    }
-    if !effective_host.contains('.') {
-        return None;
-    }
-    for label in effective_host.split('.') {
-        let bytes = label.as_bytes();
-        if bytes.is_empty()
-            || bytes.len() > 63
-            || !bytes[0].is_ascii_alphanumeric()
-            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
-            || !bytes
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return None;
-        }
-    }
-    Some(effective_host.to_ascii_lowercase())
+    crate::server::normalize_safe_domain(raw, false)
 }
 
 /// Checks whether `domain` (normalized via [`normalize_vault_domain`]) is opted out via

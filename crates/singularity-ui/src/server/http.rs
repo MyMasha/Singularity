@@ -569,12 +569,23 @@ pub(super) fn handle_ipc_connection(
     Ok(())
 }
 
-pub(super) fn parse_json_body(req: &ParsedHttpRequest) -> serde_json::Value {
+pub(crate) fn parse_json_body(req: &ParsedHttpRequest) -> serde_json::Value {
     if req.body.is_empty() {
         return serde_json::Value::Object(serde_json::Map::new());
     }
     serde_json::from_slice(&req.body)
         .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+}
+
+/// Enforces `POST` on mutating / secret-handling endpoints and parses the JSON body.
+pub(crate) fn require_post_json(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
+    if req.method != "POST" {
+        return Err(HttpResponse::json_bytes(
+            "405 Method Not Allowed",
+            b"{\"error\":\"POST method required.\"}",
+        ));
+    }
+    Ok(parse_json_body(req))
 }
 
 pub(super) fn generate_unique_cred_id() -> String {

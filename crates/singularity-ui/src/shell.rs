@@ -1542,7 +1542,7 @@ fn atomic_write_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating parent dir {}: {}", parent.display(), e))?;
     }
-    crate::roaming_store::atomic_write(target, bytes)
+    crate::common::atomic_write_file_safe(target, bytes)
 }
 
 fn quarantine_corrupt_store_file(path: &std::path::Path) {

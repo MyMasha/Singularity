@@ -610,20 +610,10 @@ fn cef_str_userfree(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
 }
 
-fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
-    haystack
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    if starts_with_ignore_ascii_case(haystack, prefix) && haystack.is_char_boundary(prefix.len()) {
-        Some(&haystack[prefix.len()..])
-    } else {
-        None
-    }
-}
+use crate::common::{
+    host_matches_domain_ci, is_same_platform_ecosystem, starts_with_ignore_ascii_case,
+    strip_prefix_ignore_ascii_case,
+};
 
 /// Strictly validates that `url` is the exact local UI shell document (`/` or `/index.html`,
 /// including floating popover query `http://127.0.0.1:<ui_port>/?popover=1`) on
@@ -4679,22 +4669,6 @@ fn map_cef_resource_type(rt: ResourceType) -> NetworkResourceType {
     } else {
         NetworkResourceType::XmlHttpRequestFetch
     }
-}
-
-fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
-    let h = host.trim().trim_end_matches('.');
-    if h.len() == domain.len() {
-        h.eq_ignore_ascii_case(domain)
-    } else if h.len() > domain.len() {
-        let split = h.len() - domain.len();
-        h.as_bytes()[split - 1] == b'.' && h[split..].eq_ignore_ascii_case(domain)
-    } else {
-        false
-    }
-}
-
-fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
-    crate::adblock_cache::is_same_platform_ecosystem(doc_host, req_host)
 }
 
 fn should_allow_cef_cookie(

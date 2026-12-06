@@ -101,7 +101,10 @@ pub(crate) fn normalize_safe_domain(raw: &str, strict_vpn_bypass: bool) -> Optio
     }
 
     let host_part = if let Some((h, port)) = authority.split_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
             return None;
         }
         h
@@ -1235,17 +1238,6 @@ pub(super) fn dispatch_http_request(
     }
 
     resp
-}
-
-/// Helper for strict POST enforcement on mutating / secret-handling endpoints.
-fn require_post_json(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
-    if req.method != "POST" {
-        return Err(HttpResponse::json_bytes(
-            "405 Method Not Allowed",
-            b"{\"error\":\"POST method required.\"}",
-        ));
-    }
-    Ok(parse_json_body(req))
 }
 
 fn require_get_authed(req: &ParsedHttpRequest, cfg: &ServerConfig) -> Result<(), HttpResponse> {

@@ -661,19 +661,7 @@ fn write_extension_meta(roaming_root: &Path, dir_id: &str, meta: &ExtensionMeta)
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{}.json", dir_id));
     if let Ok(json) = serde_json::to_vec_pretty(meta) {
-        let tmp = dir.join(format!(
-            ".{}.{}.{}.tmp",
-            dir_id,
-            std::process::id(),
-            random_hex_nonce()
-        ));
-        if std::fs::write(&tmp, json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = crate::common::atomic_write_file_safe(&path, &json);
     }
 }
 
@@ -1864,15 +1852,7 @@ fn decode_xml_char_entities(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn compact_ascii_lower(s: &str) -> String {
-    let mut compact = String::with_capacity(s.len());
-    for c in s.chars() {
-        if !c.is_ascii_whitespace() && !c.is_control() {
-            compact.push(c.to_ascii_lowercase());
-        }
-    }
-    compact
-}
+use crate::common::compact_ascii_lower;
 
 fn contains_dangerous_css_or_uri(raw: &str) -> bool {
     let decoded = decode_xml_char_entities(raw);

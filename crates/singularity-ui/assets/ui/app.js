@@ -11625,17 +11625,10 @@
 
     function openInternalPage(slug) {
       const clean = String(slug || "urls").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
-      const modal = byId("v3-internal-frame-modal");
-      const iframe = byId("v3-internal-iframe");
-      const title = byId("v3-internal-frame-title");
-      if (!modal || !iframe) return;
-      closeAllV3Popups(true);
-      if (title) title.textContent = "browser://" + clean;
-      iframe.removeAttribute("srcdoc");
-      iframe.setAttribute("sandbox", "allow-scripts");
-      iframe.src = "/browser/" + encodeURIComponent(clean);
-      modal.classList.add("open");
-      syncOverlayState(false);
+      openInternalFrameModal("browser://" + clean, {
+        sandbox: "allow-scripts",
+        src: "/browser/" + encodeURIComponent(clean)
+      });
     }
 
     function closeInternalPage() {
@@ -11650,6 +11643,26 @@
       }
       if (wasOpen) syncOverlayState(false);
       return wasOpen;
+    }
+
+    function openInternalFrameModal(titleText, opts) {
+      const modal = byId("v3-internal-frame-modal");
+      const iframe = byId("v3-internal-iframe");
+      const title = byId("v3-internal-frame-title");
+      if (!modal || !iframe) return false;
+      closeAllV3Popups(true);
+      if (title) title.textContent = titleText;
+      iframe.setAttribute("sandbox", (opts && opts.sandbox) ? String(opts.sandbox) : "");
+      if (opts && typeof opts.srcdoc === "string") {
+        iframe.removeAttribute("src");
+        iframe.srcdoc = opts.srcdoc;
+      } else {
+        iframe.removeAttribute("srcdoc");
+        iframe.src = (opts && opts.src) ? String(opts.src) : "about:blank";
+      }
+      modal.classList.add("open");
+      syncOverlayState(false);
+      return true;
     }
 
     function closeFindBar(silent) {
@@ -12999,18 +13012,11 @@
     }
 
     function openPalette() {
-      const m = byId("command-palette-modal");
-      const inp = byId("command-palette-input");
-      if (!m || !inp) return;
       clearTimeout(paletteDebounceTimer);
       paletteDebounceTimer = 0;
       palEntries = [];
       palSelIdx = -1;
-      closeAllV3Popups(true);
-      m.classList.add("open");
-      syncOverlayState(false);
-      inp.value = "";
-      inp.focus();
+      if (!openSearchableModal("command-palette-modal", "command-palette-input")) return;
       queryPalette("");
     }
 
@@ -13088,17 +13094,22 @@
     }
 
     function openTabSearch() {
-      const m = byId("tab-search-modal");
-      const inp = byId("tab-search-input");
-      if (!m || !inp) return;
       tabSearchEntries = [];
       tabSearchSelIdx = -1;
+      if (!openSearchableModal("tab-search-modal", "tab-search-input")) return;
+      renderTabSearch("");
+    }
+
+    function openSearchableModal(modalId, inputId) {
+      const m = byId(modalId);
+      const inp = byId(inputId);
+      if (!m || !inp) return false;
       closeAllV3Popups(true);
       m.classList.add("open");
       syncOverlayState(false);
       inp.value = "";
       inp.focus();
-      renderTabSearch("");
+      return true;
     }
 
     // --- 4. VERTICAL TABS & SPLIT VIEW ---
@@ -14134,6 +14145,12 @@
         window.__sgOpenFloatingPopover(byId("btn-v3-downloads"), "downloads", 410, 490, {});
         return;
       }
+      if (kind === "qr" && typeof window.__sgOpenFloatingPopover === "function") {
+        const t = getActiveTab();
+        const url = (t && t.url) || "https://singularity.browser";
+        window.__sgOpenFloatingPopover(byId("btn-v3-qr") || byId("omnibar-input"), "qr", 310, 360, { url });
+        return;
+      }
       const pop = byId("v3-popover-panel");
       if (!pop) return;
       if (pop.classList.contains("open") && pop.dataset.kind === kind) {
@@ -14257,20 +14274,10 @@
       if (window.__sgReaderPreviewSeq !== myReaderSeq) return;
       const curAfterExtract = getActiveTab();
       if (!curAfterExtract || curAfterExtract.id !== targetTabId || curAfterExtract.url !== url) return;
-      const modal = byId("v3-internal-frame-modal");
-      const iframe = byId("v3-internal-iframe");
-      const hdr = byId("v3-internal-frame-title");
-      if (!modal || !iframe || !r || !r.html) {
+      if (!r || !r.html || !openInternalFrameModal("Reader Mode · " + title, { sandbox: "", srcdoc: r.html })) {
         showToast((r && r.error) || L("Reader Mode extraction failed", "Échec de l'extraction du mode Lecteur"));
         return;
       }
-      closeAllV3Popups(true);
-      if (hdr) hdr.textContent = "Reader Mode · " + title;
-      iframe.setAttribute("sandbox", "");
-      iframe.removeAttribute("src");
-      iframe.srcdoc = r.html;
-      modal.classList.add("open");
-      syncOverlayState(false);
     }
 
     // --- 7. FIND IN PAGE (Ctrl+F — Docked 42px strip in bar-only mode so live page stays visible!) ---
