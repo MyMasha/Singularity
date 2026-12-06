@@ -63,9 +63,10 @@ pub mod c_abi_shim {
         _isolated_origin: *const c_char,
     ) -> CBrowserViewHandle {
         let id = NEXT_VIEW_ID.fetch_add(1, Ordering::SeqCst);
+        let pid = 10000u32.wrapping_add(id as u32).max(1);
         CBrowserViewHandle {
             view_id: id,
-            os_process_id: 10000 + (id as u32),
+            os_process_id: pid,
         }
     }
 
@@ -76,7 +77,10 @@ pub mod c_abi_shim {
     /// `_handle` must be a handle previously returned by [`singularity_chromium_create_view`]
     /// that has not yet been destroyed.
     #[no_mangle]
-    pub unsafe extern "C" fn singularity_chromium_freeze_view(_handle: CBrowserViewHandle) -> i32 {
+    pub unsafe extern "C" fn singularity_chromium_freeze_view(handle: CBrowserViewHandle) -> i32 {
+        if handle.view_id == 0 {
+            return -1;
+        }
         0
     }
 
@@ -87,7 +91,10 @@ pub mod c_abi_shim {
     /// `_handle` must be a handle previously returned by [`singularity_chromium_create_view`]
     /// that has not yet been destroyed.
     #[no_mangle]
-    pub unsafe extern "C" fn singularity_chromium_resume_view(_handle: CBrowserViewHandle) -> i32 {
+    pub unsafe extern "C" fn singularity_chromium_resume_view(handle: CBrowserViewHandle) -> i32 {
+        if handle.view_id == 0 {
+            return -1;
+        }
         0
     }
 
@@ -274,5 +281,18 @@ mod tests {
             .expect("valid handle2");
         assert!(b2.destroy_view(handle2));
         drop(b2);
+    }
+
+    #[test]
+    fn test_shim_rejects_zero_view_id_for_freeze_resume_destroy() {
+        let invalid = CBrowserViewHandle {
+            view_id: 0,
+            os_process_id: 0,
+        };
+        unsafe {
+            assert_eq!(singularity_chromium_freeze_view(invalid), -1);
+            assert_eq!(singularity_chromium_resume_view(invalid), -1);
+            assert_eq!(singularity_chromium_destroy_view(invalid), -1);
+        }
     }
 }

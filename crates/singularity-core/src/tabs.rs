@@ -730,7 +730,7 @@ impl TabSuspensionManager {
             .unwrap_or_default();
         let ok = bridge.freeze_view(handle);
         if ok {
-            let reclaimed_mb = (reclaimed_ram_bytes / (1024 * 1024)) as u32;
+            let reclaimed_mb = u32::try_from(reclaimed_ram_bytes / (1024 * 1024)).unwrap_or(u32::MAX);
             tab.lifecycle = TabLifecycleState::SuspendedFrozen {
                 compressed_snapshot_bytes: snapshot,
                 reclaimed_ram_mb: reclaimed_mb,
@@ -756,7 +756,7 @@ impl TabSuspensionManager {
                 continue;
             };
             let tab_id = self.tabs[idx].tab_id;
-            if self.flags_for_tab(&self.tabs[idx]).is_protected() {
+            if tab_id == self.active_tab_id || self.flags_for_tab(&self.tabs[idx]).is_protected() {
                 continue;
             }
             let effective_timeout = if has_domain_rules {
@@ -770,7 +770,9 @@ impl TabSuspensionManager {
                 if self.domain_policy.should_fast_sleep(&host)
                     || self.domain_policy.should_fast_sleep(etld)
                 {
-                    (self.freeze_timeout_seconds / 3).max(10)
+                    (self.freeze_timeout_seconds / 3)
+                        .max(10)
+                        .min(self.freeze_timeout_seconds)
                 } else {
                     self.freeze_timeout_seconds
                 }
@@ -845,12 +847,16 @@ impl TabSuspensionManager {
                 false
             };
             let freeze_limit = if fast {
-                (self.freeze_timeout_seconds / 3).max(10)
+                (self.freeze_timeout_seconds / 3)
+                    .max(10)
+                    .min(self.freeze_timeout_seconds)
             } else {
                 self.freeze_timeout_seconds
             };
             let discard_limit = if fast {
-                (self.discard_timeout_seconds / 3).max(30)
+                (self.discard_timeout_seconds / 3)
+                    .max(30)
+                    .min(self.discard_timeout_seconds)
             } else {
                 self.discard_timeout_seconds
             };
@@ -893,7 +899,8 @@ impl TabSuspensionManager {
                             ))
                             .unwrap_or_default();
                             if bridge.freeze_view(handle) {
-                                let reclaimed_mb = (reclaim / (1024 * 1024)) as u32;
+                                let reclaimed_mb =
+                                    u32::try_from(reclaim / (1024 * 1024)).unwrap_or(u32::MAX);
                                 tab.lifecycle = TabLifecycleState::SuspendedFrozen {
                                     compressed_snapshot_bytes: snapshot,
                                     reclaimed_ram_mb: reclaimed_mb,
@@ -1235,5 +1242,34 @@ mod tests {
         mgr.close_tab_with_bridge(t3, &bridge).expect("close t3");
         assert_eq!(mgr.active_tab_id(), 0);
         assert!(mgr.tabs().is_empty());
+    }
+
+    #[test]
+    fn test_zone01_fast_sleep_never_slower_than_base_timeout_and_ram_saturation() {
+        let reg = SettingsRegistry::new();
+        let bridge = init_chromium_from_registry(&reg).expect("FFI bridge");
+        let mut mgr = TabSuspensionManager::new(5);
+        mgr.domain_policy.add_fast_sleep_rule("fast.example");
+
+        let t_fast = mgr.open_tab("Fast", "https://fast.example/1", "fast.example", &bridge);
+        let _t_active = mgr.open_tab("Active", "https://other.example/2", "other.example", &bridge);
+
+        // With base freeze_timeout_seconds = 5, fast-sleep domain must freeze at 5s (not 10s!)
+        assert_eq!(mgr.tick_idle_and_freeze(5, &bridge), 1);
+        assert!(matches!(
+            mgr.tabs().iter().find(|t| t.tab_id == t_fast).unwrap().lifecycle,
+            TabLifecycleState::SuspendedFrozen { .. }
+        ));
+
+        // Reclaimed RAM exceeding u32::MAX MiB saturates cleanly instead of truncating
+        let t_huge = mgr.open_tab("Huge", "https://huge.example/", "huge.example", &bridge);
+        let _t_fg = mgr.open_tab("Fg", "https://fg.example/", "fg.example", &bridge);
+        assert!(mgr.discard_tab_with_reclaimed_ram(t_huge, u64::MAX, &bridge));
+        match mgr.tabs().iter().find(|t| t.tab_id == t_huge).unwrap().lifecycle {
+            TabLifecycleState::SuspendedFrozen {
+                reclaimed_ram_mb, ..
+            } => assert_eq!(reclaimed_ram_mb, u32::MAX),
+            ref other => panic!("expected SuspendedFrozen, got {:?}", other),
+        }
     }
 }

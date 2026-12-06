@@ -819,6 +819,7 @@ impl DomainPathRule {
 #[derive(Debug, Clone)]
 struct CspRule {
     domain_anchor: Option<String>,
+    path_prefix: Option<(String, bool)>,
     url_pattern: Option<String>,
     directive: String,
     options: RuleOptions,
@@ -828,6 +829,7 @@ struct CspRule {
 #[derive(Debug, Clone)]
 struct RemoveParamRule {
     domain_anchor: Option<String>,
+    path_prefix: Option<(String, bool)>,
     url_pattern: Option<String>,
     matcher: RemoveParamMatcher,
     options: RuleOptions,
@@ -2236,7 +2238,8 @@ impl UBlockNetworkEngine {
                         ProceduralOperator::Style(decl) => is_safe_style_declaration(decl),
                         _ => true,
                     });
-                    if base_ok && styles_ok {
+                    if base_ok && styles_ok && is_safe_procedural_raw_selector(&parsed.raw_selector)
+                    {
                         let (inc, exc) = parse_cosmetic_domains(dom_part);
                         self.push_procedural_rule(inc, exc, parsed);
                         stats.procedural_rules_added += 1;
@@ -2285,7 +2288,10 @@ impl UBlockNetworkEngine {
                             ProceduralOperator::Style(decl) => is_safe_style_declaration(decl),
                             _ => true,
                         });
-                        if base_ok && styles_ok {
+                        if base_ok
+                            && styles_ok
+                            && is_safe_procedural_raw_selector(&parsed.raw_selector)
+                        {
                             self.push_procedural_rule(inc, exc, parsed);
                             stats.procedural_rules_added += 1;
                             stats.total_added += 1;
@@ -2357,20 +2363,10 @@ impl UBlockNetworkEngine {
                     continue;
                 }
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
-                let (domain_anchor, url_pattern) = if let Some(dom_part) =
-                    cleaned_body.strip_prefix("||")
-                {
-                    let d = dom_part
-                        .split(['/', '^'])
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase();
-                    (if d.is_empty() { None } else { Some(d) }, None)
-                } else if !cleaned_body.is_empty() && cleaned_body != "*" {
-                    (None, Some(cleaned_body.to_ascii_lowercase()))
-                } else {
-                    (None, None)
+                let Some((domain_anchor, path_prefix, url_pattern)) =
+                    parse_csp_or_rp_target(cleaned_body)
+                else {
+                    continue;
                 };
                 let idx = self.csp_rules.len();
                 if is_exception {
@@ -2387,6 +2383,7 @@ impl UBlockNetworkEngine {
                 }
                 self.csp_rules.push(CspRule {
                     domain_anchor,
+                    path_prefix,
                     url_pattern,
                     directive,
                     options,
@@ -2401,20 +2398,10 @@ impl UBlockNetworkEngine {
             if let Some(matcher) = options.removeparam.take() {
                 let is_exception = rule_body.starts_with("@@");
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
-                let (domain_anchor, url_pattern) = if let Some(dom_part) =
-                    cleaned_body.strip_prefix("||")
-                {
-                    let d = dom_part
-                        .split(['/', '^'])
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase();
-                    (if d.is_empty() { None } else { Some(d) }, None)
-                } else if !cleaned_body.is_empty() && cleaned_body != "*" {
-                    (None, Some(cleaned_body.to_ascii_lowercase()))
-                } else {
-                    (None, None)
+                let Some((domain_anchor, path_prefix, url_pattern)) =
+                    parse_csp_or_rp_target(cleaned_body)
+                else {
+                    continue;
                 };
                 let idx = self.removeparam_rules.len();
                 if let Some(ref anchor) = domain_anchor {
@@ -2428,6 +2415,7 @@ impl UBlockNetworkEngine {
                 }
                 self.removeparam_rules.push(RemoveParamRule {
                     domain_anchor,
+                    path_prefix,
                     url_pattern,
                     matcher,
                     options,
@@ -2594,10 +2582,12 @@ impl UBlockNetworkEngine {
         }
 
         let url_lower = to_ascii_lowercase_cow(request_url);
+        let req_path_lower = extract_url_path_lower(&url_lower);
 
         let csp_directives = if include_details {
             self.csp_directives_for_request(
                 &url_lower,
+                req_path_lower.as_ref(),
                 hierarchy,
                 fp_slice,
                 is_third_party,
@@ -2610,6 +2600,7 @@ impl UBlockNetworkEngine {
             self.apply_removeparam_rules(
                 request_url,
                 &url_lower,
+                req_path_lower.as_ref(),
                 hierarchy,
                 fp_slice,
                 is_third_party,
@@ -2647,8 +2638,6 @@ impl UBlockNetworkEngine {
                 };
             }
         }
-
-        let req_path_lower = extract_url_path_lower(&url_lower);
 
         // 2. `$important` blocking rules take precedence even over `@@` exceptions and dynamic rules
         if self.has_important_rules {
@@ -3032,9 +3021,11 @@ impl UBlockNetworkEngine {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn csp_directives_for_request(
         &self,
         url_lower: &str,
+        req_path_lower: &str,
         hierarchy: &[&str],
         fp_hierarchy: &[&str],
         is_third_party: bool,
@@ -3067,10 +3058,12 @@ impl UBlockNetworkEngine {
                 }
                 if csp_or_rp_matches(
                     &rule.domain_anchor,
+                    &rule.path_prefix,
                     &rule.url_pattern,
                     &rule.options,
                     hierarchy,
                     url_lower,
+                    req_path_lower,
                     is_third_party,
                     resource_type,
                     fp_hierarchy,
@@ -3099,10 +3092,12 @@ impl UBlockNetworkEngine {
             }
             if csp_or_rp_matches(
                 &rule.domain_anchor,
+                &rule.path_prefix,
                 &rule.url_pattern,
                 &rule.options,
                 hierarchy,
                 url_lower,
+                req_path_lower,
                 is_third_party,
                 resource_type,
                 fp_hierarchy,
@@ -3119,6 +3114,7 @@ impl UBlockNetworkEngine {
         &self,
         request_url: &str,
         url_lower: &str,
+        req_path_lower: &str,
         hierarchy: &[&str],
         fp_hierarchy: &[&str],
         is_third_party: bool,
@@ -3147,10 +3143,12 @@ impl UBlockNetworkEngine {
             }
             if csp_or_rp_matches(
                 &rule.domain_anchor,
+                &rule.path_prefix,
                 &rule.url_pattern,
                 &rule.options,
                 hierarchy,
                 url_lower,
+                req_path_lower,
                 is_third_party,
                 resource_type,
                 fp_hierarchy,
@@ -3712,7 +3710,7 @@ fn unwrap_single_bounce_hop(raw_url: &str) -> Option<String> {
         &["url", "u", "redirect", "target"]
     } else if host.starts_with("click.") {
         &["url", "u", "murl", "dest", "destination", "redirect", "target", "r", "redir"]
-    } else if host.ends_with("safelinks.protection.outlook.com") {
+    } else if host_is_or_subdomain(&host, "safelinks.protection.outlook.com") {
         &["url"]
     } else if (host == "youtube.com" || host == "www.youtube.com") && path.starts_with("/redirect") {
         &["q"]
@@ -3738,8 +3736,13 @@ fn unwrap_single_bounce_hop(raw_url: &str) -> Option<String> {
         {
             let decoded = percent_decode_url_component(v);
             let trimmed = decoded.trim();
+            if trimmed.chars().any(|c| c.is_control()) {
+                continue;
+            }
             let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("https://") || lower.starts_with("http://") {
+            if (lower.starts_with("https://") || lower.starts_with("http://"))
+                && !normalize_host_cow(trimmed).is_empty()
+            {
                 return Some(trimmed.to_string());
             }
         }
@@ -4213,13 +4216,82 @@ fn take_balanced_paren_arg(s: &str) -> Option<(String, &str)> {
     None
 }
 
+fn is_safe_procedural_raw_selector(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if trimmed.contains(['{', '}', '\\']) || trimmed.contains("/*") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ![
+        "</style",
+        "<script",
+        "javascript:",
+        "expression(",
+        "@import",
+        "behavior:",
+        "-moz-binding",
+        "url(",
+        "image-set(",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_csp_or_rp_target(
+    cleaned_body: &str,
+) -> Option<(Option<String>, Option<(String, bool)>, Option<String>)> {
+    if let Some(dom_part) = cleaned_body.strip_prefix("||") {
+        let trimmed = dom_part.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Some(idx) = trimmed.find(['/', '^']) else {
+            let d = trimmed.trim_end_matches('.').to_ascii_lowercase();
+            return (!d.is_empty()).then_some((Some(d), None, None));
+        };
+        let d = trimmed[..idx].trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() {
+            return None;
+        }
+        let tail = &trimmed[idx..];
+        let path_part = if let Some(after_caret) = tail.strip_prefix('^') {
+            if after_caret.is_empty() || after_caret == "*" {
+                return Some((Some(d), None, None));
+            }
+            after_caret
+        } else {
+            tail
+        };
+        if path_part.starts_with('/') || path_part.starts_with('?') {
+            let require_sep = path_part.ends_with('^');
+            let cleaned_path = path_part.trim_end_matches('^').to_ascii_lowercase();
+            if cleaned_path == "/" && !require_sep {
+                return Some((Some(d), None, None));
+            }
+            return Some((Some(d), Some((cleaned_path, require_sep)), None));
+        }
+        return None;
+    }
+    if !cleaned_body.is_empty() && cleaned_body != "*" {
+        Some((None, None, Some(cleaned_body.to_ascii_lowercase())))
+    } else {
+        Some((None, None, None))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn csp_or_rp_matches(
     domain_anchor: &Option<String>,
+    path_prefix: &Option<(String, bool)>,
     url_pattern: &Option<String>,
     options: &RuleOptions,
     hierarchy: &[&str],
     url_lower: &str,
+    req_path_lower: &str,
     is_third_party: bool,
     resource_type: NetworkResourceType,
     fp_hierarchy: &[&str],
@@ -4230,6 +4302,18 @@ fn csp_or_rp_matches(
     if let Some(ref anchor) = domain_anchor {
         if !hierarchy.contains(&anchor.as_str()) {
             return false;
+        }
+    }
+    if let Some((ref prefix, require_sep)) = path_prefix {
+        if !req_path_lower.starts_with(prefix.as_str()) {
+            return false;
+        }
+        if *require_sep {
+            if let Some(&b) = req_path_lower.as_bytes().get(prefix.len()) {
+                if !is_abp_separator(b) {
+                    return false;
+                }
+            }
         }
     }
     if let Some(ref pat) = url_pattern {
@@ -4270,7 +4354,7 @@ fn parse_domain_anchored_rule(raw: &str, options: RuleOptions) -> Option<ParsedD
             }
             let tail = &trimmed[idx..];
             let path_part = if let Some(after_caret) = tail.strip_prefix('^') {
-                if after_caret.is_empty() {
+                if after_caret.is_empty() || after_caret == "*" {
                     return Some(ParsedDomainRule::DomainOnly(domain, options));
                 }
                 after_caret
@@ -4278,7 +4362,7 @@ fn parse_domain_anchored_rule(raw: &str, options: RuleOptions) -> Option<ParsedD
                 tail
             };
 
-            if path_part.starts_with('/') {
+            if path_part.starts_with('/') || path_part.starts_with('?') {
                 let require_separator_end = path_part.ends_with('^');
                 let cleaned_path = path_part.trim_end_matches('^').to_ascii_lowercase();
                 if cleaned_path == "/" && !require_separator_end {
@@ -4293,7 +4377,7 @@ fn parse_domain_anchored_rule(raw: &str, options: RuleOptions) -> Option<ParsedD
                     },
                 ))
             } else {
-                Some(ParsedDomainRule::DomainOnly(domain, options))
+                None
             }
         }
     }
@@ -4310,13 +4394,16 @@ pub(crate) fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
 
 #[inline]
 pub(crate) fn host_is_or_subdomain(host_lower: &str, domain_lower: &str) -> bool {
+    if host_lower.is_empty() || domain_lower.is_empty() {
+        return false;
+    }
     host_lower == domain_lower
         || (host_lower.len() > domain_lower.len()
             && host_lower.as_bytes()[host_lower.len() - domain_lower.len() - 1] == b'.'
             && host_lower.ends_with(domain_lower))
 }
 
-fn strip_url_scheme(input: &str) -> &str {
+pub(crate) fn strip_url_scheme(input: &str) -> &str {
     if let Some((scheme, rest)) = input.split_once("://") {
         let valid_scheme = !scheme.is_empty()
             && scheme.as_bytes()[0].is_ascii_alphabetic()
@@ -4348,11 +4435,19 @@ pub(crate) fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
 
     let host_only = if let Some(rest) = host_port.strip_prefix('[') {
         match rest.split_once(']') {
-            Some((ipv6, _)) => ipv6,
-            None => return Cow::Borrowed(""),
+            Some((ipv6, after)) if after.is_empty() || after.starts_with(':') => ipv6,
+            _ => return Cow::Borrowed(""),
+        }
+    } else if let Some(first_colon) = host_port.find(':') {
+        // Only strip `:port` when there is a single colon; preserve multi-colon unbracketed IPv6
+        // or malformed hosts intact so IP/SSRF validation never truncates e.g. `fe80::1` to `fe80`.
+        if host_port.rfind(':') == Some(first_colon) {
+            &host_port[..first_colon]
+        } else {
+            host_port
         }
     } else {
-        host_port.split(':').next().unwrap_or(host_port)
+        host_port
     };
 
     let cleaned = host_only.trim().trim_end_matches('.');
@@ -5683,6 +5778,7 @@ mod tests {
             let h = DomainHierarchy::from_host(&host_lower);
             let fp_h = DomainHierarchy::from_host(&fp_lower);
             let url_lower = to_ascii_lowercase_cow(url);
+            let req_path_lower = extract_url_path_lower(&url_lower);
             let has_bf = !engine.badfilter_keys.is_empty();
             let mut exc = HashSet::new();
             for rule in &engine.csp_rules {
@@ -5694,10 +5790,12 @@ mod tests {
                 }
                 if csp_or_rp_matches(
                     &rule.domain_anchor,
+                    &rule.path_prefix,
                     &rule.url_pattern,
                     &rule.options,
                     h.as_slice(),
                     &url_lower,
+                    req_path_lower.as_ref(),
                     is_tp,
                     rt,
                     fp_h.as_slice(),
@@ -5718,10 +5816,12 @@ mod tests {
                 }
                 if csp_or_rp_matches(
                     &rule.domain_anchor,
+                    &rule.path_prefix,
                     &rule.url_pattern,
                     &rule.options,
                     h.as_slice(),
                     &url_lower,
+                    req_path_lower.as_ref(),
                     is_tp,
                     rt,
                     fp_h.as_slice(),
@@ -6456,5 +6556,94 @@ mod tests {
             active_detailed.rewritten_url.as_deref(),
             Some("HTTPS://TRACKER.EXAMPLE.TEST/PATH/AD-BANNER.JS?ID=42")
         );
+    }
+
+    #[test]
+    fn test_zone01_blocker_ipv6_host_path_scoped_csp_rp_procedural_and_debounce_hardening() {
+        // 1. normalize_host preserves unbracketed IPv6 instead of truncating at first ':'
+        assert_eq!(normalize_host("https://fe80::1/secret"), "fe80::1");
+        assert_eq!(normalize_host("http://fc00::1/admin"), "fc00::1");
+        assert_eq!(normalize_host("::1"), "::1");
+        assert_eq!(normalize_host("2606:4700::1"), "2606:4700::1");
+        assert!(!same_site_hosts("2606:4700::1", "2606:4700::2"));
+        assert_eq!(normalize_host("https://[1.1.1.1]garbage/path"), "");
+
+        // 2. host_is_or_subdomain rejects empty host or empty domain
+        assert!(!host_is_or_subdomain("", ""));
+        assert!(!host_is_or_subdomain("example.com.", ""));
+        assert!(!host_is_or_subdomain("", "example.com"));
+
+        // 3. Domain-anchored $csp= and $removeparam= preserve path prefix instead of widening to whole domain
+        let mut engine = UBlockNetworkEngine::new();
+        let stats = engine.load_filter_list_text(
+            r#"
+            ||scoped.test/embed/$csp=script-src 'none'
+            ||scoped.test/search$removeparam=trk
+            ||widened.test^unsupported_tail
+            scoped.test#?#div:remove() { background: url(https://evil.test/exfil) }
+            scoped.test##div:has-text(Ad) </style><script>alert(1)</script>
+            "#,
+        );
+        assert_eq!(stats.csp_rules_added, 1);
+        assert_eq!(stats.removeparam_rules_added, 1);
+        assert_eq!(stats.network_rules_added, 0);
+        assert_eq!(stats.procedural_rules_added, 0);
+
+        let embed_eval = engine.evaluate_request_detailed(
+            "https://scoped.test/embed/player",
+            "scoped.test",
+            "scoped.test",
+            NetworkResourceType::SubFrame,
+        );
+        assert_eq!(embed_eval.csp_directives, vec!["script-src 'none'"]);
+
+        let home_eval = engine.evaluate_request_detailed(
+            "https://scoped.test/home?trk=1&next=/search",
+            "scoped.test",
+            "scoped.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert!(home_eval.csp_directives.is_empty());
+        assert_eq!(home_eval.rewritten_url, None);
+
+        let search_eval = engine.evaluate_request_detailed(
+            "https://scoped.test/search?q=rust&trk=1",
+            "scoped.test",
+            "scoped.test",
+            NetworkResourceType::MainFrameDocument,
+        );
+        assert_eq!(
+            search_eval.rewritten_url.as_deref(),
+            Some("https://scoped.test/search?q=rust")
+        );
+
+        // Unsupported `||widened.test^unsupported_tail` must not widen into blocking all of widened.test
+        assert_eq!(
+            engine.evaluate_request(
+                "https://widened.test/app.js",
+                "widened.test",
+                "site.test",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::Allow
+        );
+
+        // 4. Bounce debouncer rejects spoofed safelinks suffix, control chars, and empty hosts
+        assert!(debounce_tracking_redirect(
+            "https://evil-safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.org%2F"
+        )
+        .is_none());
+        assert_eq!(
+            debounce_tracking_redirect(
+                "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.org%2F"
+            )
+            .as_deref(),
+            Some("https://example.org/")
+        );
+        assert!(debounce_tracking_redirect(
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%0D%0AX-Injected%3A%201"
+        )
+        .is_none());
+        assert!(debounce_tracking_redirect("https://l.facebook.com/l.php?u=https%3A%2F%2F").is_none());
     }
 }

@@ -248,7 +248,9 @@ impl BandwidthTokenBucket {
             return true;
         }
         self.refill(now_ms);
-        let needed_scaled = bytes.saturating_mul(TOKEN_SCALE);
+        let Some(needed_scaled) = bytes.checked_mul(TOKEN_SCALE) else {
+            return false;
+        };
         loop {
             let cur = self.tokens_scaled.load(Ordering::Acquire);
             if cur < needed_scaled {
@@ -281,13 +283,14 @@ impl BandwidthTokenBucket {
             return 0;
         }
         self.refill(now_ms);
-        let needed_scaled = bytes.saturating_mul(TOKEN_SCALE);
-        let cur = self.tokens_scaled.load(Ordering::Acquire);
+        let needed_scaled = u128::from(bytes) * u128::from(TOKEN_SCALE);
+        let cur = u128::from(self.tokens_scaled.load(Ordering::Acquire));
         if cur >= needed_scaled {
             return 0;
         }
         let deficit_scaled = needed_scaled - cur;
-        deficit_scaled.div_ceil(rate)
+        let wait = deficit_scaled.div_ceil(u128::from(rate));
+        u64::try_from(wait).unwrap_or(u64::MAX)
     }
 }
 
@@ -517,5 +520,28 @@ mod tests {
         mgr.download_bucket().set_rate_kbps(2_000, 1_000);
         assert_eq!(mgr.download_bucket().available_bytes(0), 0);
         assert!(!mgr.download_bucket().try_consume(1024, 0));
+    }
+
+    #[test]
+    fn test_zone01_token_bucket_huge_bytes_no_saturation_bypass_and_wait_accuracy() {
+        let bucket = BandwidthTokenBucket::from_bytes_per_sec(1_000, u64::MAX, 0);
+        // bytes > u64::MAX / TOKEN_SCALE must NOT saturate and succeed even when burst saturated
+        assert!(!bucket.try_consume(u64::MAX, 0));
+        // estimated_wait_ms must compute in u128 without saturating to an understated wait
+        let small = BandwidthTokenBucket::from_bytes_per_sec(1_000, 1_000, 0);
+        assert!(small.try_consume(1_000, 0));
+        assert_eq!(small.estimated_wait_ms(u64::MAX, 0), u64::MAX);
+
+        // OriginPerformancePolicy with `*.` must not match empty host
+        let pol = OriginPerformancePolicy {
+            origin_pattern: "*.".into(),
+            profile_override: PerformanceProfilePreset::Balanced,
+            max_fps: None,
+            allow_background_throttling: true,
+            ram_cap_override_mb: None,
+            priority_boost: false,
+        };
+        assert!(!pol.matches_host("example.com"));
+        assert!(!pol.matches_host(""));
     }
 }

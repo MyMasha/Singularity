@@ -437,7 +437,14 @@ impl EncryptedDnsResolver {
 
     pub fn insert_cached_record(&mut self, record: EncryptedDnsRecord) {
         let now = now_unix_sec();
-        let key = record.query_hostname.to_ascii_lowercase();
+        let key = record
+            .query_hostname
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
         let expires_at_unix = now.saturating_add(u64::from(record.ttl_seconds.max(1)));
 
         if !self.cache.contains_key(&key) && self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
@@ -510,7 +517,15 @@ impl EncryptedDnsResolver {
 
         self.cache_insert_seq = self.cache_insert_seq.saturating_add(1);
         let inserted_seq = self.cache_insert_seq;
-        self.cache_order.push_back((key.clone(), inserted_seq));
+        self.cache.insert(
+            key.clone(),
+            CachedDnsEntry {
+                record,
+                expires_at_unix,
+                inserted_seq,
+            },
+        );
+        self.cache_order.push_back((key, inserted_seq));
         // Compact stale overwritten entries from the queue head if the queue grows past 2x capacity.
         if self.cache_order.len() > MAX_DNS_CACHE_ENTRIES * 2 {
             self.cache_order.retain(|(k, seq)| {
@@ -519,14 +534,6 @@ impl EncryptedDnsResolver {
                     .is_some_and(|e| e.inserted_seq == *seq && e.expires_at_unix > now)
             });
         }
-        self.cache.insert(
-            key,
-            CachedDnsEntry {
-                record,
-                expires_at_unix,
-                inserted_seq,
-            },
-        );
         self.min_expires_at_unix = self.min_expires_at_unix.min(expires_at_unix);
     }
 
@@ -567,13 +574,21 @@ impl EncryptedDnsResolver {
         }
         let normalized = if let Some(rest) = ep.strip_prefix("https://") {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+            if authority.is_empty()
+                || authority.contains('@')
+                || authority.contains('%')
+                || (!authority.starts_with('[') && authority.find(':') != authority.rfind(':'))
+            {
                 return Err("Invalid DoH HTTPS endpoint authority".into());
             }
             ep.to_string()
         } else if let Some(rest) = ep.strip_prefix("quic://") {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+            if authority.is_empty()
+                || authority.contains('@')
+                || authority.contains('%')
+                || (!authority.starts_with('[') && authority.find(':') != authority.rfind(':'))
+            {
                 return Err("Invalid DoQ endpoint authority".into());
             }
             let host = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -1984,17 +1999,24 @@ fn execute_curl_https_doh(
     })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(wire_query)
-            .map_err(|e| format!("Failed writing DNS wire query to DoH transport: {}", e))?;
+        if let Err(e) = stdin.write_all(wire_query) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed writing DNS wire query to DoH transport: {}", e));
+        }
     }
 
     let mut body = Vec::with_capacity(512);
     if let Some(stdout) = child.stdout.take() {
-        stdout
+        if let Err(e) = stdout
             .take((MAX_DOH_RESPONSE_BYTES + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|e| format!("HTTPS DoH transport I/O error: {}", e))?;
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("HTTPS DoH transport I/O error: {}", e));
+        }
     }
     if body.len() > MAX_DOH_RESPONSE_BYTES {
         let _ = child.kill();
@@ -2186,10 +2208,14 @@ $resp.Close()
     let max_stdout_bytes = MAX_DOH_RESPONSE_BYTES * 2 + 64;
     let mut stdout_buf = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        stdout
+        if let Err(e) = stdout
             .take((max_stdout_bytes + 1) as u64)
             .read_to_end(&mut stdout_buf)
-            .map_err(|e| format!("Windows HTTPS DoH stdout I/O error: {}", e))?;
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Windows HTTPS DoH stdout I/O error: {}", e));
+        }
     }
     if stdout_buf.len() > max_stdout_bytes {
         let _ = child.kill();
@@ -2715,5 +2741,75 @@ mod tests {
         // 4. clear_cache resets min_expires_at_unix to u64::MAX
         assert_eq!(resolver.clear_cache(), MAX_DNS_CACHE_ENTRIES);
         assert_eq!(resolver.min_expires_at_unix, u64::MAX);
+    }
+
+    #[test]
+    fn test_zone01_dns_cache_fqdn_compaction_and_unbracketed_ipv6_ssrf() {
+        // 1. Unbracketed IPv6 SSRF hosts must be rejected (not truncated to `fe80` / `fc00`)
+        for bad_ep in [
+            "https://fe80::1/dns-query",
+            "https://fc00::1/dns-query",
+            "https://::1/dns-query",
+            "https://2606:4700:4700::1111/dns-query",
+            "https://[1.1.1.1]evil/dns-query",
+        ] {
+            let r = EncryptedDnsResolver::new(bad_ep);
+            assert!(
+                r.doh_endpoint_url().is_err(),
+                "expected Err for malformed/unbracketed IPv6 DoH endpoint {}",
+                bad_ep
+            );
+        }
+
+        // 2. insert_cached_record normalizes FQDN trailing dots and whitespace
+        let blocker = UBlockNetworkEngine::default();
+        let mut resolver = EncryptedDnsResolver::with_custom_transport(
+            "https://dns.mullvad.net/dns-query",
+            Box::new(|_, _| Err("should hit cache, not transport".into())),
+        );
+        resolver.insert_cached_record(EncryptedDnsRecord {
+            query_hostname: "  Example.COM. ".into(),
+            canonical_cname_chain: Vec::new(),
+            ipv4_addresses: vec!["93.184.216.34".into()],
+            ipv6_addresses: Vec::new(),
+            ech_config_base64: None,
+            ttl_seconds: 300,
+        });
+        assert!(matches!(
+            resolver.resolve_with_cname_unmasking("example.com", &blocker),
+            DnsResolutionOutcome::Resolved(_)
+        ));
+        // Empty/dot-only hostnames must be ignored
+        resolver.insert_cached_record(EncryptedDnsRecord {
+            query_hostname: " . ".into(),
+            canonical_cname_chain: Vec::new(),
+            ipv4_addresses: vec!["93.184.216.34".into()],
+            ipv6_addresses: Vec::new(),
+            ech_config_base64: None,
+            ttl_seconds: 300,
+        });
+        assert_eq!(resolver.cache.len(), 1);
+
+        // 3. Overwriting a key > 2*MAX_DNS_CACHE_ENTRIES times triggers cache_order compaction
+        // and MUST retain the newly inserted (key, seq) entry in cache_order.
+        let total_overwrites = MAX_DNS_CACHE_ENTRIES * 2 + 5;
+        for _ in 0..total_overwrites {
+            resolver.insert_cached_record(EncryptedDnsRecord {
+                query_hostname: "hot.example.test".into(),
+                canonical_cname_chain: Vec::new(),
+                ipv4_addresses: vec!["93.184.216.34".into()],
+                ipv6_addresses: Vec::new(),
+                ech_config_base64: None,
+                ttl_seconds: 300,
+            });
+        }
+        assert_eq!(resolver.cache.len(), 2);
+        assert!(
+            resolver
+                .cache_order
+                .iter()
+                .any(|(k, seq)| k == "hot.example.test" && *seq == resolver.cache_insert_seq),
+            "compaction must preserve the newly inserted entry in cache_order"
+        );
     }
 }

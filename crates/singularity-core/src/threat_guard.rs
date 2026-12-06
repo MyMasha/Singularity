@@ -610,11 +610,7 @@ fn canonicalize_threat_indicator(raw: &str) -> String {
     if lower.is_empty() {
         return String::new();
     }
-    let without_scheme = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .or_else(|| lower.strip_prefix("//"))
-        .unwrap_or(&lower);
+    let without_scheme = crate::blocker::strip_url_scheme(&lower);
     let without_frag = without_scheme.split('#').next().unwrap_or(without_scheme);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let normalized_slashes = if without_query.contains('\\') {
@@ -1031,13 +1027,13 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
             'υ' | 'Υ' => 'u',
             'χ' | 'Χ' => 'x',
             // Latin diacritics
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'ı' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ı' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
             other => other.to_ascii_lowercase(),
         };
         out.push(mapped);
@@ -1396,5 +1392,25 @@ mod tests {
         ));
         assert_eq!(guard.evaluate_url("https://amazon.com/"), ThreatVerdict::Safe);
         assert_eq!(guard.evaluate_url("https://aws.amazon.com/"), ThreatVerdict::Safe);
+    }
+
+    #[test]
+    fn test_zone01_non_http_schemes_and_uppercase_diacritics_homograph() {
+        let guard = ThreatGuard::default();
+        // ws://, wss://, ftp:// must strip scheme cleanly and match path-level threat indicators
+        assert!(matches!(
+            guard.evaluate_url("wss://testsafebrowsing.appspot.com/s/malware.html"),
+            ThreatVerdict::Malware { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_url("ftp://testsafebrowsing.appspot.com/s/phishing.html"),
+            ThreatVerdict::Phishing { .. }
+        ));
+        // Uppercase Latin diacritics fold to ASCII skeleton
+        assert_eq!(confusable_ascii_skeleton("Ápple.com"), "apple.com");
+        assert!(matches!(
+            guard.evaluate_url("https://Ápple.com/"),
+            ThreatVerdict::IdnHomograph { .. }
+        ));
     }
 }

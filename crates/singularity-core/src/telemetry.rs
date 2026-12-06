@@ -340,6 +340,9 @@ impl LogHistogram {
     }
 
     pub fn record(&mut self, value: u64) {
+        if self.counts.is_empty() {
+            return;
+        }
         let idx = Self::bucket_index(value).min(self.counts.len() - 1);
         self.counts[idx] = self.counts[idx].saturating_add(1);
         self.total_count = self.total_count.saturating_add(1);
@@ -375,20 +378,25 @@ impl LogHistogram {
     /// Computes approximate quantile `p` (`0.0..=1.0`, e.g. `0.50`, `0.95`, `0.99`),
     /// clamped within `[min, max]`.
     pub fn percentile(&self, p: f64) -> Option<u64> {
-        if self.total_count == 0 {
+        if self.total_count == 0 || p.is_nan() {
             return None;
         }
+        let (lo, hi) = if self.min_val <= self.max_val {
+            (self.min_val, self.max_val)
+        } else {
+            (self.max_val, self.min_val)
+        };
         let clamped_p = p.clamp(0.0, 1.0);
         let rank = ((clamped_p * self.total_count as f64).ceil() as u64).clamp(1, self.total_count);
         let mut cumulative = 0u64;
         for (idx, &c) in self.counts.iter().enumerate() {
             cumulative = cumulative.saturating_add(c);
             if cumulative >= rank {
-                let bound = self.upper_bounds[idx];
-                return Some(bound.clamp(self.min_val, self.max_val));
+                let bound = self.upper_bounds.get(idx).copied().unwrap_or(hi);
+                return Some(bound.clamp(lo, hi));
             }
         }
-        Some(self.max_val)
+        Some(hi)
     }
 
     /// Computes `(p50, p95, p99)` in a single pass over the histogram buckets,
@@ -397,6 +405,11 @@ impl LogHistogram {
         if self.total_count == 0 {
             return None;
         }
+        let (lo, hi) = if self.min_val <= self.max_val {
+            (self.min_val, self.max_val)
+        } else {
+            (self.max_val, self.min_val)
+        };
         let n = self.total_count as f64;
         let r50 = ((0.50 * n).ceil() as u64).clamp(1, self.total_count);
         let r95 = ((0.95 * n).ceil() as u64).clamp(1, self.total_count);
@@ -412,7 +425,12 @@ impl LogHistogram {
                 continue;
             }
             cumulative = cumulative.saturating_add(c);
-            let clamped = self.upper_bounds[idx].clamp(self.min_val, self.max_val);
+            let clamped = self
+                .upper_bounds
+                .get(idx)
+                .copied()
+                .unwrap_or(hi)
+                .clamp(lo, hi);
             if p50.is_none() && cumulative >= r50 {
                 p50 = Some(clamped);
             }
@@ -425,11 +443,7 @@ impl LogHistogram {
             }
         }
 
-        Some((
-            p50.unwrap_or(self.max_val),
-            p95.unwrap_or(self.max_val),
-            p99.unwrap_or(self.max_val),
-        ))
+        Some((p50.unwrap_or(hi), p95.unwrap_or(hi), p99.unwrap_or(hi)))
     }
 
     pub fn p50(&self) -> Option<u64> {
@@ -662,5 +676,41 @@ mod tests {
         assert_eq!(summary.p99, Some(expected.2));
         assert_eq!(summary.min, Some(0));
         assert_eq!(summary.max, Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_zone01_log_histogram_nan_percentile_and_malformed_deserialize_no_panic() {
+        let mut h = LogHistogram::new();
+        h.record(50);
+        assert_eq!(h.percentile(f64::NAN), None);
+        assert_eq!(h.percentile(f64::NEG_INFINITY), Some(50));
+        assert_eq!(h.percentile(f64::INFINITY), Some(50));
+
+        // Malformed deserialized LogHistogram with empty counts/upper_bounds & inverted min/max
+        let malformed_json = r#"{
+            "upper_bounds": [],
+            "counts": [],
+            "total_count": 5,
+            "sum": 100,
+            "min_val": 500,
+            "max_val": 10
+        }"#;
+        let mut bad: LogHistogram = serde_json::from_str(malformed_json).unwrap();
+        bad.record(42); // must not underflow/panic
+        assert_eq!(bad.percentile(0.5), Some(500));
+        assert_eq!(bad.quantiles_p50_p95_p99(), Some((500, 500, 500)));
+
+        // Mismatched lengths (counts longer than upper_bounds) must not OOB panic
+        let mismatch_json = r#"{
+            "upper_bounds": [10],
+            "counts": [0, 3],
+            "total_count": 3,
+            "sum": 60,
+            "min_val": 15,
+            "max_val": 25
+        }"#;
+        let mismatch: LogHistogram = serde_json::from_str(mismatch_json).unwrap();
+        assert_eq!(mismatch.percentile(0.5), Some(25));
+        assert_eq!(mismatch.quantiles_p50_p95_p99(), Some((25, 25, 25)));
     }
 }
