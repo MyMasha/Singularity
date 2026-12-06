@@ -560,15 +560,18 @@ pub(super) type ParsedCurlHttpResponse<'a> = (u16, Option<String>, Option<String
 #[cfg(not(target_os = "windows"))]
 pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpResponse<'_>> {
     let mut slice = raw;
-    loop {
+    for _ in 0..8 {
         let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
+        let header_block = String::from_utf8_lossy(&slice[..sep]);
         let body = &slice[sep + 4..];
 
         let mut lines = header_block.split("\r\n");
         let status_line = lines.next()?;
         let mut status_parts = status_line.split_whitespace();
-        let _http_ver = status_parts.next()?;
+        let http_ver = status_parts.next()?;
+        if http_ver.len() < 5 || !http_ver.as_bytes()[..5].eq_ignore_ascii_case(b"http/") {
+            return None;
+        }
         let code: u16 = status_parts.next()?.parse().ok()?;
 
         // Skip intermediate `100 Continue` or HTTP proxy `200 Connection established` tunnels
@@ -596,6 +599,7 @@ pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpRespo
         }
         return Some((code, location, content_type, body));
     }
+    None
 }
 
 pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
