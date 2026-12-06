@@ -238,30 +238,33 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
         });
     }
 
-    let mut output_chars: Vec<char> = Vec::with_capacity(effective_length);
+    let mut output_chars: zeroize::Zeroizing<Vec<u32>> =
+        zeroize::Zeroizing::new(Vec::with_capacity(effective_length));
 
     for _ in 0..req_upper {
-        output_chars.push(upper_pool[random_index_unbiased(upper_pool.len())]);
+        output_chars.push(upper_pool[random_index_unbiased(upper_pool.len())] as u32);
     }
     for _ in 0..req_lower {
-        output_chars.push(lower_pool[random_index_unbiased(lower_pool.len())]);
+        output_chars.push(lower_pool[random_index_unbiased(lower_pool.len())] as u32);
     }
     for _ in 0..req_digits {
-        output_chars.push(digit_pool[random_index_unbiased(digit_pool.len())]);
+        output_chars.push(digit_pool[random_index_unbiased(digit_pool.len())] as u32);
     }
     for _ in 0..req_symbols {
-        output_chars.push(symbol_pool[random_index_unbiased(symbol_pool.len())]);
+        output_chars.push(symbol_pool[random_index_unbiased(symbol_pool.len())] as u32);
     }
 
     while output_chars.len() < effective_length {
-        output_chars.push(combined_pool[random_index_unbiased(combined_pool.len())]);
+        output_chars.push(combined_pool[random_index_unbiased(combined_pool.len())] as u32);
     }
 
     fisher_yates_shuffle(&mut output_chars);
 
-    let value: String = output_chars.iter().collect();
-    // Scrub temporary char buffer
-    output_chars.fill('\0');
+    let value: String = output_chars
+        .iter()
+        .filter_map(|&cp| char::from_u32(cp))
+        .collect();
+    drop(output_chars);
 
     let entropy_bits = (effective_length as f64) * (combined_pool.len() as f64).log2();
     Ok(GeneratedSecret {

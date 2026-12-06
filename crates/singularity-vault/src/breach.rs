@@ -69,7 +69,8 @@ impl Default for OfflineBreachBloomFilter {
 
 impl OfflineBreachBloomFilter {
     pub fn new(bit_count: usize, k_hashes: u32) -> Self {
-        let words = bit_count.max(64).div_ceil(64);
+        let clamped_bits = bit_count.clamp(64, usize::MAX - 63);
+        let words = clamped_bits.div_ceil(64);
         Self {
             bits: vec![0u64; words],
             bit_count: words * 64,
@@ -157,12 +158,12 @@ pub fn parse_hibp_range_response(full_sha1_hex: &str, range_body: &str) -> u64 {
         return 0;
     };
 
-    let mut target_upper = [0u8; 35];
+    let mut target_upper = Zeroizing::new([0u8; 35]);
     for (dst, &src) in target_upper.iter_mut().zip(target_slice) {
         *dst = src.to_ascii_uppercase();
     }
 
-    let mut cand_upper = [0u8; 35];
+    let mut cand_upper = Zeroizing::new([0u8; 35]);
     let mut found_count: u64 = 0;
     for line in range_body.lines() {
         let trimmed = line.trim();
@@ -172,7 +173,7 @@ pub fn parse_hibp_range_response(full_sha1_hex: &str, range_body: &str) -> u64 {
                 for (dst, &src) in cand_upper.iter_mut().zip(suffix_bytes) {
                     *dst = src.to_ascii_uppercase();
                 }
-                if bool::from(cand_upper.ct_eq(&target_upper)) {
+                if bool::from(cand_upper.as_slice().ct_eq(target_upper.as_slice())) {
                     if let Ok(c) = count_str.trim().parse::<u64>() {
                         found_count = c;
                     }

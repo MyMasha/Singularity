@@ -305,6 +305,10 @@ impl SingularityVault {
                 self.unlocked_v2 = Some(v2);
                 self.active_dek = Some(DataEncryptionKey::generate());
                 self.dek_slots.clear();
+                if let Some(ref mut g) = self.reauth_guard {
+                    g.revoke();
+                }
+                self.reauth_guard = None;
                 Ok(count)
             }
         }
@@ -509,6 +513,10 @@ impl SingularityVault {
         self.vault_id = env.vault_id.clone();
         self.dek_slots = env.slots.clone();
         self.active_dek = Some(dek);
+        if let Some(ref mut g) = self.reauth_guard {
+            g.revoke();
+        }
+        self.reauth_guard = None;
         self.invalidate_v1_projection();
         self.unlocked_v2 = Some(payload);
         active_count
@@ -529,13 +537,7 @@ impl SingularityVault {
         pin: &[u8],
         device_pepper: &[u8; 32],
     ) -> Result<usize, VaultCryptoError> {
-        let slot_idx = env
-            .slots
-            .iter()
-            .position(|s| matches!(s.kind, DekSlotKind::PinCode { .. }))
-            .ok_or_else(|| VaultCryptoError::SlotNotFound("pin_code".into()))?;
-        let dek = env.slots[slot_idx].unwrap_pin_code_with_pepper(pin, device_pepper)?;
-        let payload = env.unseal_with_dek(&dek)?;
+        let (payload, dek) = env.unseal_with_pin_with_pepper(pin, device_pepper)?;
         Ok(self.install_unlocked_v2(env, payload, dek))
     }
 
@@ -612,7 +614,9 @@ impl SingularityVault {
             .unlocked_v2
             .as_mut()
             .ok_or_else(|| "Vault is locked".to_string())?;
+        let mut attachment_refs_changed = false;
         if let Some(existing) = v2.items.iter_mut().find(|i| i.id == item.id) {
+            attachment_refs_changed = existing.attachment_ids != item.attachment_ids;
             item.revision = existing.revision.saturating_add(1);
             item.updated_at_unix = now_unix;
             if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
@@ -639,6 +643,9 @@ impl SingularityVault {
             *existing = item;
         } else {
             v2.items.push(item);
+        }
+        if attachment_refs_changed {
+            v2.gc_orphaned_attachments();
         }
         v2.bump_revision(now_unix);
         self.invalidate_v1_projection();
@@ -2292,5 +2299,63 @@ mod tests {
         assert!(vault.match_for_uri("https://github.com/login").is_err());
         assert!(vault.assess_uri_phishing("https://github.com/login").is_err());
         assert!(vault.domain_index_cache.get().is_none());
+    }
+
+    #[test]
+    fn test_reauth_token_revoked_on_vault_unlock_and_upsert_gcs_removed_attachment() {
+        let now = 1_760_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+        let mut lp = LoginPayload::default();
+        lp.username = "alice".into();
+        lp.password = "StrongPass!2026".into();
+        vault
+            .upsert_item(
+                VaultItem::new("item-att", "Docs", VaultItemKind::Login(lp.clone()), now),
+                now,
+            )
+            .unwrap();
+        vault
+            .seal_and_attach_file(
+                "item-att",
+                "att-1",
+                "key.txt",
+                "text/plain",
+                b"secret-file-data",
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.v2_payload().unwrap().attachments.len(), 1);
+
+        // Upserting item-att without att-1 in attachment_ids must GC the orphaned attachment
+        let updated_item = VaultItem::new("item-att", "Docs", VaultItemKind::Login(lp), now + 5);
+        assert!(updated_item.attachment_ids.is_empty());
+        vault.upsert_item(updated_item, now + 5).unwrap();
+        assert!(vault.v2_payload().unwrap().attachments.is_empty());
+        assert!(vault.unseal_attachment("att-1").is_err());
+
+        // Step-up reauth token issued on an open vault must be revoked when unlocking another vault
+        let v1_export = vault.export_encrypted_vault(b"v1-master-pw").unwrap();
+        vault.setup_master_password_slot(b"v2-master-pw", now + 10).unwrap();
+        let v2_env = vault.seal_v2_envelope(now + 10).unwrap();
+
+        let tok_before_v2 = vault.issue_reauth_token(now + 20);
+        assert!(vault.verify_reauth_token(&tok_before_v2, now + 25));
+        vault
+            .unlock_v2_envelope_with_master_password(&v2_env, b"v2-master-pw")
+            .unwrap();
+        assert!(
+            !vault.verify_reauth_token(&tok_before_v2, now + 25),
+            "Reauth token must be revoked upon unlocking a V2 vault"
+        );
+
+        let tok_before_v1 = vault.issue_reauth_token(now + 30);
+        assert!(vault.verify_reauth_token(&tok_before_v1, now + 35));
+        vault
+            .import_and_unlock_vault(&v1_export, b"v1-master-pw")
+            .unwrap();
+        assert!(
+            !vault.verify_reauth_token(&tok_before_v1, now + 35),
+            "Reauth token must be revoked upon unlocking a V1 vault"
+        );
     }
 }

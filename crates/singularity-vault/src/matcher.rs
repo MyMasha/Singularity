@@ -233,6 +233,9 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
             return None;
         }
         let port = if let Some(p_str) = after_bracket.strip_prefix(':') {
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             Some(p_str.parse::<u16>().ok()?)
         } else if after_bracket.is_empty() {
             None
@@ -263,9 +266,11 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
     let is_ip = is_ipv4_host(&host) || is_ipv6_host(&host);
     if host.is_empty()
         || (!is_ip
-            && !host
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')))
+            && (host.starts_with('.')
+                || host.contains("..")
+                || !host
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'))))
     {
         return None;
     }
@@ -554,17 +559,31 @@ fn simple_regex_match_budgeted(
                     return false;
                 }
                 *remaining_steps -= 1;
-                if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-                    let start = chars[i];
-                    let end = chars[i + 2];
-                    if start <= end {
-                        ranges.push((start, end));
-                    }
-                    i += 3;
+                let ch_start = if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    chars[i]
                 } else {
-                    ranges.push((chars[i], chars[i]));
+                    chars[i]
+                };
+                if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                    i += 2;
+                    let ch_end = if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        chars[i]
+                    } else {
+                        chars[i]
+                    };
+                    if ch_start <= ch_end {
+                        ranges.push((ch_start, ch_end));
+                    }
+                    i += 1;
+                } else {
+                    ranges.push((ch_start, ch_start));
                     i += 1;
                 }
+            }
+            if i >= chars.len() || chars[i] != ']' {
+                return false;
             }
             Atom::Class(ranges, negated)
         } else {
@@ -1050,6 +1069,9 @@ pub(crate) fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<u
 pub fn decode_punycode_label(label: &str) -> Option<String> {
     let lower = label.to_ascii_lowercase();
     let encoded = lower.strip_prefix("xn--")?;
+    if encoded.is_empty() || encoded.len() > 255 {
+        return None;
+    }
 
     const BASE: u32 = 36;
     const TMIN: u32 = 1;
@@ -1057,15 +1079,17 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
     const SKEW: u32 = 38;
     const DAMP: u32 = 700;
 
-    let adapt = |mut delta: u32, num_points: u32, first_time: bool| -> u32 {
+    let adapt = |mut delta: u32, num_points: u32, first_time: bool| -> Option<u32> {
         delta = if first_time { delta / DAMP } else { delta / 2 };
-        delta += delta / num_points;
+        delta = delta.checked_add(delta / num_points)?;
         let mut k = 0u32;
         while delta > ((BASE - TMIN) * TMAX) / 2 {
             delta /= BASE - TMIN;
-            k += BASE;
+            k = k.checked_add(BASE)?;
         }
-        k + ((BASE - TMIN + 1) * delta) / (delta + SKEW)
+        let numer = (BASE - TMIN + 1).checked_mul(delta)?;
+        let denom = delta.checked_add(SKEW)?;
+        k.checked_add(numer / denom)
     };
 
     let mut output: Vec<char> = Vec::new();
@@ -1073,6 +1097,9 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
         Some(pos) => (&encoded[..pos], &encoded[pos + 1..]),
         None => ("", encoded),
     };
+    if delta_part.is_empty() {
+        return None;
+    }
     for ch in basic_part.chars() {
         if !ch.is_ascii() {
             return None;
@@ -1104,7 +1131,7 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
             i = i.checked_add(digit.checked_mul(w)?)?;
             let t = if k <= bias {
                 TMIN
-            } else if k >= bias + TMAX {
+            } else if k >= bias.saturating_add(TMAX) {
                 TMAX
             } else {
                 k - bias
@@ -1113,15 +1140,15 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
                 break;
             }
             w = w.checked_mul(BASE - t)?;
-            k += BASE;
+            k = k.checked_add(BASE)?;
         }
-        let out_len = (output.len() + 1) as u32;
-        bias = adapt(i - old_i, out_len, old_i == 0);
+        let out_len = u32::try_from(output.len().checked_add(1)?).ok()?;
+        bias = adapt(i.checked_sub(old_i)?, out_len, old_i == 0)?;
         n = n.checked_add(i / out_len)?;
         i %= out_len;
         let ch = char::from_u32(n)?;
         output.insert(i as usize, ch);
-        i += 1;
+        i = i.checked_add(1)?;
     }
 
     Some(output.into_iter().collect())
@@ -2267,7 +2294,7 @@ pub fn fuzzy_search_items<'a>(
                 all_tokens_matched = false;
                 break;
             }
-            total_score += best_tok_score;
+            total_score = total_score.saturating_add(best_tok_score);
             if let Some((label, bit)) = best_field {
                 let mask_bit = 1u16 << bit;
                 if (matched_mask & mask_bit) == 0 {
@@ -2280,7 +2307,7 @@ pub fn fuzzy_search_items<'a>(
 
         if all_tokens_matched {
             if item.favorite {
-                total_score += 15;
+                total_score = total_score.saturating_add(15);
             }
             hits.push(FuzzySearchHit {
                 item,
@@ -2978,5 +3005,38 @@ mod tests {
             m_idx.iter().map(|r| (&r.item.id, r.score)).collect::<Vec<_>>(),
             m_ref.iter().map(|r| (&r.item.id, r.score)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_matcher_edge_cases_malformed_hosts_regex_class_and_punycode() {
+        // Signed IPv6 port and malformed leading/consecutive dot hosts must be rejected
+        assert!(parse_uri_components("https://[::1]:+443/app").is_none());
+        assert!(parse_uri_components("https://.github.com/login").is_none());
+        assert!(parse_uri_components("https://..github.com/login").is_none());
+        assert!(parse_uri_components("https://sub..github.com/login").is_none());
+        assert!(!matches_uri_rule(
+            "https://github.com",
+            UriMatchRule::BaseDomain,
+            "https://..github.com/login"
+        ));
+
+        // Unterminated character class must fail closed; escaped \] inside class must work
+        assert!(!matches_uri_rule(
+            "^https://example\\.com/[abc",
+            UriMatchRule::GlobRegex,
+            "https://example.com/a"
+        ));
+        assert!(matches_uri_rule(
+            r"^https://example\.com/[a\]b]+$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/a]b"
+        ));
+
+        // RFC 3492 Punycode empty delta / empty payload / huge label must return None
+        assert_eq!(decode_punycode_label("xn--"), None);
+        assert_eq!(decode_punycode_label("xn---"), None);
+        assert_eq!(decode_punycode_label("xn--paypal-"), None);
+        let huge = format!("xn--{}", "a".repeat(300));
+        assert_eq!(decode_punycode_label(&huge), None);
     }
 }

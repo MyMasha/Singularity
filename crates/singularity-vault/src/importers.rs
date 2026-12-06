@@ -9,7 +9,7 @@ use crate::crypto::{
 use crate::cxf::{deserialize_cxf_json, import_cxf_to_vault_parts};
 use crate::format::{
     estimate_v2_payload_json_capacity, CardPayload, CustomField, CustomFieldKind, IdentityPayload,
-    LoginPayload, SecureNotePayload, VaultFolder, VaultItem, VaultItemKind,
+    LoginPayload, SecureNotePayload, VaultFolder, VaultItem, VaultItemKind, VaultPlaintextPayload,
     VaultPlaintextPayloadV2,
 };
 use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SINGULARITY_ENCRYPTED_EXPORT_MAGIC: &str =
     "SINGULARITY-EXPORT-ENCRYPTED-V1-XCHACHA20-POLY1305";
@@ -563,6 +563,17 @@ fn get_col<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&str])
     ""
 }
 
+fn get_col_raw<'a>(row: &'a [String], cols: &HashMap<String, usize>, names: &[&str]) -> &'a str {
+    for &n in names {
+        if let Some(&idx) = cols.get(n) {
+            if let Some(val) = row.get(idx) {
+                return val.as_str();
+            }
+        }
+    }
+    ""
+}
+
 fn apply_totp_str(login: &mut LoginPayload, raw_totp: &str, warnings: &mut Vec<String>) {
     let trimmed = raw_totp.trim();
     if trimmed.is_empty() {
@@ -579,7 +590,8 @@ fn apply_totp_str(login: &mut LoginPayload, raw_totp: &str, warnings: &mut Vec<S
             }
             Err(e) => warnings.push(format!("Skipped malformed otpauth URI: {}", e)),
         }
-    } else if decode_base32_secret(trimmed).is_ok() {
+    } else if let Ok(mut decoded) = decode_base32_secret(trimmed) {
+        decoded.zeroize();
         login.totp_secret_base32 = Some(trimmed.to_ascii_uppercase());
     } else {
         warnings.push("Skipped invalid non-Base32 TOTP secret".into());
@@ -686,7 +698,7 @@ fn parse_csv_bundle_from_rows(
                 let name = get_col(row, &cols, &["name", "title"]);
                 let url = get_col(row, &cols, &["url", "origin"]);
                 let user = get_col(row, &cols, &["username"]);
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let note = get_col(row, &cols, &["note", "notes"]);
                 let totp = get_col(row, &cols, &["totp"]);
                 let folder = get_col(row, &cols, &["folder"]);
@@ -716,7 +728,7 @@ fn parse_csv_bundle_from_rows(
             ImportFormat::FirefoxCsv => {
                 let url = get_col(row, &cols, &["url"]);
                 let user = get_col(row, &cols, &["username"]);
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 items.push(make_login_item(
                     LoginImportSpec {
                         idx,
@@ -762,7 +774,7 @@ fn parse_csv_bundle_from_rows(
                 } else {
                     let uri = get_col(row, &cols, &["login_uri"]);
                     let user = get_col(row, &cols, &["login_username"]);
-                    let pass = get_col(row, &cols, &["login_password"]);
+                    let pass = get_col_raw(row, &cols, &["login_password"]);
                     let totp = get_col(row, &cols, &["login_totp"]);
                     let mut it = make_login_item(
                         LoginImportSpec {
@@ -797,7 +809,7 @@ fn parse_csv_bundle_from_rows(
                 let title = get_col(row, &cols, &["title"]);
                 let url = get_col(row, &cols, &["url", "website"]);
                 let user = get_col(row, &cols, &["username"]);
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let totp = get_col(row, &cols, &["otpauth", "one-time password"]);
                 let notes = get_col(row, &cols, &["notes"]);
                 let fav = matches!(
@@ -837,7 +849,7 @@ fn parse_csv_bundle_from_rows(
                 let title = get_col(row, &cols, &["title", "account"]);
                 let url = get_col(row, &cols, &["url", "web site"]);
                 let user = get_col(row, &cols, &["username", "login name"]);
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let totp = get_col(row, &cols, &["totp"]);
                 let notes = get_col(row, &cols, &["notes", "comments"]);
                 items.push(make_login_item(
@@ -868,7 +880,7 @@ fn parse_csv_bundle_from_rows(
                         u
                     }
                 };
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let totp = get_col(row, &cols, &["totp"]);
                 let note = get_col(row, &cols, &["note"]);
                 let vault = get_col(row, &cols, &["vault"]);
@@ -902,7 +914,7 @@ fn parse_csv_bundle_from_rows(
                         get_col(row, &cols, &["username2", "username3"])
                     }
                 };
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let totp = get_col(row, &cols, &["otpsecret"]);
                 let note = get_col(row, &cols, &["note"]);
                 let cat = get_col(row, &cols, &["category"]);
@@ -929,7 +941,7 @@ fn parse_csv_bundle_from_rows(
                 let url = get_col(row, &cols, &["url"]);
                 let name = get_col(row, &cols, &["name"]);
                 let user = get_col(row, &cols, &["username"]);
-                let pass = get_col(row, &cols, &["password"]);
+                let pass = get_col_raw(row, &cols, &["password"]);
                 let totp = get_col(row, &cols, &["totp"]);
                 let extra = get_col(row, &cols, &["extra"]);
                 let group = get_col(row, &cols, &["grouping"]);
@@ -993,8 +1005,14 @@ fn parse_csv_bundle(
 }
 
 fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
+    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
     let root: Value =
-        serde_json::from_str(input).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        serde_json::from_str(cleaned).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+    if root.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(ImportError::InvalidJson(
+            "Encrypted Bitwarden JSON export must be decrypted before import".into(),
+        ));
+    }
     let mut folders = Vec::new();
     let mut items = Vec::new();
     let mut warnings = Vec::new();
@@ -1026,6 +1044,7 @@ fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Impo
         let id = raw
             .get("id")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("bw-json-{}", idx + 1));
         let name = raw
@@ -1042,6 +1061,7 @@ fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Impo
         let folder_id = raw
             .get("folderId")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(String::from);
         let bw_type = raw.get("type").and_then(|v| v.as_u64()).unwrap_or(1);
 
@@ -1102,13 +1122,19 @@ fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Impo
                 };
                 let exp_month = c
                     .and_then(|v| v.get("expMonth"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<u8>().ok())
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.trim().parse::<u8>().ok())
+                            .or_else(|| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    })
                     .unwrap_or(0);
                 let exp_year = c
                     .and_then(|v| v.get("expYear"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<u16>().ok())
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                    })
                     .unwrap_or(0);
                 VaultItemKind::Card(CardPayload {
                     cardholder_name: c
@@ -1209,8 +1235,9 @@ fn parse_bitwarden_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Impo
 }
 
 fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
+    let cleaned = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
     let root: Value =
-        serde_json::from_str(input).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        serde_json::from_str(cleaned).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     let vaults = root
         .get("vaults")
         .and_then(|v| v.as_object())
@@ -1236,6 +1263,7 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
             let item_id = raw
                 .get("itemId")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| format!("proton-{}-{}", vault_id, idx + 1));
             let data = raw.get("data").unwrap_or(raw);
@@ -1266,8 +1294,8 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
                         .to_string();
                     let brand = detect_card_brand(&number);
                     let exp = content.get("expirationDate").and_then(|v| v.as_str()).unwrap_or("");
-                    let (exp_year, exp_month) = if let Some((y, m)) = exp.split_once('-') {
-                        (y.parse().unwrap_or(0), m.parse().unwrap_or(0))
+                    let (exp_year, exp_month) = if let Some((y, m)) = exp.trim().split_once('-') {
+                        (y.trim().parse().unwrap_or(0), m.trim().parse().unwrap_or(0))
                     } else {
                         (0, 0)
                     };
@@ -1292,12 +1320,19 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
                     })
                 }
                 _ => {
-                    let username = content
+                    let item_email = content
                         .get("itemEmail")
-                        .or_else(|| content.get("username"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .unwrap_or("");
+                    let username_field = content
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let username = if !item_email.is_empty() {
+                        item_email.to_string()
+                    } else {
+                        username_field.to_string()
+                    };
                     let password = content
                         .get("password")
                         .and_then(|v| v.as_str())
@@ -1339,7 +1374,7 @@ fn parse_protonpass_json(input: &str, now_unix: u64) -> Result<ParsedBundle, Imp
     })
 }
 
-fn parse_singularity_json(input: &str) -> Result<ParsedBundle, ImportError> {
+fn parse_singularity_json(input: &str, now_unix: u64) -> Result<ParsedBundle, ImportError> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim();
     let probe: ImportJsonProbe<'_> =
         serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
@@ -1356,7 +1391,13 @@ fn parse_singularity_json(input: &str) -> Result<ParsedBundle, ImportError> {
         ));
     }
     let payload: VaultPlaintextPayloadV2 =
-        serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+        if probe.credentials.is_array() && !probe.items.is_present() {
+            let v1: VaultPlaintextPayload = serde_json::from_str(trimmed)
+                .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
+            VaultPlaintextPayloadV2::from_v1(&v1, now_unix)
+        } else {
+            serde_json::from_str(trimmed).map_err(|e| ImportError::InvalidJson(e.to_string()))?
+        };
     Ok(ParsedBundle {
         items: payload.items,
         folders: payload.folders,
@@ -1381,7 +1422,7 @@ fn parse_bundle(
         | ImportFormat::LastPassCsv => parse_csv_bundle(format, input, now_unix),
         ImportFormat::BitwardenJson => parse_bitwarden_json(input, now_unix),
         ImportFormat::ProtonPassJson => parse_protonpass_json(input, now_unix),
-        ImportFormat::SingularityJson => parse_singularity_json(input),
+        ImportFormat::SingularityJson => parse_singularity_json(input, now_unix),
         ImportFormat::FidoCxf => {
             let doc = deserialize_cxf_json(input)
                 .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
@@ -1513,7 +1554,7 @@ pub fn preview_import(
             }
             if trimmed.starts_with('{') {
                 let f = detect_json_import_format(trimmed)?;
-                let b = parse_bundle(f, input, now_unix)?;
+                let b = parse_bundle(f, trimmed, now_unix)?;
                 (f, b)
             } else {
                 // Single-pass CSV: parse once, detect format from header row, convert rows directly
@@ -1667,20 +1708,34 @@ pub fn apply_import_atomic(
             ConflictResolution::Overwrite => {
                 if let Some(&existing_idx) = item_idx_by_id.get(&conflict.existing_item_id) {
                     let existing = &mut payload.items[existing_idx];
-                    // Preserve password history when overwriting a Login item without cloning secrets
+                    // Preserve password history & linked passkey_ids when overwriting a Login item
                     if let (
                         VaultItemKind::Login(ref mut ex_login),
                         VaultItemKind::Login(ref mut inc_login),
                     ) = (&mut existing.kind, &mut incoming.kind)
                     {
+                        let password_changed = ex_login.password != inc_login.password;
+                        let mut merged_passkey_ids = std::mem::take(&mut ex_login.passkey_ids);
+                        for pk_id in std::mem::take(&mut inc_login.passkey_ids) {
+                            if !merged_passkey_ids.contains(&pk_id) {
+                                merged_passkey_ids.push(pk_id);
+                            }
+                        }
+                        inc_login.passkey_ids = merged_passkey_ids;
+
                         let new_pw = std::mem::take(&mut inc_login.password);
                         inc_login.password_history = std::mem::take(&mut ex_login.password_history);
                         inc_login.password = std::mem::take(&mut ex_login.password);
                         inc_login.update_password(new_pw, now_unix);
                         existing.kind = incoming.kind;
-                        existing.password_updated_at_unix = Some(now_unix);
+                        if password_changed {
+                            existing.password_updated_at_unix = Some(now_unix);
+                        }
                     } else {
                         existing.kind = incoming.kind;
+                    }
+                    if incoming.folder_id.is_some() {
+                        existing.folder_id = incoming.folder_id;
                     }
                     existing.name = incoming.name;
                     existing.updated_at_unix = now_unix;
@@ -1771,7 +1826,7 @@ pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
             .unwrap_or("")
             .to_string();
         let fav = if item.favorite { "1" } else { "0" }.to_string();
-        let row = vec![
+        let mut row = vec![
             item.name.clone(),
             url,
             l.username.clone(),
@@ -1782,6 +1837,9 @@ pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
             l.notes.clone(),
         ];
         lines.push(encode_csv_row_rfc4180(&row));
+        for field in &mut row {
+            field.zeroize();
+        }
     }
 
     lines.join("\n")
@@ -1860,7 +1918,11 @@ pub fn import_from_encrypted_json(
     encrypted_json: &str,
     export_password: &[u8],
 ) -> Result<VaultPlaintextPayloadV2, ImportError> {
-    let env: EncryptedJsonExportEnvelope = serde_json::from_str(encrypted_json)
+    let cleaned = encrypted_json
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(encrypted_json)
+        .trim();
+    let env: EncryptedJsonExportEnvelope = serde_json::from_str(cleaned)
         .map_err(|e| ImportError::InvalidJson(e.to_string()))?;
     if env.magic != SINGULARITY_ENCRYPTED_EXPORT_MAGIC {
         return Err(VaultCryptoError::UnsupportedVersion(env.magic).into());
@@ -2451,5 +2513,94 @@ Proton,https://proton.me,alice@proton.me,proton-secret,mail";
             unseal_attachment_chunks(&dek, &dec.attachments[0]).unwrap(),
             attachment_blob
         );
+    }
+
+    #[test]
+    fn test_importer_edge_cases_bom_v1_encrypted_bw_csv_spaces_proton_and_overwrite() {
+        // 1. BOM-prefixed Bitwarden JSON (with numeric expMonth/expYear) and ProtonPass JSON (with empty itemEmail)
+        let bom_bw = "\u{FEFF}{\"items\":[{\"id\":\"\",\"type\":3,\"name\":\"Card\",\"card\":{\"number\":\"4242424242424242\",\"expMonth\":12,\"expYear\":2029,\"code\":\"123\"}}]}";
+        let bw_prev = preview_import(&[], bom_bw, None, 1_000).unwrap();
+        assert_eq!(bw_prev.format, ImportFormat::BitwardenJson);
+        assert_eq!(bw_prev.new_items.len(), 1);
+        assert!(!bw_prev.new_items[0].id.is_empty());
+        if let VaultItemKind::Card(ref c) = bw_prev.new_items[0].kind {
+            assert_eq!(c.exp_month, 12);
+            assert_eq!(c.exp_year, 2029);
+        } else {
+            panic!("Expected Card item");
+        }
+
+        let bom_pp = "\u{FEFF}{\"vaults\":{\"v1\":{\"name\":\"Personal\",\"items\":[{\"itemId\":\"\",\"data\":{\"type\":\"login\",\"metadata\":{\"name\":\"Forum\"},\"content\":{\"itemEmail\":\"\",\"username\":\"alice_handle\",\"password\":\"Sec!1\",\"urls\":[\"https://forum.example\"]}}}]}}}";
+        let pp_prev = preview_import(&[], bom_pp, None, 1_000).unwrap();
+        assert_eq!(pp_prev.format, ImportFormat::ProtonPassJson);
+        assert_eq!(pp_prev.new_items.len(), 1);
+        if let VaultItemKind::Login(ref l) = pp_prev.new_items[0].kind {
+            assert_eq!(l.username, "alice_handle");
+        } else {
+            panic!("Expected Login item");
+        }
+
+        // 2. Encrypted Bitwarden JSON must be rejected instead of importing ciphertext strings
+        let enc_bw = r#"{"encrypted":true,"items":[{"id":"1","type":1,"name":"2.abc|def","login":{"username":"2.u","password":"2.p"}}]}"#;
+        assert!(matches!(
+            preview_import(&[], enc_bw, None, 1_000),
+            Err(ImportError::InvalidJson(_))
+        ));
+
+        // 3. Legacy V1 plaintext Singularity JSON ("credentials") must import credentials instead of dropping them
+        let v1_json = r#"{"schema_version":"V1","credentials":[{"id":"c1","origin_url":"https://legacy.example","username":"bob","password_secret":"LegacyPw!9","totp_secret_base32":null,"totp_algorithm":"Sha1","totp_digits":6,"totp_period_sec":30,"notes":"hi"}],"passkeys":[]}"#;
+        let v1_prev = preview_import(&[], v1_json, None, 1_000).unwrap();
+        assert_eq!(v1_prev.format, ImportFormat::SingularityJson);
+        assert_eq!(v1_prev.new_items.len(), 1);
+        if let VaultItemKind::Login(ref l) = v1_prev.new_items[0].kind {
+            assert_eq!(l.password, "LegacyPw!9");
+        } else {
+            panic!("Expected Login item from V1 credentials");
+        }
+
+        // 4. CSV password with leading/trailing spaces must be preserved verbatim
+        let csv_spaces = "name,url,username,password,note\nSpaced,https://spaced.example,alice,\"  pass with spaces  \",note\n";
+        let sp_prev = preview_import(&[], csv_spaces, None, 1_000).unwrap();
+        if let VaultItemKind::Login(ref l) = sp_prev.new_items[0].kind {
+            assert_eq!(l.password, "  pass with spaces  ");
+        } else {
+            panic!("Expected Login item");
+        }
+
+        // 5. Overwrite must preserve passkey_ids, keep password_updated_at_unix if password unchanged, and apply remapped folder_id
+        let mut vault = VaultPlaintextPayloadV2::default();
+        let mut ex_login = LoginPayload::default();
+        ex_login.username = "alice".into();
+        ex_login.password = "SameSecret!1".into();
+        ex_login.uris = vec![VaultUriEntry::base_domain("https://github.com")];
+        ex_login.passkey_ids = vec!["pk-linked-1".into()];
+        let ex_item = VaultItem::new("gh-1", "GitHub", VaultItemKind::Login(ex_login), 1_000);
+        vault.items.push(ex_item);
+
+        let csv_meta_update =
+            "name,url,username,password,folder,note\nGitHub,https://github.com,alice,SameSecret!1,Work,updated note\n";
+        let ow_prev = preview_import(&vault.items, csv_meta_update, None, 2_000).unwrap();
+        assert_eq!(ow_prev.conflicts.len(), 1);
+        let res = apply_import_atomic(&mut vault, ow_prev, ConflictResolution::Overwrite, 2_000);
+        assert_eq!(res.overwritten, 1);
+        assert_eq!(vault.items[0].password_updated_at_unix, Some(1_000));
+        assert!(vault.items[0].folder_id.is_some());
+        if let VaultItemKind::Login(ref l) = vault.items[0].kind {
+            assert_eq!(l.passkey_ids, vec!["pk-linked-1".to_string()]);
+            assert_eq!(l.notes, "updated note");
+        } else {
+            panic!("Expected Login item");
+        }
+
+        // 6. BOM-prefixed encrypted JSON export must decrypt cleanly
+        let fast_kdf = Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let enc_json = export_to_encrypted_json(&vault, b"pw", fast_kdf, 3_000).unwrap();
+        let bom_enc = format!("\u{FEFF}{}", enc_json);
+        let dec = import_from_encrypted_json(&bom_enc, b"pw").unwrap();
+        assert_eq!(dec.items.len(), 1);
     }
 }

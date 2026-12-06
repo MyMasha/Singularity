@@ -629,6 +629,7 @@ pub fn import_cxf_to_vault_parts(
             let mut card: Option<&CxfCreditCardCredential> = None;
             let mut addr: Option<&CxfAddressCredential> = None;
             let mut item_passkeys: Vec<String> = Vec::new();
+            let passkeys_start = passkeys.len();
 
             for cred in &cxf_item.credentials {
                 match cred {
@@ -718,8 +719,8 @@ pub fn import_cxf_to_vault_parts(
                 }))
             } else if let Some(a) = addr {
                 let (first, last) = match a.full_name.trim().split_once(' ') {
-                    Some((f, l)) => (f.to_string(), l.to_string()),
-                    None => (a.full_name.clone(), String::new()),
+                    Some((f, l)) => (f.to_string(), l.trim().to_string()),
+                    None => (a.full_name.trim().to_string(), String::new()),
                 };
                 let mut idp = IdentityPayload::default();
                 idp.first_name = first;
@@ -770,6 +771,11 @@ pub fn import_cxf_to_vault_parts(
                 item.tags = cxf_item.tags.clone();
                 item.folder_id = item_folder_map.get(&cxf_item.id).cloned();
                 items.push(item);
+            } else {
+                // Standalone passkey CXF item has no VaultItem counterpart; avoid dangling linked_item_id
+                for pk in &mut passkeys[passkeys_start..] {
+                    pk.linked_item_id = None;
+                }
             }
         }
     }
@@ -780,12 +786,12 @@ pub fn import_cxf_to_vault_parts(
 fn parse_cxf_expiry(expiry: &str) -> (u16, u8) {
     let trimmed = expiry.trim();
     if let Some((y, m)) = trimmed.split_once('-') {
-        if let (Ok(yv), Ok(mv)) = (y.parse::<u16>(), m.parse::<u8>()) {
+        if let (Ok(yv), Ok(mv)) = (y.trim().parse::<u16>(), m.trim().parse::<u8>()) {
             return (yv, mv);
         }
     }
     if let Some((m, y)) = trimmed.split_once('/') {
-        if let (Ok(mv), Ok(yv)) = (m.parse::<u8>(), y.parse::<u16>()) {
+        if let (Ok(mv), Ok(yv)) = (m.trim().parse::<u8>(), y.trim().parse::<u16>()) {
             let full_y = if yv < 100 { 2000 + yv } else { yv };
             return (full_y, mv);
         }
@@ -798,8 +804,9 @@ pub fn serialize_cxf_json(doc: &CxfExportDocument) -> Result<String, CxfError> {
 }
 
 pub fn deserialize_cxf_json(json: &str) -> Result<CxfExportDocument, CxfError> {
+    let cleaned = json.strip_prefix('\u{FEFF}').unwrap_or(json).trim();
     let doc: CxfExportDocument =
-        serde_json::from_str(json).map_err(|e| CxfError::Json(e.to_string()))?;
+        serde_json::from_str(cleaned).map_err(|e| CxfError::Json(e.to_string()))?;
     if doc.version.major != 1 {
         return Err(CxfError::UnsupportedVersion {
             major: doc.version.major,
@@ -1015,8 +1022,15 @@ impl CxpEncryptedEnvelope {
             &xnonce,
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        serde_json::from_slice::<CxfExportDocument>(&buf)
-            .map_err(|e| CxfError::Json(e.to_string()))
+        let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
+            .map_err(|e| CxfError::Json(e.to_string()))?;
+        if doc.version.major != 1 {
+            return Err(CxfError::UnsupportedVersion {
+                major: doc.version.major,
+                minor: doc.version.minor,
+            });
+        }
+        Ok(doc)
     }
 
     /// Unseals an X25519-protected CXP envelope using the recipient's 32-byte private key.
@@ -1063,8 +1077,15 @@ impl CxpEncryptedEnvelope {
             &xnonce,
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
-        serde_json::from_slice::<CxfExportDocument>(&buf)
-            .map_err(|e| CxfError::Json(e.to_string()))
+        let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
+            .map_err(|e| CxfError::Json(e.to_string()))?;
+        if doc.version.major != 1 {
+            return Err(CxfError::UnsupportedVersion {
+                major: doc.version.major,
+                minor: doc.version.minor,
+            });
+        }
+        Ok(doc)
     }
 }
 
@@ -1308,5 +1329,43 @@ mod tests {
             re_folders.iter().find(|f| f.id == "f-grand").unwrap().parent_id.as_deref(),
             Some("f-child-a")
         );
+    }
+
+    #[test]
+    fn test_cxf_standalone_passkey_unlinked_bom_and_cxp_version_check() {
+        let mut payload = VaultPlaintextPayloadV2::default();
+        let solo_pk = StoredPasskeyCredential::enroll_new("solo.example", "alice");
+        payload.passkeys.push(solo_pk);
+
+        let doc = export_vault_to_cxf(&payload, "alice@solo.example", 1_000);
+        let bom_json = format!("\u{FEFF}{}", serialize_cxf_json(&doc).unwrap());
+        let parsed = deserialize_cxf_json(&bom_json).expect("BOM-prefixed CXF JSON must parse");
+        let (items, _folders, passkeys) = import_cxf_to_vault_parts(&parsed, 2_000);
+        assert!(items.is_empty());
+        assert_eq!(passkeys.len(), 1);
+        assert_eq!(
+            passkeys[0].linked_item_id, None,
+            "Standalone CXF passkey must not retain a dangling linked_item_id"
+        );
+
+        // CXP unseal must reject documents with unsupported major version != 1
+        let mut v2_doc = doc;
+        v2_doc.version = CxfVersion { major: 2, minor: 0 };
+        let fast_kdf = Argon2idConfig {
+            memory_kib: 4096,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let env_pwd = CxpEncryptedEnvelope::seal_with_password(&v2_doc, b"secret", fast_kdf).unwrap();
+        assert!(matches!(
+            env_pwd.unseal_with_password(b"secret"),
+            Err(CxfError::UnsupportedVersion { major: 2, minor: 0 })
+        ));
+        let kp = SendX25519Keypair::generate();
+        let env_x = CxpEncryptedEnvelope::seal_with_x25519(&v2_doc, kp.public_key_bytes()).unwrap();
+        assert!(matches!(
+            env_x.unseal_with_x25519(kp.secret_key_bytes()),
+            Err(CxfError::UnsupportedVersion { major: 2, minor: 0 })
+        ));
     }
 }
