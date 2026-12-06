@@ -503,7 +503,6 @@
     priv_cookies_title: "Cookies stockés par site (métadonnées uniquement)",
     priv_cookies_desc: "Consultez le nombre de cookies et les attributs par domaine sans jamais exposer leurs valeurs.",
     priv_cookies_search_ph: "Filtrer par domaine (ex. github.com)...",
-    btn_refresh: "Actualiser",
     cd_btn_open: "Effacer les données...",
     cd_title: "Effacer les données de navigation",
     cd_sub: "Choisissez la plage temporelle et les catégories de données à supprimer de Singularity.",
@@ -526,7 +525,6 @@
     cd_chk_tokens: "Jetons de session chiffrés (.singularity)",
     cd_chk_tokens_desc: "Supprime les sauvegardes chiffrées de session dans Roaming.",
     cd_btn_confirm: "Effacer les données",
-    btn_cancel: "Annuler",
     sh_perms_section_title: "Permissions des sites",
     sh_perms_title: "Permissions par site",
     sh_perms_desc: "Gérez l'accès à la caméra, au micro, aux notifications, à la géolocalisation, au presse-papiers et à l'autoplay par site.",
@@ -3770,7 +3768,7 @@
             tab_id: curTab.id,
             url: "",
             web_visible: false,
-            overlay_open: anyModalOpen()
+            overlay_open: anyOverlayActive()
           });
           showBlockedNavigationState(targetUrl, verdict.reason);
           return;
@@ -4246,16 +4244,19 @@
     if (!rawUrl) return;
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
     const resolvedTabId = targetTabId || (getActiveTab() ? getActiveTab().id : activeTabId);
+    const tabAtStart = tabs.find(t => t.id === resolvedTabId);
+    if (!tabAtStart) return;
+    const myNavSeq = (tabAtStart._navSeq = (tabAtStart._navSeq || 0) + 1);
 
     const verdict = await checkNavigationAllowed(rawUrl);
+    const tab = tabs.find(t => t.id === resolvedTabId);
+    if (!tab || tab._navSeq !== myNavSeq) return;
     if (!verdict.allowed) {
       showBlockedNavigationState(rawUrl, verdict.reason);
       return;
     }
     const finalUrl = verdict.url;
 
-    const tab = tabs.find(t => t.id === resolvedTabId);
-    if (!tab) return;
     if (normalizeUrlNoTime(tab.url) !== normalizeUrlNoTime(finalUrl)) {
       releaseLocalImageForTab(tab);
       tab.mediaTimeSec = 0;
@@ -5901,21 +5902,24 @@
   }
 
   async function finishOnboarding() {
-    await apiPost("/api/profile/complete_onboarding", {
-      language: currentLang,
-      engine: onboardEngine,
-      theme_id: activeThemeId,
-      surface_mode: activeSurfaceMode,
-      tab_unload_mode: tabUnloadMode,
-      tab_unload_custom_minutes: tabUnloadCustomMinutes
-    });
+    try {
+      await apiPost("/api/profile/complete_onboarding", {
+        language: currentLang,
+        engine: onboardEngine,
+        theme_id: activeThemeId,
+        surface_mode: activeSurfaceMode,
+        tab_unload_mode: tabUnloadMode,
+        tab_unload_custom_minutes: tabUnloadCustomMinutes
+      });
+    } catch (_) {}
     tutorialMandatoryLock = false;
-    document.getElementById("onboarding-overlay").classList.remove("open");
+    const obEl = document.getElementById("onboarding-overlay");
+    if (obEl) obEl.classList.remove("open");
     const se = document.getElementById("search-engine");
     const ge = document.getElementById("gen-engine-select");
     if (se) { se.value = onboardEngine; if (window.__sgRefreshSelect) window.__sgRefreshSelect(se); }
     if (ge) { ge.value = onboardEngine; if (window.__sgRefreshSelect) window.__sgRefreshSelect(ge); }
-    sendNativeIpc({ cmd: "set_overlay", open: false });
+    sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive() });
     syncViewportToActiveTab("activate");
     showToast(L("Welcome to Singularity! Preferences saved", "Bienvenue sur Singularity ! Configuration enregistrée"));
   }
@@ -5988,7 +5992,7 @@
   function closeCrashReportModal() {
     const modal = document.getElementById("crash-report-modal");
     if (modal) modal.classList.remove("open");
-    sendNativeIpc({ cmd: "set_overlay", open: false });
+    sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive() });
     syncViewportToActiveTab("activate");
   }
 
@@ -6664,7 +6668,7 @@
       !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.repeat
       && (code === "Space" || e.key === " ")
       && document.body.classList.contains("bar-only")
-      && !anyModalOpen()
+      && !anyOverlayActive()
       && hasNativeIpc()
     ) {
       const ae = document.activeElement;
@@ -7145,22 +7149,28 @@
           btn.addEventListener("click", async () => {
             btn.disabled = true;
             btn.textContent = L("Importing...", "Import...");
-            const r = await apiPost("/api/extensions/install_local", { path: ext.source_dir, id: ext.id });
-            const out = await r.json();
-            if (out.ok) {
-              sendNativeIpc({ cmd: "reload_extensions" });
-              if (out.dynamic) {
-                if (!extensionRestartPending) hideExtensionRestartBanner();
-                showToast(L(`Extension "${ext.name}" imported and active immediately!`, `Extension « ${ext.name} » importée et active immédiatement !`));
+            try {
+              const r = await apiPost("/api/extensions/install_local", { path: ext.source_dir, id: ext.id });
+              const out = await r.json();
+              if (out && out.ok) {
+                sendNativeIpc({ cmd: "reload_extensions" });
+                if (out.dynamic) {
+                  if (!extensionRestartPending) hideExtensionRestartBanner();
+                  showToast(L(`Extension "${ext.name}" imported and active immediately!`, `Extension « ${ext.name} » importée et active immédiatement !`));
+                } else {
+                  showExtensionRestartBanner();
+                  showToast(L(`Extension "${ext.name}" imported — restart Singularity to activate`, `Extension « ${ext.name} » importée — redémarrez Singularity pour l'activer`));
+                }
+                await loadExtensionsPanel();
               } else {
-                showExtensionRestartBanner();
-                showToast(L(`Extension "${ext.name}" imported — restart Singularity to activate`, `Extension « ${ext.name} » importée — redémarrez Singularity pour l'activer`));
+                btn.disabled = false;
+                btn.textContent = L("Import", "Importer");
+                showToast((out && out.error) || L("Import failed", "Erreur d'importation"));
               }
-              await loadExtensionsPanel();
-            } else {
+            } catch (_) {
               btn.disabled = false;
               btn.textContent = L("Import", "Importer");
-              showToast(out.error || L("Import failed", "Erreur d'importation"));
+              showToast(L("Import failed", "Erreur d'importation"));
             }
           });
           row.appendChild(info);
@@ -7255,21 +7265,22 @@
     try {
       const res = await apiPost("/api/extensions/install_store", { input: id });
       const d = await res.json();
-      if (d.ok) {
+      if (d && d.ok) {
         sendNativeIpc({ cmd: "reload_extensions" });
+        const extName = (d.extension && d.extension.name) || label || id;
         if (d.dynamic) {
           if (!extensionRestartPending) hideExtensionRestartBanner();
           showToast(L(
-            `Extension "${d.extension.name}" installed and active immediately!`,
-            `Extension « ${d.extension.name} » installée et active immédiatement !`
+            `Extension "${extName}" installed and active immediately!`,
+            `Extension « ${extName} » installée et active immédiatement !`
           ));
         } else {
           showExtensionRestartBanner();
-          showToast(L(`Extension "${d.extension.name}" installed — restart Singularity to activate`, `Extension « ${d.extension.name} » installée — redémarrez Singularity pour l'activer`));
+          showToast(L(`Extension "${extName}" installed — restart Singularity to activate`, `Extension « ${extName} » installée — redémarrez Singularity pour l'activer`));
         }
         await loadExtensionsPanel();
       } else {
-        showToast(d.error || L("Installation failed", "Échec d'installation"));
+        showToast((d && d.error) || L("Installation failed", "Échec d'installation"));
         if (btn) { btn.disabled = false; btn.textContent = L("Install", "Installer"); }
       }
     } catch (_) {
@@ -7280,17 +7291,17 @@
 
   async function installExtensionFromStoreUI() {
     const inp = document.getElementById("ext-store-input");
-    const val = (inp.value || "").trim();
+    const val = (inp ? inp.value : "").trim();
     if (!val) { showToast(L("Paste a Chrome Web Store URL or 32-letter ID", "Collez une URL Chrome Web Store ou un ID à 32 lettres")); return; }
     const btn = document.getElementById("btn-ext-install-store");
     await installExtensionByIdUI(val, val, btn);
-    inp.value = "";
+    if (inp) inp.value = "";
     if (btn) { btn.disabled = false; btn.textContent = L("Install", "Installer"); }
   }
 
   async function installExtensionFromLocalUI() {
     const inp = document.getElementById("ext-local-input");
-    const val = (inp.value || "").trim();
+    const val = (inp ? inp.value : "").trim();
     if (!val) {
       showToast(L(
         "Select or paste a manifest.json file, unpacked folder, or .crx/.zip path",
@@ -7298,77 +7309,94 @@
       ));
       return;
     }
-    const res = await apiPost("/api/extensions/install_local", { path: val });
-    const d = await res.json();
-    if (d.ok) {
-      inp.value = "";
-      sendNativeIpc({ cmd: "reload_extensions" });
-      if (d.dynamic) {
-        if (!extensionRestartPending) hideExtensionRestartBanner();
-        showToast(L(
-          `Extension "${d.extension.name}" loaded and active immediately!`,
-          `Extension « ${d.extension.name} » chargée et active immédiatement !`
-        ));
+    try {
+      const res = await apiPost("/api/extensions/install_local", { path: val });
+      const d = await res.json();
+      if (d && d.ok) {
+        if (inp) inp.value = "";
+        sendNativeIpc({ cmd: "reload_extensions" });
+        const extName = (d.extension && d.extension.name) || val;
+        if (d.dynamic) {
+          if (!extensionRestartPending) hideExtensionRestartBanner();
+          showToast(L(
+            `Extension "${extName}" loaded and active immediately!`,
+            `Extension « ${extName} » chargée et active immédiatement !`
+          ));
+        } else {
+          showExtensionRestartBanner();
+          showToast(L(
+            `Extension "${extName}" loaded — restart Singularity to activate`,
+            `Extension « ${extName} » chargée — redémarrez Singularity pour l'activer`
+          ));
+        }
+        await loadExtensionsPanel();
       } else {
-        showExtensionRestartBanner();
-        showToast(L(
-          `Extension "${d.extension.name}" loaded — restart Singularity to activate`,
-          `Extension « ${d.extension.name} » chargée — redémarrez Singularity pour l'activer`
-        ));
+        showToast((d && d.error) || L("Local load failed", "Erreur de chargement local"));
       }
-      await loadExtensionsPanel();
-    } else {
-      showToast(d.error || L("Local load failed", "Erreur de chargement local"));
+    } catch (_) {
+      showToast(L("Local load failed", "Erreur de chargement local"));
     }
   }
 
   async function toggleExtensionEnabledUI(id, enabled) {
-    const res = await apiPost("/api/extensions/toggle", { id, enabled });
-    const d = await res.json();
-    if (d.ok) {
-      renderExtensionsToolbar(d.installed || []);
-      sendNativeIpc({ cmd: "reload_extensions" });
-      if (d.dynamic) {
-        if (!extensionRestartPending) hideExtensionRestartBanner();
-        showToast(enabled
-          ? L("Extension enabled immediately!", "Extension activée immédiatement !")
-          : L("Extension disabled immediately!", "Extension désactivée immédiatement !"));
+    try {
+      const res = await apiPost("/api/extensions/toggle", { id, enabled });
+      const d = await res.json();
+      if (d && d.ok) {
+        renderExtensionsToolbar(d.installed || []);
+        sendNativeIpc({ cmd: "reload_extensions" });
+        if (d.dynamic) {
+          if (!extensionRestartPending) hideExtensionRestartBanner();
+          showToast(enabled
+            ? L("Extension enabled immediately!", "Extension activée immédiatement !")
+            : L("Extension disabled immediately!", "Extension désactivée immédiatement !"));
+        } else {
+          showExtensionRestartBanner();
+          showToast(enabled
+            ? L("Extension enabled — restart Singularity to activate", "Extension activée — redémarrez Singularity pour l'activer")
+            : L("Extension disabled — restart Singularity to apply", "Extension désactivée — redémarrez Singularity pour appliquer"));
+        }
+        await loadExtensionsPanel();
       } else {
-        showExtensionRestartBanner();
-        showToast(enabled
-          ? L("Extension enabled — restart Singularity to activate", "Extension activée — redémarrez Singularity pour l'activer")
-          : L("Extension disabled — restart Singularity to apply", "Extension désactivée — redémarrez Singularity pour appliquer"));
+        showToast((d && d.error) || L("Error", "Erreur"));
       }
-      await loadExtensionsPanel();
-    } else {
-      showToast(d.error || L("Error", "Erreur"));
+    } catch (_) {
+      showToast(L("Error updating extension", "Erreur lors de la mise à jour de l'extension"));
     }
   }
 
   async function toggleExtensionPinnedUI(id, pinned) {
-    const res = await apiPost("/api/extensions/pin", { id, pinned });
-    const d = await res.json();
-    if (d.ok) {
-      renderExtensionsToolbar(d.installed || []);
-      await loadExtensionsPanel();
+    try {
+      const res = await apiPost("/api/extensions/pin", { id, pinned });
+      const d = await res.json();
+      if (d && d.ok) {
+        renderExtensionsToolbar(d.installed || []);
+        await loadExtensionsPanel();
+      }
+    } catch (_) {
+      showToast(L("Failed to update pin state", "Échec de mise à jour de l'épinglage"));
     }
   }
 
   async function removeExtensionUI(id) {
-    const res = await apiPost("/api/extensions/remove", { id });
-    const d = await res.json();
-    if (d.ok) {
-      renderExtensionsToolbar(d.installed || []);
-      if (d.dynamic) {
-        if (!extensionRestartPending) hideExtensionRestartBanner();
-        showToast(L("Extension removed immediately!", "Extension supprimée immédiatement !"));
+    try {
+      const res = await apiPost("/api/extensions/remove", { id });
+      const d = await res.json();
+      if (d && d.ok) {
+        renderExtensionsToolbar(d.installed || []);
+        if (d.dynamic) {
+          if (!extensionRestartPending) hideExtensionRestartBanner();
+          showToast(L("Extension removed immediately!", "Extension supprimée immédiatement !"));
+        } else {
+          showExtensionRestartBanner();
+          showToast(L("Extension removed — restart Singularity to apply", "Extension supprimée — redémarrez Singularity pour appliquer"));
+        }
+        await loadExtensionsPanel();
       } else {
-        showExtensionRestartBanner();
-        showToast(L("Extension removed — restart Singularity to apply", "Extension supprimée — redémarrez Singularity pour appliquer"));
+        showToast((d && d.error) || L("Failed to remove extension", "Erreur de suppression"));
       }
-      await loadExtensionsPanel();
-    } else {
-      showToast(d.error || L("Failed to remove extension", "Erreur de suppression"));
+    } catch (_) {
+      showToast(L("Failed to remove extension", "Erreur de suppression"));
     }
   }
 
@@ -9309,11 +9337,15 @@
     if (area) area.style.display = "none";
   }
 
+  let vaultPanelLoadSeq = 0;
+
   async function loadVaultPanel() {
+    const mySeq = ++vaultPanelLoadSeq;
     stopVaultTotpTicker();
     try {
       const stRes = await apiFetch("/api/vault/status");
       const st = await stRes.json();
+      if (mySeq !== vaultPanelLoadSeq) return;
       const desc = document.getElementById("vault-status-desc");
       const btnUnlock = document.getElementById("btn-vault-unlock");
       const btnLock = document.getElementById("btn-vault-lock");
@@ -9351,6 +9383,8 @@
         btnLock.style.display = "inline-flex";
         area.style.display = "flex";
         await refreshVaultEntries();
+        if (mySeq !== vaultPanelLoadSeq || lastKnownVaultLocked) return;
+        stopVaultTotpTicker();
         vaultTotpTimer = setInterval(tickVaultTotpCountdowns, 1000);
       }
       if (window.__sgRefreshVaultAutofill) {
@@ -9419,11 +9453,12 @@
   }
 
   async function lockVaultUI(fromAutoLock) {
+    vaultPanelLoadSeq++;
     stopVaultTotpTicker();
     clearVaultDomSensitiveFields();
     lastKnownVaultLocked = true;
     if (!fromAutoLock) {
-      await apiPost("/api/vault/lock", {});
+      await apiPost("/api/vault/lock", {}).catch(() => {});
     }
     await loadVaultPanel();
     showToast(fromAutoLock
@@ -9608,6 +9643,7 @@
         try {
           const r = await apiPost("/api/vault/secret", { id: it.id });
           const d = await r.json();
+          if (lastKnownVaultLocked || !pwEl.isConnected) return;
           if (!d || !d.ok || typeof d.secret !== "string") {
             showToast(L("Vault is locked or entry unavailable", "Coffre verrouillé ou entrée indisponible"));
             return;
@@ -11236,7 +11272,7 @@
       bhCanvasSizeDirty = true;
       lastFrameMs = performance.now();
       lastDrawMs = 0;
-      if (!document.hidden && window.innerHeight >= 120) {
+      if (!document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
         revealCanvasAfterDraw();
       }
       scheduleNextFrame();
@@ -11244,7 +11280,7 @@
 
     function frame(nowMs) {
       rafPending = false;
-      if (bhSuspended || document.hidden || window.innerHeight < 120) return;
+      if (bhSuspended || document.hidden || document.body.classList.contains("bar-only") || window.innerHeight < 160) return;
       const targetFrameMs = powerSaverMode ? 32.5 : MIN_FRAME_MS;
       if (lastDrawMs > 0 && (nowMs - lastDrawMs) < targetFrameMs) {
         scheduleNextFrame();
@@ -11858,6 +11894,9 @@
         try { paletteAbort.abort(); } catch (_) {}
         paletteAbort = null;
       }
+      const popPanel = byId("v3-popover-panel");
+      const popWasOpen = !!(popPanel && popPanel.classList.contains("open"));
+      const popKind = popWasOpen && popPanel.dataset ? popPanel.dataset.kind : "";
       ["omnibox-dropdown", "ntp-omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel"].forEach((id) => {
         const el = byId(id);
         if (el) {
@@ -11865,6 +11904,20 @@
           el.classList.remove("open");
         }
       });
+      if (popWasOpen && typeof window !== "undefined") {
+        if (typeof window.__sgFlushPopoverCleanups === "function") {
+          window.__sgFlushPopoverCleanups();
+        }
+        if (popKind === "permission_prompt" && typeof window.__sgCancelActivePermissionPrompt === "function") {
+          const cancelFn = window.__sgCancelActivePermissionPrompt;
+          window.__sgCancelActivePermissionPrompt = null;
+          cancelFn();
+        } else if (popKind === "external_protocol_prompt" && typeof window.__sgCancelActiveExternalProtocolPrompt === "function") {
+          const cancelFn = window.__sgCancelActiveExternalProtocolPrompt;
+          window.__sgCancelActiveExternalProtocolPrompt = null;
+          cancelFn();
+        }
+      }
       omniIdx = -1;
       syncOverlayState(!!silent);
       return closedAny;
@@ -14459,6 +14512,7 @@
         return;
       }
       closeAllV3Popups(true);
+      const myPopSeq = (window.__sgLegacyPopSeq = (window.__sgLegacyPopSeq || 0) + 1);
       pop.dataset.kind = kind;
       pop.textContent = "";
       pop.classList.add("open");
@@ -14471,61 +14525,70 @@
       head.appendChild(closeBtn);
       pop.appendChild(head);
 
+      const isPopStillCurrent = () =>
+        window.__sgLegacyPopSeq === myPopSeq && pop.classList.contains("open") && pop.dataset.kind === kind;
+
       if (kind === "downloads") {
         const r = await apiJson("/api/downloads/list");
-        pop.appendChild(mk("div", "omni-item-sub", "Active: " + r.active_count + " | Queued: " + r.queued_count));
-        (r.records || []).slice(0, 12).forEach((d) => {
-          const row = mk("div", "omni-item");
-          row.appendChild(mk("div", "omni-item-title", d.filename + " [" + d.state + "]"));
-          pop.appendChild(row);
-        });
+        if (isPopStillCurrent() && r) {
+          pop.appendChild(mk("div", "omni-item-sub", "Active: " + (r.active_count || 0) + " | Queued: " + (r.queued_count || 0)));
+          (r.records || []).slice(0, 12).forEach((d) => {
+            const row = mk("div", "omni-item");
+            row.appendChild(mk("div", "omni-item-title", d.filename + " [" + d.state + "]"));
+            pop.appendChild(row);
+          });
+        }
       } else if (kind === "media") {
         const [ms, cast, caps] = await Promise.all([
           apiJson("/api/media/sessions"),
           apiJson("/api/cast/status"),
           apiJson("/api/media/capabilities")
         ]);
-        pop.appendChild(mk("div", "omni-item-sub", "Global Media Sessions: " + (ms.sessions || []).length + " | Cast sockets: " + cast.active_sockets));
-        const boostLabel = mk("div", "omni-item-sub", "Volume Boost (0-600%) & 10-Band EQ Presets:");
-        pop.appendChild(boostLabel);
-        const eqRow = mk("div", "");
-        eqRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-        ["flat", "event_horizon", "harman", "vocal", "cinema", "gaming"].forEach((p) => {
-          const b = mk("button", "v3-chip-btn", p);
-          b.addEventListener("click", async () => {
-            await apiJson("/api/media/equalizer", "POST", { preset: p });
-            showToast("EQ preset: " + p);
+        if (isPopStillCurrent()) {
+          pop.appendChild(mk("div", "omni-item-sub", "Global Media Sessions: " + ((ms && ms.sessions) || []).length + " | Cast sockets: " + ((cast && cast.active_sockets) || 0)));
+          const boostLabel = mk("div", "omni-item-sub", "Volume Boost (0-600%) & 10-Band EQ Presets:");
+          pop.appendChild(boostLabel);
+          const eqRow = mk("div", "");
+          eqRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+          ["flat", "event_horizon", "harman", "vocal", "cinema", "gaming"].forEach((p) => {
+            const b = mk("button", "v3-chip-btn", p);
+            b.addEventListener("click", async () => {
+              await apiJson("/api/media/equalizer", "POST", { preset: p });
+              showToast("EQ preset: " + p);
+            });
+            eqRow.appendChild(b);
           });
-          eqRow.appendChild(b);
-        });
-        pop.appendChild(eqRow);
-        const slider = mk("input");
-        slider.type = "range"; slider.min = "0"; slider.max = "600"; slider.value = "100";
-        slider.addEventListener("change", async () => {
-          await apiJson("/api/media/equalizer", "POST", { volume_boost_percent: Number(slider.value) });
-          showToast("Volume Boost: " + slider.value + "%");
-        });
-        pop.appendChild(slider);
-        const castRow = mk("div", "");
-        castRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-        const bStart = mk("button", "v3-chip-btn", "Opt-In Cast Scan");
-        bStart.addEventListener("click", async () => { await apiJson("/api/cast/discover_start", "POST", {}); showToast("Opt-in Cast discovery started"); });
-        const bStop = mk("button", "v3-chip-btn", "Stop Cast Scan");
-        bStop.addEventListener("click", async () => { await apiJson("/api/cast/discover_stop", "POST", {}); showToast("Cast sockets closed (0 active)"); });
-        castRow.appendChild(bStart);
-        castRow.appendChild(bStop);
-        pop.appendChild(castRow);
-        pop.appendChild(mk("div", "omni-item-sub", "HW Codecs: " + JSON.stringify(caps).slice(0, 180)));
+          pop.appendChild(eqRow);
+          const slider = mk("input");
+          slider.type = "range"; slider.min = "0"; slider.max = "600"; slider.value = "100";
+          slider.addEventListener("change", async () => {
+            await apiJson("/api/media/equalizer", "POST", { volume_boost_percent: Number(slider.value) });
+            showToast("Volume Boost: " + slider.value + "%");
+          });
+          pop.appendChild(slider);
+          const castRow = mk("div", "");
+          castRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+          const bStart = mk("button", "v3-chip-btn", "Opt-In Cast Scan");
+          bStart.addEventListener("click", async () => { await apiJson("/api/cast/discover_start", "POST", {}); showToast("Opt-in Cast discovery started"); });
+          const bStop = mk("button", "v3-chip-btn", "Stop Cast Scan");
+          bStop.addEventListener("click", async () => { await apiJson("/api/cast/discover_stop", "POST", {}); showToast("Cast sockets closed (0 active)"); });
+          castRow.appendChild(bStart);
+          castRow.appendChild(bStop);
+          pop.appendChild(castRow);
+          pop.appendChild(mk("div", "omni-item-sub", "HW Codecs: " + JSON.stringify(caps || {}).slice(0, 180)));
+        }
       } else if (kind === "qr") {
         const t = getActiveTab();
         const url = (t && t.url) || "https://singularity.browser";
         const r = await apiJson("/api/omnibox/qr?data=" + encodeURIComponent(url));
-        pop.appendChild(mk("div", "omni-item-sub", url));
-        if (r.svg) {
-          const img = mk("img");
-          img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg);
-          img.style.cssText = "width:220px;height:220px;align-self:center;border-radius:10px;background:#fff;padding:8px;";
-          pop.appendChild(img);
+        if (isPopStillCurrent()) {
+          pop.appendChild(mk("div", "omni-item-sub", url));
+          if (r && r.svg) {
+            const img = mk("img");
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg);
+            img.style.cssText = "width:220px;height:220px;align-self:center;border-radius:10px;background:#fff;padding:8px;";
+            pop.appendChild(img);
+          }
         }
       }
     }
@@ -14536,6 +14599,8 @@
         showToast(L("Reader Mode requires an open web page", "Le mode Lecteur nécessite une page web ouverte"));
         return;
       }
+      const myReaderSeq = (window.__sgReaderPreviewSeq = (window.__sgReaderPreviewSeq || 0) + 1);
+      const targetTabId = t.id;
       const title = t.title || deriveTitleFromUrl(t.url) || "Singularity Reader Mode";
       const url = t.url;
       let pageHtml = "";
@@ -14549,6 +14614,9 @@
           }
         }
       } catch (_) {}
+      if (window.__sgReaderPreviewSeq !== myReaderSeq) return;
+      const curAfterFetch = getActiveTab();
+      if (!curAfterFetch || curAfterFetch.id !== targetTabId || curAfterFetch.url !== url) return;
       if (!pageHtml) {
         showToast(L(
           "Unable to extract readable content for this page",
@@ -14557,6 +14625,9 @@
         return;
       }
       const r = await apiJson("/api/reader/extract", "POST", { url, html: pageHtml, theme: "oled" });
+      if (window.__sgReaderPreviewSeq !== myReaderSeq) return;
+      const curAfterExtract = getActiveTab();
+      if (!curAfterExtract || curAfterExtract.id !== targetTabId || curAfterExtract.url !== url) return;
       const modal = byId("v3-internal-frame-modal");
       const iframe = byId("v3-internal-iframe");
       const hdr = byId("v3-internal-frame-title");
@@ -14691,7 +14762,11 @@
         const ul = byId("v3-userscripts-list");
         if (ul) {
           ul.textContent = "";
-          (us.scripts || []).forEach((s) => ul.appendChild(mk("div", "omni-item-sub", (s.enabled ? "✓ " : "○ ") + s.meta.name + " (" + s.id + ")")));
+          (us.scripts || []).forEach((s) => {
+            if (!s) return;
+            const sName = (s.meta && s.meta.name) || s.id || "Userscript";
+            ul.appendChild(mk("div", "omni-item-sub", (s.enabled ? "✓ " : "○ ") + sName + " (" + (s.id || "") + ")"));
+          });
         }
         const pl = byId("v3-pwa-list");
         if (pl) {
@@ -16380,7 +16455,7 @@
 
     window.__sgOnPermissionPrompt = (prompt) => {
       if (!prompt || !prompt.origin) return;
-      const anchor = byId("btn-site-info") || byId("url-input");
+      const anchor = byId("btn-site-info") || byId("omnibar-input");
       const kinds = Array.isArray(prompt.kinds) ? prompt.kinds : [];
       const estHeight = Math.min(340, Math.max(220, 186 + kinds.length * 24));
       if (anchor) {
@@ -16395,7 +16470,7 @@
 
     window.__sgOnExternalProtocolPrompt = (prompt) => {
       if (!prompt || !prompt.scheme) return;
-      const anchor = byId("btn-site-info") || byId("url-input");
+      const anchor = byId("btn-site-info") || byId("omnibar-input");
       if (anchor) {
         openFloatingPopover(anchor, "external_protocol_prompt", 376, 242, {
           tab_id: Number(prompt.tab_id || activeTabId || 0),
@@ -16678,6 +16753,20 @@
     }
     window.__sgOpenFloatingPopover = openFloatingPopover;
 
+    let popoverCleanupFns = [];
+    function registerPopoverCleanup(fn) {
+      if (typeof fn === "function") popoverCleanupFns.push(fn);
+    }
+    function flushPopoverCleanups() {
+      if (!popoverCleanupFns.length) return;
+      const fns = popoverCleanupFns;
+      popoverCleanupFns = [];
+      for (let i = 0; i < fns.length; i++) {
+        try { fns[i](); } catch (_) {}
+      }
+    }
+    window.__sgFlushPopoverCleanups = flushPopoverCleanups;
+
     function updateFloatingPopoverPayload(kind, patch) {
       if (!patch || typeof patch !== "object") return false;
       if (IS_POPOVER_MODE) {
@@ -16751,13 +16840,19 @@
       const zPopEl = byId("sg-zoom-pop-val");
       if (zPopEl) {
         zPopEl.textContent = pct + "%";
+        const zSubEl = byId("sg-zoom-pop-sub");
+        if (zSubEl) {
+          const host = (zSubEl.dataset && zSubEl.dataset.host) || "";
+          zSubEl.textContent = host ? `${pct}% · ${host}` : `${pct}%`;
+        }
+        return true;
       }
       const zEl = byId("sg-menu-zoom-val") || document.querySelector(".sg-bm-zoom-val");
       if (zEl) {
         zEl.textContent = pct + " %";
         return true;
       }
-      return !!zPopEl;
+      return false;
     }
 
     window.__sgPatchMainMenuZoom = (zoomPct) => {
@@ -16795,6 +16890,7 @@
     async function renderPopoverContent(root, kind, payload) {
       if (!root) return;
       const mySeq = ++popoverRenderSeq;
+      if (typeof flushPopoverCleanups === "function") flushPopoverCleanups();
       const p = payload || {};
       if (p.lang && p.lang !== currentLang) currentLang = p.lang;
       if (p.surface_mode && p.surface_mode !== activeSurfaceMode) applySurfaceMode(p.surface_mode);
@@ -16858,7 +16954,7 @@
         card.addEventListener("mouseenter", () => { hovered = true; });
         card.addEventListener("mouseleave", () => { hovered = false; last = performance.now(); });
         const tick = (now) => {
-          if (!card.isConnected) return;
+          if (!card.isConnected || mySeq !== popoverRenderSeq) return;
           if (!hovered) elapsed += Math.max(0, now - last);
           last = now;
           const ratio = Math.min(1, elapsed / totalMs);
@@ -16866,6 +16962,7 @@
           if (elapsed >= totalMs) {
             card.classList.add("fading-out");
             setTimeout(() => {
+              if (!card.isConnected || mySeq !== popoverRenderSeq) return;
               if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
               else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
             }, 260);
@@ -17021,6 +17118,7 @@
           advPanel.appendChild(advStatus);
 
           let advLoaded = false;
+          let advLoading = false;
           const normAd = (v) => {
             const s = String(v || "standard").toLowerCase();
             if (s === "off" || s === "disabled") return "disabled";
@@ -17041,22 +17139,33 @@
           };
 
           const loadSitePolicy = async () => {
-            if (advLoaded) return;
-            advLoaded = true;
-            const res = await apiFetch(`/api/shields/site_policy?site=${encodeURIComponent(domain)}`)
-              .then(x => x.json())
-              .catch(() => null);
-            const pol = res && res.policy ? res.policy : null;
-            if (!pol) return;
-            adRow.select.value = normAd(pol.adblock_level);
-            fpRow.select.value = normFp(pol.fingerprint_level);
-            ckRow.select.value = normCk(pol.cookie_level);
-            const bs = !!pol.block_all_scripts;
-            scriptsRow.button.classList.toggle("on", bs);
-            scriptsRow.button.textContent = bs ? "ON" : "OFF";
-            const fb = !!pol.forgetful_browsing;
-            forgetRow.button.classList.toggle("on", fb);
-            forgetRow.button.textContent = fb ? "ON" : "OFF";
+            if (advLoaded || advLoading) return;
+            advLoading = true;
+            try {
+              const res = await apiFetch(`/api/shields/site_policy?site=${encodeURIComponent(domain)}`)
+                .then(x => x.json())
+                .catch(() => null);
+              if (mySeq !== popoverRenderSeq) return;
+              const pol = res && res.policy ? res.policy : null;
+              if (!pol) return;
+              advLoaded = true;
+              adRow.select.value = normAd(pol.adblock_level);
+              fpRow.select.value = normFp(pol.fingerprint_level);
+              ckRow.select.value = normCk(pol.cookie_level);
+              if (typeof window.__sgRefreshSelect === "function") {
+                window.__sgRefreshSelect(adRow.select);
+                window.__sgRefreshSelect(fpRow.select);
+                window.__sgRefreshSelect(ckRow.select);
+              }
+              const bs = !!pol.block_all_scripts;
+              scriptsRow.button.classList.toggle("on", bs);
+              scriptsRow.button.textContent = bs ? "ON" : "OFF";
+              const fb = !!pol.forgetful_browsing;
+              forgetRow.button.classList.toggle("on", fb);
+              forgetRow.button.textContent = fb ? "ON" : "OFF";
+            } finally {
+              advLoading = false;
+            }
           };
 
           let advOpen = false;
@@ -17200,6 +17309,11 @@
           }
         };
         document.addEventListener("keydown", onDropMenuEscape, true);
+        if (typeof registerPopoverCleanup === "function") {
+          registerPopoverCleanup(() => {
+            document.removeEventListener("keydown", onDropMenuEscape, true);
+          });
+        }
 
         let decisionInFlight = false;
         const commitDecision = async (decision) => {
@@ -17429,6 +17543,7 @@
               ext.pinned = nextPinned;
               await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
               sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
+              if (mySeq !== popoverRenderSeq) return;
               renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
             });
 
@@ -17711,7 +17826,7 @@
                   const { httpOk, data } = await postDlAction({ id: d.id, action: isPaused ? "resume" : "pause" });
                   if (!httpOk || data.ok === false) {
                     notifyDlToast(data.error || L("Unable to update download.", "Impossible de mettre à jour le téléchargement."));
-                  } else {
+                  } else if (mySeq === popoverRenderSeq) {
                     renderPopoverContent(root, "downloads", p);
                   }
                 }
@@ -17723,7 +17838,7 @@
                   const { httpOk, data } = await postDlAction({ id: d.id, action: "cancel" });
                   if (!httpOk || data.ok === false) {
                     notifyDlToast(data.error || L("Unable to cancel download.", "Impossible d'annuler le téléchargement."));
-                  } else {
+                  } else if (mySeq === popoverRenderSeq) {
                     renderPopoverContent(root, "downloads", p);
                   }
                 },
@@ -17909,6 +18024,7 @@
         linkBtn.addEventListener("click", async () => {
           await apiPost("/api/mullvad/link_local", { linked: !linked }).catch(() => {});
           sendPopoverAction("mullvad_updated", {}, false);
+          if (mySeq !== popoverRenderSeq) return;
           renderPopoverContent(root, "mullvad", p);
         });
         pcRow.appendChild(pcTxt);
@@ -17926,6 +18042,7 @@
           quickBtn.addEventListener("click", async () => {
             await apiPost("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }).catch(() => {});
             sendPopoverAction("mullvad_updated", {}, false);
+            if (mySeq !== popoverRenderSeq) return;
             renderPopoverContent(root, "mullvad", p);
           });
           body.appendChild(quickBtn);
@@ -17946,6 +18063,7 @@
           await apiPost("/api/mullvad/bypass", { action: "add", domain: d }).catch(() => {});
           domInp.value = "";
           sendPopoverAction("mullvad_updated", {}, false);
+          if (mySeq !== popoverRenderSeq) return;
           renderPopoverContent(root, "mullvad", p);
         };
         addBtn.addEventListener("click", doAdd);
@@ -17965,6 +18083,7 @@
             rm.addEventListener("click", async () => {
               await apiPost("/api/mullvad/bypass", { action: "remove", domain: dom }).catch(() => {});
               sendPopoverAction("mullvad_updated", {}, false);
+              if (mySeq !== popoverRenderSeq) return;
               renderPopoverContent(root, "mullvad", p);
             });
             c.appendChild(rm);
@@ -18607,14 +18726,18 @@
         const out = el("div", "sg-pop-card");
         out.style.cssText = "min-height:64px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;";
         out.textContent = L("Ready for offline translation.", "Prêt pour la traduction locale.");
+        let trSeq = 0;
         const runTr = async () => {
           const txt = ta.value.trim();
           if (!txt) return;
+          const reqSeq = ++trSeq;
           out.textContent = L("Translating...", "Traduction en cours...");
           const det = await apiPost("/api/translate/detect", { text: txt }).then(x => x.json()).catch(() => ({}));
+          if (reqSeq !== trSeq || mySeq !== popoverRenderSeq) return;
           const src = (det && det.language) || (targetLang === "fr" ? "en" : "fr");
           const tgt = src === targetLang ? (targetLang === "fr" ? "en" : "fr") : targetLang;
           const tr = await apiPost("/api/translate/batch", { source_lang: src, target_lang: tgt, segments: [txt] }).then(x => x.json()).catch(() => ({}));
+          if (reqSeq !== trSeq || mySeq !== popoverRenderSeq) return;
           out.textContent = (tr && Array.isArray(tr.segments) && tr.segments[0]) || L("Translation unavailable.", "Traduction indisponible.");
         };
         const goBtn = el("button", "sg-pop-item", L("Translate now", "Traduire maintenant"));
@@ -18780,13 +18903,22 @@
               b.type = "button";
               b.dataset.decision = dec.id;
               b.addEventListener("click", async () => {
+                const prevDec = activeDec;
                 activeDec = dec.id;
                 paintSeg();
-                await apiPost("/api/permissions/set", {
+                const res = await apiPost("/api/permissions/set", {
                   origin,
                   kind: spec.kind,
                   decision: dec.id
-                }).catch(() => {});
+                }).then((x) => x.json()).catch(() => ({ ok: false }));
+                if (!res || res.ok === false) {
+                  activeDec = prevDec;
+                  paintSeg();
+                  sendPopoverAction("show_toast", {
+                    message: (res && res.error) || L("Failed to update permission", "Échec de mise à jour de la permission"),
+                    duration_ms: 2600
+                  }, false);
+                }
               });
               btns.push({ id: dec.id, btn: b });
               seg.appendChild(b);
@@ -18798,12 +18930,19 @@
           });
 
           resetBtn.addEventListener("click", async () => {
-            await apiPost("/api/permissions/reset_site", { origin }).catch(() => {});
-            rowControllers.forEach((ctrl) => ctrl.reset());
-            sendPopoverAction("show_toast", {
-              message: L(`Permissions reset for ${host || origin}`, `Permissions réinitialisées pour ${host || origin}`),
-              duration_ms: 2400
-            }, false);
+            const res = await apiPost("/api/permissions/reset_site", { origin }).then((x) => x.json()).catch(() => ({ ok: false }));
+            if (res && res.ok !== false) {
+              rowControllers.forEach((ctrl) => ctrl.reset());
+              sendPopoverAction("show_toast", {
+                message: L(`Permissions reset for ${host || origin}`, `Permissions réinitialisées pour ${host || origin}`),
+                duration_ms: 2400
+              }, false);
+            } else {
+              sendPopoverAction("show_toast", {
+                message: (res && res.error) || L("Failed to reset permissions", "Échec de réinitialisation des permissions"),
+                duration_ms: 2600
+              }, false);
+            }
           });
           body.appendChild(permList);
         }
@@ -18833,7 +18972,15 @@
         p.zoomPct = initialZoomPct;
 
         const hostLabel = p.host ? String(p.host) : "";
-        setHeader(L("Page zoom", "Zoom de la page"), hostLabel ? `${initialZoomPct}% · ${hostLabel}` : `${initialZoomPct}%`);
+        const titleWrap = el("div", "");
+        titleWrap.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;";
+        titleWrap.appendChild(el("div", "sg-pop-title", L("Page zoom", "Zoom de la page")));
+        const zoomSub = el("div", "sg-pop-sub", hostLabel ? `${initialZoomPct}% · ${hostLabel}` : `${initialZoomPct}%`);
+        zoomSub.id = "sg-zoom-pop-sub";
+        if (hostLabel) zoomSub.dataset.host = hostLabel;
+        titleWrap.appendChild(zoomSub);
+        header.appendChild(titleWrap);
+        header.appendChild(closeBtn);
 
         const row = el("div", "sg-zoom-pop-row");
         const zOut = el("button", "sg-bm-zoom-btn", "−");
@@ -18852,6 +18999,7 @@
           p.zoom_pct = nextZoom;
           p.zoomPct = nextZoom;
           zVal.textContent = `${nextZoom}%`;
+          zoomSub.textContent = hostLabel ? `${nextZoom}% · ${hostLabel}` : `${nextZoom}%`;
           if (typeof window.__sgSyncOmnibarZoomPill === "function") {
             window.__sgSyncOmnibarZoomPill(nextZoom);
           }
@@ -18901,11 +19049,16 @@
         const labels = kindsArr.map((k) => formatPermissionKindLabel(k));
         const kindsSummary = labels.length ? labels.join(", ") : L("site capabilities", "des autorisations");
         let resolved = false;
+        let onInlineEsc = null;
 
         const dispatchDecision = (decision, remember) => {
           if (resolved) return;
           resolved = true;
           window.__sgCancelActivePermissionPrompt = null;
+          if (onInlineEsc && typeof document !== "undefined" && document.removeEventListener) {
+            document.removeEventListener("keydown", onInlineEsc, true);
+            onInlineEsc = null;
+          }
           const outPayload = {
             prompt_id: promptId,
             origin: originStr,
@@ -18988,19 +19141,29 @@
         body.appendChild(card);
 
         if (!IS_POPOVER_MODE) {
-          const onInlineEsc = (ev) => {
+          onInlineEsc = (ev) => {
             if (!card.isConnected) {
               document.removeEventListener("keydown", onInlineEsc, true);
+              onInlineEsc = null;
               return;
             }
             if (ev.key === "Escape") {
               ev.preventDefault();
               ev.stopImmediatePropagation();
               document.removeEventListener("keydown", onInlineEsc, true);
+              onInlineEsc = null;
               cancelPermissionPrompt();
             }
           };
           document.addEventListener("keydown", onInlineEsc, true);
+          if (typeof registerPopoverCleanup === "function") {
+            registerPopoverCleanup(() => {
+              if (onInlineEsc) {
+                document.removeEventListener("keydown", onInlineEsc, true);
+                onInlineEsc = null;
+              }
+            });
+          }
         }
       }
 
@@ -19012,11 +19175,16 @@
         const promptId = Number(p.prompt_id || 0);
         let resolved = false;
         let rememberChecked = false;
+        let onInlineEsc = null;
 
         const dispatchDecision = (allow) => {
           if (resolved) return;
           resolved = true;
           window.__sgCancelActiveExternalProtocolPrompt = null;
+          if (onInlineEsc && typeof document !== "undefined" && document.removeEventListener) {
+            document.removeEventListener("keydown", onInlineEsc, true);
+            onInlineEsc = null;
+          }
           const outPayload = {
             prompt_id: promptId,
             allow: !!allow,
@@ -19104,19 +19272,29 @@
         body.appendChild(card);
 
         if (!IS_POPOVER_MODE) {
-          const onInlineEsc = (ev) => {
+          onInlineEsc = (ev) => {
             if (!card.isConnected) {
               document.removeEventListener("keydown", onInlineEsc, true);
+              onInlineEsc = null;
               return;
             }
             if (ev.key === "Escape") {
               ev.preventDefault();
               ev.stopImmediatePropagation();
               document.removeEventListener("keydown", onInlineEsc, true);
+              onInlineEsc = null;
               cancelExternalPrompt();
             }
           };
           document.addEventListener("keydown", onInlineEsc, true);
+          if (typeof registerPopoverCleanup === "function") {
+            registerPopoverCleanup(() => {
+              if (onInlineEsc) {
+                document.removeEventListener("keydown", onInlineEsc, true);
+                onInlineEsc = null;
+              }
+            });
+          }
         }
       }
 
@@ -19281,6 +19459,7 @@
 
     window.__sgClosePopover = () => {
       popoverRenderSeq++;
+      flushPopoverCleanups();
       currentPopoverKind = "";
       currentPopoverPayload = null;
       window.__sgCancelActivePermissionPrompt = null;
@@ -19842,9 +20021,11 @@
           tog.disabled = false;
           if (res && res.ok !== false && Array.isArray(res.lists)) {
             renderShieldsFilterLists(res.lists);
-          } else {
+          } else if (res && res.ok !== false) {
             tog.classList.toggle("on", next);
             tog.textContent = next ? "ON" : "OFF";
+          } else if (typeof showToast === "function") {
+            showToast((res && res.error) || L("Failed to update filter list", "Échec de mise à jour de la liste"));
           }
         });
         row.appendChild(left);
@@ -19853,8 +20034,13 @@
       });
     }
 
+    let shieldsListsPendingReload = false;
     async function loadShieldsFilterListsAndCustomRules() {
-      if (shieldsListsLoading || IS_POPOVER_MODE) return;
+      if (IS_POPOVER_MODE) return;
+      if (shieldsListsLoading) {
+        shieldsListsPendingReload = true;
+        return;
+      }
       const box = byId("sh-filter-lists-container");
       const inp = byId("sh-custom-rules-input");
       if (!box && !inp) return;
@@ -19877,6 +20063,10 @@
         }
       } finally {
         shieldsListsLoading = false;
+        if (shieldsListsPendingReload) {
+          shieldsListsPendingReload = false;
+          loadShieldsFilterListsAndCustomRules();
+        }
       }
     }
 
@@ -19985,7 +20175,8 @@
             }).then(x => x.json()).catch(() => ({ ok: false }));
             delOneBtn.disabled = false;
             if (r && r.ok !== false) {
-              entry.cookies = cookies.filter((item) => !(item.name === ck.name && String(item.path || "/") === ckPath && String(item.domain || entry.domain) === ckDomain));
+              const liveList = Array.isArray(entry.cookies) ? entry.cookies : [];
+              entry.cookies = liveList.filter((item) => !(item.name === ck.name && String(item.path || "/") === ckPath && String(item.domain || entry.domain) === ckDomain));
               entry.count = entry.cookies.length;
               if (entry.count === 0) {
                 privacyCookiesCache = privacyCookiesCache.filter((d) => d && d.domain !== entry.domain);
@@ -20004,8 +20195,13 @@
       });
     }
 
+    let privacyCookiesPendingReload = false;
     async function loadPrivacyCookiesPanel() {
-      if (privacyCookiesLoading || IS_POPOVER_MODE) return;
+      if (IS_POPOVER_MODE) return;
+      if (privacyCookiesLoading) {
+        privacyCookiesPendingReload = true;
+        return;
+      }
       const box = byId("priv-cookies-domains-list");
       if (!box) return;
       privacyCookiesLoading = true;
@@ -20017,12 +20213,17 @@
         }
       } finally {
         privacyCookiesLoading = false;
+        if (privacyCookiesPendingReload) {
+          privacyCookiesPendingReload = false;
+          loadPrivacyCookiesPanel();
+        }
       }
     }
     window.__sgLoadPrivacyCookies = loadPrivacyCookiesPanel;
     let sitePermissionsAllCache = { sites: [], default_policies: {} };
     let activeSitePermFilter = "all";
     let sitePermissionsLoading = false;
+    let sitePermissionsPendingReload = false;
 
     function renderSitePermissionsSettings() {
       const box = byId("sh-perms-sites-list");
@@ -20106,6 +20307,7 @@
           b.type = "button";
           b.dataset.decision = dec.id;
           b.addEventListener("click", async () => {
+            const prevDec = activeDec;
             activeDec = dec.id;
             paintSeg();
             const res = await apiPost("/api/permissions/set", {
@@ -20117,6 +20319,12 @@
               const targetSite = sites.find((s) => s && s.origin === item.origin);
               if (targetSite && targetSite.grants && targetSite.grants[item.kind]) {
                 targetSite.grants[item.kind].decision = dec.id;
+              }
+            } else {
+              activeDec = prevDec;
+              paintSeg();
+              if (typeof showToast === "function") {
+                showToast((res && res.error) || L("Failed to update permission", "Échec de mise à jour de la permission"));
               }
             }
           });
@@ -20142,7 +20350,11 @@
     }
 
     async function loadSitePermissionsSettings() {
-      if (sitePermissionsLoading || IS_POPOVER_MODE) return;
+      if (IS_POPOVER_MODE) return;
+      if (sitePermissionsLoading) {
+        sitePermissionsPendingReload = true;
+        return;
+      }
       const box = byId("sh-perms-sites-list");
       if (!box) return;
       sitePermissionsLoading = true;
@@ -20159,6 +20371,10 @@
         }
       } finally {
         sitePermissionsLoading = false;
+        if (sitePermissionsPendingReload) {
+          sitePermissionsPendingReload = false;
+          loadSitePermissionsSettings();
+        }
       }
     }
     window.__sgLoadSitePermissionsSettings = loadSitePermissionsSettings;
@@ -20481,12 +20697,15 @@
       if (activeOpenSelectMenu) return true;
       const ids = [
         "tab-context-menu",
-        "find-bar",
+        "group-editor-bar",
+        "find-in-page-bar",
         "command-palette-modal",
         "tab-search-modal",
-        "omnibar-dropdown",
-        "v3-popover",
-        "internal-page-modal"
+        "omnibox-dropdown",
+        "ntp-omnibox-dropdown",
+        "v3-popover-panel",
+        "v3-internal-frame-modal",
+        "clear-data-modal"
       ];
       for (const elId of ids) {
         const node = byId(elId);
