@@ -225,6 +225,7 @@ pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
         CookieBlockingLevel::BlockAll => true,
         CookieBlockingLevel::BlockThirdParty => {
             !is_same_platform_ecosystem_normalized(&doc, &cookie_dom)
+                && !crate::common::is_trusted_oauth_identity_host(&cookie_dom)
         }
     }
 }
@@ -639,19 +640,21 @@ mod tests {
         // Default settings: shields ON, block_third_party cookies, strict FP, cookie banners ON
         shell.sync_runtime_from_settings();
 
-        // 1. Cookies: 1P allowed, ecosystem allowed, 3P blocked
+        // 1. Cookies: 1P allowed, ecosystem allowed, trusted OAuth login hosts allowed, 3P trackers blocked
         assert!(!should_block_cookie("news.example.co.uk", ".example.co.uk"));
         assert!(!should_block_cookie("www.youtube.com", ".google.com"));
+        assert!(!should_block_cookie("thirdparty.example", "accounts.google.com"));
         assert!(should_block_cookie("news.example.co.uk", ".doubleclick.net"));
         assert!(should_block_cookie("alice.github.io", "bob.github.io"));
 
-        // Switch global cookie policy to block_all -> even 1P blocked
+        // Switch global cookie policy to block_all -> even 1P and OAuth hosts blocked
         let _ = shell.core.settings.set(
             "shields.global.cookie_blocking_policy",
             SettingValue::Text("block_all".into()),
         );
         shell.sync_runtime_from_settings();
         assert!(should_block_cookie("example.com", ".example.com"));
+        assert!(should_block_cookie("thirdparty.example", "accounts.google.com"));
 
         // Switch global cookie policy to allow_all -> even 3P allowed
         let _ = shell.core.settings.set(

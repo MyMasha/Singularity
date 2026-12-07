@@ -4906,26 +4906,29 @@ wrap_resource_request_handler! {
             let mut doc_host = parse_http_host_port(&first_party_url)
                 .map(|(h, _)| h)
                 .unwrap_or_default();
+            let ref_url = cef_str_userfree(req.referrer_url());
+            if starts_with_ignore_ascii_case(&ref_url, "chrome-extension://") {
+                return ReturnValue::CONTINUE;
+            }
+            let ref_host = parse_http_host_port(&ref_url).map(|(h, _)| h);
             if doc_host.is_empty() {
-                let ref_url = cef_str_userfree(req.referrer_url());
-                if starts_with_ignore_ascii_case(&ref_url, "chrome-extension://") {
-                    return ReturnValue::CONTINUE;
+                if let Some(ref rh) = ref_host {
+                    doc_host = rh.clone();
                 }
-                if let Some((rh, _)) = parse_http_host_port(&ref_url) {
-                    doc_host = rh;
+            }
+            let mut frame_host: Option<String> = None;
+            if let Some(f) = frame {
+                if f.is_valid() != 0 {
+                    let frame_url = cef_str_userfree(f.url());
+                    if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                        return ReturnValue::CONTINUE;
+                    }
+                    frame_host = parse_http_host_port(&frame_url).map(|(h, _)| h);
                 }
             }
             if doc_host.is_empty() {
-                if let Some(f) = frame {
-                    if f.is_valid() != 0 {
-                        let frame_url = cef_str_userfree(f.url());
-                        if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
-                            return ReturnValue::CONTINUE;
-                        }
-                        if let Some((fh, _)) = parse_http_host_port(&frame_url) {
-                            doc_host = fh;
-                        }
-                    }
+                if let Some(ref fh) = frame_host {
+                    doc_host = fh.clone();
                 }
             }
             if doc_host.is_empty() {
@@ -4974,6 +4977,17 @@ wrap_resource_request_handler! {
             // Never block same-site or same-platform CDN/API resources (TikTok, YouTube, Twitch,
             // Google, Meta, Discord, X) so web SPAs and anti-bot telemetry stay 100% functional!
             if !doc_host.is_empty() && is_same_platform_ecosystem(&doc_host, &req_host) {
+                return ReturnValue::CONTINUE;
+            }
+            // Never block embedded OAuth / Sign-In with Google (GSI) identity provider requests
+            // (e.g. `accounts.google.com/gsi/log`, or `play.google.com/log` initiated inside an
+            // `accounts.google.com/gsi/button` iframe) via third-party privacy/annoyance lists.
+            if crate::common::is_exempt_oauth_or_gsi_subresource(
+                &url,
+                &req_host,
+                frame_host.as_deref(),
+                ref_host.as_deref(),
+            ) {
                 return ReturnValue::CONTINUE;
             }
             // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) via the

@@ -1294,3 +1294,28 @@ fn test_zone09_windows_lifecycle_and_path_normalization_invariants() {
         "NativeToastOverlay must free HBITMAP handles if CreateDIBSection returns null bits_ptr"
     );
 }
+
+#[test]
+fn test_cef_oauth_and_google_gsi_subresources_not_blocked() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let fn_start = cef_src
+        .find("fn on_before_resource_load(")
+        .expect("on_before_resource_load");
+    let fn_end = cef_src[fn_start..]
+        .find("fn resolve_frame_origin(")
+        .map(|o| fn_start + o)
+        .expect("end of on_before_resource_load");
+    let body = &cef_src[fn_start..fn_end];
+
+    let oauth_pos = body
+        .find("is_exempt_oauth_or_gsi_subresource(")
+        .expect("on_before_resource_load must exempt embedded OAuth/GSI subresources");
+    let eval_pos = body
+        .rfind("crate::adblock_cache::evaluate_request(")
+        .expect("adblock_cache::evaluate_request in on_before_resource_load");
+    assert!(
+        oauth_pos < eval_pos,
+        "OAuth/GSI exemption must run before native adblocker evaluate_request so accounts.google.com/gsi/log and OAuth-iframe play.google.com/log are never cancelled with (blocked:other)"
+    );
+}
+

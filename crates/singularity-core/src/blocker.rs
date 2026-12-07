@@ -1969,6 +1969,8 @@ pub const DEFAULT_UBLOCK_FILTER_RULES: &str = r#"
 /fbevents.js
 /pixel.gif
 @@||mullvad.net^
+@@||accounts.google.com/gsi/
+@@||accounts.google.com/o/oauth2/
 "#;
 
 impl UBlockNetworkEngine {
@@ -6285,5 +6287,32 @@ mod tests {
         // 3. Pathological nested parentheses in procedural selector rejected cleanly
         let deeply_nested = format!("div:has-text({}x{})", "(".repeat(100), ")".repeat(100));
         assert!(parse_procedural_selector(&deeply_nested).is_none());
+    }
+
+    #[test]
+    fn test_google_gsi_and_oauth2_allowed_despite_privacy_lists() {
+        let mut engine = UBlockNetworkEngine::default();
+        // Simulate EasyPrivacy + uBlock Privacy + uBlock Annoyances rules blocking Google GSI log/XHR
+        let _ = engine.ingest_filter_list(
+            "||accounts.google.com/gsi/log^\n||accounts.google.com/gsi/log?\n||accounts.google.com/gsi/*$xhr,script,3p\n",
+        );
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://accounts.google.com/gsi/log?client_id=489628039580-a72bn1podoeqchh9esb1pin",
+                "accounts.google.com",
+                "thirdparty.example",
+                NetworkResourceType::XmlHttpRequestFetch,
+            ),
+            FilterDecision::AllowByExceptionRule(_)
+        ));
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=489628039580",
+                "accounts.google.com",
+                "thirdparty.example",
+                NetworkResourceType::SubFrame,
+            ),
+            FilterDecision::AllowByExceptionRule(_)
+        ));
     }
 }

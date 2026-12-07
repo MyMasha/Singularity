@@ -286,6 +286,64 @@ pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool
     is_same_platform_ecosystem_normalized(&doc, &req)
 }
 
+/// Returns `true` for exact trusted HTTPS OAuth/SSO identity provider hosts (Google Sign-In /
+/// GSI, Microsoft, Apple, Proton) whose embedded login widgets/iframes must not be broken by
+/// third-party tracker or cookie rules on external websites.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_trusted_oauth_identity_host(host: &str) -> bool {
+    let norm = normalize_domain_label(host);
+    matches!(
+        norm.as_ref(),
+        "accounts.google.com"
+            | "accounts.youtube.com"
+            | "login.microsoftonline.com"
+            | "login.live.com"
+            | "appleid.apple.com"
+            | "idmsa.apple.com"
+            | "account.proton.me"
+            | "pass.proton.me"
+    )
+}
+
+/// Returns `true` when an HTTPS subresource request belongs to an embedded OAuth / Sign-In
+/// with Google (GSI) flow:
+/// 1. Direct HTTPS requests to a trusted OAuth identity host (e.g. `accounts.google.com/gsi/log`,
+///    `accounts.google.com/gsi/client`, `accounts.google.com/gsi/button`, `accounts.google.com/o/oauth2/*`).
+/// 2. Same-ecosystem HTTPS requests (e.g. `play.google.com/log?format=json&hasfast=true&authuser=0`
+///    from `m=credential_button_library`) initiated from a trusted OAuth iframe (`frame_host` or
+///    `referrer_host` is a trusted OAuth identity host), excluding dedicated ad/analytics subdomains.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_exempt_oauth_or_gsi_subresource(
+    url: &str,
+    req_host: &str,
+    frame_host: Option<&str>,
+    referrer_host: Option<&str>,
+) -> bool {
+    if !starts_with_ignore_ascii_case(url.trim(), "https://") {
+        return false;
+    }
+    let req_norm = normalize_domain_label(req_host);
+    if req_norm.is_empty()
+        || req_norm.starts_with("ads.")
+        || req_norm.starts_with("adservice.")
+        || req_norm.starts_with("analytics.")
+    {
+        return false;
+    }
+    if is_trusted_oauth_identity_host(&req_norm) {
+        return true;
+    }
+    for initiator in [frame_host, referrer_host].into_iter().flatten() {
+        let init_norm = normalize_domain_label(initiator);
+        if is_trusted_oauth_identity_host(&init_norm)
+            && is_same_platform_ecosystem_normalized(&init_norm, &req_norm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // ============================================================================
 // 3. ATOMIC FILE WRITES, UNIQUE TEMP PATHS & WINDOWS RENAME RETRY
 // ============================================================================
@@ -634,5 +692,70 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oauth_and_google_gsi_subresource_exemption() {
+        // 1. Direct Google Sign-In (GSI) / OAuth XHR & fetch endpoints on third-party sites
+        assert!(is_exempt_oauth_or_gsi_subresource(
+            "https://accounts.google.com/gsi/log?client_id=489628039580-a72bn1podoeqchh9esb1pin",
+            "accounts.google.com",
+            Some("thirdparty.example"),
+            Some("thirdparty.example"),
+        ));
+        assert!(is_exempt_oauth_or_gsi_subresource(
+            "https://accounts.google.com/gsi/client",
+            "accounts.google.com",
+            None,
+            None,
+        ));
+
+        // 2. `m=credential_button_library` inside `accounts.google.com/gsi/button` iframe fetching `play.google.com/log`
+        assert!(is_exempt_oauth_or_gsi_subresource(
+            "https://play.google.com/log?format=json&hasfast=true&authuser=0",
+            "play.google.com",
+            Some("accounts.google.com"),
+            Some("accounts.google.com"),
+        ));
+        assert!(is_exempt_oauth_or_gsi_subresource(
+            "https://play.google.com/log?format=json&hasfast=true&authuser=0",
+            "play.google.com",
+            Some("accounts.google.com"),
+            None,
+        ));
+
+        // 3. Random third-party site calling `play.google.com/log` without an OAuth iframe stays filterable
+        assert!(!is_exempt_oauth_or_gsi_subresource(
+            "https://play.google.com/log?format=json&hasfast=true&authuser=0",
+            "play.google.com",
+            Some("news.example.com"),
+            Some("news.example.com"),
+        ));
+
+        // 4. Dedicated ad/analytics hosts and cleartext HTTP or spoofed suffixes are NEVER exempted
+        assert!(!is_exempt_oauth_or_gsi_subresource(
+            "https://doubleclick.net/pixel",
+            "doubleclick.net",
+            Some("accounts.google.com"),
+            Some("accounts.google.com"),
+        ));
+        assert!(!is_exempt_oauth_or_gsi_subresource(
+            "https://adservice.google.com/adsid/integrator.js",
+            "adservice.google.com",
+            Some("accounts.google.com"),
+            Some("accounts.google.com"),
+        ));
+        assert!(!is_exempt_oauth_or_gsi_subresource(
+            "http://accounts.google.com/gsi/log?client_id=123",
+            "accounts.google.com",
+            None,
+            None,
+        ));
+        assert!(!is_exempt_oauth_or_gsi_subresource(
+            "https://accounts.google.com.evil.test/gsi/log",
+            "accounts.google.com.evil.test",
+            None,
+            None,
+        ));
     }
 }
