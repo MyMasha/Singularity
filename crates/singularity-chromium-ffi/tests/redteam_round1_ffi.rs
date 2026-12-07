@@ -2,10 +2,14 @@ use singularity_chromium_ffi::{
     apply_chromium_telemetry_strip, scrub_source_buffer, CBrowserViewHandle, CChromiumInitParams,
     ChromiumEngineBridge, HardeningFlags, HardeningPipeline,
 };
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

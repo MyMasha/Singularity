@@ -4,12 +4,14 @@ use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowId};
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct WinPoint {
     pub(super) x: i32,
     pub(super) y: i32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct WinRect {
     pub(super) left: i32,
     pub(super) top: i32,
