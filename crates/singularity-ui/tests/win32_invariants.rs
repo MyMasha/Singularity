@@ -1317,5 +1317,17 @@ fn test_cef_oauth_and_google_gsi_subresources_not_blocked() {
         oauth_pos < eval_pos,
         "OAuth/GSI exemption must run before native adblocker evaluate_request so accounts.google.com/gsi/log and OAuth-iframe play.google.com/log are never cancelled with (blocked:other)"
     );
+
+    // CEF Alloy lacks Chrome's FedCM UI (cef#4373), so FedCm must be disabled in `disable_feats`
+    // for Google Identity Services ("Continue with Google") to fall back to the OAuth popup flow.
+    assert!(
+        cef_src.contains("BackForwardCache,RenderDocument,FedCm,"),
+        "CEF Alloy must disable FedCm in disable_feats so Google GSI falls back to classic OAuth popup flow"
+    );
+    assert!(
+        cef_src.contains("allow_oauth_iframe_blank_popup")
+            && cef_src.contains("allow_oauth_window"),
+        "on_before_popup must allow direct OAuth IdP popups (even without explicit popup_features) and blank popups opened from trusted OAuth iframes"
+    );
 }
 

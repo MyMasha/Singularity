@@ -2934,7 +2934,12 @@ wrap_app! {
                 cmd.append_switch(Some(&CefString::from("disable-component-update")));
             }
 
-            let mut disable_feats = "BackForwardCache,RenderDocument,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
+            // Disable `FedCm` in CEF Alloy style: Alloy lacks Chrome's native FedCM UI
+            // (`IdentityDialogController`), causing Chromium to silently reject/dismiss
+            // `navigator.credentials.get({ identity })` (and crash in newer CEF, cef#4373).
+            // With `FedCm` disabled, Google Identity Services (`gsi/client` & `gsi/button`)
+            // cleanly falls back to the standard OAuth popup + `window.opener.postMessage` flow.
+            let mut disable_feats = "BackForwardCache,RenderDocument,FedCm,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
             let mut enable_feats = "PlatformHEVCDecoderSupport".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
@@ -4136,6 +4141,12 @@ wrap_life_span_handler! {
             let url_trimmed = url.trim();
             let is_popup_window =
                 is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP;
+            let frame_is_trusted_oauth = frame
+                .as_deref()
+                .filter(|f| f.is_valid() != 0)
+                .map(|f| cef_str_userfree(f.url()))
+                .and_then(|u| parse_http_host_port(&u).map(|(h, _)| h))
+                .is_some_and(|h| crate::common::is_trusted_oauth_identity_host(&h));
             let allow_direct_idp_popup = is_legitimate_oauth_popup_url(url_trimmed)
                 && !is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
                 && !self.cfg.is_blocked_by_kill_switch(url_trimmed);
@@ -4145,10 +4156,16 @@ wrap_life_span_handler! {
                     || (!is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
                         && !self.cfg.is_blocked_by_kill_switch(url_trimmed)
                         && !self.cfg.is_blocked_main_frame_by_adblocker(url_trimmed)));
-            if !self.cfg.is_ui
-                && is_popup_window
-                && (allow_direct_idp_popup || allow_user_gesture_oauth_popup)
-            {
+            let allow_oauth_iframe_blank_popup = frame_is_trusted_oauth
+                && (url_trimmed.is_empty() || url_trimmed.eq_ignore_ascii_case("about:blank"));
+            let allow_oauth_window = (is_popup_window
+                && (allow_direct_idp_popup
+                    || allow_user_gesture_oauth_popup
+                    || allow_oauth_iframe_blank_popup))
+                || (allow_direct_idp_popup
+                    && user_gesture != 0
+                    && target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB);
+            if !self.cfg.is_ui && allow_oauth_window {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
                 }
